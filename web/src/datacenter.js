@@ -436,7 +436,8 @@
             const [multipathStatus, setMultipathStatus] = useState(null);
             const [multipathLoading, setMultipathLoading] = useState(false);
             const [showMultipathSetup, setShowMultipathSetup] = useState(false);
-            const [multipathSetupData, setMultipathSetupData] = useState({ vendor: 'default', policy: 'service-time', skipExistingConfig: false });
+            // LW Nov 2026 - allow_package_install is asked every time the dialog opens, never remembered
+            const [multipathSetupData, setMultipathSetupData] = useState({ vendor: 'default', policy: 'service-time', skipExistingConfig: false, allow_package_install: false });
             const [multipathSetupResult, setMultipathSetupResult] = useState(null);
             const [multipathSelectedNodes, setMultipathSelectedNodes] = useState(null);  // null = all nodes
             
@@ -446,6 +447,7 @@
                 setMultipathSetupResult(null);
                 setMultipathSelectedNodes(null);
                 setShowMultipathSetup(false);
+                setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
             }, [clusterId]);
             const [newStorage, setNewStorage] = useState({ type: 'dir', storage: '', path: '', content: 'images,rootdir' });
             // LW: StarWind SAN plugin (starlvm) one-click install state
@@ -2768,6 +2770,7 @@
                                                         }
                                                     } catch (e) {}
                                                     setMultipathLoading(false);
+                                                    setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
                                                     setShowMultipathSetup(true);
                                                 }}
                                                 className="flex items-center gap-2 px-3 py-1.5 bg-purple-600 hover:bg-purple-700 rounded-lg text-sm"
@@ -2807,6 +2810,11 @@
                                                         <div className="text-xs text-gray-400">Failed</div>
                                                     </div>
                                                 </div>
+                                                {(multipathStatus.name_conflicts || []).length > 0 && (
+                                                    <div className="text-xs text-yellow-400 bg-yellow-500/10 border border-yellow-500/30 rounded-lg p-2">
+                                                        {t('mpNameConflict').replace('{names}', () => multipathStatus.name_conflicts.join(', '))}
+                                                    </div>
+                                                )}
 
                                                 {/* Per-Node Status */}
                                                 {Object.entries(multipathStatus.nodes || {}).map(([nodeName, nodeData]) => (
@@ -2817,7 +2825,16 @@
                                                                 {nodeName}
                                                             </span>
                                                             <div className="flex items-center gap-2">
-                                                                {nodeData.running ? (
+                                                                {nodeData.managed_by_pve && (
+                                                                    <span className="px-2 py-0.5 bg-blue-500/20 text-blue-400 rounded text-xs" title={t('mpManagedByPveHint')}>{t('mpManagedByPve')}</span>
+                                                                )}
+                                                                {/* LW Nov 2026 - a node that did not answer is unknown, not "not installed"; one whose
+                                                                    maps could not be read is no green "running" over an empty device list either */}
+                                                                {nodeData.state === 'unknown' ? (
+                                                                    <span className="px-2 py-0.5 bg-gray-500/20 text-gray-400 rounded text-xs">{t('mpNoAnswer')}</span>
+                                                                ) : nodeData.state === 'error' ? (
+                                                                    <span className="px-2 py-0.5 bg-red-500/20 text-red-400 rounded text-xs">{t('mpNotReadable')}</span>
+                                                                ) : nodeData.running ? (
                                                                     <span className="px-2 py-0.5 bg-green-500/20 text-green-400 rounded text-xs">multipathd running</span>
                                                                 ) : nodeData.installed ? (
                                                                     <span className="px-2 py-0.5 bg-yellow-500/20 text-yellow-400 rounded text-xs">installed but stopped</span>
@@ -2830,7 +2847,10 @@
                                                             <div className="mt-2 space-y-1">
                                                                 {nodeData.devices.map((dev, idx) => (
                                                                     <div key={idx} className="flex items-center justify-between text-sm bg-proxmox-card/50 rounded px-2 py-1">
-                                                                        <span className="font-mono text-purple-400">/dev/mapper/{dev.name}</span>
+                                                                        <span className="flex items-baseline gap-2 min-w-0">
+                                                                            <span className="font-mono text-purple-400">/dev/mapper/{dev.name}</span>
+                                                                            {dev.wwid && <span className="font-mono text-xs text-gray-500 truncate" title={dev.by_id || dev.wwid}>{t('mpWwid')} {dev.wwid}</span>}
+                                                                        </span>
                                                                         <div className="flex items-center gap-3">
                                                                             <span className="text-gray-400">{dev.size_gb} GB</span>
                                                                             <span className={`px-2 py-0.5 rounded text-xs ${
@@ -2872,8 +2892,9 @@
                                                 <div className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-3 text-sm">
                                                     <p className="text-blue-400 font-medium mb-1">What this does:</p>
                                                     <ul className="text-gray-300 text-xs space-y-1 list-disc list-inside">
-                                                        <li>Installs multipath-tools on all nodes (if not already installed)</li>
-                                                        <li>Generates optimized multipath.conf for your storage vendor</li>
+                                                        <li>{t('mpWhatInstall')}</li>
+                                                        <li>{t('mpWhatConfig')}</li>
+                                                        <li>{t('mpWhatPve')}</li>
                                                         <li>Enables and starts multipathd service</li>
                                                         <li>Scans for existing multipath devices</li>
                                                     </ul>
@@ -2889,11 +2910,13 @@
                                                         <div className="grid grid-cols-2 md:grid-cols-3 gap-2 text-xs">
                                                             {Object.entries(multipathStatus.nodes || {}).map(([nodeName, nodeData]) => (
                                                                 <div key={nodeName} className="flex items-center gap-2">
-                                                                    <span className={`w-2 h-2 rounded-full ${nodeData.running ? 'bg-green-500' : nodeData.installed ? 'bg-yellow-500' : 'bg-gray-500'}`}></span>
+                                                                    <span className={`w-2 h-2 rounded-full ${nodeData.running ? 'bg-green-500' : nodeData.installed ? 'bg-yellow-500' : nodeData.running == null ? 'bg-red-500' : 'bg-gray-500'}`}></span>
                                                                     <span>{nodeName}</span>
                                                                     <span className="text-gray-500">
-                                                                        {nodeData.running ? '(active)' : nodeData.installed ? '(stopped)' : '(not installed)'}
+                                                                        {nodeData.running ? '(active)' : nodeData.installed ? '(stopped)'
+                                                                            : nodeData.running == null ? `(${nodeData.state === 'unknown' ? t('mpNoAnswer') : t('mpNotReadable')})` : '(not installed)'}
                                                                     </span>
+                                                                    {nodeData.managed_by_pve && <span className="text-blue-400">{t('mpManagedByPve')}</span>}
                                                                 </div>
                                                             ))}
                                                         </div>
@@ -2942,8 +2965,10 @@
                                                                         <Icons.Server className="w-3 h-3 text-gray-400" />
                                                                         <span className="text-sm">{name}</span>
                                                                         {nodeStatus && (
-                                                                            <span className={`text-xs ml-auto ${nodeStatus.running ? 'text-green-500' : nodeStatus.installed ? 'text-yellow-500' : 'text-gray-500'}`}>
-                                                                                {nodeStatus.running ? 'active' : nodeStatus.installed ? 'stopped' : 'not installed'}
+                                                                            <span className={`text-xs ml-auto ${nodeStatus.running ? 'text-green-500' : nodeStatus.installed ? 'text-yellow-500' : nodeStatus.running == null ? 'text-red-400' : 'text-gray-500'}`}>
+                                                                                {nodeStatus.managed_by_pve ? `${t('mpManagedByPve')} · ` : ''}
+                                                                                {nodeStatus.running ? 'active' : nodeStatus.installed ? 'stopped'
+                                                                                    : nodeStatus.running == null ? (nodeStatus.state === 'unknown' ? t('mpNoAnswer') : t('mpNotReadable')) : 'not installed'}
                                                                             </span>
                                                                         )}
                                                                     </label>
@@ -3007,7 +3032,23 @@
                                                         <span className="text-sm">Write multipath.conf (uncheck to keep existing config)</span>
                                                     </label>
                                                     <p className="text-xs text-gray-500 mt-1 ml-6">
-                                                        If unchecked, only installs/enables multipathd without changing existing configuration.
+                                                        {t('mpKeepExistingHint')}
+                                                    </p>
+                                                </div>
+
+                                                <div>
+                                                    <label className="flex items-start gap-2 cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={multipathSetupData.allow_package_install === true}
+                                                            onChange={e => setMultipathSetupData({...multipathSetupData, allow_package_install: e.target.checked})}
+                                                            className="w-4 h-4 rounded mt-0.5"
+                                                            data-multipath-allow-packages
+                                                        />
+                                                        <span className="text-sm">{t('mpAllowInstall')}</span>
+                                                    </label>
+                                                    <p className="text-xs text-gray-500 mt-1 ml-6">
+                                                        {t('mpAllowInstallHint')}
                                                     </p>
                                                 </div>
 
@@ -3027,9 +3068,17 @@
                                                                             {r.success ? '✓' : '✗'}
                                                                         </span>
                                                                         <span className="font-medium">{r.node}</span>
-                                                                        {r.skipped_config && <span className="text-yellow-400">(config preserved)</span>}
+                                                                        {r.managed_by_pve ? (
+                                                                            <span className="px-1.5 py-0.5 bg-blue-500/20 text-blue-400 rounded">{t('mpManagedByPve')}</span>
+                                                                        ) : r.skipped_config && <span className="text-yellow-400">(config preserved)</span>}
+                                                                        {r.code === 'package_missing' && <span className="px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded">{t('mpPackageMissing')}</span>}
+                                                                        {r.code === 'sudo_refused' && <span className="px-1.5 py-0.5 bg-red-500/20 text-red-400 rounded">{t('mpSudoRefused')}</span>}
                                                                     </div>
+                                                                    {r.managed_by_pve && <p className="text-blue-300 text-xs ml-5 mt-0.5">{t('mpManagedByPveHint')}</p>}
                                                                     {r.error && <p className="text-red-400 text-xs ml-5 mt-0.5">{r.error}</p>}
+                                                                    {(r.steps || []).filter(s => s.action === 'config' && s.backup).map((s, bi) => (
+                                                                        <p key={bi} className="text-gray-400 text-xs ml-5 mt-0.5 font-mono">{t('mpBackupKept').replace('{path}', () => s.backup)}</p>
+                                                                    ))}
                                                                     {r.steps && r.steps.length > 0 && !r.success && (
                                                                         <div className="ml-5 mt-1 space-y-0.5 text-gray-500">
                                                                             {r.steps.map((step, si) => (
