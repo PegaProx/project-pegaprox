@@ -385,9 +385,6 @@ EXITS = {
     ('pegaprox/core/incremental_repl.py', '_ssh_run', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/ceph.py', '_rbd_cmd', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/ceph.py', '_rbd_batch', 'ssh-exec'): (1, 'client'),
-    ('pegaprox/api/datacenter.py', '_get_node_multipath_data.ssh_run', 'ssh-exec'): (1, 'client'),
-    ('pegaprox/api/datacenter.py', 'setup_multipath._exec', 'ssh-exec'): (1, 'client'),
-    ('pegaprox/api/datacenter.py', 'reconfigure_multipath', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/datacenter.py', 'login_iscsi_target._exec', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/nodes.py', '_ssh_sudo_prefix', 'ssh-exec'): (1, 'client'),
     ('pegaprox/api/nodes.py', '_ssh_run_script', 'ssh-exec'): (1, 'client'),
@@ -536,13 +533,14 @@ def test_the_inventory_counts_what_the_report_says():
     # cleanup of a failed ESXi disk, and the console tunnel of the federation's linked mode,
     # less the console servers on port+1 and port+2 (their subprocess calls, the listening
     # socket and three copies of the VNC relay, now one relay and the terminal on the main
-    # port), and the file PUT, GET and key read of the Windows preparation in a running guest:
-    # 253 calls out of this process, 156 (function, kind) pairs in 142 functions; 46 of them
-    # guarded at the exit and 87 execs on a client from a guarded factory. No route relies on
+    # port), and the file PUT, GET and key read of the Windows preparation in a running guest,
+    # less the three execs of the multipath routes, which go through NodeShell now:
+    # 250 calls out of this process, 153 (function, kind) pairs in 139 functions; 46 of them
+    # guarded at the exit and 84 execs on a client from a guarded factory. No route relies on
     # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 253 and len(EXITS) == 156
-    assert len({(f, q) for f, q, _k in EXITS}) == 142
-    assert by['guard'] == 46 and by['client'] == 87
+    assert sum(n for n, _v in EXITS.values()) == 250 and len(EXITS) == 153
+    assert len({(f, q) for f, q, _k in EXITS}) == 139
+    assert by['guard'] == 46 and by['client'] == 84
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),

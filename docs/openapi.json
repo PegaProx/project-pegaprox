@@ -27183,7 +27183,7 @@
           }
         },
         "summary": "Easy Setup: Install and configure multipath on all nodes",
-        "description": "This will:\n1. Install multipath-tools package\n2. Generate optimized multipath.conf (unless skipExistingConfig and config exists)\n3. Enable and start multipathd service\n4. Scan for devices\n\nOnce multipathd is running, ALL new iSCSI/FC connections will automatically\nuse multipath if multiple paths are available!",
+        "description": "This will, per node and as root (sudo -n for a cluster SSH user that is not root):\n1. Install multipath-tools when it is missing, only with allow_package_install true;\n   without it such a node is refused and apt-get never runs\n2. Write an optimized multipath.conf: never where Proxmox VE manages multipath, kept\n   with skipExistingConfig when /etc/multipath.conf or a file in /etc/multipath/conf.d\n   exists, else the old file is backed up next to it and the new one moved into place\n3. Enable and start multipathd service\n4. Scan for devices\nA step that fails ends that node; the other nodes go on.\n\nOnce multipathd is running, ALL new iSCSI/FC connections will automatically\nuse multipath if multiple paths are available!",
         "parameters": [
           {
             "name": "cluster_id",
@@ -27214,7 +27214,8 @@
           }
         ],
         "x-pegaprox-permissions": [
-          "storage.config"
+          "storage.config",
+          "cluster.admin"
         ]
       }
     },

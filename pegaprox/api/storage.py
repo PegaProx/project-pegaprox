@@ -2284,30 +2284,45 @@ def rescan_storage(cluster_id, storage_id):
                                     
                                     # 1b. Multipath reconfigure (if multipath is installed)
                                     # This updates multipath maps after SCSI rescan
+                                    # MK Nov 2026 - one WWID per map, counted here. `grep -c mpath`
+                                    # found 0 maps on a node whose maps are named by WWID or alias,
+                                    # and printed a second 0 when it found none at all
                                     stdin, stdout, stderr = ssh.exec_command(
                                         'if command -v multipathd >/dev/null 2>&1; then '
-                                        '  multipathd reconfigure 2>/dev/null && '
-                                        '  sleep 1 && '
-                                        '  multipathd show maps 2>/dev/null | grep -c mpath || echo 0; '
+                                        '  multipathd reconfigure >/dev/null 2>&1; rc=$?; '
+                                        '  sleep 1; '
+                                        '  multipathd show maps raw format "%w" 2>/dev/null || rc=$?; '
+                                        '  exit $rc; '
                                         'else echo "no_multipath"; fi',
                                         timeout=30
                                     )
                                     mp_output = _read_capped(stdout).strip()
                                     mp_exit_code = stdout.channel.recv_exit_status()
                                     if mp_output != "no_multipath":
+                                        mp_maps = [ln.strip() for ln in mp_output.splitlines() if ln.strip()]
+                                        # multipathd answers a list of no maps with the one line "ok"
+                                        if mp_maps == ['ok']:
+                                            mp_maps = []
                                         node_result['actions'].append({
                                             'action': 'multipath_reconfigure',
                                             'status': 'success' if mp_exit_code == 0 else 'partial',
-                                            'maps_count': mp_output if mp_output.isdigit() else None,
+                                            'maps_count': len(mp_maps) if mp_exit_code == 0 else None,
                                             'ssh': True
                                         })
                                     
                                     # 1c. Resize multipath devices (for LUN expansion)
+                                    # read line by line: a map name never goes through word
+                                    # splitting or a glob of the shell. The whole list first,
+                                    # as a lone "ok" is no map but multipathd's empty answer.
+                                    # Every map counts, not only the last one of the loop
                                     stdin, stdout, stderr = ssh.exec_command(
                                         'if command -v multipathd >/dev/null 2>&1; then '
-                                        '  for map in $(multipathd show maps raw format "%n" 2>/dev/null); do '
-                                        '    multipathd resize map "$map" 2>/dev/null; '
-                                        '  done && echo "resized"; '
+                                        '  maps=$(multipathd show maps raw format "%n" 2>/dev/null); '
+                                        '  [ "$maps" != ok ] || maps=; '
+                                        '  printf "%s\\n" "$maps" | { rc=0; while IFS= read -r map; do '
+                                        '    [ -n "$map" ] || continue; '
+                                        '    multipathd resize map "$map" 2>/dev/null || rc=1; '
+                                        '  done; exit $rc; } && echo "resized"; '
                                         'else echo "no_multipath"; fi',
                                         timeout=60
                                     )

@@ -3,9 +3,11 @@
 
 import json
 import logging
-import base64
+import hashlib
+import os
 import re
 import shlex
+import time
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 
@@ -15,11 +17,12 @@ from pegaprox.models.permissions import *
 from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import require_auth
-from pegaprox.utils.audit import log_audit
+from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.utils.sanitization import bounded_list
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, safe_error, parse_pve_error, require_unconfined
-from pegaprox.api.helpers import upstream_failure, unread_failure, pve_refusal
+from pegaprox.api.helpers import upstream_failure, unread_failure, pve_refusal, pve_read_failed
 from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.core import nodejobs
 
 bp = Blueprint('datacenter', __name__)
 
@@ -126,134 +129,397 @@ def get_datacenter_subscriptions(cluster_id):
 # Redundant SAN/iSCSI with multipath
 # ============================================
 
-def _get_node_multipath_data(manager, node):
-    """Internal helper: Get multipath status for a node. Returns raw dict, never Flask Response.
+# MK Nov 2026 - every command of this section goes through one NodeShell login per node
+# (core/qnetd.py): as root directly, through `sudo -n` for a cluster SSH user that is not
+# root, and each command with a deadline of its own. The status asks the nodes _MP_FANOUT
+# at a time and gives each _MP_NODE_DEADLINE, so a dead node holds its own slot and
+# nobody else's; the whole read ends by _MP_STATUS_DEADLINE.
+_MP_FANOUT = 8
+_MP_NODE_DEADLINE = 30
+_MP_STATUS_DEADLINE = 90
+_MP_PROBE_TIMEOUT = 20
+# a node with a thousand LUNs on four paths each answers past NodeShell's usual 256 KiB;
+# a cut answer misses its #end and would read as "not readable" on every big SAN
+_MP_PROBE_MAX = 4 * 1024 * 1024
+_MP_APT_TIMEOUT = 900
+_MP_PACKAGE = 'multipath-tools'
+_MP_CONF = '/etc/multipath.conf'
+_MP_VENDORS = ('default', 'netapp', 'emc', 'hpe', 'pure', 'dell')
+_MP_POLICIES = ('round-robin', 'service-time', 'queue-length')
+_MP_PVE_HINT = ('Proxmox VE manages multipath on this node: change it there under '
+                'Datacenter > SAN. PegaProx leaves /etc/multipath.conf alone.')
+# a conf.d file name or a WWID that goes into a path we hand out; anything else is shown
+# as '?' or gets no path at all
+_MP_SAFE_NAME = re.compile(r'^[A-Za-z0-9._:@+-]{1,128}\Z')
+_MP_DM_DEV = re.compile(r'^dm-[0-9]{1,6}\Z')
+_MP_FIELDS = ('uid', 'bin', 'pkg', 'active', 'conf', 'pvefs', 'pvecfg')
 
-    NS: Feb 2026 - Uses paramiko via manager._ssh_connect() for reliable SSH auth.
-    Subprocess+sshpass fails when KbdInteractiveAuthentication is disabled (Proxmox default).
-    """
-    result = {
-        'installed': False,
-        'running': False,
+# What this section reads of a node, in one command. Map names, WWIDs and device names
+# come back as text and are matched in Python; nothing a node answers is put into a
+# command again. /etc/pve/multipath.cfg and its overrides live on pmxcfs, so they are the
+# same on every node of the cluster, and pvestatd marks what it writes to conf.d with its
+# header. With /etc/pve not mounted neither can be seen: that is "cannot tell", never
+# "not managed". A conf.d file name goes out with anything unprintable as '?', so a newline
+# in one cannot start a line of its own (an '#end' that hides the files after it).
+_MP_STATE_PROBE = r'''export LC_ALL=C
+printf 'uid=%s\n' "$(id -u)"
+if command -v multipathd >/dev/null 2>&1; then echo bin=1; else echo bin=0; fi
+printf 'pkg=%s\n' "$(dpkg-query -W -f='${Status}' multipath-tools 2>/dev/null)"
+printf 'active=%s\n' "$(systemctl is-active multipathd 2>/dev/null)"
+if [ -f /etc/multipath.conf ]; then echo conf=1; else echo conf=0; fi
+if mountpoint -q /etc/pve 2>/dev/null; then echo pvefs=1; else echo pvefs=0; fi
+if [ -e /etc/pve/multipath.cfg ] || [ -e /etc/pve/multipath-overrides.conf ]; then echo pvecfg=1; else echo pvecfg=0; fi
+for f in /etc/multipath/conf.d/*.conf; do
+  [ -f "$f" ] || continue
+  if head -n 5 -- "$f" 2>/dev/null | grep -q '^# Managed by Proxmox VE\.'; then m=1; else m=0; fi
+  n=${f##*/}
+  printf 'confd=%s %s\n' "$m" "${n//[![:print:]]/?}"
+done
+'''
+
+# the maps with their paths and the size of each dm device. A section starts with a line
+# of its own beginning with '#', which no map name can (multipath.conf takes it for a
+# comment); the empty line before each exit code keeps it off a last line that came
+# without a newline
+_MP_MAPS_PROBE = r'''if [ "$(systemctl is-active multipathd 2>/dev/null)" = active ]; then
+  echo '#maps'
+  multipathd show maps raw format '%n %w %d %N' 2>/dev/null
+  printf '\n#maps_rc=%s\n' "$?"
+  echo '#paths'
+  multipathd show paths raw format '%m %d %t %T %s' 2>/dev/null
+  printf '\n#paths_rc=%s\n' "$?"
+  echo '#sizes'
+  for b in /sys/block/dm-*; do
+    [ -r "$b/size" ] && printf '%s %s\n' "${b##*/}" "$(cat "$b/size")"
+  done
+fi
+'''
+
+_MP_INSTALL = ('export DEBIAN_FRONTEND=noninteractive\n'
+               f'apt-get update -qq && apt-get install -y {_MP_PACKAGE} 2>&1')
+_MP_SERVICE = ('systemctl enable multipathd && systemctl restart multipathd && sleep 2 && '
+               'systemctl is-active multipathd')
+_MP_SCAN = ('multipathd reconfigure && sleep 1 && multipath -ll 2>/dev/null | head -20 || '
+            'echo "No multipath devices found"')
+# the words sudo answers with when it will not run the command as root
+_MP_SUDO_WORDS = ('sudo', 'sudoers', 'not allowed to execute', 'a password is required',
+                  'a terminal is required')
+
+
+class _MpNodeError(Exception):
+    """A node this section cannot read or change, with a short code for the UI."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _mp_shell(manager, node):
+    """A root shell on a member node. Raises with the reason when there is none."""
+    from pegaprox.core.nodejobs import NodeShell
+    return NodeShell(manager, node)
+
+
+def _mp_login_error(node, exc):
+    from pegaprox.core.nodejobs import NodeError
+    if isinstance(exc, NodeError):
+        return str(exc)
+    return f'node {node}: no SSH session ({type(exc).__name__})'
+
+
+def _mp_failure(node, rc, err, what):
+    """The _MpNodeError for a command that did not go through. A refused sudo is named as
+    such: a node half set up because sudo said no is what this has to prevent."""
+    said = ' '.join(str(err or '').split())[-300:]
+    if rc == 124:
+        return _MpNodeError('timeout', f'{node} did not finish {what} in time ({said or "no answer"})')
+    # sudo warns on every call, refused or not, when the node cannot resolve its own name;
+    # that line alone says nothing about who refused what
+    low = ' '.join(ln for ln in str(err or '').lower().splitlines() if 'unable to resolve host' not in ln)
+    if any(w in low for w in _MP_SUDO_WORDS):
+        return _MpNodeError('sudo_refused',
+                            f"{what} on {node} needs root: the cluster's SSH user is not root and "
+                            f"sudo -n refused ({said}). Give that user passwordless sudo on the node, "
+                            f"or log in as root.")
+    return _MpNodeError('command_failed', f'{what} failed on {node} (exit code {rc}): {said or "no output"}')
+
+
+def _mp_parse(out):
+    """(fields, sections) of a probe answer: the key=value lines before the first section,
+    and per section its lines and the exit code the node gave for it. ValueError when the
+    answer did not come to its end (cut off, truncated, or not a probe answer at all)."""
+    fields, sections, cur, ended = {}, {}, None, False
+    for line in str(out or '').splitlines():
+        if line.startswith('#'):
+            tag, sep, val = line[1:].partition('=')
+            if tag == 'end' and not sep:
+                ended = True
+                break
+            if sep and tag.endswith('_rc'):
+                sec = sections.get(tag[:-3])
+                if sec is not None:
+                    sec['rc'] = val.strip()
+                cur = None
+            else:
+                cur = sections.setdefault(tag, {'lines': [], 'rc': None})['lines']
+            continue
+        if cur is not None:
+            if line.strip():
+                cur.append(line)
+            continue
+        key, sep, val = line.partition('=')
+        if not sep:
+            continue
+        if key == 'confd':
+            fields.setdefault('confd', []).append(val)
+        else:
+            fields[key] = val.strip()
+    if not ended:
+        raise ValueError('the answer ended early')
+    return fields, sections
+
+
+def _mp_state(fields):
+    """What the probe says about the package, the service, the configuration and who
+    manages it. ValueError for an answer that misses a line."""
+    missing = [k for k in _MP_FIELDS if k not in fields]
+    if missing:
+        raise ValueError(f"the answer misses {', '.join(missing)}")
+    if fields['uid'] != '0':
+        raise ValueError(f"the probe ran as uid {fields['uid'][:12] or '?'}, not as root")
+    conf_d, marked = [], False
+    for entry in fields.get('confd', []):
+        mark, _sp, name = entry.partition(' ')
+        marked = marked or mark == '1'
+        # only the list is cut: a Proxmox VE file past the 256th still counts
+        if len(conf_d) < 256:
+            conf_d.append(name if _MP_SAFE_NAME.match(name) else '?')
+    if marked or fields['pvecfg'] == '1':
+        managed = True
+    elif fields['pvefs'] == '1':
+        managed = False
+    else:
+        managed = None
+    # dpkg's ${Status} is "want ok state": a package on hold reads "hold ok installed"
+    pkg = fields['pkg'].split()
+    return {
+        'installed': fields['bin'] == '1',
+        'package_installed': len(pkg) == 3 and pkg[1] == 'ok' and pkg[2] == 'installed',
+        'package_state': fields['pkg'][:60],
+        'running': fields['active'] == 'active',
+        'service_state': fields['active'][:30],
+        'config_exists': fields['conf'] == '1',
+        'conf_d': conf_d,
+        'managed_by_pve': managed,
+    }
+
+
+def _mp_probe(shell, node, maps=False):
+    """(state, sections) of a node, as root. Raises _MpNodeError when it cannot be read:
+    an answer that is not whole is no answer."""
+    script = _MP_STATE_PROBE + (_MP_MAPS_PROBE if maps else '') + "echo '#end'\n"
+    rc, out, err = shell.run(script, timeout=_MP_PROBE_TIMEOUT, limit=_MP_PROBE_MAX)
+    if rc != 0:
+        raise _mp_failure(node, rc, err, 'the multipath probe')
+    try:
+        fields, sections = _mp_parse(out)
+        return _mp_state(fields), sections
+    except ValueError as e:
+        raise _MpNodeError('probe_unreadable', f'Could not read the multipath state of {node}: {e}')
+
+
+def _mp_listed(sec):
+    """The lines of a section. multipathd answers a list with nothing in it, no maps or no
+    paths, with the one line "ok"; a map line has four fields and a path line five, so
+    that line alone is an empty list."""
+    lines = sec['lines']
+    return [] if [ln.strip() for ln in lines] == ['ok'] else lines
+
+
+def _mp_devices(sections):
+    """(devices, totals, problem) from the maps, paths and sizes the node listed.
+
+    A path belongs to the map whose name is exactly its first field. The old shell grep
+    took every path whose map name began with the name: mpatha also got the paths of
+    mpathaa (from the 27th LUN on), an alias db those of db2."""
+    totals = {'paths_total': 0, 'paths_active': 0, 'paths_failed': 0}
+    maps, paths, sizes = sections.get('maps'), sections.get('paths'), sections.get('sizes')
+    if maps is None or paths is None or sizes is None:
+        return [], totals, 'multipathd answered only in part'
+    if maps['rc'] != '0':
+        return [], totals, f"multipathd did not list its maps (exit code {maps['rc'] or '?'})"
+    if paths['rc'] != '0':
+        return [], totals, f"multipathd did not list its paths (exit code {paths['rc'] or '?'})"
+    odd = 0
+    by_map = {}
+    for line in _mp_listed(paths):
+        parts = line.split()
+        if len(parts) < 4:
+            odd += 1
+            continue
+        # the checker states "i/o pending" and "i/o timeout" are two words
+        if parts[3] == 'i/o' and len(parts) > 4 and parts[4] in ('pending', 'timeout'):
+            parts[3:5] = [f'i/o {parts[4]}']
+        by_map.setdefault(parts[0], []).append({
+            'device': parts[1],
+            'dm_state': parts[2],
+            'path_state': parts[3],
+            'host': parts[4] if len(parts) > 4 else '',
+        })
+    size_of = {}
+    for line in sizes['lines']:
+        parts = line.split()
+        if len(parts) == 2 and _MP_DM_DEV.match(parts[0]) and parts[1].isdigit():
+            size_of[parts[0]] = int(parts[1]) * 512
+    devices = []
+    for line in _mp_listed(maps):
+        parts = line.split()
+        if len(parts) != 4 or not _MP_DM_DEV.match(parts[2]) or not parts[3].isdigit():
+            odd += 1
+            continue
+        name, wwid, dm_dev, nr = parts
+        nr_active = int(nr)
+        mine = by_map.get(name, [])
+        for p in mine:
+            if p['dm_state'] == 'active':
+                totals['paths_active'] += 1
+            elif p['dm_state'] == 'failed':
+                totals['paths_failed'] += 1
+            totals['paths_total'] += 1
+        size_bytes = size_of.get(dm_dev, 0)
+        devices.append({
+            'name': name,
+            'wwid': wwid,
+            # the name that is the same on every node; mpathX is not
+            'by_id': f'/dev/disk/by-id/dm-uuid-mpath-{wwid}' if _MP_SAFE_NAME.match(wwid) else None,
+            'dm_device': dm_dev,
+            'active_paths': nr_active,
+            'total_paths': len(mine),
+            'paths': mine,
+            'size_bytes': size_bytes,
+            'size_gb': round(size_bytes / (1024**3), 2) if size_bytes else 0,
+            'status': 'healthy' if nr_active >= 2 else ('degraded' if nr_active == 1 else 'failed'),
+        })
+    problem = f'{odd} line(s) of the multipathd answer could not be read' if odd else None
+    return devices, totals, problem
+
+
+def _mp_blank(state, error=None):
+    """A node result before or without a probe: installed, running and the configuration
+    are unknown (None), not "no"."""
+    return {
+        'state': state,
+        'installed': None,
+        'running': None,
         'devices': [],
         'paths_total': 0,
         'paths_active': 0,
         'paths_failed': 0,
-        'config_exists': False
+        'config_exists': None,
+        'conf_d': [],
+        'managed_by_pve': None,
+        'error': error,
     }
 
-    ssh = None
+
+def _mp_read_node(manager, node, box):
+    result = _mp_blank('error')
     try:
-        # Resolve node IP from Proxmox API (node name might not be in DNS)
-        node_ip = manager.member_node_ip(node)
-        if not node_ip:
-            result['error'] = f'Unknown or unreachable node {node!r}'
-            return result
-        logging.debug(f"[Multipath] Resolved {node} → {node_ip}")
+        shell = box['shell'] = _mp_shell(manager, node)
+    except Exception as e:
+        result.update(error=_mp_login_error(node, e), code='unreachable')
+        return result
+    try:
+        state, sections = _mp_probe(shell, node, maps=True)
+    except _MpNodeError as e:
+        result.update(error=str(e), code=e.code)
+        return result
+    for key in ('installed', 'running', 'config_exists', 'conf_d', 'managed_by_pve'):
+        result[key] = state[key]
+    result['package_installed'] = state['package_installed']
+    if not state['running']:
+        result['state'] = 'ok'
+        return result
+    devices, totals, problem = _mp_devices(sections)
+    if problem:
+        # a list with a line missing could be missing the one failed LUN: no devices at all
+        # rather than a summary that counts the rest as healthy
+        result.update(error=f'{node}: {problem}', code='probe_unreadable')
+        return result
+    result['devices'] = devices
+    result.update(totals)
+    result['state'] = 'ok'
+    return result
 
-        # Connect via paramiko (handles SSH key + password auth correctly)
-        ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0)
-        if not ssh:
-            result['error'] = f'SSH connection failed to {node} ({node_ip}). Check credentials.'
-            return result
 
-        # Helper: run command on existing SSH connection
-        def ssh_run(command, timeout=15):
-            try:
-                stdin, stdout, stderr = ssh.exec_command(command, timeout=timeout)
-                return _read_capped(stdout)
-            except Exception as e:
-                logging.debug(f"[Multipath] exec failed on {node}: {e}")
-                return None
+def _get_node_multipath_data(manager, node):
+    """Multipath status of one node as a dict, never a Flask response.
 
-        # Check if multipathd is installed and running
-        check_output = ssh_run('command -v multipathd && systemctl is-active multipathd 2>/dev/null || echo inactive')
-
-        if check_output is None:
-            result['error'] = f'SSH command failed on {node} ({node_ip}).'
-            return result
-
-        if '/multipathd' in check_output:
-            result['installed'] = True
-        if 'active' in check_output and 'inactive' not in check_output:
-            result['running'] = True
-
-        # Check if multipath.conf exists
-        conf_output = ssh_run('test -f /etc/multipath.conf && echo exists || echo missing')
-        result['config_exists'] = conf_output and 'exists' in conf_output
-
-        if not result['running']:
-            return result
-
-        # Get multipath topology with detailed path info
-        topo_output = ssh_run('multipathd show maps raw format "%n %w %d %N" 2>/dev/null')
-
-        devices = []
-        if topo_output:
-            for line in topo_output.strip().split('\n'):
-                if not line.strip():
-                    continue
-                parts = line.split()
-                if len(parts) >= 4:
-                    dev_name = parts[0]
-                    wwid = parts[1]
-                    dm_dev = parts[2]
-                    nr_active = int(parts[3]) if parts[3].isdigit() else 0
-
-                    # Get paths for this device
-                    paths_output = ssh_run(f'multipathd show paths raw format "%m %d %t %T %s" 2>/dev/null | grep "^{dev_name}"')
-
-                    paths = []
-                    if paths_output:
-                        for path_line in paths_output.strip().split('\n'):
-                            if not path_line.strip():
-                                continue
-                            path_parts = path_line.split()
-                            if len(path_parts) >= 5:
-                                paths.append({
-                                    'device': path_parts[1],
-                                    'dm_state': path_parts[2],
-                                    'path_state': path_parts[3],
-                                    'host': path_parts[4] if len(path_parts) > 4 else ''
-                                })
-
-                                if path_parts[2] == 'active':
-                                    result['paths_active'] += 1
-                                elif path_parts[2] == 'failed':
-                                    result['paths_failed'] += 1
-                                result['paths_total'] += 1
-
-                    # Get size of the multipath device
-                    size_output = ssh_run(f'lsblk -b -n -o SIZE /dev/mapper/{dev_name} 2>/dev/null | head -1')
-                    size_bytes = 0
-                    if size_output and size_output.strip().isdigit():
-                        size_bytes = int(size_output.strip())
-
-                    devices.append({
-                        'name': dev_name,
-                        'wwid': wwid,
-                        'dm_device': dm_dev,
-                        'active_paths': nr_active,
-                        'total_paths': len(paths),
-                        'paths': paths,
-                        'size_bytes': size_bytes,
-                        'size_gb': round(size_bytes / (1024**3), 2) if size_bytes else 0,
-                        'status': 'healthy' if nr_active >= 2 else ('degraded' if nr_active == 1 else 'failed')
-                    })
-
-        result['devices'] = devices
-
+    state: ok (read), error (no login, sudo refused, an answer that is not whole) or
+    unknown (no answer within _MP_NODE_DEADLINE). Only ok says anything about installed,
+    running and the devices; the others carry an error and never read as healthy.
+    """
+    from gevent import Timeout
+    box = {}
+    deadline = _MP_NODE_DEADLINE
+    try:
+        with Timeout(deadline, False):
+            box['result'] = _mp_read_node(manager, node, box)
     except Exception as e:
         logging.error(f"Error getting multipath status for {node}: {e}")
-        result['error'] = safe_error(e, 'Failed to get multipath status')
+        box['result'] = _mp_blank('error', safe_error(e, 'Failed to get multipath status'))
     finally:
-        if ssh:
-            try:
-                ssh.close()
-            except:
-                pass
+        shell = box.get('shell')
+        if shell is not None:
+            shell.close()
+    return box.get('result') or _mp_blank('unknown', f'{node} did not answer within {deadline} s')
 
-    return result
+
+def _mp_luns(nodes):
+    """The maps of every node by WWID. A map name is a node's own (mpatha here can be a
+    different LUN than mpatha there); the WWID belongs to the LUN."""
+    luns = {}
+    for node, data in nodes.items():
+        for dev in data.get('devices') or []:
+            wwid = dev.get('wwid')
+            if not wwid:
+                continue
+            lun = luns.setdefault(wwid, {'wwid': wwid, 'by_id': dev.get('by_id'), 'nodes': {}, 'names': []})
+            lun['nodes'][node] = {k: dev.get(k) for k in ('name', 'status', 'active_paths', 'total_paths',
+                                                           'size_bytes')}
+            if dev.get('name') not in lun['names']:
+                lun['names'].append(dev.get('name'))
+    for lun in luns.values():
+        sizes = {v['size_bytes'] for v in lun['nodes'].values() if v.get('size_bytes')}
+        lun['size_bytes'] = max(sizes) if sizes else 0
+        lun['sizes_differ'] = len(sizes) > 1
+        lun['names_differ'] = len(lun['names']) > 1
+    return luns
+
+
+def _mp_name_conflicts(luns):
+    """Map names that stand for different LUNs on different nodes."""
+    wwids_of = {}
+    for wwid, lun in luns.items():
+        for name in lun['names']:
+            wwids_of.setdefault(name, set()).add(wwid)
+    return sorted(n for n, w in wwids_of.items() if n and len(w) > 1)
+
+
+def _mp_cluster_nodes(manager):
+    """(nodes, None) with every node PVE lists ({'node', 'status'}), or (None, response)
+    when the list cannot be read. An empty list is no list: a cluster has a node."""
+    host, port = manager.host, manager.api_port
+    resp = manager._create_session().get(f"https://{host}:{port}/api2/json/nodes", timeout=10)
+    what = 'the node list of the cluster'
+    if resp.status_code != 200:
+        # pve_read_failed maps a 401/403 of Proxmox VE away from our own session's status
+        refused = pve_read_failed(resp.status_code, str(getattr(resp, 'text', '') or ''), what)
+        return None, refused
+    listed = [n for n in (resp.json().get('data') or []) if isinstance(n, dict) and n.get('node')]
+    if not listed:
+        return None, pve_read_failed(0, 'Proxmox VE listed no nodes', what)
+    return listed, None
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/multipath', methods=['GET'])
@@ -270,18 +536,18 @@ def get_node_multipath_status(cluster_id, node):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
-    result = _get_node_multipath_data(manager, node)
-    
-    if 'error' in result and result['error']:
-        return jsonify(result), 200
-    return jsonify(result)
+
+    return jsonify(_get_node_multipath_data(manager, node))
 
 
 @bp.route('/api/clusters/<cluster_id>/datacenter/multipath/status', methods=['GET'])
 @require_auth(perms=['node.view'])
 def get_cluster_multipath_status(cluster_id):
     """Get multipath status for entire cluster"""
+    # MK Nov 2026 - the nodes are asked _MP_FANOUT at a time, each within its own deadline.
+    # A node offline in Proxmox VE, or one that does not answer in time, is in the answer
+    # as state unknown; one that answered with an error as state error. luns correlates
+    # the maps of all nodes by WWID.
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -291,75 +557,251 @@ def get_cluster_multipath_status(cluster_id):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+
     try:
-        host, port = manager.host, manager.api_port
-        
-        # Get all nodes
-        nodes_url = f"https://{host}:{port}/api2/json/nodes"
-        nodes_resp = manager._create_session().get(nodes_url, timeout=10)
-        
-        if nodes_resp.status_code != 200:
-            return jsonify({'error': 'Failed to get nodes'}), 500
-        
-        nodes = [n['node'] for n in nodes_resp.json().get('data', []) if n.get('status') == 'online']
-        
-        cluster_status = {
-            'nodes': {},
-            'summary': {
-                'total_nodes': len(nodes),
-                'nodes_with_multipath': 0,
-                'total_devices': 0,
-                'healthy_devices': 0,
-                'degraded_devices': 0,
-                'failed_devices': 0
-            }
+        listed, failed = _mp_cluster_nodes(manager)
+        if failed:
+            return failed
+        online = [n['node'] for n in listed if n.get('status') == 'online']
+
+        from pegaprox.utils.concurrent import run_per_node
+        got = run_per_node({n: (lambda nn: _get_node_multipath_data(manager, nn)) for n in online},
+                           max_concurrent=_MP_FANOUT, timeout=_MP_STATUS_DEADLINE,
+                           whole=True) if online else {}
+
+        summary = {
+            'total_nodes': len(listed),
+            'nodes_with_multipath': 0,
+            'nodes_unknown': 0,
+            'nodes_error': 0,
+            'nodes_managed_by_pve': 0,
+            'total_devices': 0,
+            'healthy_devices': 0,
+            'degraded_devices': 0,
+            'failed_devices': 0,
         }
-        
-        # MK: Feb 2026 - Call internal helper directly instead of Flask route
-        # Old code called the route function which returns Response/tuples that
-        # couldn't be parsed → always showed "not installed"
-        for node in nodes:
-            try:
-                node_data = _get_node_multipath_data(manager, node)
-                cluster_status['nodes'][node] = node_data
-                
-                if node_data.get('running'):
-                    cluster_status['summary']['nodes_with_multipath'] += 1
-                
-                for dev in node_data.get('devices', []):
-                    cluster_status['summary']['total_devices'] += 1
-                    status = dev.get('status', 'unknown')
-                    if status == 'healthy':
-                        cluster_status['summary']['healthy_devices'] += 1
-                    elif status == 'degraded':
-                        cluster_status['summary']['degraded_devices'] += 1
-                    elif status == 'failed':
-                        cluster_status['summary']['failed_devices'] += 1
-            except Exception as e:
-                cluster_status['nodes'][node] = {'error': safe_error(e, 'Failed to get node multipath data'), 'installed': False, 'running': False, 'devices': []}
-        
-        return jsonify(cluster_status)
-        
+        nodes = {}
+        for entry in listed:
+            node = entry['node']
+            if entry.get('status') != 'online':
+                data = _mp_blank('unknown', f'{node} is not online in Proxmox VE')
+            else:
+                data = got.get(node) or _mp_blank(
+                    'unknown', f'{node} was not read within {_MP_STATUS_DEADLINE} s')
+            nodes[node] = data
+            if data.get('state') == 'unknown':
+                summary['nodes_unknown'] += 1
+            elif data.get('state') != 'ok':
+                summary['nodes_error'] += 1
+            if data.get('running'):
+                summary['nodes_with_multipath'] += 1
+            if data.get('managed_by_pve'):
+                summary['nodes_managed_by_pve'] += 1
+            for dev in data.get('devices', []):
+                summary['total_devices'] += 1
+                status = dev.get('status', 'unknown')
+                if status == 'healthy':
+                    summary['healthy_devices'] += 1
+                elif status == 'degraded':
+                    summary['degraded_devices'] += 1
+                elif status == 'failed':
+                    summary['failed_devices'] += 1
+
+        luns = _mp_luns(nodes)
+        summary['luns'] = len(luns)
+        return jsonify({'nodes': nodes, 'summary': summary, 'luns': luns,
+                        'name_conflicts': _mp_name_conflicts(luns)})
+
     except Exception as e:
         logging.error(f"Error getting cluster multipath status: {e}")
         return jsonify({'error': safe_error(e, 'Failed to get cluster multipath status')}), 500
 
 
+# the script's own exits, every one of them before the rename
+_MP_WRITE_EARLY = range(70, 76)
+
+
+def _mp_write_script(digest, target=_MP_CONF):
+    """The node command that puts the configuration (on stdin) in place: written to a
+    temporary file next to the target and checked against its sha256, the old file copied
+    to <target>.bak.<timestamp>.<random>, then moved over the target in one rename. Any
+    failure before the rename (exit codes _MP_WRITE_EARLY) leaves the old file as it was
+    and no temporary file behind.
+
+    mktemp makes the backup file before the copy: with a name that was only tested for, a
+    second run in the same second could pick the same one and copy the first run's new
+    file over the backup of the original."""
+    q = shlex.quote(target)
+    tmp_pattern = shlex.quote(f"{os.path.dirname(target) or '.'}/.{os.path.basename(target)}.pegaprox.XXXXXX")
+    return f'''set -u
+tmp=$(mktemp {tmp_pattern}) || exit 70
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp" || exit 71
+printf '%s  %s\\n' {digest} "$tmp" | sha256sum -c --status - || {{ echo "the configuration arrived damaged" >&2; exit 72; }}
+chmod 0644 "$tmp" || exit 73
+if [ -e {q} ]; then
+  bak=$(mktemp {q}.bak."$(date +%Y%m%d%H%M%S)".XXXXXX) || {{ echo "could not back up {target}" >&2; exit 74; }}
+  cp -p -- {q} "$bak" || {{ rm -f -- "$bak"; echo "could not back up {target}" >&2; exit 74; }}
+  printf 'backup=%s\\n' "$bak"
+fi
+sync -- "$tmp" 2>/dev/null || sync
+mv -f -- "$tmp" {q} || exit 75
+trap - EXIT
+echo written
+'''
+
+
+def _mp_owner_known(state, node, steps, done='Nothing was changed'):
+    """Refuses a node whose probe cannot say whether Proxmox VE manages its multipath."""
+    if state['managed_by_pve'] is not None:
+        return
+    steps.append({'action': 'config', 'success': False,
+                  'output': '/etc/pve is not mounted: cannot tell whether Proxmox VE manages multipath'})
+    raise _MpNodeError('pve_state_unknown',
+                       f'Cannot tell whether Proxmox VE manages multipath on {node}: /etc/pve is not '
+                       f'mounted there. {done}; try again once the node is back in the cluster.')
+
+
+def _mp_setup_steps(shell, node, res, conf_text, skip_existing, allow_install):
+    steps = res['steps']
+    state, _sections = _mp_probe(shell, node)
+    # before apt too: a node that cannot say who runs its multipath gets no package either
+    _mp_owner_known(state, node, steps)
+
+    if state['package_installed']:
+        steps.append({'action': 'install', 'success': True, 'output': 'Already installed'})
+    elif not allow_install:
+        # MK Nov 2026 - nodes kept by config management must not grow packages nobody
+        # agreed to: without allow_package_install the node is refused and apt never runs
+        steps.append({'action': 'install', 'success': False,
+                      'output': f"{_MP_PACKAGE} is not installed ({state['package_state'] or 'no package'})"})
+        raise _MpNodeError('package_missing',
+                           f'{_MP_PACKAGE} is not installed on {node}, and installing packages was not '
+                           f'allowed. Allow it in the Easy Setup, or install it on the node yourself '
+                           f'(apt-get install {_MP_PACKAGE}).')
+    else:
+        rc, out, err = shell.run(_MP_INSTALL, timeout=_MP_APT_TIMEOUT)
+        step = {'action': 'install', 'success': False, 'output': (out or err or '')[-500:]}
+        steps.append(step)
+        if rc == 124:
+            raise _mp_failure(node, rc, err, f'apt-get install {_MP_PACKAGE}')
+        if rc != 0:
+            # apt's own words, not _mp_failure's guess: its output may well name sudo
+            tail = ' '.join(str(out or err or '').split())[-300:]
+            raise _MpNodeError('install_failed', f'apt-get install {_MP_PACKAGE} failed on {node} '
+                                                 f'(exit code {rc}): {tail or "no output"}')
+        state, _sections = _mp_probe(shell, node)
+        if not state['package_installed']:
+            raise _MpNodeError('install_failed', f'{_MP_PACKAGE} is still not installed on {node} after apt-get')
+        step['success'] = True
+        # the answer after apt is the one the rest goes by, so it has to say it as well
+        _mp_owner_known(state, node, steps, done=f'Only {_MP_PACKAGE} was installed, nothing written')
+
+    if state['managed_by_pve']:
+        # pvestatd writes conf.d with a WWID allow-list; our blacklist_exceptions would
+        # open it to every device again. The service is Proxmox VE's to run there, too.
+        res.update(managed_by_pve=True, skipped_config=True, hint=_MP_PVE_HINT)
+        steps.append({'action': 'config', 'success': True,
+                      'output': f'Managed by Proxmox VE, {_MP_CONF} left as it is'})
+        steps.append({'action': 'service', 'success': state['running'], 'status': state['service_state'],
+                      'output': 'left to Proxmox VE'})
+        if not state['running']:
+            res['error'] = f'multipathd is not running on {node}; Proxmox VE manages multipath there'
+        res['success'] = state['running']
+        return
+
+    existing = ([_MP_CONF] if state['config_exists'] else []) + \
+        [f'/etc/multipath/conf.d/{n}' for n in state['conf_d']]
+    if existing and skip_existing:
+        res['skipped_config'] = True
+        more = f' and {len(existing) - 3} more' if len(existing) > 3 else ''
+        steps.append({'action': 'config', 'success': True,
+                      'output': f"Existing config preserved: {', '.join(existing[:3])}{more}"})
+    else:
+        digest = hashlib.sha256(conf_text.encode()).hexdigest()
+        rc, out, err = shell.run(_mp_write_script(digest), data=conf_text, timeout=60)
+        lines = str(out or '').strip().splitlines()
+        written = rc == 0 and lines[-1:] == ['written']
+        backup = next((ln[len('backup='):] for ln in lines if ln.startswith('backup=')), None)
+        steps.append({'action': 'config', 'success': written, 'backup': backup,
+                      'output': 'Config written' if written else (str(err or '').strip() or f'exit code {rc}')[:200]})
+        if not written:
+            failure = _mp_failure(node, rc, err, f'writing {_MP_CONF}')
+            if rc in _MP_WRITE_EARLY:
+                raise _MpNodeError(failure.code, f'{failure} The old file is unchanged.')
+            # past the deadline (124), with the login gone (255) or on any other exit the
+            # rename may have run on the node all the same
+            kept = ''
+            if state['config_exists']:
+                kept = (f" The old one is then kept next to it as "
+                        f"{backup or _MP_CONF + '.bak.<YYYYMMDDhhmmss>.<6 random characters>'}.")
+            raise _MpNodeError(failure.code, f'{failure} {_MP_CONF} may have been replaced all the same: '
+                                             f'check it on {node}.{kept}')
+
+    rc, out, err = shell.run(_MP_SERVICE, timeout=60)
+    last = (str(out or '').strip().splitlines() or [''])[-1].strip()
+    # "inactive" holds "active" too
+    service_ok = rc == 0 and last == 'active'
+    steps.append({'action': 'service', 'success': service_ok, 'status': str(out or '').strip()})
+    if not service_ok:
+        res['error'] = str(_mp_failure(node, rc, err or out, 'starting multipathd'))
+
+    rc, out, _err = shell.run(_MP_SCAN, timeout=60)
+    steps.append({'action': 'scan', 'success': rc == 0, 'devices': str(out or '')[:1000]})
+
+    res['success'] = all(s.get('success', False) for s in steps
+                         if s['action'] in ('install', 'config', 'service'))
+
+
+def _mp_setup_node(manager, node, conf_text, skip_existing, allow_install):
+    res = {'node': node, 'steps': [], 'success': False, 'skipped_config': False, 'managed_by_pve': False}
+    try:
+        shell = _mp_shell(manager, node)
+    except Exception as e:
+        res.update(error=_mp_login_error(node, e), code='unreachable')
+        return res
+    try:
+        _mp_setup_steps(shell, node, res, conf_text, skip_existing, allow_install)
+    except _MpNodeError as e:
+        res.update(success=False, error=str(e), code=e.code)
+    except Exception as e:
+        res.update(success=False, error=safe_error(e, 'Multipath setup failed on node'))
+    finally:
+        shell.close()
+    return res
+
+
+# MK Nov 2026 - one Easy Setup per cluster at a time: two side by side ran apt-get, wrote
+# multipath.conf and restarted multipathd on the same nodes at once
+_MP_SETUPS = nodejobs.Board('multipath')
+
+
+def _mp_setup_busy(scope, key):
+    return 'A multipath Easy Setup runs on this cluster already: wait until it is done, then try again'
+
+
 @bp.route('/api/clusters/<cluster_id>/datacenter/multipath/setup', methods=['POST'])
-@require_auth(perms=['storage.config'])
+@require_auth(perms=['storage.config', 'cluster.admin'])
 def setup_multipath(cluster_id):
     """Easy Setup: Install and configure multipath on all nodes
 
-    This will:
-    1. Install multipath-tools package
-    2. Generate optimized multipath.conf (unless skipExistingConfig and config exists)
+    This will, per node and as root (sudo -n for a cluster SSH user that is not root):
+    1. Install multipath-tools when it is missing, only with allow_package_install true;
+       without it such a node is refused and apt-get never runs
+    2. Write an optimized multipath.conf: never where Proxmox VE manages multipath, kept
+       with skipExistingConfig when /etc/multipath.conf or a file in /etc/multipath/conf.d
+       exists, else the old file is backed up next to it and the new one moved into place
     3. Enable and start multipathd service
     4. Scan for devices
+    A step that fails ends that node; the other nodes go on.
 
     Once multipathd is running, ALL new iSCSI/FC connections will automatically
     use multipath if multiple paths are available!
     """
+    # MK Nov 2026 - cluster.admin on top of storage.config: this installs a package and
+    # rewrites a file in /etc on every node it is pointed at, which is host administration.
+    # No password prompt: joining and removing nodes under cluster.admin ask for none, and
+    # an SSO account or an API token has no local password to give.
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -370,7 +812,11 @@ def setup_multipath(cluster_id):
     if error:
         return error
 
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'The request body must be a JSON object'}), 400
     # MK Sep 2026 - one multipath.conf push per entry, and duplicates were pushed twice.
     # Nothing bounded the array, so the request decided how much work the cluster did.
     target_nodes, _lerr = bounded_list(data.get('nodes'), max_items=256, max_length=253,
@@ -379,24 +825,36 @@ def setup_multipath(cluster_id):
         return jsonify({'error': _lerr}), 400
     vendor = data.get('vendor', 'default')  # default, netapp, emc, hpe, pure, dell
     policy = data.get('policy', 'service-time')  # round-robin, service-time, queue-length
-    # NS Aug 2026 (Aikido pentest) — policy is interpolated raw into `path_selector "{policy} 0"`
+    # NS Aug 2026 (Aikido pentest) - policy is interpolated raw into `path_selector "{policy} 0"`
     # in the multipath.conf pushed to every node; a `"`-breakout would inject arbitrary stanzas.
-    # Allowlist the three real path selectors (vendor is already allowlisted via vendor_configs).
-    if policy not in ('round-robin', 'service-time', 'queue-length'):
+    # Allowlist the three real path selectors.
+    if policy not in _MP_POLICIES:
         return jsonify({'error': 'Invalid multipath policy'}), 400
+    # MK Nov 2026 - the vendor goes into the header line of the file as well, so a newline in
+    # it started a stanza of its own there
+    if vendor not in _MP_VENDORS:
+        return jsonify({'error': 'Invalid storage vendor'}), 400
+    allow_install = data.get('allow_package_install', False)
+    if not isinstance(allow_install, bool):
+        return jsonify({'error': 'allow_package_install must be true or false'}), 400
     skip_existing_config = data.get('skipExistingConfig', False)  # Don't overwrite existing config
 
+    user = getattr(request, 'session', {}).get('user', 'system')
+    job = nodejobs.Job(_MP_SETUPS, 'setup', user, get_client_ip())
     try:
-        host, port = manager.host, manager.api_port
-
-        # Get nodes if not specified
+        _MP_SETUPS.register(job, [('cluster', cluster_id)], _mp_setup_busy)
+    except nodejobs.Busy as e:
+        return jsonify({'error': str(e)}), 409
+    try:
         if not target_nodes:
-            nodes_url = f"https://{host}:{port}/api2/json/nodes"
-            nodes_resp = manager._create_session().get(nodes_url, timeout=10)
-            if nodes_resp.status_code == 200:
-                target_nodes = [n['node'] for n in nodes_resp.json().get('data', []) if n.get('status') == 'online']
+            listed, failed = _mp_cluster_nodes(manager)
+            if failed:
+                return failed
+            target_nodes = [n['node'] for n in listed if n.get('status') == 'online']
+            if not target_nodes:
+                return jsonify({'error': 'No node of this cluster is online'}), 409
         else:
-            # NS Aug 2026 (Aikido pentest) — validate caller-supplied nodes against real cluster
+            # NS Aug 2026 (Aikido pentest) - validate caller-supplied nodes against real cluster
             # membership; a non-member name falls through `_get_node_ip() or node` to the raw
             # string below and would leak the cluster SSH password to an attacker host (TOFU).
             _members = set(_list_cluster_node_names(manager))
@@ -406,138 +864,45 @@ def setup_multipath(cluster_id):
 
         # Generate multipath.conf based on vendor
         multipath_conf = generate_multipath_conf(vendor, policy)
-
-        results = []
-
-        for node in target_nodes:
-            node_result = {'node': node, 'steps': [], 'success': True, 'skipped_config': False}
-            ssh = None
-
-            # Resolve node IP
-            node_ip = manager.member_node_ip(node)
-            if not node_ip:
-                node_result['success'] = False
-                node_result['error'] = f'Unknown or unreachable node {node!r}'
-                results.append(node_result)
-                continue
-
-            try:
-                # Connect via paramiko (handles SSH key + password auth correctly)
-                ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0)
-                if not ssh:
-                    node_result['success'] = False
-                    node_result['error'] = f'SSH connection failed to {node} ({node_ip}). Check credentials.'
-                    results.append(node_result)
-                    continue
-
-                def _exec(cmd, timeout=30):
-                    """Run command, return (rc, stdout, stderr)"""
-                    stdin, stdout, stderr = ssh.exec_command(cmd, timeout=timeout)
-                    out = _read_capped(stdout)
-                    err = _read_capped(stderr)
-                    rc = stdout.channel.recv_exit_status()
-                    return rc, out, err
-
-                # Step 1: Check if already installed
-                rc, out, _ = _exec('dpkg -l | grep -q multipath-tools && echo installed || echo not_installed')
-                already_installed = 'installed' in out and 'not_installed' not in out
-
-                # Step 2: Install multipath-tools (if not installed)
-                if not already_installed:
-                    rc, out, err = _exec('DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y multipath-tools 2>&1', timeout=120)
-                    node_result['steps'].append({
-                        'action': 'install',
-                        'success': rc == 0,
-                        'output': (out or err)[-500:]
-                    })
-                else:
-                    node_result['steps'].append({
-                        'action': 'install',
-                        'success': True,
-                        'output': 'Already installed'
-                    })
-
-                # Step 3: Check if config exists
-                rc, out, _ = _exec('test -f /etc/multipath.conf && cat /etc/multipath.conf | head -5 || echo NO_CONFIG')
-                config_exists = 'NO_CONFIG' not in out
-
-                # Step 4: Handle config
-                if config_exists and skip_existing_config:
-                    node_result['skipped_config'] = True
-                    node_result['steps'].append({
-                        'action': 'config',
-                        'success': True,
-                        'output': 'Existing config preserved'
-                    })
-                else:
-                    if config_exists:
-                        _exec('cp /etc/multipath.conf /etc/multipath.conf.bak.$(date +%Y%m%d%H%M%S)')
-
-                    # Write new multipath.conf via base64 for safe transfer
-                    # NS Apr 2026 — base64 output is [A-Za-z0-9+/=] only, so injection-safe.
-                    # Wrap in shlex.quote() anyway for consistency with the iSCSI fix and
-                    # so a future grep "_exec(f'" doesn't surface unwrapped sites.
-                    conf_b64 = base64.b64encode(multipath_conf.encode()).decode()
-                    rc, out, err = _exec(f'echo {shlex.quote(conf_b64)} | base64 -d > /etc/multipath.conf')
-                    node_result['steps'].append({
-                        'action': 'config',
-                        'success': rc == 0,
-                        'output': 'Config written' if rc == 0 else err[:200]
-                    })
-
-                # Step 5: Enable and restart multipathd
-                rc, out, err = _exec('systemctl enable multipathd && systemctl restart multipathd && sleep 2 && systemctl is-active multipathd')
-                node_result['steps'].append({
-                    'action': 'service',
-                    'success': 'active' in out,
-                    'status': out.strip()
-                })
-
-                # Step 6: Scan for devices
-                rc, out, _ = _exec('multipathd reconfigure && sleep 1 && multipath -ll 2>/dev/null | head -20 || echo "No multipath devices found"')
-                node_result['steps'].append({
-                    'action': 'scan',
-                    'success': rc == 0,
-                    'devices': out[:1000]
-                })
-
-                # Check if critical steps succeeded (install and service)
-                critical_steps = [s for s in node_result['steps'] if s['action'] in ['install', 'service']]
-                node_result['success'] = all(s.get('success', False) for s in critical_steps)
-
-            except Exception as e:
-                node_result['success'] = False
-                node_result['error'] = safe_error(e, 'Multipath setup failed on node')
-            finally:
-                if ssh:
-                    try:
-                        ssh.close()
-                    except:
-                        pass
-
-            results.append(node_result)
+        results = [_mp_setup_node(manager, node, multipath_conf, skip_existing_config, allow_install)
+                   for node in target_nodes]
 
         # Audit log
-        user = getattr(request, 'session', {}).get('user', 'system')
         success_count = sum(1 for r in results if r['success'])
         skipped_count = sum(1 for r in results if r.get('skipped_config'))
-        log_audit(user, 'multipath.setup', f"Multipath Easy Setup on {success_count}/{len(results)} nodes (vendor={vendor}, policy={policy}, configs_skipped={skipped_count})", cluster=manager.config.name)
+        pve_count = sum(1 for r in results if r.get('managed_by_pve'))
+        log_audit(user, 'multipath.setup',
+                  f"Multipath Easy Setup on {success_count}/{len(results)} nodes (vendor={vendor}, "
+                  f"policy={policy}, configs_skipped={skipped_count}, managed_by_pve={pve_count}, "
+                  f"package_install={'allowed' if allow_install else 'not allowed'})",
+                  cluster=manager.config.name)
 
+        all_ok = bool(results) and success_count == len(results)
         return jsonify({
-            'success': all(r['success'] for r in results),
+            'success': all_ok,
             'results': results,
             'config_used': multipath_conf if not skip_existing_config else None,
-            'message': 'Multipath is now active. All new iSCSI/FC LUNs will automatically use redundant paths!'
+            'message': ('Multipath is now active. All new iSCSI/FC LUNs will automatically use redundant paths!'
+                        if all_ok else f'Multipath setup failed on {len(results) - success_count} of '
+                                       f'{len(results)} nodes'),
         })
 
     except Exception as e:
         logging.error(f"Error in multipath setup: {e}")
         return jsonify({'error': safe_error(e, 'Multipath setup failed')}), 500
+    finally:
+        # however the request ends, a gevent Timeout included: the claim goes with it
+        with _MP_SETUPS.lock:
+            job.state, job.finished = 'done', time.time()
+        _MP_SETUPS.release(job)
 
 
 def generate_multipath_conf(vendor: str, policy: str) -> str:
     """Generate optimized multipath.conf for different storage vendors"""
-    
+    # both go into the file as they are; the route refuses others, this refuses them again
+    if vendor not in _MP_VENDORS or policy not in _MP_POLICIES:
+        raise ValueError('unknown multipath vendor or policy')
+
     # Common defaults section
     defaults = f'''defaults {{
     user_friendly_names yes
@@ -689,6 +1054,10 @@ devices {
 @require_auth(perms=['storage.config'])
 def reconfigure_multipath(cluster_id, node):
     """Reconfigure multipath on a specific node (rescan devices)"""
+    # MK Nov 2026 - multipathd reconfigure re-reads the configuration that is on the node
+    # and builds the maps from it. Nothing is installed and no file is written, which is
+    # why storage.config stays enough here, unlike the Easy Setup. As root, through sudo -n
+    # for a cluster SSH user that is not root.
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     _cerr = require_unconfined(cluster_id)
@@ -698,47 +1067,34 @@ def reconfigure_multipath(cluster_id, node):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
-    ssh = None
+
+    # NS Aug 2026 (Aikido pentest) - reject non-member nodes before SSH: `_get_node_ip(node)
+    # or node` otherwise falls back to the raw URL segment and would leak the cluster SSH
+    # password to an attacker host on TOFU first-connect.
+    if node not in set(_list_cluster_node_names(manager)):
+        return jsonify({'error': f'Unknown cluster node: {node}'}), 400
     try:
-        # NS Aug 2026 (Aikido pentest) — reject non-member nodes before SSH: `_get_node_ip(node)
-        # or node` otherwise falls back to the raw URL segment and would leak the cluster SSH
-        # password to an attacker host on TOFU first-connect.
-        if node not in set(_list_cluster_node_names(manager)):
-            return jsonify({'error': f'Unknown cluster node: {node}'}), 400
-        # Resolve node IP
-        node_ip = manager.member_node_ip(node)
-        if not node_ip:
-            return jsonify({'error': f'Unknown or unreachable node {node!r}'}), 400
+        shell = _mp_shell(manager, node)
+    except Exception as e:
+        return jsonify({'error': _mp_login_error(node, e)}), 500
 
-        # Connect via paramiko
-        ssh = manager._ssh_connect(node_ip, retries=2, retry_delay=1.0)
-        if not ssh:
-            return jsonify({'error': f'SSH connection failed to {node} ({node_ip}). Check credentials.'}), 500
-
-        # Reconfigure multipath
-        stdin, stdout, stderr = ssh.exec_command('multipathd reconfigure && sleep 2 && multipath -ll', timeout=60)
-        out = _read_capped(stdout)
-        err = _read_capped(stderr)
-        rc = stdout.channel.recv_exit_status()
-
-        user = getattr(request, 'session', {}).get('user', 'system')
-        log_audit(user, 'multipath.reconfigure', f"Reconfigured multipath on {node}", cluster=manager.config.name)
-
-        return jsonify({
-            'success': rc == 0,
-            'output': out,
-            'error': err if rc != 0 else None
-        })
-
+    try:
+        rc, out, err = shell.run('multipathd reconfigure && sleep 2 && multipath -ll', timeout=60)
     except Exception as e:
         return jsonify({'error': safe_error(e, 'Failed to reconfigure multipath')}), 500
     finally:
-        if ssh:
-            try:
-                ssh.close()
-            except:
-                pass
+        shell.close()
+
+    user = getattr(request, 'session', {}).get('user', 'system')
+    log_audit(user, 'multipath.reconfigure', f"Reconfigured multipath on {node}", cluster=manager.config.name)
+
+    body = {'success': rc == 0, 'output': out, 'error': None}
+    if rc != 0:
+        failure = _mp_failure(node, rc, err, 'multipathd reconfigure')
+        # the node's own words, as before; a refused sudo or a timeout in ours
+        body.update(error=str(failure) if failure.code in ('sudo_refused', 'timeout') else err,
+                    code=failure.code)
+    return jsonify(body)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/iscsi/discover', methods=['POST'])
@@ -796,8 +1152,8 @@ def discover_iscsi_targets(cluster_id, node):
 #   2. shlex.quote() wraps every interpolated value as defense-in-depth in case
 #      validation has a hole (e.g. unicode normalization tricks).
 #
-# Same pattern applied to the multipath conf-write at line ~339 (was base64-only,
-# but adding shlex.quote() keeps the code base consistent and audit-grep-friendly).
+# The multipath conf-write needs neither: the file goes to the node on stdin
+# (_mp_write_script), only its sha256 is in the command.
 _IQN_RE = re.compile(r'^(iqn\.\d{4}-\d{2}\.[a-z0-9.\-]+(?::[\x21-\x7e]{1,200})?|eui\.[0-9a-fA-F]{16}|naa\.[0-9a-fA-F]{16,32})$')
 _PORTAL_RE = re.compile(r'^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.\-]{1,253})(?::\d{1,5})?$')
 _CHAP_USER_RE = re.compile(r'^[a-zA-Z0-9._\-]{1,256}$')
