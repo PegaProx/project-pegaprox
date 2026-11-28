@@ -157,6 +157,24 @@ def read_capped(fh, limit=None, cut=None):
     return out
 
 
+_UID_RE = re.compile(r'^[0-9]{1,10}\Z')
+
+
+def login_uid(out):
+    """The uid in what `id -u` printed over SSH, as its digits, or None when there is none.
+
+    Debian's bash reads ~/.bashrc for a command sshd runs, so a banner printed there comes
+    first: the uid is the last non-empty line, and only digits are one. An answer that
+    read_capped cut short ends in its marker, never in a uid.
+    """
+    if isinstance(out, bytes):
+        out = out.decode('utf-8', errors='replace')
+    lines = [ln.strip() for ln in str(out or '').splitlines() if ln.strip()]
+    if lines and _UID_RE.match(lines[-1]):
+        return lines[-1]
+    return None
+
+
 def is_ipv6_literal(h):
     """A plain IPv6 address. A zone is allowed only as an interface name
     (fe80::1%eth0): ipaddress takes any text after the '%', '$(id)' too."""

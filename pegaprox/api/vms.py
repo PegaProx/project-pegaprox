@@ -79,7 +79,7 @@ bp = Blueprint('vms', __name__)
 # inspection middleboxes (TLS DPI, Falcon-style EDR scoring) to finish their work.
 VNC_PVE_CONNECT_TIMEOUT = int(os.environ.get('PEGAPROX_VNC_CONNECT_TIMEOUT', '15'))
 
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.utils.vnc_polling import clear_tls_errors_before_io, write_with_deadline
 
 
@@ -4449,9 +4449,9 @@ def node_action_api(cluster_id, node_name, action):
             return jsonify({'error': 'SSH connection failed.'}), 500
         
         try:
-            # Check if we're already root (common on Proxmox)
+            # Check if we're already root (common on Proxmox), past a banner of ~/.bashrc
             stdin, stdout, stderr = ssh.exec_command('id -u')
-            uid = _read_capped(stdout).strip()
+            uid = login_uid(_read_capped(stdout))
             is_root = (uid == '0')
             
             # Always use PTY for reliable execution. The channel of a transport is no

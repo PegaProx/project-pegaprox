@@ -54,7 +54,7 @@ from pegaprox.core import nodejobs
 from pegaprox.core.nodejobs import (  # noqa: F401
     DIGEST_RE, FANOUT, JOB_ID_RE, KEEP_FINISHED, KEEP_SECONDS, LOG_MAX, NODE_ERR_MAX, NODE_OUT_MAX,
     NODE_TIMEOUT, Busy, NodeError, NodeShell, exec_bounded as _exec_bounded, short as _short)
-from pegaprox.utils.ssh import bare_host
+from pegaprox.utils.ssh import bare_host, login_uid
 
 log = logging.getLogger(__name__)
 
@@ -444,8 +444,9 @@ class SshTransport:
         return _exec_bounded(client, cmd, data, timeout, limit)
 
     def _prefix(self, client):
-        rc, out, _e = self._exec(client, 'id -u', timeout=15, limit=64)
-        return '' if rc == 0 and out.strip() == '0' else 'sudo -n '
+        # room for a banner of the login's ~/.bashrc in front of the uid
+        rc, out, _e = self._exec(client, 'id -u', timeout=15, limit=nodejobs.UID_OUT_MAX)
+        return '' if rc == 0 and login_uid(out) == '0' else 'sudo -n '
 
     def _call_on(self, client, prefix, op, name=None, data=None):
         body = _request(op, name, data)

@@ -33,7 +33,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from pegaprox.utils.ssh import read_capped
+from pegaprox.utils.ssh import login_uid, read_capped
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +41,9 @@ FANOUT = 8                         # logins and commands at the same time, per c
 NODE_TIMEOUT = 60
 NODE_OUT_MAX = 256 * 1024
 NODE_ERR_MAX = 16 * 1024
+# what `id -u` of a login may print, a banner of its ~/.bashrc in front: one cut short
+# ends in read_capped's marker, never in the uid
+UID_OUT_MAX = 16 * 1024
 BUDGET_MAX = 1800                  # one fan-out, however many nodes
 KEEP_SECONDS = 6 * 3600
 KEEP_FINISHED = 50
@@ -48,7 +51,6 @@ LOG_MAX = 3000
 MESSAGE_MAX = 500
 JOB_ID_RE = re.compile(r'^[0-9a-f]{16}\Z')
 DIGEST_RE = re.compile(r'^[0-9a-f]{64}\Z')
-_UID_RE = re.compile(r'^[0-9]{1,10}\Z')
 
 
 class NodeError(Exception):
@@ -216,7 +218,7 @@ class NodeShell:
         # whether commands go through sudo -n hangs on this answer: one that cannot be
         # read is no reason to guess either way
         try:
-            rc, out, _e = self._exec('id -u', None, 15, 64)
+            rc, out, _e = self._exec('id -u', None, 15, UID_OUT_MAX)
         except Exception as e:
             self.close()
             why = 'no answer within 15 s' if isinstance(e, socket.timeout) else type(e).__name__
@@ -226,8 +228,9 @@ class NodeShell:
             # so the login would stay open behind the caller's back
             self.close()
             raise
-        uid = out.strip()
-        if rc != 0 or not _UID_RE.match(uid):
+        # a banner of ~/.bashrc may come first: login_uid reads past it
+        uid = login_uid(out)
+        if rc != 0 or uid is None:
             self.close()
             raise NodeError(f'node {node}: which user the SSH login is cannot be told (id -u)')
         self._prefix = '' if int(uid) == 0 else 'sudo -n '

@@ -21,7 +21,7 @@ from pegaprox.core.db import get_db
 
 from pegaprox.utils.auth import require_auth, load_users, verify_password
 from pegaprox.utils.audit import log_audit
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.api.helpers import (check_cluster_access, safe_error, scope_vm_rows, caller_is_scoped, require_unconfined,
                                   bounded_limit, upstream_failure, UPSTREAM_AUTH_STATUSES, parse_pve_error,
                                   require_guest_node, caller_guest_nodes)
@@ -1556,7 +1556,7 @@ def _ssh_sudo_prefix(ssh):
         return cached
     try:
         stdin, stdout, _ = ssh.exec_command('id -u', timeout=10)
-        uid = _read_capped(stdout).strip()
+        uid = login_uid(_read_capped(stdout))
         prefix = '' if uid == '0' else 'sudo -n '
     except Exception:
         prefix = ''

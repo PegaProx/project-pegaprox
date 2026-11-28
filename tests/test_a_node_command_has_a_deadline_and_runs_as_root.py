@@ -116,8 +116,25 @@ def test_a_root_login_runs_the_script_itself_and_any_other_login_through_sudo_n(
     assert shlex.split(client.cmds[1]) == lead + [script]
 
 
+# what ~/.bashrc of a Debian login may print before every command sshd runs; longer than
+# the 64 bytes NodeShell kept of the answer
+BANNER = ('Welcome to pve1, a node of the storage cluster.\n'
+          'Unauthorised access is prohibited and will be logged.\n\n')
+
+
+@pytest.mark.parametrize('uid,lead', [('0', ['bash', '-c']), ('1000', ['sudo', '-n', 'bash', '-c'])])
+def test_a_banner_of_the_login_script_before_the_uid_still_tells_who_the_login_is(uid, lead):
+    client = _Client(uid=(0, f'{BANNER}{uid}\n', ''))
+    shell = nodejobs.NodeShell(_Mgr(client), 'pve1')
+    assert shell.run('true') == (0, 'ok\n', '')
+    assert shlex.split(client.cmds[1]) == lead + ['true']
+    assert not client.closed
+
+
 @pytest.mark.parametrize('answer', [
-    (0, 'Welcome to pve1\n0\n', ''),     # a login script that talks: the uid is not the answer
+    (0, BANNER, ''),                         # a banner and no uid after it
+    (0, f'{BANNER}0\nlogged out\n', ''),     # the last line is what counts, and it is no uid
+    (0, f"{'#' * nodejobs.UID_OUT_MAX}\n0\n", ''),   # too long to keep: the uid is cut off
     (1, '', 'id: command not found'),
     (0, '', ''),
     (0, 'root\n', ''),

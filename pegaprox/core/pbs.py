@@ -20,7 +20,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from pegaprox.core.db import get_db
 from pegaprox.globals import pbs_managers
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 from pegaprox.utils.sanitization import valid_pbs_upid
 
 def _validate_pbs_host(host: str) -> bool:
@@ -538,9 +538,9 @@ class PBSManager:
                 raise Exception(err or 'SSH connection failed')
             task.add_output("SSH connection established")
 
-            # are we root?
+            # are we root? (a banner of ~/.bashrc may come before the uid)
             stdin, stdout, _ = ssh.exec_command('id -u')
-            uid = _read_capped(stdout).strip()
+            uid = login_uid(_read_capped(stdout))
             sudo = '' if uid == '0' else 'sudo '
 
             # apt update

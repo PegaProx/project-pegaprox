@@ -332,7 +332,7 @@ from pegaprox.core import node_creds
 from pegaprox.core import node_history
 from pegaprox.core.ha_transport import node_cmd
 from pegaprox.core.preflight import cdrom_images
-from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.ssh import read_capped as _read_capped, login_uid
 
 # Lazy paramiko import
 def get_paramiko():
@@ -14292,7 +14292,8 @@ echo "AGENT_INSTALLED_OK"
                 return None
             
             _ssh_track_connection('normal', +1)
-            
+            ssh = None
+
             try:
                 if attempt > 1:
                     self.logger.info(f"SSH retry {attempt}/{retries} to {host}...")
@@ -14392,7 +14393,18 @@ echo "AGENT_INSTALLED_OK"
                     _hk = isinstance(e, paramiko.ssh_exception.BadHostKeyException) or 'host key' in str(e).lower()
                     failure.update(kind='host_key' if _hk else 'error', detail=str(e)[:300] or type(e).__name__)
                 return None
-                
+
+            except BaseException:
+                # MK Nov 2026 - a gevent Timeout of the caller is no Exception and can end this
+                # in the middle of the login or right after it: nobody else holds the client,
+                # so it would stay logged in on the node behind the caller's back
+                if ssh is not None:
+                    try:
+                        ssh.close()
+                    except Exception:
+                        pass
+                raise
+
             finally:
                 # Always release semaphore after attempt (success or failure)
                 _ssh_track_connection('normal', -1)
@@ -14555,15 +14567,16 @@ echo "AGENT_INSTALLED_OK"
             
             task.add_output("SSH connection established / SSH Verbindung hergestellt")
             
-            # Check if we're root (common on Proxmox) - if so, no sudo needed
+            # Check if we're root (common on Proxmox) - if so, no sudo needed. A banner of
+            # ~/.bashrc may come before the uid, and a stock node has no sudo to fall back on
             stdin, stdout, stderr = ssh.exec_command('id -u')
-            uid = _read_capped(stdout).strip()
+            uid = login_uid(_read_capped(stdout))
             sudo_prefix = '' if uid == '0' else 'sudo '
             
             if uid == '0':
                 task.add_output("Running as root - no sudo needed")
             else:
-                task.add_output(f"Running as uid {uid} - using sudo")
+                task.add_output(f"Running as uid {uid or 'unknown'} - using sudo")
             
             # Phase 1: apt update
             task.phase = 'apt_update'
@@ -14638,7 +14651,7 @@ echo "AGENT_INSTALLED_OK"
                     try:
                         # Check if root
                         stdin, stdout, stderr = ssh.exec_command('id -u')
-                        uid = _read_capped(stdout).strip()
+                        uid = login_uid(_read_capped(stdout))
                         is_root = (uid == '0')
 
                         # Check if related node requires a reboot
