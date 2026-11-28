@@ -37,21 +37,24 @@ what is kept here (alert_view).
 import base64
 import binascii
 import hashlib
-import hmac
 import json
 import logging
-import math
 import os
 import re
 import shlex
 import socket
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from pegaprox.utils.ssh import bare_host, read_capped
+from pegaprox.core import nodejobs
+# the commands on the nodes and the jobs are core/nodejobs.py's; these names stay for
+# everything that knows them from here
+from pegaprox.core.nodejobs import (  # noqa: F401
+    DIGEST_RE, FANOUT, JOB_ID_RE, KEEP_FINISHED, KEEP_SECONDS, LOG_MAX, NODE_ERR_MAX, NODE_OUT_MAX,
+    NODE_TIMEOUT, Busy, NodeError, NodeShell, exec_bounded as _exec_bounded, short as _short)
+from pegaprox.utils.ssh import bare_host
 
 log = logging.getLogger(__name__)
 
@@ -77,7 +80,6 @@ FW_SOURCES_MAX = 64
 # the helper's refusals of an allow that come before it changed any rule; after any other
 # failure some of the rules may be in (ufw took the first address, then refused one)
 FW_REFUSED_BEFORE = ('bad_request', 'busy', 'not_supported', 'state_untrusted', 'state_full', 'firewall_unmanaged')
-DIGEST_RE = re.compile(r'^[0-9a-f]{64}\Z')
 PLAN_CHANGED = 'The plan changed since you agreed: check again'
 # warnings the digest leaves out: unverified_host has its own option, firewall_manual is
 # about a firewall PegaProx does not change (the port check blocks without it), and
@@ -95,16 +97,9 @@ SERVE_MAX = 300                    # older than this a read says nothing about n
 REFRESH_EVERY = 60                 # what the alert loop keeps fresh in the background
 FAIL_STREAK = 2                    # failed reads in a row before a host counts as down
 
-FANOUT = 8
-NODE_TIMEOUT = 60
 APT_TIMEOUT = 900
 PVECM_TIMEOUT = 300
-NODE_OUT_MAX = 256 * 1024
-NODE_ERR_MAX = 16 * 1024
 BULK_MAX = 200
-KEEP_SECONDS = 6 * 3600
-KEEP_FINISHED = 50
-LOG_MAX = 3000
 
 # PVE's own rule for a cluster name (a DNS label, at most 15): it ends up in a certificate
 # CN, a file name on the QNetd and the helper's --name
@@ -113,7 +108,6 @@ HOST_NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}\Z')
 DISPLAY_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\Z')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 SSH_USER_RE = re.compile(r'^[a-z_][a-z0-9_.-]{0,31}\Z')
-JOB_ID_RE = re.compile(r'^[0-9a-f]{16}\Z')
 _B64_RE = re.compile(r'^[A-Za-z0-9+/]+={0,2}\Z')
 _PROTOCOL_LINE = re.compile(rb'^PROTOCOL\s*=\s*([0-9]{1,4})\s*(?:#.*)?$', re.M)
 
@@ -127,10 +121,6 @@ class HelperError(Exception):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code if isinstance(code, str) and re.match(r'^[a-z_]{1,40}\Z', code) else None
-
-
-class NodeError(Exception):
-    """A node PegaProx cannot run a command on, or a command that failed there."""
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +190,6 @@ def clean_port(value, default):
     except (TypeError, ValueError):
         return None
     return port if 1 <= port <= 65535 else None
-
-
-def _short(text, limit=300):
-    """One line of remote text for a log or an answer."""
-    text = ' '.join(str(text or '').split())
-    return text[:limit]
 
 
 def _b64_file(value, limit):
@@ -392,45 +376,6 @@ class SidecarTransport(_UnixHelper):
 
     def __init__(self, path=None):
         super().__init__(path or os.environ.get(SOCKET_ENV) or SOCKET_DEFAULT)
-
-
-def _cut(chan, fired):
-    fired.set()
-    try:
-        chan.close()
-    except Exception:
-        pass
-
-
-def _exec_bounded(client, cmd, data, timeout, limit):
-    """(rc, out, err) of one command over SSH, with a deadline for the whole of it. The
-    channel timeout only bounds each read: a host that drips its answer a byte at a time
-    would hold the caller (a job and its claims, the status lock of a host) as long as it
-    liked. At the deadline the channel is closed and socket.timeout raised."""
-    stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
-    fired = threading.Event()
-    timer = threading.Timer(max(1.0, float(timeout)), _cut, args=(stdout.channel, fired))
-    timer.daemon = True
-    timer.start()
-    try:
-        try:
-            if data:
-                stdin.write(data)
-                stdin.flush()
-        except (OSError, EOFError):
-            pass                         # the exit status says what happened
-        try:
-            stdin.channel.shutdown_write()
-        except Exception:
-            pass
-        out = read_capped(stdout, limit)
-        err = read_capped(stderr, NODE_ERR_MAX)
-        rc = stdout.channel.recv_exit_status()
-    finally:
-        timer.cancel()
-    if fired.is_set():
-        raise socket.timeout(f'no answer within {timeout} s')
-    return rc, out, err
 
 
 def _load_key(paramiko, text):
@@ -1012,93 +957,21 @@ def alert_view(cid, now=None):
 
 
 # ---------------------------------------------------------------------------
-# commands on the cluster nodes
+# commands on the cluster nodes (NodeShell and the fan-out: core/nodejobs.py)
 # ---------------------------------------------------------------------------
-
-class NodeShell:
-    """One SSH login to a node through the manager's own connection code (its credentials,
-    the pinned host key, the IPv6 address handling and the HA transport guard), with
-    stdin. Commands run as root: directly, or with `sudo -n` for a non-root login."""
-
-    def __init__(self, mgr, node):
-        self.node = node
-        ip = mgr.member_node_ip(node)
-        if not ip:
-            raise NodeError(f'node {node}: no address of it answers')
-        failure = {}
-        client = mgr._ssh_connect(ip, retries=2, retry_delay=1.0, connect_timeout=15, failure=failure)
-        if client is None:
-            raise NodeError(f"node {node}: PegaProx cannot log in over SSH "
-                            f"({failure.get('kind') or 'failed'})")
-        self._client = client
-        rc, out, _e = self._exec('id -u', None, 15, 64)
-        self._prefix = '' if rc == 0 and out.strip() == '0' else 'sudo -n '
-
-    def _exec(self, cmd, data, timeout, limit):
-        return _exec_bounded(self._client, cmd, data, timeout, limit)
-
-    def run(self, script, data=None, timeout=NODE_TIMEOUT, limit=NODE_OUT_MAX):
-        """(rc, out, err) of a bash script as root. The script carries no secret: whatever
-        is secret comes as `data` on stdin."""
-        try:
-            return self._exec(f"{self._prefix}bash -c {shlex.quote(script)}", data, timeout, limit)
-        except socket.timeout:
-            return 124, '', f'no answer within {timeout} s'
-        except Exception as e:
-            return 255, '', f'{type(e).__name__}'
-
-    def close(self):
-        try:
-            self._client.close()
-        except Exception:
-            pass
-
 
 def _open_shell(mgr, node):
     return NodeShell(mgr, node)
 
 
-def _budget(count, each):
-    return min(1800, max(1, math.ceil(count / FANOUT)) * (each + 5))
-
-
-def _per_node(shells, fn, each=NODE_TIMEOUT):
-    """{node: result or None} of fn(shell) on every shell, FANOUT at a time."""
-    from pegaprox.utils.concurrent import run_per_node
-    if not shells:
-        return {}
-    return run_per_node({n: (lambda _n, s=s: fn(s)) for n, s in shells.items()},
-                        max_concurrent=FANOUT, timeout=_budget(len(shells), each))
+_budget = nodejobs.budget
+_per_node = nodejobs.per_node
+_close = nodejobs.close_all
 
 
 def _open_shells(mgr, nodes):
     """({node: shell}, {node: error}) for the nodes, opened FANOUT at a time."""
-    from pegaprox.utils.concurrent import run_per_node
-
-    def one(node):
-        try:
-            return _open_shell(mgr, node)
-        except NodeError as e:
-            return str(e)
-        except Exception as e:
-            return f'node {node}: {type(e).__name__}'
-    got = run_per_node({n: one for n in nodes}, max_concurrent=FANOUT, timeout=_budget(len(nodes), 60))
-    shells, errors = {}, {}
-    for n in nodes:
-        r = got.get(n)
-        if r is None or isinstance(r, str):
-            errors[n] = r or f'node {n}: no SSH login in time'
-        else:
-            shells[n] = r
-    return shells, errors
-
-
-def _close(shells):
-    for s in (shells or {}).values():
-        try:
-            s.close()
-        except Exception:
-            pass
+    return nodejobs.open_shells(mgr, nodes, opener=_open_shell)
 
 
 def _kv(text):
@@ -1867,7 +1740,7 @@ def plan_digest(basis, items=(), warnings=()):
     body = dict(basis)
     body['items'] = [{k: i.get(k) for k in ('id', 'where', 'node', 'params')} for i in items]
     body['warnings'] = sorted({w.get('id') for w in warnings if w.get('id') not in PLAN_UNAGREED_WARNINGS})
-    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return nodejobs.digest(body)
 
 
 def ha_members():
@@ -2039,146 +1912,66 @@ def _plan(cid, mgr, rec, opts, busy=True):
 
 
 # ---------------------------------------------------------------------------
-# jobs
+# jobs (the board, the step log and the claims: core/nodejobs.py)
 # ---------------------------------------------------------------------------
 
-_jobs = {}
-_claims = {'qnetd': {}, 'cluster': {}}
-_lock = threading.Lock()
+_board = nodejobs.Board('qdevice')
+_lock = _board.lock
+_StepFailed = nodejobs.StepFailed
+_all_ok = nodejobs.all_ok
 
 
-class Busy(Exception):
-    pass
-
-
-class Job:
+class Job(nodejobs.Job):
     def __init__(self, kind, qnetd_id, cluster_ids, user, ip):
-        self.id = uuid.uuid4().hex[:16]
-        self.kind = kind                      # setup | remove | bulk
+        super().__init__(_board, kind, user, ip)      # kind: setup | remove | bulk
         self.qnetd_id = qnetd_id
         self.cluster_ids = list(cluster_ids)
-        self.user, self.ip = user, ip
-        self.state = 'running'                # running | done | failed | partial
-        self.error = ''
-        self.created, self.finished = time.time(), None
-        self.steps = []
         self.clusters = {c: {'state': 'waiting', 'cluster_name': None, 'failed_step': None,
                              'error': '', 'code': None, 'rolled_back': None, 'preflight': None}
                          for c in cluster_ids}
 
-    def log(self, cid, step, state, message=''):
-        with _lock:
-            if len(self.steps) < LOG_MAX:
-                self.steps.append({'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                                   'cluster_id': cid, 'step': step, 'state': state,
-                                   'message': _short(message, 500)})
+    def _more(self):
+        return {'qnetd_id': self.qnetd_id, 'cluster_ids': list(self.cluster_ids),
+                'clusters': {c: dict(v) for c, v in self.clusters.items()}}
 
-    def view(self):
-        with _lock:
-            return {'id': self.id, 'kind': self.kind, 'qnetd_id': self.qnetd_id,
-                    'cluster_ids': list(self.cluster_ids), 'user': self.user, 'state': self.state,
-                    'error': self.error,
-                    'created_at': datetime.fromtimestamp(self.created, timezone.utc).isoformat(timespec='seconds'),
-                    'finished_at': datetime.fromtimestamp(self.finished, timezone.utc).isoformat(
-                        timespec='seconds') if self.finished else None,
-                    'clusters': {c: dict(v) for c, v in self.clusters.items()},
-                    'steps': [dict(s) for s in self.steps]}
+
+def _claims_of(job):
+    held = [('qnetd', job.qnetd_id)] if job.qnetd_id and job.kind != 'remove' else []
+    return held + [('cluster', c) for c in job.cluster_ids]
+
+
+def _refusal(scope, key):
+    if scope == 'qnetd':
+        return 'Another QDevice job runs against this QNetd host'
+    return f"Another QDevice job runs on cluster {key}"
 
 
 def busy_with(cid=None, qnetd_id=None):
     """The job holding this cluster or QNetd host, as a short text, or None."""
-    with _lock:
-        jid = (_claims['cluster'].get(cid) if cid else None) or \
-              (_claims['qnetd'].get(qnetd_id) if qnetd_id else None)
-        job = _jobs.get(jid) if jid else None
-        return f'{job.kind} job {job.id}' if job else None
-
-
-def _prune_locked(now):
-    over = sorted((j for j in _jobs.values() if j.state != 'running'), key=lambda j: j.finished or j.created)
-    for j in over[:max(0, len(over) - KEEP_FINISHED)]:
-        _jobs.pop(j.id, None)
-    for j in list(_jobs.values()):
-        if j.state != 'running' and now - (j.finished or j.created) > KEEP_SECONDS:
-            _jobs.pop(j.id, None)
+    job = _board.holder(*([('cluster', cid)] if cid else []), *([('qnetd', qnetd_id)] if qnetd_id else []))
+    return f'{job.kind} job {job.id}' if job else None
 
 
 def register(job):
     """Take the job in and claim its QNetd host (setup and bulk) and its clusters. Busy
     when another job holds one of them."""
-    with _lock:
-        _prune_locked(time.time())
-        if job.qnetd_id and job.kind != 'remove' and job.qnetd_id in _claims['qnetd']:
-            raise Busy('Another QDevice job runs against this QNetd host')
-        taken = [c for c in job.cluster_ids if c in _claims['cluster']]
-        if taken:
-            raise Busy(f"Another QDevice job runs on cluster {taken[0]}")
-        if job.qnetd_id and job.kind != 'remove':
-            _claims['qnetd'][job.qnetd_id] = job.id
-        for c in job.cluster_ids:
-            _claims['cluster'][c] = job.id
-        _jobs[job.id] = job
-    return job
+    return _board.register(job, _claims_of(job), _refusal)
 
 
 def _release(job):
-    with _lock:
-        if _claims['qnetd'].get(job.qnetd_id) == job.id:
-            _claims['qnetd'].pop(job.qnetd_id, None)
-        for c in job.cluster_ids:
-            if _claims['cluster'].get(c) == job.id:
-                _claims['cluster'].pop(c, None)
+    _board.release(job)
 
 
 def get_job(job_id):
-    with _lock:
-        return _jobs.get(job_id) if isinstance(job_id, str) else None
+    return _board.get(job_id)
 
 
 def jobs():
-    with _lock:
-        _prune_locked(time.time())
-        return sorted(_jobs.values(), key=lambda j: j.created, reverse=True)
+    return _board.jobs()
 
 
 def launch(job, fn, *args):
-    from pegaprox.core import ha
-
-    def run():
-        try:
-            fn(job, *args)
-        except Exception as e:
-            log.error(f"[qnetd] job {job.id} broke off: {type(e).__name__}: {e}", exc_info=True)
-            with _lock:
-                job.state, job.error = 'failed', 'The job broke off - see the PegaProx log'
-        finally:
-            with _lock:
-                if job.state == 'running':
-                    job.state = 'done'
-                job.finished = time.time()
-            _release(job)
-    threading.Thread(target=ha.as_job(run, f'qdevice {job.kind} {job.id}'), daemon=True,
-                     name=f'qdevice-{job.kind}-{job.id}').start()
-
-
-class _StepFailed(Exception):
-    def __init__(self, step, message):
-        super().__init__(message)
-        self.step, self.message = step, message
-
-
-def _all_ok(job, cid, step, results, nodes, what):
-    """Raise _StepFailed unless every node answered rc 0."""
-    bad = []
-    for n in nodes:
-        r = results.get(n)
-        if r is None:
-            bad.append(f'{n}: no answer in time')
-        elif r[0] != 0:
-            bad.append(f'{n}: {_short(r[2] or r[1], 200) or f"exit {r[0]}"}')
-    if bad:
-        raise _StepFailed(step, f"{what} failed on " + '; '.join(bad))
-    job.log(cid, step, 'ok', f"{what}: {len(nodes)} node(s)")
+    _board.launch(job, fn, *args)
 
 
 def _rollback(job, cid, ctx, wrote_conf, address):
@@ -2323,7 +2116,7 @@ def _plan_step(job, cid, mgr, rec, opts):
     with _lock:
         row['preflight'] = p['preflight']
         row['cluster_name'] = p['preflight'].get('cluster_name')
-    if not hmac.compare_digest(p['plan']['digest'], agreed):
+    if not nodejobs.same_digest(p['plan']['digest'], agreed):
         with _lock:
             row['code'] = 'plan_changed'
         raise _StepFailed('plan', PLAN_CHANGED)
@@ -2834,10 +2627,7 @@ def public_host(rec, attachments=None, now=None):
 
 
 def reset_for_tests():
-    with _lock:
-        _jobs.clear()
-        _claims['qnetd'].clear()
-        _claims['cluster'].clear()
+    _board.clear()
     _status.clear()
     _avail.clear()
     _refreshing.clear()

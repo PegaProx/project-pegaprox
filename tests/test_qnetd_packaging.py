@@ -796,6 +796,7 @@ def _needs_312(path):
 
 
 QDEVICE_PY = ['pegaprox/core/qnetd.py', 'pegaprox/api/qnetd.py', 'pegaprox/core/qdevice.py',
+              'pegaprox/core/nodejobs.py', 'pegaprox/api/plan_consent.py',
               'packaging/qnetd/pegaprox-qnetd-helper'] + sorted(
     'tests/' + f for f in os.listdir(os.path.join(ROOT, 'tests'))
     if f.endswith('.py') and f.startswith(('test_qnetd_', 'test_qdevice')))

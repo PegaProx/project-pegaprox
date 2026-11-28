@@ -493,7 +493,7 @@ EXITS = {
     ('pegaprox/core/qnetd.py', '_UnixHelper.call', 'socket'): (1, 'local'),
     # one command with a deadline, on the clients of NodeShell (the manager's _ssh_connect)
     # and SshTransport (secure_ssh_client): both guard_client'ed, every exec asks
-    ('pegaprox/core/qnetd.py', '_exec_bounded', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/nodejobs.py', 'exec_bounded', 'ssh-exec'): (1, 'client'),
     # the helper copied to an ssh QNetd host over SFTP, on the same guarded client
     ('pegaprox/core/qnetd.py', 'SshTransport.install_helper', 'ssh-exec'): (1, 'client'),
 }
@@ -865,14 +865,15 @@ AUTOMATIONS = {
     ('pegaprox/core/pbs.py', 'PBSManager.start_update'): (2, 'job'),
     # a disconnected PBS logged in again, a login and GET /version (#1156)
     ('pegaprox/core/pbs.py', 'start_reconnect_loop'): (1, 'read'),
-    # a QDevice setup, removal or bulk run of an admin, through ha.as_job
-    ('pegaprox/core/qnetd.py', 'launch'): (1, 'job'),
+    # a QDevice setup, removal or bulk run of an admin, through ha.as_job (the board of
+    # core/nodejobs.py, which every job of that kind is started from)
+    ('pegaprox/core/nodejobs.py', 'Board.launch'): (1, 'job'),
     # the status of the QNetd hosts the qnetd alert rules watch, at most once a minute:
     # version, status and ca of the helper, in ha.reading() (READ_SITES)
     ('pegaprox/core/qnetd.py', 'kick_refresh'): (1, 'read'),
-    # the deadline of one SSH command: it closes that channel of this process, nothing
-    # is sent to anyone
-    ('pegaprox/core/qnetd.py', '_exec_bounded'): (1, 'local'),
+    # the deadline of one SSH command: it closes that channel of this process (the login,
+    # while the exec request is still unanswered), nothing is sent to anyone
+    ('pegaprox/core/nodejobs.py', 'exec_bounded'): (1, 'local'),
     ('pegaprox/core/v2p.py', '_ssh_pipe_transfer'): (1, 'read'),
     # verify=full: the md5 of the ESXi source file and of the node's copy side by side; the
     # node side runs on ha.carry, with the mark of the job it checks for

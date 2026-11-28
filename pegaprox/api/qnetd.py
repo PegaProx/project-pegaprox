@@ -22,6 +22,7 @@ from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.auth import require_auth
 from pegaprox.utils.audit import log_audit, get_client_ip
 from pegaprox.api.helpers import check_cluster_access, require_unconfined
+from pegaprox.api import plan_consent
 
 bp = Blueprint('qnetd', __name__)
 
@@ -35,10 +36,7 @@ def _flag(value):
 
 
 def _standby_refusal():
-    from pegaprox.core import ha
-    if ha.is_standby():
-        return jsonify({'error': 'This is a standby instance: the active one talks to the QNetd hosts'}), 503
-    return None
+    return plan_consent.standby_refusal('This is a standby instance: the active one talks to the QNetd hosts')
 
 
 def _host_or_404(host_id, secrets=True):
@@ -239,15 +237,8 @@ def _setup_opts(data):
             'replace_certificate': _flag(data.get('replace_certificate'))}
 
 
-def _consent_refusal(message, cluster_id=None):
-    body = {'error': message, 'code': 'consent_required'}
-    if cluster_id is not None:
-        body['cluster_id'] = cluster_id
-    return jsonify(body), 400
-
-
-def _digest(value):
-    return value if isinstance(value, str) and qnetd.DIGEST_RE.match(value) else None
+_consent_refusal = plan_consent.consent_refusal
+_digest = plan_consent.digest_of
 
 
 @bp.route('/api/clusters/<cluster_id>/qdevice/plan', methods=['GET'])
@@ -282,9 +273,7 @@ def qdevice_setup(cluster_id):
         return err
     # the admin agrees to the plan of /qdevice/plan; the job reads it again and starts only
     # when it is still the one of this digest
-    consent = data.get('consent')
-    digest = _digest(consent.get('digest')) if isinstance(consent, dict) and consent.get('accepted') is True \
-        else None
+    digest = plan_consent.agreed_digest(data.get('consent'))
     if digest is None:
         return _consent_refusal('Agree to the plan of this cluster first: read it, then start the setup '
                                 'with consent {accepted: true, digest}', cluster_id)
