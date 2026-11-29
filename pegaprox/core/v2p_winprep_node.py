@@ -46,17 +46,20 @@ MAX_ADDRS = 16
 # REG_* types as hivex numbers them
 REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_MULTI_SZ = 1, 2, 4, 7
 
-_IPV4 = re.compile(r'^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$')
-_GUID = re.compile(r'^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$')
-_MAC = re.compile(r'^[0-9a-f]{12}$')
+# the values come out of the guest's hives: ASCII digits only (\d takes the digits of every script)
+# and \Z, as $ lets a trailing newline through into a set line of firstboot-data.cmd
+_IPV4 = re.compile(r'^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}\Z')
+_GUID = re.compile(r'^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}\Z')
+_MAC = re.compile(r'^[0-9a-f]{12}\Z')
 # a PCI device instance id as the Enum tree names it; no character cmd would act on
-_DEV = re.compile(r'^PCI\\[A-Za-z0-9_&]{1,120}\\[A-Za-z0-9_&.]{1,80}$')
-_RUN = re.compile(r'^[A-Za-z0-9-]{1,64}$')
-_FILE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_DEV = re.compile(r'^PCI\\[A-Za-z0-9_&]{1,120}\\[A-Za-z0-9_&.]{1,80}\Z')
+_RUN = re.compile(r'^[A-Za-z0-9-]{1,64}\Z')
+_FILE = re.compile(r'^[A-Za-z0-9._-]{1,64}\Z')
 # vmxnet3 has the PCI device serial number capability, the instance id is that EUI-64 (the MAC
 # with FF-FE in the middle, both double words reversed) and the function: FF565000B5D2BAFE00
 # is 00:50:56:BA:D2:B5
-_DSN_MAC = re.compile(r'^FF([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})FE[0-9A-F]{2}$')
+_DSN_MAC = re.compile(r'^FF([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})FE[0-9A-F]{2}\Z')
+_NUMBER = re.compile(r'^[0-9]{1,9}\Z')
 
 SID_SYSTEM = (5, (18,))
 SID_ADMINS = (5, (32, 544))
@@ -74,6 +77,14 @@ _DEV_DATES = '{83da6326-97a6-4088-9453-a1923f573b29}'
 
 
 # --------------------------------------------------------------------------- values
+
+def number(text):
+    """The int of a plain run of up to nine ASCII digits, None for anything else. isdigit()
+    passes a '²' or the digits of other scripts that int() refuses, and int() refuses a run of
+    thousands of digits as well: a guest that put either into its hive stopped the staging."""
+    text = str(text if text is not None else '').strip()
+    return int(text) if _NUMBER.match(text) else None
+
 
 def norm_mac(mac):
     """'005056bad2b5' of any spelling of a MAC, '' for anything that is no unicast MAC"""
@@ -242,11 +253,12 @@ def read_adapters(sys_hv):
     cls = sys_hv.child(cs, 'Control', 'Class', NET_CLASS)
     by_guid = {}
     for key, node in sys_hv.children(cls):
-        if not key.isdigit():
+        idx = number(key)
+        if idx is None:
             continue
         guid = str(sys_hv.value(node, 'NetCfgInstanceId') or '')
         if _GUID.match(guid):
-            by_guid[guid.upper()] = (int(key), node)
+            by_guid[guid.upper()] = (idx, node)
     out = []
     for guid, node in sys_hv.children(ifaces):
         if not _GUID.match(guid):
@@ -279,11 +291,11 @@ def read_adapters(sys_hv):
         # paired after _ips() dropped an unreachable or doubled entry, a gateway took its neighbour's
         gateway, seen = [], set()
         for i, raw in enumerate(gws):
-            m = str(metrics[i]).strip() if i < len(metrics) else '0'
+            m = number(metrics[i]) if i < len(metrics) else 0
             for gw in _ips([raw]):
                 if gw not in seen:
                     seen.add(gw)
-                    gateway.append({'ip': gw, 'metric': int(m) if m.isdigit() and int(m) < 10000 else 0})
+                    gateway.append({'ip': gw, 'metric': m if m is not None and m < 10000 else 0})
         dns = _ips([sys_hv.value(node, 'NameServer') or ''])
         arrived, removed = device_dates(sys_hv, cs, instance)
         out.append({'guid': guid.upper(), 'name': str(sys_hv.value(conn, 'Name') or '')[:120],
@@ -351,8 +363,9 @@ def tools_uninstall_code(sys_hv, soft_hv):
 
 def windows_version(soft_hv):
     cv = soft_hv.child(soft_hv.root(), 'Microsoft', 'Windows NT', 'CurrentVersion')
-    build = str(soft_hv.value(cv, 'CurrentBuildNumber') or '')
-    return {'build': int(build) if build.isdigit() else 0,
+    build = number(soft_hv.value(cv, 'CurrentBuildNumber'))
+    # data_cmd() takes builds below a million only
+    return {'build': build if build is not None and build < 1000000 else 0,
             'product': ' '.join(str(soft_hv.value(cv, 'ProductName') or '').split())[:120],
             'server': 'server' in str(soft_hv.value(cv, 'InstallationType') or '').lower()}
 

@@ -348,6 +348,49 @@ def test_an_adapter_value_that_is_no_address_is_dropped_or_refused():
     assert s['KM_NIC1_DEV'] == '' and s['KM_NIC1_DNS'] == '8.8.8.8' and s['KM_NIC1_GWS'] == '0' and s['KM_OLDDEVS'] == '0'
 
 
+# a guest writes into its hives what it likes: numbers and addresses are plain ASCII only, or dropped
+
+HUGE = '9' * 5000          # int() refuses a run of more than 4300 digits
+
+
+def test_numbers_int_refuses_or_of_other_scripts_count_as_none():
+    values = dict(EnableDHCP=0, IPAddress=['10.0.0.5'], SubnetMask=['255.255.255.0'],
+                  DefaultGateway=['10.0.0.1', '10.0.0.2', '10.0.0.3'], DefaultGatewayMetric=['\u00b2', HUGE, '25'],
+                  NameServer='')
+    spec = system_spec(ifaces={GUID_A: {'@' + k: v for k, v in values.items()}},
+                       adapters={GUID_A: (DEV_A, '\u0660\u0660\u0660\u0667', 'vmxnet3', None)})
+    a, = nh.read_adapters(hv(spec))
+    assert a['index'] == 9999 and a['desc'] == ''          # no class key of a number names it
+    assert a['gateway'] == [{'ip': '10.0.0.1', 'metric': 0}, {'ip': '10.0.0.2', 'metric': 0},
+                            {'ip': '10.0.0.3', 'metric': 25}]
+    for build in ('\u00b2', HUGE, '\u0662\u0660\u0663\u0664\u0668', '1000000'):
+        assert nh.windows_version(hv(software_spec(build=build)))['build'] == 0
+    assert nh.windows_version(hv(software_spec(build=' 26100 ')))['build'] == 26100
+
+
+@pytest.mark.parametrize('ip', ['10.0.0.5\n', '\u0661\u0660.0.0.5', '10.0.0.\u0665'])
+def test_an_address_with_a_newline_or_digits_of_another_script_is_none(ip):
+    assert not nh.host_ip(ip)
+    values = dict(EnableDHCP=0, IPAddress=[ip], SubnetMask=['255.255.255.0'], NameServer='')
+    spec = system_spec(ifaces={GUID_A: {'@' + k: v for k, v in values.items()}},
+                       adapters={GUID_A: (DEV_A, '0007', 'vmxnet3', None)})
+    assert nh.read_adapters(hv(spec)) == []
+
+
+def test_no_value_with_a_trailing_newline_passes_a_check():
+    assert nh.prefix_of('255.255.255.0\n') is None
+    assert nh.norm_mac('005056bad2b5') == '005056bad2b5' and nh.mac_from_instance(DEV_A + '\n') == ''
+    a = dict(ADAPTERS[0], instance=ADAPTERS[0]['instance'] + '\n', dns=['8.8.8.8\n'])
+    text = nh.data_cmd('r1', 20348, [a], old_devs=[DEV_A + '\n']).decode('ascii')
+    assert '\n' not in text.replace('\r\n', '')            # set lines end with CRLF and nothing else
+    s = _sets(text.encode('ascii'))
+    assert s['KM_NIC1_DEV'] == '' and s['KM_NIC1_DNS'] == '' and s['KM_OLDDEVS'] == '0'
+    with pytest.raises(ValueError):
+        nh.data_cmd('r1\n', 20348, [])
+    with pytest.raises(ValueError):
+        nh.data_cmd('r1', 20348, [dict(ADAPTERS[0], guid=GUID_A + '\n')])
+
+
 # --------------------------------------------------------------------------- the service and the folder
 
 def test_the_service_starts_the_script_detached_in_every_control_set():
