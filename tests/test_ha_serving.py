@@ -1121,6 +1121,7 @@ LEADER_VIEWS = {
     '/api/clusters/<cluster_id>/balance-history': f'/api/clusters/{CID}/balance-history',
     '/api/timeline': f'/api/timeline?cluster={CID}',
     '/api/timeline/evidence': f'/api/timeline/evidence?clusters={CID}',
+    '/api/clusters/<cluster_id>/ocfs2/status': f'/api/clusters/{CID}/ocfs2/status',
 }
 ACKS = {
     ('POST', '/api/drift/events/<int:eid>/acknowledge'): '/api/drift/events/7/acknowledge',

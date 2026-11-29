@@ -34,6 +34,8 @@ What it reads, per cluster that has such a rule:
     every qdevice.FRESH seconds, shared with the QDevice view of the UI (core/qdevice.py)
   - nothing of the cluster for a QNetd host: the status core/qnetd.py keeps of every host a
     cluster is attached to, refreshed in the background every qnetd.REFRESH_EVERY
+  - nothing of the cluster for its OCFS2 domains either: the status background/ocfs2_health.py
+    keeps of each, from its own looks every ocfs2_health.INTERVAL
   - /nodes/<n>/ceph/osd, the CRUSH tree with the latencies of every OSD, through one node
     that has Ceph, at most every OSD_EVERY, shared with the Prometheus exporter
   - PegaProx's own replication jobs (cross_cluster_replications, the ones behind the
@@ -70,14 +72,15 @@ except ImportError:  # python < 3.11
 
 EVENT_METRICS = ('task_failed', 'ceph_health', 'replication', 'snapshot_age', 'backup_coverage',
                  'zfs_health', 'clock_drift', 'restart_loop', 'qdevice', 'ceph_osd_latency',
-                 'replication_rpo', 'restore_test_age', 'qnetd')
+                 'replication_rpo', 'restore_test_age', 'qnetd', 'ocfs2_health')
 # the rules that leave out the guests tagged like this
 TAGGED_OUT = ('backup_coverage', 'restore_test_age')
 # the rules that have no number to set; a threshold sent along is ignored
 _NO_THRESHOLD = ('task_failed', 'qdevice', 'qnetd')
 # the rules that read PegaProx's database only: they go on while their cluster is out of reach
-# (a QNetd host is no part of the cluster: what is known of it is kept in this process)
-DB_ONLY = ('replication_rpo', 'qnetd')
+# (a QNetd host is no part of the cluster: what is known of it is kept in this process; the
+# OCFS2 status as well, and a domain the loop could not reach reads as unknown there)
+DB_ONLY = ('replication_rpo', 'qnetd', 'ocfs2_health')
 
 # the fields a matching decision rests on; a rule whose one of these changed starts over
 MATCH_FIELDS = ('metric', 'target_type', 'target_id', 'threshold', 'task_type', 'task_status',
@@ -142,6 +145,7 @@ _THRESHOLDS = {
     'replication_rpo': (0, 0, 10080),   # minutes since the last successful run; 0: twice the interval
     'restore_test_age': (30, 1, 365),   # days a guest may go without a restore test that passed
     'qnetd': (0, 0, 0),                 # nothing to set: reachable and running or not
+    'ocfs2_health': (0, 0, 1),          # 0: critical and warnings, 1: critical only
 }
 _SNAPSHOT_TASKS = frozenset(('qmsnapshot', 'qmdelsnapshot', 'qmrollback',
                              'vzsnapshot', 'vzdelsnapshot', 'vzrollback'))
@@ -354,7 +358,7 @@ def normalize_rule(rule, data, prev_metric=None):
             minutes = _int_in(rule.get('restart_window_minutes'), 1, RESTART_WINDOW_MAX)
         rule['restart_window_minutes'] = minutes or RESTART_WINDOW_DEFAULT
 
-    if metric in ('ceph_health', 'qnetd'):
+    if metric in ('ceph_health', 'qnetd', 'ocfs2_health'):
         rule['target_type'], rule['target_id'] = 'cluster', None
     ttype = rule.get('target_type') or 'cluster'
     tid = rule.get('target_id')
@@ -1751,6 +1755,90 @@ def _eval_qnetd(rule, seen):
     return p
 
 
+_OCFS2_WHERE_MAX = 6
+
+
+def _ocfs2_where(items):
+    nodes = sorted({i['node'] for i in items if i.get('node')})
+    stores = sorted({i['storage'] for i in items if i.get('storage')})
+    parts = []
+    for label, names in (('storage', stores), ('node', nodes)):
+        if names:
+            shown = ', '.join(names[:_OCFS2_WHERE_MAX]) + (f' and {len(names) - _OCFS2_WHERE_MAX} more'
+                                                          if len(names) > _OCFS2_WHERE_MAX else '')
+            parts.append(f"{label}{'s' if len(names) > 1 else ''} {shown}")
+    return '; '.join(parts)
+
+
+def _eval_ocfs2(rule, seen):
+    """One incident per OCFS2 domain and kind of trouble (the item code), whatever number of
+    nodes or storages it is about; one more while part of the domain cannot be read or its
+    last look is too old. What could not be read keeps every incident of that domain open:
+    only a look that read everything closes one. A domain that is gone closes its incidents
+    without a word. The texts name nodes and storages, never a WWID, path or kernel line:
+    anybody with the cluster sees its alerts."""
+    from pegaprox.background import ocfs2_health
+    rows = seen.get('ocfs2')
+    if rows is None:
+        return None
+    crit_only = _int_in(rule.get('threshold'), 0, 1) == 1
+    p = _Pass()
+    p.known = set()
+    for r in rows:
+        dom = r['domain']
+        label = r.get('display_name') or dom
+        codes = ocfs2_health.ALERT_CODES
+        p.known.update(f"ocfs2:{dom}:{c}" for c in codes)
+        p.known.add(f"ocfs2:{dom}:unknown")
+        if r['state'] == 'pending':
+            continue                      # not looked at yet by this instance: no change either way
+        groups = {}
+        for it in r['items']:
+            if it['code'] in codes and (it['severity'] == 'critical' or not crit_only):
+                groups.setdefault(it['code'], []).append(it)
+        for code, its in sorted(groups.items()):
+            obj = f"ocfs2:{dom}:{code}"
+            crit = any(i['severity'] == 'critical' for i in its)
+            what = ocfs2_health.title(code)
+            where = _ocfs2_where(its)
+            p.firing[obj] = {
+                'object': obj, 'target_type': 'cluster', 'target_id': None,
+                'target_name': f"OCFS2 {label}", 'target_key': '',
+                'name': f"OCFS2 {label}: {what}",
+                'message': f"OCFS2 domain {label}: {what}" + (f" ({where})" if where else '') + '.',
+                'value': float(len(its)), 'display': 'critical' if crit else 'warning',
+                'severity': 'critical' if crit else 'warning',
+                'details': [('Domain', label), ('Found', what)] + ([('Where', where)] if where else []),
+            }
+        unread = r['state'] == 'stale' or bool(r['unknown'])
+        if unread:
+            obj = f"ocfs2:{dom}:unknown"
+            if r['state'] == 'stale':
+                message = (f"PegaProx has no recent status of the OCFS2 domain {label}: its last look is too old "
+                           f"or never happened.")
+            else:
+                where = _ocfs2_where(r['unknown'])
+                parts = sorted({u['what'] for u in r['unknown'] if u.get('what')})
+                message = (f"PegaProx could not read all of the OCFS2 domain {label} ({', '.join(parts[:6])}"
+                           + (f"; {where}" if where else '') + "). Nothing it could not read counts as fine.")
+            p.firing[obj] = {
+                'object': obj, 'target_type': 'cluster', 'target_id': None,
+                'target_name': f"OCFS2 {label}", 'target_key': '',
+                'name': f"OCFS2 {label}: status unknown", 'message': message,
+                'value': float(len(r['unknown']) or 1), 'display': 'unknown', 'severity': 'warning',
+                'details': [('Domain', label), ('State', 'unknown')],
+            }
+            continue
+        for code in codes:
+            obj = f"ocfs2:{dom}:{code}"
+            if obj not in p.firing:
+                p.fine[obj] = (f"Resolved: OCFS2 {label}", f"OCFS2 domain {label}: cleared "
+                               f"({ocfs2_health.title(code)}).")
+        p.fine[f"ocfs2:{dom}:unknown"] = (f"Resolved: OCFS2 {label}",
+                                          f"PegaProx reads all of the OCFS2 domain {label} again.")
+    return p
+
+
 def _eval_restarts(rule, seen, cname, cid, now):
     """One incident per guest that started `threshold` times within the window; it closes
     once the guest stayed quiet for a whole window, so a loop is said once, not on every
@@ -2197,6 +2285,8 @@ def _evaluate(A, rule, cid, seen, mutes, settings, now):
             p = _eval_qdevice(rule, seen)
         elif metric == 'qnetd':
             p = _eval_qnetd(rule, seen)
+        elif metric == 'ocfs2_health':
+            p = _eval_ocfs2(rule, seen)
         elif metric == 'ceph_osd_latency':
             p = _eval_osds(rule, seen)
         elif metric == 'replication_rpo':
@@ -2328,6 +2418,14 @@ def check_event_alerts(now=None):
             else:
                 _note(cid, 'qnetd', True, f"{len(seen['qnetd'])} QNetd host(s): "
                       + (', '.join(r['state'] for r in seen['qnetd']) or 'none attached'))
+        if any(r.get('metric') == 'ocfs2_health' for r in crules):
+            from pegaprox.background import ocfs2_health
+            seen['ocfs2'] = ocfs2_health.alert_view(cid, now=now)
+            if seen['ocfs2'] is None:
+                _note(cid, 'ocfs2', False, 'OCFS2 domains unreadable')
+            else:
+                _note(cid, 'ocfs2', True, f"{len(seen['ocfs2'])} OCFS2 domain(s): "
+                      + (', '.join(r['state'] for r in seen['ocfs2']) or 'none'))
         if any(r.get('metric') == 'restore_test_age' for r in crules) and seen.get('guests'):
             seen['restore_marks'] = _restore_marks(cid)
             if 'tags' not in seen and any(r.get('metric') == 'restore_test_age' and r.get('backup_exclude_tags')

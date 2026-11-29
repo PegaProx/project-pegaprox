@@ -54553,6 +54553,239 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/ocfs2/status": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_status_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The OCFS2 domains of the cluster as the background looks found them, from the cache",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.view"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/discover": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_discover_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "OCFS2 domains on the nodes of the cluster that PegaProx does not manage; reads every node once",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/luns": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_luns_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The multipath LUNs of ?nodes= (the online nodes by default) and what keeps each from becoming an OCFS2 LUN",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/luns/{wwid}/check": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_lun_check_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The deep check of one LUN on ?nodes= (the online nodes by default); reads only, takes up to minutes",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wwid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/preflight": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_preflight_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "Whether the nodes in ?nodes= can form an OCFS2 domain; ?wwids= the LUNs chosen so far",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/nodes/{node}/shellws": {
       "get": {
         "operationId": "__flask_sock.node_shell_websocket_proxy_get",

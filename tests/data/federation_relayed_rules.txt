@@ -298,6 +298,11 @@ GET /nodes/<node_name>/update
 POST /nodes/<node_name>/update
 POST /nodes/join
 POST /nodes/join/test
+GET /ocfs2/discover
+GET /ocfs2/luns
+GET /ocfs2/luns/<wwid>/check
+GET /ocfs2/preflight
+GET /ocfs2/status
 POST /oci/deploy
 GET /oci/jobs
 GET /oci/nodes

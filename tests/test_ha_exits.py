@@ -826,6 +826,9 @@ AUTOMATIONS = {
     # the weekly restore tests: the loop confirms each test, the run is a job of its own
     ('pegaprox/background/restore_tests.py', 'start_restore_test_thread'): (1, 'confirm'),
     ('pegaprox/background/restore_tests.py', 'tick'): (1, 'job'),
+    # the OCFS2 status every 5 minutes on the active: one probe per node that only reads,
+    # in ha.reading() (READ_SITES), and GETs of the PVE API
+    ('pegaprox/background/ocfs2_health.py', 'start_ocfs2_health_thread'): (1, 'read'),
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
@@ -1232,6 +1235,9 @@ READ_SITES = [
     # the background status of the QNetd hosts (version, status, ca of the helper over SSH
     # for an ssh host): plain threads of the alert loop, refused unasked in an automatic group
     ('pegaprox/core/qnetd.py', 'kick_refresh.work', {'run_per_node': 1}),
+    # the probe of the nodes of one OCFS2 domain by the status loop: a fixed script that
+    # writes nothing, one SSH call per node (core/ocfs2_probe.py)
+    ('pegaprox/background/ocfs2_health.py', '_look', {'probe_nodes': 1}),
 ]
 
 

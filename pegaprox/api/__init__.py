@@ -54,6 +54,7 @@ def register_blueprints(app):
     from pegaprox.api.timeline import bp as timeline_bp
     from pegaprox.api.changes import bp as changes_bp
     from pegaprox.api.qnetd import bp as qnetd_bp
+    from pegaprox.api.ocfs2 import bp as ocfs2_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -102,6 +103,7 @@ def register_blueprints(app):
     app.register_blueprint(timeline_bp)
     app.register_blueprint(changes_bp)
     app.register_blueprint(qnetd_bp)
+    app.register_blueprint(ocfs2_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

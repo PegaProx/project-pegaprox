@@ -237,6 +237,9 @@ LEADER_ONLY_READS = frozenset((
     '/api/clusters/<cluster_id>/balance-history',
     '/api/timeline',
     '/api/timeline/evidence',
+    # the OCFS2 status is the cache of the active's own looks (background/ocfs2_health.py):
+    # a standby has none, and its empty one would read as domains without trouble
+    '/api/clusters/<cluster_id>/ocfs2/status',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -299,6 +302,12 @@ FORWARDED_READS = LEADER_ONLY_READS | XCPNG_TASK_READS | frozenset((
     '/api/qnetd/hosts/<host_id>/status',
     '/api/clusters/<cluster_id>/qdevice/preflight',
     '/api/clusters/<cluster_id>/qdevice/plan',
+    # the OCFS2 reads that log in to the nodes: on the active, where its one read per cluster
+    # at a time holds and a discovery feeds the background looks
+    '/api/clusters/<cluster_id>/ocfs2/discover',
+    '/api/clusters/<cluster_id>/ocfs2/luns',
+    '/api/clusters/<cluster_id>/ocfs2/luns/<wwid>/check',
+    '/api/clusters/<cluster_id>/ocfs2/preflight',
 ))
 # The one rule every plugin route is served behind (api/plugins.py plugin_proxy). A
 # plugin handler serves every method from one function and most never look at which
