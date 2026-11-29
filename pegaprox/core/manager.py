@@ -15001,6 +15001,12 @@ echo "AGENT_INSTALLED_OK"
                 data['target'] = target_node
             if target_storage:
                 data['storage'] = target_storage
+                # PVE keeps the source's format where the target takes it, raw from LVM or ZFS;
+                # on OCFS2 that would be a disk without snapshots
+                if full and vm_type == 'qemu':
+                    from pegaprox.background import ocfs2_aio
+                    if ocfs2_aio.on_ocfs2(self.id, target_storage):
+                        data['format'] = 'qcow2'
             if description:
                 data['description'] = description
             # #709 — PVE only allows a FULL clone of a running container from a snapshot; the caller
@@ -20207,6 +20213,8 @@ echo "AGENT_INSTALLED_OK"
                 refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage, [disk_id])
                 if refusal:
                     return {'success': False, 'error': refusal}
+                # a raw disk from LVM or ZFS would stay raw there, and take no snapshot
+                data['format'] = 'qcow2'
 
             response = self._api_post(url, data=data)
 

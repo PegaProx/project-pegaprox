@@ -309,6 +309,7 @@ def test_a_clone_gets_aio_once_its_task_ended_well(rig):
     res = m.clone_vm('node1', 160, 'qemu', 161, name='copy', target_storage='ocfsdata')
     upid = res['data']
     assert [f['vmid'] for f in A._follow] == [161]
+    assert rig.posts[-1][1]['format'] == 'qcow2' and rig.posts[-1][1]['storage'] == 'ocfsdata'
     cluster_managers[CID] = rig.manager()
     A.run_once()
     assert rig.puts == []                       # still running
@@ -343,7 +344,9 @@ def test_a_disk_moved_onto_ocfs2_gets_aio_once_moved(rig):
     m = _manager(rig)
     res = m.move_disk('node1', 170, 'qemu', 'scsi0', 'ocfsdata')
     assert res['success'] is True
-    assert rig.posts == [('/nodes/node1/qemu/170/move_disk', {'disk': 'scsi0', 'storage': 'ocfsdata', 'delete': 1})]
+    # qcow2 asked for: PVE would keep the raw of LVM, a disk that takes no snapshot there
+    assert rig.posts == [('/nodes/node1/qemu/170/move_disk',
+                          {'disk': 'scsi0', 'storage': 'ocfsdata', 'delete': 1, 'format': 'qcow2'})]
     rig.guests[170]['config']['scsi0'] = 'ocfsdata:170/vm-170-disk-0.qcow2,iothread=1,size=8G'
     rig.guests[170]['config']['scsi1'] = 'ocfsdata:170/vm-170-disk-1.qcow2'
     _end(rig, res['task'])
@@ -368,6 +371,16 @@ def test_a_move_elsewhere_reads_nothing_extra_and_follows_nothing(rig):
     rig.add(172, status='running', config={'scsi0': 'local-lvm:vm-172-disk-0'})
     assert _manager(rig).move_disk('node1', 172, 'qemu', 'scsi0', 'thick')['success'] is True
     assert rig.gets == [] and A._follow == []
+    assert 'format' not in rig.posts[-1][1]
+
+
+def test_a_clone_elsewhere_or_a_linked_one_keeps_the_format_proxmox_picks(rig):
+    rig.add(163, config={'scsi0': DISK.format(v=163)})
+    m = _manager(rig)
+    m.clone_vm('node1', 163, 'qemu', 164, target_storage='thick')
+    m.clone_vm('node1', 163, 'qemu', 165)
+    m.clone_vm('node1', 163, 'qemu', 166, full=False, target_storage='ocfsdata')
+    assert [p[1].get('format') for p in rig.posts[-3:]] == [None, None, None]
 
 
 @pytest.mark.parametrize('read', ['status/current', 'config?current=1'])

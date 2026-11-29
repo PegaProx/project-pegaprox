@@ -149,3 +149,19 @@ def test_the_write_is_judged_by_what_the_config_reads_back():
     assert A.verify([{'key': 'scsi0', 'value': old}], change, running=False) == {'scsi0': 'unverified'}
     assert A.verify(None, change, running=False) == {'scsi0': 'unverified'}
     assert A.verify([], change, running=False) == {'scsi0': 'unverified'}
+
+
+def test_a_drive_proxmox_wrote_back_in_its_own_order_reads_as_written():
+    # what a clone onto OCFS2 gave: aio appended, read back before size
+    old = 'ocfsdata:9995/vm-9995-disk-0.qcow2,size=3584M'
+    new, _old, aio = A.with_aio(old)
+    change = [('scsi0', old, new, None, aio)]
+    back = 'ocfsdata:9995/vm-9995-disk-0.qcow2,aio=native,size=3584M'
+    assert new != back
+    assert A.verify([{'key': 'scsi0', 'value': back}], change, running=False) == {'scsi0': 'applied'}
+    assert A.verify([{'key': 'scsi0', 'value': old, 'pending': back}], change, running=True) == {'scsi0': 'pending'}
+    # another value, another volume or an option more is not what was written
+    for other in ('ocfsdata:9995/vm-9995-disk-0.qcow2,aio=threads,size=3584M',
+                  'ocfsdata:9995/vm-9995-disk-1.qcow2,aio=native,size=3584M',
+                  'ocfsdata:9995/vm-9995-disk-0.qcow2,aio=native,size=3584M,ssd=1'):
+        assert A.verify([{'key': 'scsi0', 'value': other}], change, running=False) == {'scsi0': 'unverified'}

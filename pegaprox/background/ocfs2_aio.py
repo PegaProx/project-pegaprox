@@ -391,6 +391,18 @@ def plan_drives(rows, storages, only=None):
     return out
 
 
+def same_drive(a, b):
+    """Whether two drive strings say the same: the volume first, then the same options in any
+    order. Proxmox VE writes the options back in its own order, size last."""
+    if a is None or b is None:
+        return a is b
+    try:
+        pa, pb = drive_parts(a), drive_parts(b)
+    except DriveUnreadable:
+        return a == b
+    return pa[:1] == pb[:1] and sorted(pa[1:]) == sorted(pb[1:])
+
+
 def verify(rows, changes, running):
     """{key: 'applied' | 'pending' | 'unverified'} after the write, from /pending as it reads
     now: applied when the config holds the new value, pending when the new value waits and the
@@ -400,9 +412,9 @@ def verify(rows, changes, running):
     out = {}
     for key, old, new, _a, _b in changes:
         r = by.get(key) or {}
-        if r.get('value') == old and r.get('pending') == new:
+        if same_drive(r.get('value'), old) and same_drive(r.get('pending'), new):
             out[key] = 'pending'
-        elif r.get('value') == new and r.get('pending') is None and not r.get('delete'):
+        elif same_drive(r.get('value'), new) and r.get('pending') is None and not r.get('delete'):
             out[key] = 'pending' if running else 'applied'
         else:
             out[key] = 'unverified'

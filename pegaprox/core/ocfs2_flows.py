@@ -1830,8 +1830,10 @@ def _targets_step(run, trail, shells, nodes, d, targets):
 
 
 def _storage_create(run, trail, mgr, sid, nodes, mode):
+    # qcow2: thin, and both snapshot modes need it; a raw file on a directory takes none
     body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': 'images',
-            'is_mountpoint': 'yes', 'shared': 1, 'preallocation': 'off', 'nodes': ','.join(sorted(nodes))}
+            'is_mountpoint': 'yes', 'shared': 1, 'preallocation': 'off', 'format': 'qcow2',
+            'nodes': ','.join(sorted(nodes))}
     if mode == 'volume-chain':
         body['snapshot-as-volume-chain'] = 1
     ok, why = _pve_write(mgr, 'POST', '/storage', body)
