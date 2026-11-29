@@ -4,7 +4,8 @@ cluster never overlap - neither each other nor those of the next cycle.
 
 Time runs a hundred times faster here: the interval is 3 s instead of 300, the step between
 two starts at most 0.1 s instead of 10, and a node takes 10 ms to log in and 30 ms to answer
-the probe instead of about 1 s and 3 s. The probes are real answers, parsed and evaluated.
+the probe instead of about 1 s and 3 s. The probes are real answers, parsed and evaluated:
+that CPU time does not run faster, so a span is judged as it would take at real scale.
 
 MK Nov 2026
 """
@@ -84,6 +85,17 @@ def looks(monkeypatch):
     return seen
 
 
+def _real(took, cpu):
+    """A span of this run at real scale: its waits SCALE times as long, its CPU time as it is.
+    Judged by wall time alone, a slow runner failed the one-cluster cycle, whose 25 looks
+    follow each other, on the parsing and evaluating it does at the speed of the real one."""
+    return max(0.0, took - cpu) * SCALE + cpu
+
+
+def _within(took, cpu, share):
+    return _real(took, cpu) < share * H.INTERVAL * SCALE
+
+
 def _no_overlap(spans):
     spans = sorted(spans)
     return all(b[0] >= a[1] for a, b in zip(spans, spans[1:]))
@@ -92,11 +104,11 @@ def _no_overlap(spans):
 @pytest.mark.parametrize('clusters', [5, 1], ids=['five-clusters', 'one-cluster'])
 def test_one_cycle_of_200_nodes_in_25_domains_stays_well_inside_the_interval(fleet, looks, clusters):
     logins = fleet(clusters)
-    t0 = time.monotonic()
+    t0, c0 = time.monotonic(), time.process_time()
     assert H.run_cycle() is True
-    took = time.monotonic() - t0
+    took, cpu = time.monotonic() - t0, time.process_time() - c0
     # the starts spread over half of the interval; the cycle ends shortly after the last one
-    assert took < 0.7 * H.INTERVAL, took
+    assert _within(took, cpu, 0.7), (took, cpu)
     assert H._cycle['domains'] == DOMAINS
     assert len(logins.count) == DOMAINS * PER_DOMAIN and set(logins.count.values()) == {1}
     assert max(logins.most.values()) <= nodejobs.FANOUT
@@ -116,10 +128,10 @@ def test_the_next_cycle_starts_after_the_last_one_ended(fleet, looks):
     """Two cycles an interval apart, as the loop runs them: the second one's looks begin
     after the first one's ended, and each node was logged in to once per cycle."""
     logins = fleet(5)
-    t0 = time.monotonic()
+    t0, c0 = time.monotonic(), time.process_time()
     H.run_cycle()
     first_end = max(b for *_r, b in looks)
-    assert first_end - t0 < H.INTERVAL
+    assert _within(first_end - t0, time.process_time() - c0, 1.0)
     time.sleep(max(0.0, t0 + H.INTERVAL - time.monotonic()))
     H.run_cycle()
     second = [x for x in looks if x[2] >= t0 + H.INTERVAL]
@@ -145,8 +157,9 @@ def test_a_domain_whose_nodes_hang_holds_up_no_other_cluster(fleet, looks, monke
             s.run = slowed
         return s
     monkeypatch.setattr(H, '_opener', opener)
-    t0 = time.monotonic()
+    t0, c0 = time.monotonic(), time.process_time()
     H.run_cycle()
-    assert time.monotonic() - t0 < H.INTERVAL
+    took, cpu = time.monotonic() - t0, time.process_time() - c0
+    assert _within(took, cpu, 1.0), (took, cpu)
     others = [b for c, _n, _a, b in looks if c != 'cl0']
-    assert max(others) - t0 < 0.7 * H.INTERVAL
+    assert _within(max(others) - t0, cpu, 0.7), (max(others) - t0, cpu)
