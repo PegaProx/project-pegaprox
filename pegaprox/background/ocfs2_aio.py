@@ -27,9 +27,10 @@ neither does a live migration.
 
 A drive is parsed by its keys; aio changes, every other option keeps its place and its bytes.
 A drive string that does not parse whole, one with another change pending, a guest that is
-locked: left alone, and the status says why. Every change writes an audit entry per drive and
-a lifecycle notice to the channels of the cluster's ocfs2_health rules, and shows in the
-domain status (status()). Nothing here logs in to a node.
+locked, a stopped guest with other changes pending (a write would apply them): left alone, and
+the status says why. Every change writes an audit entry per drive and a lifecycle notice to the
+channels of the cluster's ocfs2_health rules, and shows in the domain status (status()).
+Nothing here logs in to a node.
 """
 
 import logging
@@ -41,7 +42,7 @@ import time
 from urllib.parse import quote
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_state
+from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_jobs, ocfs2_state
 from pegaprox.background import ocfs2_health
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,10 @@ SHOWN_MAX = 50
 RESOURCES_FRESH = 120      # the guest list of the live view, for names and running in the status
 FIX_MAX = 100              # guests per one-click fix
 FIX_DEADLINE = 900
+FIX_LEASE = 300            # renewed before each guest and each write of a fix job
+RUN_SECONDS = 60           # a run of the loop starts no further guest after this
+FOLLOW_TRIES = 8           # attempts at a copy that ended well, then it is left to the status
+FOLLOW_RETRY = 30          # seconds before the first retry, doubled each time
 API_TIMEOUT = 15
 
 # the tasks after which a guest may carry a disk that came without aio
@@ -77,6 +82,7 @@ _ALLOCATE = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:[0-9]+(?:\.[0-9]+)?')
 SWITCHED_OFF = ('Creating and changing OCFS2 datastores is switched off on this server '
                 '(Settings, OCFS2 datastores)')
 STANDBY = 'This is a standby instance: the active one changes the guests'
+LEASE_LOST = 'this job no longer holds its claim (marked interrupted or taken over)'
 
 _now = time.time
 _mono = time.monotonic
@@ -138,17 +144,15 @@ def drive_parts(value):
 
 
 def drive_volume(value):
-    """The volume of a drive string ('store:vol', 'store:32'), '' when it names none."""
+    """The volume of a drive string ('store:vol', 'store:32'), '' when it names none or
+    more than one. file= and volume= may stand anywhere in the string, as PVE reads it."""
     try:
         parts = drive_parts(value)
     except DriveUnreadable:
         return ''
-    key, part = parts[0]
-    if key is None:
-        return part
-    if key in ('file', 'volume'):
-        return part.partition('=')[2]
-    return ''
+    vols = [part if key is None else part.partition('=')[2]
+            for key, part in parts if key in (None, 'file', 'volume')]
+    return vols[0] if len(vols) == 1 else ''
 
 
 def drive_storage(value):
@@ -249,11 +253,14 @@ def on_ocfs2(cluster_id, storage, entry=None):
     return storage in ocfs2_storages(cluster_id, [entry] if isinstance(entry, dict) else None)
 
 
-def native_on_ocfs2(cluster_id, config, keys=None, storages=None):
+def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
     """Set aio in the drives of a config PegaProx is about to write, where they land on an
     OCFS2 datastore. Without `keys` only the drives that make a new volume (store:<GiB>,
     import-from); with them the drives of those keys, the volumes PegaProx imported and now
-    attaches. Changes `config` in place and returns the keys it changed."""
+    attaches. With `mgr` and no `storages`, a storage the database and the cache do not know
+    is looked up once in /storage while the cluster has OCFS2 mounts at all: a dir storage
+    made below a mount since the last look. Changes `config` in place and returns the keys
+    it changed."""
     if not isinstance(config, dict):
         return []
     on = None
@@ -267,6 +274,9 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None):
             if not (_ALLOCATE.fullmatch(drive_volume(value)) or any(p.startswith('import-from=') for p in parts[1:])):
                 continue
         if on is None:
+            on = ocfs2_storages(cluster_id, storages)
+        if drive_storage(value) not in on and on and storages is None and mgr is not None:
+            storages = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT) or ()
             on = ocfs2_storages(cluster_id, storages)
         if drive_storage(value) not in on:
             continue
@@ -328,16 +338,36 @@ def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None):
             f"the VM first.")
 
 
+def storage_targets(value):
+    """The storages a migration's targetstorage sends disks to: a bare storage id, or a
+    list of src:dst pairs (the target of each). A list of such texts counts each of them."""
+    if isinstance(value, str):
+        texts = [value]
+    elif isinstance(value, (list, tuple)):
+        texts = [v for v in value if isinstance(v, str)]
+    else:
+        texts = []
+    out = []
+    for text in texts:
+        for pair in text.split(','):
+            dst = pair.rpartition(':')[2].strip()
+            if dst and dst not in out:
+                out.append(dst)
+    return out
+
+
 def drives_elsewhere(mgr, node, vmid, storage):
-    """The disk keys of a VM that are not on `storage` now: what a migration onto it may copy
-    there, so that only those get aio once it is done. None when the config cannot be read."""
+    """The disk keys of a VM that are not on `storage` (one id or several) now: what a
+    migration onto it may copy there, so that only those get aio once it is done. None when
+    the config cannot be read."""
+    targets = {storage} if isinstance(storage, str) else set(storage or ())
     try:
         cfg = _get(mgr, f"/nodes/{quote(str(node), safe='')}/qemu/{int(vmid)}/config?current=1")
     except (TypeError, ValueError):
         return None
     if not isinstance(cfg, dict):
         return None
-    return sorted(k for k in cfg if _is_disk(k, cfg[k]) and drive_storage(cfg[k]) != storage)
+    return sorted(k for k in cfg if _is_disk(k, cfg[k]) and drive_storage(cfg[k]) not in targets)
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +419,31 @@ def plan_drives(rows, storages, only=None):
         if new is not None:
             out['change'].append((key, cur, new, old, after))
     return out
+
+
+def _aio_only(cur, pend):
+    """Whether a pending drive differs from the current one in its aio alone."""
+    try:
+        a = [p for p in drive_parts(cur) if p[0] != 'aio']
+        b = [p for p in drive_parts(pend) if p[0] != 'aio']
+    except DriveUnreadable:
+        return False
+    return a[:1] == b[:1] and sorted(a[1:]) == sorted(b[1:])
+
+
+def other_pending(rows):
+    """The keys of /pending rows that carry a change other than an aio of a drive: a config
+    write to a stopped VM applies every pending change, not only the one it sends."""
+    out = []
+    for r in rows or ():
+        if not isinstance(r, dict) or not isinstance(r.get('key'), str):
+            continue
+        cur, pend = r.get('value'), r.get('pending')
+        if r.get('delete'):
+            out.append(r['key'])
+        elif pend is not None and not (isinstance(cur, str) and isinstance(pend, str) and _aio_only(cur, pend)):
+            out.append(r['key'])
+    return sorted(out)
 
 
 def same_drive(a, b):
@@ -486,6 +541,13 @@ def fix_guest(mgr, cid, vmid, node, storages, *, only=None, gate=None):
     plan = plan_drives(rows, storages, only)
     out['waiting'], out['refused'], out['stores'] = plan['waiting'], plan['refused'], plan['stores']
     if not plan['change']:
+        return out
+    others = [] if out['running'] else other_pending(rows)
+    if others:
+        # PVE applies every pending change of a stopped VM with the write, deletions included
+        why = (f"other changes of this VM are pending ({', '.join(others[:6])}); a write now would apply "
+               f"them too - apply or revert them first")
+        out['refused'].extend((key, why) for key, _o, _n, _a, _b in plan['change'])
         return out
     if gate is not None and not gate():
         out['error'] = f"not written: {getattr(gate, 'why', '') or 'refused'}"
@@ -694,30 +756,46 @@ def _listed(cid, domains):
     return out
 
 
-def _where(resources, vmid):
+def _places(resources):
+    """{vmid: (node, type) or None} of a guest list, the first row of each VM id counting;
+    None where its node is no name PegaProx takes."""
+    out = {}
     for r in resources or ():
         try:
-            if int(r.get('vmid')) != vmid:
-                continue
+            vmid = int(r.get('vmid'))
         except (TypeError, ValueError):
             continue
+        if vmid in out:
+            continue
         node = r.get('node')
-        if isinstance(node, str) and ocfs2_state.NODE_RE.fullmatch(node):
-            return node, r.get('type')
-        return None
-    return None
+        out[vmid] = (node, r.get('type')) if isinstance(node, str) and ocfs2_state.NODE_RE.fullmatch(node) else None
+    return out
+
+
+def _where(resources, vmid):
+    return _places(resources).get(vmid)
 
 
 def _usable(mgr):
     return mgr is not None and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox' and getattr(mgr, 'is_connected', False)
 
 
+def _hold(job_id, holder):
+    """Push out the lease of a fix job; False when its row is no longer running under this
+    holder (marked interrupted, taken over) or the database cannot say."""
+    try:
+        return bool(ocfs2_state.renew_lease(job_id, holder, FIX_LEASE))
+    except Exception as e:
+        log.warning(f"[OCFS2] lease of aio fix {job_id} not renewed: {e}")
+        return False
+
+
 class _Gate:
     """Asked right before each write of the auto-fix and of a job: the switch and the role
-    as they are then."""
+    as they are then, and for a job (job_id, holder) that its row still holds the claim."""
 
-    def __init__(self, switch=True):
-        self.switch, self.why = switch, ''
+    def __init__(self, switch=True, job=None):
+        self.switch, self.job, self.why = switch, job, ''
 
     def __call__(self):
         if not ha.is_active():
@@ -726,6 +804,9 @@ class _Gate:
         if self.switch and not ocfs2_state.datastores_enabled():
             self.why = 'OCFS2 datastores were switched off'
             return False
+        if self.job is not None and not _hold(*self.job):
+            self.why = LEASE_LOST
+            return False
         return True
 
 
@@ -733,51 +814,77 @@ class _Gate:
 # one run of the loop
 # ---------------------------------------------------------------------------
 
-def _run_follow_ups(budget):
+def _run_follow_ups(budget, until=None):
     with _lock:
         todo = list(_follow)
     now = _now()
     asked = 0
     for f in todo:
-        if budget[0] <= 0 or asked >= FOLLOW_PER_RUN:
+        if budget[0] <= 0 or asked >= FOLLOW_PER_RUN or (until is not None and _mono() > until):
             break
+        if f.get('retry_at', 0) > now:
+            continue
         done = now - f['at'] > FOLLOW_KEEP
         mgr = cluster_managers.get(f['cid'])
         if not done and _usable(mgr) and not _board.holder(('aio', f['cid'])):
             asked += 1
-            try:
-                st = mgr.get_task_status(f['node'], f['upid'])
-            except Exception:
-                st = None
-            if isinstance(st, dict) and st.get('status') == 'stopped':
-                done = True
-                exit_status = str(st.get('exitstatus') or '')
-                if exit_status == 'OK' or exit_status.startswith('WARNINGS'):
-                    budget[0] -= 1
-                    _follow_up(mgr, f)
-        if done:
-            with _lock:
-                if f in _follow:
-                    _follow.remove(f)
+            if not f.get('ended'):
+                try:
+                    st = mgr.get_task_status(f['node'], f['upid'])
+                except Exception:
+                    st = None
+                if isinstance(st, dict) and st.get('status') == 'stopped':
+                    exit_status = str(st.get('exitstatus') or '')
+                    f['ended'] = exit_status == 'OK' or exit_status.startswith('WARNINGS')
+                    done = not f['ended']
+            if f.get('ended'):
+                budget[0] -= 1
+                done = _follow_up(mgr, f)
+                if not done:
+                    # a read that failed, a lock, a write PVE did not take: the copy stays queued
+                    f['tries'] = f.get('tries', 0) + 1
+                    f['retry_at'] = now + FOLLOW_RETRY * 2 ** (f['tries'] - 1)
+                    if f['tries'] >= FOLLOW_TRIES:
+                        done = True
+                        log.warning(f"[OCFS2] aio of VM {f['vmid']} after the {f['why']} on {f['cid']} given up "
+                                    f"after {f['tries']} tries; the status lists its drives")
+        with _lock:
+            for i, x in enumerate(_follow):
+                if x is f:
+                    del _follow[i]
+                    if not done:
+                        # behind the others: the next run asks the ones it did not reach first
+                        _follow.append(f)
+                    break
 
 
 def _follow_up(mgr, f):
+    """aio for the drives a copy that ended well left on OCFS2. True when that is settled
+    (written, nothing to write, or refused for a reason the status shows), False when it is
+    worth another try."""
     cid, vmid = f['cid'], f['vmid']
     try:
         storages = ocfs2_storages(cid)
         if not storages:
-            return
-        where = _where(ocfs2_health.pve_list(mgr, '/cluster/resources?type=vm', timeout=API_TIMEOUT), vmid)
+            return True
+        resources = ocfs2_health.pve_list(mgr, '/cluster/resources?type=vm', timeout=API_TIMEOUT)
+        if resources is None:
+            log.warning(f"[OCFS2] aio of VM {vmid} after the {f['why']} on {cid}: the guest list could not be read")
+            return False
+        where = _where(resources, vmid)
         if where is None or where[1] != 'qemu':
-            return
+            return True
         with _guest_lock(cid):
             # no switch here: the disk was made by PegaProx either way
             res = fix_guest(mgr, cid, vmid, where[0], storages, only=f['drives'], gate=_Gate(switch=False))
         _note(cid, res, 'system', None, _storage_domains(cid), why=f"after the {f['why']} by PegaProx")
         if res['error']:
             log.warning(f"[OCFS2] aio of VM {vmid} after the {f['why']} on {cid}: {res['error']}")
+            return False
+        return not any(c['state'] == 'unverified' for c in res['changed'])
     except Exception as e:
         log.warning(f"[OCFS2] aio of VM {vmid} after the {f['why']} on {cid} failed: {e}")
+        return False
 
 
 def _storage_domains(cid):
@@ -795,7 +902,7 @@ def _storage_domains(cid):
     return out
 
 
-def _run_autofix(budget):
+def _run_autofix(budget, until=None):
     try:
         domains = [d for d in ocfs2_state.list_domains() if d['aio_autofix'] and d['datastores']]
     except Exception as e:
@@ -810,29 +917,32 @@ def _run_autofix(budget):
         if not _usable(mgr) or _board.holder(('aio', cid)):
             continue
         _note_tasks(cid, mgr)
-        if budget[0] <= 0:
+        if budget[0] <= 0 or (until is not None and _mono() > until):
             continue
         sd = _domain_storages(cid, by[cid])
         listed = _listed(cid, by[cid])
         with _lock:
             dirty = sorted((_dirty.get(cid) or {}).items())
+        dirty_ids = {v for v, _why in dirty}
         # the guests a task touched first: they may not have started yet
         order = [(v, why) for v, why in dirty]
         order += [(v, 'listed') for v in sorted(listed)
-                  if v not in dict(dirty) and _looked.get((cid, v), 0) < listed[v]['checked_at']]
+                  if v not in dirty_ids and _looked.get((cid, v), 0) < listed[v]['checked_at']]
         if not order:
             continue
         resources = ocfs2_health.pve_list(mgr, '/cluster/resources?type=vm', timeout=API_TIMEOUT)
         if resources is None:
             continue
+        places = _places(resources)
         for vmid, why in order:
-            if budget[0] <= 0:
+            if budget[0] <= 0 or (until is not None and _mono() > until):
+                # what is left stays dirty or listed for the next run
                 break
             budget[0] -= 1
             with _lock:
                 (_dirty.get(cid) or {}).pop(vmid, None)
                 _looked[(cid, vmid)] = _now()
-            where = _where(resources, vmid)
+            where = places.get(vmid)
             if where is None or where[1] != 'qemu':
                 continue
             try:
@@ -859,12 +969,12 @@ def run_once():
     if not _run_lock.acquire(blocking=False):
         return False
     try:
-        budget = [GUESTS_PER_RUN]
+        budget, until = [GUESTS_PER_RUN], _mono() + RUN_SECONDS
         _forget_old()
         _prune_waiting()
-        _run_follow_ups(budget)
+        _run_follow_ups(budget, until)
         if ocfs2_state.datastores_enabled():
-            _run_autofix(budget)
+            _run_autofix(budget, until)
         else:
             with _lock:
                 _dirty.clear()
@@ -888,13 +998,24 @@ def _prune_waiting():
     found its drives fine: it was stopped and started, or its disk went elsewhere."""
     with _lock:
         todo = [(cid, vmid, w.get('domain'), w['at']) for cid, ws in _waiting.items() for vmid, w in ws.items()]
+    looks = {}
     for cid, vmid, domain, at in todo:
-        e = ocfs2_health.cached(cid, domain) if domain else None
-        if not e or (e.get('checked_at') or 0) <= at:
+        if not domain:
             continue
-        if not any(it.get('code') == 'disk_io_uring' and it.get('vmid') == vmid for it in e.get('items') or ()):
-            with _lock:
-                (_waiting.get(cid) or {}).pop(vmid, None)
+        if (cid, domain) not in looks:
+            # one copy of a domain's look for all its waiting guests
+            e = ocfs2_health.cached(cid, domain)
+            looks[(cid, domain)] = None if not e else (
+                e.get('checked_at') or 0,
+                {it.get('vmid') for it in e.get('items') or () if it.get('code') == 'disk_io_uring'})
+        look = looks[(cid, domain)]
+        if look is None or look[0] <= at or vmid in look[1]:
+            continue
+        with _lock:
+            cur = (_waiting.get(cid) or {}).get(vmid)
+            # a change written since the copy above is newer than the look: it stays
+            if cur is not None and cur['at'] == at:
+                _waiting[cid].pop(vmid, None)
 
 
 # ---------------------------------------------------------------------------
@@ -981,8 +1102,11 @@ def start_fix(cluster_id, guests=None, user='', ip=None):
         _board.register(job, [('aio', cluster_id)], lambda *_c: 'A fix of the aio settings runs in this cluster already')
     except nodejobs.Busy as e:
         raise FixRefused(str(e), 409)
+    holder = _holder()
     try:
-        job_id = ocfs2_state.start_job(cluster_id, 'aio-fix', f'aio:{cluster_id}', _holder(), FIX_DEADLINE + 120,
+        # a fix whose lease ran out (a restart, a failover) holds no claim any more
+        ocfs2_jobs.sweep()
+        job_id = ocfs2_state.start_job(cluster_id, 'aio-fix', f'aio:{cluster_id}', holder, FIX_LEASE,
                                        started_by=user or '')
     except ocfs2_state.ClaimHeld as e:
         _board.release(job)
@@ -994,7 +1118,7 @@ def start_fix(cluster_id, guests=None, user='', ip=None):
         _board.release(job)
         raise
     try:
-        _board.launch(job, _run_fix, cluster_id, job_id, targets, user or 'system', ip, left)
+        _board.launch(job, _run_fix, cluster_id, job_id, targets, user or 'system', ip, left, holder)
     except Exception:
         ocfs2_state.finish_job(job_id, 'failed', 'The job could not be started')
         raise FixRefused('The job could not be started', 503)
@@ -1011,7 +1135,7 @@ def _guest_line(res):
     return '; '.join(parts) or 'nothing to change'
 
 
-def _run_fix(job, cid, job_id, targets, user, ip, left=0):
+def _run_fix(job, cid, job_id, targets, user, ip, left=0, holder=None):
     ended = ('failed', 'The job was cut off')
 
     def step(name, state, message=''):
@@ -1030,13 +1154,17 @@ def _run_fix(job, cid, job_id, targets, user, ip, left=0):
             ended = ('failed', 'The guest list of the cluster could not be read')
             return
         sd = _domain_storages(cid, domains)
-        gate, good, bad = _Gate(), 0, 0
+        places = _places(resources)
+        lease = (job_id, holder) if holder else None
+        gate, good, bad = _Gate(job=lease), 0, 0
         for vmid, drives in sorted(targets.items()):
             if _mono() > end:
                 step('deadline', 'failed', f'{len(targets) - good - bad} VM(s) left for another run')
-                bad += 1
                 break
-            where = _where(resources, vmid)
+            if lease is not None and not _hold(*lease):
+                step('stop', 'failed', LEASE_LOST)
+                break
+            where = places.get(vmid)
             if where is None or where[1] != 'qemu':
                 step(f'VM {vmid}', 'failed', 'not in the guest list of the cluster as a VM')
                 bad += 1
@@ -1052,6 +1180,8 @@ def _run_fix(job, cid, job_id, targets, user, ip, left=0):
             if gate.why:
                 step('stop', 'failed', gate.why)
                 break
+        # what a deadline or a stop left out counts as not fixed too
+        bad = len(targets) - good
         if bad:
             ended = ('partial' if good else 'failed', f'{bad} VM(s) not fixed, see the steps')
         else:
@@ -1126,9 +1256,10 @@ def status(cluster_id, domain, now=None, vmid_ok=None):
     # what was changed after the look
     for r in recs:
         g = guests.get(r['vmid'])
-        if r['at'] >= checked and g is not None and r['drive'] in g['drives']:
+        # an unverified write stays listed, and the one-click fix may try it again
+        if r['at'] >= checked and g is not None and r['drive'] in g['drives'] and r['state'] != 'unverified':
             g['drives'].remove(r['drive'])
-            if r['state'] != 'applied':
+            if r['state'] == 'pending':
                 g['waiting'].append(r['drive'])
     for vmid, w in waits.items():
         if w['at'] >= checked or vmid in guests:

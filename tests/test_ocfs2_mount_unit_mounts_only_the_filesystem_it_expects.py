@@ -1,6 +1,8 @@
 """pegaprox-ocfs2@<storeid> (packaging/ocfs2/ocfs2-mount) on a made-up node, through a real bash:
 
   * it mounts the datastore through its fstab entry once everything checks out
+  * an OCFS2 mounted at the mountpoint already is taken for the datastore only after the same
+    checks and only on the datastore's own map; anything else fails and stays mounted
   * it refuses, with the reason and without mounting: a filesystem of another UUID, another
     cluster name, a device smaller than the filesystem, a cluster.conf or a running cluster
     (configfs) other than PegaProx set up, o2cb offline, no fstab entry or one for another
@@ -38,9 +40,36 @@ def test_it_mounts_the_datastore_once_everything_checks_out(node):
     assert out.returncode == 0, out.stdout
     assert node.called('mount') == [MP] and (MP, 'ocfs2') in node.mounts()
     assert os.path.isdir(node.path(MP))
+    # what is at the mountpoint was asked, before and after the mount
+    assert node.called('findmnt').count(f'-rn -o FSTYPE --mountpoint {MP}') == 2
     # mounted already: nothing to do, and nothing done
     out = _start(node)
     assert out.returncode == 0 and 'mounted already' in out.stdout and node.called('mount') == [MP]
+
+
+@pytest.mark.parametrize('setup, why', [
+    (lambda n: n.set_mounts([('/etc/pve', 'fuse'), (MP, 'ocfs2', '252:99')]),
+     'holds an OCFS2 filesystem that is not on'),
+    (lambda n: (n.set_mounts([('/etc/pve', 'fuse'), (MP, 'ocfs2', n.devnum(DATA))]),
+                n.set_sb(DATA, 'o2cb', CLUSTER, 'G', 'E' * 32, STOREID)), 'carries the filesystem EEEE'),
+    (lambda n: (n.set_mounts([('/etc/pve', 'fuse'), (MP, 'ocfs2', n.devnum(DATA))]),
+                os.unlink(n.path(f'etc/pegaprox/ocfs2/{STOREID}.conf'))), 'is missing'),
+    (lambda n: (n.set_mounts([('/etc/pve', 'fuse'), (MP, 'ocfs2', n.devnum(DATA))]),
+                os.unlink(n.path(f'dev/disk/by-id/dm-uuid-mpath-{DATA}'))), 'the multipath map of'),
+])
+def test_one_mounted_already_has_to_be_the_datastore_as_well(node, setup, why):
+    setup(node)
+    out = _start(node)
+    assert out.returncode == 1 and why in out.stdout, out.stdout
+    assert 'mounted already' not in out.stdout
+    # someone else's mount is reported, never taken down
+    assert node.called('mount') == [] and node.called('umount') == [] and (MP, 'ocfs2') in node.mounts()
+
+
+def test_a_mount_that_lands_on_another_device_is_no_success(node):
+    node.rec('mount', f'for a; do mp=$a; done\necho "$mp ocfs2 252:99" >> "{node.state}/mounts"\n')
+    out = _start(node)
+    assert out.returncode == 1 and 'is mounted, but not from' in out.stdout, out.stdout
 
 
 def _edit(node, rel, old, new):

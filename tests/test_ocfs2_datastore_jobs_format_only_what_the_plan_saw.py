@@ -177,9 +177,13 @@ def test_a_failure_after_mkfs_takes_back_all_but_the_filesystem_and_names_its_lu
     assert not [s for s in row['steps'] if s['step'] == 'rollback' and s['state'] == 'failed'], row['steps']
     _gone(env)
     assert (N.FREE in env.c.formatted) is made
-    assert N.FREE in row['error'] and 'stays on the LUN' in row['error']
     if step == 'mkfs':
+        # mkfs ran and failed: what is on the LUN is not known, and the error says so
         assert 'mkfs.ocfs2 ended with exit 1' in row['error']
+        assert N.FREE in row['error'] and 'may carry part of an OCFS2' in row['error']
+        assert 'stays on the LUN' not in row['error']
+    else:
+        assert N.FREE in row['error'] and 'stays on the LUN' in row['error']
     # the other datastore is not touched
     assert all(node.mounts.get('ocfsdata') == N.DATA for node in env.c.nodes.values())
 

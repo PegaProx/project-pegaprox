@@ -8,7 +8,8 @@ with the numbers sysfs gives them), the files PegaProx renders for the domain an
 datastore 'ocfsdata', and stub commands that write each call they get into calls/<name>.
 What the stubs answer comes from small state files a test changes:
 
-  state/mounts         "<mountpoint> <fstype>" per line, what findmnt sees; mount adds, umount takes
+  state/mounts         "<mountpoint> <fstype> [<maj:min>]" per line, what findmnt sees; mount adds
+                       (with the numbers of the device its fstab entry names), umount takes
   state/busy           present: umount says the target is busy, fuser lists a process
   state/units/<u>      "<enabled> <active>" of a unit for systemctl
   state/gone-<u>       present: systemd has no file for the unit (LoadState not-found)
@@ -16,6 +17,7 @@ What the stubs answer comes from small state files a test changes:
   state/quorate        present: pvecm status says Quorate: Yes
   state/apt-sim        what apt-get -s prints
 """
+import functools
 import os
 import subprocess
 
@@ -36,6 +38,19 @@ DATASTORE_ROW = {'storeid': STOREID, 'wwid': DATA, 'fs_uuid': DATA_UUID, 'size_b
                  'localalloc_mb': 4096}
 
 
+@functools.lru_cache(maxsize=None)
+def tool_path(name):
+    """Where this machine has `name`, looked up once per test run."""
+    return subprocess.run(['bash', '-c', f'command -v {name}'], capture_output=True, text=True).stdout.strip()
+
+
+def link_tools(real):
+    for t in EXTRA_TOOLS:
+        src = tool_path(t)
+        if src and not os.path.exists(os.path.join(real, t)):
+            os.symlink(src, os.path.join(real, t))
+
+
 def sb_row(dev, stack='o2cb', cluster=CLUSTER, flag='G', uuid=DATA_UUID, label=STOREID):
     """Header and row of `mounted.ocfs2 -d <dev>`, in its column layout."""
     w = max(len(dev), len('Device')) + 2
@@ -50,10 +65,7 @@ class ScriptNode(NodeRoot):
         self.calls = os.path.join(self.base, 'calls')
         for d in (self.state, self.calls, os.path.join(self.state, 'units'), os.path.join(self.state, 'sb')):
             os.makedirs(d, exist_ok=True)
-        for t in EXTRA_TOOLS:
-            src = subprocess.run(['bash', '-c', f'command -v {t}'], capture_output=True, text=True).stdout.strip()
-            if src and not os.path.exists(os.path.join(self.real, t)):
-                os.symlink(src, os.path.join(self.real, t))
+        link_tools(self.real)
         self._devices()
         self._confs()
         self._script_stubs()
@@ -100,19 +112,25 @@ class ScriptNode(NodeRoot):
         self.f('etc/pve/ha/manager_status', '{"master_node":"node2","node_status":{"node1":"online",'
                                             '"node2":"online","node3":"online"}}\n')
         self.f('proc/uptime', '120.50 300.00\n')
-        self.set_mounts([(f'/mnt/pve/{STOREID}', 'ocfs2'), ('/etc/pve', 'fuse'), ('/dlm', 'ocfs2_dlmfs')])
+        self.set_mounts([(f'/mnt/pve/{STOREID}', 'ocfs2', self.devnum(DATA)), ('/etc/pve', 'fuse'),
+                         ('/dlm', 'ocfs2_dlmfs')])
         for u in ('o2cb.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
                   f'pegaprox-ocfs2@{STOREID}.service', 'pegaprox-ocfs2-retry.timer'):
             self.set_unit(u, 'enabled', 'active')
         self.set_unit('ocfs2.service', 'masked', 'inactive')
 
+    def devnum(self, wwid):
+        """major:minor of the dm node of that LUN, as sysfs has it on this node"""
+        return f"252:{dm_of(self.i, wwid).split('-')[1]}"
+
     def set_mounts(self, rows):
+        """rows of (mountpoint, fstype) or (mountpoint, fstype, major:minor)"""
         with open(os.path.join(self.state, 'mounts'), 'w') as fh:
-            fh.write(''.join(f'{mp} {t}\n' for mp, t in rows))
+            fh.write(''.join(' '.join(row) + '\n' for row in rows))
 
     def mounts(self):
         with open(os.path.join(self.state, 'mounts')) as fh:
-            return [tuple(ln.split()) for ln in fh.read().splitlines() if ln.strip()]
+            return [tuple(ln.split()[:2]) for ln in fh.read().splitlines() if ln.strip()]
 
     def set_unit(self, unit, enabled, active):
         with open(os.path.join(self.state, 'units', unit), 'w') as fh:
@@ -164,15 +182,34 @@ class ScriptNode(NodeRoot):
             set --  $(printf '%s\\n' "$@" | sed -e 's/^\\(iflag\\|oflag\\)=direct,*/\\1=/' -e 's/,direct//' -e '/^[io]flag=$/d')
             exec "{real}/dd" "$@"
         ''')
-        stub(self.bin, 'findmnt', f'''\
-            mp=
-            while [ $# -gt 0 ]; do [ "$1" = --mountpoint ] && mp=$2; shift; done
-            while read -r m t; do [ "$m" = "$mp" ] && {{ echo "$t"; exit 0; }}; done < "{st}/mounts"
+        # the device numbers of what the fstab entry for a mountpoint names; not on PATH
+        devnum = os.path.join(self.base, 'devnum')
+        stub(self.base, 'devnum', f'''\
+            dev=$(awk -v m="$1" '$1 !~ /^#/ && $2 == m {{ print $1; exit }}' "{root}/etc/fstab")
+            n=$(readlink -f "{root}$dev" 2>/dev/null) || exit 0
+            cat "{root}/sys/block/${{n##*/}}/dev" 2>/dev/null || true
+        ''')
+        self.rec('findmnt', f'''\
+            mp=; cols=FSTYPE
+            while [ $# -gt 0 ]; do
+              case $1 in --mountpoint) mp=$2; shift ;; -o) cols=$2; shift ;; esac
+              shift
+            done
+            while read -r m t d; do
+              [ "$m" = "$mp" ] || continue
+              out=
+              for c in $(echo "$cols" | tr , ' '); do
+                case $c in FSTYPE) v=$t ;; MAJ:MIN) v=${{d:-0:0}} ;; TARGET) v=$m ;; *) exit 1 ;; esac
+                out="$out${{out:+ }}$v"
+              done
+              echo "$out"
+              exit 0
+            done < "{st}/mounts"
             exit 1
         ''')
         self.rec('mount', f'''\
             for a; do mp=$a; done
-            echo "$mp ocfs2" >> "{st}/mounts"
+            echo "$mp ocfs2 $("{devnum}" "$mp")" >> "{st}/mounts"
         ''')
         self.rec('umount', f'''\
             for a; do mp=$a; done
@@ -211,7 +248,10 @@ class ScriptNode(NodeRoot):
                 start|restart)
                   if [ -e "{st}/fail-$u" ]; then rc=1; continue; fi
                   echo "$e active" > "$f"
-                  case $u in pegaprox-ocfs2@*.service) i=${{u#pegaprox-ocfs2@}}; echo "/mnt/pve/${{i%.service}} ocfs2" >> "{st}/mounts" ;; esac ;;
+                  case $u in pegaprox-ocfs2@*.service)
+                    i=${{u#pegaprox-ocfs2@}}; m=/mnt/pve/${{i%.service}}
+                    echo "$m ocfs2 $("{devnum}" "$m")" >> "{st}/mounts" ;;
+                  esac ;;
                 stop) if [ -e "{st}/fail-$u" ]; then rc=1; continue; fi; echo "$e inactive" > "$f" ;;
                 mask) echo "masked $a" > "$f" ;;
                 unmask) echo "disabled $a" > "$f" ;;

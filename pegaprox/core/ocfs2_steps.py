@@ -22,16 +22,19 @@ after "log "):
     ~~end pp-ocfs2-step <step> ok|refused|failed
 
   mkfs        formats one heartbeat or data LUN: the map behind its by-id link, the size
-              the plan saw, then in the same script right before mkfs.ocfs2 its holders,
-              partitions, mounts, swap, LVM PVs, signatures (wipefs -n, blkid -p) and the
-              first and last 16 MiB; any hit refuses. mkfs.ocfs2 never gets --force and
-              always reads /dev/null, so its own question about an OCFS2 it finds aborts
+              the plan saw, the first and last 16 MiB, then in the same script right
+              before mkfs.ocfs2 its holders, partitions, mounts, swap, LVM PVs, signatures
+              (wipefs -n, blkid -p) and once more the map and its size; any hit refuses.
+              mkfs.ocfs2 never gets --force and always reads /dev/null, so its own
+              question about an OCFS2 it finds aborts
   superblock  what is on one LUN (mounted.ocfs2 -d and -f, debugfs.ocfs2): for an import
               and to check a fresh mkfs from every node
   region      o2cb add-heartbeat for each heartbeat LUN, o2cb heartbeat-mode global
   units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside
   mount       one datastore's unit started or stopped; never umount -l or -f, never a kill:
-              a busy mount aborts with the processes that use it
+              a busy mount aborts with the processes that use it. Only the filesystem on
+              the map of the LUN the datastore's conf names counts as the datastore; another
+              one at the mountpoint fails the step and stays mounted
   probe       O_DIRECT write and read on a datastore, and the io_uring growth test, which
               reports and never fails the step
   verify      the sha256 of cluster.conf and /etc/default/o2cb, the cluster in configfs as
@@ -72,6 +75,8 @@ UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'ma
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'o2cb-stop', 'o2cb-dropin-restore',
                  'o2cb-dropin-discard')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
+# o2cb-stop waits for a reload, the stop and, when o2cb stays up, a second reload
+O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
 APT_ACTIONS = ('simulate', 'install', 'hold', 'unhold', 'depends')
 
 
@@ -144,14 +149,17 @@ _doc() {
 _need() { local k; for k; do [ -n "${DOC[$k]+x}" ] || _refuse "$k is missing from the document"; done; }
 
 # OUT and RC of a command that may hang in the kernel, given up after $1 seconds: what is
-# stuck stays stuck, the step goes on and says so
+# stuck stays stuck, the step goes on and says so. OUT keeps the first 64 KiB; CUT=1 says
+# more came, so a check that reads OUT as the whole list must not pass on it
 OUT=
 RC=0
-# shellcheck disable=SC2329
+# shellcheck disable=SC2034 # a step that reads no list from OUT leaves it be
+CUT=0
+# shellcheck disable=SC2329,SC2034
 _bounded() {
   local t=$1 fd line stop end
   shift
-  OUT=; RC=124
+  OUT=; RC=124; CUT=0
   end="~~rc$RANDOM$RANDOM"
   # errexit holds in here too: the exit code is caught, or a failing command would end the
   # subshell before the end line and read as one that hangs
@@ -160,7 +168,7 @@ _bounded() {
   while [ "$SECONDS" -lt "$stop" ]; do
     IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
     case $line in "$end "*) RC=${line#"$end "}; break ;; esac
-    [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+    if [ "${#OUT}" -lt 65536 ]; then OUT+=$line$'\n'; else CUT=1; fi
   done
   exec {fd}<&-
   return 0
@@ -201,6 +209,7 @@ _dm_of() {
   [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
   DM=$d
 }
+# shellcheck disable=SC2329 # a step that reads no size leaves it be
 _bytes_of() {
   local s=
   IFS= read -r s 2>/dev/null < "$ROOT/sys/block/$1/size" || [ -n "$s" ] || { echo 0; return; }
@@ -270,17 +279,37 @@ printf 'dev %s %s\n' "$DM" "$HAVE"
 [ "$HAVE" = "$SIZE" ] || _refuse "$WWID has $HAVE bytes on this node, the plan saw $SIZE"
 [ "$HAVE" -ge 33554432 ] || _refuse "$WWID is smaller than 32 MiB"
 
+slaves=()
+for s in "$ROOT/sys/block/$DM/slaves/"*; do
+  [ -e "$s" ] || continue
+  slaves+=("${s##*/}")
+done
+[ "${#slaves[@]}" -gt 0 ] || _refuse "the map $DM has no paths"
+
 HITS=0
 _hit() { printf 'hit %s\n' "$(_safe "$*")"; HITS=$((HITS + 1)); }
+# the slow reads come first, so that what tells whether something uses the LUN is looked
+# at last, right before mkfs
+# shellcheck disable=SC2329 # through _bounded
+_zero() {
+  dd if="$ROOT$DEV" bs=1M iflag=direct,skip_bytes,count_bytes skip="$1" count=16777216 status=none |
+    cmp -s -n 16777216 - /dev/zero
+}
+for at in head tail; do
+  off=0
+  [ "$at" = tail ] && off=$((HAVE - 16777216))
+  _bounded 40 _zero "$off"
+  case $RC in
+    0) ;;
+    124) _hit "$at" "the read hangs" ;;
+    *) _hit "$at" "not zero" ;;
+  esac
+done
 for h in "$ROOT/sys/block/$DM/holders/"*; do
   [ -e "$h" ] || continue
   _hit holder "${h##*/}"
 done
-slaves=()
-for s in "$ROOT/sys/block/$DM/slaves/"*; do
-  [ -e "$s" ] || continue
-  s=${s##*/}
-  slaves+=("$s")
+for s in "${slaves[@]}"; do
   for h in "$ROOT/sys/block/$s/holders/"*; do
     [ -e "$h" ] || continue
     [ "${h##*/}" = "$DM" ] || _hit holder "${h##*/} on $s"
@@ -290,7 +319,6 @@ for s in "$ROOT/sys/block/$DM/slaves/"*; do
     _hit partition "${p##*/}"
   done
 done
-[ "${#slaves[@]}" -gt 0 ] || _refuse "the map $DM has no paths"
 # a mount or swap under any name counts: by device number and kernel name
 nums=()
 for d in "$DM" "${slaves[@]}"; do
@@ -310,6 +338,7 @@ while read -r sw _; do
 done < "$ROOT/proc/swaps"
 _bounded 30 pvs --readonly --noheadings -o pv_name
 [ "$RC" = 0 ] || _refuse "pvs did not answer (exit $RC), whether $WWID is an LVM PV cannot be told"
+[ "$CUT" = 0 ] || _refuse "pvs listed more than this step reads, whether $WWID is an LVM PV cannot be told"
 while read -r pv; do
   [ -n "$pv" ] || continue
   r=$(readlink -f -- "$ROOT$pv" 2>/dev/null) || r=$pv
@@ -330,25 +359,12 @@ case $RC in
   0) _hit signature "blkid $(printf '%s' "$OUT" | sed -n 's/^TYPE=//p' | head -n 1)" ;;
   *) _refuse "blkid did not answer (exit $RC)" ;;
 esac
-# shellcheck disable=SC2329 # through _bounded
-_zero() {
-  dd if="$ROOT$DEV" bs=1M iflag=direct,skip_bytes,count_bytes skip="$1" count=16777216 status=none |
-    cmp -s -n 16777216 - /dev/zero
-}
-for at in head tail; do
-  off=0
-  [ "$at" = tail ] && off=$((HAVE - 16777216))
-  _bounded 40 _zero "$off"
-  case $RC in
-    0) ;;
-    124) _hit "$at" "the read hangs" ;;
-    *) _hit "$at" "not zero" ;;
-  esac
-done
 [ "$HITS" = 0 ] || _refuse "$WWID is in use or not empty on this node"
 
-# the last look: the same map behind the same link, and time left for mkfs within the wait
+# the last look: the same map behind the same link with the size the plan saw, and time
+# left for mkfs within the wait
 _dm_of "$WWID" && [ "$DM" = "$FIRST" ] || _refuse "the map of $WWID changed while it was checked"
+[ "$(_bytes_of "$DM")" = "$SIZE" ] || _refuse "the size of $WWID changed while it was checked"
 [ "$SECONDS" -le "$CHECK_BUDGET" ] || _refuse "the checks took ${SECONDS}s, too long to format inside PegaProx's wait"
 printf 'mkfs start\n'
 rc=0
@@ -508,6 +524,7 @@ for a in "${acts[@]}"; do
   esac
 done
 _state() { systemctl "$1" -- "$2" 2>/dev/null || true; }
+_stopped() { [ "$1" = inactive ] || [ "$1" = failed ]; }
 _ok() { printf 'done %s %s\n' "$A" "$(_safe "$*")"; }
 # a stop or disable that failed because systemd has no file for the unit: nothing runs
 # from it and nothing enables it, as on a node a teardown cleaned before
@@ -527,8 +544,12 @@ _keep_sysctl() {
   [[ $a =~ ^-?[0-9]{1,10}$ ]] && [[ $b =~ ^-?[0-9]{1,10}$ ]] || { WHY="panic_on_oops and panic could not be read"; return 1; }
   mkdir -p -- "${KEPT%/*}"
   tmp=$(mktemp "${KEPT%/*}/.ocfs2-sysctl-XXXXXX") || { WHY="no temporary file next to ${KEPT#"$ROOT"}"; return 1; }
-  printf 'panic_on_oops=%s\npanic=%s\n' "$a" "$b" > "$tmp"
-  mv -f -T -- "$tmp" "$KEPT" || { rm -f -- "$tmp"; WHY="${KEPT#"$ROOT"} could not be written"; return 1; }
+  # errexit does not hold inside _act: a short write would become the baseline for good
+  if ! printf 'panic_on_oops=%s\npanic=%s\n' "$a" "$b" > "$tmp" || ! mv -f -T -- "$tmp" "$KEPT"; then
+    rm -f -- "$tmp"
+    WHY="${KEPT#"$ROOT"} could not be written"
+    return 1
+  fi
 }
 _act() {
   local v u s
@@ -578,10 +599,11 @@ _act() {
       _bounded 60 _sc daemon-reload
       _bounded 300 _sc stop -- o2cb.service
       s=$(_state is-active o2cb.service)
-      if [ "$s" = active ] || [ "$s" = deactivating ]; then
+      # stopped only where systemd says so; no answer is no stop
+      if ! _stopped "$s"; then
         if [ -f "$HELD" ] && [ ! -e "$DROPIN" ]; then mv -f -- "$HELD" "$DROPIN"; fi
         _bounded 60 _sc daemon-reload
-        WHY="o2cb did not stop (it is $(_safe "$s")); its drop-in is back"
+        WHY="o2cb did not stop (it is $(_safe "${s:-unknown}")); its drop-in is back"
         return 1
       fi
       _ok "stopped, drop-in held aside" ;;
@@ -594,6 +616,9 @@ _act() {
         [ "$RC" = 0 ] || { WHY="systemctl daemon-reload ended with exit $RC"; return 1; }
         _ok restored
       elif [ -f "$DROPIN" ]; then
+        # a retry after a restore whose reload failed: systemd may not know the file yet
+        _bounded 60 _sc daemon-reload
+        [ "$RC" = 0 ] || { WHY="systemctl daemon-reload ended with exit $RC"; return 1; }
         _ok "in place"
       else
         WHY="the drop-in of o2cb is neither in place nor held aside"
@@ -620,13 +645,14 @@ _act() {
         WHY="systemctl $v $u ended with exit $RC"
         return 1
       fi
-      # what the unit is afterwards, not what systemctl said
+      # what the unit is afterwards, not what systemctl said; is-active names a state for
+      # any unit, so no answer there is no stop
       case $v in
         enable) s=$(_state is-enabled "$u"); [ "$s" = enabled ] ;;
         enable-now) s="$(_state is-enabled "$u") $(_state is-active "$u")"; [ "$s" = 'enabled active' ] ;;
         disable) s=$(_state is-enabled "$u"); [ "$s" != enabled ] ;;
         start|restart) s=$(_state is-active "$u"); [ "$s" = active ] ;;
-        stop) s=$(_state is-active "$u"); [ "$s" != active ] && [ "$s" != deactivating ] ;;
+        stop) s=$(_state is-active "$u"); _stopped "$s" ;;
         mask) s=$(_state is-enabled "$u"); [ "$s" = masked ] ;;
         unmask) s=$(_state is-enabled "$u"); [ "$s" != masked ] ;;
       esac || { WHY="$u is $(_safe "${s:-unknown}") after systemctl $v"; return 1; }
@@ -658,6 +684,31 @@ ID=${DOC[STOREID]}
 case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
 MP=/mnt/pve/$ID
 UNIT=pegaprox-ocfs2@$ID.service
+CONF=/etc/pegaprox/ocfs2/$ID.conf
+# whether the filesystem at $MP sits on the map of the LUN the datastore's conf names: an
+# OCFS2 at the mountpoint is not by that alone this datastore. 2 when the conf names no
+# single LUN, so nothing can be told
+_ours() {
+  local line w='' n=0 lines=0 dev='' got
+  [ -f "$ROOT$CONF" ] && [ ! -L "$ROOT$CONF" ] || return 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    lines=$((lines + 1))
+    [ "$lines" -le 200 ] || return 2
+    case $line in WWID=*) n=$((n + 1)); w=${line#WWID=} ;; esac
+  done < "$ROOT$CONF"
+  [ "$n" = 1 ] && [[ $w =~ $RX_WWID ]] || return 2
+  _dm_of "$w" || return 1
+  IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$DM/dev" || [ -n "$dev" ] || return 1
+  got=$(findmnt -rn -o MAJ:MIN --mountpoint "$MP" 2>/dev/null) || return 1
+  [ -n "$dev" ] && [ "$got" = "$dev" ]
+}
+# fails unless what is mounted at $MP is this datastore; another filesystem stays mounted
+_only_ours() {
+  local rc=0
+  _ours || rc=$?
+  [ "$rc" != 2 ] || _fail "$CONF names no single LUN, so whether the OCFS2 at $MP is $ID cannot be told; it stays mounted"
+  [ "$rc" = 0 ] || _fail "$MP holds an OCFS2 filesystem that is not on the LUN of $ID; it stays mounted"
+}
 # shellcheck disable=SC2329 # through _bounded
 _fuser() { fuser -vm "$MP" 2>&1; }
 # the processes on the mount, as fuser -v lists them; nothing is ever killed
@@ -676,11 +727,13 @@ _users() {
 }
 if [ "${DOC[ACTION]}" = mount ]; then
   if _mounted "$MP"; then
+    _only_ours
     printf 'mounted %s already\n' "$ID"
     _end ok 0
   fi
   _bounded 330 _sc start -- "$UNIT"
   if _mounted "$MP"; then
+    _ours || _fail "$MP is mounted after systemctl start, but not from the LUN of $ID"
     printf 'mounted %s\n' "$ID"
     _end ok 0
   fi
@@ -692,6 +745,7 @@ if ! _mounted "$MP"; then
   printf 'unmounted %s already\n' "$ID"
   _end ok 0
 fi
+_only_ours
 rc=0
 _users || rc=$?
 [ "$rc" != 2 ] || _fail "whether processes use $MP cannot be told (fuser exit $RC)"
@@ -729,10 +783,12 @@ MP=/mnt/pve/$ID
 _mounted "$MP" || _fail "$MP is no OCFS2 mount on this node"
 HOST=$(hostname -s 2>/dev/null || true)
 [[ $HOST =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || _fail "the short host name of this node is not one Proxmox VE takes"
+# each probe writes a file of its own: the gate probes the same mount on its own schedule,
+# and a probe that hangs may still hold its file when the next one runs
 # shellcheck disable=SC2329 # through _bounded, like _uring
 _odirect() {
-  local f=$1 rc=1
-  rm -f -- "$f"
+  local f rc=1
+  f=$(mktemp -- "$1.XXXXXX") || return 1
   if head -c 4096 /dev/zero | tr '\0' P | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync status=none &&
     dd if="$f" bs=4096 count=1 iflag=direct status=none | cmp -s - <(head -c 4096 /dev/zero | tr '\0' P); then
     rc=0
@@ -744,8 +800,8 @@ _odirect() {
 # dm-multipath, where PVE picks io_uring for a disk without an aio setting
 # shellcheck disable=SC2329
 _uring() {
-  local f=$1 rc=0
-  rm -f -- "$f"
+  local f rc=0
+  f=$(mktemp -- "$1.XXXXXX") || return 3
   qemu-img create -q -f qcow2 "$f" 256M || { rm -f -- "$f"; return 3; }
   qemu-io --image-opts "driver=qcow2,file.driver=file,file.filename=$f,file.aio=io_uring,cache.direct=on" \
     -c 'write -P 0x5a 0 1M' -c 'write -P 0x5a 64M 1M' -c 'write -P 0x5a 192M 4M' -c flush 2>&1 || rc=$?
@@ -763,7 +819,7 @@ if [ "${DOC[IO_URING]}" = 0 ]; then
 elif ! command -v qemu-io >/dev/null 2>&1 || ! command -v qemu-img >/dev/null 2>&1; then
   printf 'uring unavailable\n'
 else
-  _bounded 60 _uring "$ROOT$MP/.pegaprox-uring-$HOST.qcow2"
+  _bounded 60 _uring "$ROOT$MP/.pegaprox-uring-$HOST"
   if [ "$RC" = 124 ]; then
     printf 'uring hanging\n'
   elif printf '%s' "$OUT" | grep -q 'Input/output error'; then
@@ -879,6 +935,7 @@ RX_DEP='^ *[|]?(Pre)?Depends: (.+)$'
 RX_VIRTUAL='^<([a-z0-9][a-z0-9+.:-]{0,80})>$'
 LOG=$ROOT/var/log/pegaprox-ocfs2-apt.log
 RCF=$ROOT/run/pegaprox-ocfs2-apt.rc
+PIDF=$ROOT/run/pegaprox-ocfs2-apt.pid
 _v() { [[ $1 =~ ^[A-Za-z0-9.+~:_-]{1,64}$ ]] && printf '%s' "$1" || printf '?'; }
 _p() { [[ $1 =~ ^[a-z0-9][a-z0-9+.:-]{0,80}$ ]] && printf '%s' "$1" || printf '?'; }
 _requested() { local p; for p in "${PKGS[@]}"; do [ "$p" = "${1%%:*}" ] && return 0; done; return 1; }
@@ -888,6 +945,8 @@ _simulate() {
   local line
   _bounded 150 apt-get -s -o Debug::NoLocking=true install --no-install-recommends -- "${PKGS[@]}"
   [ "$RC" = 0 ] || { printf '%s' "$OUT" | tail -n 20 | _log; _fail "apt-get -s ended with exit $RC"; }
+  # a removal or upgrade past the part read would go unseen
+  [ "$CUT" = 0 ] || _fail "apt-get -s printed more than this step reads"
   OTHER=0
   while IFS= read -r line; do
     if [[ $line =~ $RX_UPGRADE ]]; then
@@ -902,21 +961,47 @@ _simulate() {
   done <<< "$OUT"
 }
 _status() { dpkg-query -W -f='${Status} ${Version}' -- "$1" 2>/dev/null || true; }
+# the pid of an install an earlier step started and that still runs: its shell wrote the pid
+# file, has not written its exit code yet, and the process still goes by its name
+EARLIER=
+_earlier() {
+  local pid='' cmd
+  EARLIER=
+  [ ! -s "$RCF" ] || return 1
+  IFS= read -r pid 2>/dev/null < "$PIDF" || [ -n "$pid" ] || return 1
+  [[ $pid =~ ^[0-9]{1,10}$ ]] && [ -r "$ROOT/proc/$pid/cmdline" ] || return 1
+  cmd=$(tr '\0' '\n' < "$ROOT/proc/$pid/cmdline") || return 1
+  [[ $'\n'$cmd$'\n' == *$'\npegaprox-ocfs2-apt\n'* ]] || return 1
+  EARLIER=$pid
+}
 case ${DOC[ACTION]} in
   simulate)
     _simulate ;;
   install)
+    # a second one would only fail on the lock of the first and write over its log
+    if _earlier; then
+      _fail "an apt-get install started before still runs (pid $EARLIER); /var/log/pegaprox-ocfs2-apt.log has its output, try again once it has ended"
+    fi
     # what apt would do now, not what it would have done when the plan was made
     _simulate
     [ "$OTHER" = 0 ] || _refuse "installing would remove or upgrade other packages"
     mkdir -p -- "${LOG%/*}" "${RCF%/*}"
-    rm -f -- "$RCF"
-    # on its own session with its output in a file: a cut SSH login does not cut dpkg short
+    rm -f -- "$RCF" "$PIDF"
+    # on its own session with its output in a file: a cut SSH login does not cut dpkg short.
+    # Its shell writes its pid first and runs under the name pegaprox-ocfs2-apt, so that a
+    # later step can tell it still runs; it keeps none of the step's input or output open
     # shellcheck disable=SC2016 # the inner shell expands them, the values come as arguments
-    setsid -f bash -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -- "${@:3}" > "$1" 2>&1 < /dev/null; echo "$?" > "$2"' _ "$LOG" "$RCF" "${PKGS[@]}"
+    setsid -f bash -c 'echo "$$" > "$3"; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -- "${@:4}" > "$1" 2>&1 < /dev/null; echo "$?" > "$2"' pegaprox-ocfs2-apt "$LOG" "$RCF" "$PIDF" "${PKGS[@]}" < /dev/null > /dev/null 2>&1
     stop=$((SECONDS + APT_RUN))
     until [ -s "$RCF" ]; do
-      [ "$SECONDS" -lt "$stop" ] || _fail "apt-get still runs after ${APT_RUN}s; /var/log/pegaprox-ocfs2-apt.log has its output"
+      if [ "$SECONDS" -ge "$stop" ]; then
+        pid=
+        IFS= read -r pid 2>/dev/null < "$PIDF" || true
+        [[ $pid =~ ^[0-9]{1,10}$ ]] || pid=unknown
+        # never killed: dpkg cut short leaves the package database half done. The next
+        # install refuses while this one runs
+        _fail "apt-get still runs after ${APT_RUN}s (pid $pid), it is left to finish; /var/log/pegaprox-ocfs2-apt.log has its output"
+      fi
       sleep 2
     done
     rc=$(head -c 8 "$RCF")
@@ -936,6 +1021,7 @@ case ${DOC[ACTION]} in
     [ "$RC" = 0 ] || _fail "apt-mark ${DOC[ACTION]} ended with exit $RC"
     _bounded 60 apt-mark showhold
     [ "$RC" = 0 ] || _fail "apt-mark showhold ended with exit $RC"
+    [ "$CUT" = 0 ] || _fail "apt-mark showhold printed more than this step reads"
     for p in "${PKGS[@]}"; do
       if printf '%s' "$OUT" | grep -qxF -- "$p"; then
         [ "${DOC[ACTION]}" = hold ] || _fail "$p is still held"
@@ -949,6 +1035,7 @@ case ${DOC[ACTION]} in
     for p in "${PKGS[@]}"; do
       _bounded 60 apt-cache depends --important -- "$p"
       [ "$RC" = 0 ] || _fail "apt-cache depends $p ended with exit $RC"
+      [ "$CUT" = 0 ] || _fail "apt-cache depends $p printed more than this step reads"
       while IFS= read -r line; do
         [[ $line =~ $RX_DEP ]] || continue
         d=${BASH_REMATCH[2]}
@@ -973,7 +1060,7 @@ _USES = {
     'superblock': ('rx_wwid', 'dm', 'sb'),
     'region': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
     'units': ('rx_storeid', 'sc'),
-    'mount': ('rx_storeid', 'sc', 'mounted'),
+    'mount': ('rx_wwid', 'rx_storeid', 'sc', 'dm', 'mounted'),
     'probe': ('rx_storeid', 'mounted'),
     'verify': ('rx_cluster',),
     'apt': ('rx_pkg',),
@@ -1064,7 +1151,8 @@ def regions(cluster, wwids):
     ws = [_checked(F.check_wwid, w) for w in wwids or ()]
     if not 1 <= len(ws) <= S.HB_LUNS_MAX or len(set(ws)) != len(ws):
         _err(f'1 to {S.HB_LUNS_MAX} heartbeat LUNs, each once')
-    return _call('region', [('CLUSTER', cluster), ('WWIDS', ','.join(ws))], 90 + 70 * len(ws),
+    # per LUN the superblock read (20 s) and add-heartbeat (60 s), then heartbeat-mode (60 s)
+    return _call('region', [('CLUSTER', cluster), ('WWIDS', ','.join(ws))], 90 + 80 * len(ws),
                  {'cluster': cluster, 'wwids': ws})
 
 
@@ -1100,7 +1188,8 @@ def units(actions):
     acts = [_action(a) for a in actions or ()]
     if not 1 <= len(acts) <= 32:
         _err('1 to 32 unit actions')
-    timeout = 30 + sum(310 if a.split(':')[0] in SLOW_ACTIONS else 70 for a in acts)
+    timeout = 30 + sum(O2CB_STOP_BUDGET if a == 'o2cb-stop' else 310 if a.split(':')[0] in SLOW_ACTIONS else 70
+                       for a in acts)
     return _call('units', [('ACTIONS', ','.join(acts))], min(timeout, nodejobs.BUDGET_MAX), {'actions': acts})
 
 
@@ -1357,7 +1446,9 @@ def _p_superblock(call, res, got):
     elif res['present'] is False:
         res['_complete'] = seen == ['nodev']
     else:
-        res['_complete'] = seen[:2] == ['dev', 'sb'] and len(seen) == 5
+        # each fact once, in the order the script tells them; "unknown <fact>" stands for its own
+        facts = [m.group(1) if v == 'unknown' else v for v, m in got]
+        res['_complete'] = facts == ['dev', 'sb', 'mountedon', 'geometry', 'clusters']
     res['_why'] = 'the answer lacks a part of what is on the LUN'
 
 
@@ -1426,7 +1517,13 @@ def _p_verify(call, res, got):
                hbregions={})
     files = {}
     hb = {}
+    told = collections.Counter()
     for v, m in got:
+        # every fact once: a second one would overwrite the first unseen
+        key = (v, m.group(1)) if v in ('file', 'hb', 'hbregion') else (v,)
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f'{" ".join(k for k in key if k)} is there twice')
         if v == 'file':
             files[m.group(1)] = m.group(2)
         elif v == 'configfs':
@@ -1436,17 +1533,20 @@ def _p_verify(call, res, got):
             res['o2cb'] = m.group(1)
         elif v == 'hb' and m.group(1):
             hb[m.group(1)] = _ints(m.group(2))
-        elif v == 'hb':
-            hb = None
         elif v == 'hbregion':
             res['hbregions'][m.group(1)] = _ints(m.group(2))
     for key, name in (('cluster_conf', 'cluster.conf'), ('o2cb_defaults', 'o2cb')):
         val = files.get(name)
         res[key] = val if val and len(val) == 64 else None
-    if hb is not None and set(hb) != {'livenodes', 'live_regions', 'quorum_regions', 'failed_regions'} and hb:
+    # the heartbeat is either "hb unknown" alone or all four of its facts
+    unknown = told[('hb', None)] == 1
+    if unknown and (hb or res['hbregions']):
+        raise _Odd('the heartbeat is unknown and told at once')
+    if hb and set(hb) != {'livenodes', 'live_regions', 'quorum_regions', 'failed_regions'}:
         raise _Odd('the heartbeat is only partly there')
     res['heartbeat'] = hb if hb else None
-    res['_complete'] = set(files) == {'cluster.conf', 'o2cb'} and res['online'] is not None and res['o2cb'] is not None
+    res['_complete'] = set(files) == {'cluster.conf', 'o2cb'} and res['online'] is not None \
+        and res['o2cb'] is not None and (unknown or bool(hb))
     res['_why'] = 'the answer lacks a part of the domain state'
 
 

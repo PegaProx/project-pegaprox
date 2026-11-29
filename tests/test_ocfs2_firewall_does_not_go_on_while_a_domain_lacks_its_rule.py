@@ -12,7 +12,7 @@ import pytest
 
 import _ocfs2_node as N
 from _ocfs2_flows import CID, Cluster, db_domain, make_env
-from pegaprox.core import ocfs2_eval, ocfs2_flows as FL
+from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_flows as FL
 
 URL = f'/api/clusters/{CID}/datacenter/firewall/options'
 IPSET = ocfs2_eval.ipset_name(N.CLUSTER)
@@ -81,7 +81,11 @@ def test_the_rule_written_by_the_domain_job_is_one_the_check_takes(db, monkeypat
     env = make_env(monkeypatch, Cluster())
     FL._ensure_firewall(type('R', (), {'log': lambda *a: None})(), FL._Trail(None), env.mgr, N.CLUSTER, IPS)
     assert FL.firewall_state(env.mgr, N.CLUSTER, IPS) == ('ok', None)
-    with pytest.raises(Exception):
+    writes = len(env.pve.writes)
+    with pytest.raises(nodejobs.StepFailed) as e:
         FL._ensure_firewall(type('R', (), {'log': lambda *a: None})(), FL._Trail(None), env.mgr, N.CLUSTER, IPS)
+    # one that is there already is nobody's to change: refused before any write
+    assert e.value.step == 'firewall' and 'there already' in e.value.message
+    assert len(env.pve.writes) == writes
     FL._drop_firewall(env.mgr, N.CLUSTER, 'test')
     assert env.pve.ipsets == {} and env.pve.rules == []

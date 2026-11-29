@@ -403,11 +403,12 @@ def _final_image_url(url, probe, check):
 
 
 def _imported_volume(out, storage, vmid):
-    """The volume qm importdisk reports ("Successfully imported disk as 'unused0:<volid>'").
-    A directory storage names it <vmid>/vm-<vmid>-disk-0.<format>, LVM and ZFS vm-<vmid>-disk-0,
-    so the name is the storage's to give. Only a disk of this VM on this storage is taken;
-    without one the LVM/ZFS name stays, and qm set says so if it is not there."""
-    for vol in re.findall(r"unused[0-9]+:([^'\s]+)", out or ''):
+    """The volume qm importdisk reports ("Successfully imported disk as 'unused0:<volid>'", or
+    "unused0: successfully imported disk '<volid>'" from the newer qm). A directory storage
+    names it <vmid>/vm-<vmid>-disk-0.<format>, LVM and ZFS vm-<vmid>-disk-0, so the name is the
+    storage's to give. Only a disk of this VM on this storage is taken; without one the LVM/ZFS
+    name stays, and qm set says so if it is not there."""
+    for vol in re.findall(r"unused[0-9]+:\s*(?:(?i:successfully imported disk)\s+)?'?([^'\s]+)", out or ''):
         store, _, name = vol.partition(':')
         if store == storage and re.fullmatch(rf'(?:{vmid}/)?vm-{vmid}-disk-[0-9]+(?:\.(?:raw|qcow2|vmdk))?', name):
             return vol

@@ -8,6 +8,8 @@ is no shellcheck; CI has one), and the units are units systemd would take.
   * the units order the boot as the domain needs it: the SAN unit before o2cb, the
     datastores after o2cb and before the guests and the gate, the gate before HA and the
     guests without requiring anything; o2cb requires the SAN unit and refuses a manual stop
+  * a unit gives its script the time the script's own waits add up to, and a retry run has
+    time for every unit it waits on
 
 MK Nov 2026
 """
@@ -98,6 +100,32 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert timer['OnBootSec'] == ['3min'] and timer['OnUnitInactiveSec'] == ['2min']
     assert _unit('ocfs2.service.d-50-pegaprox.conf') == {'ExecStop': ['', '/bin/true']}
     assert _unit('sysctl-90-pegaprox-ocfs2.conf') == {'kernel.panic_on_oops ': [' 1'], 'kernel.panic ': [' 30']}
+
+
+def _seconds(unit, key):
+    (v,) = _unit(unit)[key]
+    assert re.fullmatch(r'[0-9]+', v), (unit, key, v)
+    return int(v)
+
+
+def test_the_datastore_unit_gives_its_script_the_time_of_every_wait():
+    with open(os.path.join(PKG, 'ocfs2-mount')) as fh:
+        text = fh.read()
+    start = text[text.index('do_start() {'):text.index('do_stop() {')]
+    wait = int(re.search(r'^WAIT=([0-9]+)$', text, re.M).group(1))
+    bounded = [int(n) for n in re.findall(r'_bounded ([0-9]+) ', start)]
+    assert wait == 120 and sorted(bounded) == [20, 120]
+    # the map, the superblock and the mount one after the other, and a little for the rest
+    assert _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec') >= wait + sum(bounded) + 15
+
+
+def test_a_retry_run_has_time_for_every_unit_it_waits_on():
+    # the SAN unit and o2cb (systemd's default 90 s), then the datastore units side by side,
+    # then the gate
+    need = (_seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') + 90
+            + _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec')
+            + _seconds('pegaprox-ocfs2-gate.service', 'TimeoutStartSec'))
+    assert _seconds('pegaprox-ocfs2-retry.service', 'TimeoutStartSec') > need
 
 
 def test_systemd_takes_the_units_where_it_is_there(tmp_path):

@@ -45,7 +45,7 @@ def test_a_look_keeps_who_has_a_datastore_mounted_its_size_and_the_node_scripts(
     answers = health_answers(fw=N.cluster_fw(), per_node={2: {'mounted': False}})
     v = _look(loop, answers)
     ds = v['datastores'][0]
-    assert ds['mounted_on'] == ['node1', 'node3']
+    assert ds['mounted_on'] == ['node1', 'node3'] and ds['mounts_unread'] == []
     assert (ds['size_bytes'], ds['used_bytes']) == (107374182400, 14600372224)
     assert v['scripts'] == {n: N.SHIPPED['version'] for n in N.NODES}
     assert 'scripts_outdated' not in {i['code'] for i in v['items']}
@@ -69,6 +69,23 @@ def test_a_node_that_was_not_read_is_neither_mounted_nor_on_any_version(loop):
     assert v['datastores'][0]['mounted_on'] == ['node1', 'node3']
     assert 'node2' not in v['scripts']
     assert 'scripts_outdated' not in {i['code'] for i in v['items']}
+
+
+def test_a_node_whose_mounts_tell_nothing_is_named_unread_not_unmounted(loop):
+    # node2 answers, but its mount list does not parse; node3 does not answer at all
+    answers = health_answers(fw=N.cluster_fw(), per_node={2: {'override': {'mounts': ['garbage']}}})
+    answers['node3'] = None
+    v = _look(loop, answers)
+    ds = v['datastores'][0]
+    assert ds['mounted_on'] == ['node1'] and ds['mounts_unread'] == ['node2', 'node3']
+    assert H.public_view(v)['datastores'][0]['mounts_unread'] == ['node2', 'node3']
+
+
+def test_a_cut_mount_list_without_the_datastore_says_nothing_about_it(loop):
+    cut = ['mount /mnt/pve/other /dev/mapper/x 252:99 rw', 'check skipped', 'more', 'mounts 2']
+    v = _look(loop, health_answers(fw=N.cluster_fw(), per_node={2: {'override': {'mounts': cut}}}))
+    ds = v['datastores'][0]
+    assert ds['mounted_on'] == ['node1', 'node3'] and ds['mounts_unread'] == ['node2']
 
 
 def test_without_a_readable_node_the_mounts_are_unknown_not_none(loop):

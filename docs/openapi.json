@@ -7865,13 +7865,16 @@
             "description": "Success"
           },
           "400": {
-            "description": "Bad request"
+            "description": "Bad request: the body is no JSON object, or enable is a list or an object"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Switching the firewall on while an OCFS2 domain of the cluster lacks its IPSet or its o2net rule (code OCFS2_FIREWALL_RULE_MISSING)"
           }
         },
         "parameters": [
@@ -25900,6 +25903,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The storage is an OCFS2 datastore PegaProx manages (code OCFS2_DATASTORE): remove it in the OCFS2 datastores panel, which unmounts it on every node first"
+          },
+          "503": {
+            "description": "Whether the storage is an OCFS2 datastore could not be read; nothing was deleted"
           }
         },
         "summary": "Delete storage",
@@ -54672,6 +54681,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "nodes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node names, comma separated; the online nodes of the cluster when left out"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -54725,6 +54743,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "nodes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node names, comma separated; the online nodes of the cluster when left out"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -54770,6 +54797,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "nodes",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node names that would form the domain, comma separated"
+          },
+          {
+            "name": "wwids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The WWIDs of the LUNs chosen so far, comma separated"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -54800,7 +54845,7 @@
             "description": "Bad request"
           },
           "401": {
-            "description": "Not authenticated, or the password does not confirm it"
+            "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
@@ -54809,13 +54854,13 @@
             "description": "The job started: {success, job_id, job}"
           },
           "404": {
-            "description": "Not found"
+            "description": "PegaProx manages no OCFS2 datastore in this cluster"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "No VM is listed with a drive on io_uring, or a fix of the aio settings runs in this cluster already"
           },
           "503": {
-            "description": "This is a standby instance"
+            "description": "This is a standby instance, or the cluster is not connected"
           }
         },
         "summary": "aio=native (threads for a cache that is not direct) on the guests and drives the status lists, as a job",
@@ -54854,7 +54899,8 @@
                           }
                         }
                       }
-                    }
+                    },
+                    "description": "The guests and drives to change; left out or empty: every guest the status lists"
                   }
                 }
               }
@@ -55202,7 +55248,7 @@
             "description": "Bad request"
           },
           "401": {
-            "description": "Not authenticated, or the password does not confirm it"
+            "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
@@ -55502,7 +55548,7 @@
             "description": "Bad request"
           },
           "401": {
-            "description": "Not authenticated, or the password does not confirm it"
+            "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
@@ -55511,10 +55557,10 @@
             "description": "The job started: {success, job_id, job}"
           },
           "404": {
-            "description": "Not found"
+            "description": "PegaProx manages no OCFS2 domain in this cluster"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim of the domain (claim_held), or the database holds more than one OCFS2 domain for this cluster"
           },
           "503": {
             "description": "This is a standby instance"
@@ -55582,11 +55628,11 @@
           "403": {
             "description": "Insufficient permissions"
           },
-          "409": {
-            "description": "Another OCFS2 read of this cluster runs"
-          },
           "503": {
             "description": "This is a standby instance"
+          },
+          "404": {
+            "description": "Cluster not found"
           }
         },
         "summary": "The OCFS2 jobs of the cluster, newest first, at most 50",
@@ -55633,11 +55679,11 @@
           "403": {
             "description": "Insufficient permissions"
           },
-          "409": {
-            "description": "Another OCFS2 read of this cluster runs"
-          },
           "503": {
             "description": "This is a standby instance"
+          },
+          "404": {
+            "description": "Job or cluster not found"
           }
         },
         "summary": "One OCFS2 job with its step log",
@@ -55708,6 +55754,141 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "op",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "domain-create",
+                "domain-delete",
+                "datastore-create",
+                "datastore-import",
+                "datastore-delete",
+                "datastore-mount",
+                "scripts-update"
+              ]
+            },
+            "description": "The change to plan"
+          },
+          {
+            "name": "nodes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create: the node names of the domain, comma separated"
+          },
+          {
+            "name": "hb",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create: the WWIDs of the heartbeat LUNs, comma separated"
+          },
+          {
+            "name": "arrays",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create: one array or controller label per heartbeat LUN, comma separated, in the order of hb"
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create: the display name of the domain, up to 64 characters"
+          },
+          {
+            "name": "packages",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "domain-create: 1 lets the job install missing packages (default 0)"
+          },
+          {
+            "name": "aio_autofix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "domain-create: the aio auto-fix of the domain (default 1)"
+          },
+          {
+            "name": "ha_maintenance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "domain-create: HA maintenance on a missing mount (default 1)"
+          },
+          {
+            "name": "wwid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "datastore-create, datastore-import: the WWID of the LUN"
+          },
+          {
+            "name": "storeid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "datastore-create, datastore-import, datastore-delete, datastore-mount: the storage id"
+          },
+          {
+            "name": "slots",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "description": "datastore-create: node slots, 0 for twice the nodes of the domain (default 0)"
+          },
+          {
+            "name": "snapshot_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "internal",
+                "volume-chain"
+              ]
+            },
+            "description": "datastore-create, datastore-import: default internal"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -55738,7 +55919,7 @@
             "description": "Bad request"
           },
           "401": {
-            "description": "Not authenticated, or the password does not confirm it"
+            "description": "Not authenticated"
           },
           "403": {
             "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"

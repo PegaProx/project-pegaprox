@@ -1,6 +1,7 @@
 """pegaprox-ocfs2-san (packaging/ocfs2/ocfs2-san) on a made-up node, through a real bash:
 
-  * with every heartbeat LUN there it logs in the targets that have no session yet and ends 0
+  * with every heartbeat LUN there it logs in the targets that have no session yet and ends 0;
+    the session list is read once for all targets
   * a heartbeat LUN that is missing after the wait fails the unit, visibly, naming it
   * a by-id link that leads to a path device, to a map of another WWID or to something that
     is no block device counts as missing; so does a map of no size
@@ -33,6 +34,15 @@ def test_with_every_heartbeat_lun_there_it_logs_in_and_ends_0(node):
     logins = [c for c in node.called('iscsiadm') if '--login' in c]
     assert logins == [f'-m node -T {TARGET} -p {PORTALS[1]}:3260 --login']
     assert node.called('mounted.ocfs2') == [f'-d /dev/disk/by-id/dm-uuid-mpath-{w}' for w in HB]
+
+
+def test_the_session_list_is_read_once_for_all_targets(node):
+    # a hanging iscsid costs the wait of one read, not one per target and past the login budget
+    out = node.run_file('ocfs2-san', wait=2)
+    assert out.returncode == 0, out.stdout
+    calls = node.called('iscsiadm')
+    assert [c for c in calls if '-m session' in c] == ['-m session']
+    assert [c for c in calls if '--login' in c] == [f'-m node -T {TARGET} -p {p}:3260 --login' for p in PORTALS]
 
 
 def test_a_missing_heartbeat_lun_fails_the_unit_after_the_wait(node):

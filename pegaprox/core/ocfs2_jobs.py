@@ -9,7 +9,8 @@ the job runs; a job whose lease ran out (the process died, the instance failed o
 marked interrupted by sweep() and never picked up again. What it left on the nodes is what
 the next plan reads.
 
-A job checks before each write that it may still write: its lease is its own, this
+A job checks before each write that it may still write: its row still says running, held
+by this process and within its lease (read from the table, not taken from memory), this
 instance is the active one, and ocfs2_enabled is on. The switch is read three times in
 all - for the plan, at the POST, and here before the first writing step.
 
@@ -22,6 +23,7 @@ import logging
 import os
 import socket
 import threading
+import time
 
 from pegaprox.core import ha, nodejobs, ocfs2_state
 
@@ -29,6 +31,8 @@ log = logging.getLogger(__name__)
 
 LEASE = 300
 RENEW_EVERY = 60
+FINISH_TRIES = 3
+FINISH_PAUSE = 1
 VIEW_KEYS = ('id', 'kind', 'state', 'error', 'created_at', 'finished_at', 'started_by', 'steps')
 LIST_MAX = 50
 
@@ -36,8 +40,13 @@ SWITCHED_OFF = ('Creating and changing OCFS2 datastores is switched off on this 
                 '(Settings, OCFS2 datastores)')
 STANDBY = 'This is a standby instance: the active one changes the OCFS2 domains'
 LEASE_LOST = 'This job no longer holds its lease (another instance took over or marked it interrupted)'
+LEASE_UNREAD = 'Whether this job still holds its lease could not be read; it writes nothing more'
 
 _board = nodejobs.Board('ocfs2')
+
+# the clocks of the keeper and of finish(); the tests set them
+_mono = time.monotonic
+_sleep = time.sleep
 
 
 class Refused(Exception):
@@ -130,15 +139,22 @@ class Run:
         return self.id
 
     def _keep(self):
+        renewed = _mono()
         while not self._stop.wait(RENEW_EVERY):
             try:
                 ok = ocfs2_state.renew_lease(self.id, self.holder, LEASE)
             except Exception as e:
                 log.warning(f"[OCFS2] lease of job {self.id} not renewed: {e}")
+                # by the next try the lease may have run out and the claim gone to another job
+                if _mono() - renewed >= LEASE - RENEW_EVERY:
+                    log.warning(f"[OCFS2] job {self.id} could not renew its lease for too long; it stops writing")
+                    self.lost = True
+                    return
                 continue
             if not ok:
                 self.lost = True
                 return
+            renewed = _mono()
 
     def log(self, step, state, message=''):
         try:
@@ -147,7 +163,18 @@ class Run:
             log.warning(f"[OCFS2] job {self.id}: step {step} not logged: {e}")
 
     def check(self, step):
-        """Raise StepFailed unless this job may write now."""
+        """Raise StepFailed unless this job may write now: its row is running, held by this
+        process and within its lease, then the switch and the role."""
+        if not self.lost:
+            try:
+                row = ocfs2_state.get_job(self.id, self.cluster_id)
+            except Exception as e:
+                log.warning(f"[OCFS2] job {self.id}: its row could not be read before {step}: {e}")
+                raise nodejobs.StepFailed(step, LEASE_UNREAD)
+            # the keeper may not have noticed yet: a sweep, another holder, a lease run out
+            if row is None or row.get('state') != 'running' or row.get('holder') != self.holder \
+                    or not (row.get('lease_until') or 0) > time.time():
+                self.lost = True
         if self.lost:
             raise nodejobs.StepFailed(step, LEASE_LOST)
         refused = write_refusal()
@@ -155,15 +182,28 @@ class Run:
             raise nodejobs.StepFailed(step, refused.message)
 
     def finish(self, state, error=''):
+        """End the row in `state`, once. A write that fails is tried again a few times: a job
+        that is over must not sit on its claim until the lease runs out and then read
+        interrupted."""
         self._stop.set()
         if self.ended is not None:
             return False
         self.ended = state
-        try:
-            return ocfs2_state.finish_job(self.id, state, error)
-        except Exception as e:
-            log.error(f"[OCFS2] job {self.id} could not be ended ({state}): {e}")
-            return False
+        for attempt in range(1, FINISH_TRIES + 1):
+            try:
+                return ocfs2_state.finish_job(self.id, state, error)
+            except Exception as e:
+                log.error(f"[OCFS2] job {self.id} could not be ended ({state}), try {attempt}: {e}")
+            # a write that raised may have gone through all the same
+            try:
+                row = self.row()
+            except Exception:
+                row = None
+            if row is not None and row.get('state') != 'running':
+                return row.get('state') == state
+            if attempt < FINISH_TRIES:
+                _sleep(FINISH_PAUSE * attempt)
+        return False
 
     def row(self):
         return ocfs2_state.get_job(self.id, self.cluster_id)

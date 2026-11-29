@@ -2041,14 +2041,28 @@ def delete_storage(cluster_id, storage_id):
     if _cerr:
         return _cerr
 
+    # MK Nov 2026 - an OCFS2 datastore PegaProx manages goes through its own removal, which
+    # unmounts it on every node first; the storage entry deleted alone leaves it mounted
+    try:
+        from pegaprox.core import ocfs2_state
+        managed = any(s['storeid'] == storage_id for d in ocfs2_state.list_domains(cluster_id)
+                      for s in d['datastores'])
+    except Exception as e:
+        logging.warning(f"OCFS2 datastores of {_sl(cluster_id)} unreadable, storage not deleted: {e}")
+        return jsonify({'error': 'Whether this storage is an OCFS2 datastore could not be read; nothing was deleted'}), 503
+    if managed:
+        return jsonify({'error': f"Storage '{storage_id}' is an OCFS2 datastore PegaProx manages. Remove it in the "
+                                 f"OCFS2 datastores panel: that unmounts it on every node first, while deleting the "
+                                 f"storage entry alone leaves it mounted.", 'code': 'OCFS2_DATASTORE'}), 409
+
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+
     try:
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/storage/{storage_id}"
-        
+
         response = manager._create_session().delete(url, timeout=10)
         
         if response.status_code == 200:

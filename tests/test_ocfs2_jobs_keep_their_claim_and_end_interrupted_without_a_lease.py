@@ -22,9 +22,24 @@ CID = 'cluster_1'
 
 
 @pytest.fixture
-def on(db):
+def on(db, monkeypatch):
+    """The switch on; every job a test starts is ended afterwards, so no lease keeper
+    outlives its test and renews against the next one's database."""
     S.save_switch('ocfs2_enabled', True)
-    return db
+    started = []
+    start = J.Run.start
+
+    def tracked(self):
+        job = start(self)
+        started.append(self)
+        return job
+    monkeypatch.setattr(J.Run, 'start', tracked)
+    yield db
+    for run in started:
+        run.finish('failed')
+    for run in started:
+        run._keeper.join(5)
+        assert not run._keeper.is_alive(), run.id
 
 
 def test_a_second_job_on_a_held_claim_is_refused(on):
@@ -46,7 +61,8 @@ def test_the_lease_is_pushed_out_while_the_job_runs(on, monkeypatch):
     run = J.Run(CID, 'scripts-update', domain='ppaaaaaaaaaa')
     run.start()
     first = run.row()['lease_until']
-    S.get_db().conn.execute('UPDATE ocfs2_jobs SET lease_until = 5 WHERE id = ?', (run.id,))
+    # shorter than the lease it got, still running: the keeper pushes it out again
+    S.get_db().conn.execute('UPDATE ocfs2_jobs SET lease_until = ? WHERE id = ?', (int(time.time()) + 20, run.id))
     S.get_db().conn.commit()
     end = time.time() + 5
     while time.time() < end and run.row()['lease_until'] < first:

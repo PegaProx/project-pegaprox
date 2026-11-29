@@ -761,7 +761,8 @@ def make_env(monkeypatch, cluster=None, storages=None):
     monkeypatch.setattr(FL, '_sleep', lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(ocfs2_probe, 'run_deep_check', lambda shell, wwid: shell.c.deep(shell.node, wwid))
     ocfs2_state.save_switch('ocfs2_enabled', True)
-    cluster_managers[CID] = mgr
+    # through monkeypatch: the registry is the process's, the next test gets it back as it was
+    monkeypatch.setitem(cluster_managers, CID, mgr)
     return types.SimpleNamespace(c=c, pve=pve, mgr=mgr, clock=clock)
 
 

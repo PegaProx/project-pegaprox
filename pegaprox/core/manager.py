@@ -15093,17 +15093,22 @@ echo "AGENT_INSTALLED_OK"
                 if options.get('force'):
                     data['force'] = 1
             
-            # local disks go onto targetstorage with their drive options; on OCFS2 io_uring fails
+            # local disks go onto targetstorage with their drive options; on OCFS2 io_uring fails.
+            # targetstorage is one storage or src:dst pairs, each target counts
             from pegaprox.background import ocfs2_aio
-            onto_ocfs2 = vm_type == 'qemu' and bool(options.get('targetstorage')) and \
-                ocfs2_aio.on_ocfs2(self.id, options['targetstorage'])
+            onto = [s for s in ocfs2_aio.storage_targets(options.get('targetstorage'))
+                    if ocfs2_aio.on_ocfs2(self.id, s)] if vm_type == 'qemu' else []
             copied = None
-            if onto_ocfs2:
+            if onto:
                 if online:
-                    refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, options['targetstorage'])
-                    if refusal:
-                        return {'success': False, 'error': refusal}
-                copied = ocfs2_aio.drives_elsewhere(self, node, vmid, options['targetstorage'])
+                    for target in onto:
+                        refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target)
+                        if refusal:
+                            return {'success': False, 'error': refusal}
+                copied = ocfs2_aio.drives_elsewhere(self, node, vmid, onto)
+                if copied is None:
+                    return {'success': False, 'error': f'The config of VM {vmid} could not be read; PegaProx '
+                                                       f'migrates no disk of it onto OCFS2 blind'}
 
             self.logger.info(f"Migrating {vm_type}/{vmid} from {node} to {target_node}" + 
                            (f" (storage: {options.get('targetstorage')})" if options.get('targetstorage') else ""))
@@ -16679,7 +16684,7 @@ echo "AGENT_INSTALLED_OK"
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
             from pegaprox.background import ocfs2_aio
-            ocfs2_aio.native_on_ocfs2(self.id, data)
+            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
             response = self._api_post(url, data=data)
@@ -18882,7 +18887,7 @@ echo "AGENT_INSTALLED_OK"
             if vm_type == 'qemu':
                 # a disk this adds (store:<GiB>, import-from); the drives it rewrites keep what the
                 # user sent, the aio fix looks at them once the change is in
-                ocfs2_aio.native_on_ocfs2(self.id, config_updates)
+                ocfs2_aio.native_on_ocfs2(self.id, config_updates, mgr=self)
 
             # PVE gets a cloud-init or root password as sent, the log line its key only
             self.logger.info(f"Updating {vm_type}/{vmid} config: {redact_secrets(config_updates)}")
@@ -19975,7 +19980,7 @@ echo "AGENT_INSTALLED_OK"
 
                 data = {disk_id: disk_str}
                 from pegaprox.background import ocfs2_aio
-                ocfs2_aio.native_on_ocfs2(self.id, data)
+                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
                 
             else:  # LXC
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/config"

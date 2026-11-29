@@ -21,6 +21,7 @@ real bash:
 MK Nov 2026
 """
 import os
+import re
 
 import pytest
 
@@ -212,7 +213,8 @@ def test_the_probe_writes_with_o_direct_and_reports_io_uring_without_failing(nod
     node.rec('qemu-io', 'echo "write failed: Input/output error"\nexit 0\n')
     res = _run(node, T.probe(STOREID))
     assert res['ok'] and res['odirect'] == 'ok' and res['io_uring'] == 'eio'
-    assert node.called('qemu-img')[0].startswith(f'create -q -f qcow2 {node.root}{MP}/.pegaprox-uring-node1.qcow2')
+    assert re.fullmatch(rf'create -q -f qcow2 {re.escape(node.root + MP)}/\.pegaprox-uring-node1\.\w{{6}} 256M',
+                        node.called('qemu-img')[0])
     assert 'file.aio=io_uring,cache.direct=on' in node.called('qemu-io')[0]
     assert os.listdir(node.path(MP)) == []
     node.rec('qemu-io', 'echo "wrote 1048576/1048576 bytes at offset 0"\n')

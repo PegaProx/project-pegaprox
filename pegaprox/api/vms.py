@@ -2515,8 +2515,16 @@ def set_firewall_options(cluster_id):
         url = f"https://{host}:{port}/api2/json/cluster/firewall/options"
         data = request.json or {}
         # MK Nov 2026 - switched on without the o2net rule of an OCFS2 domain, the firewall
-        # cuts TCP 7777 and every node of the domain fences itself a few minutes later
-        if isinstance(data, dict) and str(data.get('enable', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
+        # cuts TCP 7777 and every node of the domain fences itself a few minutes later.
+        # The body goes out form-encoded: a list (or a list of pairs as the whole body)
+        # becomes one field per entry, so only a plain value can be checked here
+        if not isinstance(data, dict):
+            return jsonify({'error': 'The request body must be a JSON object'}), 400
+        enable = data.get('enable')
+        if isinstance(enable, (list, tuple, dict)):
+            return jsonify({'error': 'enable: 0 or 1'}), 400
+        # PVE reads any whole number above 0 as on; only a value that is plainly off skips the check
+        if enable is not None and str(enable).strip().lower() not in ('', '0', 'false', 'no', 'off'):
             from pegaprox.core import ocfs2_flows
             why = ocfs2_flows.firewall_refusal(cluster_id)
             if why:

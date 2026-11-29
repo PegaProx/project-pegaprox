@@ -63,6 +63,7 @@ WWIDS_MAX = 16
 BUSY_ERROR = 'Another OCFS2 read of this cluster is running; try again once it is done'
 AIO_BLOCKED = 'PegaProx could not change this drive; an administrator of the cluster sees why'
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+_SLOTS = re.compile(r'[0-9]{1,3}')
 _BOOL = {'0': False, '1': True}
 
 # the node logins of these routes; the tests set it
@@ -277,6 +278,7 @@ def _status_more(cluster_id, views, vmid_ok):
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
             ds.setdefault('mounted_on', None)
+            ds.setdefault('mounts_unread', [])
             ds.setdefault('used_bytes', None)
             if ds.get('size_bytes') is None:
                 ds['size_bytes'] = row.get('size_bytes')
@@ -574,7 +576,8 @@ def _query_params(op):
                               _flag(a.get('ha_maintenance'), True))
     if op in ('datastore-create', 'datastore-import'):
         raw = a.get('slots', '0')
-        slots = int(raw) if isinstance(raw, str) and raw.isdigit() and len(raw) <= 3 else None
+        # ASCII digits only: str.isdigit() also takes a superscript two, which int() refuses
+        slots = int(raw) if isinstance(raw, str) and _SLOTS.fullmatch(raw) else None
         return _store_params(a.get('wwid'), a.get('storeid'), slots, a.get('snapshot_mode', 'internal'),
                              with_slots=op == 'datastore-create')
     if op in ('datastore-delete', 'datastore-mount'):
@@ -835,9 +838,11 @@ def ocfs2_aio_fix(cluster_id):
     mgr, err = _writable(cluster_id)
     if err:
         return err
+    # as sent: left out or [] is every guest the status lists, anything else that is not a
+    # list of guests is refused there, never read as "all"
     guests = data.get('guests')
     try:
-        row = ocfs2_aio.start_fix(cluster_id, guests or None, _user(), get_client_ip())
+        row = ocfs2_aio.start_fix(cluster_id, guests, _user(), get_client_ip())
     except ocfs2_aio.FixRefused as e:
         return _refused(e)
     view = ocfs2_jobs.view(row)

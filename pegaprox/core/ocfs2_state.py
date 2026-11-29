@@ -318,10 +318,31 @@ def _hb_luns(value):
     return out
 
 
-def _names_list(value, rx, field, limit, what):
+def valid_target(value):
+    """Whether `value` is an iqn@portal the SAN unit logs in and domain.conf takes: the
+    pattern, then a port of 1-65535 and an address ocfs2_files renders (IPv4 as written,
+    or a bracketed IPv6)."""
+    if not isinstance(value, str) or not TARGET_RE.fullmatch(value):
+        return False
+    host, _sep, port = value.rsplit('@', 1)[1].rpartition(':')
+    if str(int(port)) != port or not 1 <= int(port) <= 65535:
+        return False
+    try:
+        if host.startswith('['):
+            ipaddress.IPv6Address(host[1:-1])
+        elif str(ipaddress.IPv4Address(host)) != host:
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def _names_list(value, rx, field, limit, what, check=None):
     if not isinstance(value, (list, tuple)) or len(value) > limit:
         raise Ocfs2StateError(f'{field} is a list of at most {limit} {what}', field)
     out = [_match(v, rx, field, what) for v in value]
+    if check and not all(check(v) for v in out):
+        raise Ocfs2StateError(f'{field} holds an entry that is not one of {what}', field)
     if len(set(out)) != len(out):
         raise Ocfs2StateError(f'an entry of {field} is there twice', field)
     return out
@@ -350,7 +371,8 @@ def _check_domain(f):
         'ha_maintenance': f.get('ha_maintenance', True),
         # older backups know neither: no targets (FC, or set again by the next job) and
         # nothing held besides ocfs2-tools
-        'targets': _names_list(f.get('targets', []), TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets'),
+        'targets': _names_list(f.get('targets', []), TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets',
+                               check=valid_target),
         'held': _names_list(f.get('held', []), PACKAGE_RE, 'held', HELD_MAX, 'package names'),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
@@ -605,7 +627,7 @@ def insert_domain(cluster_id, name, *, threshold, hb_luns, display_name='', aio_
     d = _check_domain({'name': name, 'cluster_id': cluster_id, 'display_name': display_name,
                        'threshold': threshold, 'hb_luns': hb_luns, 'generation': generation,
                        'aio_autofix': aio_autofix, 'ha_maintenance': ha_maintenance,
-                       'targets': list(targets), 'held': list(held), 'created_by': created_by,
+                       'targets': targets, 'held': held, 'created_by': created_by,
                        'created_at': now, 'updated_at': now})
     members = [_check_node(dict(n, added_at=now) if isinstance(n, dict) else {}) for n in (nodes or ())]
     _check_members(d, members, [])
@@ -656,10 +678,12 @@ def delete_domain(name, cluster_id):
                          (name, cluster_id)).fetchone()
         if r is None:
             return False
+        # any datastore row naming the domain refuses, whichever cluster it says it is in
         if conn.execute('SELECT 1 FROM ocfs2_datastores WHERE domain = ?', (name,)).fetchone():
             raise Ocfs2StateError(f'Domain {name} still has datastores', 'domain')
-        conn.execute('DELETE FROM ocfs2_domain_nodes WHERE domain = ?', (name,))
-        conn.execute('DELETE FROM ocfs2_domains WHERE name = ?', (name,))
+        # the deletes take only rows of this cluster
+        conn.execute('DELETE FROM ocfs2_domain_nodes WHERE domain = ? AND cluster_id = ?', (name, cluster_id))
+        conn.execute('DELETE FROM ocfs2_domains WHERE name = ? AND cluster_id = ?', (name, cluster_id))
         return True
     return _write(work)
 
@@ -685,15 +709,20 @@ def insert_domain_node(domain, node, number, ip):
 
 
 def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, size_bytes,
-                     localalloc_mb, snapshot_mode, fill_limit=FILL_LIMIT_DEFAULT, created_by=''):
+                     localalloc_mb, snapshot_mode, fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None):
     """A datastore of `domain`. snapshot_mode is what its PVE storage was created with and
-    has no default. Refused when the LUN is in use by a domain, in either role."""
+    has no default. Refused when the LUN is in use by a domain, in either role. targets, when
+    given, become the domain's iSCSI targets in the same transaction: the row and the
+    targets its LUN needs are kept together or not at all."""
     now = _now()
     s = _check_datastore({'storeid': storeid, 'wwid': wwid, 'fs_uuid': fs_uuid, 'slots': slots,
                           'cluster_size': cluster_size, 'size_bytes': size_bytes,
                           'localalloc_mb': localalloc_mb, 'fill_limit': fill_limit,
                           'snapshot_mode': snapshot_mode, 'created_by': created_by,
                           'created_at': now, 'updated_at': now})
+    if targets is not None:
+        targets = json.dumps(_names_list(targets, TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets',
+                                         check=valid_target), separators=(',', ':'))
 
     def work(conn):
         r = conn.execute('SELECT cluster_id FROM ocfs2_domains WHERE name = ?', (domain,)).fetchone()
@@ -703,6 +732,9 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
         if s['wwid'] in users:
             raise Ocfs2StateError(f"LUN {s['wwid']} belongs to domain {users[s['wwid']]}", 'wwid')
         _insert(conn, 'ocfs2_datastores', dict(s, domain=domain, cluster_id=r['cluster_id']))
+        if targets is not None:
+            conn.execute('UPDATE ocfs2_domains SET targets = ?, updated_at = ? WHERE name = ? AND cluster_id = ?',
+                         (targets, now, domain, r['cluster_id']))
     _write(work)
 
 
@@ -770,14 +802,16 @@ def finish_job(job_id, state, error='', hidden=()):
 
 def renew_lease(job_id, holder, lease_seconds, now=None):
     """Push the lease of a running job out by `lease_seconds` from now. False when the job
-    is not running any more or another holder has it: whoever runs it must stop then."""
+    is not running any more, another holder has it, or its lease ran out already (the sweep
+    may have let go of the claim by then): whoever runs it must stop then."""
     lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
     now = time.time() if now is None else now
 
     def work(conn):
+        # the sweep's boundary: a lease below int(now) is gone, never revived
         cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = ?, updated_at = ? "
-                           "WHERE id = ? AND state = 'running' AND holder = ?",
-                           (int(now) + lease, _iso(now), job_id, holder))
+                           "WHERE id = ? AND state = 'running' AND holder = ? AND lease_until >= ?",
+                           (int(now) + lease, _iso(now), job_id, holder, int(now)))
         return cur.rowcount == 1
     return _write(work)
 

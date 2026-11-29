@@ -175,8 +175,8 @@ def public_view(view, vmid_ok=None):
         'unknown': [{'node': u.get('node'), 'what': u.get('what')} for u in view.get('unknown') or []],
         'nodes': {n: {'readable': bool(v.get('readable'))} for n, v in (view.get('nodes') or {}).items()},
         'datastores': [{'storeid': d.get('storeid'), 'storages': list(d.get('storages') or []),
-                        'mounted_on': d.get('mounted_on'), 'size_bytes': d.get('size_bytes'),
-                        'used_bytes': d.get('used_bytes')}
+                        'mounted_on': d.get('mounted_on'), 'mounts_unread': list(d.get('mounts_unread') or []),
+                        'size_bytes': d.get('size_bytes'), 'used_bytes': d.get('used_bytes')}
                        for d in view.get('datastores') or []],
         'scripts': dict(view.get('scripts') or {}),
     }
@@ -580,8 +580,8 @@ def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, stora
         m = (mounts or {}).get(d.get('storeid')) or {}
         ds.append({'storeid': d.get('storeid'), 'wwid': d.get('wwid'), 'uuid': d.get('uuid'), 'mountpoint': mp,
                    'storages': list(d.get('storages') or sorted(s for s, at in storages_on.items() if at == mp)),
-                   'mounted_on': m.get('mounted_on'), 'size_bytes': m.get('size_bytes'),
-                   'used_bytes': m.get('used_bytes')})
+                   'mounted_on': m.get('mounted_on'), 'mounts_unread': list(m.get('mounts_unread') or []),
+                   'size_bytes': m.get('size_bytes'), 'used_bytes': m.get('used_bytes')})
     return {'cluster_id': t['cluster_id'], 'domain': t['name'], 'managed': t['managed'],
             'display_name': t.get('display_name') or '', 'state': state, 'items': items, 'unknown': unknown,
             'nodes': nodes, 'datastores': ds, 'checked_at': _now(),
@@ -623,24 +623,38 @@ def _stamps(probes):
 
 
 def _mounts(t, probes):
-    """{storeid: {'mounted_on', 'size_bytes', 'used_bytes'}}: the nodes that read it mounted
-    (None when no node could be read), and its size from the first df that answered."""
+    """{storeid: {'mounted_on', 'mounts_unread', 'size_bytes', 'used_bytes'}}: the nodes
+    that read it mounted (None when no node could be read), the nodes whose mounts tell
+    nothing about it (not read, or a cut list without it), and its size from the first df
+    that answered. A mount that debugfs shows holding another OCFS2 (the
+    datastore_wrong_device item) is not this datastore: neither the node nor its df counts."""
     out = {}
     for d in t['domain'].get('datastores') or []:
         mp = d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}"
-        on, size, used, read = [], None, None, False
+        want = str(d.get('uuid') or '').replace('-', '').upper()
+        on, unread, size, used, read = [], [], None, None, False
         for n, p in sorted(probes.items()):
             mt = p.get('mounts') or {}
             if not p.get('readable') or mt.get('state') != 'ok':
+                unread.append(n)
                 continue
             read = True
             m = next((x for x in mt['mounts'] if x['target'] == mp), None)
             if m is None:
+                # the list stopped early: the mount may come after where it stopped
+                if mt.get('more'):
+                    unread.append(n)
+                continue
+            fs = p.get('fs_state') or {}
+            vols = (fs.get('volumes') or {}) if fs.get('state') == 'ok' else {}
+            held = next((u for u, v in vols.items() if v.get('device') == m.get('maj_min')), None)
+            if want and held and held != want:
                 continue
             on.append(n)
             if size is None and m.get('check') == 'ok' and m.get('size_bytes'):
                 size, used = m['size_bytes'], m['used_bytes']
-        out[d.get('storeid')] = {'mounted_on': on if read else None, 'size_bytes': size, 'used_bytes': used}
+        out[d.get('storeid')] = {'mounted_on': on if read else None, 'mounts_unread': unread,
+                                 'size_bytes': size, 'used_bytes': used}
     return out
 
 
@@ -767,6 +781,7 @@ def run_cycle():
         except Exception as e:
             log.warning(f"[OCFS2] domains unreadable, no status cycle: {e}")
             return False
+        _forget_gone(managed)
         todo = plan(targets(managed))
         if todo:
             # each cluster's looks are sequential: its budget is its last start plus the
@@ -782,6 +797,15 @@ def run_cycle():
     finally:
         _cycle['running'] = False
         _run_lock.release()
+
+
+def _forget_gone(managed):
+    """Drop what the looks kept of a managed domain the database no longer holds (torn down,
+    or its cluster removed): its storages would still read as on OCFS2."""
+    keep = {(d['cluster_id'], d['name']) for d in managed}
+    with _lock:
+        for key in [k for k, e in _cache.items() if e.get('managed') and k not in keep]:
+            _cache.pop(key, None)
 
 
 def _prune():
@@ -802,6 +826,8 @@ def _prune():
 
 def _view(e, now):
     v = dict(e)
+    # the status route adds its own fields to each datastore; they stay out of the cache
+    v['datastores'] = [dict(ds) for ds in e.get('datastores') or []]
     v.pop('lawinmoves', None)
     v.pop('storages_on', None)
     age = max(0, int(now - e['checked_at']))
@@ -867,13 +893,21 @@ def cached(cid, name):
 def storages_seen(cid):
     """{storage: {'mountpoint', 'domain'}} of every PVE storage of a cluster that the last
     looks found on an OCFS2 mount, managed or discovered, and of the storages a discovery
-    named. Cache only."""
+    named. From the cache; the database only says which managed domains still exist, so
+    a look at a domain torn down since names no storage. Unread, every entry counts: a
+    storage on OCFS2 must not be missed."""
+    try:
+        held = ocfs2_state.managed_names()
+    except Exception as exc:
+        log.debug(f"[OCFS2] managed domains unreadable: {exc}")
+        held = None
     out = {}
     with _lock:
         for (c, name), e in sorted(_cache.items()):
-            if c == cid:
-                for sid, mp in (e.get('storages_on') or {}).items():
-                    out.setdefault(sid, {'mountpoint': mp, 'domain': name})
+            if c != cid or (e.get('managed') and held is not None and name not in held):
+                continue
+            for sid, mp in (e.get('storages_on') or {}).items():
+                out.setdefault(sid, {'mountpoint': mp, 'domain': name})
         for name, rec in sorted(((_discovered.get(cid) or {}).get('domains') or {}).items()):
             for ds in rec.get('datastores') or ():
                 for sid in ds.get('storages') or ():

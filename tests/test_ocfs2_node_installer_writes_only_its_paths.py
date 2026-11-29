@@ -4,12 +4,15 @@
     every file back against its sha256; the same manifest a second time changes nothing
     and says so for every record
   * a path outside its list, a mode the list does not give, content that does not match its
-    sha256, a symbolic link at the target or on the way there is refused; a manifest with
-    one bad record changes nothing at all, a manifest cut short or with records lost on
-    the way neither
+    sha256, a symbolic link at the target, on the way there or where the original would be
+    kept is refused; a manifest with one bad record changes nothing at all, content that
+    does not match its sha256 included, a manifest cut short or with records lost on the
+    way neither
   * a file PegaProx did not write is kept as .pegaprox-orig the first time and only then,
     and a removal puts it back; a file nobody can tell PegaProx wrote is not removed, and
     a release leaves it in place without failing
+  * the list of what PegaProx wrote is never lost to a copy that could not be written, and
+    a restore that stops halfway keeps the original for the next run
   * the fstab entry of a datastore goes in with its marker and out again, and an entry for
     the same mountpoint someone else wrote stops the edit
   * without a test root it runs as root only
@@ -26,7 +29,7 @@ import pytest
 
 from pegaprox.core import ocfs2_files as F
 from _ocfs2_node import DATA, NodeRoot, stub
-from _ocfs2_scripts import EXTRA_TOOLS, PKG, STOREID
+from _ocfs2_scripts import PKG, STOREID, link_tools
 
 INSTALLER = os.path.join(PKG, 'ocfs2-install')
 
@@ -34,10 +37,7 @@ INSTALLER = os.path.join(PKG, 'ocfs2-install')
 class Box:
     def __init__(self, base):
         self.node = NodeRoot(base)
-        for t in EXTRA_TOOLS:
-            src = subprocess.run(['bash', '-c', f'command -v {t}'], capture_output=True, text=True).stdout.strip()
-            if src and not os.path.exists(os.path.join(self.node.real, t)):
-                os.symlink(src, os.path.join(self.node.real, t))
+        link_tools(self.node.real)
         self.root = self.node.root
         # the probe's node answers uid 0; the files of a test root are the test's own
         os.unlink(os.path.join(self.node.bin, 'id'))
@@ -142,6 +142,7 @@ def test_check_mode_compares_and_writes_nothing(box):
     'file /usr/lib/pegaprox/ocfs2-san 0644 {sha} {b64}',
     'file /etc/pegaprox/ocfs2/domain.conf 0644 nothex {b64}',
     'file /etc/pegaprox/ocfs2/domain.conf 0644 {sha} not*base64',
+    'file /etc/pegaprox/ocfs2/domain.conf 0644 ' + '0' * 64 + ' {b64}',
     'remove /etc/fstab',
     'release /etc/fstab',
     'release /etc/default/o2cb now',
@@ -174,7 +175,7 @@ def test_content_that_does_not_match_its_sha256_is_never_put_in_place(box):
     text = text.replace(F.sha256('FORMAT=1\nCLUSTER=ppbbbbbbbbbb\n'), F.sha256('something else'))
     out = box.run(text)
     res = F.parse_install(out.returncode, out.stdout, out.stderr, keys)
-    assert not res['ok'] and res['status'] == 'failed' and 'sha256' in res['error']
+    assert not res['ok'] and res['status'] == 'refused' and 'sha256' in res['error']
     assert box.read(F.DOMAIN_CONF) == before
     assert not [p for p in os.listdir(box.p('/etc/pegaprox/ocfs2')) if p.startswith('.')]
 
@@ -193,6 +194,61 @@ def test_a_symbolic_link_is_never_written_through(box, tmp_path):
     os.symlink(str(elsewhere), box.p('/usr/lib/pegaprox'))
     out, res = box.install({'/usr/lib/pegaprox/ocfs2-san': b'#!/bin/bash\n'})
     assert not res['ok'] and 'symbolic link' in res['error'] and os.listdir(elsewhere) == []
+
+
+def test_a_link_where_the_original_would_be_kept_stops_the_write(box, tmp_path):
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.write_text('not the original\n')
+    box.f(F.O2CB_DEFAULTS, 'O2CB_ENABLED=false\n')
+    os.symlink(str(elsewhere), box.p(F.O2CB_DEFAULTS + '.pegaprox-orig'))
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert not res['ok'] and 'pegaprox-orig is a symbolic link' in res['error'], out.stdout
+    # the original is still where it was, nothing went through the link
+    assert box.read(F.O2CB_DEFAULTS) == 'O2CB_ENABLED=false\n' and elsewhere.read_text() == 'not the original\n'
+    os.symlink(str(elsewhere), box.p('etc/fstab.pegaprox-orig'))
+    before = box.read('etc/fstab')
+    out, res = box.install(fstab_set={STOREID: F.fstab_line(STOREID, DATA, 4096)})
+    assert not res['ok'] and 'fstab.pegaprox-orig is a symbolic link' in res['error'], out.stdout
+    assert box.read('etc/fstab') == before and elsewhere.read_text() == 'not the original\n'
+
+
+def _grep_that_cannot_write_the_list(box):
+    # the copy of the list goes to a full disk; every other grep works
+    real = os.path.join(box.node.real, 'grep')
+    stub(box.node.bin, 'grep', f'''\
+        [ "$1" = -vxF ] && exec "{real}" "$@" > /dev/full
+        exec "{real}" "$@"
+    ''')
+
+
+def test_the_list_of_what_pegaprox_wrote_survives_a_copy_that_cannot_be_written(box):
+    box.install({F.CLUSTER_CONF: 'cluster:\n', F.DOMAIN_CONF: F.HEADER + '\n'})
+    listed = box.read('var/lib/pegaprox/ocfs2-installed')
+    assert sorted(listed.split()) == sorted([F.CLUSTER_CONF, F.DOMAIN_CONF])
+    _grep_that_cannot_write_the_list(box)
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert not res['ok'] and 'could not be updated' in res['error'], out.stdout
+    assert box.read('var/lib/pegaprox/ocfs2-installed') == listed
+    out, res = box.install(removals=[F.CLUSTER_CONF])
+    assert not res['ok'] and 'could not be updated' in res['error'], out.stdout
+    assert box.read('var/lib/pegaprox/ocfs2-installed') == listed
+    assert not [p for p in os.listdir(box.p('var/lib/pegaprox')) if p.startswith('.')]
+
+
+def test_a_restore_that_stops_halfway_keeps_the_original_for_the_next_run(box):
+    box.f(F.O2CB_DEFAULTS, 'O2CB_ENABLED=false\n')
+    # one more listed file, so the copy of the list has something to write
+    box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n', F.DOMAIN_CONF: F.HEADER + '\n'})
+    _grep_that_cannot_write_the_list(box)
+    out, res = box.install(removals=[F.O2CB_DEFAULTS])
+    assert not res['ok'] and 'could not be updated' in res['error'], out.stdout
+    os.unlink(os.path.join(box.node.bin, 'grep'))
+    # the next run still knows which file is the original
+    out, res = box.install(removals=[F.O2CB_DEFAULTS])
+    assert res['ok'] and res['entries'][0]['result'] == 'restored', out.stdout
+    assert box.read(F.O2CB_DEFAULTS) == 'O2CB_ENABLED=false\n'
+    assert not os.path.exists(box.p(F.O2CB_DEFAULTS + '.pegaprox-orig'))
+    assert box.read('var/lib/pegaprox/ocfs2-installed') == F.DOMAIN_CONF + '\n'
 
 
 def test_a_file_pegaprox_did_not_write_is_kept_once_and_put_back_on_removal(box):

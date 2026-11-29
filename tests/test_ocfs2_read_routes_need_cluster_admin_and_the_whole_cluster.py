@@ -124,7 +124,8 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     assert d['unknown'] == [{'node': 'node2', 'what': 'mount of ocfsdata'}]
     # the size from the database row until a look read it with df
     assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata'], 'mounted_on': None,
-                                'size_bytes': 100 * N.GIB, 'used_bytes': None, 'snapshot_mode': 'internal'}]
+                                'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
+                                'snapshot_mode': 'internal'}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 

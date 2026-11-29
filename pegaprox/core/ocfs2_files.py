@@ -205,7 +205,11 @@ def check_target(target):
     iqn, portal = target
     if not isinstance(iqn, str) or not _IQN.fullmatch(iqn):
         _err('that is no iSCSI target name', 'targets')
-    host, _sep, port = portal.rpartition(':') if isinstance(portal, str) else ('', '', '')
+    # the pattern the node scripts read TARGETS with comes first: ipaddress alone takes a
+    # zone id (fe80::1%eth0) with anything in it, a comma or a line end included
+    if not isinstance(portal, str) or not S.TARGET_RE.fullmatch(f'{iqn}@{portal}'):
+        _err('an iSCSI portal is an address and a port', 'targets')
+    host, _sep, port = portal.rpartition(':')
     ok = port.isdigit() and 1 <= int(port) <= 65535 and str(int(port)) == port
     try:
         if host.startswith('[') and host.endswith(']'):
