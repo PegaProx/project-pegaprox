@@ -15018,6 +15018,10 @@ echo "AGENT_INSTALLED_OK"
                 # MK Oct 2026 - newid is a new guest, the search index forgets an older one there
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, vm_type, newid)
+                # PVE copies the drive options, no aio among them: set once the clone is there
+                from pegaprox.background import ocfs2_aio
+                if vm_type == 'qemu' and ocfs2_aio.ocfs2_storages(self.id):
+                    ocfs2_aio.follow(self.id, result.get('data'), newid, None, 'clone')
                 return {'success': True, 'data': result.get('data')}
             else:
                 error_msg = response.text
@@ -15083,6 +15087,18 @@ echo "AGENT_INSTALLED_OK"
                 if options.get('force'):
                     data['force'] = 1
             
+            # local disks go onto targetstorage with their drive options; on OCFS2 io_uring fails
+            from pegaprox.background import ocfs2_aio
+            onto_ocfs2 = vm_type == 'qemu' and bool(options.get('targetstorage')) and \
+                ocfs2_aio.on_ocfs2(self.id, options['targetstorage'])
+            copied = None
+            if onto_ocfs2:
+                if online:
+                    refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, options['targetstorage'])
+                    if refusal:
+                        return {'success': False, 'error': refusal}
+                copied = ocfs2_aio.drives_elsewhere(self, node, vmid, options['targetstorage'])
+
             self.logger.info(f"Migrating {vm_type}/{vmid} from {node} to {target_node}" + 
                            (f" (storage: {options.get('targetstorage')})" if options.get('targetstorage') else ""))
             response = self._api_post(url, data=data)
@@ -15090,6 +15106,8 @@ echo "AGENT_INSTALLED_OK"
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] Migration started for {vmid}, task: {task_data.get('data')}")
+                if copied:
+                    ocfs2_aio.follow(self.id, task_data.get('data'), vmid, copied, 'migration')
                 # MK May 2026 (#375) — drop the no-agent skip-flag on migration so
                 # the IP/disk refresh re-probes once the VM lands on the new node.
                 # Without this the agent shows up on the target but we keep
@@ -16652,6 +16670,11 @@ echo "AGENT_INSTALLED_OK"
             ha_enabled = vm_config.get('ha_enabled', False)
             ha_group = vm_config.get('ha_group', '')
             
+            # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
+            # with EIO once the qcow2 grows
+            from pegaprox.background import ocfs2_aio
+            ocfs2_aio.native_on_ocfs2(self.id, data)
+
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
             response = self._api_post(url, data=data)
             
@@ -18849,6 +18872,12 @@ echo "AGENT_INSTALLED_OK"
                                 del config_updates['boot']
                                 self.logger.warning(f"No valid boot devices found, skipping boot order update")
             
+            from pegaprox.background import ocfs2_aio
+            if vm_type == 'qemu':
+                # a disk this adds (store:<GiB>, import-from); the drives it rewrites keep what the
+                # user sent, the aio fix looks at them once the change is in
+                ocfs2_aio.native_on_ocfs2(self.id, config_updates)
+
             # PVE gets a cloud-init or root password as sent, the log line its key only
             self.logger.info(f"Updating {vm_type}/{vmid} config: {redact_secrets(config_updates)}")
             
@@ -18856,6 +18885,8 @@ echo "AGENT_INSTALLED_OK"
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Config updated for {vm_type}/{vmid}")
+                if vm_type == 'qemu':
+                    ocfs2_aio.touch(self.id, vmid)
                 return {'success': True, 'message': 'Configuration updated'}
             else:
                 error_msg = response.text
@@ -19937,6 +19968,8 @@ echo "AGENT_INSTALLED_OK"
                     disk_str += ",backup=0"
 
                 data = {disk_id: disk_str}
+                from pegaprox.background import ocfs2_aio
+                ocfs2_aio.native_on_ocfs2(self.id, data)
                 
             else:  # LXC
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/config"
@@ -20168,11 +20201,20 @@ echo "AGENT_INSTALLED_OK"
                 'delete': 1 if delete_original else 0
             }
 
+            from pegaprox.background import ocfs2_aio
+            onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(self.id, target_storage)
+            if onto_ocfs2:
+                refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage, [disk_id])
+                if refusal:
+                    return {'success': False, 'error': refusal}
+
             response = self._api_post(url, data=data)
 
             if response.status_code == 200:
                 task_id = response.json().get('data')
                 self.logger.info(f"[OK] Moving disk {disk_id} to {target_storage} (Task: {task_id})")
+                if onto_ocfs2:
+                    ocfs2_aio.follow(self.id, task_id, vmid, [disk_id], 'disk move')
                 return {'success': True, 'message': f'Disk move started', 'task': task_id}
             else:
                 return {'success': False, 'error': response.text}

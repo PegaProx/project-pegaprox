@@ -2514,9 +2514,16 @@ def set_firewall_options(cluster_id):
         host, port = manager.host, manager.api_port
         url = f"https://{host}:{port}/api2/json/cluster/firewall/options"
         data = request.json or {}
-        
+        # MK Nov 2026 - switched on without the o2net rule of an OCFS2 domain, the firewall
+        # cuts TCP 7777 and every node of the domain fences itself a few minutes later
+        if isinstance(data, dict) and str(data.get('enable', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
+            from pegaprox.core import ocfs2_flows
+            why = ocfs2_flows.firewall_refusal(cluster_id)
+            if why:
+                return jsonify({'error': why, 'code': 'OCFS2_FIREWALL_RULE_MISSING'}), 409
+
         r = manager._create_session().put(url, data=data, timeout=10)
-        
+
         if r.status_code == 200:
             usr = getattr(request, 'session', {}).get('user', 'system')
             log_audit(usr, 'firewall.options_changed', f"Firewall options updated", cluster=manager.config.name)

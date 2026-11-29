@@ -694,7 +694,7 @@ class V2PMigrationTask:
         is the TPM state Proxmox creates with the VM, and the fixes write to what they get."""
         return (getattr(self, '_disk_vols', None) or {}).get(0) or None
 
-    def _disk_attach_opts(self, bus=None, hw=None):
+    def _disk_attach_opts(self, bus=None, hw=None, vol=None):
         # #598 — extra drive options appended to a FINAL target-disk attach only.
         # aio_mode, disk_cache and disk_discard are whitelisted in __init__ to literal
         # tokens and disk_iothread and disk_ssd are bools, so the returned suffix can
@@ -716,8 +716,17 @@ class V2PMigrationTask:
             opts += ',discard=on'
         if getattr(self, 'disk_ssd', False) is True and bus in ('scsi', 'sata', 'ide'):
             opts += ',ssd=1'
-        if getattr(self, 'aio_mode', ''):
-            opts += f',aio={self.aio_mode}'
+        aio = getattr(self, 'aio_mode', '')
+        if vol and aio not in ('native', 'threads'):
+            # MK Nov 2026 - io_uring, picked or PVE's default, fails on an OCFS2 datastore once the
+            # qcow2 grows: native there, threads next to a cache that is not a direct one
+            from pegaprox.background import ocfs2_aio
+            fixed = ocfs2_aio.attach_suffix(getattr(self, 'target_cluster', None), vol,
+                                            cache=getattr(self, 'disk_cache', '') or None)
+            if fixed:
+                return opts + fixed
+        if aio:
+            opts += f',aio={aio}'
         return opts
 
     def _redact(self, text):
@@ -2442,7 +2451,7 @@ def _run_v2p_migration(task):
 
                     # --- attach (offline pattern; keep the #438 tail) ---
                     rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node,
-                        f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=30)
+                        f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=30)
                     if rc_a != 0:
                         out_full = str(out_a or '').strip()
                         task.log(f"  ✗ qm set --{disk_bus}{i} failed (rc={rc_a}): {out_full}")
@@ -2606,7 +2615,7 @@ def _run_v2p_migration(task):
                         if not vol_id:
                             raise _VmkSwitchoverFailed(f'Disk {i}: the block replay and the full copy both failed')
                         rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node,
-                            f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=30)
+                            f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=30)
                         if rc_a != 0:
                             raise _VmkSwitchoverFailed(
                                 f'qm set --{disk_bus}{i} {vol_id} -> {str(out_a or "").strip()[-300:]}')
@@ -2823,7 +2832,7 @@ def _run_v2p_migration(task):
                 # Attach disk — NS May 2026 (#222): rc-check; silent failure used
                 # to leave the volume orphaned on storage and force users to run
                 # `qm rescan` to discover it.
-                attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1"
+                attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1"
                 rc_a, out_a, _ = _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
                 if rc_a != 0:
                     out_full = str(out_a or '').strip()
@@ -3015,7 +3024,7 @@ def _run_v2p_migration(task):
             presync_index.append(i)
             
             # Attach the volume to the VM
-            attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1"
+            attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1"
             rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
             if rc_at == 0:
                 task.log(f"  Disk {i} attached as {disk_bus}{i} ({vol_id})")
@@ -3124,7 +3133,7 @@ def _run_v2p_migration(task):
                         _cleanup_sshfs(pve_mgr, task.target_node, mnt_path)
                         return
                 
-                    attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(new_vol_id)}{task._disk_attach_opts()} 2>&1"
+                    attach_cmd = f"qm set {task.proxmox_vmid} --{disk_bus}{i} {shlex.quote(new_vol_id)}{task._disk_attach_opts(vol=new_vol_id)} 2>&1"
                     _pve_node_exec(pve_mgr, task.target_node, attach_cmd, timeout=30)
                     task.log(f"  Full re-download complete ({new_vol_id})")
                     if task.verify_mode == 'full':
@@ -6807,7 +6816,7 @@ fi
         
         # Attach to VM
         _pve_node_exec(pve_mgr, task.target_node,
-            f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts()} 2>&1", timeout=15)
+            f"qm set {task.proxmox_vmid} --{disk_bus}{di} {shlex.quote(vol_id)}{task._disk_attach_opts(vol=vol_id)} 2>&1", timeout=15)
         task.log(f"  Attached {disk_bus}{di}: {vol_id}")
         task.record_disk_volume(di, vol_id)
     
@@ -7096,8 +7105,8 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
         that stays on SATA, else the bus of the run"""
         return 'sata0' if (di == task._live_boot_di and task._live_boot_choice == 'sata') else f"{disk_bus}{di}"
 
-    def _slot_opts(di):
-        return task._disk_attach_opts(bus='sata') if _slot(di) == 'sata0' else task._disk_attach_opts()
+    def _slot_opts(di, vol=None):
+        return task._disk_attach_opts(bus='sata', vol=vol) if _slot(di) == 'sata0' else task._disk_attach_opts(vol=vol)
 
     args_parts = []
     for di, desc_file in enumerate(descriptor_files):
@@ -8207,7 +8216,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     task.record_disk_volume(di, vol_id)
                     if vol_id:
                         rc_set, out_set, _ = _pve_node_exec(pve_mgr, task.target_node,
-                            f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di)} 2>&1", timeout=15)
+                            f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
                         task.log(f"  {_slot(di)}: {vol_id}")
             
                 _pve_node_exec(pve_mgr, task.target_node,
@@ -8452,7 +8461,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 dk = f'disk{di}'
                 disk_total = task.disk_progress.get(dk, {}).get('total', 0)
                 size_gb = max(1, math.ceil(disk_total / (1024**3)))
-                disk_line = f"{_slot(di)}: {vol_id},size={size_gb}G{_slot_opts(di)}"
+                disk_line = f"{_slot(di)}: {vol_id},size={size_gb}G{_slot_opts(di, vol_id)}"
                 _pve_node_exec(pve_mgr, task.target_node,
                     f"echo '{disk_line}' >> {conf_path}", timeout=5)
                 task.log(f"  Disk {di}: {disk_line} ✓")
@@ -8596,7 +8605,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                     task.log(f"  WARNING: post-pivot no volume for disk {di} — skipping")
                     continue
                 rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node,
-                    f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di)} 2>&1", timeout=15)
+                    f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
                 at_out = str(out_at or '').strip()
                 if rc_at == 0 and 'error' not in at_out.lower():
                     task.log(f"  Disk {di}: {_slot(di)} → {vol_id} ✓ (persisted)")
@@ -8635,7 +8644,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
             _pve_node_exec(pve_mgr, task.target_node,
                 f"sed -i '/^unused.*{escaped_vol}/d' {conf_path}", timeout=5)
             rc_at, out_at, _ = _pve_node_exec(pve_mgr, task.target_node,
-                f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di)} 2>&1", timeout=15)
+                f"qm set {task.proxmox_vmid} --{_slot(di)} {shlex.quote(vol_id)}{_slot_opts(di, vol_id)} 2>&1", timeout=15)
             at_out = str(out_at or '').strip()
             if rc_at == 0 and 'error' not in at_out.lower():
                 task.log(f"  Disk {di}: {_slot(di)} → {vol_id} ✓")
@@ -8655,7 +8664,7 @@ def _do_sshfs_boot_migration(pve_mgr, task, vmware_mgr, esxi_host, esxi_user, es
                 unused_vol = um.group(2)
                 di = unused_idx  # map unused0 → disk0, etc.
                 rc_rescue, out_rescue, _ = _pve_node_exec(pve_mgr, task.target_node,
-                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {unused_vol}{task._disk_attach_opts()} 2>&1", timeout=15)
+                    f"qm set {task.proxmox_vmid} --{disk_bus}{di} {unused_vol}{task._disk_attach_opts(vol=unused_vol)} 2>&1", timeout=15)
                 if rc_rescue == 0:
                     task.log(f"  Rescued unused{unused_idx} → {disk_bus}{di}: {unused_vol} ✓")
                     attached_count += 1

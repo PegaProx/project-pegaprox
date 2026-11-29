@@ -105,10 +105,15 @@ def test_every_attach_of_a_final_disk_carries_the_drive_options():
                           inspect.getsource(v2p))
     # 10 since Snapshot-Iterative attaches through the live clone's code
     assert len(attaches) >= 10, attaches
-    assert [a for a in attaches if not a.startswith(('{task._disk_attach_opts()}', '{_slot_opts(di)}'))] == []
+    assert [a for a in attaches if not a.startswith(('{task._disk_attach_opts(', '{_slot_opts(di'))] == []
+    # each with the volume it attaches: the aio of a volume on an OCFS2 datastore depends on it
+    src = inspect.getsource(v2p)
+    assert all(re.fullmatch(r'vol=\w+', a) for a in re.findall(r'\{task\._disk_attach_opts\(([^)]*)\)\}', src))
+    assert all(re.findall(r'\{_slot_opts\(di(?:, (\w+))?\)\}', src))
     # and those take the options from the same place, for the bus they attach on
     mirror = inspect.getsource(v2p._do_sshfs_boot_migration)
-    assert "return task._disk_attach_opts(bus='sata') if _slot(di) == 'sata0' else task._disk_attach_opts()" in mirror
+    assert ("return task._disk_attach_opts(bus='sata', vol=vol) if _slot(di) == 'sata0' "
+            "else task._disk_attach_opts(vol=vol)") in mirror
 
 
 # -- the start of the migration --------------------------------------------------------------

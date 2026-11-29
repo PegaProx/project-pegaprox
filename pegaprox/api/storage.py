@@ -1302,6 +1302,15 @@ def execute_storage_migration(cluster_id):
         if vm_type == 'lxc' and vm_status == 'running':
             return jsonify({'error': f'Container {vmid} is running: {CT_RUNNING_REASON}'}), 409
 
+        # MK Nov 2026 - onto OCFS2 a running drive must not be on io_uring, and the moved one
+        # gets aio once the move is through
+        from pegaprox.background import ocfs2_aio
+        onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, target_storage)
+        if onto_ocfs2:
+            refusal = ocfs2_aio.live_copy_refusal(manager, cluster_id, vm_node, vmid, target_storage, [disk])
+            if refusal:
+                return jsonify({'error': refusal}), 409
+
         # Execute disk move, the source is deleted after it
         move_path, move_data = _move_call(vm_type, vm_node, vmid, disk, target_storage)
         move_url = f"https://{host}:{port}/api2/json{move_path}"
@@ -1313,6 +1322,8 @@ def execute_storage_migration(cluster_id):
             user = request.session.get('user', 'unknown')
             log_audit(user, 'storage_balancing.disk_moved',
                       f"Moved {disk} of {_guest_word(vm_type, vmid)} to {target_storage}")
+            if onto_ocfs2:
+                ocfs2_aio.follow(cluster_id, result.get('data'), vmid, [disk], 'disk move')
             
             return jsonify({
                 'success': True,
@@ -1413,6 +1424,7 @@ def get_storage_balancing_stats(cluster_id):
 
 def run_auto_storage_balance():
     """background worker for auto storage balancing - LW Dec 2025"""
+    from pegaprox.background import ocfs2_aio
     logging.info("Auto-balance worker started")
     
     while True:
@@ -1708,6 +1720,16 @@ def run_auto_storage_balance():
                                     continue
                                 
                                 if value.startswith(source_storage + ':'):
+                                    # a running drive on io_uring is not copied onto OCFS2 (core of it in
+                                    # background/ocfs2_aio.py); the next guest may go instead
+                                    onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, target_storage)
+                                    if onto_ocfs2:
+                                        refusal = ocfs2_aio.live_copy_refusal(manager, cluster_id, vm_node, vmid,
+                                                                              target_storage, [key])
+                                        if refusal:
+                                            logging.info(f"Auto-balance: {key} of VM {vmid} stays: {refusal}")
+                                            continue
+
                                     # Execute migration
                                     if not _api_rate_limiter.acquire(cluster_id, timeout=5):
                                         break
@@ -1737,6 +1759,10 @@ def run_auto_storage_balance():
                                                 'active': True,
                                                 'started': datetime.now().isoformat()
                                             })
+
+                                        if onto_ocfs2:
+                                            ocfs2_aio.follow(cluster_id, move_response.json().get('data'), vmid,
+                                                             [key], 'disk move')
 
                                         # Don't touch this VM again in the same cycle
                                         actively_migrating_vmids.add(vmid)
