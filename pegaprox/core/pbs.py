@@ -539,7 +539,7 @@ class PBSManager:
             task.add_output("SSH connection established")
 
             # are we root? (a banner of ~/.bashrc may come before the uid)
-            stdin, stdout, _ = ssh.exec_command('id -u')
+            stdin, stdout, _ = ssh.exec_command('id -u', timeout=15)
             uid = login_uid(_read_capped(stdout))
             sudo = '' if uid == '0' else 'sudo '
 

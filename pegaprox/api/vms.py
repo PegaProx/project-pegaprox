@@ -4450,7 +4450,7 @@ def node_action_api(cluster_id, node_name, action):
         
         try:
             # Check if we're already root (common on Proxmox), past a banner of ~/.bashrc
-            stdin, stdout, stderr = ssh.exec_command('id -u')
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
             uid = login_uid(_read_capped(stdout))
             is_root = (uid == '0')
             

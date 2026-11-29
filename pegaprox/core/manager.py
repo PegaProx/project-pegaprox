@@ -14569,7 +14569,8 @@ echo "AGENT_INSTALLED_OK"
             
             # Check if we're root (common on Proxmox) - if so, no sudo needed. A banner of
             # ~/.bashrc may come before the uid, and a stock node has no sudo to fall back on
-            stdin, stdout, stderr = ssh.exec_command('id -u')
+            # a ~/.bashrc that waits for input would hold the task forever
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
             uid = login_uid(_read_capped(stdout))
             sudo_prefix = '' if uid == '0' else 'sudo '
             
@@ -14650,7 +14651,7 @@ echo "AGENT_INSTALLED_OK"
                 if ssh:
                     try:
                         # Check if root
-                        stdin, stdout, stderr = ssh.exec_command('id -u')
+                        stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
                         uid = login_uid(_read_capped(stdout))
                         is_root = (uid == '0')
 
