@@ -2,7 +2,8 @@
         // Corporate Redesigned: OCFS2 shared datastores - LW Nov 2026
         // The OCFS2 domains of a cluster under Datacenter > Storage, below the multipath setup.
         // GET .../ocfs2/status is the background's cache and logs in nowhere: the panel reads it
-        // when it opens, every CR_OC_STATUS_EVERY and once a job of it ended. GET .../discover
+        // (with cluster.admin the job list of the database along with it) when it opens, every
+        // CR_OC_STATUS_EVERY and once a job of it ended. GET .../discover
         // logs in to every node, so it goes out once when the panel opens (the server keeps what
         // it found in memory, the status shows it from then on) and again only on a click. The
         // other reads that log in (/preflight, /luns, /plan) belong to the wizard and the dialogs
@@ -63,7 +64,8 @@
                     headers: { ...getAuthHeaders(), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
                     body: body !== undefined ? JSON.stringify(body) : undefined,
                 });
-                const data = await res.json().catch(() => null);
+                // a body that stalls until the timer aborts it is a timeout, not an answer without JSON
+                const data = await res.json().catch(e => { if (e && e.name === 'AbortError') throw e; return null; });
                 const said = !!data && typeof data === 'object';
                 return {
                     ok: res.ok && said && !data.error, status: res.status, data,
@@ -86,18 +88,20 @@
             return r.error || (r.status ? `HTTP ${r.status}` : t('ocfs2NoAnswer'));
         }
 
-        // what the routes let this account do. The status is storage.view, every other read and
-        // write cluster.admin; a domain and the node scripts take the Admin role, a datastore
-        // storage.create or storage.delete on top. A standby writes nothing, and nothing writes
-        // while the server switch is off
+        // what the routes let this account do. The panel stands on the status, which is
+        // storage.view: without it the panel shows nothing and asks no node, cluster.admin or not.
+        // Every other read and write is cluster.admin; a domain and the node scripts take the
+        // Admin role, a datastore storage.create or storage.delete on top. A standby writes
+        // nothing, and nothing writes while the server switch is off
         function crOcGate(user, haReadOnly, switchOn) {
             const perms = Array.isArray(user && user.permissions) ? user.permissions : [];
             const role = !!user && user.role === 'admin';
             const has = (p) => role || perms.includes(p);
-            const admin = has('cluster.admin');
+            const view = has('storage.view');
+            const admin = view && has('cluster.admin');
             const write = admin && !haReadOnly && switchOn === true;
             return {
-                view: admin || has('storage.view'), admin, on: switchOn === true, live: !haReadOnly, write,
+                view, admin, on: switchOn === true, live: !haReadOnly, write,
                 domain: write && role, scripts: write && role,
                 create: write && has('storage.create'), remove: write && has('storage.delete'),
             };
@@ -229,12 +233,24 @@
             return out;
         }
 
-        // only the flags that were changed go out: sending back the other one as this panel read it
-        // could undo what another admin saved in the meantime
-        function crOcOptionsBody(draft, stored) {
+        // only the flags changed here go out, and only where they differ from what the last status
+        // read stored: sending back a flag as this panel once read it could undo what another
+        // admin saved in the meantime
+        function crOcOptionsBody(edits, stored) {
             const out = {};
-            ['aio_autofix', 'ha_maintenance'].forEach(k => { if (draft[k] !== stored[k]) out[k] = draft[k]; });
+            ['aio_autofix', 'ha_maintenance'].forEach(k => { if (typeof edits[k] === 'boolean' && edits[k] !== stored[k]) out[k] = edits[k]; });
             return out;
+        }
+
+        // the Proxmox VE storages that are a datastore of a domain PegaProx manages. Their remove
+        // unmounts them on every node first, so the storage list offers no plain Delete for them
+        function crOcManagedStores(body) {
+            const out = [];
+            crOcList(body && typeof body === 'object' ? body.domains : null).filter(d => d.managed === true)
+                .forEach(d => crOcList(d.datastores).forEach(s => {
+                    if (typeof s.storeid === 'string' && s.storeid && !out.includes(s.storeid)) out.push(s.storeid);
+                }));
+            return out.sort();
         }
 
         // --- the parts ----------------------------------------------------------------------------
@@ -575,13 +591,17 @@
             const { getAuthHeaders } = useAuth();
             const [luns, setLuns] = useState({ state: 'idle', rows: [], why: '', key: '' });
             const alive = useRef(true);
+            const seq = useRef(0);
             useEffect(() => () => { alive.current = false; }, []);
             const key = nodes.join(',');
             const read = async () => {
+                const my = ++seq.current;
                 setLuns({ state: 'loading', rows: [], why: '', key });
                 const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(clusterId)}/luns?nodes=${nodes.map(encodeURIComponent).join(',')}`,
                                          undefined, CR_OC_LIVE_MS);
-                if (!alive.current) return;
+                // only the last read counts: an answer for the nodes picked before arriving late
+                // would put their LUNs under the nodes picked now
+                if (!alive.current || my !== seq.current) return;
                 if (r.ok && Array.isArray(r.data.luns)) {
                     setLuns({ state: 'ok', rows: r.data.luns.filter(l => l && CR_OC_WWID_RE.test(String(l.wwid || ''))), why: '', key });
                 } else {
@@ -724,7 +744,10 @@
             const usable = luns.rows.filter(l => l.eligible === true);
             const dataLuns = luns.rows.filter(l => !hb.some(h => h.wwid === l.wwid));
             const dsForm = { wwid: lun, storeid: opt.storeid, slots: parseInt(opt.slots, 10), snapshot_mode: opt.snapshot_mode };
-            const optOk = !lun || crOcStoreOk(opt, nodes.length, true);
+            // a LUN picked before it went into the heartbeat set, or one the last read no longer
+            // offers, is no pick: Next waits for another LUN or for "no datastore"
+            const lunOk = lun === '' || dataLuns.some(l => l.wwid === lun && l.eligible === true);
+            const optOk = lunOk && (!lun || crOcStoreOk(opt, nodes.length, true));
 
             const toggleHb = (wwid, on) => setHb(list => (on ? (list.length < CR_OC_HB[1] && !list.some(h => h.wwid === wwid) ? [...list, { wwid, array: '' }] : list)
                 : list.filter(h => h.wwid !== wwid)));
@@ -741,7 +764,7 @@
                 setStep(to);
             };
             const back = { domain: 'pre', lun: 'domain', options: 'lun', plan: 'options' }[step];
-            const next = { pre: preOk && 'domain', domain: domainOk && 'lun', lun: 'options', options: optOk && 'plan' }[step];
+            const next = { pre: preOk && 'domain', domain: domainOk && 'lun', lun: lunOk && 'options', options: optOk && 'plan' }[step];
             const started = step === 'job' || part !== 'domain';
 
             const domainEnded = (job) => {
@@ -935,7 +958,9 @@
             const pickable = (l) => (mode === 'import' ? true : l.eligible === true);
             const form = withSlots ? { wwid: lun, storeid: opt.storeid, slots: parseInt(opt.slots, 10), snapshot_mode: opt.snapshot_mode }
                 : { wwid: lun, storeid: opt.storeid, snapshot_mode: opt.snapshot_mode };
-            const next = { lun: !!lun && 'options', options: crOcStoreOk(opt, nodes.length, withSlots) && 'plan' }[step];
+            // a pick counts while the last read offers it: a read again can take it away
+            const lunOk = !!lun && luns.state === 'ok' && shown.some(l => l.wwid === lun && pickable(l));
+            const next = { lun: lunOk && 'options', options: lunOk && crOcStoreOk(opt, nodes.length, withSlots) && 'plan' }[step];
             const title = crFill(t(mode === 'import' ? 'ocfs2ImportTitle' : 'ocfs2AddTitle'), { domain: d.display_name || d.domain });
             return (
                 <CrUpdDialog id={`oc-${op}`} title={title} wide sticky busy={busy} onCancel={onClose}
@@ -1097,29 +1122,29 @@
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const stored = { aio_autofix: d.options.aio_autofix === true, ha_maintenance: d.options.ha_maintenance === true };
-            const [draft, setDraft] = useState(stored);
+            // the flags changed here, each on its own; a flag nobody touched shows what the last
+            // status read stored
+            const [edits, setEdits] = useState({});
             const [busy, setBusy] = useState(false);
             const [why, setWhy] = useState('');
-            const touched = useRef(false);
             const alive = useRef(true);
             useEffect(() => () => { alive.current = false; }, []);
-            // a draft nobody touched follows what the next status read stored
-            useEffect(() => { if (!touched.current) setDraft(stored); }, [stored.aio_autofix, stored.ha_maintenance]);
-            const changed = draft.aio_autofix !== stored.aio_autofix || draft.ha_maintenance !== stored.ha_maintenance;
-            const flip = (k, v) => { touched.current = true; setDraft(x => ({ ...x, [k]: v })); };
+            const draft = { ...stored, ...edits };
+            const changed = Object.keys(crOcOptionsBody(edits, stored)).length > 0;
+            const flip = (k, v) => setEdits(x => ({ ...x, [k]: v }));
             const save = async () => {
                 if (!changed || busy || !canWrite) return;
                 setBusy(true);
                 setWhy('');
-                const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(draft, stored));
+                const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(edits, stored));
                 if (!alive.current) return;
                 setBusy(false);
                 const id = r.ok ? String(r.data.job_id || '') : '';
                 if (r.ok && (CR_OC_JOB_RE.test(id) || r.data.success === true)) {
-                    // the boxes show what the server holds: the status read that follows brings the
-                    // new value, a change that runs as a job shows once the job wrote it
-                    touched.current = false;
-                    setDraft(stored);
+                    // the boxes show what the server holds again, as the latest status read has it:
+                    // the read that follows brings the new value, a change that runs as a job
+                    // shows once the job wrote it
+                    setEdits({});
                     if (CR_OC_JOB_RE.test(id) && onJob) onJob(id);
                     if (onChanged) onChanged();
                     return;
@@ -1140,7 +1165,7 @@
                     {why && <CrNcState id="oc-options" kind="error">{why}</CrNcState>}
                     {canWrite && changed && (
                         <div className="cr-oc-actions">
-                            <CrButton onClick={() => { touched.current = false; setDraft(stored); }} disabled={busy}>{t('cancel')}</CrButton>
+                            <CrButton onClick={() => setEdits({})} disabled={busy}>{t('cancel')}</CrButton>
                             <CrButton variant="primary" onClick={save} disabled={busy} data-cr-oc-options-save="">{t('save')}</CrButton>
                         </div>
                     )}
@@ -1162,10 +1187,17 @@
         }
 
         // where a datastore is mounted, per node of its domain: true, false, or null where the
-        // status does not say (no cluster.admin, or no look yet)
+        // status does not say (no look yet). mounted_on names the nodes read with it mounted; a
+        // node the look could not read, or whose mounts it did not read (mounts_unread), is
+        // missing from it as well, which is no "not mounted"
         function crOcMounts(d, ds) {
             const on = Array.isArray(ds.mounted_on) ? ds.mounted_on : null;
-            return Object.keys(d.nodes || {}).sort(crCompare).map(n => ({ node: n, on: on ? on.includes(n) : null }));
+            const unread = Array.isArray(ds.mounts_unread) ? ds.mounts_unread : [];
+            const nodes = d.nodes && typeof d.nodes === 'object' ? d.nodes : {};
+            return Object.keys(nodes).sort(crCompare).map(n => {
+                const read = !!nodes[n] && nodes[n].readable === true && !unread.includes(n);
+                return { node: n, on: !on ? null : on.includes(n) ? true : read ? false : null };
+            });
         }
 
         function CrOcDomain({ clusterId, d, gate, full, onOpen, onJob, onChanged }) {
@@ -1351,7 +1383,7 @@
 
         // --- the panel ------------------------------------------------------------------------------
 
-        function CrOcfs2({ clusterId }) {
+        function CrOcfs2({ clusterId, onJobEnd }) {
             const { t } = useTranslation();
             const { user, haReadOnly, getAuthHeaders } = useAuth();
             const base = crOcBase(clusterId);
@@ -1362,12 +1394,13 @@
             const alive = useRef(true);
             const statusSeq = useRef(0);
             const jobsSeq = useRef(0);
-            // the timer below is set up once and reads this, not the state of its first render
-            const runningNow = useRef(null);
             const searching = useRef(false);
             const sw = !!st.body && !!st.body.switches && st.body.switches.enabled === true;
             const gate = useMemo(() => crOcGate(user, haReadOnly, sw), [user, haReadOnly, sw]);
             const full = !!st.body && st.body.full === true;
+            // the timer below is set up once and reads this, not the gate of its first render
+            const adminNow = useRef(false);
+            adminNow.current = gate.admin;
 
             const readStatus = async () => {
                 const my = ++statusSeq.current;
@@ -1382,8 +1415,7 @@
                 if (!alive.current || my !== jobsSeq.current || !r.ok) return;
                 const list = Array.isArray(r.data) ? r.data : crOcList(r.data.jobs);
                 const live = list.find(j => j && j.state === 'running' && CR_OC_JOB_RE.test(String(j.id || '')));
-                runningNow.current = live ? { id: live.id, kind: String(live.kind || '') } : null;
-                setRunning(runningNow.current);
+                setRunning(live ? { id: live.id, kind: String(live.kind || '') } : null);
             };
             // logs in to every node of the cluster: once when the panel opens, again on a click
             const discover = async () => {
@@ -1398,6 +1430,9 @@
                 readStatus();
             };
             const changed = () => { readStatus(); if (gate.admin) readJobs(); };
+            // a job that ended may have added or removed a Proxmox VE storage: the storage list
+            // around the panel reads its list again
+            const ended = () => { changed(); if (onJobEnd) onJobEnd(); };
 
             useEffect(() => {
                 alive.current = true;
@@ -1409,13 +1444,14 @@
                 return () => { alive.current = false; };
             }, []);
             // the cache again now and then: a dictionary read on the server, no login anywhere.
-            // A job seen running is asked after as well, since only a read of /jobs drops it again
-            // (an aio fix runs on a claim the status does not name)
+            // The job list as well, a read of the database: an aio fix runs on a claim the status
+            // does not name, so only /jobs shows one that another admin started, and only /jobs
+            // drops a job seen running once it ended
             useEffect(() => {
                 let timer = null;
                 const tick = () => {
                     readStatus();
-                    if (runningNow.current) readJobs();
+                    if (adminNow.current) readJobs();
                     timer = setTimeout(tick, CR_OC_STATUS_EVERY);
                 };
                 timer = setTimeout(tick, CR_OC_STATUS_EVERY);
@@ -1442,7 +1478,7 @@
                                     {t('ocfs2SearchAgain')}
                                 </CrButton>
                             )}
-                            <CrButton icon={<Icons.RefreshCw />} onClick={readStatus} data-cr-oc-refresh="">{t('refresh')}</CrButton>
+                            <CrButton icon={<Icons.RefreshCw />} onClick={changed} data-cr-oc-refresh="">{t('refresh')}</CrButton>
                         </>
                     )}>
                     <div className="cr-oc-stack">
@@ -1491,13 +1527,13 @@
                         )}
                     </div>
 
-                    {dlg && dlg.kind === 'wizard' && <CrOcWizard clusterId={clusterId} onClose={close} onChanged={changed} />}
-                    {dlg && dlg.kind === 'store' && <CrOcStoreDialog clusterId={clusterId} d={dlg.d} mode={dlg.mode} onClose={close} onChanged={changed} />}
+                    {dlg && dlg.kind === 'wizard' && <CrOcWizard clusterId={clusterId} onClose={close} onChanged={ended} />}
+                    {dlg && dlg.kind === 'store' && <CrOcStoreDialog clusterId={clusterId} d={dlg.d} mode={dlg.mode} onClose={close} onChanged={ended} />}
                     {dlg && dlg.kind === 'simple' && (
-                        <CrOcSimpleDialog clusterId={clusterId} op={dlg.op} form={dlg.form} label={dlg.label} onClose={close} onChanged={changed} />
+                        <CrOcSimpleDialog clusterId={clusterId} op={dlg.op} form={dlg.form} label={dlg.label} onClose={close} onChanged={ended} />
                     )}
                     {dlg && dlg.kind === 'aio' && <CrOcAioDialog clusterId={clusterId} pending={dlg.pending} onClose={close} onChanged={changed} />}
-                    {dlg && dlg.kind === 'job' && <CrOcJobDialog clusterId={clusterId} jobId={dlg.id} onClose={close} onChanged={changed} />}
+                    {dlg && dlg.kind === 'job' && <CrOcJobDialog clusterId={clusterId} jobId={dlg.id} onClose={close} onChanged={ended} />}
                 </CrPanel>
             );
         }

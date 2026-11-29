@@ -7,11 +7,11 @@ otherwise only on a click. The reads that log in for the wizard and the dialogs 
 exactly the fields of its route, the digest of the plan on screen among them. A plan that formats
 LUNs wants the last 8 characters of each WWID typed, exactly the LUNs picked on screen and in
 their order; the routes that ask for it want the password again; Start stays off until both are
-there. A job is read every two seconds until it ends and never after; a job the panel saw running
-is asked after with the status until the job list no longer names it. The wizard only shows with
-the server switch on, for an administrator with cluster.admin on an instance that acts; a caller
-with storage.view only gets the status. The other layouts show one line that says where the
-datastores live.
+there. A job is read every two seconds until it ends and never after; with cluster.admin the job
+list is read along with the status, so a job another admin started shows too. The wizard only
+shows with the server switch on, for an administrator with cluster.admin on an instance that acts;
+a caller with storage.view only gets the status, and one without it gets no panel. The other
+layouts show one line that says where the datastores live.
 
 Source checks read web/src and the bundle; the pure parts of the module are evaluated with node.
 The runtime tests drive the built bundle in headless Chromium against the fake server of the
@@ -201,7 +201,7 @@ def test_the_flow_sends_nothing_before_it_is_armed(mod):
     writes = re.findall(r"crOcCall\(getAuthHeaders, '(POST|PUT|DELETE)', `([^`]+)`", mod)
     assert sorted(writes) == sorted([('POST', '${crOcBase(clusterId)}/aio-fix'), ('PUT', '${crOcBase(clusterId)}/domain/options')])
     assert mod.count('crOcCall(getAuthHeaders, req.method,') == 1
-    assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(draft, stored));" in _fn(mod, 'CrOcOptions')
+    assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(edits, stored));" in _fn(mod, 'CrOcOptions')
     aio = _fn(mod, 'CrOcAioDialog')
     assert 'const guests = crOcFixBody(pending, sel);' in aio and '{ guests }' in aio
     assert 'if (busy || jobId || !guests.length) return;' in aio
@@ -326,7 +326,7 @@ def test_the_panel_asks_discover_once_when_it_opens_and_polls_only_the_cache(mod
     timer = _between(panel, '// the cache again now and then', '}, []);')
     assert 'setTimeout(tick, CR_OC_STATUS_EVERY)' in timer and 'return () => clearTimeout(timer);' in timer
     tick = _between(timer, 'const tick = () => {', '};')
-    assert tick.split() == ['const', 'tick', '=', '()', '=>', '{', 'readStatus();', 'if', '(runningNow.current)', 'readJobs();',
+    assert tick.split() == ['const', 'tick', '=', '()', '=>', '{', 'readStatus();', 'if', '(adminNow.current)', 'readJobs();',
                             'timer', '=', 'setTimeout(tick,', 'CR_OC_STATUS_EVERY);']
     read = _between(panel, 'const readStatus = async () => {', 'const readJobs')
     assert '`${base}/status`' in read and not any(r in read for r in LIVE)
@@ -361,7 +361,7 @@ def test_the_job_log_stops_polling_once_the_job_ended(mod):
     assert "if (!job || job.state === 'running' || told.current) return;" in view
 
 
-def _panel_jobs(mod, scenario):
+def _panel_jobs(mod, scenario, admin=True):
     """Runs readJobs and the timer's tick of the panel, as written, over a fetch that answers
     when the scenario says so, and returns what the scenario writes out."""
     if not shutil.which('node'):
@@ -379,7 +379,7 @@ globalThis.fetch = (url) => new Promise(done => { asked.push(url); pending.push(
     ok: true, status: 200, json: async () => ({ jobs }) })); });
 const clearTimeout = () => {};
 const setTimeout = () => 0;
-const alive = { current: true }, jobsSeq = { current: 0 }, runningNow = { current: null };
+const alive = { current: true }, jobsSeq = { current: 0 }, adminNow = { current: %s };
 const base = crOcBase('c1'), getAuthHeaders = () => ({});
 const setRunning = (v) => { running = v; };
 const readStatus = () => { statusReads += 1; };
@@ -392,13 +392,13 @@ const job = (state, id) => ({ id: id || '%s', kind: 'domain-create', state });
 (async () => {
 %s
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
-""" % (head, JOB_ID, read, tick, scenario)
+""" % (head, 'true' if admin else 'false', JOB_ID, read, tick, scenario)
     run = subprocess.run(['node', '-e', code], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr[-2000:]
     return json.loads(run.stdout)
 
 
-def test_a_job_seen_running_is_asked_after_on_the_timer_until_it_ended(mod):
+def test_the_timer_asks_the_job_list_for_an_admin_until_a_job_seen_running_ended(mod):
     got = _panel_jobs(mod, """
     const out = {};
     readJobs(); await answer(0, [job('running')]);
@@ -406,7 +406,7 @@ def test_a_job_seen_running_is_asked_after_on_the_timer_until_it_ended(mod):
     // the job ends while no dialog is open: only the timer is left to notice
     tick(); out.askedOnTick = asked.length; await answer(0, [job('done')]);
     out.afterEnd = running;
-    tick(); out.askedIdle = asked.length; out.statusReads = statusReads;
+    tick(); out.askedIdle = asked.length; out.statusReads = statusReads; await answer(0, []);
     // two reads crossing: the older answer, which still saw the job, comes last and is dropped
     readJobs(); readJobs();
     await answer(1, [job('done')]); await answer(0, [job('running')]);
@@ -416,11 +416,17 @@ def test_a_job_seen_running_is_asked_after_on_the_timer_until_it_ended(mod):
 """)
     assert got['seen'] == {'id': JOB_ID, 'kind': 'domain-create'}
     assert got['askedOnTick'] == 2 and got['afterEnd'] is None
-    # nothing seen running: the timer reads the status and leaves the job list alone
-    assert got['askedIdle'] == 2 and got['statusReads'] == 2
+    # nothing seen running: the job list is asked all the same, a job another admin starts shows
+    assert got['askedIdle'] == 3 and got['statusReads'] == 2
     assert got['crossed'] is None
     # the job list is a read of the database: no node is logged in to for it
     assert got['urls'] == ['/api/clusters/c1/ocfs2/jobs']
+    # without cluster.admin the route answers nothing, so the timer reads the status alone
+    got = _panel_jobs(mod, """
+    tick(); tick();
+    process.stdout.write(JSON.stringify({ asked: asked.length, statusReads }));
+""", admin=False)
+    assert got == {'asked': 0, 'statusReads': 2}
 
 
 GATE_CASES = [
@@ -428,7 +434,8 @@ GATE_CASES = [
     (('admin', [], False, True), (True, True)),
     (('admin', [], False, False), (False, False)),           # switch off
     (('admin', [], True, True), (False, False)),             # a standby
-    (('user', ['cluster.admin'], False, True), (False, True)),   # no Admin role: datastores yes, a domain no
+    (('user', ['cluster.admin', 'storage.view'], False, True), (False, True)),   # no Admin role: datastores yes, a domain no
+    (('user', ['cluster.admin'], False, True), (False, False)),  # no storage.view: the status refuses, no panel
     (('user', ['storage.view'], False, True), (False, False)),
     (('user', ['storage.create', 'storage.delete'], False, True), (False, False)),
     (('user', [], False, True), (False, False)),
@@ -439,15 +446,15 @@ def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod
     users = [{'user': {'role': r, 'permissions': p}, 'standby': s, 'on': o} for (r, p, s, o), _w in GATE_CASES]
     got = _js(mod, '%s.map(c => crOcGate(c.user, c.standby, c.on))' % json.dumps(users))
     assert [(g['domain'], g['write']) for g in got] == [w for _c, w in GATE_CASES]
-    assert [g['view'] for g in got] == [True, True, True, True, True, False, False]
+    assert [g['view'] for g in got] == [True, True, True, True, False, True, False, False]
     # the datastore buttons take storage.create and storage.delete on top of cluster.admin
-    mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.create'] }, false, true)")
+    mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view', 'storage.create'] }, false, true)")
     assert (mixed['create'], mixed['remove'], mixed['scripts']) == (True, False, False)
     panel = _fn(mod, 'CrOcfs2')
     button = _between(panel, '{body && full && !managed.length && gate.domain && !job && (', 'data-cr-oc-wizard-open')
     assert "setDlg({ kind: 'wizard' })" in button
     assert mod.count("kind: 'wizard'") == 1 and "dlg.kind === 'wizard' && <CrOcWizard" in panel
-    # the switch is the server's word; nobody without storage.view or cluster.admin sees the panel
+    # the switch is the server's word; nobody without storage.view sees the panel
     assert 'const sw = !!st.body && !!st.body.switches && st.body.switches.enabled === true;' in panel
     assert 'if (!gate.view) return null;' in panel
     assert "const full = !!st.body && st.body.full === true;" in panel
@@ -459,7 +466,7 @@ def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod
 def test_the_panel_hangs_under_the_multipath_setup_and_the_other_layouts_say_where():
     dc = _read('web', 'src', 'datacenter.js')
     storage = _between(dc, "{activeSection === 'storage' && (", "{activeSection === 'sdn' && (")
-    hook = storage.index('{isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} /> : (')
+    hook = storage.index('{isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} /> : (')
     assert storage.index('{/* Multipath Easy Setup */}') < hook < storage.index('{/* Multipath Easy Setup Modal */}')
     assert '<p className="text-xs text-gray-400" data-ocfs2-hint="">{t(\'ocfs2OnlyInRedesign\')}</p>' in storage[hook:]
     # Cloud has no Datacenter tab: its storage view says it
@@ -678,6 +685,35 @@ def test_runtime_the_panel_shows_both_domains_and_asks_discover_once(open_app):
     assert not [p for p in app.server.calls if any(p[1].endswith(r) for r in ('/luns', '/preflight', '/plan'))]
     # a domain is managed, so no wizard
     assert page.locator('[data-cr-oc-wizard-open]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_storage_list_has_no_plain_delete_for_a_managed_datastore_and_reads_again_after_a_job(open_app):
+    stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1},
+              {'storage': 'local', 'type': 'dir', 'path': '/var/lib/vz', 'content': 'iso,vztmpl'}]
+    done = dict(_job('done', 1), kind='datastore-mount')
+    app = open_app(extra=_reads(_status([_domain(), _domain(managed=False, datastores=[{'storeid': 'local', 'storages': ['local']}])]), {
+        ('GET', f'{C1}/datacenter/storage'): (200, stores),
+        ('GET', f'{OC}/plan'): (200, _plan('datastore-mount')),
+        ('POST', f'{OC}/datastores/san-ds1/mount'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
+    page = _open_storage(app)
+    page.locator('[data-ocfs2-managed="san-ds1"]').wait_for(timeout=8000)
+    cards = page.locator('.corp-storage-card')
+    managed = cards.filter(has_text='san-ds1')
+    assert managed.locator('button.danger').count() == 0
+    assert managed.locator('[data-ocfs2-managed]').get_attribute('title') == 'A datastore of an OCFS2 domain PegaProx manages: ' \
+        'it is removed under OCFS2 shared datastores in Corporate Redesigned, which unmounts it on every node first.'
+    # a storage on a domain PegaProx only found keeps its Delete
+    assert cards.filter(has_text='/var/lib/vz').locator('button.danger').count() == 1
+    # a job of the panel that ended has the storage list read again
+    before = len([p for m, p in app.server.calls if m == 'GET' and p == f'{C1}/datacenter/storage'])
+    page.locator('[data-cr-oc-mount-missing="san-ds1"]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-datastore-mount"]')
+    dlg.locator('[data-cr-oc-start="datastore-mount"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    page.wait_for_timeout(500)
+    assert len([p for m, p in app.server.calls if m == 'GET' and p == f'{C1}/datacenter/storage']) > before
     assert not app.errors, app.errors
 
 

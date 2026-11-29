@@ -425,6 +425,11 @@
             const [showEditOptions, setShowEditOptions] = useState(false);
             const [editingOptions, setEditingOptions] = useState({});
             const [storage, setStorage] = useState([]);
+            // LW Nov 2026 - the storages that are a datastore of an OCFS2 domain PegaProx manages,
+            // per cluster: their remove (OCFS2 panel) unmounts them on every node first, so the
+            // list has no plain Delete for them
+            const [ocfs2Stores, setOcfs2Stores] = useState({ cid: null, ids: [] });
+            const ocfs2Managed = (sid) => ocfs2Stores.cid === clusterId && ocfs2Stores.ids.includes(sid);
             const [showAddStorage, setShowAddStorage] = useState(false);
             const [subscriptions, setSubscriptions] = useState([]);
             const [subscriptionsLoading, setSubscriptionsLoading] = useState(false);
@@ -968,6 +973,7 @@
                 if (activeSection === 'ceph') fetchCephData();
                 if (activeSection === 'metricserver') loadMetricServers();
                 if (activeSection === 'subscriptions') loadSubscriptions();
+                if (activeSection === 'storage') readOcfs2Stores();
             }, [activeSection, clusterId]);
 
             const loadMetricServers = async () => {
@@ -979,8 +985,17 @@
                 }
             };
 
+            // LW Nov 2026 - from the OCFS2 status, the background's cache: no node is asked. A read
+            // that fails changes nothing; the server refuses the plain delete of such a storage
+            const readOcfs2Stores = async () => {
+                const cid = clusterId;
+                const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(cid)}/status`, undefined, 30000);
+                if (r.ok && Array.isArray(r.data.domains)) setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });
+            };
+
             // NS: Dedicated function to refresh only storage list without full reload
             const refreshStorage = async () => {
+                readOcfs2Stores();
                 try {
                     const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/storage`);
                     if (res?.ok) {
@@ -1695,6 +1710,7 @@
             };
 
             const deleteStorage = async (storageId) => {
+                if (ocfs2Managed(storageId)) return;
                 if (!confirm(t('deleteStorageConfirm'))) return;
                 try {
                     const res = await fetch(`${API_URL}/clusters/${clusterId}/datacenter/storage/${storageId}`, { 
@@ -2612,7 +2628,11 @@
                                                     <span className="text-[11px] flex-1 truncate" style={{color: 'var(--corp-text-muted)'}}>{s.path || s.server || s.pool || s.portal || s.export || ''}</span>
                                                     <div className="flex gap-0.5 ml-auto">
                                                         <button onClick={() => { setNewStorage({...s, enabled: !s.disable}); setShowAddStorage(true); }} className="corp-action-btn" title="Edit"><Icons.Cog style={{width: 13, height: 13}} /></button>
-                                                        <button onClick={() => deleteStorage(s.storage)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash style={{width: 13, height: 13}} /></button>
+                                                        {ocfs2Managed(s.storage) ? (
+                                                            <span className="corp-action-btn" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}><Icons.Lock style={{width: 13, height: 13}} /></span>
+                                                        ) : (
+                                                            <button onClick={() => deleteStorage(s.storage)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash style={{width: 13, height: 13}} /></button>
+                                                        )}
                                                     </div>
                                                 </div>
                                             );
@@ -2715,13 +2735,19 @@
                                                                 >
                                                                     <Icons.Cog />
                                                                 </button>
-                                                                <button 
-                                                                    onClick={() => deleteStorage(s.storage)} 
-                                                                    className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors" 
-                                                                    title={t('delete')}
-                                                                >
-                                                                    <Icons.Trash />
-                                                                </button>
+                                                                {ocfs2Managed(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}>
+                                                                        <Icons.Lock />
+                                                                    </span>
+                                                                ) : (
+                                                                    <button
+                                                                        onClick={() => deleteStorage(s.storage)}
+                                                                        className="p-1.5 hover:bg-red-500/20 rounded text-red-400 transition-colors"
+                                                                        title={t('delete')}
+                                                                    >
+                                                                        <Icons.Trash />
+                                                                    </button>
+                                                                )}
                                                             </div>
                                                         </td>
                                                     </tr>
@@ -2876,7 +2902,7 @@
                                 </div>
 
                                 {/* LW Nov 2026 - OCFS2 shared datastores live in Corporate Redesigned; the other layouts say where */}
-                                {isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} /> : (
+                                {isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} /> : (
                                     <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>
                                 )}
 
