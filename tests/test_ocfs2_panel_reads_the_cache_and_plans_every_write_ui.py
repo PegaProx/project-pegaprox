@@ -1,0 +1,918 @@
+"""The OCFS2 shared datastores in Corporate Redesigned (web/src/cr_ocfs2.js), Datacenter > Storage.
+
+The panel reads GET .../ocfs2/status, the background's cache, when it opens and now and then
+after; it asks GET .../ocfs2/discover, which logs in to every node, once when it opens and
+otherwise only on a click. The reads that log in for the wizard and the dialogs (/preflight,
+/luns, /plan) go out on clicks as well, never on a timer. Every write is planned first and sends
+exactly the fields of its route, the digest of the plan on screen among them. A plan that formats
+LUNs wants the last 8 characters of each WWID typed, exactly the LUNs picked on screen and in
+their order; the routes that ask for it want the password again; Start stays off until both are
+there. A job is read every two seconds until it ends and never after; a job the panel saw running
+is asked after with the status until the job list no longer names it. The wizard only shows with
+the server switch on, for an administrator with cluster.admin on an instance that acts; a caller
+with storage.view only gets the status. The other layouts show one line that says where the
+datastores live.
+
+Source checks read web/src and the bundle; the pure parts of the module are evaluated with node.
+The runtime tests drive the built bundle in headless Chromium against the fake server of the
+Corporate Redesigned datacenter tests and skip where Playwright is not installed.
+LW Nov 2026
+"""
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, 'web', 'src')
+TAIL = '// LW Oct 2026 (#625) - the banners of a group that fails over automatically'
+LANGS = ('de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru')
+
+
+def _read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def _between(src, start, end):
+    s = src.index(start)
+    return src[s:src.index(end, s)]
+
+
+@pytest.fixture(scope='module')
+def mod():
+    return _read('web', 'src', 'cr_ocfs2.js')
+
+
+def _fn(src, name):
+    """The text of one top-level function of the module, up to the next one."""
+    start = re.search(rf'\n        (?:async )?function {name}\(', src).start()
+    nxt = re.search(r'\n        (?:async )?function |\n        const [A-Z_]+ = ', src[start + 10:])
+    return src[start:start + 10 + nxt.start()] if nxt else src[start:]
+
+
+# --- the pure part, run in node ---------------------------------------------------------------
+
+def _js(mod, expr):
+    """What `expr` gives over the constants and helpers of the module (all of it up to the parts)."""
+    if not shutil.which('node'):
+        pytest.skip('needs node')
+    head = mod[mod.index('        const CR_OC_POLL'):mod.index('        // --- the parts')]
+    code = (head + '\nconst out = (' + expr + ');\nprocess.stdout.write(JSON.stringify(out));')
+    run = subprocess.run(['node', '-e', 'const API_URL = "/api";\n' + code], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    return json.loads(run.stdout)
+
+
+def wwid(n):
+    """A made-up NAA WWID as multipath names it: 3, then 32 hex digits."""
+    w = f'36001405c0ffee{n:019x}'
+    assert len(w) == 33
+    return w
+
+
+HB = [wwid(0xa1), wwid(0xa2), wwid(0xa3)]
+DATA = wwid(0xd1)
+DIGEST = 'ab' * 32
+DOMAIN_FORM = {'nodes': ['node1', 'node2', 'node3'], 'name': 'SAN one ',
+               'hb': [{'wwid': HB[0], 'array': 'array-a '}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}],
+               'packages': True, 'aio_autofix': True, 'ha_maintenance': False}
+STORE_FORM = {'wwid': DATA, 'storeid': 'san-ds1', 'slots': 8, 'snapshot_mode': 'volume-chain'}
+
+# the write each planned op sends: method, route and the exact fields of its body
+WRITES = {
+    'domain-create': ('POST', '/domain', {'nodes', 'hb', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'digest', 'password', 'typed'}),
+    'domain-delete': ('DELETE', '/domain', {'digest', 'password'}),
+    'datastore-create': ('POST', '/datastores', {'wwid', 'storeid', 'slots', 'snapshot_mode', 'digest', 'password', 'typed'}),
+    'datastore-import': ('POST', '/datastores/import', {'wwid', 'storeid', 'snapshot_mode', 'digest', 'password'}),
+    'datastore-delete': ('DELETE', '/datastores/san-ds1', {'digest', 'password'}),
+    'datastore-mount': ('POST', '/datastores/san-ds1/mount', {'digest'}),
+    'scripts-update': ('POST', '/scripts', {'digest'}),
+}
+PLAN_PARAMS = {
+    'domain-create': {'nodes', 'hb', 'arrays', 'name', 'packages', 'aio_autofix', 'ha_maintenance'},
+    'domain-delete': set(),
+    'datastore-create': {'wwid', 'storeid', 'slots', 'snapshot_mode'},
+    'datastore-import': {'wwid', 'storeid', 'snapshot_mode'},
+    'datastore-delete': {'storeid'},
+    'datastore-mount': {'storeid'},
+    'scripts-update': set(),
+}
+
+
+def _form(op):
+    return DOMAIN_FORM if op == 'domain-create' else dict(STORE_FORM)
+
+
+def test_every_write_sends_exactly_the_fields_of_its_route(mod):
+    got = _js(mod, '''Object.fromEntries(Object.keys(CR_OC_WRITES).map(op => [op,
+        CR_OC_WRITES[op](op === 'domain-create' ? %s : %s, { digest: '%s', password: 'pw', typed: ['x'] })]))'''
+              % (json.dumps(DOMAIN_FORM), json.dumps(STORE_FORM), DIGEST))
+    assert set(got) == set(WRITES)
+    for op, (method, path, fields) in WRITES.items():
+        req = got[op]
+        assert (req['method'], req['path']) == (method, path), op
+        assert set(req['body']) == fields, (op, sorted(set(req['body']) ^ fields))
+        assert req['body']['digest'] == DIGEST
+    dom = got['domain-create']['body']
+    # the heartbeat LUNs in the order picked, each {wwid, array}; texts trimmed, flags as booleans
+    assert dom['hb'] == [{'wwid': HB[0], 'array': 'array-a'}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}]
+    assert dom['name'] == 'SAN one' and dom['nodes'] == ['node1', 'node2', 'node3']
+    assert (dom['packages'], dom['aio_autofix'], dom['ha_maintenance']) == (True, True, False)
+    assert got['datastore-create']['body']['slots'] == 8
+
+
+def test_every_plan_is_asked_with_the_params_of_its_op(mod):
+    got = _js(mod, '''Object.fromEntries(%s.map(op => [op, crOcPlanQuery(op, crOcPlanParams(op, op === 'domain-create' ? %s : %s))]))'''
+              % (json.dumps(list(PLAN_PARAMS)), json.dumps(DOMAIN_FORM), json.dumps(STORE_FORM)))
+    for op, params in PLAN_PARAMS.items():
+        q = got[op]
+        assert q.startswith(f'?op={op}'), q
+        keys = [p.split('=')[0] for p in q[1:].split('&')][1:]
+        assert set(keys) == params, (op, keys)
+    q = dict(p.split('=', 1) for p in got['domain-create'][1:].split('&'))
+    # lists comma separated, every value encoded on its own, the flags as 0 and 1
+    assert q['nodes'] == 'node1,node2,node3' and q['hb'] == ','.join(HB)
+    assert q['arrays'] == 'array-a,array-b,array-a' and q['name'] == 'SAN%20one'
+    assert (q['packages'], q['aio_autofix'], q['ha_maintenance']) == ('1', '1', '0')
+    q = dict(p.split('=', 1) for p in got['datastore-create'][1:].split('&'))
+    assert q == {'op': 'datastore-create', 'wwid': DATA, 'storeid': 'san-ds1', 'slots': '8', 'snapshot_mode': 'volume-chain'}
+
+
+def _plan(which, **kw):
+    p = {'op': which, 'ok': True, 'digest': DIGEST, 'refusals': [], 'warnings': [], 'infos': [], 'steps': [], 'facts': {},
+         'confirm': {'password': which in ('domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete'),
+                     'type_text': [w[-8:] for w in HB] if which == 'domain-create' else [DATA[-8:]] if which == 'datastore-create' else []}}
+    p.update(kw)
+    return p
+
+
+ARMED_CASES = [
+    # (op, plan changes, typed, password, armed)
+    ('domain-create', {}, [w[-8:] for w in HB], 'pw', True),
+    ('domain-create', {}, [], 'pw', False),                                         # nothing typed
+    ('domain-create', {}, [w[-8:] for w in HB[:2]], 'pw', False),                  # one LUN not confirmed
+    ('domain-create', {}, [HB[1][-8:], HB[0][-8:], HB[2][-8:]], 'pw', False),       # out of order
+    ('domain-create', {}, [w[-8:] for w in HB], '', False),                        # no password
+    ('domain-create', {}, [f' {w[-8:]} ' for w in HB], 'pw', True),                # spaces around are no other text
+    ('domain-create', {'ok': False}, [w[-8:] for w in HB], 'pw', False),
+    ('domain-create', {'refusals': [{'code': 'x', 'severity': 'refusal', 'message': 'no', 'node': None}]}, [w[-8:] for w in HB], 'pw', False),
+    ('domain-create', {'digest': ''}, [w[-8:] for w in HB], 'pw', False),
+    ('domain-create', {'digest': 'AB' * 32}, [w[-8:] for w in HB], 'pw', False),
+    ('domain-create', {'op': 'datastore-create'}, [w[-8:] for w in HB], 'pw', False),
+    # a plan that formats other LUNs than the ones on screen, or asks for none to be typed
+    ('domain-create', {'confirm': {'password': True, 'type_text': [wwid(0xee)[-8:], HB[1][-8:], HB[2][-8:]]}},
+     [wwid(0xee)[-8:], HB[1][-8:], HB[2][-8:]], 'pw', False),
+    ('domain-create', {'confirm': {'password': True, 'type_text': []}}, [], 'pw', False),
+    ('datastore-create', {}, [DATA[-8:]], 'pw', True),
+    ('datastore-create', {}, [DATA[-8:].upper()], 'pw', False),
+    ('datastore-create', {'confirm': {'password': True}}, [], 'pw', False),
+    ('datastore-create', {'confirm': {'password': False, 'type_text': [DATA[-8:]]}}, [DATA[-8:]], '', False),
+    ('datastore-import', {}, [], 'pw', True),
+    ('datastore-import', {}, [], '', False),
+    ('datastore-delete', {}, [], '', False),
+    ('datastore-delete', {}, [], 'pw', True),
+    ('domain-delete', {}, [], '', False),
+    ('datastore-mount', {}, [], '', True),
+    ('scripts-update', {}, [], '', True),
+    ('scripts-update', {'confirm': {'password': True, 'type_text': []}}, [], '', False),
+]
+
+
+def test_start_wants_the_typed_wwids_of_exactly_the_luns_picked_and_the_password(mod):
+    cases = [{'op': op, 'form': _form(op), 'plan': _plan(op, **chg), 'typed': typed, 'pw': pw} for op, chg, typed, pw, _a in ARMED_CASES]
+    got = _js(mod, '%s.map(c => crOcArmed(c.op, c.form, c.plan, c.typed, c.pw))' % json.dumps(cases))
+    assert got == [a for *_x, a in ARMED_CASES], [(c[0], c[1], g) for c, g in zip(ARMED_CASES, got) if g != c[4]]
+
+
+def test_the_flow_sends_nothing_before_it_is_armed(mod):
+    flow = _fn(mod, 'CrOcFlow')
+    start = _between(flow, 'const start = async () => {', 'if (jobId) return')
+    # the check comes before anything is sent, and the body is built from the plan on screen
+    assert start.index('if (sending || jobId || !armed) return;') < start.index('crOcCall(')
+    assert 'CR_OC_WRITES[op](form, { digest: p.digest, password, typed:' in start
+    assert "setPassword('');" in start
+    assert 'disabled={!armed || sending} data-cr-oc-start={op}' in flow
+    # the only writes of the module: the planned ones, the aio fix and the domain options
+    writes = re.findall(r"crOcCall\(getAuthHeaders, '(POST|PUT|DELETE)', `([^`]+)`", mod)
+    assert sorted(writes) == sorted([('POST', '${crOcBase(clusterId)}/aio-fix'), ('PUT', '${crOcBase(clusterId)}/domain/options')])
+    assert mod.count('crOcCall(getAuthHeaders, req.method,') == 1
+    assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(draft, stored));" in _fn(mod, 'CrOcOptions')
+    aio = _fn(mod, 'CrOcAioDialog')
+    assert 'const guests = crOcFixBody(pending, sel);' in aio and '{ guests }' in aio
+    assert 'if (busy || jobId || !guests.length) return;' in aio
+
+
+def test_a_failed_or_empty_answer_is_never_taken_for_one(mod):
+    call = _fn(mod, 'crOcCall')
+    assert "ok: res.ok && said && !data.error" in call
+    assert "const said = !!data && typeof data === 'object';" in call
+    flow = _fn(mod, 'CrOcFlow')
+    # a plan only counts with its op and its digest; a write only with the id of its job
+    assert "if (r.ok && p.op === op && CR_OC_DIGEST_RE.test(String(p.digest || ''))) setPlan" in flow
+    assert "const id = r.ok ? String(r.data.job_id || '') : '';" in flow and 'if (CR_OC_JOB_RE.test(id)) {' in flow
+    # nothing on a domain reads as fine without a look that read every node
+    hb = _fn(mod, 'crOcHeartbeat')
+    assert "d.state === 'unknown' || d.state === 'pending' || d.stale || !nodes.length || nodes.some(n => !n || !n.readable)" in hb
+    dom = _fn(mod, 'CrOcDomain')
+    assert "empty={d.state === 'ok' && !d.stale ? t('ocfs2NothingToReport') : ''}" in dom
+    # a domain whose nodes the status could not read asks for no LUNs over no nodes
+    store = _fn(mod, 'CrOcStoreDialog')
+    assert 'useEffect(() => { if (nodes.length) read(); }, []);' in store
+    assert "t('ocfs2DomainNodesUnknown')" in store
+    # a write plans once more on the server, so it waits as long as a plan read
+    assert 'req.body, CR_OC_LIVE_MS);' in flow
+
+
+def test_the_heartbeat_and_the_mounts_never_read_a_gap_as_fine(mod):
+    dom = {'state': 'ok', 'nodes': {'node1': {'readable': True}, 'node2': {'readable': True}, 'node3': {'readable': True}}, 'items': []}
+    cases = [dom, dict(dom, state='pending'), dict(dom, stale=True), dict(dom, nodes={}),
+             dict(dom, nodes={'node1': {'readable': True}, 'node2': {'readable': False}}),
+             dict(dom, items=[{'code': 'heartbeat_region_missing', 'severity': 'warning'}]),
+             dict(dom, state='critical', items=[{'code': 'o2cb_not_running', 'severity': 'critical'}])]
+    if not shutil.which('node'):
+        pytest.skip('needs node')
+    head = mod[mod.index('        const CR_OC_POLL'):mod.index('        // --- the parts')]
+    code = head + _fn(mod, 'crOcHeartbeat') + _fn(mod, 'crOcMounts') + '''
+const crCompare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const cases = %s;
+process.stdout.write(JSON.stringify({ hb: cases.map(crOcHeartbeat),
+    mounts: [crOcMounts(cases[0], { mounted_on: ['node1', 'node3'] }), crOcMounts(cases[0], {})] }));''' % json.dumps(cases)
+    run = subprocess.run(['node', '-e', 'const API_URL = "/api";\n' + code], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    got = json.loads(run.stdout)
+    assert got['hb'] == ['ok', 'unknown', 'unknown', 'unknown', 'unknown', 'warning', 'critical']
+    assert got['mounts'][0] == [{'node': 'node1', 'on': True}, {'node': 'node2', 'on': False}, {'node': 'node3', 'on': True}]
+    # a status without mounted_on says nothing about the mounts
+    assert [m['on'] for m in got['mounts'][1]] == [None, None, None]
+
+
+# aio.pending as background/ocfs2_aio.status() has it: the drives still on io_uring apart from
+# those set already that wait for a stop and start
+PENDING = [
+    {'vmid': 101, 'name': 'db01', 'node': 'node1', 'running': True, 'drives': ['scsi0', 'scsi1'], 'waiting': [],
+     'needs_restart': False, 'blocked': []},
+    {'vmid': 102, 'name': 'web01', 'node': 'node2', 'running': True, 'drives': [], 'waiting': ['virtio0'],
+     'needs_restart': True, 'blocked': []},
+    {'vmid': 103, 'name': 'ci01', 'node': 'node3', 'running': False, 'drives': ['sata0'], 'waiting': ['scsi2'],
+     'needs_restart': True, 'blocked': [{'drive': 'sata0', 'why': 'the drive string could not be read'}]},
+]
+
+
+def _fixed(vmid, drive, at):
+    return {'at': at, 'vmid': vmid, 'name': f'vm{vmid}', 'node': 'node1', 'drive': drive, 'old': None, 'new': 'native',
+            'state': 'applied', 'by': 'system'}
+
+
+def test_the_status_is_read_in_the_shapes_the_server_sends(mod):
+    scripts = {'shipped': 4, 'nodes': {'node1': 4, 'node2': 3, 'node3': None}}
+    outdated = {'code': 'scripts_outdated', 'severity': 'warning', 'message': 'node3 runs node scripts none.', 'node': 'node3'}
+    drift = [{'scripts': scripts, 'items': []},
+             {'scripts': scripts, 'items': [outdated]},
+             {'scripts': dict(scripts, shipped=None), 'items': [outdated]},
+             {'items': [outdated]},
+             # the same version with other bytes is flagged as well
+             {'scripts': {'shipped': 4, 'nodes': {'node1': 4}}, 'items': [dict(outdated, node='node1')]}]
+    running = [{'job_id': JOB_ID, 'domains': []},
+               {'job_id': None, 'domains': [{'job_id': None}, {'job_id': 'fedcba9876543210'}]},
+               {'job_id': 'not-a-job', 'domains': [{'job_id': ''}]},
+               {}]
+    got = _js(mod, '''({
+        fix: crOcFixBody(%(p)s, [101, 102, 103]),
+        waiting: crOcFixBody(%(p)s, [102]),
+        fixed: crOcFixedByGuest(%(f)s),
+        drift: %(d)s.map(crOcDrift),
+        chips: %(d)s.map(d => ['node1', 'node2', 'node3'].map(n => crOcScriptState(d, n, crOcDrift(d)))),
+        running: %(r)s.map(crOcRunningId),
+        options: [crOcOptionsBody({ aio_autofix: false, ha_maintenance: true }, { aio_autofix: true, ha_maintenance: true }),
+                  crOcOptionsBody({ aio_autofix: false, ha_maintenance: false }, { aio_autofix: true, ha_maintenance: true }),
+                  crOcOptionsBody({ aio_autofix: true, ha_maintenance: true }, { aio_autofix: true, ha_maintenance: true })],
+    })''' % {'p': json.dumps(PENDING), 'f': json.dumps([_fixed(104, 'scsi1', 3), _fixed(105, 'scsi0', 2), _fixed(104, 'scsi0', 1)]),
+             'd': json.dumps(drift), 'r': json.dumps(running)})
+    # the fix sends the io_uring drives only; a guest whose drives all wait has nothing to send,
+    # and the server refuses a guest it does not list with an io_uring drive
+    assert got['fix'] == [{'vmid': 101, 'drives': ['scsi0', 'scsi1']}, {'vmid': 103, 'drives': ['sata0']}]
+    assert got['waiting'] == []
+    assert got['fixed'] == [{'vmid': 104, 'drives': ['scsi1', 'scsi0']}, {'vmid': 105, 'drives': ['scsi0']}]
+    # null is a node the look did not read unless scripts_outdated names it; nothing drifts
+    # from a shipped version that is not known
+    assert got['drift'] == [['node2'], ['node2', 'node3'], [], [], ['node1']]
+    # a version nobody read, or one next to a shipped version not known, is never shown as current
+    assert got['chips'] == [['1', '0', ''], ['1', '0', '0'], ['', '', ''], ['', '', ''], ['0', '', '']]
+    # a domain being set up runs on the cluster's claim: the status names its job at the top
+    assert got['running'] == [JOB_ID, 'fedcba9876543210', '', '']
+    assert got['options'] == [{'aio_autofix': False}, {'aio_autofix': False, 'ha_maintenance': False}, {}]
+
+
+# --- what may go out when ---------------------------------------------------------------------
+
+LIVE = ('/discover', '/luns', '/preflight', '/plan')
+
+
+def test_the_panel_asks_discover_once_when_it_opens_and_polls_only_the_cache(mod):
+    panel = _fn(mod, 'CrOcfs2')
+    assert mod.count('/discover`') == 1 and '`${base}/discover`' in panel
+    # discover() runs in the effect of the opening, and on the button: nowhere else
+    calls = [m.start() for m in re.finditer(r'\bdiscover\(\)', panel)]
+    assert len(calls) == 1
+    opening = _between(panel, 'useEffect(() => {\n                alive.current = true;', '}, []);')
+    assert 'discover();' in opening and 'if (gate.admin) {' in opening
+    assert 'onClick={discover} disabled={disc.state === \'running\'} data-cr-oc-discover=""' in panel
+    # the one timer of the panel reads the status, which is the cache
+    timer = _between(panel, '// the cache again now and then', '}, []);')
+    assert 'setTimeout(tick, CR_OC_STATUS_EVERY)' in timer and 'return () => clearTimeout(timer);' in timer
+    tick = _between(timer, 'const tick = () => {', '};')
+    assert tick.split() == ['const', 'tick', '=', '()', '=>', '{', 'readStatus();', 'if', '(runningNow.current)', 'readJobs();',
+                            'timer', '=', 'setTimeout(tick,', 'CR_OC_STATUS_EVERY);']
+    read = _between(panel, 'const readStatus = async () => {', 'const readJobs')
+    assert '`${base}/status`' in read and not any(r in read for r in LIVE)
+    assert 'setInterval' not in mod
+
+
+def test_only_the_status_and_a_running_job_are_ever_read_on_a_timer(mod):
+    timers = re.findall(r'setTimeout\(([^,]+),', mod)
+    # the abort of a request, the status of the panel, a job while it runs
+    assert sorted(timers) == sorted(['() => ctrl.abort()', 'tick', 'tick', 'poll']), timers
+    job = _fn(mod, 'useCrOcJob')
+    assert '`${crOcBase(clusterId)}/jobs/${jobId}`' in job and not any(r in job for r in LIVE)
+    # the live reads sit behind clicks and the opening of a step or dialog, each named once
+    for route in ('/preflight?nodes=', '/luns?nodes='):
+        assert mod.count(route) == 1, route
+    assert mod.count('/plan${crOcPlanQuery(') == 2
+
+
+def test_the_job_log_stops_polling_once_the_job_ended(mod):
+    job = _fn(mod, 'useCrOcJob')
+    body = _between(job, 'const poll = async () => {', 'poll();')
+    # an ended job returns before the next read is armed, so does one the server does not know
+    ended = body.index("if (r.data.state !== 'running') return;")
+    lost = body.index('} else if (r.status === 404) {')
+    arm = body.index('timer = setTimeout(poll, r.ok ? CR_OC_POLL : CR_OC_POLL * 3);')
+    assert ended < arm and lost < arm and body[lost:arm].count('return;') == 1
+    assert 'if (gone) return;' in body
+    assert 'return () => { gone = true; clearTimeout(timer); };' in job
+    assert 'const CR_OC_POLL = 2000;' in mod
+    # a finished job is told once, with what it ended as
+    view = _fn(mod, 'CrOcJob')
+    assert "if (!job || job.state === 'running' || told.current) return;" in view
+
+
+def _panel_jobs(mod, scenario):
+    """Runs readJobs and the timer's tick of the panel, as written, over a fetch that answers
+    when the scenario says so, and returns what the scenario writes out."""
+    if not shutil.which('node'):
+        pytest.skip('needs node')
+    head = mod[mod.index('        const CR_OC_POLL'):mod.index('        // --- the parts')]
+    panel = _fn(mod, 'CrOcfs2')
+    read = _between(panel, 'const readJobs = async () => {', '\n            };') + '\n};'
+    tick = _between(panel, 'const tick = () => {', '\n                };') + '\n};'
+    code = """
+const API_URL = '/api';
+%s
+const pending = [], asked = [];
+let statusReads = 0, timer = null, running = null;
+globalThis.fetch = (url) => new Promise(done => { asked.push(url); pending.push(jobs => done({
+    ok: true, status: 200, json: async () => ({ jobs }) })); });
+const clearTimeout = () => {};
+const setTimeout = () => 0;
+const alive = { current: true }, jobsSeq = { current: 0 }, runningNow = { current: null };
+const base = crOcBase('c1'), getAuthHeaders = () => ({});
+const setRunning = (v) => { running = v; };
+const readStatus = () => { statusReads += 1; };
+const settle = () => new Promise(r => setImmediate(r));
+// a read that never went out has nothing to answer
+const answer = async (n, jobs) => { const one = pending.splice(n, 1)[0]; if (one) one(jobs); for (let i = 0; i < 5; i++) await settle(); };
+const job = (state, id) => ({ id: id || '%s', kind: 'domain-create', state });
+%s
+%s
+(async () => {
+%s
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });
+""" % (head, JOB_ID, read, tick, scenario)
+    run = subprocess.run(['node', '-e', code], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-2000:]
+    return json.loads(run.stdout)
+
+
+def test_a_job_seen_running_is_asked_after_on_the_timer_until_it_ended(mod):
+    got = _panel_jobs(mod, """
+    const out = {};
+    readJobs(); await answer(0, [job('running')]);
+    out.seen = running;
+    // the job ends while no dialog is open: only the timer is left to notice
+    tick(); out.askedOnTick = asked.length; await answer(0, [job('done')]);
+    out.afterEnd = running;
+    tick(); out.askedIdle = asked.length; out.statusReads = statusReads;
+    // two reads crossing: the older answer, which still saw the job, comes last and is dropped
+    readJobs(); readJobs();
+    await answer(1, [job('done')]); await answer(0, [job('running')]);
+    out.crossed = running;
+    out.urls = [...new Set(asked)];
+    process.stdout.write(JSON.stringify(out));
+""")
+    assert got['seen'] == {'id': JOB_ID, 'kind': 'domain-create'}
+    assert got['askedOnTick'] == 2 and got['afterEnd'] is None
+    # nothing seen running: the timer reads the status and leaves the job list alone
+    assert got['askedIdle'] == 2 and got['statusReads'] == 2
+    assert got['crossed'] is None
+    # the job list is a read of the database: no node is logged in to for it
+    assert got['urls'] == ['/api/clusters/c1/ocfs2/jobs']
+
+
+GATE_CASES = [
+    # (role, permissions, standby, switch) -> the wizard (setting up a domain), any write
+    (('admin', [], False, True), (True, True)),
+    (('admin', [], False, False), (False, False)),           # switch off
+    (('admin', [], True, True), (False, False)),             # a standby
+    (('user', ['cluster.admin'], False, True), (False, True)),   # no Admin role: datastores yes, a domain no
+    (('user', ['storage.view'], False, True), (False, False)),
+    (('user', ['storage.create', 'storage.delete'], False, True), (False, False)),
+    (('user', [], False, True), (False, False)),
+]
+
+
+def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod):
+    users = [{'user': {'role': r, 'permissions': p}, 'standby': s, 'on': o} for (r, p, s, o), _w in GATE_CASES]
+    got = _js(mod, '%s.map(c => crOcGate(c.user, c.standby, c.on))' % json.dumps(users))
+    assert [(g['domain'], g['write']) for g in got] == [w for _c, w in GATE_CASES]
+    assert [g['view'] for g in got] == [True, True, True, True, True, False, False]
+    # the datastore buttons take storage.create and storage.delete on top of cluster.admin
+    mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.create'] }, false, true)")
+    assert (mixed['create'], mixed['remove'], mixed['scripts']) == (True, False, False)
+    panel = _fn(mod, 'CrOcfs2')
+    button = _between(panel, '{body && full && !managed.length && gate.domain && !job && (', 'data-cr-oc-wizard-open')
+    assert "setDlg({ kind: 'wizard' })" in button
+    assert mod.count("kind: 'wizard'") == 1 and "dlg.kind === 'wizard' && <CrOcWizard" in panel
+    # the switch is the server's word; nobody without storage.view or cluster.admin sees the panel
+    assert 'const sw = !!st.body && !!st.body.switches && st.body.switches.enabled === true;' in panel
+    assert 'if (!gate.view) return null;' in panel
+    assert "const full = !!st.body && st.body.full === true;" in panel
+    assert 'const mine = managed && full;' in _fn(mod, 'CrOcDomain')
+
+
+# --- the wiring --------------------------------------------------------------------------------
+
+def test_the_panel_hangs_under_the_multipath_setup_and_the_other_layouts_say_where():
+    dc = _read('web', 'src', 'datacenter.js')
+    storage = _between(dc, "{activeSection === 'storage' && (", "{activeSection === 'sdn' && (")
+    hook = storage.index('{isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} /> : (')
+    assert storage.index('{/* Multipath Easy Setup */}') < hook < storage.index('{/* Multipath Easy Setup Modal */}')
+    assert '<p className="text-xs text-gray-400" data-ocfs2-hint="">{t(\'ocfs2OnlyInRedesign\')}</p>' in storage[hook:]
+    # Cloud has no Datacenter tab: its storage view says it
+    st = _read('web', 'src', 'storage.js')
+    assert "const { isCorporate, isCorpRedesigned, isCloud } = useLayout();" in st
+    assert "{isCloud && <p className=\"text-xs text-gray-400\" data-ocfs2-hint=\"\">{t('ocfs2OnlyInRedesign')}</p>}" in st
+
+
+def test_the_module_is_built_shipped_and_plain(mod):
+    build = _read('web', 'Dev', 'build.sh')
+    assert build.index('    cr_images.js\n') < build.index('    cr_ocfs2.js\n') < build.index('    blueprints.js\n')
+    assert 'web/src/cr_ocfs2.js' in json.loads(_read('version.json'))['update_files']
+    html = _read('web', 'index.html')
+    assert 'function CrOcfs2(' in html and 'function CrOcWizard(' in html
+    assert '\u2014' not in mod
+    for bad in ('window.confirm', 'localStorage', 'sessionStorage', 'toLocale', 'new Intl.', 'dangerouslySetInnerHTML'):
+        assert bad not in mod, bad
+    icons = set(re.findall(r'^            ([A-Z][A-Za-z0-9]*):', _read('web', 'src', 'icons.js'), re.M))
+    used = set(re.findall(r'Icons\.([A-Z][A-Za-z0-9]*)', mod))
+    assert used and used <= icons, sorted(used - icons)
+    # the permission list is read without user.permissions.includes (test_ha_ui checks those for haReadOnly)
+    assert not re.search(r'\buser\??\.permissions\??\.includes\(', mod)
+
+
+def test_the_css_of_the_panel_is_scoped_to_the_redesign():
+    html = _read('web', 'index.html.original')
+    block = _between(html, '/* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */', '/* -- 14. phones')
+    rules = [ln.strip() for ln in block.split('\n')[1:] if ln.strip()]
+    assert len(rules) >= 10
+    for r in rules:
+        assert r.startswith('body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-'), r
+    names = re.findall(r'className=(?:"([^"]*)"|\{`([^`]*)`\})', _read('web', 'src', 'cr_ocfs2.js'))
+    used = {c for pair in names for part in pair for c in re.findall(r'(?<![\w-])cr-oc-[a-z-]+', part)}
+    styled = set(re.findall(r'\.(cr-oc-[a-z-]+)', block))
+    assert used <= styled, sorted(used - styled)
+
+
+# --- the words ---------------------------------------------------------------------------------
+
+def _blocks():
+    src = _read('web', 'src', 'translations.js')
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M)]
+    return {lang: src[pos:(starts[i + 1][0] if i + 1 < len(starts) else len(src))] for i, (pos, lang) in enumerate(starts)}
+
+
+def _value(block, key):
+    m = re.search(rf"^ {{16}}{key}: '((?:[^'\\]|\\.)*)',$", block, re.M)
+    return m.group(1) if m else None
+
+
+def _used_keys():
+    keys = set()
+    for name in ('cr_ocfs2.js', 'datacenter.js', 'storage.js'):
+        keys |= set(re.findall(r"'(ocfs2[A-Z][A-Za-z0-9]*)'", _read('web', 'src', name)))
+    return keys
+
+
+def test_every_key_is_in_english_once_before_the_pinned_tail_and_every_english_key_is_used():
+    used = _used_keys()
+    assert len(used) > 150
+    en = _blocks()['en']
+    defined = re.findall(r'^ {16}(ocfs2[A-Z][A-Za-z0-9]*): ', en, re.M)
+    assert sorted(defined) == sorted(used), sorted(set(defined) ^ used)
+    tail = en.index(TAIL)
+    for key in used:
+        assert len(re.findall(rf'^ {{16}}{key}: ', en, re.M)) == 1, key
+        assert re.search(rf'^ {{16}}{key}: ', en, re.M).start() < tail, key
+        assert _value(en, key), key
+        assert '\u2014' not in _value(en, key), key
+
+
+def test_a_language_that_has_the_keys_has_all_of_them_with_the_same_placeholders():
+    used = _used_keys()
+    blocks = _blocks()
+    en = blocks['en']
+    for lang in LANGS:
+        if lang == 'en':
+            continue
+        block = blocks[lang]
+        have = set(re.findall(r'^ {16}(ocfs2[A-Z][A-Za-z0-9]*): ', block, re.M))
+        if not have:
+            continue
+        assert have == used, (lang, sorted(have ^ used))
+        tail = block.index(TAIL)
+        for key in used:
+            value = _value(block, key)
+            assert value, (lang, key)
+            assert sorted(re.findall(r'\{\w+\}', value)) == sorted(re.findall(r'\{\w+\}', _value(en, key))), (lang, key)
+            assert re.search(rf'^ {{16}}{key}: ', block, re.M).start() < tail, (lang, key)
+            assert '\u2014' not in value, (lang, key)
+
+
+def test_the_snapshot_choice_says_the_measured_numbers_and_what_the_chain_needs():
+    en = _blocks()['en']
+    internal, chain = _value(en, 'ocfs2SnapInternalHint'), _value(en, 'ocfs2SnapChainHint')
+    assert '2.0 s' in internal and '200 GiB' in internal and '1.75 s' in internal
+    assert '0.3 s' in chain and 'technology preview' in chain and 'Proxmox VE 9.3' in chain and 'Proxmox VE 9 on every node' in chain
+    assert 'fixed once the storage exists' in _value(en, 'ocfs2SnapBoth')
+    # internal is the default, the chain an opt-in
+    assert "snapshot_mode: 'internal'" in _read('web', 'src', 'cr_ocfs2.js')
+    assert 'io_uring' in _value(en, 'ocfs2IoUringNote') and 'stopped and started' in _value(en, 'ocfs2IoUringNote')
+
+
+# --- runtime -----------------------------------------------------------------------------------
+
+from test_corp_redesigned_datacenter_ui import C1, LAYOUT, _DcServer, _open_dc  # noqa: E402
+from test_corp_redesigned_guard_ui import DETERMINISTIC, _GuardApp  # noqa: E402
+
+OC = f'{C1}/ocfs2'
+JOB_ID = '0123456789abcdef'
+
+
+@pytest.fixture(scope='module')
+def browser():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        pytest.skip('Playwright is not installed')
+    try:
+        pw = sync_playwright().start()
+    except Exception as e:
+        pytest.skip(f'Playwright does not start here: {e}')
+    try:
+        br = pw.chromium.launch(headless=True, args=DETERMINISTIC)
+    except Exception as e:
+        pw.stop()
+        pytest.skip(f'no Chromium for Playwright: {e}')
+    yield br
+    br.close()
+    pw.stop()
+
+
+@pytest.fixture
+def open_app(browser):
+    apps = []
+
+    def _open(**kw):
+        app = _GuardApp(browser, _DcServer(layout=LAYOUT, **kw))
+        apps.append(app)
+        return app
+    yield _open
+    for app in apps:
+        app.close()
+
+
+def _domain(managed=True, **kw):
+    d = {'cluster_id': 'c1', 'domain': 'ppexample012' if managed else 'ppfoundabc01', 'managed': managed,
+         'display_name': 'SAN one' if managed else '', 'state': 'warning', 'age_s': 120, 'checked_at': 1,
+         'nodes': {n: {'readable': True, 'error': None} for n in ('node1', 'node2', 'node3')},
+         'items': [{'code': 'paths_degraded', 'severity': 'warning', 'message': 'A LUN runs on one path on node2.', 'node': 'node2'}],
+         'unknown': [],
+         'datastores': [{'storeid': 'san-ds1', 'wwid': DATA, 'storages': ['san-ds1'], 'snapshot_mode': 'internal',
+                         'mounted_on': ['node1', 'node3'], 'size_bytes': 100 * 1024 ** 3, 'used_bytes': 25 * 1024 ** 3}]}
+    if managed:
+        d.update(options={'aio_autofix': True, 'ha_maintenance': True},
+                 aio={'autofix': True,
+                      'pending': [dict(PENDING[0], drives=['scsi0']), PENDING[1]],
+                      'fixed_recently': [_fixed(104, 'scsi1', 3), _fixed(104, 'scsi0', 2)]},
+                 scripts={'shipped': 3, 'nodes': {'node1': 3, 'node2': 2, 'node3': None}}, job_id=None)
+    d.update(kw)
+    return d
+
+
+def _status(domains, on=True, full=True, job_id=None):
+    return {'cluster_id': 'c1', 'full': full, 'switches': {'enabled': on, 'online_grow': False}, 'interval_s': 300,
+            'domains': domains, 'cycle': {}, 'discovered_at': None, 'job_id': job_id}
+
+
+def _reads(status, more=None):
+    reads = {('GET', f'{OC}/status'): (200, status),
+             ('GET', f'{OC}/discover'): (200, {'domains': [], 'nodes': {}, 'ocfs2_nodes': [], 'unknown': []}),
+             ('GET', f'{OC}/jobs'): (200, []),
+             ('GET', f'{C1}/nodes'): (200, [{'node': f'node{i}', 'status': 'online'} for i in range(1, 5)])}
+    reads.update(more or {})
+    return reads
+
+
+def _open_storage(app):
+    page = _open_dc(app)
+    page.locator('.corp-subnav-item').filter(has_text=re.compile(r'^\s*Storage\s*$')).first.click()
+    page.locator('[data-cr-oc]').wait_for(timeout=10000)
+    return page
+
+
+def _gets(app, suffix):
+    return [p for m, p in app.server.calls if m == 'GET' and p.startswith(OC) and p.endswith(suffix)]
+
+
+def test_runtime_the_panel_shows_both_domains_and_asks_discover_once(open_app):
+    app = open_app(extra=_reads(_status([_domain(), _domain(managed=False)])))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-domain="ppfoundabc01"]').wait_for(timeout=8000)
+    managed = page.locator('[data-cr-oc-domain="ppexample012"]')
+    assert managed.get_attribute('data-cr-oc-managed') == '1'
+    assert page.locator('[data-cr-oc-domain="ppfoundabc01"]').get_attribute('data-cr-oc-managed') == '0'
+    # the mount chips per node, and the action for the node it is missing on
+    chips = managed.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-mount]')
+    assert chips.evaluate_all('xs => xs.map(x => [x.dataset.crOcMount, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '1']]
+    assert managed.locator('[data-cr-oc-mount-missing="san-ds1"]').count() == 1
+    assert managed.locator('[data-cr-oc-aio-pending="101"] [data-cr-oc-aio-drives]').inner_text() == 'scsi0'
+    # a drive set already is said to wait for the stop and start, not listed as one to fix
+    waiting = managed.locator('[data-cr-oc-aio-pending="102"]')
+    assert waiting.locator('[data-cr-oc-aio-drives]').count() == 0
+    assert 'virtio0' in waiting.locator('[data-cr-oc-aio-waiting]').inner_text()
+    # one line per guest, the drives of every entry of it
+    assert '104 (scsi1, scsi0)' in managed.locator('[data-cr-oc-aio-fixed]').inner_text()
+    # node2 runs another version; node3 was not read, which is no drift
+    chips = managed.locator('[data-cr-oc-script]')
+    assert chips.evaluate_all('xs => xs.map(x => [x.dataset.crOcScript, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '']]
+    assert managed.locator('[data-cr-oc-scripts-update]').count() == 1
+    # the domain PegaProx does not manage offers nothing to change
+    found = page.locator('[data-cr-oc-domain="ppfoundabc01"]')
+    assert found.locator('button').count() == 0
+    page.wait_for_timeout(1500)
+    assert len(_gets(app, '/discover')) == 1
+    assert not [p for p in app.server.calls if any(p[1].endswith(r) for r in ('/luns', '/preflight', '/plan'))]
+    # a domain is managed, so no wizard
+    assert page.locator('[data-cr-oc-wizard-open]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_domain_being_set_up_shows_its_job_and_no_second_wizard(open_app):
+    # domain-create runs on the cluster's claim: the status names its job at the top, no domain has it
+    app = open_app(extra=_reads(_status([], job_id=JOB_ID), {('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
+    page = _open_storage(app)
+    page.locator(f'[data-cr-oc-running="{JOB_ID}"]').wait_for(timeout=8000)
+    assert page.locator('[data-cr-oc-wizard-open]').count() == 0
+    # guests whose drives all wait for a stop and start leave the fix nothing to do
+    app2 = open_app(extra=_reads(_status([_domain(aio={'autofix': True, 'pending': [PENDING[1]], 'fixed_recently': []})])))
+    page2 = _open_storage(app2)
+    dom = page2.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.locator('[data-cr-oc-aio-pending="102"]').wait_for(timeout=8000)
+    assert dom.locator('[data-cr-oc-aio-fix]').count() == 0
+    assert not app.errors and not app2.errors, (app.errors, app2.errors)
+
+
+def test_runtime_switched_off_there_is_no_wizard_and_nothing_that_writes(open_app):
+    app = open_app(extra=_reads(_status([], on=False)))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-switch-note]').wait_for(timeout=8000)
+    assert page.locator('[data-cr-oc]').get_attribute('data-cr-oc-switch') == 'off'
+    assert 'ocfs2_enabled' in page.locator('[data-cr-oc-switch-note]').inner_text()
+    assert page.locator('[data-cr-oc-wizard-open]').count() == 0
+    app2 = open_app(extra=_reads(_status([_domain()], on=False)))
+    page2 = _open_storage(app2)
+    dom = page2.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    for sel in ('[data-cr-oc-add]', '[data-cr-oc-import]', '[data-cr-oc-remove]', '[data-cr-oc-mount-missing]',
+                '[data-cr-oc-aio-fix]', '[data-cr-oc-scripts-update]', '[data-cr-oc-options-save]'):
+        assert dom.locator(sel).count() == 0, sel
+    assert dom.locator('[data-cr-oc-option] input:not([disabled])').count() == 0
+    assert not app.errors and not app2.errors, (app.errors, app2.errors)
+
+
+def test_runtime_with_storage_view_only_the_status_shows_and_no_node_is_asked(open_app):
+    public = _domain()
+    for k in ('options', 'aio', 'scripts'):
+        public.pop(k)
+    public['datastores'] = [{'storeid': 'san-ds1', 'storages': ['san-ds1']}]
+    app = open_app(admin=False, permissions=['storage.view', 'node.view', 'vm.view'],
+                   extra=_reads(_status([public], full=False)))
+    page = _open_storage(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    assert dom.locator('button').count() == 0
+    assert page.locator('[data-cr-oc-discover], [data-cr-oc-wizard-open]').count() == 0
+    # without mounted_on nothing is said about the mounts
+    assert dom.locator('[data-cr-oc-mount]').evaluate_all('xs => xs.map(x => x.dataset.on)') == ['', '', '']
+    page.wait_for_timeout(1000)
+    assert not _gets(app, '/discover') and not _gets(app, '/jobs')
+    assert not app.errors, app.errors
+
+
+LUNS = {'luns': [
+    {'wwid': w, 'size_bytes': 1024 ** 3, 'vendor': 'EXAMPLE', 'model': 'VDISK', 'serial': f's{i}', 'eligible': True, 'refusals': [],
+     'nodes': {n: {'present': True, 'dm': f'dm-{i}', 'size_bytes': 1024 ** 3, 'active_paths': 2, 'total_paths': 2}
+               for n in ('node1', 'node2', 'node3')}}
+    for i, w in enumerate(HB)] + [
+    {'wwid': wwid(0xbad), 'size_bytes': 100 * 1024 ** 3, 'vendor': 'EXAMPLE', 'model': 'VDISK', 'serial': 'sx', 'eligible': False,
+     'refusals': [{'code': 'lun_is_lvm_pv', 'severity': 'refusal', 'message': 'It is an LVM physical volume on node1.', 'node': 'node1'}],
+     'nodes': {n: {'present': True, 'dm': 'dm-9', 'size_bytes': 100 * 1024 ** 3, 'active_paths': 2, 'total_paths': 2}
+               for n in ('node1', 'node2', 'node3')}}],
+    'nodes': {}, 'unread_clusters': [], 'unread_other_clusters': 0}
+PREFLIGHT = {'ok': True, 'versions': {}, 'budget': {}, 'nodes': {},
+             'items': [{'code': 'package_install_needed', 'severity': 'info', 'message': 'node2 needs ocfs2-tools.', 'node': 'node2',
+                        'packages': ['ocfs2-tools'], 'consent': 'package_install'}]}
+DOMAIN_PLAN = _plan('domain-create', facts={'cluster_name': 'ppexample012', 'threshold': 31, 'dead_time_s': 60, 'budget_s': 40,
+                                             'numbers': {'node1': 1, 'node2': 2, 'node3': 3}, 'placement': {'array-a': 2, 'array-b': 1}},
+                    warnings=[{'code': 'hb_placement', 'severity': 'warning', 'message': 'One array carries 2 of 3 heartbeat LUNs.', 'node': None}],
+                    steps=[{'id': 'firewall', 'text': 'Create the IPSet and the rule for TCP 7777.'},
+                           {'id': 'mkfs_hb', 'text': 'Format the heartbeat LUNs.'}])
+
+
+def _job(state, steps=1):
+    return {'id': JOB_ID, 'kind': 'domain-create', 'state': state, 'error': '' if state != 'failed' else 'mkfs failed',
+            'created_at': '2026-11-29T08:00:00+00:00', 'finished_at': None, 'started_by': 'admin',
+            'steps': [{'at': '2026-11-29T08:00:0%d+00:00' % i, 'step': f'step{i}', 'state': 'ok', 'message': ''} for i in range(steps)]}
+
+
+def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_the_job(open_app):
+    app = open_app(extra=_reads(_status([]), {
+        ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS),
+        ('GET', f'{OC}/plan'): (200, DOMAIN_PLAN),
+        ('POST', f'{OC}/domain'): (202, {'success': True, 'job_id': JOB_ID, 'job': _job('running', 0)}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-wizard-open]').click()
+    wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
+    wiz.wait_for(timeout=8000)
+    # nothing on the nodes is read before a click
+    assert not _gets(app, '/preflight') and not _gets(app, '/luns') and not _gets(app, '/plan')
+    for n in ('node1', 'node2', 'node3'):
+        wiz.locator(f'[data-cr-oc-node="{n}"] input').check()
+    wiz.locator('[data-cr-oc-preflight]').click()
+    wiz.locator('[data-cr-oc-items="preflight"]').wait_for(timeout=8000)
+    assert [u for u in app.server.urls if '/preflight' in u][-1].endswith('/preflight?nodes=node1,node2,node3')
+    # the packages one node lacks need the consent before Next goes
+    assert wiz.locator('[data-cr-oc-next="pre"]').is_disabled()
+    wiz.locator('[data-cr-oc-packages] input').check()
+    wiz.locator('[data-cr-oc-next="pre"]').click()
+    wiz.locator('[data-cr-oc-luns="hb"]').wait_for(timeout=8000)
+    assert wiz.locator(f'[data-cr-oc-hb="{wwid(0xbad)}"]').is_disabled()
+    wiz.locator('[data-cr-oc-field="name"]').fill('SAN one')
+    for w, label in zip(HB, ('array-a', 'array-b', 'array-a')):
+        wiz.locator(f'[data-cr-oc-hb="{w}"]').check()
+        wiz.locator(f'[data-cr-oc-array-input="{w}"]').fill(label)
+    assert wiz.locator('[data-cr-oc-next="domain"]').is_disabled()
+    wiz.locator('[data-cr-oc-check]').click()
+    wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
+    assert '31' in wiz.locator('[data-cr-nc-kv="oc-facts-domain-create"]').inner_text()
+    wiz.locator('[data-cr-oc-next="domain"]').click()
+    wiz.locator('[data-cr-oc-lun-none] input').check()
+    wiz.locator('[data-cr-oc-next="lun"]').click()
+    wiz.locator('[data-cr-oc-io-uring]').wait_for(timeout=5000)
+    wiz.locator('[data-cr-oc-next="options"]').click()
+    start = wiz.locator('[data-cr-oc-start="domain-create"]')
+    start.wait_for(timeout=8000)
+    plan_url = [u for u in app.server.urls if '/plan' in u][-1]
+    assert f'hb={",".join(HB)}' in plan_url and 'arrays=array-a,array-b,array-a' in plan_url and 'packages=1' in plan_url
+    # the three WWIDs typed and the password, each one missing keeps Start off
+    assert start.is_disabled()
+    for i, w in enumerate(HB):
+        wiz.locator(f'[data-cr-oc-typed-input="{i}"]').fill(w[-8:])
+    assert start.is_disabled()
+    wiz.locator(f'[data-cr-oc-typed-input="1"]').fill('00000000')
+    wiz.locator('[data-cr-oc-password-input]').fill('secret')
+    assert start.is_disabled()
+    wiz.locator(f'[data-cr-oc-typed-input="1"]').fill(HB[1][-8:])
+    assert not app.server.bodies.get(f'{OC}/domain')
+    start.click()
+    wiz.locator(f'[data-cr-oc-job-id="{JOB_ID}"]').wait_for(timeout=8000)
+    body = app.server.bodies[f'{OC}/domain'][-1]
+    assert set(body) == WRITES['domain-create'][2]
+    assert body['typed'] == [w[-8:] for w in HB] and body['password'] == 'secret' and body['digest'] == DIGEST
+    assert body['hb'] == [{'wwid': HB[0], 'array': 'array-a'}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}]
+    assert (body['packages'], body['aio_autofix'], body['ha_maintenance']) == (True, True, True)
+    # read while it runs, not once after it ended
+    page.wait_for_timeout(4500)
+    assert len(_gets(app, f'/jobs/{JOB_ID}')) >= 2
+    app.server.extra[('GET', f'{OC}/jobs/{JOB_ID}')] = (200, _job('done', 3))
+    wiz.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    seen = len(_gets(app, f'/jobs/{JOB_ID}'))
+    page.wait_for_timeout(5000)
+    assert len(_gets(app, f'/jobs/{JOB_ID}')) == seen
+    assert wiz.locator('[data-cr-oc-log-step]').count() == 3
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_refused_plan_offers_no_start_and_a_plan_for_other_luns_neither(open_app):
+    refused = _plan('datastore-delete', ok=False, refusals=[{'code': 'storage_in_use', 'severity': 'refusal',
+                                                             'message': 'VM 101 has a disk on san-ds1.', 'node': None}])
+    app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{OC}/plan'): (200, refused)}))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-remove="san-ds1"]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
+    dlg.locator('[data-cr-oc-items="refusals"]').wait_for(timeout=8000)
+    assert dlg.locator('[data-cr-oc-start="datastore-delete"]').is_disabled()
+    assert dlg.locator('[data-cr-oc-password-input]').count() == 0
+    assert [u for u in app.server.urls if '/plan' in u][-1].endswith('/plan?op=datastore-delete&storeid=san-ds1')
+    dlg.locator('[data-cr-oc-dialog-close="datastore-delete"]').click()
+    # a plan that would format another LUN than the one picked: nothing to type, nothing to start
+    other = _plan('datastore-create', confirm={'password': True, 'type_text': [wwid(0xee)[-8:]]})
+    luns = copy.deepcopy(LUNS)
+    luns['luns'][0]['wwid'] = DATA
+    app.server.extra[('GET', f'{OC}/plan')] = (200, other)
+    app.server.extra[('GET', f'{OC}/luns')] = (200, luns)
+    page.locator('[data-cr-oc-add="ppexample012"]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-datastore-create"]')
+    dlg.locator(f'[data-cr-oc-pick="{DATA}"]').check()
+    dlg.locator('[data-cr-oc-next="lun"]').click()
+    dlg.locator('[data-cr-oc-field="storeid"]').fill('san-ds2')
+    dlg.locator('[data-cr-oc-next="options"]').click()
+    dlg.locator('[data-cr-oc-other-luns]').wait_for(timeout=8000)
+    assert dlg.locator('[data-cr-oc-typed-input]').count() == 0
+    assert dlg.locator('[data-cr-oc-start="datastore-create"]').is_disabled()
+    assert not app.server.bodies.get(f'{OC}/datastores')
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_small_writes_send_their_bodies_and_show_their_jobs(open_app):
+    done = dict(_job('done', 2), kind='aio-fix')
+    app = open_app(extra=_reads(_status([_domain()]), {
+        ('POST', f'{OC}/aio-fix'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done),
+        ('PUT', f'{OC}/domain/options'): (200, {'success': True, 'domain': {}}),
+        ('GET', f'{OC}/plan'): (200, _plan('datastore-mount')),
+        ('POST', f'{OC}/datastores/san-ds1/mount'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
+        ('POST', f'{OC}/scripts'): (202, {'success': True, 'job_id': JOB_ID, 'job': done})}))
+    page = _open_storage(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    # the one-click fix: the guests the status lists with a drive on io_uring, each with those
+    # drives; the guest whose drive waits for its stop and start cannot be picked
+    dom.locator('[data-cr-oc-aio-fix]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-aio"]')
+    assert dlg.locator('[data-cr-oc-aio-guest="102"] input').is_disabled()
+    assert not dlg.locator('[data-cr-oc-aio-guest="102"] input').is_checked()
+    dlg.locator('[data-cr-oc-aio-go]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/aio-fix'][-1] == {'guests': [{'vmid': 101, 'drives': ['scsi0']}]}
+    dlg.locator('[data-cr-oc-dialog-close="aio"]').click()
+    # the domain options: only the flag that was changed goes out
+    dom.locator('[data-cr-oc-option="aio_autofix"] input').uncheck()
+    dom.locator('[data-cr-oc-options-save]').click()
+    page.wait_for_function('() => !document.querySelector("[data-cr-oc-options-save]")', timeout=8000)
+    assert app.server.bodies[f'{OC}/domain/options'][-1] == {'aio_autofix': False}
+    # mount where missing: no typing, no password, only the digest
+    dom.locator('[data-cr-oc-mount-missing="san-ds1"]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-datastore-mount"]')
+    dlg.locator('[data-cr-oc-start="datastore-mount"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1/mount'][-1] == {'digest': DIGEST}
+    assert [u for u in app.server.urls if '/plan' in u][-1].endswith('/plan?op=datastore-mount&storeid=san-ds1')
+    dlg.locator('[data-cr-oc-dialog-close="datastore-mount"]').click()
+    app.server.extra[('GET', f'{OC}/plan')] = (200, _plan('scripts-update'))
+    dom.locator('[data-cr-oc-scripts-update]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-scripts-update"]')
+    dlg.locator('[data-cr-oc-start="scripts-update"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/scripts'][-1] == {'digest': DIGEST}
+    dlg.locator('[data-cr-oc-dialog-close="scripts-update"]').click()
+    # a domain with a datastore cannot be removed; the button only shows once it has none
+    assert dom.locator('[data-cr-oc-remove-domain]').count() == 0
+    app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain(datastores=[])]))
+    app.server.extra[('GET', f'{OC}/plan')] = (200, _plan('domain-delete'))
+    app.server.extra[('DELETE', f'{OC}/domain')] = (202, {'success': True, 'job_id': JOB_ID, 'job': done})
+    page.locator('[data-cr-oc-refresh]').click()
+    dom.locator('[data-cr-oc-remove-domain]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-domain-delete"]')
+    go = dlg.locator('[data-cr-oc-start="domain-delete"]')
+    go.wait_for(timeout=8000)
+    assert go.is_disabled()
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    go.click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/domain'][-1] == {'digest': DIGEST, 'password': 'secret'}
+    assert not app.errors, app.errors

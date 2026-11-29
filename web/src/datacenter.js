@@ -2875,6 +2875,11 @@
                                     </div>
                                 </div>
 
+                                {/* LW Nov 2026 - OCFS2 shared datastores live in Corporate Redesigned; the other layouts say where */}
+                                {isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} /> : (
+                                    <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>
+                                )}
+
                                 {/* Multipath Easy Setup Modal */}
                                 {showMultipathSetup && (
                                     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
