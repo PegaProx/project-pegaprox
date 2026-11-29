@@ -1,0 +1,120 @@
+"""The shell PegaProx sends to OCFS2 nodes, as text: every shipped script, the installer and every
+step script parse with bash -n and have nothing for shellcheck to say (skipped where there
+is no shellcheck; CI has one), and the units are units systemd would take.
+
+  * each script runs with set -euo pipefail and takes its root and its commands only from
+    PEGAPROX_OCFS2_ROOT and PEGAPROX_OCFS2_PATH, which no unit sets
+  * nothing is sourced or eval'd
+  * the units order the boot as the domain needs it: the SAN unit before o2cb, the
+    datastores after o2cb and before the guests and the gate, the gate before HA and the
+    guests without requiring anything; o2cb requires the SAN unit and refuses a manual stop
+
+MK Nov 2026
+"""
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from pegaprox.core import ocfs2_files as F
+from pegaprox.core import ocfs2_steps as T
+from _ocfs2_scripts import PKG
+
+SCRIPTS = [s for s, _p, m in F.BUNDLE_FILES if m == 0o755] + [F.INSTALLER]
+
+
+def _shellcheck():
+    return os.environ.get('SHELLCHECK') or shutil.which('shellcheck')
+
+
+def _texts(tmp_path):
+    out = {}
+    for name in SCRIPTS:
+        out[name] = os.path.join(PKG, name)
+    for step, text in T.SCRIPTS.items():
+        p = tmp_path / f'step-{step}.sh'
+        p.write_text('#!/bin/bash\n' + text)
+        out[f'step {step}'] = str(p)
+    return out
+
+
+def test_every_script_parses_with_bash(tmp_path):
+    for name, path in _texts(tmp_path).items():
+        out = subprocess.run(['bash', '-n', path], capture_output=True, text=True, timeout=30)
+        assert out.returncode == 0, (name, out.stderr)
+
+
+@pytest.mark.skipif(not _shellcheck(), reason='shellcheck is not installed')
+def test_shellcheck_has_nothing_to_say(tmp_path):
+    for name, path in _texts(tmp_path).items():
+        out = subprocess.run([_shellcheck(), '-s', 'bash', path], capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, (name, out.stdout)
+
+
+def test_each_script_is_strict_and_takes_its_root_only_from_the_test_variables(tmp_path):
+    for name, path in _texts(tmp_path).items():
+        with open(path) as fh:
+            text = fh.read()
+        assert 'set -euo pipefail' in text, name
+        assert 'ROOT=${PEGAPROX_OCFS2_ROOT:-}' in text, name
+        assert 'PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}' in text, name
+        code = '\n'.join(ln for ln in text.splitlines() if not ln.lstrip().startswith('#'))
+        assert not re.search(r'(^|[;&|\s])(source|eval|\.)\s', code), name
+        assert 'PEGAPROX_' not in re.sub(r'PEGAPROX_OCFS2_(ROOT|PATH|WAIT)', '', code), name
+    for src, _path, _mode in F.BUNDLE_FILES:
+        with open(os.path.join(PKG, src)) as fh:
+            assert 'PEGAPROX_' not in fh.read() or src in SCRIPTS, src
+
+
+def _unit(name):
+    with open(os.path.join(PKG, name)) as fh:
+        out = {}
+        for ln in fh.read().splitlines():
+            if '=' in ln and not ln.startswith('#'):
+                k, v = ln.split('=', 1)
+                out.setdefault(k, []).append(v)
+        return out
+
+
+def test_the_units_order_the_boot_as_the_domain_needs_it():
+    san = _unit('pegaprox-ocfs2-san.service')
+    assert san['Before'] == ['o2cb.service'] and 'multipathd.service' in san['After'][0]
+    assert san['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-san'] and san['Type'] == ['oneshot']
+    o2cb = _unit('o2cb.service.d-50-pegaprox.conf')
+    assert o2cb == {'Requires': ['pegaprox-ocfs2-san.service'], 'After': ['pegaprox-ocfs2-san.service'],
+                    'RefuseManualStop': ['yes']}
+    ds = _unit('pegaprox-ocfs2@.service')
+    assert ds['Requires'] == ['o2cb.service'] and 'o2cb.service' in ds['After'][0].split()
+    assert set(ds['Before'][0].split()) == {'pve-guests.service', 'pve-ha-lrm.service', 'pegaprox-ocfs2-gate.service'}
+    assert ds['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-mount start %i']
+    assert ds['ExecStop'] == ['/usr/lib/pegaprox/ocfs2-mount stop %i']
+    gate = _unit('pegaprox-ocfs2-gate.service')
+    assert 'Requires' not in gate and 'BindsTo' not in gate and 'Requisite' not in gate
+    assert {'pegaprox-ocfs2-san.service', 'o2cb.service'} <= set(gate['After'][0].split())
+    assert set(gate['Before'][0].split()) == {'pve-ha-lrm.service', 'pve-guests.service'}
+    timer = _unit('pegaprox-ocfs2-retry.timer')
+    assert timer['OnBootSec'] == ['3min'] and timer['OnUnitInactiveSec'] == ['2min']
+    assert _unit('ocfs2.service.d-50-pegaprox.conf') == {'ExecStop': ['', '/bin/true']}
+    assert _unit('sysctl-90-pegaprox-ocfs2.conf') == {'kernel.panic_on_oops ': [' 1'], 'kernel.panic ': [' 30']}
+
+
+def test_systemd_takes_the_units_where_it_is_there(tmp_path):
+    analyze = shutil.which('systemd-analyze')
+    if not analyze:
+        pytest.skip('no systemd-analyze')
+    names = ['pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.service',
+             'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2@.service']
+    for n in names:
+        shutil.copy(os.path.join(PKG, n), tmp_path / n)
+    shutil.copy(os.path.join(PKG, 'pegaprox-ocfs2@.service'), tmp_path / 'pegaprox-ocfs2@ocfsdata.service')
+    out = subprocess.run([analyze, 'verify', '--man=no'] + [str(tmp_path / n) for n in names[:4]]
+                         + [str(tmp_path / 'pegaprox-ocfs2@ocfsdata.service')],
+                         capture_output=True, text=True, timeout=60,
+                         env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C', 'LC_ALL': 'C'})
+    # the scripts and o2cb are not on this machine; what is said about the files themselves is
+    bad = [ln for ln in (out.stdout + out.stderr).splitlines()
+           if ln.strip() and not re.search(r'Command /usr/lib/pegaprox/ocfs2-[a-z]+ is not executable'
+                                           r'|Unit [a-z0-9@.-]+ not found|Failed to create \S+/start', ln)]
+    assert bad == [], bad

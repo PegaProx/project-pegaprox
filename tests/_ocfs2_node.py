@@ -19,7 +19,7 @@ import re
 import subprocess
 import textwrap
 
-from pegaprox.core import ocfs2_probe
+from pegaprox.core import ocfs2_files, ocfs2_probe
 
 CLUSTER = 'ppq7w2e9r4t1'
 NODES = {'node1': ('192.0.2.11', 1), 'node2': ('192.0.2.12', 2), 'node3': ('192.0.2.13', 3)}
@@ -46,6 +46,8 @@ MAJMIN = {'sdc': '8:32', 'sdd': '8:48', 'sde': '8:64', 'sdf': '8:80', 'sdg': '8:
           'sdi': '8:128', 'sdm': '8:192', 'sdn': '8:208', 'sdo': '8:224', 'sdp': '8:240', 'sdq': '65:0',
           'sdr': '65:16'}
 VENDOR, MODEL = 'EXAMPLE', 'iSCSI Disk'
+# what a node of a managed domain says it runs: the node scripts this checkout ships
+SHIPPED = ocfs2_files.bundle()
 
 
 def dashed(uuid):
@@ -308,7 +310,8 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
                 f'listen7777 {listen}']
     b['pp_conf'] = ['dir 1', 'file domain.conf', f'kv CLUSTER={CLUSTER}', f"kv HB_WWIDS={','.join(HB)}",
                     f'kv TARGETS={TARGET}@{PORTALS[0]}:3260', 'file ocfsdata.conf', f'kv WWID={DATA}',
-                    f'kv UUID={dashed(DATA_UUID)}', f'kv CLUSTER={CLUSTER}', 'kv MOUNTPOINT=/mnt/pve/ocfsdata']
+                    f'kv UUID={dashed(DATA_UUID)}', f'kv CLUSTER={CLUSTER}', 'kv MOUNTPOINT=/mnt/pve/ocfsdata',
+                    'file bundle.conf', f"kv VERSION={SHIPPED['version']}", f"kv SHA256={SHIPPED['sha256']}"]
     sig = []
     for w in LUNS:
         dm = dm_of(i, w)
