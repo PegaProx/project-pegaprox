@@ -137,6 +137,13 @@ def test_direct_io_failed_in_the_kernel_log_is_critical():
     assert 'kmsg_beyond_end' in codes(res, 'warning')
 
 
+
+def test_the_io_uring_probe_of_a_datastore_job_raises_no_alarm():
+    probe = '2026-11-28T22:10:01,0+01:00 (qemu-io,596806,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
+    res = check(domain(per_node={2: {'kmsg_extra': [probe, probe]}}, **GOOD))
+    assert not any(i['code'].startswith('kmsg_') for i in res['items'])
+
+
 def test_paths_degraded_gone_or_a_lun_missing():
     res = check(domain(paths=1, **GOOD))
     assert {i['wwid'] for i in res['items'] if i['code'] == 'paths_degraded'} == {DATA} | set(HB)

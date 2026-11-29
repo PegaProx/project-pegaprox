@@ -136,6 +136,8 @@ O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_T
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
 KMSG_KINDS = (
     # (kind, pattern) - the first that matches a line counts it
+    # the io_uring probe of a datastore job (qemu-io) fails like this on purpose; a guest logs as kvm
+    ('probe_direct_io', re.compile(r'\(qemu-io,[0-9]+,[0-9]+\):ocfs2_dio_end_io:[0-9]+ ERROR: Direct IO failed')),
     ('direct_io_failed', re.compile(r'Direct IO failed')),
     ('beyond_end', re.compile(r'beyond end of device')),
     ('no_free_slots', re.compile(r'no free slots', re.I)),

@@ -398,6 +398,12 @@ def test_kernel_messages_counted_by_kind():
     c = r['counts']
     assert c['direct_io_failed'] == 1 and c['dm_io_error'] == 1 and c['ocfs2_error'] == 1 and c['beyond_end'] == 1
     assert c['o2hb'] == 2 and 'Direct IO failed' in r['last']['direct_io_failed']
+    # what the io_uring probe of a datastore job leaves is no guest disk failing
+    probe = '2026-11-28T22:11:00,000000+01:00 (qemu-io,596806,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
+    r = P.parse_kmsg(sec(body('kmsg', kmsg_extra=extra + [probe, probe])))
+    assert r['counts']['direct_io_failed'] == 1 and r['counts']['probe_direct_io'] == 2
+    assert '(kvm,4711,0)' in r['last']['direct_io_failed']
+    assert P.parse_kmsg(sec(body('kmsg', kmsg_extra=[probe])))['counts']['direct_io_failed'] == 0
     # without its own last line the log was not read to its end
     assert P.parse_kmsg(sec(body('kmsg')[:-1]))['state'] == 'unknown'
     assert P.parse_kmsg(sec(body('kmsg')[:-1] + ['~~klog 1']))['state'] == 'unknown'
