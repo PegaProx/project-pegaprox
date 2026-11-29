@@ -502,8 +502,19 @@ def note_discovery(cid, probes, storages=None, cluster_nodes=None, now=None):
     all_read = bool(probes) and all(p and p.get('readable') for p in probes.values())
     with _lock:
         if relevant:
-            _discovered[cid] = {'at': now or _now(), 'domains': {
-                d['cluster_name']: _record(d, probes, cluster_nodes) for d in found[:DISCOVERED_MAX]}}
+            fresh = {d['cluster_name']: _record(d, probes, cluster_nodes) for d in found[:DISCOVERED_MAX]}
+            for name, rec in ((_discovered.get(cid) or {}).get('domains') or {}).items():
+                if name in fresh or name.lower() in names:
+                    continue
+                if not all_read and len(fresh) < DISCOVERED_MAX:
+                    # found before, and it may run on a node that did not answer now: it stays,
+                    # with its open alert, until every node has answered without it
+                    fresh[name] = rec
+                    continue
+                e = _cache.get((cid, name))
+                if e is not None and not e['managed']:
+                    _cache.pop((cid, name), None)
+            _discovered[cid] = {'at': now or _now(), 'domains': fresh}
         elif all_read:
             # every node answered and none has OCFS2: nothing to look at in this cluster any more
             _forget_discovered(cid)
