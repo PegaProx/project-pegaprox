@@ -57,7 +57,8 @@ def test_deploy_sets_the_port_as_the_service_user_in_its_directory(tmp_path, ans
         assert 'WARN Set port manually' in r.stdout
 
 
-@pytest.mark.parametrize('port', ['a[$(touch {mark})]', '0', '65536', '443x', '', '0x1bb', '99999999999999999999'])
+@pytest.mark.parametrize('port', ['a[$(touch {mark})]', '0', '65536', '443x', '', '0x1bb', '99999999999999999999',
+                                  '0443', '08080', '00080'])
 def test_deploy_refuses_a_port_argument_that_is_no_port(tmp_path, port):
     # --port= went unchecked into $((ACCESS_PORT+1)), which bash evaluates as an expression;
     # the port typed at the prompt was checked already. --help after it: nothing else runs
@@ -73,6 +74,23 @@ def test_deploy_takes_a_port_argument_that_is_a_port(tmp_path, port):
     r = subprocess.run(['bash', os.path.join(ROOT, 'deploy.sh'), f'--port={port}', '--help'],
                        capture_output=True, text=True, timeout=30, cwd=tmp_path)
     assert r.returncode == 0 and 'Usage:' in r.stdout, r.stderr
+
+
+def _is_port():
+    m = re.search(r'^is_port\(\) \{\n.*?^\}\n', _read('deploy.sh'), re.M | re.S)
+    assert m, 'deploy.sh lost is_port'
+    return m.group(0)
+
+
+@pytest.mark.parametrize('port,ok', [('1', True), ('443', True), ('65535', True), ('0443', False),
+                                     ('08080', False), ('65536', False), ('', False), ('1 2', False)])
+def test_the_prompt_and_the_argument_take_the_same_ports(port, ok):
+    # a leading zero passed both checks, and $((ACCESS_PORT+1)) then read 0443 as octal (the
+    # consoles were said to be on 292 and 293) and 08080 as no number
+    r = subprocess.run(['bash', '-c', _is_port() + 'is_port "$1"', 'x', port], capture_output=True, timeout=30)
+    assert (r.returncode == 0) is ok and not r.stderr, r.stderr
+    text = _read('deploy.sh')
+    assert 'if ! is_port "$ACCESS_PORT"; then' in text and 'if is_port "$CUSTOM_PORT"; then' in text
 
 
 def test_no_installer_writes_the_database_with_the_sqlite3_cli():

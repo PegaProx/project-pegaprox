@@ -37,6 +37,12 @@ ACCESS_PORT=5000
 INTERACTIVE=true
 DOWNLOAD_OFFLINE=true
 
+# A port from 1 to 65535 as $((...)) reads it as well: no leading zero, which makes 0443 an
+# octal 291 there and 08080 no number at all
+is_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]
+}
+
 # ============================================================================
 # Parse Arguments
 # ============================================================================
@@ -46,7 +52,7 @@ for arg in "$@"; do
             ACCESS_PORT="${arg#*=}"
             # NS Nov 2026 - checked like the port typed at the prompt: a word went into $((...))
             # further down, where bash evaluates it as an expression
-            if ! [[ "$ACCESS_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$ACCESS_PORT" -lt 1 ] || [ "$ACCESS_PORT" -gt 65535 ]; then
+            if ! is_port "$ACCESS_PORT"; then
                 echo "Invalid port: --port takes a number from 1 to 65535" >&2
                 exit 1
             fi
@@ -363,7 +369,7 @@ main() {
                     ;;
                 3)
                     read -p "Enter port (1-65535): " CUSTOM_PORT < /dev/tty
-                    if [[ "$CUSTOM_PORT" =~ ^[0-9]+$ ]] && [ "$CUSTOM_PORT" -ge 1 ] && [ "$CUSTOM_PORT" -le 65535 ]; then
+                    if is_port "$CUSTOM_PORT"; then
                         ACCESS_PORT=$CUSTOM_PORT
                         break
                     else
