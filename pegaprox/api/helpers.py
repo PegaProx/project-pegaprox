@@ -47,6 +47,11 @@ def load_server_settings():
         # default → the drift scanner is detect-only (never writes to a production SDN
         # uninvited); opt in to let it re-push the desired definition to drifted members.
         'multi_sdn_drift_reconcile': False,
+        # MK Nov 2026 - OCFS2 datastores: nothing is written to a node or formatted while the
+        # first is off, and a mounted datastore is not grown online unless both are on
+        # (core/ocfs2_state.py). Written by their own path, see save_server_settings
+        'ocfs2_enabled': False,
+        'ocfs2_online_grow': False,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
         'acme_email': '',
@@ -291,9 +296,13 @@ def save_server_settings(settings):
         # MK Nov 2026 - nor the federation switches, which have their own routes: a settings
         # form that saves back what it read a while ago would undo a toggle
         from pegaprox.core.federation import SETTING_KEY as FEDERATION_SWITCH, DR_SETTING_KEY
+        # nor the OCFS2 switches, for the same reason and worse: one switched off to stop
+        # the node writes would be on again. The settings save writes them one by one
+        # (ocfs2_state.save_switch), and a config restore leaves them as they are here
+        from pegaprox.core.ocfs2_state import SWITCHES as OCFS2_SWITCHES
         settings = {k: v for k, v in settings.items()
                     if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH,
-                                 DR_SETTING_KEY)}
+                                 DR_SETTING_KEY) + OCFS2_SWITCHES}
         db = get_db()
         db.save_server_settings(settings)
         return True

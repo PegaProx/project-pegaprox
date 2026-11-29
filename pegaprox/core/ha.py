@@ -368,6 +368,10 @@ SYNC_TABLES = (
     # which tenant and role of this instance a federation member's tenants and roles map
     # onto: the group is one member, and a promoted standby keeps the admin's mapping
     'federation_identity_map',
+    # the OCFS2 domains with their nodes and datastores, and the jobs with their claims, so
+    # an instance taking over mid-job sees the claim. The domains stay first: emptying
+    # that table cascades to the two after it (core/db.py)
+    'ocfs2_domains', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',
@@ -420,6 +424,8 @@ VOLATILE_COLUMNS = {
     'ha_schedule_marks': ('checked',),
     # a log line of a rolling update; its phases step the config version and take the log along
     'rolling_update_runs': ('logs', 'updated_at'),
+    # the same for an OCFS2 job, and the lease it renews while it runs
+    'ocfs2_jobs': ('steps', 'updated_at', 'lease_until'),
 }
 
 # Encrypted columns, the same inventory db.rotate_encryption_key walks. A value

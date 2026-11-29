@@ -18,7 +18,7 @@ from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
 from pegaprox.core.db import get_db, ENCRYPTION_AVAILABLE
-from pegaprox.core import ha, rolling_runs
+from pegaprox.core import ha, rolling_runs, ocfs2_state
 
 import requests
 from pegaprox.utils.auth import require_auth, load_users, save_users, validate_session, TOTP_AVAILABLE, ARGON2_AVAILABLE, _check_default_password_in_use, verify_password, needs_password_rehash
@@ -1696,6 +1696,47 @@ def _refuse_confined_lock():
                              'to a tenant or to specific clusters'}), 403
 
 
+_OCFS2_SWITCH_LABELS = {ocfs2_state.SWITCH_ENABLED: 'OCFS2 datastores',
+                        ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow'}
+
+
+def _ocfs2_switch_changes(data, settings):
+    """({switch: bool} of the OCFS2 switches this save turns over, None), or ({}, error body)
+    when one is not a clear yes or no. bool() would read the string "false" as on, for a
+    switch that lets PegaProx format LUNs."""
+    from pegaprox.api.helpers import _checkbox
+    changes = {}
+    if not isinstance(data, dict):
+        return changes, None
+    for key in _OCFS2_SWITCH_LABELS:
+        if key not in data:
+            continue
+        value = _checkbox(data[key])
+        if value is None:
+            return {}, {'error': f'{key} is true or false', 'code': 'INVALID_FIELD', 'field': key}
+        if value != (settings.get(key) is True):
+            changes[key] = value
+    return changes, None
+
+
+def _refuse_ocfs2_switch():
+    """403 unless the caller is an admin whom no tenant or cluster list limits: the switches
+    hold for every cluster of the installation. A save that turns neither over does not ask.
+    Fails closed."""
+    try:
+        from pegaprox.api.ha import _unconfined
+        from pegaprox.utils.auth import build_authz_user
+        from pegaprox.utils.rbac import acts_as_admin
+        session = getattr(request, 'session', None) or {}
+        user = build_authz_user(session.get('user', ''), session)
+        if acts_as_admin(user) and _unconfined(user):
+            return None
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve who turns an OCFS2 switch: {e}")
+    return jsonify({'error': 'The OCFS2 switches are set by administrators who are not limited '
+                             'to a tenant or to specific clusters', 'code': 'OCFS2_ADMIN_ONLY'}), 403
+
+
 def _port_of(value, default):
     try:
         return int(value or default)
@@ -1860,10 +1901,19 @@ def update_server_settings():
     try:
         settings = load_server_settings()
         restart_required = False
+        ocfs2_changes = {}
         
         # check if JSON or form-data
         if request.is_json:
             data = request.get_json() or {}
+            # MK Nov 2026 - the OCFS2 switches, refused before anything of the save lands
+            ocfs2_changes, _ocfs2_bad = _ocfs2_switch_changes(data, settings)
+            if _ocfs2_bad:
+                return jsonify(_ocfs2_bad), 400
+            if ocfs2_changes:
+                refused = _refuse_ocfs2_switch()
+                if refused:
+                    return refused
             # NS Oct 2026 (#1149) - a username claim outside the list is refused before anything
             # is saved, rather than stored as the old order without a word
             if 'oidc_username_claim' in data:
@@ -2474,6 +2524,15 @@ def update_server_settings():
                     with open(bg_path, 'wb') as f:
                         f.write(bg_content)
                     settings['login_background'] = '/images/login_bg' + ext
+
+        # the bulk save below leaves the OCFS2 switches out; each lands here and is audited
+        # where it lands, whatever the rest of the save does
+        if ocfs2_changes:
+            _who = getattr(request, 'session', {}).get('user', 'admin')
+            for _key, _on in ocfs2_changes.items():
+                ocfs2_state.save_switch(_key, _on)
+                log_audit(_who, 'settings.ocfs2', f"{_OCFS2_SWITCH_LABELS[_key]} switched "
+                                                  f"{'on' if _on else 'off'}", ip_address=get_client_ip())
 
         # save
         logging.info(f"[Settings] Saving settings. SMTP enabled={settings.get('smtp_enabled')}, host={settings.get('smtp_host')}")
@@ -3252,6 +3311,14 @@ def backup_config():
             logging.warning(f"[Backup] could not read the hardening profiles: {e}")
             backup_data['hardening_profiles'] = []
         
+        # MK Nov 2026 - the OCFS2 domains with their nodes and datastores, and the jobs. No
+        # secret in any of it, so secrets or not. Unreadable, the key stays out: an empty
+        # list would say there were none
+        try:
+            backup_data['ocfs2'] = ocfs2_state.backup_rows()
+        except Exception as e:
+            logging.warning(f"[Backup] could not read the OCFS2 domains: {e}")
+        
         # Audit Log (optional, can be large)
         if include_audit:
             backup_data['audit_log'] = database.get_audit_log(limit=10000)
@@ -3803,6 +3870,31 @@ def restore_config():
             except Exception as e:
                 logging.warning(f"[Restore] hardening profiles not restored: {e}")
                 results['errors'].append('Hardening profiles: could not be restored')
+        
+        # MK Nov 2026 - OCFS2 domains of the clusters this instance has (a dry run counts those
+        # the backup brings as well), each whole or not at all. The two switches are not
+        # restored, they stay as they are here
+        if 'ocfs2' in data:
+            try:
+                _brought = data.get('clusters')
+                if isinstance(_brought, dict):
+                    _brought = set(_brought)
+                elif isinstance(_brought, list):
+                    _brought = {c.get('id') for c in _brought if isinstance(c, dict)}
+                else:
+                    _brought = set()
+                counts, kept, why = ocfs2_state.restore_rows(
+                    data['ocfs2'],
+                    lambda cid: bool(database.get_cluster(cid)) or (dry_run and cid in _brought),
+                    mode=mode, dry_run=dry_run)
+                results['restored']['ocfs2_domains'] = counts['domains']
+                results['restored']['ocfs2_jobs'] = counts['jobs']
+                if kept:
+                    results['skipped']['ocfs2_domains'] = 'kept as they are here: ' + ', '.join(kept)
+                results['errors'].extend(why)
+            except Exception as e:
+                logging.warning(f"[Restore] OCFS2 domains not restored: {e}")
+                results['errors'].append('OCFS2 domains: could not be restored')
         
         # Log the restore action
         if not dry_run:

@@ -2912,6 +2912,117 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating hardening_profiles table: {e}")
 
+        # MK Nov 2026 - OCFS2 shared datastores (core/ocfs2_state.py). One domain is one o2cb
+        # cluster, named pp + 10 random characters and unique in this database; its nodes
+        # carry the o2cb number PegaProx gave them, a node sits in one domain at most. The
+        # files on the nodes stay what counts, these rows are what PegaProx expects there.
+        # No credentials anywhere in here. Shared with the standbys, parents before children
+        # in core/ha.py SYNC_TABLES: a sync empties each table before it fills it, and
+        # emptying ocfs2_domains takes the nodes and datastores with it.
+        # Never INSERT OR REPLACE a domain row: the replace is a delete, and the cascade
+        # with it drops its nodes and datastores.
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_domains (
+                    name TEXT PRIMARY KEY CHECK (length(name) = 12 AND name GLOB
+                        'pp[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]'),
+                    cluster_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '' CHECK (length(display_name) <= 64),
+                    heartbeat_mode TEXT NOT NULL DEFAULT 'global' CHECK (heartbeat_mode = 'global'),
+                    threshold INTEGER NOT NULL
+                        CHECK (typeof(threshold) = 'integer' AND threshold BETWEEN 3 AND 61),
+                    hb_luns TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(hb_luns) AND json_type(hb_luns) = 'array'),
+                    generation TEXT NOT NULL DEFAULT '' CHECK (generation = '' OR
+                        (length(generation) = 64 AND generation NOT GLOB '*[^0-9a-f]*')),
+                    aio_autofix INTEGER NOT NULL DEFAULT 1 CHECK (aio_autofix IN (0, 1)),
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (name, cluster_id)
+                )
+            ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_domain_nodes (
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63
+                        AND node NOT GLOB '*[^A-Za-z0-9-]*' AND node NOT GLOB '-*' AND node NOT GLOB '*-'),
+                    number INTEGER NOT NULL
+                        CHECK (typeof(number) = 'integer' AND number BETWEEN 0 AND 254),
+                    ip TEXT NOT NULL CHECK (length(ip) BETWEEN 7 AND 15 AND ip NOT GLOB '*[^0-9.]*'),
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (domain, node),
+                    UNIQUE (domain, number),
+                    UNIQUE (domain, ip),
+                    UNIQUE (cluster_id, node),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            # snapshot_mode has no default on purpose: it is what the PVE storage was created
+            # with (snapshot-as-volume-chain), and a row that guessed it would lie
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_datastores (
+                    storeid TEXT NOT NULL CHECK (length(storeid) BETWEEN 2 AND 64
+                        AND storeid GLOB '[A-Za-z]*' AND storeid GLOB '*[A-Za-z0-9]'
+                        AND storeid NOT GLOB '*[^A-Za-z0-9_.-]*'),
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    wwid TEXT NOT NULL UNIQUE CHECK (length(wwid) BETWEEN 2 AND 128
+                        AND wwid GLOB '[0-9A-Za-z]*' AND wwid NOT GLOB '*[^0-9A-Za-z._:-]*'),
+                    fs_uuid TEXT NOT NULL UNIQUE
+                        CHECK (length(fs_uuid) = 32 AND fs_uuid NOT GLOB '*[^0-9A-F]*'),
+                    slots INTEGER NOT NULL CHECK (typeof(slots) = 'integer' AND slots BETWEEN 1 AND 255),
+                    cluster_size INTEGER NOT NULL CHECK (cluster_size IN
+                        (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)),
+                    size_bytes INTEGER NOT NULL CHECK (typeof(size_bytes) = 'integer' AND size_bytes > 0),
+                    localalloc_mb INTEGER NOT NULL
+                        CHECK (typeof(localalloc_mb) = 'integer' AND localalloc_mb BETWEEN 0 AND 32768),
+                    fill_limit INTEGER NOT NULL DEFAULT 90
+                        CHECK (typeof(fill_limit) = 'integer' AND fill_limit BETWEEN 80 AND 95),
+                    snapshot_mode TEXT NOT NULL CHECK (snapshot_mode IN ('internal', 'volume-chain')),
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, storeid),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            # A job outlives its domain (the log of removing one is kept), so no key to it.
+            # The claim is held while the row is running: the partial index lets one running
+            # job per claim exist, and only a change of state lets go of it, a lease that ran
+            # out included (the next active marks such a job interrupted).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_jobs (
+                    id TEXT PRIMARY KEY CHECK (length(id) = 16 AND id NOT GLOB '*[^0-9a-f]*'),
+                    cluster_id TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 40 AND kind NOT GLOB '*[^a-z0-9_-]*'),
+                    claim TEXT NOT NULL CHECK (length(claim) BETWEEN 3 AND 200),
+                    state TEXT NOT NULL
+                        CHECK (state IN ('running', 'done', 'failed', 'partial', 'interrupted')),
+                    holder TEXT NOT NULL DEFAULT '',
+                    lease_until INTEGER NOT NULL DEFAULT 0,
+                    digest TEXT NOT NULL DEFAULT '' CHECK (digest = '' OR
+                        (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')),
+                    started_by TEXT NOT NULL DEFAULT '',
+                    steps TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(steps) AND json_type(steps) = 'array'),
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_jobs_cluster '
+                           'ON ocfs2_jobs(cluster_id, created_at)')
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ocfs2_jobs_claim "
+                           "ON ocfs2_jobs(claim) WHERE state = 'running'")
+        except Exception as e:
+            logging.error(f"Error creating the OCFS2 tables: {e}")
+
         conn.commit()
         logging.info("DB schema initialized")
     
