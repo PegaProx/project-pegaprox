@@ -1,0 +1,269 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 1
+#
+# pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
+# whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
+# o2cb fails, no datastore unit runs at all, and this is what still notices.
+#
+#   a datastore not mounted   the node goes into HA maintenance, so HA does not start a
+#                             guest here that cannot run, and the marker
+#                             /var/lib/pegaprox/ocfs2-ha-maint says PegaProx set it
+#   all mounted               with the marker, and the O_DIRECT probe passing on every
+#                             mount, the maintenance is lifted and the marker goes
+#
+# A maintenance someone else set (an admin, PegaProx's node maintenance) has no marker and
+# is never lifted here. Off per domain: HA_MAINTENANCE=0 in domain.conf. ocfs2-retry runs
+# this unit again after it started what was missing.
+#
+# NS Nov 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+QUORUM_WAIT=90
+CONFIRM_WAIT=60
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) QUORUM_WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); CONFIRM_WAIT=$QUORUM_WAIT ;; esac
+CONF_DIR=$ROOT/etc/pegaprox/ocfs2
+MARK=$ROOT/var/lib/pegaprox/ocfs2-ha-maint
+
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
+PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
+
+log() { printf 'pegaprox-ocfs2-gate: %s\n' "$*"; }
+
+# shellcheck disable=SC2329 # read_conf calls these two by name
+domain_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        HB_WWIDS) echo "list:1:32:$WWID_RX" ;;
+        TARGETS) echo "list:0:16:$TARGET_RX" ;;
+        HA_MAINTENANCE) echo '^[01]$' ;;
+        CONF_SHA256|CONFIGFS_SHA256) echo '^[0-9a-f]{64}$' ;;
+        HELD) echo "list:0:64:$PKG_RX" ;;
+        *) return 1 ;;
+    esac
+}
+# shellcheck disable=SC2329
+store_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        STOREID) echo "$STOREID_RX" ;;
+        WWID) echo "$WWID_RX" ;;
+        UUID) echo '^[0-9A-F]{32}$' ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        MOUNTPOINT) echo '^/mnt/pve/[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$' ;;
+        MIN_SIZE) echo '^[1-9][0-9]{0,17}$' ;;
+        *) return 1 ;;
+    esac
+}
+
+declare -A C=()
+CONF_ERR=
+_fits() {
+    local v=$1 rx=$2 lo hi el n=0
+    if [ "${rx#list:}" = "$rx" ]; then
+        [[ $v =~ $rx ]]
+        return
+    fi
+    rx=${rx#list:}; lo=${rx%%:*}; rx=${rx#*:}; hi=${rx%%:*}; rx=${rx#*:}
+    if [ -z "$v" ]; then
+        [ "$lo" -eq 0 ]
+        return
+    fi
+    case $v in ,*|*,|*,,*) return 1 ;; esac
+    while IFS= read -r -d , el; do
+        n=$((n + 1))
+        [[ $el =~ $rx ]] || return 1
+    done <<< "$v,"
+    [ "$n" -ge "$lo" ] && [ "$n" -le "$hi" ]
+}
+read_conf() {
+    local f=$1 spec=$2 line k v n=0 rx
+    C=()
+    if [ -L "$f" ] || [ ! -f "$f" ]; then CONF_ERR="$f is missing"; return 1; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 200 ] || [ "${#line}" -gt 8192 ]; then CONF_ERR="$f is longer than PegaProx writes it"; return 1; fi
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*}
+        v=${line#*=}
+        if [ "$k" = "$line" ] || ! [[ $k =~ ^[A-Z][A-Z0-9_]{0,31}$ ]]; then CONF_ERR="line $n of $f is no KEY=value"; return 1; fi
+        if ! rx=$("$spec" "$k"); then CONF_ERR="$f has the key $k, which this version does not know"; return 1; fi
+        if [ -n "${C[$k]+x}" ]; then CONF_ERR="$f has $k twice"; return 1; fi
+        if ! _fits "$v" "$rx"; then CONF_ERR="$f has a value for $k that is not one"; return 1; fi
+        C[$k]=$v
+    done < "$f"
+    if [ "${C[FORMAT]:-}" != 1 ]; then CONF_ERR="$f is not in a format this version reads"; return 1; fi
+}
+
+OUT=
+RC=0
+_bounded() {
+    local t=$1 fd line stop end
+    shift
+    OUT=; RC=124
+    end="~~rc$RANDOM$RANDOM"
+    # errexit holds in here too: the exit code is caught, or a failing command would end the
+    # subshell before the end line and read as one that hangs
+    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    stop=$((SECONDS + t))
+    while [ "$SECONDS" -lt "$stop" ]; do
+        IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
+        case $line in "$end "*) RC=${line#"$end "}; break ;; esac
+        [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+    done
+    exec {fd}<&-
+    return 0
+}
+
+mounted() {
+    local t
+    t=$(findmnt -rn -o FSTYPE --mountpoint "$1" 2>/dev/null) || return 1
+    [ "$t" = ocfs2 ]
+}
+
+# 4 KiB with O_DIRECT|O_DSYNC into a file of its own and read back the same way: the IO
+# path the guests take. Run behind _bounded, a write that hangs counts as failed
+# shellcheck disable=SC2329 # through _bounded
+_odirect() {
+    local f=$1 rc=1
+    rm -f -- "$f"
+    if head -c 4096 /dev/zero | tr '\0' P | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync status=none &&
+        dd if="$f" bs=4096 count=1 iflag=direct status=none | cmp -s - <(head -c 4096 /dev/zero | tr '\0' P); then
+        rc=0
+    fi
+    rm -f -- "$f"
+    return "$rc"
+}
+
+ha_state() {
+    # pmxcfs writes the manager status as compact JSON
+    grep -q "\"$NODE\":\"maintenance\"" "$ROOT/etc/pve/ha/manager_status" 2>/dev/null
+}
+
+if ! read_conf "$CONF_DIR/domain.conf" domain_key; then
+    if [ ! -e "$CONF_DIR/domain.conf" ]; then
+        log "no OCFS2 domain is set up on this node"
+        exit 0
+    fi
+    log "$CONF_ERR"
+    exit 1
+fi
+HA=${C[HA_MAINTENANCE]:-1}
+NODE=$(hostname -s 2>/dev/null || true)
+if ! [[ $NODE =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+    log "the short host name of this node is not one Proxmox VE takes"
+    exit 1
+fi
+
+# the datastores this node is meant to have: a unit someone disabled (a datastore being
+# removed) is not missing
+missing=()
+mps=()
+for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    id=${f##*/}; id=${id%.conf}
+    case $id in domain|bundle) continue ;; esac
+    if ! [[ $id =~ $STOREID_RX ]]; then
+        log "ignoring $CONF_DIR/${id//[![:alnum:]._-]/?}.conf, that is no datastore id"
+        continue
+    fi
+    en=$(systemctl is-enabled "pegaprox-ocfs2@$id.service" 2>/dev/null || true)
+    case $en in disabled|masked) continue ;; esac
+    if ! read_conf "$f" store_key || [ "${C[STOREID]:-}" != "$id" ]; then
+        log "${CONF_ERR:-$f describes another datastore}"
+        missing+=("$id")
+        continue
+    fi
+    mp=/mnt/pve/$id
+    if mounted "$mp"; then mps+=("$mp"); else missing+=("$id"); fi
+done
+
+if [ "${#missing[@]}" -eq 0 ]; then
+    bad=()
+    for mp in "${mps[@]}"; do
+        _bounded 20 _odirect "$ROOT$mp/.pegaprox-probe-$NODE"
+        [ "$RC" = 0 ] || bad+=("$mp")
+    done
+    if [ "${#bad[@]}" -gt 0 ]; then
+        log "all datastores are mounted, but O_DIRECT IO fails or hangs on ${bad[*]}"
+        [ -e "$MARK" ] && log "the HA maintenance PegaProx set stays"
+        exit 1
+    fi
+    if [ ! -e "$MARK" ]; then
+        log "all ${#mps[@]} datastores are mounted"
+        exit 0
+    fi
+    _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
+    if [ "$RC" != 0 ]; then
+        log "all datastores are mounted, but lifting the HA maintenance failed (exit $RC); the retry timer tries again"
+        exit 1
+    fi
+    rm -f -- "$MARK"
+    log "all ${#mps[@]} datastores are mounted, HA maintenance lifted"
+    exit 0
+fi
+
+log "not mounted: ${missing[*]}"
+if [ "$HA" = 0 ]; then
+    log "HA maintenance on a missing mount is off for this domain"
+    exit 1
+fi
+if [ -e "$MARK" ]; then
+    log "the HA maintenance PegaProx set stays"
+    exit 1
+fi
+if [ "$(findmnt -rn -o FSTYPE --mountpoint /etc/pve 2>/dev/null || true)" != fuse ]; then
+    log "/etc/pve is not mounted, the HA state cannot be read; the retry timer tries again"
+    exit 1
+fi
+if [ ! -s "$ROOT/etc/pve/ha/resources.cfg" ]; then
+    log "the cluster has no HA resources, there is nothing to hold back"
+    exit 1
+fi
+if ha_state; then
+    # someone else's: it is theirs to lift
+    log "$NODE is in HA maintenance already, PegaProx leaves it to whoever set it"
+    exit 1
+fi
+
+# crm-command needs quorum, and corosync may still be joining this early in the boot
+stop=$((SECONDS + QUORUM_WAIT))
+quorate=0
+while :; do
+    _bounded 10 pvecm status
+    if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -Eq '^Quorate:[[:space:]]+Yes'; then quorate=1; break; fi
+    [ "$SECONDS" -lt "$stop" ] || break
+    sleep 2
+done
+if [ "$quorate" != 1 ]; then
+    log "the cluster has no quorum, HA maintenance cannot be requested; the retry timer tries again"
+    exit 1
+fi
+_bounded 30 ha-manager crm-command node-maintenance enable "$NODE"
+if [ "$RC" != 0 ]; then
+    log "requesting HA maintenance for $NODE failed (exit $RC); the retry timer tries again"
+    exit 1
+fi
+# the marker only once the request went through: without it nothing here ever lifts it
+mkdir -p -- "${MARK%/*}"
+tmp=$(mktemp "${MARK%/*}/.ocfs2-ha-maint.XXXXXX")
+date +%s > "$tmp"
+mv -f -- "$tmp" "$MARK"
+# until the manager took it the LRM might still start a guest
+stop=$((SECONDS + CONFIRM_WAIT))
+until ha_state; do
+    if [ "$SECONDS" -ge "$stop" ]; then
+        log "HA maintenance requested for $NODE, the manager has not confirmed it within ${CONFIRM_WAIT}s"
+        exit 1
+    fi
+    sleep 2
+done
+log "HA maintenance active for $NODE until every datastore is mounted"
+exit 1

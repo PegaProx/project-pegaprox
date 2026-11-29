@@ -1,0 +1,17 @@
+# PegaProx OCFS2 node bundle 1
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# Ordering only: a failed SAN unit, o2cb or datastore unit must not keep the gate from running.
+[Unit]
+Description=PegaProx OCFS2 gate before HA and guests
+Wants=pve-cluster.service
+After=pve-cluster.service corosync.service pegaprox-ocfs2-san.service o2cb.service
+Before=pve-ha-lrm.service pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+ExecStart=/usr/lib/pegaprox/ocfs2-gate
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,199 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 1
+#
+# pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
+# and waits for every heartbeat LUN by its WWID, because o2cb needs all of them the
+# moment it starts the global heartbeat. One that is still missing after the wait fails
+# this unit, and o2cb with it (its drop-in requires this unit): the node stays out of the
+# domain instead of joining it short of a region. pegaprox-ocfs2-retry.timer tries again.
+#
+# Reads /etc/pegaprox/ocfs2/domain.conf, which PegaProx renders; nothing of it is sourced.
+# Logs out of nothing: open-iscsi does that at shutdown, after o2cb has stopped.
+#
+# NS Nov 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+WAIT=120
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)) ;; esac
+LOGIN_BUDGET=60
+CONF=$ROOT/etc/pegaprox/ocfs2/domain.conf
+
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
+TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
+PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
+
+log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
+die() { log "$*"; exit 1; }
+
+# One pattern per key; a list key names its bounds and the pattern of each element
+domain_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        HB_WWIDS) echo "list:1:32:$WWID_RX" ;;
+        TARGETS) echo "list:0:16:$TARGET_RX" ;;
+        HA_MAINTENANCE) echo '^[01]$' ;;
+        CONF_SHA256|CONFIGFS_SHA256) echo '^[0-9a-f]{64}$' ;;
+        HELD) echo "list:0:64:$PKG_RX" ;;
+        *) return 1 ;;
+    esac
+}
+
+# KEY=value as PegaProx renders it. A key this version does not know, a key twice, a
+# value off its pattern or a line that is none refuses the whole file: half of a
+# domain.conf is no description of the domain
+declare -A C=()
+CONF_ERR=
+_fits() {
+    local v=$1 rx=$2 lo hi el n=0
+    if [ "${rx#list:}" = "$rx" ]; then
+        [[ $v =~ $rx ]]
+        return
+    fi
+    rx=${rx#list:}; lo=${rx%%:*}; rx=${rx#*:}; hi=${rx%%:*}; rx=${rx#*:}
+    if [ -z "$v" ]; then
+        [ "$lo" -eq 0 ]
+        return
+    fi
+    case $v in ,*|*,|*,,*) return 1 ;; esac
+    while IFS= read -r -d , el; do
+        n=$((n + 1))
+        [[ $el =~ $rx ]] || return 1
+    done <<< "$v,"
+    [ "$n" -ge "$lo" ] && [ "$n" -le "$hi" ]
+}
+read_conf() {
+    local f=$1 spec=$2 line k v n=0 rx
+    C=()
+    if [ -L "$f" ] || [ ! -f "$f" ]; then CONF_ERR="$f is missing"; return 1; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 200 ] || [ "${#line}" -gt 8192 ]; then CONF_ERR="$f is longer than PegaProx writes it"; return 1; fi
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*}
+        v=${line#*=}
+        if [ "$k" = "$line" ] || ! [[ $k =~ ^[A-Z][A-Z0-9_]{0,31}$ ]]; then CONF_ERR="line $n of $f is no KEY=value"; return 1; fi
+        if ! rx=$("$spec" "$k"); then CONF_ERR="$f has the key $k, which this version does not know"; return 1; fi
+        if [ -n "${C[$k]+x}" ]; then CONF_ERR="$f has $k twice"; return 1; fi
+        if ! _fits "$v" "$rx"; then CONF_ERR="$f has a value for $k that is not one"; return 1; fi
+        C[$k]=$v
+    done < "$f"
+    if [ "${C[FORMAT]:-}" != 1 ]; then CONF_ERR="$f is not in a format this version reads"; return 1; fi
+}
+
+# OUT and RC of a command that may hang in the kernel (a read of a dead LUN does), given
+# up after $1 seconds: whatever is stuck stays stuck, this script goes on
+OUT=
+RC=0
+_bounded() {
+    local t=$1 fd line stop end
+    shift
+    OUT=; RC=124
+    end="~~rc$RANDOM$RANDOM"
+    # errexit holds in here too: the exit code is caught, or a failing command would end the
+    # subshell before the end line and read as one that hangs
+    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    stop=$((SECONDS + t))
+    while [ "$SECONDS" -lt "$stop" ]; do
+        IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
+        case $line in "$end "*) RC=${line#"$end "}; break ;; esac
+        [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+    done
+    exec {fd}<&-
+    return 0
+}
+
+# The dm-N behind /dev/disk/by-id/dm-uuid-mpath-<wwid>, in DM, when that link leads to a
+# device-mapper node of exactly this WWID; a path device or another map is no answer
+DM=
+dm_of() {
+    local w=$1 link t d u dev maj min
+    DM=
+    link=$ROOT/dev/disk/by-id/dm-uuid-mpath-$w
+    [ -L "$link" ] || return 1
+    t=$(readlink -f -- "$link") || return 1
+    d=${t##*/}
+    [[ $d =~ ^dm-[0-9]{1,6}$ ]] && [ "$t" = "$ROOT/dev/$d" ] || return 1
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$d/dm/uuid" || [ -n "$u" ] || return 1
+    [ "$u" = "mpath-$w" ] || return 1
+    dev=; IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$d/dev" || [ -n "$dev" ] || return 1
+    [[ $dev =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || return 1
+    maj=${dev%%:*}; min=${dev#*:}
+    [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
+    DM=$d
+}
+
+sectors_of() {
+    local s=
+    IFS= read -r s 2>/dev/null < "$ROOT/sys/block/$1/size" || [ -n "$s" ] || { echo 0; return; }
+    case $s in ''|*[!0-9]*) echo 0 ;; *) echo "$s" ;; esac
+}
+
+# "tcp: [1] 192.0.2.50:3260,1 iqn.... (non-flash)": a session to this target at this portal
+logged_in() {
+    local line f
+    _bounded 15 iscsiadm -m session
+    # 21: there is no session at all
+    [ "$RC" = 0 ] || return 1
+    while IFS= read -r line; do
+        read -r -a f <<< "$line"
+        [ "${#f[@]}" -ge 4 ] || continue
+        [ "${f[3]}" = "$1" ] && [ "${f[2]%,*}" = "$2" ] && return 0
+    done <<< "$OUT"
+    return 1
+}
+
+read_conf "$CONF" domain_key || die "$CONF_ERR"
+CLUSTER=${C[CLUSTER]:-}
+HB=${C[HB_WWIDS]:-}
+[ -n "$CLUSTER" ] && [ -n "$HB" ] || die "$CONF names no cluster or no heartbeat LUN"
+IFS=, read -r -a hbs <<< "$HB"
+targets=()
+[ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
+
+# node.startup stays manual: only the domain's own targets are logged in, here
+stop=$((SECONDS + LOGIN_BUDGET))
+for t in "${targets[@]}"; do
+    iqn=${t%@*}
+    portal=${t##*@}
+    if logged_in "$iqn" "$portal"; then
+        log "logged in to $iqn at $portal already"
+        continue
+    fi
+    if [ "$SECONDS" -ge "$stop" ]; then
+        log "no time left to log in to $iqn at $portal"
+        continue
+    fi
+    # every interface record of the target at that portal: one session per path
+    _bounded 30 iscsiadm -m node -T "$iqn" -p "$portal" --login
+    if [ "$RC" = 0 ]; then log "logged in to $iqn at $portal"; else log "login to $iqn at $portal failed (exit $RC)"; fi
+done
+
+deadline=$((SECONDS + WAIT))
+while :; do
+    missing=()
+    for w in "${hbs[@]}"; do
+        if ! dm_of "$w" || [ "$(sectors_of "$DM")" -eq 0 ]; then missing+=("$w"); fi
+    done
+    [ "${#missing[@]}" -eq 0 ] && break
+    [ "$SECONDS" -lt "$deadline" ] || die "heartbeat LUNs still missing after ${WAIT}s: ${missing[*]}"
+    sleep 2
+done
+
+# mkfs wrote the cluster name into each region: a LUN of another cluster here is a hard stop
+for w in "${hbs[@]}"; do
+    dm_of "$w" || die "heartbeat LUN $w went away"
+    _bounded 20 mounted.ocfs2 -d "/dev/disk/by-id/dm-uuid-mpath-$w"
+    [ "$RC" = 0 ] || die "the superblock of heartbeat LUN $w could not be read (exit $RC)"
+    row=$(printf '%s' "$OUT" | sed -n '2p')
+    read -r -a f <<< "$row"
+    if [ "${#f[@]}" -lt 5 ] || [ "${f[1]}" != o2cb ] || [ "${f[2]}" != "$CLUSTER" ] || [ "${f[3]}" != G ]; then
+        die "heartbeat LUN $w is no global heartbeat region of $CLUSTER"
+    fi
+done
+log "all ${#hbs[@]} heartbeat LUNs of $CLUSTER are there"

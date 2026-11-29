@@ -1,0 +1,351 @@
+#!/bin/bash
+# PegaProx OCFS2 node installer - NS Nov 2026
+#
+# PegaProx runs this over SSH as root with a manifest on stdin; it is not installed on the
+# node. It writes the files of an OCFS2 domain to the paths of its fixed list and to no
+# other, each with the one mode the list gives it, and edits the PegaProx lines of
+# /etc/fstab. The manifest (pegaprox/core/ocfs2_files.py renders it):
+#
+#   pegaprox-ocfs2-manifest 1
+#   mode apply|check
+#   file <path> <mode> <sha256> <base64 of the content>
+#   remove <path>
+#   release <path>
+#   fstab-set <storeid> <device> <mountpoint> ocfs2 <options> 0 0
+#   fstab-remove <storeid>
+#   end <number of records>
+#
+# Every record is checked before the first one is applied: a manifest with one bad record
+# changes nothing. A file goes to a temporary file next to its place, is checked against
+# its sha256, renamed over the old one and checked again. The first time a file PegaProx
+# did not write is replaced, it is kept as <path>.pegaprox-orig, and a removal puts that
+# back; /etc/fstab is kept as /etc/fstab.pegaprox-orig the first time it is edited. What
+# PegaProx wrote is listed in /var/lib/pegaprox/ocfs2-installed. A removal stops at a file
+# nobody can tell PegaProx wrote; a release leaves it where it is ("foreign"), so tearing a
+# domain down a second time finds the originals the first one put back and goes on. A
+# symbolic link is never written through, nor a directory on the way. "mode check" only
+# compares.
+#
+# The answer: ~~pp-ocfs2-install 1, one line per record, then
+# ~~end pp-ocfs2-install ok|refused|failed <changed>. The same manifest a second time
+# changes nothing and answers "unchanged" for each record and 0 at the end.
+#
+# For the tests: PEGAPROX_OCFS2_ROOT puts every path under another root, whose files then
+# belong to whoever runs it; PEGAPROX_OCFS2_PATH puts other commands first.
+set -euo pipefail
+export LC_ALL=C
+umask 022
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+LEDGER=/var/lib/pegaprox/ocfs2-installed
+MAX_RECORDS=128
+MAX_LINE=$((1024 * 1024))
+MAX_TOTAL=$((8 * 1024 * 1024))
+
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+WWID_RX='[0-9A-Za-z][0-9A-Za-z._:-]{1,127}'
+OPTS_RX='^_netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=[1-9][0-9]{0,4},x-systemd\.requires=o2cb\.service,x-systemd\.after=o2cb\.service,x-systemd\.before=pve-guests\.service,x-systemd\.before=pve-ha-lrm\.service$'
+MARK='PegaProx OCFS2 node bundle|Managed by PegaProx'
+
+printf '~~pp-ocfs2-install 1\n'
+CHANGED=0
+_end() { printf '~~end pp-ocfs2-install %s %s\n' "$1" "$CHANGED"; exit "$2"; }
+refuse() { printf 'refused %s\n' "$*"; _end refused 3; }
+
+# the only paths this installer writes or removes, each with its one mode
+mode_of() {
+    local id
+    case $1 in
+        /usr/lib/pegaprox/ocfs2-san|/usr/lib/pegaprox/ocfs2-mount|/usr/lib/pegaprox/ocfs2-gate|\
+        /usr/lib/pegaprox/ocfs2-retry|/usr/lib/pegaprox/ocfs2-apt-hook)
+            echo 0755 ;;
+        /etc/ocfs2/cluster.conf|/etc/default/o2cb|/etc/pegaprox/ocfs2/domain.conf|/etc/pegaprox/ocfs2/bundle.conf|\
+        /etc/sysctl.d/90-pegaprox-ocfs2.conf|/etc/apt/apt.conf.d/90-pegaprox-ocfs2|\
+        /etc/systemd/system/o2cb.service.d/50-pegaprox.conf|/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf|\
+        /etc/systemd/system/pegaprox-ocfs2-san.service|/etc/systemd/system/pegaprox-ocfs2@.service|\
+        /etc/systemd/system/pegaprox-ocfs2-gate.service|/etc/systemd/system/pegaprox-ocfs2-retry.service|\
+        /etc/systemd/system/pegaprox-ocfs2-retry.timer)
+            echo 0644 ;;
+        /etc/pegaprox/ocfs2/*.conf)
+            id=${1#/etc/pegaprox/ocfs2/}
+            id=${id%.conf}
+            [[ $id =~ $STOREID_RX ]] || return 1
+            case $id in domain|bundle) return 1 ;; esac
+            echo 0644 ;;
+        *) return 1 ;;
+    esac
+}
+
+# directories this installer may create; every other one must be there already
+own_dir() {
+    case $1 in
+        /usr/lib/pegaprox|/etc/ocfs2|/etc/pegaprox|/etc/pegaprox/ocfs2|/var/lib/pegaprox|\
+        /etc/systemd/system/o2cb.service.d|/etc/systemd/system/ocfs2.service.d) return 0 ;;
+    esac
+    return 1
+}
+
+OWNER=0
+if [ -z "$ROOT" ]; then
+    [ "$(id -u)" = 0 ] || refuse "- it runs as root only"
+else
+    OWNER=$(id -u)
+fi
+
+sha_of() { local s; s=$(sha256sum < "$1") || return 1; printf '%s' "${s%% *}"; }
+
+# no symbolic link from the root down to the directory of $1
+plain_dirs() {
+    local d=${1%/*} cur=$ROOT part
+    local -a parts
+    IFS=/ read -r -a parts <<< "${d#/}"
+    for part in "${parts[@]}"; do
+        cur=$cur/$part
+        [ -L "$cur" ] && return 1
+    done
+    return 0
+}
+
+ensure_dir() {
+    local d=${1%/*} cur='' part
+    local -a parts
+    plain_dirs "$1" || return 1
+    [ -d "$ROOT$d" ] && return 0
+    own_dir "$d" || return 1
+    # its parents as well, if they are directories of this installer's own
+    IFS=/ read -r -a parts <<< "${d#/}"
+    for part in "${parts[@]}"; do
+        cur=$cur/$part
+        [ -d "$ROOT$cur" ] && continue
+        own_dir "$cur" || return 1
+        mkdir -m 0755 -- "$ROOT$cur" || return 1
+        [ -n "$ROOT" ] || chown 0:0 -- "$ROOT$cur"
+    done
+}
+
+# written by PegaProx: in the list, or carrying the header every file it renders has
+managed() {
+    local p=$1
+    [ -f "$ROOT$LEDGER" ] && grep -qxF -- "$p" "$ROOT$LEDGER" && return 0
+    [ -f "$ROOT$p" ] && grep -Eq "$MARK" < <(head -n 3 -- "$ROOT$p" 2>/dev/null)
+}
+
+ledger() {
+    local op=$1 p=$2 f=$ROOT$LEDGER tmp
+    ensure_dir "$LEDGER" || return 1
+    tmp=$(mktemp "$ROOT${LEDGER%/*}/.ocfs2-installed.XXXXXX") || return 1
+    { [ -f "$f" ] && grep -vxF -- "$p" "$f" || true; [ "$op" = add ] && printf '%s\n' "$p"; } > "$tmp" || true
+    if [ -s "$tmp" ]; then
+        chmod 0644 "$tmp"
+        mv -f -T -- "$tmp" "$f"
+    else
+        rm -f -- "$tmp" "$f"
+    fi
+}
+
+stat_of() { stat -c '%u %a' -- "$1" 2>/dev/null; }
+
+# --- the manifest, read whole and checked before anything is applied ----------------------
+IFS= read -r head || refuse "- there is no manifest on stdin"
+[ "$head" = 'pegaprox-ocfs2-manifest 1' ] || refuse "- this is no manifest of a version it reads"
+IFS= read -r line || refuse "- the manifest ends after its first line"
+case $line in
+    'mode apply') CHECK=0 ;;
+    'mode check') CHECK=1 ;;
+    *) refuse "- the manifest names no mode" ;;
+esac
+records=()
+total=0
+done_=0
+while IFS= read -r line; do
+    total=$((total + ${#line} + 1))
+    [ "${#line}" -le "$MAX_LINE" ] && [ "$total" -le "$MAX_TOTAL" ] || refuse "- the manifest is larger than PegaProx sends"
+    if [[ $line =~ ^end\ ([0-9]{1,4})$ ]]; then
+        [ "${BASH_REMATCH[1]}" -eq "${#records[@]}" ] || refuse "- the manifest lost records on the way"
+        done_=1
+        break
+    fi
+    [ "${#records[@]}" -lt "$MAX_RECORDS" ] || refuse "- the manifest has more records than PegaProx sends"
+    records+=("$line")
+done
+[ "$done_" = 1 ] || refuse "- the manifest did not come to its end"
+if IFS= read -r line || [ -n "${line:-}" ]; then refuse "- the manifest goes on after its end"; fi
+
+seen=" "
+for r in "${records[@]}"; do
+    read -r -a fld <<< "$r"
+    case ${fld[0]:-} in
+        file)
+            [ "${#fld[@]}" -eq 4 ] || [ "${#fld[@]}" -eq 5 ] || refuse "- a file record has the wrong number of fields"
+            p=${fld[1]}
+            want=$(mode_of "$p") || refuse "${p//[![:graph:]]/?} is not a path this installer writes"
+            [ "${fld[2]}" = "$want" ] || refuse "$p takes mode $want only"
+            [[ ${fld[3]} =~ ^[0-9a-f]{64}$ ]] || refuse "$p has no sha256"
+            b=${fld[4]:-}
+            [[ $b =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && [ $((${#b} % 4)) -eq 0 ] || refuse "$p has content that is no base64"
+            ;;
+        remove|release)
+            [ "${#fld[@]}" -eq 2 ] || refuse "- a ${fld[0]} record has the wrong number of fields"
+            p=${fld[1]}
+            mode_of "$p" > /dev/null || refuse "${p//[![:graph:]]/?} is not a path this installer removes"
+            ;;
+        fstab-set)
+            [ "${#fld[@]}" -eq 8 ] || refuse "- an fstab record has the wrong number of fields"
+            p=fstab:${fld[1]}
+            [[ ${fld[1]} =~ $STOREID_RX ]] || refuse "- that is no datastore id"
+            [[ ${fld[2]} =~ ^/dev/disk/by-id/dm-uuid-mpath-$WWID_RX$ ]] || refuse "fstab ${fld[1]} names no multipath map by its WWID"
+            [ "${fld[3]}" = "/mnt/pve/${fld[1]}" ] || refuse "fstab ${fld[1]} mounts elsewhere than /mnt/pve/${fld[1]}"
+            [ "${fld[4]}" = ocfs2 ] && [ "${fld[6]}" = 0 ] && [ "${fld[7]}" = 0 ] || refuse "fstab ${fld[1]} is no OCFS2 entry"
+            [[ ${fld[5]} =~ $OPTS_RX ]] || refuse "fstab ${fld[1]} has options other than PegaProx sets"
+            ;;
+        fstab-remove)
+            [ "${#fld[@]}" -eq 2 ] || refuse "- an fstab record has the wrong number of fields"
+            p=fstab:${fld[1]}
+            [[ ${fld[1]} =~ $STOREID_RX ]] || refuse "- that is no datastore id"
+            ;;
+        *) refuse "- the manifest has a record of a kind it does not know" ;;
+    esac
+    case $seen in *" $p "*) refuse "$p is in the manifest twice" ;; esac
+    seen="$seen$p "
+done
+
+# --- applying ----------------------------------------------------------------------------
+fail() { printf 'failed %s\n' "$*"; _end failed 1; }
+
+do_file() {
+    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp got orig=
+    plain_dirs "$p" || fail "$p lies below a symbolic link"
+    [ ! -L "$t" ] || fail "$p is a symbolic link"
+    [ ! -e "$t" ] || [ -f "$t" ] || fail "$p is not a regular file"
+    if [ -f "$t" ] && [ "$(sha_of "$t")" = "$sha" ] && [ "$(stat_of "$t")" = "$OWNER ${mode#0}" ]; then
+        if [ "$CHECK" = 1 ]; then echo "same $p"; else echo "unchanged $p"; fi
+        return 0
+    fi
+    if [ "$CHECK" = 1 ]; then
+        if [ -e "$t" ]; then echo "differs $p"; else echo "missing $p"; fi
+        CHANGED=$((CHANGED + 1))
+        return 0
+    fi
+    ensure_dir "$p" || fail "the directory of $p is not there and not one it creates"
+    tmp=$(mktemp "${t%/*}/.pegaprox-XXXXXX") || fail "no temporary file next to $p"
+    if ! printf '%s' "$b" | base64 -d > "$tmp" 2>/dev/null; then rm -f -- "$tmp"; fail "the content of $p does not decode"; fi
+    got=$(sha_of "$tmp") || got=
+    if [ "$got" != "$sha" ]; then rm -f -- "$tmp"; fail "the content of $p does not match its sha256"; fi
+    chmod "$mode" "$tmp"
+    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    if [ -f "$t" ] && [ ! -e "$t.pegaprox-orig" ] && ! managed "$p"; then
+        cp -p -- "$t" "$t.pegaprox-orig" || { rm -f -- "$tmp"; fail "$p could not be kept as $p.pegaprox-orig"; }
+        orig=" original-kept"
+    fi
+    sync -- "$tmp" 2>/dev/null || true
+    mv -f -T -- "$tmp" "$t" || { rm -f -- "$tmp"; fail "$p could not be put in place"; }
+    [ "$(sha_of "$t")" = "$sha" ] || fail "$p reads back other than written"
+    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated"
+    CHANGED=$((CHANGED + 1))
+    echo "written $p$orig"
+}
+
+do_remove() {
+    local p=$1 t=$ROOT$1 o=$ROOT$1.pegaprox-orig d release=${2:-}
+    plain_dirs "$p" || fail "$p lies below a symbolic link"
+    [ ! -L "$t" ] && [ ! -L "$o" ] || fail "$p or its kept original is a symbolic link"
+    if [ -f "$o" ]; then
+        if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
+        mv -f -T -- "$o" "$t" || fail "the original of $p could not be put back"
+        echo "restored $p"
+    elif [ ! -e "$t" ]; then
+        echo "absent $p"
+        [ "$CHECK" = 1 ] || ledger del "$p" || true
+        return 0
+    elif ! managed "$p"; then
+        [ -n "$release" ] || fail "$p was not written by PegaProx, it stays"
+        echo "foreign $p"
+        return 0
+    else
+        [ -f "$t" ] || fail "$p is not a regular file"
+        if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
+        rm -f -- "$t" || fail "$p could not be removed"
+        echo "removed $p"
+    fi
+    ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
+    CHANGED=$((CHANGED + 1))
+    d=${p%/*}
+    case $d in
+        /etc/systemd/system/o2cb.service.d|/etc/systemd/system/ocfs2.service.d|/etc/pegaprox/ocfs2)
+            rmdir -- "$ROOT$d" 2>/dev/null || true ;;
+    esac
+}
+
+# The two lines of a datastore in /etc/fstab: its marker, then its entry. Any other entry
+# for the same mountpoint is someone else's and stops the edit
+do_fstab() {
+    local op=$1 id=$2 entry=${3:-} f=$ROOT/etc/fstab mp=/mnt/pve/$2 marker line b ours=0 cur='' tmp
+    marker="# pegaprox-ocfs2 $id: managed by PegaProx, it goes with the datastore"
+    [ -f "$f" ] && [ ! -L "$f" ] || fail "/etc/fstab is missing or a symbolic link"
+    local -a keep=()
+    local skip=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$skip" = 1 ]; then
+            skip=0
+            read -r _ b _ <<< "$line"
+            if [ "$b" = "$mp" ]; then cur=$line; continue; fi
+        fi
+        if [ "$line" = "$marker" ]; then
+            ours=$((ours + 1)); skip=1
+            continue
+        fi
+        case $line in '#'*|'') keep+=("$line"); continue ;; esac
+        read -r _ b _ <<< "$line"
+        [ "$b" != "$mp" ] || fail "/etc/fstab mounts $mp already, in an entry PegaProx did not write"
+        keep+=("$line")
+    done < "$f"
+    [ "$ours" -le 1 ] || fail "/etc/fstab has the marker of $id more than once"
+    if [ "$op" = set ]; then
+        if [ "$ours" = 1 ] && [ "$cur" = "$entry" ]; then
+            if [ "$CHECK" = 1 ]; then echo "same fstab $id"; else echo "unchanged fstab $id"; fi
+            return 0
+        fi
+        if [ "$CHECK" = 1 ]; then
+            if [ "$ours" = 1 ]; then echo "differs fstab $id"; else echo "missing fstab $id"; fi
+            CHANGED=$((CHANGED + 1))
+            return 0
+        fi
+        keep+=("$marker" "$entry")
+    else
+        if [ "$ours" = 0 ]; then
+            echo "absent fstab $id"
+            return 0
+        fi
+        if [ "$CHECK" = 1 ]; then echo "present fstab $id"; CHANGED=$((CHANGED + 1)); return 0; fi
+    fi
+    if [ ! -e "$f.pegaprox-orig" ] && ! grep -q '^# pegaprox-ocfs2 ' "$f"; then
+        cp -p -- "$f" "$f.pegaprox-orig" || fail "/etc/fstab could not be kept as /etc/fstab.pegaprox-orig"
+    fi
+    tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-XXXXXX") || fail "no temporary file next to /etc/fstab"
+    if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" > "$tmp"; fi
+    chmod --reference="$f" -- "$tmp" 2>/dev/null || chmod 0644 -- "$tmp"
+    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    sync -- "$tmp" 2>/dev/null || true
+    mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; fail "/etc/fstab could not be put in place"; }
+    if [ "$op" = set ]; then
+        [ "$(grep -cxF -- "$entry" "$f")" = 1 ] || fail "/etc/fstab reads back without the entry of $id"
+        echo "set fstab $id"
+    else
+        ! grep -qxF -- "$marker" "$f" || fail "/etc/fstab still has the entry of $id"
+        echo "removed fstab $id"
+    fi
+    CHANGED=$((CHANGED + 1))
+}
+
+for r in "${records[@]}"; do
+    read -r -a fld <<< "$r"
+    case ${fld[0]} in
+        file) do_file "${fld[1]}" "${fld[2]}" "${fld[3]}" "${fld[4]:-}" ;;
+        remove) do_remove "${fld[1]}" ;;
+        release) do_remove "${fld[1]}" release ;;
+        fstab-set) do_fstab set "${fld[1]}" "${fld[2]} ${fld[3]} ${fld[4]} ${fld[5]} ${fld[6]} ${fld[7]}" ;;
+        fstab-remove) do_fstab remove "${fld[1]}" ;;
+    esac
+done
+_end ok 0

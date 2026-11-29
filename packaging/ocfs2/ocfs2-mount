@@ -1,0 +1,274 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 1
+#
+# pegaprox-ocfs2@<storeid>.service: mounts one datastore of the OCFS2 domain, and only
+# after the device proved to be the one PegaProx formatted: the multipath map of the
+# datastore's WWID, at least as large as the filesystem, carrying its UUID and the domain's
+# cluster name, with o2cb online in exactly the configuration PegaProx set up (cluster.conf
+# and the cluster in configfs, both against domain.conf). Anything else is a non-zero exit
+# with the reason in the journal, and the gate keeps HA off this node.
+#
+# The stop unmounts without -l or -f and never kills a process: a mount that stays busy
+# is left mounted and the processes holding it are listed.
+#
+# NS Nov 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+WAIT=120
+STOP_FOR=90
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); STOP_FOR=$WAIT ;; esac
+
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
+PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
+
+ACTION=${1:-}
+ID=${2:-}
+log() { printf 'pegaprox-ocfs2@%s: %s\n' "$ID" "$*"; }
+die() { log "$*"; exit 1; }
+
+case $ACTION in start|stop) ;; *) echo "usage: ocfs2-mount start|stop <storeid>"; exit 2 ;; esac
+if ! [[ $ID =~ $STOREID_RX ]] || [ "$ID" = domain ] || [ "$ID" = bundle ]; then
+    ID='?'
+    echo "pegaprox-ocfs2: that is no datastore id"
+    exit 2
+fi
+MP=/mnt/pve/$ID
+DEV=/dev/disk/by-id/dm-uuid-mpath-
+
+domain_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        HB_WWIDS) echo "list:1:32:$WWID_RX" ;;
+        TARGETS) echo "list:0:16:$TARGET_RX" ;;
+        HA_MAINTENANCE) echo '^[01]$' ;;
+        CONF_SHA256|CONFIGFS_SHA256) echo '^[0-9a-f]{64}$' ;;
+        HELD) echo "list:0:64:$PKG_RX" ;;
+        *) return 1 ;;
+    esac
+}
+store_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        STOREID) echo "$STOREID_RX" ;;
+        WWID) echo "$WWID_RX" ;;
+        UUID) echo '^[0-9A-F]{32}$' ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        MOUNTPOINT) echo '^/mnt/pve/[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$' ;;
+        MIN_SIZE) echo '^[1-9][0-9]{0,17}$' ;;
+        *) return 1 ;;
+    esac
+}
+
+declare -A C=()
+CONF_ERR=
+_fits() {
+    local v=$1 rx=$2 lo hi el n=0
+    if [ "${rx#list:}" = "$rx" ]; then
+        [[ $v =~ $rx ]]
+        return
+    fi
+    rx=${rx#list:}; lo=${rx%%:*}; rx=${rx#*:}; hi=${rx%%:*}; rx=${rx#*:}
+    if [ -z "$v" ]; then
+        [ "$lo" -eq 0 ]
+        return
+    fi
+    case $v in ,*|*,|*,,*) return 1 ;; esac
+    while IFS= read -r -d , el; do
+        n=$((n + 1))
+        [[ $el =~ $rx ]] || return 1
+    done <<< "$v,"
+    [ "$n" -ge "$lo" ] && [ "$n" -le "$hi" ]
+}
+read_conf() {
+    local f=$1 spec=$2 line k v n=0 rx
+    C=()
+    if [ -L "$f" ] || [ ! -f "$f" ]; then CONF_ERR="$f is missing"; return 1; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 200 ] || [ "${#line}" -gt 8192 ]; then CONF_ERR="$f is longer than PegaProx writes it"; return 1; fi
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*}
+        v=${line#*=}
+        if [ "$k" = "$line" ] || ! [[ $k =~ ^[A-Z][A-Z0-9_]{0,31}$ ]]; then CONF_ERR="line $n of $f is no KEY=value"; return 1; fi
+        if ! rx=$("$spec" "$k"); then CONF_ERR="$f has the key $k, which this version does not know"; return 1; fi
+        if [ -n "${C[$k]+x}" ]; then CONF_ERR="$f has $k twice"; return 1; fi
+        if ! _fits "$v" "$rx"; then CONF_ERR="$f has a value for $k that is not one"; return 1; fi
+        C[$k]=$v
+    done < "$f"
+    if [ "${C[FORMAT]:-}" != 1 ]; then CONF_ERR="$f is not in a format this version reads"; return 1; fi
+}
+
+OUT=
+RC=0
+_bounded() {
+    local t=$1 fd line stop end
+    shift
+    OUT=; RC=124
+    end="~~rc$RANDOM$RANDOM"
+    # errexit holds in here too: the exit code is caught, or a failing command would end the
+    # subshell before the end line and read as one that hangs
+    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    stop=$((SECONDS + t))
+    while [ "$SECONDS" -lt "$stop" ]; do
+        IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
+        case $line in "$end "*) RC=${line#"$end "}; break ;; esac
+        [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+    done
+    exec {fd}<&-
+    return 0
+}
+
+DM=
+dm_of() {
+    local w=$1 link t d u dev maj min
+    DM=
+    link=$ROOT/dev/disk/by-id/dm-uuid-mpath-$w
+    [ -L "$link" ] || return 1
+    t=$(readlink -f -- "$link") || return 1
+    d=${t##*/}
+    [[ $d =~ ^dm-[0-9]{1,6}$ ]] && [ "$t" = "$ROOT/dev/$d" ] || return 1
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$d/dm/uuid" || [ -n "$u" ] || return 1
+    [ "$u" = "mpath-$w" ] || return 1
+    dev=; IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$d/dev" || [ -n "$dev" ] || return 1
+    [[ $dev =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || return 1
+    maj=${dev%%:*}; min=${dev#*:}
+    [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
+    DM=$d
+}
+
+R=
+_read1() {
+    R=
+    IFS= read -r R 2>/dev/null < "$1" || [ -n "$R" ] || return 1
+    R=${R//[![:graph:]]/?}
+}
+
+# The o2cb cluster as the kernel runs it, in one canonical text; domain.conf holds the
+# sha256 PegaProx made of the same text from its own records (ocfs2_files.configfs_text)
+configfs_text() {
+    local c=$ROOT/sys/kernel/config/cluster/$1 v d n num ip port r
+    [ -d "$c" ] || return 1
+    printf 'cluster %s\n' "$1"
+    for v in heartbeat/mode heartbeat/dead_threshold idle_timeout_ms keepalive_delay_ms reconnect_delay_ms; do
+        _read1 "$c/$v" || return 1
+        printf '%s %s\n' "${v#heartbeat/}" "$R"
+    done
+    for d in "$c"/node/*/; do
+        [ -d "$d" ] || continue
+        n=${d%/}; n=${n##*/}
+        _read1 "$d/num" || return 1; num=$R
+        _read1 "$d/ipv4_address" || return 1; ip=$R
+        _read1 "$d/ipv4_port" || return 1; port=$R
+        printf 'node %s %s %s %s\n' "$num" "${n//[![:graph:]]/?}" "$ip" "$port"
+    done | sort -n -k2,2 || return 1
+    for r in "$c"/heartbeat/*/; do
+        [ -d "$r" ] || continue
+        r=${r%/}; r=${r##*/}
+        printf 'region %s\n' "${r//[![:graph:]]/?}"
+    done | sort
+}
+
+# mount and fuser -v say what they have to say on stderr
+_mount() { mount "$MP" 2>&1; }
+_fuser() { fuser -vm "$MP" 2>&1; }
+
+# FSTYPE exactly ocfs2: ocfs2_dlmfs on /dlm is no datastore
+is_mounted() {
+    local t
+    t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null) || return 1
+    [ "$t" = ocfs2 ]
+}
+
+do_start() {
+    local f domain dconf want_conf want_cfs size have uuid row cl got
+    if is_mounted; then
+        log "$MP is mounted already"
+        return 0
+    fi
+    f=$ROOT/etc/pegaprox/ocfs2/$ID.conf
+    read_conf "$f" store_key || die "$CONF_ERR"
+    [ "${C[STOREID]:-}" = "$ID" ] || die "$f is the description of another datastore"
+    [ "${C[MOUNTPOINT]:-}" = "$MP" ] || die "$f names a mountpoint other than $MP"
+    WWID=${C[WWID]:-}; UUID=${C[UUID]:-}; CLUSTER=${C[CLUSTER]:-}; MIN=${C[MIN_SIZE]:-}
+    [ -n "$WWID" ] && [ -n "$UUID" ] && [ -n "$CLUSTER" ] && [ -n "$MIN" ] || die "$f is incomplete"
+    dconf=$ROOT/etc/pegaprox/ocfs2/domain.conf
+    read_conf "$dconf" domain_key || die "$CONF_ERR"
+    domain=${C[CLUSTER]:-}
+    want_conf=${C[CONF_SHA256]:-}
+    want_cfs=${C[CONFIGFS_SHA256]:-}
+    [ "$domain" = "$CLUSTER" ] || die "the datastore belongs to cluster $CLUSTER, the domain of this node is ${domain:-none}"
+    [ -n "$want_conf" ] && [ -n "$want_cfs" ] || die "$dconf holds no configuration hashes to check against"
+
+    # mounting before the fstab entry exists leaves a mount unit that systemd takes down
+    # first at shutdown, while the guests still run
+    got=0
+    while read -r a b c _; do
+        [ "$b" = "$MP" ] || continue
+        if [ "$a" != "$DEV$WWID" ] || [ "$c" != ocfs2 ]; then die "/etc/fstab mounts something else at $MP"; fi
+        got=$((got + 1))
+    done < <(grep -v '^[[:space:]]*#' "$ROOT/etc/fstab" 2>/dev/null || true)
+    [ "$got" -eq 1 ] || die "/etc/fstab has no single entry for $MP"
+
+    deadline=$((SECONDS + WAIT))
+    until dm_of "$WWID"; do
+        [ "$SECONDS" -lt "$deadline" ] || die "the multipath map of $WWID did not show up within ${WAIT}s"
+        sleep 2
+    done
+    size=
+    IFS= read -r size 2>/dev/null < "$ROOT/sys/block/$DM/size" || true
+    case $size in ''|*[!0-9]*) die "the size of $DM cannot be read" ;; esac
+    have=$((size * 512))
+    # a node that missed a grow on the SAN would get EIO past its end of the device
+    [ "$have" -ge "$MIN" ] || die "$WWID has $have bytes on this node, the filesystem needs $MIN"
+
+    _bounded 20 mounted.ocfs2 -d "$DEV$WWID"
+    [ "$RC" = 0 ] || die "the superblock of $WWID could not be read (exit $RC)"
+    row=$(printf '%s' "$OUT" | sed -n '2p')
+    read -r -a fld <<< "$row"
+    if [ "${#fld[@]}" -lt 5 ] || [ "${fld[3]}" != G ]; then die "$WWID holds no OCFS2 with global heartbeat"; fi
+    cl=${fld[2]}; uuid=${fld[4]}
+    [ "${fld[1]}" = o2cb ] || die "$WWID is formatted for the ${fld[1]//[![:graph:]]/?} stack"
+    [ "$uuid" = "$UUID" ] || die "$WWID carries the filesystem ${uuid//[![:graph:]]/?}, expected $UUID"
+    [ "$cl" = "$CLUSTER" ] || die "$WWID belongs to cluster ${cl//[![:graph:]]/?}, expected $CLUSTER"
+
+    [ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER" ] || die "o2cb cluster $CLUSTER is not online"
+    got=$(sha256sum < "$ROOT/etc/ocfs2/cluster.conf" 2>/dev/null) || die "/etc/ocfs2/cluster.conf cannot be read"
+    [ "${got%% *}" = "$want_conf" ] || die "/etc/ocfs2/cluster.conf is not the one PegaProx wrote for $CLUSTER"
+    got=$(configfs_text "$CLUSTER" | sha256sum) || die "the configuration of $CLUSTER in configfs cannot be read"
+    [ "${got%% *}" = "$want_cfs" ] || die "o2cb runs $CLUSTER with another configuration than PegaProx set up"
+
+    mkdir -p -- "$ROOT$MP"
+    _bounded 120 _mount
+    [ "$RC" = 0 ] || die "mount $MP failed (exit $RC): $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-300)"
+    is_mounted || die "$MP is no OCFS2 mount after mounting"
+    log "mounted $MP"
+}
+
+do_stop() {
+    local until
+    is_mounted || return 0
+    until=$((SECONDS + STOP_FOR))
+    while :; do
+        _bounded 30 umount -- "$MP"
+        if ! is_mounted; then
+            log "unmounted $MP"
+            return 0
+        fi
+        [ "$RC" != 124 ] && [ "$SECONDS" -lt "$until" ] || break
+        sleep 3
+    done
+    log "$MP is still busy, it stays mounted; using it:"
+    _bounded 15 _fuser
+    printf '%s' "$OUT" | head -n 40
+    return 1
+}
+
+if [ "$ACTION" = start ]; then do_start; else do_stop; fi

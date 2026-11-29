@@ -62,6 +62,9 @@ COPY --chown=pegaprox:pegaprox systemd/pegaprox-witness.service systemd/pegaprox
 # the QNetd helper: the sidecar serves it on its socket, and PegaProx copies it to the
 # QNetd hosts it reaches over SSH
 COPY --chown=pegaprox:pegaprox packaging/qnetd/pegaprox-qnetd-helper packaging/qnetd/pegaprox-qnetd-helper
+# the OCFS2 node scripts, units and installer: PegaProx sends them to the domain nodes
+# over SSH, nothing of it runs in the container
+COPY --chown=pegaprox:pegaprox packaging/ocfs2/ packaging/ocfs2/
 # NS Oct 2026 (#1134): plugins/ above is what the image ships. The plugins are loaded from
 # the config volume; PegaProx brings the shipped ones in from PEGAPROX_PLUGINS_SEED on
 # every start and leaves each plugin's config.json alone - a new image used to reset it

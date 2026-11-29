@@ -1,0 +1,10 @@
+# PegaProx OCFS2 node bundle 1
+# Managed by PegaProx: "Update node scripts" replaces this file.
+[Unit]
+Description=PegaProx OCFS2 retry of what did not come up
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+ExecStart=/usr/lib/pegaprox/ocfs2-retry

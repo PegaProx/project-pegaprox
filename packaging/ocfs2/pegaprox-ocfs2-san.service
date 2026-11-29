@@ -1,0 +1,16 @@
+# PegaProx OCFS2 node bundle 1
+# Managed by PegaProx: "Update node scripts" replaces this file.
+[Unit]
+Description=PegaProx OCFS2 SAN login and heartbeat LUNs
+Wants=network-online.target
+After=network-online.target iscsid.service open-iscsi.service multipathd.service
+Before=o2cb.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=240
+ExecStart=/usr/lib/pegaprox/ocfs2-san
+
+[Install]
+WantedBy=multi-user.target

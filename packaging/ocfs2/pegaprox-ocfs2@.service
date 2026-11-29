@@ -1,0 +1,19 @@
+# PegaProx OCFS2 node bundle 1
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# Before the gate as well, so the gate runs after every datastore unit without naming one.
+[Unit]
+Description=PegaProx OCFS2 datastore %i
+Requires=o2cb.service
+After=o2cb.service pegaprox-ocfs2-san.service pve-cluster.service
+Before=pve-guests.service pve-ha-lrm.service pegaprox-ocfs2-gate.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=180
+TimeoutStopSec=120
+ExecStart=/usr/lib/pegaprox/ocfs2-mount start %i
+ExecStop=/usr/lib/pegaprox/ocfs2-mount stop %i
+
+[Install]
+WantedBy=multi-user.target
