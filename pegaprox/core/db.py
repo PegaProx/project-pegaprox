@@ -2936,12 +2936,27 @@ class PegaProxDB:
                     generation TEXT NOT NULL DEFAULT '' CHECK (generation = '' OR
                         (length(generation) = 64 AND generation NOT GLOB '*[^0-9a-f]*')),
                     aio_autofix INTEGER NOT NULL DEFAULT 1 CHECK (aio_autofix IN (0, 1)),
+                    ha_maintenance INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1)),
+                    targets TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(targets) AND json_type(targets) = 'array'),
+                    held TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND json_type(held) = 'array'),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE (name, cluster_id)
                 )
             ''')
+            # what domain.conf carries besides the rows above: the switch of the gate, the
+            # iSCSI targets the SAN unit logs in, the packages the apt hook guards. Tables
+            # made before these columns get them here
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
+            for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
+                              ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
+                                          "json_type(targets) = 'array')"),
+                              ('held', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND "
+                                       "json_type(held) = 'array')")):
+                if col not in have:
+                    cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ocfs2_domain_nodes (
                     domain TEXT NOT NULL,

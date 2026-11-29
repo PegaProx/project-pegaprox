@@ -829,6 +829,12 @@ AUTOMATIONS = {
     # the OCFS2 status every 5 minutes on the active: one probe per node that only reads,
     # in ha.reading() (READ_SITES), and GETs of the PVE API
     ('pegaprox/background/ocfs2_health.py', 'start_ocfs2_health_thread'): (1, 'read'),
+    # aio of the guest disks on OCFS2 every 10 s on the active: each config write confirms
+    # (CONFIRM_SITES); the one-click fix runs on the board of core/nodejobs.py (ha.as_job)
+    ('pegaprox/background/ocfs2_aio.py', 'start_ocfs2_aio_thread'): (1, 'confirm'),
+    # the lease of a running OCFS2 job, pushed out every minute: this host's database only;
+    # the job itself runs on the board of core/nodejobs.py (ha.as_job)
+    ('pegaprox/core/ocfs2_jobs.py', 'Run.start'): (1, 'local'),
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
@@ -1071,6 +1077,8 @@ CONFIRM_SITES = [
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check',
      ['create_api_token', 'remote_migrate_vm']),
     ('pegaprox/api/multi_sdn.py', '_msdn_scan_once', ['_reconcile_on_cluster']),
+    # aio=native written into a guest config by the OCFS2 aio fix
+    ('pegaprox/background/ocfs2_aio.py', '_write', ['_api_put']),
 ]
 
 

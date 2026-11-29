@@ -1973,6 +1973,11 @@ def main(debug_mode=False):
     start_ocfs2_health_thread()
     print("Started OCFS2 status thread")
 
+    # aio=native on the guest disks of the OCFS2 datastores; only the active writes
+    from pegaprox.background.ocfs2_aio import start_ocfs2_aio_thread
+    start_ocfs2_aio_thread()
+    print("Started OCFS2 aio thread")
+
     # MAC addresses, notes and configured IPs for the search; the loop itself only reads
     # where users are served
     from pegaprox.background.guest_index import start_guest_index_thread

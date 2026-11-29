@@ -55,6 +55,8 @@ NUMBER_MAX = 254                     # o2cb node numbers are 0-254
 # the most any source describes
 THRESHOLD_MIN, THRESHOLD_MAX = 3, 61
 HB_LUNS_MAX = 32                     # heartbeat regions per cluster in the kernel
+TARGETS_MAX = 16                     # what domain.conf takes
+HELD_MAX = 64
 SLOTS_MAX = 255
 CLUSTER_SIZES = tuple(4096 << i for i in range(9))      # 4 KiB - 1 MiB
 LOCALALLOC_MAX_MB = 32768
@@ -83,6 +85,12 @@ _UUID_IN = re.compile(r'[0-9A-Fa-f]{8}-?[0-9A-Fa-f]{4}-?[0-9A-Fa-f]{4}-?[0-9A-Fa
 GENERATION_RE = re.compile(r'[0-9a-f]{64}')
 KIND_RE = re.compile(r'[a-z0-9_-]{1,40}')
 CLAIM_RE = re.compile(r'[a-z]{1,20}:[A-Za-z0-9._:-]{1,160}')
+# an iSCSI target the SAN unit logs in, iqn@portal as domain.conf carries it; the same
+# pattern the unit reads it with (packaging/ocfs2/ocfs2-san)
+TARGET_RE = re.compile(r'(?:iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(?::[A-Za-z0-9.:_-]{1,200})?'
+                       r'|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})'
+                       r'@(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}')
+PACKAGE_RE = re.compile(r'[a-z0-9][a-z0-9+.-]{0,63}')
 _DECIMAL = re.compile(r'[0-9]{1,10}')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 
@@ -310,6 +318,15 @@ def _hb_luns(value):
     return out
 
 
+def _names_list(value, rx, field, limit, what):
+    if not isinstance(value, (list, tuple)) or len(value) > limit:
+        raise Ocfs2StateError(f'{field} is a list of at most {limit} {what}', field)
+    out = [_match(v, rx, field, what) for v in value]
+    if len(set(out)) != len(out):
+        raise Ocfs2StateError(f'an entry of {field} is there twice', field)
+    return out
+
+
 def _check_domain(f):
     """The column values of a domain row from `f`, or Ocfs2StateError naming the field."""
     mode = f.get('heartbeat_mode', 'global')
@@ -318,8 +335,9 @@ def _check_domain(f):
     generation = f.get('generation', '')
     if generation != '':
         _match(generation, GENERATION_RE, 'generation', 'a sha256 in hex')
-    if not isinstance(f.get('aio_autofix', True), bool):
-        raise Ocfs2StateError('aio_autofix is true or false', 'aio_autofix')
+    for flag in ('aio_autofix', 'ha_maintenance'):
+        if not isinstance(f.get(flag, True), bool):
+            raise Ocfs2StateError(f'{flag} is true or false', flag)
     return {
         'name': _match(f.get('name'), NAME_RE, 'name', 'pp and 10 lowercase letters or digits'),
         'cluster_id': _text(f.get('cluster_id'), 'cluster_id', CLUSTER_ID_MAX, empty_ok=False),
@@ -329,6 +347,11 @@ def _check_domain(f):
         'hb_luns': _hb_luns(f.get('hb_luns')),
         'generation': generation,
         'aio_autofix': f.get('aio_autofix', True),
+        'ha_maintenance': f.get('ha_maintenance', True),
+        # older backups know neither: no targets (FC, or set again by the next job) and
+        # nothing held besides ocfs2-tools
+        'targets': _names_list(f.get('targets', []), TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets'),
+        'held': _names_list(f.get('held', []), PACKAGE_RE, 'held', HELD_MAX, 'package names'),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -431,7 +454,8 @@ def _check_job(f):
 # ---------------------------------------------------------------------------
 
 _DOMAIN_COLS = ('name', 'cluster_id', 'display_name', 'heartbeat_mode', 'threshold', 'hb_luns',
-                'generation', 'aio_autofix', 'created_by', 'created_at', 'updated_at')
+                'generation', 'aio_autofix', 'ha_maintenance', 'targets', 'held', 'created_by', 'created_at',
+                'updated_at')
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'created_by', 'created_at', 'updated_at')
@@ -441,8 +465,10 @@ _JOB_COLS = ('id', 'cluster_id', 'domain', 'kind', 'claim', 'state', 'holder', '
 
 def _domain_out(r, nodes, datastores):
     d = {k: r[k] for k in _DOMAIN_COLS}
-    d['hb_luns'] = json.loads(r['hb_luns'])
+    for k in ('hb_luns', 'targets', 'held'):
+        d[k] = json.loads(r[k])
     d['aio_autofix'] = bool(r['aio_autofix'])
+    d['ha_maintenance'] = bool(r['ha_maintenance'])
     d['nodes'] = nodes
     d['datastores'] = datastores
     return d
@@ -539,7 +565,8 @@ def _insert(conn, table, row):
 
 
 def _domain_row(d):
-    return dict(d, hb_luns=json.dumps(d['hb_luns'], separators=(',', ':')), aio_autofix=int(d['aio_autofix']))
+    packed = {k: json.dumps(d[k], separators=(',', ':')) for k in ('hb_luns', 'targets', 'held')}
+    return dict(d, aio_autofix=int(d['aio_autofix']), ha_maintenance=int(d['ha_maintenance']), **packed)
 
 
 def _lun_users(conn):
@@ -570,14 +597,18 @@ def _write(work):
 
 
 def insert_domain(cluster_id, name, *, threshold, hb_luns, display_name='', aio_autofix=True,
-                  generation='', created_by=''):
-    """A new domain without nodes or datastores. Refused when a heartbeat LUN is in use by
-    another domain, in either role."""
+                  ha_maintenance=True, targets=(), held=(), generation='', created_by='', nodes=None):
+    """A new domain, without datastores. Refused when a heartbeat LUN is in use by another
+    domain, in either role. nodes [{'node', 'number', 'ip'}] go in with it, in the same
+    transaction: a domain that came out of a job without its nodes would describe nothing."""
     now = _now()
     d = _check_domain({'name': name, 'cluster_id': cluster_id, 'display_name': display_name,
                        'threshold': threshold, 'hb_luns': hb_luns, 'generation': generation,
-                       'aio_autofix': aio_autofix, 'created_by': created_by,
+                       'aio_autofix': aio_autofix, 'ha_maintenance': ha_maintenance,
+                       'targets': list(targets), 'held': list(held), 'created_by': created_by,
                        'created_at': now, 'updated_at': now})
+    members = [_check_node(dict(n, added_at=now) if isinstance(n, dict) else {}) for n in (nodes or ())]
+    _check_members(d, members, [])
 
     def work(conn):
         users = _lun_users(conn)
@@ -585,8 +616,60 @@ def insert_domain(cluster_id, name, *, threshold, hb_luns, display_name='', aio_
             if lun['wwid'] in users:
                 raise Ocfs2StateError(f"LUN {lun['wwid']} belongs to domain {users[lun['wwid']]}", 'hb_luns')
         _insert(conn, 'ocfs2_domains', _domain_row(d))
+        for n in members:
+            _insert(conn, 'ocfs2_domain_nodes', dict(n, domain=d['name'], cluster_id=d['cluster_id']))
     _write(work)
     return d['name']
+
+
+_UPDATABLE = ('display_name', 'aio_autofix', 'ha_maintenance', 'targets', 'held', 'generation')
+
+
+def update_domain(name, cluster_id, **fields):
+    """Change what a job or an option may change of a domain: display_name, aio_autofix,
+    ha_maintenance, targets, held, generation. Everything is checked as a whole row before
+    the write. False when there is no such domain in that cluster."""
+    odd = sorted(set(fields) - set(_UPDATABLE))
+    if odd:
+        raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])
+    cur = get_domain(name, cluster_id)
+    if cur is None:
+        return False
+    row = {k: cur[k] for k in _DOMAIN_COLS}
+    row.update(fields, updated_at=_now())
+    d = _check_domain(row)
+    sets = {k: _domain_row(d)[k] for k in list(fields) + ['updated_at']}
+
+    def work(conn):
+        cols = ', '.join(f'{k} = ?' for k in sets)
+        cur_ = conn.execute(f'UPDATE ocfs2_domains SET {cols} WHERE name = ? AND cluster_id = ?',
+                            tuple(sets.values()) + (name, cluster_id))
+        return cur_.rowcount == 1
+    return _write(work)
+
+
+def delete_domain(name, cluster_id):
+    """A domain and its nodes go. Refused while it has a datastore: those are removed one by
+    one, each with its storage and its mount. False when there is no such domain."""
+    def work(conn):
+        r = conn.execute('SELECT 1 FROM ocfs2_domains WHERE name = ? AND cluster_id = ?',
+                         (name, cluster_id)).fetchone()
+        if r is None:
+            return False
+        if conn.execute('SELECT 1 FROM ocfs2_datastores WHERE domain = ?', (name,)).fetchone():
+            raise Ocfs2StateError(f'Domain {name} still has datastores', 'domain')
+        conn.execute('DELETE FROM ocfs2_domain_nodes WHERE domain = ?', (name,))
+        conn.execute('DELETE FROM ocfs2_domains WHERE name = ?', (name,))
+        return True
+    return _write(work)
+
+
+def delete_datastore(cluster_id, storeid):
+    """One datastore row goes; False when there is none."""
+    def work(conn):
+        return conn.execute('DELETE FROM ocfs2_datastores WHERE cluster_id = ? AND storeid = ?',
+                            (cluster_id, storeid)).rowcount == 1
+    return _write(work)
 
 
 def insert_domain_node(domain, node, number, ip):
@@ -683,6 +766,53 @@ def finish_job(job_id, state, error='', hidden=()):
                            (state, text, now, now, job_id))
         return cur.rowcount == 1
     return _write(work)
+
+
+def renew_lease(job_id, holder, lease_seconds, now=None):
+    """Push the lease of a running job out by `lease_seconds` from now. False when the job
+    is not running any more or another holder has it: whoever runs it must stop then."""
+    lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
+    now = time.time() if now is None else now
+
+    def work(conn):
+        cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = ?, updated_at = ? "
+                           "WHERE id = ? AND state = 'running' AND holder = ?",
+                           (int(now) + lease, _iso(now), job_id, holder))
+        return cur.rowcount == 1
+    return _write(work)
+
+
+INTERRUPTED = ('The job stopped without an end: PegaProx restarted, failed over or lost the job '
+               'while it ran. Nothing resumes it; read what the nodes hold now and make a new plan.')
+
+
+def interrupt_expired(now=None):
+    """Every running job whose lease ran out ends 'interrupted', which lets go of its claim.
+    Never resumed: what it did on the nodes is read again by the next plan. Returns the ids."""
+    now = time.time() if now is None else now
+    stamp = _iso(now)
+
+    def work(conn):
+        gone = []
+        for r in conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
+                              (int(now),)).fetchall():
+            steps = json.loads(r['steps'])
+            if len(steps) < LOG_MAX:
+                steps.append({'at': stamp, 'step': 'interrupted', 'state': 'failed', 'message': INTERRUPTED[:MESSAGE_MAX]})
+            conn.execute("UPDATE ocfs2_jobs SET state = 'interrupted', error = ?, holder = '', lease_until = 0, "
+                         "steps = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                         (INTERRUPTED[:MESSAGE_MAX], json.dumps(steps, separators=(',', ':')), stamp, stamp,
+                          r['id']))
+            gone.append(r['id'])
+        return gone
+    return _write(work)
+
+
+def running_jobs(cluster_id):
+    """The running jobs of a cluster, oldest first."""
+    rows = get_db().conn.execute("SELECT * FROM ocfs2_jobs WHERE cluster_id = ? AND state = 'running' "
+                                 "ORDER BY created_at, rowid", (cluster_id,)).fetchall()
+    return [_job_out(r) for r in rows]
 
 
 def prune_jobs(now=None, keep_days=JOB_KEEP_DAYS):

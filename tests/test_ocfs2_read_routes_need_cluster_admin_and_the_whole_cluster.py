@@ -122,7 +122,9 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     assert d['state'] == 'critical' and {i['code'] for i in d['items']} == \
         {'kmsg_direct_io_failed', 'paths_degraded', 'disk_io_uring'}
     assert d['unknown'] == [{'node': 'node2', 'what': 'mount of ocfsdata'}]
-    assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata']}]
+    # the size from the database row until a look read it with df
+    assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata'], 'mounted_on': None,
+                                'size_bytes': 100 * N.GIB, 'used_bytes': None, 'snapshot_mode': 'internal'}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 
@@ -456,14 +458,19 @@ def test_the_lun_list_of_a_preflight_is_checked(world, wwids):
 
 # --- the HA layer -------------------------------------------------------------------------------
 
+READ_RULES = {'/api/clusters/<cluster_id>/ocfs2/status', '/api/clusters/<cluster_id>/ocfs2/discover',
+              '/api/clusters/<cluster_id>/ocfs2/luns', '/api/clusters/<cluster_id>/ocfs2/luns/<wwid>/check',
+              '/api/clusters/<cluster_id>/ocfs2/preflight'}
+
+
 def test_the_status_is_the_actives_and_the_reads_go_there(world):
-    rules = {r.rule for r in world.api.app.url_map.iter_rules() if '/ocfs2/' in r.rule}
-    assert rules == {'/api/clusters/<cluster_id>/ocfs2/status', '/api/clusters/<cluster_id>/ocfs2/discover',
-                     '/api/clusters/<cluster_id>/ocfs2/luns', '/api/clusters/<cluster_id>/ocfs2/luns/<wwid>/check',
-                     '/api/clusters/<cluster_id>/ocfs2/preflight'}
+    # these five; every OCFS2 route with its methods is held in the tests of the changes
+    # (test_ocfs2_write_routes_check_the_caller_the_switch_and_the_plan.py)
+    rules = {r.rule for r in world.api.app.url_map.iter_rules() if r.rule in READ_RULES}
+    assert rules == READ_RULES
     assert '/api/clusters/<cluster_id>/ocfs2/status' in ha.LEADER_ONLY_READS
     assert rules <= ha.FORWARDED_READS
-    served = {r.rule: r.endpoint for r in world.api.app.url_map.iter_rules() if '/ocfs2/' in r.rule}
+    served = {r.rule: r.endpoint for r in world.api.app.url_map.iter_rules() if r.rule in READ_RULES}
     assert served == {
         '/api/clusters/<cluster_id>/ocfs2/status': 'ocfs2.ocfs2_status',
         '/api/clusters/<cluster_id>/ocfs2/discover': 'ocfs2.ocfs2_discover',
@@ -474,5 +481,5 @@ def test_the_status_is_the_actives_and_the_reads_go_there(world):
     from pegaprox.utils.auth import PORTAL_ONLY_ENDPOINTS
     assert not {e for e in PORTAL_ONLY_ENDPOINTS if 'ocfs2' in str(e)}
     for r in world.api.app.url_map.iter_rules():
-        if '/ocfs2/' in r.rule:
+        if r.rule in READ_RULES:
             assert r.methods - {'HEAD', 'OPTIONS'} == {'GET'}, r.rule

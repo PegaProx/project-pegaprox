@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OCFS2 shared datastores: the reads (core/ocfs2_*.py, background/ocfs2_health.py) - MK Nov 2026
+"""OCFS2 shared datastores: the routes (core/ocfs2_*.py, background/ocfs2_*.py) - MK Nov 2026
 
   GET .../ocfs2/status              what the background looks found, from the cache only
   GET .../ocfs2/discover            OCFS2 domains on the nodes that PegaProx does not manage
@@ -8,31 +8,48 @@
   GET .../ocfs2/luns/<wwid>/check   the deep check of one LUN: its first and last 16 MiB,
                                     256 samples, SCSI-3 registrations, signatures
   GET .../ocfs2/preflight           whether some nodes can form a domain
+  GET .../ocfs2/plan?op=...         what a change would do, with the digest to agree to
+  GET .../ocfs2/jobs[/<job>]        the jobs of the cluster and their step logs
+
+and the changes, each a job (core/ocfs2_flows.py) that starts only when the plan read again
+under its claim has the digest the admin agreed to:
+
+  POST/DELETE .../ocfs2/domain                  prepare or tear down the domain (Admin)
+  POST .../ocfs2/datastores, .../import         a datastore from an empty LUN, or one there is
+  DELETE .../ocfs2/datastores/<storeid>         remove one (the LUN keeps its filesystem)
+  POST .../ocfs2/datastores/<storeid>/mount     mount it where it is missing
+  POST .../ocfs2/scripts                        the shipped node scripts on every node (Admin)
+  PUT .../ocfs2/domain/options                  aio auto-fix and HA maintenance of the domain
+  POST .../ocfs2/aio-fix                        aio=native on the listed guests, as a job
 
 The status is storage.view on the whole cluster (require_unconfined: a pool or guest grant
 covers no SAN). WWIDs, UUIDs, paths, errors and kernel lines are for a caller with
 cluster.admin; anybody else gets the codes, nodes, storages and fixed texts
 (ocfs2_health.public_view).
 
-The other four log in to the nodes when they are called, one probe per node that only
-reads, and never from a poll: cluster.admin and the whole cluster (require_unconfined), one
-of them per cluster at a time. They are the active's: a standby that forwards hands them on
-(ha.FORWARDED_READS), any other standby refuses them, and so it does the status, which is
-the active's cache (ha.LEADER_ONLY_READS).
-
-Nothing here writes to a node or the database, whatever the switches say.
+Everything else is cluster.admin (the domain and the node scripts: the Admin role, as the
+QDevice setup) on the whole cluster. The reads that log in to the nodes do so one probe per
+node that only reads, never from a poll, one of them per cluster at a time. All of it is
+the active's: a standby that forwards hands the reads on (ha.FORWARDED_READS; the status,
+the plans and the jobs are ha.LEADER_ONLY_READS), any other standby refuses them, and every
+write refuses on a standby. A write refuses too while ocfs2_enabled is off; the ones that
+format, remove or take over a datastore or the domain want the caller's password.
 """
 
 import logging
+import re
 import threading
 
 from flask import Blueprint, jsonify, request
 
 from pegaprox.globals import cluster_managers
-from pegaprox.core import ocfs2_eval, ocfs2_probe, ocfs2_state
-from pegaprox.background import ocfs2_health
-from pegaprox.utils.auth import require_auth, build_authz_user
+from pegaprox.core import ocfs2_eval, ocfs2_flows, ocfs2_jobs, ocfs2_probe, ocfs2_state
+from pegaprox.background import ocfs2_aio, ocfs2_health
+from pegaprox.models.permissions import ROLE_ADMIN
+from pegaprox.utils.audit import get_client_ip, log_audit
+from pegaprox.utils.auth import require_auth, build_authz_user, load_users, verify_password
 from pegaprox.utils.rbac import has_permission, user_can_access_vm
+from pegaprox.utils.ssh import check_auth_action_rate_limit
 from pegaprox.api.helpers import (check_cluster_access, require_unconfined, caller_is_scoped,
                                   get_connected_manager)
 from pegaprox.api import plan_consent
@@ -43,8 +60,10 @@ bp = Blueprint('ocfs2', __name__)
 
 NODES_MAX = 32          # nodes one read asks; a domain has at most 8
 WWIDS_MAX = 16
-OTHER_CLUSTERS_BUDGET = 30
 BUSY_ERROR = 'Another OCFS2 read of this cluster is running; try again once it is done'
+AIO_BLOCKED = 'PegaProx could not change this drive; an administrator of the cluster sees why'
+_CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+_BOOL = {'0': False, '1': True}
 
 # the node logins of these routes; the tests set it
 _opener = None
@@ -174,10 +193,6 @@ def _busy_answer():
     return jsonify({'error': BUSY_ERROR, 'code': 'OCFS2_READ_BUSY'}), 409
 
 
-def _storage_text(entry):
-    return ' '.join(str(v) for k, v in entry.items() if k != 'digest').lower()
-
-
 def _reach(user):
     """reaches(cluster id): whether the caller sees that whole cluster, asked once per id."""
     seen = {}
@@ -192,53 +207,8 @@ def _reach(user):
     return reaches
 
 
-def _foreign(cluster_id, wwids, reaches):
-    """({wwid: where else it is used}, [clusters whose storages could not be read], how many
-    more of those the caller does not reach): the LUNs of every OCFS2 domain in the
-    database, and the storage.cfg of every other Proxmox VE cluster of this PegaProx. A LUN
-    in use elsewhere is refused whoever asks, but another cluster, its storages and domains
-    are named only to a caller who reaches it. Raises when the database cannot be read."""
-    out = {}
-    elsewhere = 'another cluster PegaProx manages'
-    for w, u in ocfs2_state.wwids_in_use().items():
-        role = 'heartbeat LUN' if u.get('role') == 'heartbeat' else f"datastore {u.get('storeid')}"
-        if u.get('cluster_id') == cluster_id:
-            out[w] = f"{role} of the OCFS2 domain {u.get('domain')}"
-        elif reaches(u.get('cluster_id')):
-            out[w] = f"{role} of the OCFS2 domain {u.get('domain')} of another cluster"
-        else:
-            out[w] = f'a LUN of an OCFS2 domain of {elsewhere}'
-    others = {cid: m for cid, m in list(cluster_managers.items())
-              if cid != cluster_id and getattr(m, 'cluster_type', 'proxmox') == 'proxmox'}
-    if not others:
-        return out, [], 0
-    from pegaprox.utils.concurrent import run_per_node
-
-    def read(cid):
-        m = others[cid]
-        return ocfs2_health.pve_list(m, '/storage') if getattr(m, 'is_connected', False) else None
-    got = run_per_node({cid: read for cid in others}, max_concurrent=8, timeout=OTHER_CLUSTERS_BUDGET, whole=True)
-    unread, hidden = [], 0
-    for cid in sorted(others):
-        listed = got.get(cid)
-        named = reaches(cid)
-        name = getattr(getattr(others[cid], 'config', None), 'name', None)
-        name = name if isinstance(name, str) and name else cid
-        if not isinstance(listed, list):
-            if named:
-                unread.append(name)
-            else:
-                hidden += 1
-            continue
-        for e in listed:
-            if not isinstance(e, dict):
-                continue
-            text = _storage_text(e)
-            for w in wwids:
-                if w.lower() in text and w not in out:
-                    out[w] = (f"named in the storage {e.get('storage')} of the cluster {name}" if named
-                              else f'named in the storage configuration of {elsewhere}')
-    return out, unread, hidden
+# the LUN list and the plans share it (core/ocfs2_flows.py)
+_foreign = ocfs2_flows.foreign_luns
 
 
 # ---------------------------------------------------------------------------
@@ -273,16 +243,56 @@ def ocfs2_status(cluster_id):
     full = has_permission(user, 'cluster.admin')
     body = {'cluster_id': cluster_id, 'full': full, 'switches': ocfs2_state.switches(),
             'interval_s': st['interval_s']}
+
+    def vmid_ok(vmid):
+        try:
+            return user_can_access_vm(user, cluster_id, int(vmid))
+        except Exception:
+            return False
     if full:
         body.update(domains=st['domains'], cycle=st['cycle'], discovered_at=st['discovered_at'])
     else:
-        def vmid_ok(vmid):
-            try:
-                return user_can_access_vm(user, cluster_id, int(vmid))
-            except Exception:
-                return False
         body['domains'] = [ocfs2_health.public_view(v, vmid_ok) for v in st['domains']]
+    try:
+        body['job_id'] = _status_more(cluster_id, body['domains'], None if full else vmid_ok)
+    except Exception as e:
+        log.warning(f"[OCFS2] status of {cluster_id}: {e}")
+        return jsonify({'error': 'The OCFS2 domains could not be read'}), 500
     return jsonify(body)
+
+
+def _status_more(cluster_id, views, vmid_ok):
+    """What the status adds per domain from the database and this process: its options,
+    the snapshot mode of each datastore, the aio state, the node scripts and the running
+    job. Returns the id of a job that runs on the cluster before it has a domain."""
+    rows = {d['name']: d for d in ocfs2_state.list_domains(cluster_id)}
+    ship = ocfs2_health.shipped()
+    running = {r['claim']: r['id'] for r in ocfs2_state.running_jobs(cluster_id)}
+    for v in views:
+        d = rows.get(v['domain'])
+        v['managed'] = d is not None
+        v['options'] = {'aio_autofix': d['aio_autofix'], 'ha_maintenance': d['ha_maintenance']} if d else None
+        kept = {s['storeid']: s for s in d['datastores']} if d else {}
+        for ds in v.get('datastores') or []:
+            row = kept.get(ds.get('storeid')) or {}
+            ds['snapshot_mode'] = row.get('snapshot_mode')
+            ds.setdefault('mounted_on', None)
+            ds.setdefault('used_bytes', None)
+            if ds.get('size_bytes') is None:
+                ds['size_bytes'] = row.get('size_bytes')
+        a = ocfs2_aio.status(cluster_id, v['domain'], vmid_ok=vmid_ok)
+        if vmid_ok is not None:
+            # without cluster.admin: which drive and that it is held back, not Proxmox VE's
+            # words for it, and not who ran a fix
+            for g in a['pending']:
+                g['blocked'] = [{'drive': b['drive'], 'why': AIO_BLOCKED} for b in g['blocked']]
+            a['fixed_recently'] = [{k: r[k] for k in r if k != 'by'} for r in a['fixed_recently']]
+        v['aio'] = {'autofix': a['autofix'], 'pending': a['pending'], 'fixed_recently': a['fixed_recently']}
+        have = v.get('scripts') or {}
+        v['scripts'] = {'shipped': ship[0] if ship else None,
+                        'nodes': {n: have.get(n) for n in sorted(set(v.get('nodes') or {}) | set(have))}}
+        v['job_id'] = running.get(ocfs2_jobs.claim_of(cluster_id, v['domain'])) if d else None
+    return running.get(ocfs2_jobs.claim_of(cluster_id))
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/discover', methods=['GET'])
@@ -420,3 +430,456 @@ def ocfs2_preflight(cluster_id):
         return jsonify({'error': 'The preflight could not be completed'}), 500
     res['nodes'] = _node_view(probes)
     return jsonify(res)
+
+
+# ---------------------------------------------------------------------------
+# plans, changes and jobs
+# ---------------------------------------------------------------------------
+
+def _user():
+    return request.session.get('user', 'unknown')
+
+
+def _cluster(cluster_id, write=False):
+    """(manager, None) for a plan or a change, else (None, the answer): the whole cluster,
+    for a change ocfs2_enabled on, the active instance, a connected Proxmox VE cluster."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return None, err
+    cerr = require_unconfined(cluster_id)
+    if cerr:
+        return None, cerr
+    if write and not ocfs2_state.datastores_enabled():
+        return None, (jsonify({'error': ocfs2_jobs.SWITCHED_OFF, 'code': 'switched_off'}), 403)
+    refusal = plan_consent.standby_refusal(ocfs2_jobs.STANDBY)
+    if refusal:
+        return None, refusal
+    mgr, err = get_connected_manager(cluster_id)
+    if err:
+        return None, err
+    if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+        return None, _bad('OCFS2 datastores are for Proxmox VE clusters')
+    return mgr, None
+
+
+def _writable(cluster_id):
+    return _cluster(cluster_id, write=True)
+
+
+def _refused(e):
+    body = {'error': e.message}
+    if e.code:
+        body['code'] = e.code
+    return jsonify(body), e.status
+
+
+def _body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
+
+
+def _password(data, action):
+    """None when data['password'] is the caller's own, else the answer: as the custom
+    scripts ask for it before they run on the nodes."""
+    password = data.get('password')
+    if not isinstance(password, str) or not password:
+        return jsonify({'error': 'Confirm this with your password'}), 401
+    usr = _user()
+    ip = get_client_ip()
+    # a wrong password is 401 and a right one goes on to the plan: without a budget a stolen
+    # session could try passwords here as fast as it likes. Per account and per address,
+    # the budget of the password check before other sensitive changes
+    if not check_auth_action_rate_limit(f'ocfs2_password:{usr}', max_attempts=5, window=300) or \
+            not check_auth_action_rate_limit(f'ocfs2_password_ip:{ip}', max_attempts=5, window=300):
+        log_audit(usr, 'ocfs2.password_denied', f'Too many password attempts, {action} refused', ip_address=ip)
+        return jsonify({'error': 'Too many password attempts. Try again in 5 minutes.'}), 429
+    rec = load_users().get(usr) or {}
+    salt, digest = rec.get('password_salt', ''), rec.get('password_hash', '')
+    if not salt or not digest or not verify_password(password, salt, digest):
+        log_audit(usr, 'ocfs2.password_denied', f'Wrong password for {action}', ip_address=ip)
+        return jsonify({'error': 'Invalid password'}), 401
+    return None
+
+
+def _flag(raw, default):
+    """A 0/1 of the query string; None for anything else."""
+    if raw is None:
+        return default
+    return _BOOL.get(raw)
+
+
+def _text(raw, limit):
+    if not isinstance(raw, str) or len(raw) > limit or _CONTROL.search(raw):
+        return None
+    return raw.strip()
+
+
+def _one(raw, rx):
+    return raw if isinstance(raw, str) and rx.fullmatch(raw) else None
+
+
+def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint):
+    """(params, error) of a domain plan, the same from the query and from the body."""
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= NODES_MAX or \
+            not all(isinstance(n, str) and ocfs2_state.NODE_RE.fullmatch(n) for n in nodes) or \
+            len(set(nodes)) != len(nodes):
+        return None, 'nodes: the node names, each once'
+    if not isinstance(hb, list) or not 1 <= len(hb) <= ocfs2_state.HB_LUNS_MAX or \
+            not all(isinstance(w, str) and ocfs2_state.WWID_RE.fullmatch(w) for w in hb) or len(set(hb)) != len(hb):
+        return None, 'hb: the WWIDs of the heartbeat LUNs, each once'
+    # no comma: the plan's query string lists the labels comma separated, the POST would
+    # read one label where the plan read two
+    if not isinstance(arrays, list) or len(arrays) != len(hb) or \
+            any(_text(a, ocfs2_flows.LABEL_MAX) in (None, '') or ',' in a for a in arrays):
+        return None, 'arrays: one array or controller label for each heartbeat LUN, up to 64 characters, no comma'
+    name = _text(name if name is not None else '', ocfs2_flows.NAME_MAX)
+    if name is None:
+        return None, 'name: up to 64 characters'
+    for key, v in (('packages', packages), ('aio_autofix', aio), ('ha_maintenance', ha_maint)):
+        if not isinstance(v, bool):
+            return None, f'{key}: true or false'
+    return {'nodes': sorted(nodes), 'hb': list(hb), 'arrays': [_text(a, ocfs2_flows.LABEL_MAX) for a in arrays],
+            'name': name, 'packages': packages, 'aio_autofix': aio, 'ha_maintenance': ha_maint}, None
+
+
+def _store_params(wwid, storeid, slots, mode, with_slots=True):
+    if _one(wwid, ocfs2_state.WWID_RE) is None:
+        return None, 'wwid: not a WWID'
+    if _one(storeid, ocfs2_state.STOREID_RE) is None:
+        return None, 'storeid: a storage id, a letter first, letters, digits, . _ - after it'
+    if mode not in ocfs2_state.SNAPSHOT_MODES:
+        return None, "snapshot_mode: 'internal' or 'volume-chain'"
+    out = {'wwid': wwid, 'storeid': storeid, 'snapshot_mode': mode}
+    if with_slots:
+        if type(slots) is not int or not 0 <= slots <= ocfs2_state.SLOTS_MAX:
+            return None, f'slots: a whole number up to {ocfs2_state.SLOTS_MAX}'
+        out['slots'] = slots
+    return out, None
+
+
+def _query_params(op):
+    """(params, error) of GET /plan."""
+    a = request.args
+    if op == 'domain-create':
+        lists = {}
+        for key, rx, limit in (('nodes', ocfs2_state.NODE_RE, NODES_MAX), ('hb', ocfs2_state.WWID_RE, 32)):
+            got, why = _names(a.get(key), key, rx, limit, 128)
+            if why or got is None:
+                return None, why or f'{key}: none given'
+            lists[key] = got
+        raw = a.get('arrays')
+        arrays = raw.split(',') if isinstance(raw, str) and len(raw) <= 32 * 65 else None
+        return _create_params(lists['nodes'], lists['hb'], arrays, a.get('name', ''),
+                              _flag(a.get('packages'), False), _flag(a.get('aio_autofix'), True),
+                              _flag(a.get('ha_maintenance'), True))
+    if op in ('datastore-create', 'datastore-import'):
+        raw = a.get('slots', '0')
+        slots = int(raw) if isinstance(raw, str) and raw.isdigit() and len(raw) <= 3 else None
+        return _store_params(a.get('wwid'), a.get('storeid'), slots, a.get('snapshot_mode', 'internal'),
+                             with_slots=op == 'datastore-create')
+    if op in ('datastore-delete', 'datastore-mount'):
+        sid = _one(a.get('storeid'), ocfs2_state.STOREID_RE)
+        return ({'storeid': sid}, None) if sid else (None, 'storeid: a storage id')
+    return {}, None
+
+
+def _typed(data, hb):
+    """Whether data['typed'] is the last characters of every LUN that gets formatted."""
+    want = [w[-ocfs2_flows.TYPE_LAST:] for w in hb]
+    got = data.get('typed')
+    return isinstance(got, list) and got == want
+
+
+def _start(cluster_id, mgr, op, params, data):
+    try:
+        view = ocfs2_flows.start(op, cluster_id, mgr, params, data.get('digest'), _user(), get_client_ip(),
+                                 _reach(_caller()))
+    except ocfs2_jobs.Refused as e:
+        return _refused(e)
+    except Exception as e:
+        log.warning(f"[OCFS2] {op} on {cluster_id} did not start: {type(e).__name__}: {e}")
+        return jsonify({'error': 'The job could not be started'}), 500
+    return jsonify({'success': True, 'job_id': view['id'], 'job': view}), 202
+
+
+def _digest_given(data):
+    if plan_consent.digest_of(data.get('digest')) is None:
+        return jsonify({'error': 'digest: the digest of the plan you agreed to', 'code': 'consent_required'}), 400
+    return None
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/plan', methods=['GET'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_plan(cluster_id):
+    """What an OCFS2 change (?op=) would do, with the digest its POST agrees to; reads only"""
+    op = request.args.get('op')
+    if op not in ocfs2_flows.OPS:
+        return _bad(f"op: one of {', '.join(ocfs2_flows.OPS)}")
+    params, why = _query_params(op)
+    if why:
+        return _bad(why)
+    mgr, err = _cluster(cluster_id)
+    if err:
+        return err
+    try:
+        with _OneAtATime(cluster_id):
+            plan = ocfs2_flows.make_plan(op, cluster_id, mgr, params, _reach(_caller()))
+    except _Busy:
+        return _busy_answer()
+    except ocfs2_flows.PlanError as e:
+        return jsonify({'error': e.message}), e.status
+    except Exception as e:
+        log.warning(f"[OCFS2] plan {op} of {cluster_id}: {type(e).__name__}: {e}")
+        return jsonify({'error': 'The plan could not be made'}), 500
+    return jsonify(plan.public())
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/domain', methods=['POST'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_domain_create(cluster_id):
+    """Prepare the OCFS2 domain of the plan agreed to: firewall, packages, node files, heartbeat LUNs, o2cb"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    hb = data.get('hb')
+    if not isinstance(hb, list) or not all(isinstance(h, dict) and set(h) <= {'wwid', 'array'} for h in hb):
+        return _bad('hb: a list of {"wwid", "array"}')
+    params, why = _create_params(data.get('nodes'), [h.get('wwid') for h in hb], [h.get('array') for h in hb],
+                                 data.get('name', ''), data.get('packages', False), data.get('aio_autofix', True),
+                                 data.get('ha_maintenance', True))
+    if why:
+        return _bad(why)
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data)
+    if bad:
+        return bad
+    if not _typed(data, params['hb']):
+        return _bad('typed: the last 8 characters of every heartbeat LUN, in the order of the plan')
+    bad = _password(data, 'preparing an OCFS2 domain')
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'domain-create', params, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/domain', methods=['DELETE'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_domain_delete(cluster_id):
+    """Tear the OCFS2 domain down; refused while it has a datastore or anything OCFS2 is mounted"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, 'removing the OCFS2 domain')
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'domain-delete', {}, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/datastores', methods=['POST'])
+@require_auth(perms=['cluster.admin', 'storage.create'])
+def ocfs2_datastore_create(cluster_id):
+    """Format an empty LUN as a datastore of the domain and create its Proxmox VE storage"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    params, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
+                                data.get('snapshot_mode', 'internal'))
+    if why:
+        return _bad(why)
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data)
+    if bad:
+        return bad
+    if not _typed(data, [params['wwid']]):
+        return _bad('typed: the last 8 characters of the WWID of the LUN')
+    bad = _password(data, f"formatting {params['wwid']}")
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'datastore-create', params, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/import', methods=['POST'])
+@require_auth(perms=['cluster.admin', 'storage.create'])
+def ocfs2_datastore_import(cluster_id):
+    """Take over an OCFS2 of this domain on a LUN as a datastore; nothing is formatted"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    params, why = _store_params(data.get('wwid'), data.get('storeid'), None, data.get('snapshot_mode', 'internal'),
+                                with_slots=False)
+    if why:
+        return _bad(why)
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, f"taking over {params['wwid']}")
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'datastore-import', params, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>', methods=['DELETE'])
+@require_auth(perms=['cluster.admin', 'storage.delete'])
+def ocfs2_datastore_delete(cluster_id, storeid):
+    """Remove a datastore: its storage, its mount on every node, its files; the LUN keeps its filesystem"""
+    if _one(storeid, ocfs2_state.STOREID_RE) is None:
+        return _bad('This is not a storage id')
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, f'removing the datastore {storeid}')
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'datastore-delete', {'storeid': storeid}, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/mount', methods=['POST'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_datastore_mount(cluster_id, storeid):
+    """Mount a datastore on the nodes where it is missing; never formats, never writes the filesystem"""
+    if _one(storeid, ocfs2_state.STOREID_RE) is None:
+        return _bad('This is not a storage id')
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data)
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'datastore-mount', {'storeid': storeid}, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/scripts', methods=['POST'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_scripts_update(cluster_id):
+    """Write the node scripts this PegaProx ships to every reachable node of the domain, without a remount"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data)
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'scripts-update', {}, data)
+
+
+def _domain_view(d):
+    return {'name': d['name'], 'display_name': d['display_name'], 'cluster_id': d['cluster_id'],
+            'threshold': d['threshold'], 'managed': True,
+            'options': {'aio_autofix': d['aio_autofix'], 'ha_maintenance': d['ha_maintenance']},
+            'nodes': [{'node': n['node'], 'number': n['number']} for n in d['nodes']],
+            'datastores': [{'storeid': s['storeid'], 'snapshot_mode': s['snapshot_mode'],
+                            'size_bytes': s['size_bytes']} for s in d['datastores']]}
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/domain/options', methods=['PUT'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_domain_options(cluster_id):
+    """The options of the domain: aio auto-fix (database), HA maintenance on a missing mount (domain.conf, a job)"""
+    data = _body()
+    if data is None or not data or not set(data) <= {'aio_autofix', 'ha_maintenance'} or \
+            not all(isinstance(v, bool) for v in data.values()):
+        return _bad('aio_autofix and ha_maintenance: true or false, at least one of them')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    try:
+        found = ocfs2_state.list_domains(cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] domains of {cluster_id}: {e}")
+        return jsonify({'error': 'The OCFS2 domains could not be read'}), 500
+    if not found:
+        return jsonify({'error': 'PegaProx manages no OCFS2 domain in this cluster'}), 404
+    if len(found) > 1:
+        return jsonify({'error': 'This cluster has more than one OCFS2 domain in the database'}), 409
+    d = found[0]
+    label = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+    view = None
+    # the job first: when it is refused, the aio switch stays as it was too
+    if 'ha_maintenance' in data and data['ha_maintenance'] != d['ha_maintenance']:
+        try:
+            view = ocfs2_flows.start_options(cluster_id, d, data['ha_maintenance'], _user(), get_client_ip())
+        except ocfs2_jobs.Refused as e:
+            return _refused(e)
+    if 'aio_autofix' in data and data['aio_autofix'] != d['aio_autofix']:
+        ocfs2_state.update_domain(d['name'], cluster_id, aio_autofix=data['aio_autofix'])
+        log_audit(_user(), 'ocfs2.domain.options',
+                  f"OCFS2 domain {d['name']}: aio auto-fix {'on' if data['aio_autofix'] else 'off'}",
+                  ip_address=get_client_ip(), cluster=label, cluster_id=cluster_id)
+        d = ocfs2_state.get_domain(d['name'], cluster_id) or d
+    if view:
+        return jsonify({'success': True, 'job_id': view['id'], 'job': view, 'domain': _domain_view(d)}), 202
+    return jsonify({'success': True, 'domain': _domain_view(d)})
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/aio-fix', methods=['POST'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_aio_fix(cluster_id):
+    """aio=native (threads for a cache that is not direct) on the guests and drives the status lists, as a job"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    guests = data.get('guests')
+    try:
+        row = ocfs2_aio.start_fix(cluster_id, guests or None, _user(), get_client_ip())
+    except ocfs2_aio.FixRefused as e:
+        return _refused(e)
+    view = ocfs2_jobs.view(row)
+    return jsonify({'success': True, 'job_id': view['id'], 'job': view}), 202
+
+
+def _jobs_gate(cluster_id):
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    cerr = require_unconfined(cluster_id)
+    if cerr:
+        return cerr
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
+    return plan_consent.standby_refusal('This is a standby instance: the OCFS2 jobs run on the active one')
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/jobs', methods=['GET'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_jobs_list(cluster_id):
+    """The OCFS2 jobs of the cluster, newest first, at most 50"""
+    err = _jobs_gate(cluster_id)
+    if err:
+        return err
+    ocfs2_jobs.sweep()
+    try:
+        return jsonify({'jobs': ocfs2_jobs.jobs(cluster_id)})
+    except Exception as e:
+        log.warning(f"[OCFS2] jobs of {cluster_id}: {e}")
+        return jsonify({'error': 'The OCFS2 jobs could not be read'}), 500
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>', methods=['GET'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_job_get(cluster_id, job_id):
+    """One OCFS2 job with its step log"""
+    err = _jobs_gate(cluster_id)
+    if err:
+        return err
+    ocfs2_jobs.sweep()
+    view = ocfs2_jobs.job(cluster_id, job_id)
+    if view is None:
+        return jsonify({'error': 'Job not found'}), 404
+    return jsonify(view)

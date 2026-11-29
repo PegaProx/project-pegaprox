@@ -130,6 +130,7 @@ TITLES = {
     'localalloc_throttled': 'a local alloc window is throttled',
     'localalloc_window_moves': 'a local alloc window keeps moving',
     'trim_not_scheduled': 'freed space is not returned to the array',
+    'scripts_outdated': 'a node runs other node scripts than this PegaProx ships',
 }
 # only shown, never alerted on
 INFO_TITLES = {
@@ -173,8 +174,11 @@ def public_view(view, vmid_ok=None):
         'items': [public_item(i, vmid_ok) for i in view.get('items') or []],
         'unknown': [{'node': u.get('node'), 'what': u.get('what')} for u in view.get('unknown') or []],
         'nodes': {n: {'readable': bool(v.get('readable'))} for n, v in (view.get('nodes') or {}).items()},
-        'datastores': [{'storeid': d.get('storeid'), 'storages': list(d.get('storages') or [])}
+        'datastores': [{'storeid': d.get('storeid'), 'storages': list(d.get('storages') or []),
+                        'mounted_on': d.get('mounted_on'), 'size_bytes': d.get('size_bytes'),
+                        'used_bytes': d.get('used_bytes')}
                        for d in view.get('datastores') or []],
+        'scripts': dict(view.get('scripts') or {}),
     }
 
 
@@ -567,16 +571,91 @@ def _refresh_discovered(t, probes, storages, cluster_nodes):
 # one look at one domain
 # ---------------------------------------------------------------------------
 
-def _entry(t, state, items, unknown, nodes, started, deadline, moves=None):
+def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, storages_on=None, mounts=None,
+           scripts=None):
     ds = []
+    storages_on = dict(storages_on or {})
     for d in t['domain'].get('datastores') or []:
-        ds.append({'storeid': d.get('storeid'), 'wwid': d.get('wwid'), 'uuid': d.get('uuid'),
-                   'mountpoint': d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}",
-                   'storages': list(d.get('storages') or [])})
+        mp = d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}"
+        m = (mounts or {}).get(d.get('storeid')) or {}
+        ds.append({'storeid': d.get('storeid'), 'wwid': d.get('wwid'), 'uuid': d.get('uuid'), 'mountpoint': mp,
+                   'storages': list(d.get('storages') or sorted(s for s, at in storages_on.items() if at == mp)),
+                   'mounted_on': m.get('mounted_on'), 'size_bytes': m.get('size_bytes'),
+                   'used_bytes': m.get('used_bytes')})
     return {'cluster_id': t['cluster_id'], 'domain': t['name'], 'managed': t['managed'],
             'display_name': t.get('display_name') or '', 'state': state, 'items': items, 'unknown': unknown,
             'nodes': nodes, 'datastores': ds, 'checked_at': _now(),
-            'duration_s': round(_mono() - started, 2), 'deadline_s': deadline, 'lawinmoves': moves or {}}
+            'duration_s': round(_mono() - started, 2), 'deadline_s': deadline, 'lawinmoves': moves or {},
+            'storages_on': storages_on, 'scripts': dict(scripts or {})}
+
+
+_shipped_lock = threading.Lock()
+_shipped_cache = []
+
+
+def shipped():
+    """(version, sha256) of the node scripts this PegaProx ships, None when they cannot be
+    read; read once per process, an update restarts it."""
+    with _shipped_lock:
+        if not _shipped_cache:
+            try:
+                from pegaprox.core import ocfs2_files
+                b = ocfs2_files.bundle()
+                _shipped_cache.append((b['version'], b['sha256']))
+            except Exception as e:
+                log.warning(f"[OCFS2] the shipped node scripts cannot be read: {e}")
+                return None
+        return _shipped_cache[0]
+
+
+def _stamps(probes):
+    """{node: (version, sha256)} of the node scripts each readable node says it has; None
+    where nothing is installed, left out where the node could not be read."""
+    out = {}
+    for n, p in probes.items():
+        pp = p.get('pp_conf') or {}
+        if not p.get('readable') or pp.get('state') != 'ok':
+            continue
+        f = (pp.get('files') or {}).get('bundle.conf') or {}
+        v = f.get('VERSION')
+        out[n] = (int(v), f.get('SHA256')) if isinstance(v, str) and v.isdigit() and len(v) <= 6 else None
+    return out
+
+
+def _mounts(t, probes):
+    """{storeid: {'mounted_on', 'size_bytes', 'used_bytes'}}: the nodes that read it mounted
+    (None when no node could be read), and its size from the first df that answered."""
+    out = {}
+    for d in t['domain'].get('datastores') or []:
+        mp = d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}"
+        on, size, used, read = [], None, None, False
+        for n, p in sorted(probes.items()):
+            mt = p.get('mounts') or {}
+            if not p.get('readable') or mt.get('state') != 'ok':
+                continue
+            read = True
+            m = next((x for x in mt['mounts'] if x['target'] == mp), None)
+            if m is None:
+                continue
+            on.append(n)
+            if size is None and m.get('check') == 'ok' and m.get('size_bytes'):
+                size, used = m['size_bytes'], m['used_bytes']
+        out[d.get('storeid')] = {'mounted_on': on if read else None, 'size_bytes': size, 'used_bytes': used}
+    return out
+
+
+def _script_items(t, stamps):
+    ship = shipped() if t['managed'] else None
+    if ship is None:
+        return []
+    out = []
+    for n, st in sorted(stamps.items()):
+        if st != ship:
+            have = f'version {st[0]}' if st else 'none'
+            out.append(ocfs2_eval.item('scripts_outdated', 'warning',
+                                       f'{n} runs node scripts {have}, this PegaProx ships version {ship[0]}: '
+                                       f'"Update node scripts" brings them in line.', node=n))
+    return out
 
 
 def _store(entry):
@@ -619,7 +698,7 @@ def _look(t, seen):
     cluster_nodes = seen.list('/cluster/config/nodes')
     if storages is None:
         extra.append({'node': None, 'what': 'storages', 'why': 'the storage list could not be read'})
-    guests = None
+    guests, on = None, {}
     if storages is not None:
         mps = [d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}" for d in t['domain'].get('datastores') or []]
         on = ocfs2_eval.storages_on_mounts(storages, mps)
@@ -631,11 +710,14 @@ def _look(t, seen):
         prev = (_cache.get((t['cluster_id'], t['name'])) or {}).get('lawinmoves')
     res = ocfs2_eval.health(t['domain'], probes, storages=storages, guests=guests, previous=prev,
                             cluster_nodes=cluster_nodes)
+    stamps = _stamps(probes)
     unknown = res['unknown'] + extra
-    items = res['items'] + notes
+    items = res['items'] + notes + _script_items(t, stamps)
     state = ocfs2_eval.summarize(items, unknown)
     node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error')} for n, p in probes.items()}
-    _store(_entry(t, state, items, unknown, node_view, started, deadline, res['lawinmoves']))
+    _store(_entry(t, state, items, unknown, node_view, started, deadline, res['lawinmoves'],
+                  {sid: o['mountpoint'] for sid, o in on.items()}, _mounts(t, probes),
+                  {n: (st[0] if st else None) for n, st in stamps.items()}))
     if not t['managed']:
         names = [e.get('node') or e.get('name') for e in cluster_nodes or ()]
         _refresh_discovered(t, probes, storages, [n for n in names if isinstance(n, str)])
@@ -721,6 +803,7 @@ def _prune():
 def _view(e, now):
     v = dict(e)
     v.pop('lawinmoves', None)
+    v.pop('storages_on', None)
     age = max(0, int(now - e['checked_at']))
     v['age_s'] = age
     if age > STALE_AFTER:
@@ -771,6 +854,31 @@ def status(cid, now=None):
         cycle = {k: _cycle.get(k) for k in ('running', 'started', 'finished')}
     cycle['domains'] = len(out)
     return {'domains': out, 'interval_s': INTERVAL, 'discovered_at': found, 'cycle': cycle}
+
+
+def cached(cid, name):
+    """A copy of what the last look at one domain found, None before the first. For the aio
+    fix (background/ocfs2_aio.py), which works from the items and never looks itself."""
+    with _lock:
+        e = _cache.get((cid, name))
+        return None if e is None else dict(e, items=list(e.get('items') or []))
+
+
+def storages_seen(cid):
+    """{storage: {'mountpoint', 'domain'}} of every PVE storage of a cluster that the last
+    looks found on an OCFS2 mount, managed or discovered, and of the storages a discovery
+    named. Cache only."""
+    out = {}
+    with _lock:
+        for (c, name), e in sorted(_cache.items()):
+            if c == cid:
+                for sid, mp in (e.get('storages_on') or {}).items():
+                    out.setdefault(sid, {'mountpoint': mp, 'domain': name})
+        for name, rec in sorted(((_discovered.get(cid) or {}).get('domains') or {}).items()):
+            for ds in rec.get('datastores') or ():
+                for sid in ds.get('storages') or ():
+                    out.setdefault(sid, {'mountpoint': ds.get('mountpoint'), 'domain': name})
+    return out
 
 
 def alert_view(cid, now=None):
@@ -824,6 +932,10 @@ def _loop():
             if ha.is_active():
                 if _active_since[0] is None:
                     _active_since[0] = _now()
+                # a job whose holder is gone lets go of its claim before anything else
+                # looks (core/ocfs2_jobs.py); the first pass of the loop is right after a start
+                from pegaprox.core import ocfs2_jobs
+                ocfs2_jobs.sweep()
                 run_cycle()
                 _prune()
             else:

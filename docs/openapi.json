@@ -54786,6 +54786,1021 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/ocfs2/aio-fix": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_aio_fix_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "aio=native (threads for a cache that is not direct) on the guests and drives the status lists, as a job",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "guests": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "vmid"
+                      ],
+                      "properties": {
+                        "vmid": {
+                          "type": "integer"
+                        },
+                        "drives": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_create_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          }
+        },
+        "summary": "Format an empty LUN as a datastore of the domain and create its Proxmox VE storage",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "wwid",
+                  "storeid",
+                  "digest",
+                  "password",
+                  "typed"
+                ],
+                "properties": {
+                  "wwid": {
+                    "type": "string",
+                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                  },
+                  "storeid": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$"
+                  },
+                  "slots": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  },
+                  "snapshot_mode": {
+                    "type": "string",
+                    "enum": [
+                      "internal",
+                      "volume-chain"
+                    ]
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/import": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_import_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          }
+        },
+        "summary": "Take over an OCFS2 of this domain on a LUN as a datastore; nothing is formatted",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "wwid",
+                  "storeid",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "wwid": {
+                    "type": "string",
+                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                  },
+                  "storeid": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$"
+                  },
+                  "snapshot_mode": {
+                    "type": "string",
+                    "enum": [
+                      "internal",
+                      "volume-chain"
+                    ]
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}": {
+      "delete": {
+        "operationId": "ocfs2.ocfs2_datastore_delete_delete",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          }
+        },
+        "summary": "Remove a datastore: its storage, its mount on every node, its files; the LUN keeps its filesystem",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.delete"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/mount": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_mount_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "Mount a datastore on the nodes where it is missing; never formats, never writes the filesystem",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_domain_create_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          }
+        },
+        "summary": "Prepare the OCFS2 domain of the plan agreed to: firewall, packages, node files, heartbeat LUNs, o2cb",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "nodes",
+                  "hb",
+                  "digest",
+                  "password",
+                  "typed"
+                ],
+                "properties": {
+                  "nodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "hb": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "wwid",
+                        "array"
+                      ],
+                      "properties": {
+                        "wwid": {
+                          "type": "string",
+                          "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                        },
+                        "array": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "packages": {
+                    "type": "boolean"
+                  },
+                  "aio_autofix": {
+                    "type": "boolean"
+                  },
+                  "ha_maintenance": {
+                    "type": "boolean"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "ocfs2.ocfs2_domain_delete_delete",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          }
+        },
+        "summary": "Tear the OCFS2 domain down; refused while it has a datastore or anything OCFS2 is mounted",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/options": {
+      "put": {
+        "operationId": "ocfs2.ocfs2_domain_options_put",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved: {success, domain}"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "The options of the domain: aio auto-fix (database), HA maintenance on a missing mount (domain.conf, a job)",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "aio_autofix": {
+                    "type": "boolean"
+                  },
+                  "ha_maintenance": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/jobs": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_jobs_list_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Another OCFS2 read of this cluster runs"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "The OCFS2 jobs of the cluster, newest first, at most 50",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/jobs/{job_id}": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_job_get_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Another OCFS2 read of this cluster runs"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "One OCFS2 job with its step log",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/plan": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_plan_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Another OCFS2 read of this cluster runs"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "What an OCFS2 change (?op=) would do, with the digest its POST agrees to; reads only",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/scripts": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_scripts_update_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, or code switched_off while OCFS2 changes are off"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "Write the node scripts this PegaProx ships to every reachable node of the domain, without a remount",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/nodes/{node}/shellws": {
       "get": {
         "operationId": "__flask_sock.node_shell_websocket_proxy_get",

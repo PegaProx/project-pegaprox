@@ -131,6 +131,12 @@ _EXCLUDED = {
         ('POST', '/ha/disable'), ('POST', '/ha/agent-check'),
         ('POST', '/ha/interrupted-recoveries/dismiss'),
         ('POST', '/ha/interrupted-recoveries/start')}),
+    # MK Nov 2026 - the OCFS2 jobs hold their claim and lease in the tables of the site that
+    # leads the cluster, and format LUNs: agreed to there, with a password kept there
+    'san': frozenset({
+        ('POST', '/ocfs2/datastores'), ('POST', '/ocfs2/datastores/import'),
+        ('DELETE', '/ocfs2/datastores/<storeid>'), ('POST', '/ocfs2/datastores/<storeid>/mount'),
+        ('PUT', '/ocfs2/domain/options'), ('POST', '/ocfs2/aio-fix')}),
 }
 _ADMIN_PERMS = frozenset({'admin.scripts', 'admin.settings'})
 
@@ -142,6 +148,7 @@ REASONS = {
     'second_cluster': 'This names a second cluster, which is picked at the site that leads it',
     'transport': 'This goes to the site that leads the cluster its own way',
     'ha': "PegaProx's HA of this cluster is set at the site that leads it",
+    'san': 'The OCFS2 datastores of this cluster are changed at the site that leads it',
     'scope': 'Only the cluster routes of another site are relayed',
 }
 

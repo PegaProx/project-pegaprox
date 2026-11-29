@@ -309,6 +309,7 @@ def _routes(fn):
 # 401s that are about something else than the session, and say so in their words: the
 # caller's own password typed again, and the key of the public status page
 NOT_A_SESSION = {('pegaprox/api/clusters.py', 'reconfigure_cluster'), ('pegaprox/api/nodes.py', 'run_custom_script'),
+                 ('pegaprox/api/ocfs2.py', '_password'),
                  ('pegaprox/api/settings.py', 'backup_config'), ('pegaprox/api/settings.py', 'restore_config'),
                  ('plugins/status_page/__init__.py', '_check_key')}
 
