@@ -131,14 +131,26 @@ managed() {
     [ -f "$ROOT$p" ] && grep -Eq "$MARK" < <(head -n 3 -- "$ROOT$p" 2>/dev/null)
 }
 
+# An empty list is removed, but only when it came out empty: a copy that could not be
+# written whole keeps the old list in place
 ledger() {
-    local op=$1 p=$2 f=$ROOT$LEDGER tmp
+    local op=$1 p=$2 f=$ROOT$LEDGER tmp rc=0
     ensure_dir "$LEDGER" || return 1
     tmp=$(mktemp "$ROOT${LEDGER%/*}/.ocfs2-installed.XXXXXX") || return 1
-    { [ -f "$f" ] && grep -vxF -- "$p" "$f" || true; [ "$op" = add ] && printf '%s\n' "$p"; } > "$tmp" || true
+    if [ -f "$f" ]; then
+        # exit 1: no other line is left, which is no error
+        grep -vxF -- "$p" "$f" > "$tmp" || rc=$?
+        [ "$rc" -le 1 ] || { rm -f -- "$tmp"; return 1; }
+    fi
+    if [ "$op" = add ] && ! printf '%s\n' "$p" >> "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
     if [ -s "$tmp" ]; then
-        chmod 0644 "$tmp"
-        mv -f -T -- "$tmp" "$f"
+        if ! { chmod 0644 "$tmp" && mv -f -T -- "$tmp" "$f"; }; then
+            rm -f -- "$tmp"
+            return 1
+        fi
     else
         rm -f -- "$tmp" "$f"
     fi
@@ -184,6 +196,10 @@ for r in "${records[@]}"; do
             [[ ${fld[3]} =~ ^[0-9a-f]{64}$ ]] || refuse "$p has no sha256"
             b=${fld[4]:-}
             [[ $b =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && [ $((${#b} % 4)) -eq 0 ] || refuse "$p has content that is no base64"
+            # the content against its sha256 here already, or a bad second file would stop
+            # the apply after the first one is in place
+            got=$(printf '%s' "$b" | base64 -d | sha256sum) || refuse "$p has content that does not decode"
+            [ "${got%% *}" = "${fld[3]}" ] || refuse "the content of $p does not match its sha256"
             ;;
         remove|release)
             [ "${#fld[@]}" -eq 2 ] || refuse "- a ${fld[0]} record has the wrong number of fields"
@@ -218,6 +234,8 @@ do_file() {
     plain_dirs "$p" || fail "$p lies below a symbolic link"
     [ ! -L "$t" ] || fail "$p is a symbolic link"
     [ ! -e "$t" ] || [ -f "$t" ] || fail "$p is not a regular file"
+    # a link there would pass for the kept original, or have the original written through it
+    [ ! -L "$t.pegaprox-orig" ] || fail "$p.pegaprox-orig is a symbolic link"
     if [ -f "$t" ] && [ "$(sha_of "$t")" = "$sha" ] && [ "$(stat_of "$t")" = "$OWNER ${mode#0}" ]; then
         if [ "$CHECK" = 1 ]; then echo "same $p"; else echo "unchanged $p"; fi
         return 0
@@ -252,6 +270,10 @@ do_remove() {
     [ ! -L "$t" ] && [ ! -L "$o" ] || fail "$p or its kept original is a symbolic link"
     if [ -f "$o" ]; then
         if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
+        # off the list before the original goes back: a run that stops in between leaves
+        # the original kept and is repeated, while a listed file with its original already
+        # back would be taken for PegaProx's own and removed by the next run
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
         mv -f -T -- "$o" "$t" || fail "the original of $p could not be put back"
         echo "restored $p"
     elif [ ! -e "$t" ]; then
@@ -267,8 +289,8 @@ do_remove() {
         if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
         rm -f -- "$t" || fail "$p could not be removed"
         echo "removed $p"
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
     fi
-    ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
     CHANGED=$((CHANGED + 1))
     d=${p%/*}
     case $d in
@@ -282,7 +304,9 @@ do_remove() {
 do_fstab() {
     local op=$1 id=$2 entry=${3:-} f=$ROOT/etc/fstab mp=/mnt/pve/$2 marker line b ours=0 cur='' tmp
     marker="# pegaprox-ocfs2 $id: managed by PegaProx, it goes with the datastore"
+    plain_dirs /etc/fstab || fail "/etc/fstab lies below a symbolic link"
     [ -f "$f" ] && [ ! -L "$f" ] || fail "/etc/fstab is missing or a symbolic link"
+    [ ! -L "$f.pegaprox-orig" ] || fail "/etc/fstab.pegaprox-orig is a symbolic link"
     local -a keep=()
     local skip=0
     while IFS= read -r line || [ -n "$line" ]; do

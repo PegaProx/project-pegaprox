@@ -11,9 +11,10 @@
 #   all mounted               with the marker, and the O_DIRECT probe passing on every
 #                             mount, the maintenance is lifted and the marker goes
 #
-# A maintenance someone else set (an admin, PegaProx's node maintenance) has no marker and
-# is never lifted here. Off per domain: HA_MAINTENANCE=0 in domain.conf. ocfs2-retry runs
-# this unit again after it started what was missing.
+# An OCFS2 at a datastore's mountpoint that is not on the datastore's LUN counts as not
+# mounted. A maintenance someone else set (an admin, PegaProx's node maintenance) has no
+# marker and is never lifted here. Off per domain: HA_MAINTENANCE=0 in domain.conf.
+# ocfs2-retry runs this unit again after it started what was missing.
 #
 # NS Nov 2026
 set -euo pipefail
@@ -128,6 +129,23 @@ mounted() {
     [ "$t" = ocfs2 ]
 }
 
+# the filesystem at $1 sits on the multipath map of WWID $2: an OCFS2 at the mountpoint is
+# not by that alone the datastore
+on_its_map() {
+    local link t d u dev got
+    link=$ROOT/dev/disk/by-id/dm-uuid-mpath-$2
+    [ -L "$link" ] || return 1
+    t=$(readlink -f -- "$link") || return 1
+    d=${t##*/}
+    [[ $d =~ ^dm-[0-9]{1,6}$ ]] || return 1
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$d/dm/uuid" || [ -n "$u" ] || return 1
+    [ "$u" = "mpath-$2" ] || return 1
+    dev=; IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$d/dev" || [ -n "$dev" ] || return 1
+    [[ $dev =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || return 1
+    got=$(findmnt -rn -o MAJ:MIN --mountpoint "$1" 2>/dev/null) || return 1
+    [ "$got" = "$dev" ]
+}
+
 # 4 KiB with O_DIRECT|O_DSYNC into a file of its own and read back the same way: the IO
 # path the guests take. Run behind _bounded, a write that hangs counts as failed
 # shellcheck disable=SC2329 # through _bounded
@@ -182,7 +200,14 @@ for f in "$CONF_DIR"/*.conf; do
         continue
     fi
     mp=/mnt/pve/$id
-    if mounted "$mp"; then mps+=("$mp"); else missing+=("$id"); fi
+    if ! mounted "$mp"; then
+        missing+=("$id")
+    elif on_its_map "$mp" "${C[WWID]:-}"; then
+        mps+=("$mp")
+    else
+        log "$mp holds an OCFS2 filesystem that is not on the map of ${C[WWID]:-its LUN}"
+        missing+=("$id")
+    fi
 done
 
 if [ "${#missing[@]}" -eq 0 ]; then
@@ -215,19 +240,24 @@ if [ "$HA" = 0 ]; then
     log "HA maintenance on a missing mount is off for this domain"
     exit 1
 fi
-if [ -e "$MARK" ]; then
-    log "the HA maintenance PegaProx set stays"
+if [ "$(findmnt -rn -o FSTYPE --mountpoint /etc/pve 2>/dev/null || true)" != fuse ]; then
+    [ ! -e "$MARK" ] || log "the HA maintenance PegaProx set stays"
+    log "/etc/pve is not mounted, the HA state cannot be read; the retry timer tries again"
     exit 1
 fi
-if [ "$(findmnt -rn -o FSTYPE --mountpoint /etc/pve 2>/dev/null || true)" != fuse ]; then
-    log "/etc/pve is not mounted, the HA state cannot be read; the retry timer tries again"
+if [ -e "$MARK" ] && ha_state; then
+    log "the HA maintenance PegaProx set stays"
     exit 1
 fi
 if [ ! -s "$ROOT/etc/pve/ha/resources.cfg" ]; then
     log "the cluster has no HA resources, there is nothing to hold back"
     exit 1
 fi
-if ha_state; then
+if [ -e "$MARK" ]; then
+    # a request the manager took, or one it never acted on: asking again is harmless, and
+    # without it this node would stay open to HA while a datastore is missing
+    log "PegaProx asked for HA maintenance of $NODE before, the manager does not show it; asking again"
+elif ha_state; then
     # someone else's: it is theirs to lift
     log "$NODE is in HA maintenance already, PegaProx leaves it to whoever set it"
     exit 1
@@ -246,16 +276,28 @@ if [ "$quorate" != 1 ]; then
     log "the cluster has no quorum, HA maintenance cannot be requested; the retry timer tries again"
     exit 1
 fi
+# the marker is made ready before the request and put in place once the request went
+# through: a maintenance without it is one nothing here ever lifts
+tmp=
+if [ ! -e "$MARK" ]; then
+    if ! { mkdir -p -- "${MARK%/*}" && tmp=$(mktemp "${MARK%/*}/.ocfs2-ha-maint.XXXXXX") && date +%s > "$tmp"; }; then
+        [ -z "$tmp" ] || rm -f -- "$tmp"
+        log "the marker ${MARK#"$ROOT"} cannot be written, HA maintenance is not requested; the retry timer tries again"
+        exit 1
+    fi
+fi
 _bounded 30 ha-manager crm-command node-maintenance enable "$NODE"
 if [ "$RC" != 0 ]; then
+    [ -z "$tmp" ] || rm -f -- "$tmp"
     log "requesting HA maintenance for $NODE failed (exit $RC); the retry timer tries again"
     exit 1
 fi
-# the marker only once the request went through: without it nothing here ever lifts it
-mkdir -p -- "${MARK%/*}"
-tmp=$(mktemp "${MARK%/*}/.ocfs2-ha-maint.XXXXXX")
-date +%s > "$tmp"
-mv -f -- "$tmp" "$MARK"
+if [ -n "$tmp" ] && ! mv -f -- "$tmp" "$MARK"; then
+    rm -f -- "$tmp"
+    _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
+    log "the marker ${MARK#"$ROOT"} could not be put in place; taking the request back ended with exit $RC"
+    exit 1
+fi
 # until the manager took it the LRM might still start a guest
 stop=$((SECONDS + CONFIRM_WAIT))
 until ha_state; do

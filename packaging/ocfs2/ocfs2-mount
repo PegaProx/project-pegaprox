@@ -127,9 +127,10 @@ _bounded() {
 }
 
 DM=
+DMDEV=
 dm_of() {
     local w=$1 link t d u dev maj min
-    DM=
+    DM=; DMDEV=
     link=$ROOT/dev/disk/by-id/dm-uuid-mpath-$w
     [ -L "$link" ] || return 1
     t=$(readlink -f -- "$link") || return 1
@@ -141,7 +142,7 @@ dm_of() {
     [[ $dev =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || return 1
     maj=${dev%%:*}; min=${dev#*:}
     [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
-    DM=$d
+    DM=$d; DMDEV=$dev
 }
 
 R=
@@ -187,12 +188,18 @@ is_mounted() {
     [ "$t" = ocfs2 ]
 }
 
+# the filesystem at $MP sits on the map dm_of found: same device numbers
+on_map() {
+    local got
+    got=$(findmnt -rn -o MAJ:MIN --mountpoint "$MP" 2>/dev/null) || return 1
+    [ -n "$DMDEV" ] && [ "$got" = "$DMDEV" ]
+}
+
 do_start() {
-    local f domain dconf want_conf want_cfs size have uuid row cl got
-    if is_mounted; then
-        log "$MP is mounted already"
-        return 0
-    fi
+    local f domain dconf want_conf want_cfs size have uuid row cl got was=0
+    # one mounted already goes through every check below as well, only the mount is left out:
+    # an OCFS2 at this mountpoint is not by that alone this datastore
+    if is_mounted; then was=1; fi
     f=$ROOT/etc/pegaprox/ocfs2/$ID.conf
     read_conf "$f" store_key || die "$CONF_ERR"
     [ "${C[STOREID]:-}" = "$ID" ] || die "$f is the description of another datastore"
@@ -217,11 +224,16 @@ do_start() {
     done < <(grep -v '^[[:space:]]*#' "$ROOT/etc/fstab" 2>/dev/null || true)
     [ "$got" -eq 1 ] || die "/etc/fstab has no single entry for $MP"
 
-    deadline=$((SECONDS + WAIT))
-    until dm_of "$WWID"; do
-        [ "$SECONDS" -lt "$deadline" ] || die "the multipath map of $WWID did not show up within ${WAIT}s"
-        sleep 2
-    done
+    if [ "$was" = 1 ]; then
+        dm_of "$WWID" || die "$MP is mounted, but the multipath map of $WWID is not there; it stays mounted"
+        on_map || die "$MP holds an OCFS2 filesystem that is not on $WWID; it stays mounted"
+    else
+        deadline=$((SECONDS + WAIT))
+        until dm_of "$WWID"; do
+            [ "$SECONDS" -lt "$deadline" ] || die "the multipath map of $WWID did not show up within ${WAIT}s"
+            sleep 2
+        done
+    fi
     size=
     IFS= read -r size 2>/dev/null < "$ROOT/sys/block/$DM/size" || true
     case $size in ''|*[!0-9]*) die "the size of $DM cannot be read" ;; esac
@@ -245,10 +257,15 @@ do_start() {
     got=$(configfs_text "$CLUSTER" | sha256sum) || die "the configuration of $CLUSTER in configfs cannot be read"
     [ "${got%% *}" = "$want_cfs" ] || die "o2cb runs $CLUSTER with another configuration than PegaProx set up"
 
+    if [ "$was" = 1 ]; then
+        log "$MP is mounted already"
+        return 0
+    fi
     mkdir -p -- "$ROOT$MP"
     _bounded 120 _mount
     [ "$RC" = 0 ] || die "mount $MP failed (exit $RC): $(printf '%s' "$OUT" | tr '\n' ' ' | cut -c1-300)"
     is_mounted || die "$MP is no OCFS2 mount after mounting"
+    on_map || die "$MP is mounted, but not from $WWID"
     log "mounted $MP"
 }
 

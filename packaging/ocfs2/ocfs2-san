@@ -134,17 +134,16 @@ sectors_of() {
     case $s in ''|*[!0-9]*) echo 0 ;; *) echo "$s" ;; esac
 }
 
-# "tcp: [1] 192.0.2.50:3260,1 iqn.... (non-flash)": a session to this target at this portal
+# "tcp: [1] 192.0.2.50:3260,1 iqn.... (non-flash)": a session to this target at this portal,
+# in the list read once before the logins (a hanging iscsid costs its wait once, not per target)
+SESSIONS=
 logged_in() {
     local line f
-    _bounded 15 iscsiadm -m session
-    # 21: there is no session at all
-    [ "$RC" = 0 ] || return 1
     while IFS= read -r line; do
         read -r -a f <<< "$line"
         [ "${#f[@]}" -ge 4 ] || continue
         [ "${f[3]}" = "$1" ] && [ "${f[2]%,*}" = "$2" ] && return 0
-    done <<< "$OUT"
+    done <<< "$SESSIONS"
     return 1
 }
 
@@ -158,6 +157,12 @@ targets=()
 
 # node.startup stays manual: only the domain's own targets are logged in, here
 stop=$((SECONDS + LOGIN_BUDGET))
+if [ "${#targets[@]}" -gt 0 ]; then
+    _bounded 15 iscsiadm -m session
+    # 21: there is no session at all; any other failure leaves the list empty and every
+    # target gets its login, which an existing session survives
+    [ "$RC" != 0 ] || SESSIONS=$OUT
+fi
 for t in "${targets[@]}"; do
     iqn=${t%@*}
     portal=${t##*@}
