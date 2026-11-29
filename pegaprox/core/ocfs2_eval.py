@@ -32,6 +32,8 @@ import ipaddress
 import math
 import posixpath
 import re
+import time
+from datetime import datetime
 
 from pegaprox.core import ocfs2_probe
 
@@ -60,6 +62,22 @@ CT_DISK_KEY = re.compile(r'^(rootfs|mp[0-9]{1,3})\Z')
 UNMAP_MODES = ('unmap', 'writesame_16', 'writesame_10', 'writesame_10_ubd')
 TRUE = ('1', 'yes', 'true', 'on')
 PTTYPES = ('gpt', 'dos', 'PMBR', 'atari', 'bsd', 'mac', 'sun', 'sgi', 'solaris', 'aix', 'minix')
+# 'Direct IO failed' stays in dmesg until the node reboots: critical while the last one is
+# younger than this or a disk on the datastores still runs io_uring, a warning after that
+DIO_QUIET_S = 24 * 3600
+# the time at the start of a `dmesg --time-format iso` line
+_KMSG_TIME = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})')
+
+
+def kmsg_time(line):
+    """The Unix time a kernel message line starts with, None when it starts with none."""
+    m = _KMSG_TIME.match(line or '')
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), '%Y-%m-%dT%H:%M:%S%z').timestamp()
+    except ValueError:
+        return None
 
 
 def item(code, severity, message, **where):
@@ -1319,13 +1337,15 @@ def _unknown(node, what, why=None):
     return {'node': node, 'what': what, 'why': why}
 
 
-def health(domain, probes, *, storages=None, guests=None, previous=None, cluster_nodes=None, versions=None):
+def health(domain, probes, *, storages=None, guests=None, previous=None, cluster_nodes=None, versions=None,
+           now=None):
     """The state of a managed (or discovered) domain from one probe per node.
 
     domain: {'cluster_name', 'threshold' int|None, 'generation' (sha256 of the expected
     cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid],
     'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
-    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}.
+    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}. now: the Unix time the age
+    of a kernel message is told by, this host's clock by default (the nodes keep NTP time).
 
     Returns {'state': 'critical' | 'unknown' | 'warning' | 'ok', 'items' [...],
     'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run}.
@@ -1433,6 +1453,13 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     items.extend(_datastore_health(domain, readable, unknown))
     items.extend(_path_health(domain, readable, unknown))
 
+    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
+    on = storages_on_mounts(storages, mps) if storages is not None else {}
+    disks = disk_scan(guests, on) if guests is not None else None
+    # whether no disk on the datastores runs io_uring now; not known without the guests and storages
+    uring_gone = disks is not None and storages is not None and not any(i['code'] == 'disk_io_uring' for i in disks)
+    now = time.time() if now is None else now
+
     for n, p in readable.items():
         k = p['kmsg']
         if k['state'] != 'ok':
@@ -1440,9 +1467,17 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             continue
         c = k['counts']
         if c['direct_io_failed']:
-            items.append(item('kmsg_direct_io_failed', 'critical',
-                              f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s): a guest disk most likely "
-                              f"runs with io_uring. Last: {k['last']['direct_io_failed'][:160]}", node=n))
+            last = k['last']['direct_io_failed']
+            at = kmsg_time(last)
+            if uring_gone and at is not None and now - at >= DIO_QUIET_S:
+                items.append(item('kmsg_direct_io_failed', 'warning',
+                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s) since its last boot, "
+                                  f"none in the last {DIO_QUIET_S // 3600} h, and no guest disk on these datastores "
+                                  f"uses io_uring now: it goes with the next reboot of {n}. Last: {last[:160]}", node=n))
+            else:
+                items.append(item('kmsg_direct_io_failed', 'critical',
+                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s): a guest disk most "
+                                  f"likely runs with io_uring. Last: {last[:160]}", node=n))
         for kind, code, what in (('beyond_end', 'kmsg_beyond_end', 'accesses beyond the end of a device'),
                                  ('no_free_slots', 'kmsg_no_free_slots', "'no free slots' errors"),
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
@@ -1505,14 +1540,12 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
                 items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
         items.extend(firewall_items(name, readable, {n: v.get('ip') for n, v in domain['nodes'].items()}))
 
-    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
-    on = storages_on_mounts(storages, mps) if storages is not None else {}
     if storages is not None:
         items.extend(storage_items(on, vers, domain_nodes=nodes,
                                    cluster_node_names=[(e.get('node') or e.get('name'))
                                                        for e in cluster_nodes or []] or None))
-    if guests is not None:
-        items.extend(disk_scan(guests, on))
+    if disks is not None:
+        items.extend(disks)
     la, moves = localalloc_items(domain.get('datastores') or [], readable, nodes, previous)
     items.extend(la)
     items.extend(trim_items(readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
