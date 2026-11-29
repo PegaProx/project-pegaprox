@@ -1,0 +1,1630 @@
+# -*- coding: utf-8 -*-
+"""What the probe results of an OCFS2 domain mean - MK Nov 2026
+
+Pure functions: probe results of ocfs2_probe (one dict per node) and what the Proxmox VE API
+returns, as plain dicts, go in; lists of result items come out. Nothing here logs in
+anywhere, reads the database or keeps state between calls.
+
+A result item is a dict:
+
+    {'code': stable machine code, 'severity': 'critical' | 'warning' | 'info' | 'refusal',
+     'message': one short English sentence with the numbers that matter,
+     'node': str | None, ... and whatever else locates it (wwid, storage, vmid, disk)}
+
+'refusal' only comes from the checks before a change (preflight, LUN candidates, the deep
+check): the change must not go ahead. 'critical' and 'warning' are for a running domain.
+A node whose probe could not be read is never counted as fine: the checks that need it
+refuse (preflight, LUNs) or name it as unknown (health).
+
+Inputs the functions take, as the PVE API hands them out:
+
+    cluster_nodes   /cluster/config/nodes: [{'node' or 'name', 'nodeid', 'ring0_addr',
+                    'ring1_addr'?}]; ring0_addr has to be an IPv4 address here
+    storages        /storage: [{'storage', 'type', 'path', 'content', 'is_mountpoint',
+                    'shared', 'preallocation', 'nodes', 'snapshot-as-volume-chain',
+                    'disable', ...}]
+    guests          [{'node', 'vmid', 'type' ('qemu' | 'lxc'), 'config': what
+                    /nodes/<n>/<type>/<vmid>/config returns, 'pending': {key: value}?}]
+    versions        {node: '9.2.25'} - optional, the probe's pve-manager version otherwise
+"""
+
+import ipaddress
+import math
+import posixpath
+import re
+
+from pegaprox.core import ocfs2_probe
+
+SEVERITIES = ('critical', 'warning', 'info', 'refusal')
+
+MIN_NODES = 3
+MAX_NODES = 8
+O2NET_PORT = 7777
+# o2cb's heartbeat: a node is dead after (threshold - 1) x 2 s. 61 is 120 s, more than any
+# source describes; 31 is o2cb's own default and the floor - an array that fails over its
+# controllers takes longer than any timeout on the node says
+THRESHOLD_CAP = 61
+THRESHOLD_FLOOR = 31
+HB_INTERVAL_S = 2
+DEFAULT_POLLING = 5
+REQUIRED_PACKAGES = ('ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
+# localalloc in MB: at most 4 GiB per node, never below what the kernel takes by itself
+LA_MAX_MB = 4096
+LA_KERNEL_DEFAULT_MB = 256
+FILL_WARN_PCT = 80
+FILL_HARD_PCT = 95
+FILL_LIMIT_DEFAULT = 90
+DISK_KEY = re.compile(r'^(ide|sata|scsi|virtio)[0-9]{1,2}\Z')
+SPECIAL_DISK_KEY = re.compile(r'^(efidisk0|tpmstate0)\Z')
+CT_DISK_KEY = re.compile(r'^(rootfs|mp[0-9]{1,3})\Z')
+UNMAP_MODES = ('unmap', 'writesame_16', 'writesame_10', 'writesame_10_ubd')
+TRUE = ('1', 'yes', 'true', 'on')
+PTTYPES = ('gpt', 'dos', 'PMBR', 'atari', 'bsd', 'mac', 'sun', 'sgi', 'solaris', 'aix', 'minix')
+
+
+def item(code, severity, message, **where):
+    assert severity in SEVERITIES
+    out = {'code': code, 'severity': severity, 'message': message, 'node': None}
+    out.update(where)
+    return out
+
+
+def refused(items):
+    return any(i['severity'] == 'refusal' for i in items)
+
+
+def _ok(probe, section):
+    return bool(probe) and probe.get(section, {}).get('state') == 'ok'
+
+
+def _gib(n):
+    return f'{n / 1024 ** 3:.1f} GiB' if n is not None else '?'
+
+
+def version_tuple(text):
+    """(9, 2, 25) of '9.2.25', None for anything else."""
+    m = re.match(r'^([0-9]{1,3})\.([0-9]{1,3})(?:[.-]([0-9]{1,4}))?', str(text or ''))
+    return tuple(int(g or 0) for g in m.groups()) if m else None
+
+
+def pve_versions(probes, versions=None):
+    """{node: (major, minor, patch) or None} - the given versions first, then the
+    pve-manager package of the probe."""
+    out = {}
+    for node, p in probes.items():
+        v = version_tuple((versions or {}).get(node))
+        if v is None and _ok(p, 'packages'):
+            pkg = p['packages']['packages'].get('pve-manager') or {}
+            v = version_tuple(pkg.get('version')) if pkg.get('installed') else None
+        out[node] = v
+    return out
+
+
+def _vstr(v):
+    return '.'.join(str(x) for x in v) if v else 'unknown'
+
+
+def _node_entry(cluster_nodes, node):
+    for e in cluster_nodes or ():
+        if isinstance(e, dict) and (e.get('node') or e.get('name')) == node:
+            return e
+    return None
+
+
+def _ipv4(text):
+    try:
+        return str(ipaddress.IPv4Address(str(text)))
+    except (ipaddress.AddressValueError, ValueError):
+        return None
+
+
+def _nodeid(entry):
+    try:
+        n = int(str(entry.get('nodeid')))
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
+def _slaves_by_map(probe, wwids=None):
+    """{sdX: wwid} of the paths of the multipath maps (of `wwids`, or all of them)."""
+    out = {}
+    if not _ok(probe, 'blockdev'):
+        return out
+    for wwid, m in probe['blockdev']['maps'].items():
+        if wwids is not None and wwid not in wwids:
+            continue
+        for s in m['slaves']:
+            out[s['name']] = wwid
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the heartbeat threshold
+# ---------------------------------------------------------------------------
+
+def threshold_for(budget_s):
+    """The o2cb threshold for a budget in seconds: budget/2 + 1, rounded up, never below
+    THRESHOLD_FLOOR."""
+    return max(THRESHOLD_FLOOR, math.ceil(budget_s / 2) + 1)
+
+
+def dead_time(threshold):
+    return (threshold - 1) * HB_INTERVAL_S
+
+
+def effective_budget(probes, wwids=None):
+    """How long the paths of the domain's LUNs may hold I/O before a node has to be taken
+    for dead, from what the nodes run now (not from configuration files).
+
+    Per node and map: the longest transport timeout of its paths (iSCSI recovery_tmo of the
+    session, FC fast_io_fail_tmo, or dev_loss_tmo where fast_io_fail is off) plus one
+    multipathd polling interval to notice it, plus no_path_retry checks x polling_interval
+    of queueing once every path is gone. The budget is the largest of these.
+
+    Returns {'known' bool, 'budget_s', 'needed' (budget/2 + 1), 'threshold' (needed, never
+    below THRESHOLD_FLOOR), 'dead_time_s' (int|None), 'over_cap' bool, 'worst': {node, wwid,
+    transport_s, transport, queue_s, polling_s}|None, 'parts': [{'node', 'kind', 'name',
+    'seconds'}], 'problems': [str], 'unread': [{'node', 'text'}]}. 'known' is False when a
+    node could not be read, a map's queueing could not be told, or a map queues forever
+    (no_path_retry queue: no budget covers it). 'unread' holds the problems that are a gap
+    in what came back rather than something the nodes run."""
+    problems, unread, parts, worst, best = [], [], [], None, -1
+
+    def gap(node, text):
+        problems.append(text)
+        unread.append({'node': node, 'text': text})
+
+    for node in sorted(probes):
+        p = probes[node]
+        need = ('blockdev', 'iscsi_sys', 'fc', 'mp_extra')
+        bad = [s for s in need if not _ok(p, s) and not (s == 'mp_extra' and p and p.get(s, {}).get('state') == 'absent')]
+        if bad:
+            gap(node, f"{node}: {', '.join(bad)} could not be read")
+            continue
+        maps = {w: m for w, m in p['blockdev']['maps'].items() if wwids is None or w in wwids}
+        if wwids is not None:
+            for w in wwids:
+                if w not in maps:
+                    problems.append(f'{node}: no multipath map for {w}')
+        if not maps:
+            continue
+        mpx = p['mp_extra']
+        if mpx['state'] != 'ok' or not mpx['running']:
+            problems.append(f'{node}: multipathd does not run')
+            continue
+        poll_txt = mpx['config']['defaults'].get('polling_interval')
+        polling = int(poll_txt) if poll_txt and poll_txt.isdigit() else DEFAULT_POLLING
+        transport = {}
+        for sid, s in p['iscsi_sys']['sessions'].items():
+            if s['recovery_tmo'] is None and s['devices']:
+                gap(node, f'{node}: recovery_tmo of {sid} could not be read')
+                continue
+            for dev in s['devices']:
+                name = f"iSCSI replacement_timeout of {sid} ({s['target'] or '?'})"
+                if s['recovery_tmo'] > transport.get(dev, (-1,))[0]:
+                    transport[dev] = (s['recovery_tmo'], name)
+        for rp_name, rp in p['fc']['rports'].items():
+            t = rp['fast_io_fail_tmo']
+            label = f'FC fast_io_fail_tmo of {rp_name}'
+            if t is None:
+                t, label = rp['dev_loss_tmo'], f'FC dev_loss_tmo of {rp_name} (fast_io_fail_tmo is off)'
+            if t is None and rp['devices']:
+                gap(node, f'{node}: {rp_name} has neither fast_io_fail_tmo nor dev_loss_tmo')
+                continue
+            for dev in rp['devices']:
+                if t > transport.get(dev, (-1,))[0]:
+                    transport[dev] = (t, label)
+        for wwid, m in sorted(maps.items()):
+            q = mpx['queueing'].get(wwid)
+            if q is None:
+                gap(node, f'{node}: multipathd did not say how {wwid} queues')
+                continue
+            if q['kind'] == 'queue':
+                problems.append(f'{node}: {wwid} queues forever (no_path_retry queue)')
+                continue
+            if q['kind'] == 'counting':
+                problems.append(f'{node}: {wwid} has lost every path and counts down right now')
+                continue
+            checks = q['checks'] or 0
+            found = [transport[s['name']] for s in m['slaves'] if s['name'] in transport]
+            if not found:
+                # a datastore sits on iSCSI or FC; what else carries this map has no timeout here
+                problems.append(f'{node}: no iSCSI session or FC port carries the paths of {wwid}')
+                continue
+            tr = max(found)
+            total = tr[0] + polling + checks * polling
+            parts.append({'node': node, 'kind': 'transport', 'name': tr[1], 'seconds': tr[0], 'wwid': wwid})
+            parts.append({'node': node, 'kind': 'queue', 'name': f'no_path_retry {checks} x polling_interval {polling} s',
+                          'seconds': checks * polling, 'wwid': wwid})
+            if total > best:
+                best = total
+                worst = {'node': node, 'wwid': wwid, 'transport_s': tr[0], 'transport': tr[1],
+                         'queue_s': checks * polling, 'checks': checks, 'polling_s': polling}
+    known = not problems and worst is not None
+    if not known:
+        return {'known': False, 'budget_s': None, 'needed': None, 'threshold': None, 'dead_time_s': None,
+                'over_cap': False, 'worst': worst, 'parts': parts,
+                'problems': problems or ['no multipath map to measure'], 'unread': unread}
+    needed = math.ceil(best / 2) + 1
+    thr = threshold_for(best)
+    return {'known': True, 'budget_s': best, 'needed': needed, 'threshold': thr, 'dead_time_s': dead_time(thr),
+            'over_cap': needed > THRESHOLD_CAP, 'worst': worst, 'parts': parts, 'problems': [], 'unread': []}
+
+
+def budget_items(budget, *, preflight=True, configured=None, chosen=True):
+    """The items of an effective_budget(): before a change an unknown or too large budget is
+    a refusal; for a running domain (configured = its threshold) a warning when the paths
+    now need more than it gives. chosen=False: no LUN is picked yet and every map of the
+    nodes was counted, so neither refuses."""
+    final = 'refusal' if preflight and chosen else 'warning'
+    if not budget['known']:
+        what = '; '.join(budget['problems'][:4])
+        if preflight and not chosen:
+            return [item('threshold_budget_unknown', 'info',
+                         f'The heartbeat threshold is worked out once the LUNs are chosen ({what}).',
+                         problems=budget['problems'])]
+        return [item('threshold_budget_unknown', final,
+                     f'The heartbeat threshold cannot be worked out: {what}', problems=budget['problems'])]
+    w = budget['worst']
+    if budget['over_cap']:
+        return [item('threshold_budget_exceeded', final,
+                     f"The paths can hold I/O for {budget['budget_s']} s ({w['transport']} {w['transport_s']} s, "
+                     f"{w['checks']} no_path_retry checks x {w['polling_s']} s on {w['node']}), which needs a "
+                     f"threshold of {budget['threshold']}; o2cb allows {THRESHOLD_CAP} ({dead_time(THRESHOLD_CAP)} s). "
+                     f"Lower these values first.", node=w['node'], wwid=w['wwid'],
+                     budget_s=budget['budget_s'], threshold=budget['threshold'])]
+    # the floor is what PegaProx plans with; a domain that runs below it but above what its
+    # paths need cannot be fenced by a failover, so drift is measured against the need
+    needed = budget.get('needed') or budget['threshold']
+    if configured is not None and configured < needed:
+        return [item('threshold_drift', 'warning',
+                     f"The paths now need a threshold of {needed} ({budget['budget_s']} s on {w['node']}), "
+                     f"the domain runs with {configured}: a path failover can fence a node.",
+                     node=w['node'], threshold=needed, configured=configured)]
+    if preflight:
+        raised = f", raised from {needed} to o2cb's default" if budget['threshold'] > needed else ''
+        return [item('threshold_planned', 'info',
+                     f"Threshold {budget['threshold']}{raised}: a node counts as dead after {budget['dead_time_s']} s "
+                     f"(paths hold I/O up to {budget['budget_s']} s on {w['node']}).",
+                     threshold=budget['threshold'], needed=needed, dead_time_s=budget['dead_time_s'],
+                     budget_s=budget['budget_s'])]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# firewall
+# ---------------------------------------------------------------------------
+
+def ipset_name(cluster_name):
+    return f'pegaprox-ocfs2-{cluster_name}'.lower()
+
+
+def _dport_has(dport, port):
+    for part in str(dport or '').split(','):
+        a, sep, b = part.partition(':')
+        try:
+            if (int(a) <= port <= int(b)) if sep else int(a) == port:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def firewall_items(cluster_name, probes, node_ips, *, preflight=False):
+    """The PVE firewall against o2net: the IPSet pegaprox-ocfs2-<cluster name> with every
+    domain node's o2net address and an enabled cluster rule IN ACCEPT TCP 7777 from it.
+    Before the domain exists both are planned (info); for a running domain a missing rule is
+    a warning even while the firewall is off - switching it on would cut o2net and fence
+    every node after about three minutes."""
+    fw = None
+    for node in sorted(probes):
+        p = probes[node]
+        if _ok(p, 'cluster_fw'):
+            fw = p['cluster_fw']
+            break
+    if fw is None:
+        return [item('firewall_unknown', 'warning', 'The cluster firewall configuration could not be read on any node.')]
+    parsed = fw['parsed'] or {'options': {}, 'ipsets': {}, 'rules': []}
+    enabled = str(parsed['options'].get('enable', '0')).strip() in TRUE
+    name = ipset_name(cluster_name) if cluster_name else 'pegaprox-ocfs2-<cluster name>'
+    members = set(parsed['ipsets'].get(name, []))
+    rule = any(r['enabled'] and (r['dir'] or '').upper() == 'IN' and (r['action'] or '').upper() == 'ACCEPT'
+               and (r['source'] or '').lower() in (f'+{name}', f'+dc/{name}')
+               and (r['proto'] or '').lower() == 'tcp' and _dport_has(r['dport'], O2NET_PORT)
+               for r in parsed['rules'])
+    missing_ips = sorted(ip for ip in node_ips.values() if ip and ip not in members)
+    if preflight:
+        state = 'on' if enabled else 'off'
+        return [item('firewall_rule_planned', 'info',
+                     f'The cluster firewall is {state}; PegaProx adds the IPSet {name} and a rule for TCP {O2NET_PORT} '
+                     f'before o2cb starts, so switching it on later does not cut o2net.', enabled=enabled)]
+    out = []
+    if not rule:
+        out.append(item('firewall_rule_missing', 'warning',
+                        f"No enabled cluster firewall rule lets TCP {O2NET_PORT} in from +{name}"
+                        f"{' and the firewall is on' if enabled else '; switching the firewall on would fence every node'}.",
+                        enabled=enabled))
+    if missing_ips:
+        out.append(item('firewall_ipset_incomplete', 'warning',
+                        f"The IPSet {name} lacks {', '.join(missing_ips)}.", missing=missing_ips))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# preflight
+# ---------------------------------------------------------------------------
+
+def _kernel_series(k):
+    m = re.match(r'^([0-9]+\.[0-9]+)', k or '')
+    return m.group(1) if m else None
+
+
+def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_NODES, wwids=None,
+              storages=None, versions=None):
+    """Whether these nodes can form an OCFS2 domain (or, with cluster_name, still are a sound
+    one). nodes: candidate node names; probes: {node: probe result} (a full or a health probe);
+    cluster_nodes as /cluster/config/nodes; wwids: the LUNs chosen so far (heartbeat and data),
+    to count their paths in the threshold budget; storages as /storage.
+
+    Returns {'ok' bool (no refusal), 'items' [...], 'budget' effective_budget(),
+    'versions' {node: str}}."""
+    items = []
+    nodes = list(nodes or [])
+    if len(set(nodes)) != len(nodes):
+        items.append(item('node_listed_twice', 'refusal', 'A node is listed twice.'))
+    nodes = sorted(set(nodes))
+    if len(nodes) < MIN_NODES:
+        items.append(item('domain_too_small', 'refusal',
+                          f'A domain needs at least {MIN_NODES} nodes, {len(nodes)} given: with two, a split '
+                          f'fences both sides.', count=len(nodes)))
+    elif len(nodes) > max_nodes:
+        items.append(item('domain_too_large', 'refusal',
+                          f'A domain has at most {max_nodes} nodes, {len(nodes)} given; split them into domains.',
+                          count=len(nodes), limit=max_nodes))
+    elif len(nodes) % 2 == 0:
+        items.append(item('domain_even_size', 'warning',
+                          f'{len(nodes)} nodes: when half of them lose the other half, the half with the lowest '
+                          f'node number survives.', count=len(nodes)))
+    if len(nodes) == MIN_NODES:
+        items.append(item('domain_three_nodes', 'info',
+                          'With 3 nodes, maintenance of one leaves no room for a failure; 4 keep 3 during it.'))
+
+    readable = {}
+    for node in nodes:
+        p = probes.get(node)
+        if not p or not p.get('readable'):
+            why = (p or {}).get('error') or 'no answer'
+            items.append(item('probe_unreadable', 'refusal', f'{node} could not be read: {why}', node=node))
+            continue
+        readable[node] = p
+
+    ips = {}
+    for node in nodes:
+        entry = _node_entry(cluster_nodes, node)
+        if entry is None:
+            items.append(item('node_not_in_cluster', 'refusal', f'{node} is not a node of this cluster.', node=node))
+            continue
+        nid = _nodeid(entry)
+        if nid is None:
+            items.append(item('nodeid_unreadable', 'refusal', f'The corosync node id of {node} cannot be read.', node=node))
+        elif nid > 254:
+            items.append(item('o2cb_number_differs', 'info',
+                              f'{node} has corosync node id {nid}; o2cb numbers end at 254, so it gets a free one.',
+                              node=node, nodeid=nid))
+        raw = entry.get('ring0_addr') or entry.get('link0')
+        ip = _ipv4(raw) if raw else None
+        if not raw:
+            items.append(item('link0_missing', 'refusal', f'{node} has no corosync link 0 address.', node=node))
+        elif ip is None:
+            items.append(item('link0_not_ipv4', 'refusal',
+                              f'The corosync link 0 address of {node} ({str(raw)[:64]}) is no IPv4 address; o2net '
+                              f'needs one.', node=node))
+        else:
+            ips[node] = ip
+        if entry.get('ring1_addr') or entry.get('link1'):
+            items.append(item('corosync_second_link', 'warning',
+                              f'{node} has a second corosync link; o2net uses link 0 only, so a failure of link 0 '
+                              f'fences the node while corosync stays up.', node=node))
+
+    for node, p in sorted(readable.items()):
+        items.extend(_node_preflight(node, p, ips.get(node), cluster_name))
+
+    vers = pve_versions(readable, versions)
+    known = {n: v for n, v in vers.items() if v}
+    for node in readable:
+        v = vers.get(node)
+        if v is None:
+            items.append(item('pve_version_unknown', 'refusal', f'The Proxmox VE version of {node} cannot be read.',
+                              node=node))
+        elif v < (9, 0, 0):
+            items.append(item('pve_version_too_old', 'refusal',
+                              f'{node} runs Proxmox VE {_vstr(v)}; OCFS2 datastores need 9.0 or newer.', node=node))
+    if len(set(known.values())) > 1:
+        lo = min(known.values())
+        items.append(item('mixed_pve_versions', 'warning',
+                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+                          + f'): live migration from a newer node to {_vstr(lo)} is refused and HA can move a guest back '
+                          f'and forth.', versions={n: _vstr(v) for n, v in known.items()}))
+
+    series = {n: _kernel_series(p['host']['kernel']) for n, p in readable.items() if _ok(p, 'host')}
+    if len(set(s for s in series.values() if s)) > 1:
+        items.append(item('mixed_kernel_series', 'warning',
+                          'The nodes run different kernel series (' + ', '.join(f'{n} {s}' for n, s in sorted(series.items()))
+                          + '): mixed kernels were only tried within one series.'))
+
+    budget = effective_budget(readable, set(wwids) if wwids else None) if readable else \
+        {'known': False, 'problems': ['no node could be read'], 'parts': [], 'worst': None}
+    items.extend(budget_items(budget, preflight=True, chosen=bool(wwids)))
+
+    if readable:
+        items.extend(firewall_items(cluster_name, readable, ips, preflight=True))
+    if wwids:
+        items.extend(_pve_allowlist_items(readable, wwids))
+    return {'ok': not refused(items), 'items': items, 'budget': budget,
+            'versions': {n: _vstr(v) for n, v in vers.items()}}
+
+
+def _node_preflight(node, p, ip, cluster_name):
+    out = []
+    need = ('host', 'packages', 'modules', 'cluster_conf', 'o2cb_conf', 'configfs', 'iscsi_sys',
+            'multipath', 'blockdev', 'net')
+    for sec in need:
+        if not _ok(p, sec) and not (sec == 'multipath' and p.get(sec, {}).get('state') == 'absent'):
+            out.append(item('probe_part_unreadable', 'refusal',
+                            f"{node}: {sec} could not be read ({p.get(sec, {}).get('error') or 'unknown'}).",
+                            node=node, section=sec))
+    if _ok(p, 'host') and p['host']['hostname'] != node:
+        out.append(item('hostname_mismatch', 'refusal',
+                        f"The short host name of {node} is {p['host']['hostname']}; o2cb names nodes by it, it must "
+                        f"equal the node name.", node=node, hostname=p['host']['hostname']))
+    if _ok(p, 'configfs'):
+        others = sorted(c for c in p['configfs']['clusters'] if c != cluster_name)
+        if others:
+            out.append(item('o2cb_cluster_active', 'refusal',
+                            f"{node} is online in the o2cb cluster {', '.join(others)}; a node runs one o2cb cluster.",
+                            node=node, clusters=others))
+    if _ok(p, 'cluster_conf') and p['cluster_conf']['present']:
+        parsed = p['cluster_conf']['parsed']
+        names = sorted({c.get('name') for c in (parsed or {}).get('clusters', []) if c.get('name')})
+        if parsed is None:
+            out.append(item('cluster_conf_unreadable', 'refusal',
+                            f'/etc/ocfs2/cluster.conf on {node} cannot be read; it is not PegaProx\'s to overwrite.',
+                            node=node))
+        elif any(n != cluster_name for n in names):
+            out.append(item('cluster_conf_other_cluster', 'refusal',
+                            f"/etc/ocfs2/cluster.conf on {node} describes the cluster {', '.join(names)}.",
+                            node=node, clusters=names))
+    if _ok(p, 'o2cb_conf') and p['o2cb_conf']['sysconfig']:
+        out.append(item('sysconfig_o2cb_present', 'refusal',
+                        f'{node} has /etc/sysconfig/o2cb; o2cb would take its values over /etc/default/o2cb.', node=node))
+    if _ok(p, 'modules'):
+        m = p['modules']
+        if not m['running_ok']:
+            out.append(item('kernel_module_missing', 'refusal',
+                            f"The running kernel {m['running']} of {node} has no ocfs2 or ocfs2_stack_o2cb module.",
+                            node=node, kernel=m['running']))
+        if m['newest'] and m['newest'] != m['running'] and m['newest_ok'] is False:
+            out.append(item('newest_kernel_module_missing', 'warning',
+                            f"The newest installed kernel {m['newest']} of {node} has no OCFS2 modules: after a reboot "
+                            f"into it the node cannot mount.", node=node, kernel=m['newest']))
+    if _ok(p, 'packages'):
+        pk = p['packages']['packages']
+        missing = [n for n in REQUIRED_PACKAGES if not pk[n]['installed']]
+        broken = [n for n in REQUIRED_PACKAGES if pk[n]['broken']]
+        if broken:
+            out.append(item('package_broken', 'refusal',
+                            f"{node}: {', '.join(broken)} is half installed ({pk[broken[0]]['status']}).",
+                            node=node, packages=broken))
+        if missing:
+            out.append(item('package_install_needed', 'info',
+                            f"{node} needs {', '.join(missing)}; PegaProx installs them only with your consent.",
+                            node=node, packages=missing, consent='package_install'))
+    if _ok(p, 'multipath'):
+        mp = p['multipath']
+        if mp['package_installed'] and not mp['running']:
+            out.append(item('multipathd_not_running', 'warning', f'multipath-tools is installed on {node} but multipathd '
+                            f'does not run; there are no maps to put a datastore on.', node=node))
+        if mp['managed_by_pve'] is True:
+            out.append(item('multipath_managed_by_pve', 'warning',
+                            f'Proxmox VE manages multipath on {node}: the domain\'s LUNs must stay on its multipath list '
+                            f'(Datacenter > SAN), or a change there removes their maps.', node=node))
+        elif mp['managed_by_pve'] is None and mp['running']:
+            out.append(item('multipath_owner_unknown', 'warning',
+                            f'Whether Proxmox VE manages multipath on {node} cannot be told (/etc/pve not mounted).',
+                            node=node))
+    if _ok(p, 'iscsi_sys'):
+        extra = sorted({f for d, fs in p['iscsi_sys']['ifaces'].items() for f in fs if f != 'default'})
+        if extra:
+            out.append(item('iscsi_extra_iface', 'refusal',
+                            f"{node} has iSCSI interface records {', '.join(extra)}: Proxmox VE's iSCSI storage logs in "
+                            f"over every one of them after a reboot and LUNs it uses without multipath get a second "
+                            f"path. Remove them first.", node=node, ifaces=extra))
+        out.extend(_multi_session_items(node, p))
+    if _ok(p, 'net') and ip:
+        addrs = p['net']['addrs']
+        if ip not in addrs:
+            out.append(item('link0_not_on_node', 'refusal',
+                            f'{node} does not carry its corosync link 0 address {ip}.', node=node, ip=ip))
+        elif not _bonded(p['net']['ifaces'], addrs[ip]):
+            out.append(item('link0_single_nic', 'warning',
+                            f'o2net on {node} runs over {addrs[ip]}, which is not a bond: one NIC failure fences the '
+                            f'node.', node=node, iface=addrs[ip]))
+        if p['net']['listen_7777'] and not (_ok(p, 'configfs') and cluster_name in p['configfs']['clusters']):
+            out.append(item('port_7777_in_use', 'refusal',
+                            f'Something listens on TCP {O2NET_PORT} on {node} already; o2net needs that port.',
+                            node=node))
+    return out
+
+
+def _bonded(ifaces, name, depth=0):
+    i = ifaces.get(name)
+    if not i or depth > 4:
+        return False
+    if i['kind'] == 'bond':
+        return True
+    return i['kind'] in ('bridge', 'vlan') and any(_bonded(ifaces, low, depth + 1) for low in i['lower'])
+
+
+def _multi_session_items(node, p):
+    """A target with more than one session whose LUNs are not multipath maps: the second
+    session is a second path that nothing joins."""
+    slaves = _slaves_by_map(p)
+    by_target = {}
+    for sid, s in p['iscsi_sys']['sessions'].items():
+        by_target.setdefault(s['target'] or '?', []).append(s)
+    out = []
+    for target, sessions in sorted(by_target.items()):
+        if len(sessions) < 2:
+            continue
+        loose = sorted({d for s in sessions for d in s['devices'] if d not in slaves})
+        if loose:
+            out.append(item('iscsi_multi_session_without_multipath', 'refusal',
+                            f"{node} has {len(sessions)} sessions to {target} and its devices {', '.join(loose[:6])} "
+                            f"are no multipath paths: LVM or a guest sees the same LUN twice.",
+                            node=node, target=target, devices=loose))
+    return out
+
+
+def _pve_allowlist_items(probes, wwids):
+    out = []
+    for node, p in sorted(probes.items()):
+        if not _ok(p, 'multipath') or p['multipath']['managed_by_pve'] is not True or not _ok(p, 'mp_extra'):
+            continue
+        listed = set(p['mp_extra']['pve_wwids'])
+        missing = sorted(w for w in wwids if w not in listed)
+        if missing:
+            out.append(item('wwid_not_in_pve_allowlist', 'warning',
+                            f"On {node} the LUNs {', '.join(missing)} are not on Proxmox VE's multipath list as far as "
+                            f"its files could be read.", node=node, wwids=missing))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# LUN candidates
+# ---------------------------------------------------------------------------
+
+def _storage_text(entry):
+    return ' '.join(str(v) for k, v in entry.items() if k not in ('digest',)).lower()
+
+
+def _lun_targets(p, wwid):
+    """The iSCSI targets whose sessions carry a path of this map."""
+    if not _ok(p, 'iscsi_sys') or not _ok(p, 'blockdev'):
+        return set()
+    m = p['blockdev']['maps'].get(wwid) or {}
+    paths = {s['name'] for s in m.get('slaves', [])}
+    return {s['target'] for s in p['iscsi_sys']['sessions'].values() if s['target'] and paths & set(s['devices'])}
+
+
+def _ocfs2_rows_by_wwid(p):
+    """{wwid: [rows of mounted.ocfs2 -d]} - a row of a path and the row of its map belong to
+    the same LUN; rows on devices that are no map or path stay under None."""
+    out = {}
+    if not _ok(p, 'ocfs2_devs') or not _ok(p, 'blockdev'):
+        return out
+    slaves = _slaves_by_map(p)
+    maps = p['blockdev']['maps']
+    by_dm = {m['dm']: w for w, m in maps.items()}
+    for row in p['ocfs2_devs']['rows']:
+        dev = row['device']
+        base = posixpath.basename(dev)
+        w = None
+        if dev.startswith('/dev/mapper/') and base in maps:
+            w = base
+        elif dev.startswith('/dev/disk/by-id/dm-uuid-mpath-') and dev[len('/dev/disk/by-id/dm-uuid-mpath-'):] in maps:
+            w = dev[len('/dev/disk/by-id/dm-uuid-mpath-'):]
+        elif base in by_dm:
+            w = by_dm[base]
+        elif base in slaves:
+            w = slaves[base]
+        out.setdefault(w, []).append(row)
+    return out
+
+
+def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=()):
+    """Every LUN that is a multipath map on at least one of `nodes`, by WWID, with what keeps
+    it from becoming a datastore or heartbeat LUN. Needs full probes (signatures, pvs,
+    mounted.ocfs2); a health probe leaves the signature checks unknown, which refuses.
+
+    foreign: {wwid: 'where it is used'} - in storage.cfg of another PegaProx cluster or in
+    another domain of the database; domain_wwids: LUNs this domain uses already.
+
+    Returns [{'wwid', 'size_bytes', 'vendor', 'model', 'serial', 'eligible' bool,
+    'nodes': {node: {'present', 'dm', 'size_bytes', 'active_paths', 'total_paths'}},
+    'refusals': [items]}], sorted by WWID."""
+    nodes = sorted(set(nodes or []))
+    wwids = set()
+    for n in nodes:
+        p = probes.get(n)
+        if _ok(p, 'blockdev'):
+            wwids.update(p['blockdev']['maps'])
+    used = {}
+    for e in storages or ():
+        if isinstance(e, dict):
+            used[e.get('storage') or '?'] = e
+    clone_uuids = {}
+    for n in nodes:
+        for w, rows in _ocfs2_rows_by_wwid(probes.get(n)).items():
+            for r in rows:
+                clone_uuids.setdefault(r['uuid'], set()).add(w)
+    out = []
+    for wwid in sorted(wwids):
+        lun = {'wwid': wwid, 'size_bytes': None, 'vendor': None, 'model': None, 'serial': None,
+               'nodes': {}, 'refusals': []}
+        refs = lun['refusals']
+        idents = {}
+        for n in nodes:
+            p = probes.get(n)
+            entry = {'present': False, 'dm': None, 'size_bytes': None, 'active_paths': None, 'total_paths': None}
+            lun['nodes'][n] = entry
+            if not p or not p.get('readable') or not _ok(p, 'blockdev'):
+                refs.append(item('lun_unreadable', 'refusal', f'{n} could not be read.', node=n, wwid=wwid))
+                continue
+            m = p['blockdev']['maps'].get(wwid)
+            if m is None:
+                refs.append(item('lun_missing_on_node', 'refusal', f'{wwid} is no multipath map on {n}.',
+                                 node=n, wwid=wwid))
+                continue
+            entry.update(present=True, dm=m['dm'], size_bytes=m['size_bytes'])
+            ident = {(s['vendor'], s['model'], s['serial']) for s in m['slaves']}
+            idents[n] = ident
+            if len(ident) > 1:
+                refs.append(item('lun_identity_differs', 'refusal',
+                                 f'The paths of {wwid} on {n} report different vendors, models or serials.',
+                                 node=n, wwid=wwid))
+            refs.extend(_lun_paths(n, p, wwid, entry))
+            refs.extend(_lun_node_refusals(n, p, wwid, m, used))
+        sizes = {e['size_bytes'] for e in lun['nodes'].values() if e['present']}
+        if None in sizes:
+            refs.append(item('lun_size_unknown', 'refusal', f'The size of {wwid} could not be read on every node.',
+                             wwid=wwid))
+        elif len(sizes) > 1:
+            refs.append(item('lun_size_differs', 'refusal',
+                             f"{wwid} has different sizes on the nodes ({', '.join(_gib(s) for s in sorted(sizes))}): "
+                             f"a node has not rescanned.", wwid=wwid))
+        elif sizes:
+            lun['size_bytes'] = sizes.pop()
+        all_ids = set().union(*idents.values()) if idents else set()
+        if len(all_ids) > 1:
+            refs.append(item('lun_identity_differs', 'refusal',
+                             f'{wwid} reports different vendors, models or serials on different nodes.', wwid=wwid))
+        elif all_ids:
+            lun['vendor'], lun['model'], lun['serial'] = next(iter(all_ids))
+        for uuid, ws in clone_uuids.items():
+            if wwid in ws and len(ws - {None}) > 1:
+                others = sorted(w for w in ws if w and w != wwid)
+                refs.append(item('lun_ocfs2_clone', 'refusal',
+                                 f'{wwid} carries the OCFS2 {uuid} that {", ".join(others)} carries as well: a copy '
+                                 f'of a LUN, mounting both corrupts them.', wwid=wwid, uuid=uuid))
+        if wwid in set(domain_wwids or ()):
+            refs.append(item('lun_in_domain', 'refusal', f'{wwid} is a LUN of this domain already.', wwid=wwid))
+        if foreign and wwid in foreign:
+            refs.append(item('lun_used_elsewhere', 'refusal', f'{wwid} is in use elsewhere: {foreign[wwid]}.',
+                             wwid=wwid))
+        lun['eligible'] = not refs
+        out.append(lun)
+    return out
+
+
+def _lun_paths(n, p, wwid, entry):
+    if not _ok(p, 'multipath'):
+        return [item('lun_unreadable', 'refusal', f'The multipath state of {n} could not be read.', node=n, wwid=wwid)]
+    dev = next((d for d in p['multipath']['devices'] if d['wwid'] == wwid), None)
+    if dev is None:
+        return [item('lun_missing_on_node', 'refusal', f'multipathd on {n} does not list {wwid}.', node=n, wwid=wwid)]
+    entry['active_paths'], entry['total_paths'] = dev['active_paths'], dev['total_paths']
+    if dev['active_paths'] < 1:
+        return [item('lun_no_active_path', 'refusal', f'{wwid} has no active path on {n}.', node=n, wwid=wwid)]
+    if dev['active_paths'] < 2:
+        return [item('lun_single_path', 'refusal',
+                     f'{wwid} has {dev["active_paths"]} active path of {dev["total_paths"]} on {n}; a datastore needs '
+                     f'at least 2 so that one failure does not take the node out.', node=n, wwid=wwid,
+                     active=dev['active_paths'])]
+    return []
+
+
+def _lun_node_refusals(n, p, wwid, m, used):
+    out = []
+    if m['holders']:
+        out.append(item('lun_has_holders', 'refusal', f"{wwid} is held by {', '.join(m['holders'])} on {n}.",
+                        node=n, wwid=wwid))
+    devs = {m['dm'], wwid} | {s['name'] for s in m['slaves']}
+    if m['maj_min'] and m['maj_min'] in p['blockdev']['mounted']:
+        out.append(item('lun_mounted', 'refusal', f'{wwid} is mounted on {n}.', node=n, wwid=wwid))
+    if any(posixpath.basename(s) in devs or s == f'/dev/mapper/{wwid}' for s in p['blockdev']['swaps']):
+        out.append(item('lun_mounted', 'refusal', f'{wwid} is swap on {n}.', node=n, wwid=wwid))
+
+    sig = p.get('signatures') or {}
+    if sig.get('state') != 'ok' or m['dm'] not in sig['maps']:
+        why = 'late' if sig.get('state') == 'ok' and m['dm'] in sig.get('late', []) else 'not read'
+        out.append(item('lun_unreadable', 'refusal',
+                        f'The signatures of {wwid} on {n} could not be read ({why}).', node=n, wwid=wwid))
+    else:
+        s = sig['maps'][m['dm']]
+        if s['wipefs']['state'] != 'ok' or s['blkid']['state'] != 'ok':
+            state = 'hangs' if 'hanging' in (s['wipefs']['state'], s['blkid']['state']) else 'failed'
+            out.append(item('lun_unreadable', 'refusal', f'Reading the signatures of {wwid} on {n} {state}.',
+                            node=n, wwid=wwid))
+        else:
+            types = sorted({r['type'] for r in s['wipefs']['rows']} | {s['blkid']['values'].get('TYPE', '')} - {''})
+            pt = s['blkid']['values'].get('PTTYPE') or next((t for t in types if t in PTTYPES), None)
+            if pt:
+                out.append(item('lun_has_partition_table', 'refusal', f'{wwid} has a {pt} partition table on {n}.',
+                                node=n, wwid=wwid))
+            if 'ocfs2' in types:
+                lab = s['blkid']['values'].get('LABEL')
+                out.append(item('lun_has_ocfs2', 'refusal',
+                                f"{wwid} holds an OCFS2{' labelled ' + lab if lab else ''} on {n}.", node=n, wwid=wwid))
+            if 'LVM2_member' in types:
+                out.append(item('lun_is_lvm_pv', 'refusal', f'{wwid} is an LVM physical volume on {n}.',
+                                node=n, wwid=wwid))
+            rest = [t for t in types if t not in ('ocfs2', 'LVM2_member') and t not in PTTYPES]
+            if rest:
+                out.append(item('lun_has_signature', 'refusal', f"{wwid} carries {', '.join(rest)} on {n}.",
+                                node=n, wwid=wwid, types=rest))
+    pvs = p.get('pvs') or {}
+    if pvs.get('state') != 'ok':
+        out.append(item('lun_unreadable', 'refusal', f'The LVM physical volumes of {n} could not be read.',
+                        node=n, wwid=wwid))
+    else:
+        vgs = sorted({pv['vg'] or '-' for pv in pvs['pvs'] if pv['dev'] in devs})
+        if vgs:
+            out.append(item('lun_is_lvm_pv', 'refusal', f"{wwid} is in the volume group {', '.join(vgs)} on {n}.",
+                            node=n, wwid=wwid, vgs=vgs))
+            for sid, e in used.items():
+                if e.get('type') == 'lvm' and e.get('vgname') in vgs:
+                    out.append(item('lun_in_storage_cfg', 'refusal', f'{wwid} carries the storage {sid}.',
+                                    node=n, wwid=wwid, storage=sid))
+    rows = _ocfs2_rows_by_wwid(p).get(wwid) or []
+    if (p.get('ocfs2_devs') or {}).get('state') != 'ok' and (p.get('ocfs2_devs') or {}).get('state') != 'absent':
+        out.append(item('lun_unreadable', 'refusal', f'mounted.ocfs2 could not scan {n}.', node=n, wwid=wwid))
+    elif rows and not any(i['code'] == 'lun_has_ocfs2' for i in out):
+        clusters = sorted({r['cluster'] or '-' for r in rows})
+        out.append(item('lun_has_ocfs2', 'refusal', f"{wwid} holds an OCFS2 of the cluster {', '.join(clusters)} on {n}.",
+                        node=n, wwid=wwid))
+    for sid, e in used.items():
+        if wwid.lower() in _storage_text(e):
+            out.append(item('lun_in_storage_cfg', 'refusal', f'{wwid} is named in the storage {sid}.',
+                            node=n, wwid=wwid, storage=sid))
+    targets = _lun_targets(p, wwid)
+    for sid, e in used.items():
+        if e.get('type') == 'iscsi' and e.get('target') in targets:
+            content = {c.strip() for c in str(e.get('content') or '').split(',') if c.strip()}
+            out.append(item('lun_target_in_pve_iscsi', 'refusal' if 'images' in content else 'warning',
+                            f"{wwid} sits on the target {e.get('target')} of the iSCSI storage {sid}"
+                            f"{', which hands its LUNs to guests' if 'images' in content else ''}.",
+                            node=n, wwid=wwid, storage=sid))
+    # one item per code and node is enough
+    seen, uniq = set(), []
+    for i in out:
+        key = (i['code'], i.get('storage'))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(i)
+    return uniq
+
+
+# ---------------------------------------------------------------------------
+# the deep check of one LUN
+# ---------------------------------------------------------------------------
+
+def deep_check_items(node, res, *, size_bytes=None):
+    """Refusals from a parse_deep() result of one node. Nothing read means nothing known:
+    every part that did not come back refuses. size_bytes: the size the LUN list showed."""
+    w = res.get('wwid')
+    out = [item('deep_masking', 'info',
+                'These checks catch data in the places they read; only LUN masking on the array to exactly the '
+                'domain nodes rules out use by another host for sure.', node=node, wwid=w)]
+    if not res.get('readable'):
+        out.append(item('deep_unreadable', 'refusal', f"The deep check on {node} gave no answer: {res.get('error')}",
+                        node=node, wwid=w))
+        return out
+    if res['dm'] is None:
+        out.append(item('deep_no_map', 'refusal', f'{w} is no multipath map on {node}.', node=node, wwid=w))
+        return out
+    if res['size_bytes'] is None or res['size_bytes'] < 32 * 1024 * 1024:
+        out.append(item('deep_size_unknown', 'refusal', f'The size of {w} on {node} could not be read.', node=node, wwid=w))
+    elif size_bytes is not None and res['size_bytes'] != size_bytes:
+        out.append(item('deep_size_differs', 'refusal',
+                        f"{w} is {_gib(res['size_bytes'])} on {node}, the LUN list showed {_gib(size_bytes)}.",
+                        node=node, wwid=w))
+    if res['holders']:
+        out.append(item('deep_holders', 'refusal', f"{w} is held by {', '.join(res['holders'])} on {node}.",
+                        node=node, wwid=w))
+    for key, where in (('head', 'first'), ('tail', 'last')):
+        part = res[key]
+        if part is None or part['bytes'] != ocfs2_probe.EDGE_BYTES:
+            out.append(item('deep_edges_unread', 'refusal', f'The {where} 16 MiB of {w} could not be read on {node}.',
+                            node=node, wwid=w))
+        elif part['nonzero']:
+            out.append(item(f'deep_{key}_not_zero', 'refusal',
+                            f"The {where} 16 MiB of {w} are not empty ({part['nonzero']} bytes not zero).",
+                            node=node, wwid=w))
+    s = res['samples']
+    if s['read'] < s['count']:
+        out.append(item('deep_samples_unread', 'refusal',
+                        f"Only {s['read']} of {s['count']} samples of {w} could be read on {node}.", node=node, wwid=w))
+    if s['nonzero']:
+        out.append(item('deep_samples_not_zero', 'refusal',
+                        f"{len(s['nonzero'])} of {s['count']} samples of {w} hold data (first at "
+                        f"{_gib(s['nonzero'][0])}).", node=node, wwid=w, offsets=s['nonzero'][:16]))
+    pr = res['pr']
+    if pr['state'] == 'ok':
+        if pr['keys']:
+            out.append(item('deep_pr_registrations', 'refusal',
+                            f"{w} has {len(pr['keys'])} SCSI-3 registration(s): another host uses it.", node=node, wwid=w))
+        if pr['reservation']:
+            out.append(item('deep_pr_reservation', 'refusal', f'{w} has a SCSI-3 reservation: another host holds it.',
+                            node=node, wwid=w))
+    elif pr['state'] == 'unsupported':
+        out.append(item('deep_pr_unsupported', 'warning',
+                        f'{w} does not answer SCSI-3 persistent reservation queries; registrations cannot be checked.',
+                        node=node, wwid=w))
+    else:
+        out.append(item('deep_pr_unknown', 'refusal',
+                        f"The SCSI-3 registrations of {w} could not be read on {node}"
+                        f"{' (sg3-utils is not installed)' if pr['state'] == 'absent' else ''}.", node=node, wwid=w))
+    sig = res['signatures']
+    if sig['state'] != 'ok':
+        out.append(item('deep_signature_unread', 'refusal', f'The signatures of {w} could not be read on {node}.',
+                        node=node, wwid=w))
+    else:
+        types = sorted({r['type'] for r in sig['rows']} | ({sig['blkid'].get('TYPE')} - {None})
+                       | ({sig['blkid'].get('PTTYPE')} - {None}))
+        if types:
+            out.append(item('deep_signature', 'refusal', f"{w} carries {', '.join(types)} on {node}.",
+                            node=node, wwid=w, types=types))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# storages on OCFS2 mounts
+# ---------------------------------------------------------------------------
+
+def _norm(path):
+    """A normalised absolute path, None for a relative one."""
+    if not isinstance(path, str) or not path.startswith('/') or '\x00' in path:
+        return None
+    return posixpath.normpath(path)
+
+
+def _walks_up(path):
+    return isinstance(path, str) and '..' in path.split('/')
+
+
+def _under(path, mp):
+    return path == mp or path.startswith(mp.rstrip('/') + '/')
+
+
+def storages_on_mounts(storages, mountpoints):
+    """{storeid: {'mountpoint', 'path', 'entry', 'unclear'}} for every dir storage whose path
+    is an OCFS2 mountpoint or lies below one (several PVE storages can point into one mount).
+    A path with '..' in it is taken as it reads once normalised and marked unclear: through a
+    symlink it may land elsewhere, but leaving it out would leave its disks unchecked."""
+    mps = sorted({m for m in (_norm(x) for x in mountpoints or ()) if m}, key=len, reverse=True)
+    out = {}
+    for e in storages or ():
+        if not isinstance(e, dict) or e.get('type') != 'dir':
+            continue
+        path = _norm(e.get('path'))
+        if not path:
+            continue
+        mp = next((m for m in mps if _under(path, m)), None)
+        if mp:
+            out[e.get('storage')] = {'mountpoint': mp, 'path': path, 'entry': e,
+                                     'unclear': _walks_up(e.get('path'))}
+    return out
+
+
+def snapshot_mode(entry):
+    return 'volume-chain' if str(entry.get('snapshot-as-volume-chain', '0')).strip() in TRUE else 'internal'
+
+
+def storage_nodes(entry):
+    return {n.strip() for n in str(entry.get('nodes') or '').split(',') if n.strip()}
+
+
+def storage_disabled(entry):
+    return str(entry.get('disable', '0')).strip() in TRUE
+
+
+def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cluster_node_names=None):
+    """Each PVE storage on an OCFS2 mount: snapshot mode, preallocation, is_mountpoint,
+    shared, content, nodes, and PVE 9 for volume chains. on_mounts from storages_on_mounts();
+    versions {node: (major, minor, patch) or None}."""
+    out = []
+    by_mp = {}
+    for sid, s in sorted(on_mounts.items()):
+        e, mp, path = s['entry'], s['mountpoint'], s['path']
+        by_mp.setdefault(mp, []).append(sid)
+        if storage_disabled(e):
+            out.append(item('storage_disabled', 'info',
+                            f'The storage {sid} on {mp} is disabled: Proxmox VE lists none of its volumes, so the '
+                            f'guest disks on it are checked once it is enabled again.', storage=sid))
+        if s.get('unclear'):
+            out.append(item('storage_path_unclear', 'warning',
+                            f"The path of the storage {sid} ({str(e.get('path'))[:120]}) walks up with '..'; PegaProx "
+                            f"takes it for {path} on {mp}, a symlink on the way could make it something else.",
+                            storage=sid))
+        ism = str(e.get('is_mountpoint') or '').strip()
+        ism_path = _norm(ism) if ism.startswith('/') else None
+        if not ism or ism.lower() in ('0', 'no', 'false', 'off'):
+            out.append(item('storage_not_mountpoint', 'critical',
+                            f'The storage {sid} ({path}) has no is_mountpoint: with {mp} not mounted Proxmox VE writes '
+                            f'into the empty directory underneath.', storage=sid))
+        elif ism.lower() in TRUE:
+            if path != mp:
+                out.append(item('storage_mountpoint_wrong_path', 'warning',
+                                f'The storage {sid} ({path}) lies below {mp} but is_mountpoint asks {path} itself to be '
+                                f'a mount; it never becomes active. Set is_mountpoint to {mp}.', storage=sid))
+        elif ism_path != mp:
+            if ism_path and _under(ism_path, mp):
+                out.append(item('storage_mountpoint_wrong_path', 'warning',
+                                f'The storage {sid} waits for {ism_path} to be a mount, which it never is; set '
+                                f'is_mountpoint to {mp}.', storage=sid))
+            else:
+                out.append(item('storage_not_mountpoint', 'critical',
+                                f'The storage {sid} ({path}) waits for {ism[:120]} instead of the OCFS2 mount {mp}: with '
+                                f'{mp} not mounted Proxmox VE writes into the empty directory.', storage=sid))
+        pre = str(e.get('preallocation') or '').strip()
+        if pre != 'off':
+            out.append(item('storage_preallocation', 'warning',
+                            f"The storage {sid} preallocates ({pre or 'metadata, the default'}): new disks are no longer "
+                            f"thin on the array.", storage=sid))
+        if str(e.get('shared', '0')).strip() not in TRUE:
+            out.append(item('storage_not_shared', 'warning',
+                            f'The storage {sid} is not marked shared: migration and HA copy or refuse its disks.',
+                            storage=sid))
+        content = sorted({c.strip() for c in str(e.get('content') or '').split(',') if c.strip()})
+        odd = [c for c in content if c != 'images']
+        if odd:
+            out.append(item('storage_content_unsupported', 'warning',
+                            f"The storage {sid} also takes {', '.join(odd)}; on OCFS2 only images are supported.",
+                            storage=sid, content=content))
+        nodes = storage_nodes(e) or set(cluster_node_names or ())
+        if domain_nodes is not None:
+            outside = sorted(n for n in nodes if n not in set(domain_nodes))
+            if outside or not storage_nodes(e) and cluster_node_names is None:
+                out.append(item('storage_nodes_outside_domain', 'warning',
+                                f"The storage {sid} is offered on "
+                                f"{', '.join(outside) if outside else 'every node'}, not just on the domain nodes.",
+                                storage=sid, nodes=outside))
+        mode = snapshot_mode(e)
+        if mode == 'volume-chain':
+            scope = nodes or set(domain_nodes or ()) or set(versions)
+            bad = sorted(n for n in scope if versions.get(n) is not None and versions[n] < (9, 0, 0))
+            if preflight:
+                # before the storage exists a version that cannot be read is no 9
+                bad = sorted(set(bad) | {n for n in scope if versions.get(n) is None})
+            if bad:
+                out.append(item('volume_chain_needs_pve9', 'refusal' if preflight else 'warning',
+                                f"The storage {sid} keeps snapshots as volume chains, which need Proxmox VE 9 on every "
+                                f"node; {', '.join(bad)} runs an older version or one that cannot be read.",
+                                storage=sid, nodes=bad))
+            out.append(item('snapshots_volume_chain', 'info',
+                            f'The storage {sid} keeps snapshots as volume chains: a create stops the VM about 0.3 s '
+                            f'whatever the size, a delete not at all; still a technology preview on Directory '
+                            f'storages in Proxmox VE 9.3.', storage=sid, mode=mode))
+        else:
+            out.append(item('snapshots_internal', 'info',
+                            f'The storage {sid} keeps snapshots inside the qcow2: a create stops the VM and a delete '
+                            f'stops the I/O of all its disks, both longer the more of the disk is allocated (measured: '
+                            f'2.0 s and 1.75 s with 200 GiB allocated).', storage=sid, mode=mode))
+    for mp, sids in sorted(by_mp.items()):
+        if len(sids) > 1:
+            out.append(item('storages_share_mount', 'info',
+                            f"The storages {', '.join(sids)} all live on {mp}.", storages=sids, mountpoint=mp))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# guest disks
+# ---------------------------------------------------------------------------
+
+def drive_options(value):
+    """(volume, {option: value}) of a drive string 'store:vol,aio=native,discard=on'."""
+    parts = str(value or '').split(',')
+    opts = {}
+    for p in parts[1:]:
+        k, sep, v = p.partition('=')
+        if sep:
+            opts[k.strip()] = v.strip()
+    vol = parts[0].strip()
+    if '=' in vol and vol.startswith('file='):
+        vol = vol[5:]
+    return vol, opts
+
+
+def disk_scan(guests, on_mounts):
+    """Guest disks on the PVE storages of on_mounts: io_uring or no aio (PVE's default for dir
+    storages, EIO on OCFS2 over multipath when the qcow2 grows) is critical, discard=on a
+    warning. A pending aio change counts as not applied until the guest is stopped and
+    started."""
+    sids = set(on_mounts)
+    out = []
+    for g in guests or ():
+        if not isinstance(g, dict) or not isinstance(g.get('config'), dict):
+            continue
+        node, vmid, kind = g.get('node'), g.get('vmid'), g.get('type') or 'qemu'
+        cfg, pending = g['config'], g.get('pending') or {}
+        for key, val in sorted(cfg.items()):
+            if not isinstance(val, str):
+                continue
+            vol, opts = drive_options(val)
+            sid = vol.split(':', 1)[0] if ':' in vol else None
+            if sid not in sids:
+                continue
+            where = {'node': node, 'vmid': vmid, 'disk': key, 'storage': sid}
+            if kind == 'lxc':
+                if CT_DISK_KEY.match(key):
+                    out.append(item('container_on_ocfs2', 'warning',
+                                    f'Container {vmid} has {key} on {sid}; containers on OCFS2 are not supported.',
+                                    **where))
+                continue
+            if SPECIAL_DISK_KEY.match(key):
+                out.append(item('disk_no_aio_option', 'info',
+                                f'VM {vmid} has {key} on {sid}; that drive takes no aio option.', **where))
+                continue
+            if not DISK_KEY.match(key) or opts.get('media') == 'cdrom':
+                continue
+            aio = opts.get('aio')
+            if aio in (None, '', 'io_uring'):
+                pend_aio = drive_options(pending.get(key))[1].get('aio') if pending.get(key) else None
+                fixed = pend_aio in ('native', 'threads')
+                out.append(item('disk_io_uring', 'critical',
+                                f"VM {vmid} {key} on {sid} uses io_uring{' (no aio set, the Proxmox VE default)' if not aio else ''}: "
+                                f"writes that grow its qcow2 fail with I/O errors. "
+                                + ('aio=native is pending: stop and start the VM (a reboot inside it is not enough).'
+                                   if fixed else 'Set aio=native, then stop and start the VM.'),
+                                implicit=not aio, pending_fix=fixed, **where))
+            if opts.get('discard') == 'on':
+                out.append(item('disk_discard_on', 'warning',
+                                f'VM {vmid} {key} on {sid} has discard=on, untested on OCFS2.', **where))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# local alloc window
+# ---------------------------------------------------------------------------
+
+def _pow2_floor(n):
+    return 1 << (int(n).bit_length() - 1) if n >= 1 else 0
+
+
+def recommended_localalloc_mb(size_bytes, nodes, slots=None):
+    """localalloc in MB for a volume: min(4096, size / (4 x nodes)) rounded down to a power of
+    two, never below the kernel's own default (256 MB, less for a volume too small for that
+    on each slot). Each mounted node reserves this much of the volume."""
+    nodes = max(1, int(nodes))
+    size_mb = max(0, int(size_bytes)) // (1024 * 1024)
+    floor = min(LA_KERNEL_DEFAULT_MB, size_mb // max(1, int(slots or nodes)))
+    want = _pow2_floor(min(LA_MAX_MB, size_mb // (4 * nodes)))
+    return max(floor, want, 1)
+
+
+def localalloc_reserved_bytes(localalloc_mb, nodes):
+    """What the local alloc windows of `nodes` mounted nodes keep from the free space."""
+    return int(localalloc_mb) * 1024 * 1024 * int(nodes)
+
+
+def localalloc_items(datastores, probes, nodes, previous=None):
+    """For each mounted datastore of the domain: the local alloc window below the
+    recommendation, a throttled or disabled window, and LAWinMoves grown since the previous
+    run (the window is too small for the load: an allocating writer stalls for the whole dead
+    time when a node dies). datastores: [{'storeid', 'uuid', 'size_bytes', 'slots'?}];
+    previous: {node: {UUID: LAWinMoves}} of the last run.
+
+    Returns (items, moves) - moves is the {node: {UUID: LAWinMoves}} to hand in next time."""
+    out, moves = [], {}
+    count = len(set(nodes))
+    for ds in datastores or ():
+        uuid = str(ds.get('uuid') or '').replace('-', '').upper()
+        rec = recommended_localalloc_mb(ds.get('size_bytes') or 0, count, ds.get('slots'))
+        for node in sorted(set(nodes)):
+            p = probes.get(node)
+            if not _ok(p, 'fs_state') or not _ok(p, 'mounts'):
+                continue
+            vol = p['fs_state']['volumes'].get(uuid)
+            if vol is None:
+                continue
+            mnt = next((m for m in p['mounts']['mounts'] if m['maj_min'] == vol['device']), None)
+            la = mnt['options']['localalloc_mb'] if mnt else None
+            if la is None and vol['la_size_bits'] and vol['cluster_size']:
+                la = vol['la_size_bits'] * vol['cluster_size'] // (1024 * 1024)
+            if la is not None and la < rec:
+                out.append(item('localalloc_below_recommendation', 'warning',
+                                f"{ds.get('storeid')} on {node} mounts with a local alloc window of {la} MB, "
+                                f"{rec} MB recommended: allocating writers stall until a dead node is evicted.",
+                                node=node, storage=ds.get('storeid'), localalloc_mb=la, recommended_mb=rec))
+            if vol['la_state'] is not None and vol['la_state'] != 1:
+                out.append(item('localalloc_throttled', 'warning',
+                                f"The local alloc window of {ds.get('storeid')} on {node} is "
+                                f"{'throttled' if vol['la_state'] == 2 else 'off'} (state {vol['la_state']}): the volume "
+                                f"runs low on contiguous free space.", node=node, storage=ds.get('storeid')))
+            cur = vol['la_win_moves']
+            if cur is not None:
+                moves.setdefault(node, {})[uuid] = cur
+                before = ((previous or {}).get(node) or {}).get(uuid)
+                # a remount starts the counter again
+                if before is not None and cur > before:
+                    out.append(item('localalloc_window_moves', 'warning',
+                                    f"{ds.get('storeid')} on {node} moved its local alloc window {cur - before} time(s) "
+                                    f"since the last check: the window is too small for this load.",
+                                    node=node, storage=ds.get('storeid'), moves=cur - before))
+    return out, moves
+
+
+# ---------------------------------------------------------------------------
+# returning freed space to the array
+# ---------------------------------------------------------------------------
+
+def unmap_supported(probe, wwid):
+    """True when the map passes discards and a path is provisioned for unmap, False when
+    not, None when it cannot be told."""
+    if not _ok(probe, 'blockdev'):
+        return None
+    m = probe['blockdev']['maps'].get(wwid)
+    if m is None or m['discard_max_bytes'] is None:
+        return None
+    modes = {s['provisioning_mode'] for s in m['slaves']}
+    return m['discard_max_bytes'] > 0 and bool(modes & set(UNMAP_MODES))
+
+
+def trim_items(probes, data_wwids):
+    """A data LUN that takes unmap while no domain node runs fstrim.timer: freed space stays
+    allocated on the array (no online discard on OCFS2)."""
+    supported = []
+    for w in sorted(set(data_wwids or ())):
+        if any(unmap_supported(p, w) for p in probes.values()):
+            supported.append(w)
+    if not supported:
+        return []
+    timers = {}
+    for node, p in probes.items():
+        if _ok(p, 'units'):
+            u = p['units']['units'].get('fstrim.timer') or {}
+            timers[node] = u.get('enabled') in ('enabled', 'enabled-runtime', 'static') and True
+    if any(timers.values()):
+        return []
+    if len(timers) < len(probes):
+        return []          # a node not read may run it; health reports that node as unknown
+    return [item('trim_not_scheduled', 'warning',
+                 f"{', '.join(supported)} take unmap, but no domain node runs fstrim.timer: freed space is not "
+                 f"returned to the array.", wwids=supported)]
+
+
+# ---------------------------------------------------------------------------
+# discovery
+# ---------------------------------------------------------------------------
+
+def discover(probes, *, managed=(), storages=()):
+    """OCFS2 domains the nodes run or are configured for that the database does not know.
+    managed: o2cb cluster names PegaProx manages. Nothing is written anywhere.
+
+    Returns [{'cluster_name', 'heartbeat_mode', 'dead_threshold', 'nodes' {node: {'online'
+    bool, 'configured' bool, 'members' [names], 'local_number'}}, 'members' [names of the
+    o2cb node list], 'regions' [UUID], 'datastores' [{'uuid', 'label', 'mountpoint',
+    'mounted_on' [node], 'wwid', 'storages' [storeid]}], 'unreadable' [node]}]."""
+    managed = set(managed or ())
+    found = {}
+    unreadable = sorted(n for n, p in probes.items() if not p or not p.get('readable'))
+
+    def dom(name):
+        return found.setdefault(name, {'cluster_name': name, 'heartbeat_mode': None, 'dead_threshold': None,
+                                       'nodes': {}, 'members': set(), 'regions': set(), 'datastores': {},
+                                       'unreadable': list(unreadable)})
+    for node in sorted(probes):
+        p = probes[node]
+        if _ok(p, 'configfs'):
+            for name, c in p['configfs']['clusters'].items():
+                if name in managed:
+                    continue
+                d = dom(name)
+                d['heartbeat_mode'] = d['heartbeat_mode'] or c['hb_mode']
+                d['dead_threshold'] = d['dead_threshold'] or c['dead_threshold']
+                d['members'].update(c['nodes'])
+                d['regions'].update(c['regions'])
+                local = next((v['num'] for v in c['nodes'].values() if v['local']), None)
+                d['nodes'].setdefault(node, {'online': False, 'configured': False, 'members': [], 'local_number': None})
+                d['nodes'][node].update(online=True, members=sorted(c['nodes']), local_number=local)
+        if _ok(p, 'cluster_conf') and p['cluster_conf']['parsed']:
+            parsed = p['cluster_conf']['parsed']
+            for c in parsed['clusters']:
+                name = c.get('name')
+                if not name or name in managed:
+                    continue
+                d = dom(name)
+                d['heartbeat_mode'] = d['heartbeat_mode'] or c.get('heartbeat_mode')
+                d['nodes'].setdefault(node, {'online': False, 'configured': False, 'members': [], 'local_number': None})
+                d['nodes'][node]['configured'] = True
+                d['members'].update(n.get('name') for n in parsed['nodes'] if n.get('cluster') == name and n.get('name'))
+                d['regions'].update(h.get('region', '').upper() for h in parsed['heartbeats']
+                                    if h.get('cluster') == name and h.get('region'))
+    # datastores: OCFS2 mounts and fs_state of the nodes in each domain, and what
+    # mounted.ocfs2 found of that cluster on a full probe
+    for name, d in found.items():
+        for node, view in d['nodes'].items():
+            p = probes.get(node)
+            # a node runs one o2cb cluster: its cluster OCFS2 mounts are this domain's
+            if not view['online'] or not _ok(p, 'mounts'):
+                continue
+            vols = p['fs_state']['volumes'] if _ok(p, 'fs_state') else {}
+            for m in p['mounts']['mounts']:
+                if m['options'].get('cluster_stack') not in (None, 'o2cb'):
+                    continue
+                uuid = next((u for u, v in vols.items() if v['device'] == m['maj_min']), None)
+                key = uuid or m['target']
+                ds = d['datastores'].setdefault(key, {'uuid': uuid, 'label': None, 'mountpoint': m['target'],
+                                                      'mounted_on': [], 'wwid': None, 'storages': []})
+                if uuid:
+                    ds['label'] = vols[uuid]['label']
+                ds['mounted_on'].append(node)
+                src = posixpath.basename(m['source'])
+                if _ok(p, 'blockdev') and src in p['blockdev']['maps']:
+                    ds['wwid'] = src
+                elif _ok(p, 'blockdev'):
+                    ds['wwid'] = next((w for w, mm in p['blockdev']['maps'].items() if mm['maj_min'] == m['maj_min']),
+                                      ds['wwid'])
+            for w, rows in _ocfs2_rows_by_wwid(p).items():
+                for r in rows:
+                    if r['cluster'] != name or r['uuid'] in {u for u in d['regions']}:
+                        continue
+                    ds = d['datastores'].setdefault(r['uuid'], {'uuid': r['uuid'], 'label': r['label'], 'mountpoint': None,
+                                                                'mounted_on': [], 'wwid': w, 'storages': []})
+                    ds['wwid'] = ds['wwid'] or w
+        mps = {ds['mountpoint'] for ds in d['datastores'].values() if ds['mountpoint']}
+        on = storages_on_mounts(storages, mps)
+        for ds in d['datastores'].values():
+            ds['storages'] = sorted(sid for sid, s in on.items() if s['mountpoint'] == ds['mountpoint'])
+            ds['mounted_on'] = sorted(set(ds['mounted_on']))
+    out = []
+    for name in sorted(found):
+        d = found[name]
+        d['members'] = sorted(m for m in d['members'] if m)
+        d['regions'] = sorted(r for r in d['regions'] if r)
+        d['datastores'] = sorted(d['datastores'].values(), key=lambda x: (x['mountpoint'] or '', x['uuid'] or ''))
+        d['items'] = [item('domain_unmanaged', 'info',
+                           f"The OCFS2 domain {name} runs on {', '.join(sorted(d['nodes']))} and is not managed by "
+                           f"PegaProx.", cluster=name)]
+        out.append(d)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# a running domain
+# ---------------------------------------------------------------------------
+
+def _unknown(node, what, why=None):
+    return {'node': node, 'what': what, 'why': why}
+
+
+def health(domain, probes, *, storages=None, guests=None, previous=None, cluster_nodes=None, versions=None):
+    """The state of a managed (or discovered) domain from one probe per node.
+
+    domain: {'cluster_name', 'threshold' int|None, 'generation' (sha256 of the expected
+    cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid],
+    'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
+    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}.
+
+    Returns {'state': 'critical' | 'unknown' | 'warning' | 'ok', 'items' [...],
+    'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run}.
+    A node that could not be read, or a part of it, is unknown - never ok."""
+    name = domain['cluster_name']
+    nodes = sorted(domain.get('nodes') or {})
+    items, unknown = [], []
+    readable = {}
+    for n in nodes:
+        p = probes.get(n)
+        if not p or not p.get('readable'):
+            unknown.append(_unknown(n, 'probe', (p or {}).get('error') or 'no answer'))
+        else:
+            readable[n] = p
+
+    hashes = {}
+    for n, p in readable.items():
+        cc = p['cluster_conf']
+        if cc['state'] != 'ok':
+            unknown.append(_unknown(n, 'cluster.conf', cc['error']))
+            continue
+        if not cc['present']:
+            items.append(item('cluster_conf_missing', 'critical', f'{n} has no /etc/ocfs2/cluster.conf.', node=n))
+            continue
+        hashes[n] = cc['sha256']
+    if len(set(hashes.values())) > 1:
+        groups = {}
+        for n, h in hashes.items():
+            groups.setdefault(h, []).append(n)
+        items.append(item('cluster_conf_differs', 'critical',
+                          'cluster.conf differs between the nodes (' + '; '.join(
+                              f"{', '.join(sorted(v))}: {k[:12]}" for k, v in sorted(groups.items())) + ').'))
+    elif hashes and domain.get('generation') and set(hashes.values()) != {domain['generation']}:
+        items.append(item('cluster_conf_drift', 'warning',
+                          'cluster.conf on the nodes is not the one PegaProx wrote; it changes nothing until you '
+                          'decide.', expected=domain['generation'][:12], found=next(iter(hashes.values()))[:12]))
+
+    member_sets = {}
+    thresholds = {}
+    for n, p in readable.items():
+        cf, units = p['configfs'], p['units']
+        if cf['state'] != 'ok':
+            unknown.append(_unknown(n, 'configfs', cf['error']))
+            continue
+        clusters = cf['clusters']
+        others = sorted(c for c in clusters if c != name)
+        if others:
+            items.append(item('o2cb_other_cluster', 'critical', f"{n} runs the o2cb cluster {', '.join(others)}.", node=n))
+        c = clusters.get(name)
+        active = units['state'] == 'ok' and (units['units']['o2cb.service']['active'] == 'active')
+        if c is None:
+            items.append(item('o2cb_not_running', 'critical',
+                              f'{n} is not online in {name}: it cannot mount the datastores.', node=n))
+            continue
+        if units['state'] == 'ok' and not active:
+            items.append(item('o2cb_not_running', 'critical', f'o2cb.service is not active on {n}.', node=n))
+        member_sets[n] = tuple(sorted((k, v['num'], v['ip']) for k, v in c['nodes'].items()))
+        thresholds[n] = c['dead_threshold']
+        if c['hb_mode'] != 'global':
+            items.append(item('heartbeat_mode', 'critical',
+                              f"{n} heartbeats in {c['hb_mode'] or 'no'} mode, not global.", node=n))
+        want = domain['nodes'].get(n) or {}
+        mine = c['nodes'].get(n)
+        if mine and ((want.get('number') is not None and mine['num'] != want['number'])
+                     or (want.get('ip') and mine['ip'] != want['ip'])):
+            items.append(item('node_identity_changed', 'warning',
+                              f"{n} runs as o2cb node {mine['num']} on {mine['ip']}, PegaProx has {want.get('number')} "
+                              f"on {want.get('ip')}: the correction needs the domain stopped.", node=n))
+    if len(set(member_sets.values())) > 1:
+        items.append(item('configfs_nodes_differ', 'critical',
+                          'The nodes run with different o2cb node lists: a node whose list differs cannot mount.'))
+    configured = domain.get('threshold')
+    drift = sorted({t for t in thresholds.values() if t is not None} - ({configured} if configured else set()))
+    if len(set(thresholds.values())) > 1 or (configured and drift):
+        items.append(item('threshold_drift', 'warning',
+                          'The heartbeat threshold differs: ' + ', '.join(f'{n} {t}' for n, t in sorted(thresholds.items()))
+                          + (f' (PegaProx set {configured})' if configured else '') + '.'))
+
+    numbers = {v.get('number') for v in domain['nodes'].values() if v.get('number') is not None}
+    for n, p in readable.items():
+        hb = p['o2hb']
+        if hb['state'] != 'ok' or not hb['available']:
+            if p['configfs']['state'] == 'ok' and name in p['configfs']['clusters']:
+                unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
+            continue
+        regions = (p['configfs']['clusters'].get(name) or {}).get('regions', {}) if p['configfs']['state'] == 'ok' else {}
+        if hb['failed_regions']:
+            items.append(item('heartbeat_region_failed', 'critical',
+                              f"{n} reports failed heartbeat region(s) {', '.join(map(str, hb['failed_regions']))}.",
+                              node=n, regions=hb['failed_regions']))
+        if regions and hb['live_regions'] is not None and len(hb['live_regions']) < len(regions):
+            items.append(item('heartbeat_region_missing', 'warning',
+                              f"{n} heartbeats on {len(hb['live_regions'])} of {len(regions)} regions.", node=n))
+        if regions and hb['quorum_regions'] is not None and len(hb['quorum_regions']) * 2 <= len(regions):
+            items.append(item('heartbeat_quorum_lost', 'critical',
+                              f"{n} has {len(hb['quorum_regions'])} of {len(regions)} heartbeat regions as quorum "
+                              f"devices: it fences itself when the next one goes.", node=n))
+        if hb['livenodes'] is not None and numbers:
+            gone = sorted(numbers - set(hb['livenodes']))
+            if gone:
+                items.append(item('heartbeat_node_missing', 'warning',
+                                  f"{n} does not see o2cb node(s) {', '.join(map(str, gone))} heartbeat.", node=n,
+                                  numbers=gone))
+
+    items.extend(_datastore_health(domain, readable, unknown))
+    items.extend(_path_health(domain, readable, unknown))
+
+    for n, p in readable.items():
+        k = p['kmsg']
+        if k['state'] != 'ok':
+            unknown.append(_unknown(n, 'kernel messages', k['error']))
+            continue
+        c = k['counts']
+        if c['direct_io_failed']:
+            items.append(item('kmsg_direct_io_failed', 'critical',
+                              f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s): a guest disk most likely "
+                              f"runs with io_uring. Last: {k['last']['direct_io_failed'][:160]}", node=n))
+        for kind, code, what in (('beyond_end', 'kmsg_beyond_end', 'accesses beyond the end of a device'),
+                                 ('no_free_slots', 'kmsg_no_free_slots', "'no free slots' errors"),
+                                 ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
+                                 ('dm_io_error', 'kmsg_dm_io_error', 'I/O errors on multipath maps')):
+            if c[kind]:
+                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {k["last"][kind][:160]}',
+                                  node=n, count=c[kind]))
+
+    for n, p in readable.items():
+        u = p['units']
+        if u['state'] != 'ok':
+            unknown.append(_unknown(n, 'units', u['error']))
+            continue
+        if u['units']['ocfs2.service']['enabled'] != 'masked':
+            items.append(item('ocfs2_service_not_masked', 'warning',
+                              f"ocfs2.service on {n} is {u['units']['ocfs2.service']['enabled'] or 'not known'}, not "
+                              f"masked: its stop runs umount -a and kills what holds the mounts.", node=n))
+        for d, have in sorted(u['dropins'].items()):
+            if not have:
+                items.append(item('dropin_missing', 'warning',
+                                  f'The PegaProx drop-in for {d}.service is missing on {n}.', node=n, unit=f'{d}.service'))
+        if u['sysctl'].get('panic_on_oops') != 1 or not u['sysctl'].get('panic'):
+            items.append(item('panic_sysctl', 'warning',
+                              f"{n} has kernel.panic_on_oops={u['sysctl'].get('panic_on_oops')} and "
+                              f"kernel.panic={u['sysctl'].get('panic')}; o2cb fencing needs 1 and a reboot delay.", node=n))
+
+    for n, p in readable.items():
+        m = p['modules']
+        if m['state'] != 'ok':
+            unknown.append(_unknown(n, 'kernel modules', m['error']))
+        elif m['newest'] and m['newest_ok'] is False:
+            items.append(item('newest_kernel_module_missing', 'warning',
+                              f"The newest installed kernel {m['newest']} of {n} has no OCFS2 modules.", node=n))
+
+    vers = pve_versions(readable, versions)
+    for n in sorted(readable):
+        if vers.get(n) is None:
+            # a node left out would make one version look like all of them
+            unknown.append(_unknown(n, 'Proxmox VE version', readable[n]['packages'].get('error')))
+    known = {n: v for n, v in vers.items() if v}
+    if len(set(known.values())) > 1:
+        items.append(item('mixed_pve_versions', 'warning',
+                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+                          + '): live migration to the older ones is refused and HA can loop.'))
+
+    if readable:
+        budget = effective_budget(readable, set(domain.get('hb_wwids') or [])
+                                  | {d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')} or None)
+        gaps = set()
+        for u in budget['unread']:
+            gaps.add(u['text'])
+            unknown.append(_unknown(u['node'], 'path timeouts', u['text']))
+        if budget['known']:
+            items.extend(budget_items(budget, preflight=False, configured=configured))
+        else:
+            # what the nodes do run can keep the threshold from being worked out as well: a map
+            # that queues forever, one without paths, a node without multipathd
+            real = [t for t in budget['problems'] if t not in gaps]
+            if real:
+                items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
+        items.extend(firewall_items(name, readable, {n: v.get('ip') for n, v in domain['nodes'].items()}))
+
+    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
+    on = storages_on_mounts(storages, mps) if storages is not None else {}
+    if storages is not None:
+        items.extend(storage_items(on, vers, domain_nodes=nodes,
+                                   cluster_node_names=[(e.get('node') or e.get('name'))
+                                                       for e in cluster_nodes or []] or None))
+    if guests is not None:
+        items.extend(disk_scan(guests, on))
+    la, moves = localalloc_items(domain.get('datastores') or [], readable, nodes, previous)
+    items.extend(la)
+    items.extend(trim_items(readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
+    return {'state': summarize(items, unknown), 'items': items, 'unknown': unknown, 'lawinmoves': moves}
+
+
+def _mountpoint(ds):
+    return ds.get('mountpoint') or f"/mnt/pve/{ds.get('storeid')}"
+
+
+def _datastore_health(domain, readable, unknown):
+    out = []
+    for ds in domain.get('datastores') or []:
+        mp = _mountpoint(ds)
+        sid = ds.get('storeid')
+        uuid = str(ds.get('uuid') or '').replace('-', '').upper()
+        limit = ds.get('fill_limit_pct') or FILL_LIMIT_DEFAULT
+        filled = False
+        for n, p in sorted(readable.items()):
+            mt = p['mounts']
+            if mt['state'] != 'ok':
+                unknown.append(_unknown(n, f'mount of {sid}', mt['error']))
+                continue
+            m = next((x for x in mt['mounts'] if x['target'] == mp), None)
+            if m is None:
+                if mt['more']:
+                    unknown.append(_unknown(n, f'mount of {sid}', 'too many mounts to list'))
+                else:
+                    out.append(item('datastore_not_mounted', 'critical', f'{sid} is not mounted on {n}.',
+                                    node=n, storage=sid))
+                continue
+            fs = p['fs_state']
+            vols = fs['volumes'] if fs['state'] == 'ok' else {}
+            vol_uuid = next((u for u, v in vols.items() if v['device'] == m['maj_min']), None)
+            if vol_uuid is None:
+                # debugfs not read, or not mounted: which filesystem sits there, a recovery and
+                # the local alloc window are then all not known
+                unknown.append(_unknown(n, f'filesystem state of {sid}',
+                                        fs['error'] if fs['state'] != 'ok' else 'debugfs shows no state for this mount'))
+            elif uuid and vol_uuid != uuid:
+                out.append(item('datastore_wrong_device', 'critical',
+                                f'{mp} on {n} holds the OCFS2 {vol_uuid}, not {sid} ({uuid}).', node=n, storage=sid))
+                continue
+            if m['options']['read_only']:
+                out.append(item('datastore_read_only', 'critical',
+                                f'{sid} is mounted read-only on {n}: OCFS2 hit an error and remounted it.',
+                                node=n, storage=sid))
+            if m['check'] == 'hanging':
+                out.append(item('datastore_hanging', 'critical', f'{sid} does not answer on {n}: stat and df hang.',
+                                node=n, storage=sid))
+                continue
+            if m['check'] != 'ok':
+                unknown.append(_unknown(n, f'mount of {sid}', f"the check {m['check']}"))
+                continue
+            # df of a cluster filesystem reads the same on every node: the first that answers it
+            # speaks for all, whichever node has it unmounted or hanging
+            if not filled:
+                filled = True
+                if not m['size_bytes']:
+                    unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
+                else:
+                    pct = 100.0 * m['used_bytes'] / m['size_bytes']
+                    if pct >= FILL_HARD_PCT:
+                        sev = 'critical'
+                    elif pct >= limit or pct >= FILL_WARN_PCT:
+                        sev = 'warning'
+                    else:
+                        sev = None
+                    if sev:
+                        out.append(item('fill_level', sev,
+                                        f"{sid} is {pct:.0f} % full ({_gib(m['avail_bytes'])} free); PegaProx refuses "
+                                        f"new disks, clones and snapshots on it from {limit} %.", storage=sid,
+                                        percent=round(pct, 1)))
+            vol = vols.get(vol_uuid) if vol_uuid else None
+            if vol and vol['recovery_nodes']:
+                out.append(item('recovery_running', 'warning',
+                                f"{sid} on {n} is recovering node(s) {', '.join(map(str, vol['recovery_nodes']))}.",
+                                node=n, storage=sid))
+    return out
+
+
+def _path_health(domain, readable, unknown):
+    out = []
+    wwids = list(domain.get('hb_wwids') or []) + [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]
+    for n, p in sorted(readable.items()):
+        mp = p['multipath']
+        if mp['state'] != 'ok':
+            unknown.append(_unknown(n, 'multipath', mp['error']))
+            continue
+        devs = {d['wwid']: d for d in mp['devices']}
+        for w in wwids:
+            d = devs.get(w)
+            if d is None:
+                out.append(item('lun_missing', 'critical', f'{w} is no multipath map on {n}.', node=n, wwid=w))
+            elif d['active_paths'] < 1:
+                out.append(item('paths_failed', 'critical', f'{w} has no active path on {n}.', node=n, wwid=w))
+            elif d['active_paths'] < 2:
+                out.append(item('paths_degraded', 'warning',
+                                f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}.", node=n, wwid=w))
+    return out
+
+
+RANK = {'critical': 3, 'unknown': 2, 'warning': 1, 'ok': 0}
+
+
+def summarize(items, unknown):
+    """critical before unknown before warning before ok: a part that could not be read is
+    never ok, and a known critical is never hidden behind it."""
+    if any(i['severity'] in ('critical', 'refusal') for i in items):
+        return 'critical'
+    if unknown:
+        return 'unknown'
+    if any(i['severity'] == 'warning' for i in items):
+        return 'warning'
+    return 'ok'
