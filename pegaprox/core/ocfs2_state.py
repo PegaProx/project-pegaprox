@@ -131,7 +131,9 @@ def online_grow_enabled():
 
 
 def switches():
-    return {'enabled': datastores_enabled(), 'online_grow': online_grow_enabled()}
+    # the main switch read once: a second read could show online grow on next to it off
+    enabled = datastores_enabled()
+    return {'enabled': enabled, 'online_grow': enabled and switch_on(SWITCH_ONLINE_GROW)}
 
 
 def save_switch(key, value):
