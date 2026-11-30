@@ -263,8 +263,8 @@ PENDING = [
 ]
 
 
-def _fixed(vmid, drive, at):
-    return {'at': at, 'vmid': vmid, 'name': f'vm{vmid}', 'node': 'node1', 'drive': drive, 'old': None, 'new': 'native',
+def _fixed(vmid, drive, at, new='native'):
+    return {'at': at, 'vmid': vmid, 'name': f'vm{vmid}', 'node': 'node1', 'drive': drive, 'old': None, 'new': new,
             'state': 'applied', 'by': 'system'}
 
 
@@ -291,13 +291,18 @@ def test_the_status_is_read_in_the_shapes_the_server_sends(mod):
         options: [crOcOptionsBody({ aio_autofix: false, ha_maintenance: true }, { aio_autofix: true, ha_maintenance: true }),
                   crOcOptionsBody({ aio_autofix: false, ha_maintenance: false }, { aio_autofix: true, ha_maintenance: true }),
                   crOcOptionsBody({ aio_autofix: true, ha_maintenance: true }, { aio_autofix: true, ha_maintenance: true })],
-    })''' % {'p': json.dumps(PENDING), 'f': json.dumps([_fixed(104, 'scsi1', 3), _fixed(105, 'scsi0', 2), _fixed(104, 'scsi0', 1)]),
+    })''' % {'p': json.dumps(PENDING), 'f': json.dumps([_fixed(104, 'scsi1', 3), _fixed(105, 'scsi0', 2, 'threads'), _fixed(104, 'scsi0', 1),
+                                     _fixed(104, 'scsi1', 0, 'threads'), _fixed(106, 'virtio0', 0, 'io_uring')]),
              'd': json.dumps(drift), 'r': json.dumps(running)})
     # the fix sends the io_uring drives only; a guest whose drives all wait has nothing to send,
     # and the server refuses a guest it does not list with an io_uring drive
     assert got['fix'] == [{'vmid': 101, 'drives': ['scsi0', 'scsi1']}, {'vmid': 103, 'drives': ['sata0']}]
     assert got['waiting'] == []
-    assert got['fixed'] == [{'vmid': 104, 'drives': ['scsi1', 'scsi0']}, {'vmid': 105, 'drives': ['scsi0']}]
+    # each drive with the aio its newest fix wrote: threads where the cache mode is not a direct
+    # one; a mode the fix never writes is not shown
+    assert got['fixed'] == [{'vmid': 104, 'drives': [{'drive': 'scsi1', 'mode': 'native'}, {'drive': 'scsi0', 'mode': 'native'}]},
+                            {'vmid': 105, 'drives': [{'drive': 'scsi0', 'mode': 'threads'}]},
+                            {'vmid': 106, 'drives': [{'drive': 'virtio0', 'mode': ''}]}]
     # null is a node the look did not read unless scripts_outdated names it; nothing drifts
     # from a shipped version that is not known
     assert got['drift'] == [['node2'], ['node2', 'node3'], [], [], ['node1']]
@@ -374,12 +379,14 @@ def _panel_jobs(mod, scenario, admin=True):
 const API_URL = '/api';
 %s
 const pending = [], asked = [];
-let statusReads = 0, timer = null, running = null;
+let statusReads = 0, timer = null, running = null, ends = 0;
 globalThis.fetch = (url) => new Promise(done => { asked.push(url); pending.push(jobs => done({
     ok: true, status: 200, json: async () => ({ jobs }) })); });
 const clearTimeout = () => {};
 const setTimeout = () => 0;
-const alive = { current: true }, jobsSeq = { current: 0 }, adminNow = { current: %s };
+const alive = { current: true }, jobsSeq = { current: 0 }, seenRunning = { current: null }, adminNow = { current: %s };
+const toldEnd = { current: new Set() };
+const onJobEnd = () => { ends += 1; };
 const base = crOcBase('c1'), getAuthHeaders = () => ({});
 const setRunning = (v) => { running = v; };
 const readStatus = () => { statusReads += 1; };
@@ -405,20 +412,23 @@ def test_the_timer_asks_the_job_list_for_an_admin_until_a_job_seen_running_ended
     out.seen = running;
     // the job ends while no dialog is open: only the timer is left to notice
     tick(); out.askedOnTick = asked.length; await answer(0, [job('done')]);
-    out.afterEnd = running;
+    out.afterEnd = [running, ends];
     tick(); out.askedIdle = asked.length; out.statusReads = statusReads; await answer(0, []);
     // two reads crossing: the older answer, which still saw the job, comes last and is dropped
     readJobs(); readJobs();
     await answer(1, [job('done')]); await answer(0, [job('running')]);
     out.crossed = running;
+    out.ends = ends;
     out.urls = [...new Set(asked)];
     process.stdout.write(JSON.stringify(out));
 """)
     assert got['seen'] == {'id': JOB_ID, 'kind': 'domain-create'}
-    assert got['askedOnTick'] == 2 and got['afterEnd'] is None
-    # nothing seen running: the job list is asked all the same, a job another admin starts shows
-    assert got['askedIdle'] == 3 and got['statusReads'] == 2
-    assert got['crossed'] is None
+    # the end is told to the storage list around the panel, once
+    assert got['askedOnTick'] == 2 and got['afterEnd'] == [None, 1]
+    # nothing seen running: the job list is asked all the same, a job another admin starts shows.
+    # The status is read on each tick and once more for the end
+    assert got['askedIdle'] == 3 and got['statusReads'] == 3
+    assert got['crossed'] is None and got['ends'] == 1
     # the job list is a read of the database: no node is logged in to for it
     assert got['urls'] == ['/api/clusters/c1/ocfs2/jobs']
     # without cluster.admin the route answers nothing, so the timer reads the status alone
@@ -624,7 +634,7 @@ def _domain(managed=True, **kw):
         d.update(options={'aio_autofix': True, 'ha_maintenance': True},
                  aio={'autofix': True,
                       'pending': [dict(PENDING[0], drives=['scsi0']), PENDING[1]],
-                      'fixed_recently': [_fixed(104, 'scsi1', 3), _fixed(104, 'scsi0', 2)]},
+                      'fixed_recently': [_fixed(104, 'scsi1', 3, 'threads'), _fixed(104, 'scsi0', 2)]},
                  scripts={'shipped': 3, 'nodes': {'node1': 3, 'node2': 2, 'node3': None}}, job_id=None)
     d.update(kw)
     return d
@@ -671,8 +681,8 @@ def test_runtime_the_panel_shows_both_domains_and_asks_discover_once(open_app):
     waiting = managed.locator('[data-cr-oc-aio-pending="102"]')
     assert waiting.locator('[data-cr-oc-aio-drives]').count() == 0
     assert 'virtio0' in waiting.locator('[data-cr-oc-aio-waiting]').inner_text()
-    # one line per guest, the drives of every entry of it
-    assert '104 (scsi1, scsi0)' in managed.locator('[data-cr-oc-aio-fixed]').inner_text()
+    # one line per guest, the drives of every entry of it, each with the mode its fix wrote
+    assert '104 (scsi1 aio=threads, scsi0 aio=native)' in managed.locator('[data-cr-oc-aio-fixed]').inner_text()
     # node2 runs another version; node3 was not read, which is no drift
     chips = managed.locator('[data-cr-oc-script]')
     assert chips.evaluate_all('xs => xs.map(x => [x.dataset.crOcScript, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '']]

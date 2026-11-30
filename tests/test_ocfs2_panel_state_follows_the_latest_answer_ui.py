@@ -8,7 +8,11 @@ until the request timer aborts it is a timeout. A node whose mounts the look did
 not shown as "not mounted". The panel needs storage.view, the route of the status, even for an
 account with cluster.admin, and with cluster.admin it reads the job list on its timer, so an
 aio fix another admin started shows. A job that ended has the storage list around the panel
-read again, and that list offers no plain Delete for a datastore of a managed domain.
+read again, once per job, also a job another session started that the job list saw running,
+whether the dialog or the job list sees the end first; an aio fix adds no storage, so its end
+reads only the status again. That list offers no plain Delete for a datastore of a managed
+domain, and an answer older than the one it shows never lands. The aio labels name threads
+wherever they name native.
 
 The logic of the components is run in node over a few stand-in hooks; the JSX after it is
 cut off, so only node is needed. LW Nov 2026
@@ -466,6 +470,160 @@ def test_refresh_reads_the_job_list_too_and_a_job_that_ended_reads_the_storage_l
     assert '<CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />' in dc
 
 
+
+def test_a_job_another_session_started_reads_the_storage_list_again_once_when_it_ends(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const X = '0123456789abcdef', Y = 'fedcba9876543210';
+    const job = (id, state) => ({ id, kind: 'datastore-create', state });
+    const out = {};
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    // the list the panel opens with and one without a running job end nothing
+    await answer('/jobs', 200, { jobs: [job(Y, 'done')] });
+    ticks[0]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(Y, 'done')] });
+    out.idle = told;
+    // another session creates a datastore: the timer sees its job running
+    ticks[1]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(X, 'running'), job(Y, 'done')] });
+    p = render(CrOcfs2, P);
+    out.seen = [told, p.running && p.running.id];
+    // a read that failed and an answer without a list are no end
+    ticks[2]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 500, { error: 'The OCFS2 jobs could not be read' });
+    ticks[3]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { count: 2 });
+    p = render(CrOcfs2, P);
+    out.unread = [told, p.running && p.running.id];
+    const before = urls('/status');
+    ticks[4]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(X, 'done'), job(Y, 'done')] });
+    p = render(CrOcfs2, P);
+    out.ended = [told, p.running, urls('/status') - before];
+    // the same end is told once
+    ticks[5]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(X, 'done'), job(Y, 'done')] });
+    out.again = told;
+    return out;
+""")
+    assert got['idle'] == 0
+    assert got['seen'] == [0, '0123456789abcdef']
+    assert got['unread'] == [0, '0123456789abcdef']
+    # the storage list and the panel's own status are read again
+    assert got['ended'] == [1, None, 2]
+    assert got['again'] == 1
+
+
+def test_a_job_whose_end_the_panel_was_told_is_not_told_again_by_the_job_list(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const X = '0123456789abcdef';
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    await answer('/jobs', 200, [{ id: X, kind: 'datastore-delete', state: 'running' }]);
+    p = render(CrOcfs2, P);
+    // its job dialog says it ended, then the job list read along with it comes in
+    p.ended();
+    await settle();
+    await answer('/jobs', 200, [{ id: X, kind: 'datastore-delete', state: 'done' }]);
+    return { told, jobs: urls('/jobs') };
+""")
+    assert got == {'told': 1, 'jobs': 2}
+
+
+def test_a_job_ending_in_its_dialog_leaves_the_other_jobs_watched(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const X = '0123456789abcdef', Y = 'fedcba9876543210';
+    const job = (id, state, kind) => ({ id, kind, state });
+    const out = {};
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    // the delete this panel started and a create another session started both run
+    await answer('/jobs', 200, { jobs: [job(X, 'running', 'datastore-delete'), job(Y, 'running', 'datastore-create')] });
+    p = render(CrOcfs2, P);
+    // the delete ends in its dialog; the job list read along with it fails
+    p.ended(job(X, 'done', 'datastore-delete'));
+    await settle();
+    out.own = told;
+    await answer('/jobs', 500, { error: 'The OCFS2 jobs could not be read' });
+    // the create ends before the next tick
+    ticks[0]();
+    await answer('/jobs', 200, { jobs: [job(X, 'done', 'datastore-delete'), job(Y, 'done', 'datastore-create')] });
+    out.other = told;
+    ticks[1]();
+    await answer('/jobs', 200, { jobs: [job(X, 'done', 'datastore-delete'), job(Y, 'done', 'datastore-create')] });
+    out.again = told;
+    return out;
+""")
+    assert got == {'own': 1, 'other': 2, 'again': 2}
+
+
+def test_an_end_the_job_list_told_first_is_not_told_again_by_the_dialog(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const X = '0123456789abcdef';
+    const job = (state) => ({ id: X, kind: 'datastore-create', state });
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    await answer('/jobs', 200, [job('running')]);
+    // the timer's job list comes in before the dialog's own poll does
+    ticks[0]();
+    await answer('/jobs', 200, [job('done')]);
+    const list = told;
+    p = render(CrOcfs2, P);
+    const status = urls('/status'), jobs = urls('/jobs');
+    p.ended(job('done'));
+    await settle();
+    return { list, dialog: told, status: urls('/status') - status, jobs: urls('/jobs') - jobs };
+""")
+    # the dialog still has the status and the job list read again, the storage list once
+    assert got == {'list': 1, 'dialog': 1, 'status': 1, 'jobs': 1}
+
+
+def test_the_end_of_an_aio_fix_reads_the_status_again_and_not_the_storage_list(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const A = '0123456789abcdef';
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    await answer('/jobs', 200, [{ id: A, kind: 'aio-fix', state: 'running' }]);
+    const status = urls('/status');
+    ticks[0]();
+    await answer('/jobs', 200, [{ id: A, kind: 'aio-fix', state: 'done' }]);
+    // the tick's own status read and the one of the end
+    return { told, status: urls('/status') - status };
+""")
+    assert got == {'told': 0, 'status': 2}
+
+
+def test_every_dialog_whose_end_tells_the_panel_hands_it_the_job(mod):
+    forward = 'onEnd={(j) => { if (onChanged) onChanged(j); }}'
+    for name in ('CrOcStoreDialog', 'CrOcSimpleDialog', 'CrOcJobDialog'):
+        assert _fn(mod, name).count(forward) == 1, name
+    wizard = _fn(mod, 'CrOcWizard')
+    assert wizard.count(forward) == 1
+    ended = wizard[wizard.index('const domainEnded = (job) => {'):]
+    assert ended[:ended.index('};')].rstrip().endswith('if (onChanged) onChanged(job);')
+    assert 'onChanged={(' not in _fn(mod, 'CrOcfs2')
+
 # --- the storage list ----------------------------------------------------------------------
 
 def test_the_storage_list_offers_no_plain_delete_for_a_datastore_of_a_managed_domain(mod):
@@ -499,11 +657,74 @@ async function scenario() {
     read = dc[dc.index('const readOcfs2Stores = async () => {'):]
     read = read[:read.index('\n            };')]
     assert "crOcCall(getAuthHeaders, 'GET', `${crOcBase(cid)}/status`, undefined, 30000)" in read
-    assert "if (r.ok && Array.isArray(r.data.domains)) setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });" in read
+    assert "if (my < ocfs2Shown.current || !r.ok || !Array.isArray(r.data.domains)) return;" in read
+    assert read.rstrip().endswith("setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });")
     assert "if (activeSection === 'storage') readOcfs2Stores();" in dc
     refresh = dc[dc.index('const refreshStorage = async () => {'):]
     assert refresh.index('readOcfs2Stores();') < refresh.index('\n            };')
 
+
+
+def test_only_the_last_read_of_the_managed_datastores_counts(mod):
+    dc = _read('web', 'src', 'datacenter.js')
+    state = dc[dc.index('            const [ocfs2Stores, setOcfs2Stores]'):dc.index('            const [showAddStorage')]
+    read = dc[dc.index('            const readOcfs2Stores = async () => {'):]
+    read = read[:read.index('\n            };') + len('\n            };')]
+    got = _run(HOOKS + _head(mod) + """
+function Dc(props) {
+    const clusterId = props.clusterId;
+    const getAuthHeaders = () => ({});
+%s
+%s
+    return { readOcfs2Stores, ocfs2Managed };
+}
+const managed = (storeid) => ({ full: true, switches: { enabled: true }, job_id: null,
+    domains: [{ domain: 'pp1', managed: true, datastores: storeid ? [{ storeid, storages: [storeid] }] : [] }] });
+const reply = async (n, status, body) => {
+    asked[n].answered = true;
+    asked[n].done({ ok: status >= 200 && status < 300, status, json: async () => body });
+    await settle();
+};
+async function scenario() {
+    const out = {};
+    let p = render(Dc, { clusterId: 'c1' });
+    // one read went out before a datastore job ended, one after it; the older answer comes last
+    p.readOcfs2Stores();
+    p.readOcfs2Stores();
+    await reply(1, 200, managed('san-ds1'));
+    await reply(0, 200, managed(''));
+    p = render(Dc, { clusterId: 'c1' });
+    out.same = p.ocfs2Managed('san-ds1');
+    // the cluster shown before answers after the one shown now
+    p.readOcfs2Stores();
+    p = render(Dc, { clusterId: 'c2' });
+    p.readOcfs2Stores();
+    await reply(3, 200, managed('san-ds2'));
+    await reply(2, 200, managed('san-ds1'));
+    p = render(Dc, { clusterId: 'c2' });
+    out.other = [p.ocfs2Managed('san-ds2'), p.ocfs2Managed('san-ds1')];
+    // a last read that failed changes nothing: the one before it, newer than what is shown, lands
+    p.readOcfs2Stores();
+    p.readOcfs2Stores();
+    await reply(5, 500, { error: 'no' });
+    await reply(4, 200, managed('san-ds3'));
+    p = render(Dc, { clusterId: 'c2' });
+    out.failed = [p.ocfs2Managed('san-ds3'), p.ocfs2Managed('san-ds2')];
+    // and once it landed, a failed read that answers last takes nothing away
+    p.readOcfs2Stores();
+    p.readOcfs2Stores();
+    await reply(6, 200, managed('san-ds4'));
+    await reply(7, 503, { error: 'standby' });
+    p = render(Dc, { clusterId: 'c2' });
+    out.kept = p.ocfs2Managed('san-ds4');
+    out.urls = asked.map(a => a.url);
+    return out;
+}""" % (state, read))
+    assert got['same'] is True
+    assert got['other'] == [True, False]
+    assert got['failed'] == [True, False]
+    assert got['kept'] is True
+    assert got['urls'] == ['/api/clusters/c1/ocfs2/status'] * 3 + ['/api/clusters/c2/ocfs2/status'] * 5
 
 # --- the words -----------------------------------------------------------------------------
 
@@ -542,3 +763,25 @@ def test_the_words_say_what_the_auto_fix_changes_and_what_local_alloc_keeps():
     assert 'stopped and started' in _value(en, 'ocfs2AioAutoHint')
     assert 'kept free' not in _value(en, 'ocfs2LocalAllocValue')
     assert 'pozostaje wolne' not in _value(blocks['pl'], 'ocfs2LocalAllocValue')
+
+
+# the labels that say what the one-click fix and the auto-fix set
+AIO_LABELS = ('ocfs2AioFix', 'ocfs2AioTitle', 'ocfs2AioAuto', 'ocfs2AioFixed')
+
+
+def test_the_aio_labels_name_threads_wherever_they_name_native(mod):
+    blocks = _blocks()
+    for lang in LANGS:
+        for key in AIO_LABELS:
+            value = _value(blocks[lang], key)
+            assert value and ('aio=native' not in value or 'threads' in value), (lang, key, value)
+            assert blocks[lang].index(f'{key}: ') < blocks[lang].index(TAIL), (lang, key)
+        # the list of recent fixes says the mode per drive, so the sentence around it names none
+        fixed = _value(blocks[lang], 'ocfs2AioFixed')
+        assert 'aio=' not in fixed and fixed.count('{list}') == 1, (lang, fixed)
+    # each entry of that list starts with a VM id: the English label does not call it a disk
+    fixed = _value(blocks['en'], 'ocfs2AioFixed')
+    assert fixed == 'Recently switched from io_uring: {list}', fixed
+    assert 'sortis' not in _value(blocks['fr'], 'ocfs2AioFixed')
+    panel = _fn(mod, 'CrOcDomain')
+    assert "g.drives.map(x => (x.mode ? `${x.drive} aio=${x.mode}` : x.drive)).join(', ')" in panel

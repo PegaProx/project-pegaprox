@@ -220,7 +220,9 @@
                 .map(g => ({ vmid: Number(g.vmid), drives: crOcDrives(g) }));
         }
 
-        // fixed_recently is one entry per drive, newest first; the panel says it once per guest
+        // fixed_recently is one entry per drive, newest first; the panel says it once per guest,
+        // each drive with the aio its fix wrote: native, or threads where the cache mode is not a
+        // direct one. Anything else is left out rather than guessed
         function crOcFixedByGuest(list) {
             const out = [];
             crOcList(list).forEach(r => {
@@ -228,7 +230,9 @@
                 if (!Number.isInteger(vmid)) return;
                 let g = out.find(x => x.vmid === vmid);
                 if (!g) { g = { vmid, drives: [] }; out.push(g); }
-                if (typeof r.drive === 'string' && r.drive && !g.drives.includes(r.drive)) g.drives.push(r.drive);
+                if (typeof r.drive === 'string' && r.drive && !g.drives.some(x => x.drive === r.drive)) {
+                    g.drives.push({ drive: r.drive, mode: r.new === 'native' || r.new === 'threads' ? r.new : '' });
+                }
             });
             return out;
         }
@@ -769,7 +773,7 @@
 
             const domainEnded = (job) => {
                 setEnded(job);
-                if (onChanged) onChanged();
+                if (onChanged) onChanged(job);
             };
 
             return (
@@ -929,7 +933,7 @@
                         {part === 'datastore' && (
                             <CrOcFlow key="datastore" clusterId={clusterId} op="datastore-create" form={dsForm}
                                 intro={<p className="cr-muted">{crFill(t('ocfs2DatastorePlanIntro'), { storeid: opt.storeid })}</p>}
-                                onBusy={setBusy} onJob={() => setStep('job')} onEnd={() => { if (onChanged) onChanged(); }} />
+                                onBusy={setBusy} onJob={() => setStep('job')} onEnd={(j) => { if (onChanged) onChanged(j); }} />
                         )}
                     </div>
                 </CrUpdDialog>
@@ -1005,7 +1009,7 @@
                         )}
                         {(step === 'plan' || step === 'job') && (
                             <CrOcFlow clusterId={clusterId} op={op} form={form} onBusy={setBusy} onJob={() => setStep('job')}
-                                onEnd={() => { if (onChanged) onChanged(); }} />
+                                onEnd={(j) => { if (onChanged) onChanged(j); }} />
                         )}
                     </div>
                 </CrUpdDialog>
@@ -1029,7 +1033,7 @@
                 <CrUpdDialog id={`oc-${op}`} title={crFill(t(k.title), { name: label || '' })} wide busy={busy} onCancel={onClose}
                     footer={<CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close={op}>{t('close')}</CrButton>}>
                     <CrOcFlow clusterId={clusterId} op={op} form={form} intro={<p className="cr-muted">{t(k.intro)}</p>}
-                        onBusy={setBusy} onEnd={() => { if (onChanged) onChanged(); }} />
+                        onBusy={setBusy} onEnd={(j) => { if (onChanged) onChanged(j); }} />
                 </CrUpdDialog>
             );
         }
@@ -1111,7 +1115,7 @@
             const { t } = useTranslation();
             return (
                 <CrUpdDialog id="oc-job" title={t('ocfs2JobTitle')} wide onCancel={onClose} footer={<CrButton onClick={onClose} data-cr-oc-dialog-close="job">{t('close')}</CrButton>}>
-                    <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={() => { if (onChanged) onChanged(); }} />
+                    <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={(j) => { if (onChanged) onChanged(j); }} />
                 </CrUpdDialog>
             );
         }
@@ -1334,7 +1338,8 @@
                         )}
                         {fixed.length > 0 && (
                             <p className="cr-muted" data-cr-oc-aio-fixed="">
-                                {crFill(t('ocfs2AioFixed'), { list: fixed.slice(0, 8).map(g => `${g.vmid}${g.drives.length ? ` (${g.drives.join(', ')})` : ''}`).join(', ') })}
+                                {crFill(t('ocfs2AioFixed'), { list: fixed.slice(0, 8).map(g => `${g.vmid}${g.drives.length
+                                    ? ` (${g.drives.map(x => (x.mode ? `${x.drive} aio=${x.mode}` : x.drive)).join(', ')})` : ''}`).join(', ') })}
                             </p>
                         )}
 
@@ -1394,6 +1399,10 @@
             const alive = useRef(true);
             const statusSeq = useRef(0);
             const jobsSeq = useRef(0);
+            // the jobs ({ id, kind }) the last job list named running; null until a list was read
+            const seenRunning = useRef(null);
+            // the jobs whose end went to onJobEnd already, from the job list or from a dialog
+            const toldEnd = useRef(new Set());
             const searching = useRef(false);
             const sw = !!st.body && !!st.body.switches && st.body.switches.enabled === true;
             const gate = useMemo(() => crOcGate(user, haReadOnly, sw), [user, haReadOnly, sw]);
@@ -1413,9 +1422,22 @@
                 const my = ++jobsSeq.current;
                 const r = await crOcCall(getAuthHeaders, 'GET', `${base}/jobs`, undefined, 30000);
                 if (!alive.current || my !== jobsSeq.current || !r.ok) return;
-                const list = Array.isArray(r.data) ? r.data : crOcList(r.data.jobs);
-                const live = list.find(j => j && j.state === 'running' && CR_OC_JOB_RE.test(String(j.id || '')));
+                const list = Array.isArray(r.data) ? r.data : Array.isArray(r.data.jobs) ? r.data.jobs : null;
+                if (!list) return;
+                const runs = list.filter(j => j && j.state === 'running' && CR_OC_JOB_RE.test(String(j.id || '')));
+                const live = runs[0];
                 setRunning(live ? { id: live.id, kind: String(live.kind || '') } : null);
+                // a job the last list named running and this one does not has ended, also one another
+                // session started: the status is read again, and the storage list around the panel
+                // once per job. An aio fix adds and removes no Proxmox VE storage
+                const was = seenRunning.current;
+                const now = runs.map(j => ({ id: String(j.id), kind: String(j.kind || '') }));
+                seenRunning.current = now;
+                const gone = (was || []).filter(w => !now.some(j => j.id === w.id) && !toldEnd.current.has(w.id));
+                if (!gone.length) return;
+                gone.forEach(w => toldEnd.current.add(w.id));
+                readStatus();
+                if (onJobEnd && gone.some(w => w.kind !== 'aio-fix')) onJobEnd();
             };
             // logs in to every node of the cluster: once when the panel opens, again on a click
             const discover = async () => {
@@ -1430,9 +1452,18 @@
                 readStatus();
             };
             const changed = () => { readStatus(); if (gate.admin) readJobs(); };
-            // a job that ended may have added or removed a Proxmox VE storage: the storage list
-            // around the panel reads its list again
-            const ended = () => { changed(); if (onJobEnd) onJobEnd(); };
+            // a job that ended in a dialog may have added or removed a Proxmox VE storage: the storage
+            // list around the panel reads its list again, once for that job, whether the dialog or the
+            // job list saw the end first. The other jobs the list saw running stay watched
+            const ended = (job) => {
+                const id = job && typeof job === 'object' && job.id ? String(job.id) : '';
+                if (!id) seenRunning.current = null;
+                else if (seenRunning.current) seenRunning.current = seenRunning.current.filter(w => w.id !== id);
+                changed();
+                if (id && toldEnd.current.has(id)) return;
+                if (id) toldEnd.current.add(id);
+                if (onJobEnd) onJobEnd();
+            };
 
             useEffect(() => {
                 alive.current = true;

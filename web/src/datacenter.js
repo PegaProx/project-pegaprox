@@ -430,6 +430,11 @@
             // list has no plain Delete for them
             const [ocfs2Stores, setOcfs2Stores] = useState({ cid: null, ids: [] });
             const ocfs2Managed = (sid) => ocfs2Stores.cid === clusterId && ocfs2Stores.ids.includes(sid);
+            // an answer older than the one shown never lands: it would put back the ids from before
+            // a job ended, or those of the cluster shown before. A newer read that fails takes
+            // nothing away from an older one that answered
+            const ocfs2Seq = useRef(0);
+            const ocfs2Shown = useRef(0);
             const [showAddStorage, setShowAddStorage] = useState(false);
             const [subscriptions, setSubscriptions] = useState([]);
             const [subscriptionsLoading, setSubscriptionsLoading] = useState(false);
@@ -989,8 +994,11 @@
             // that fails changes nothing; the server refuses the plain delete of such a storage
             const readOcfs2Stores = async () => {
                 const cid = clusterId;
+                const my = ++ocfs2Seq.current;
                 const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(cid)}/status`, undefined, 30000);
-                if (r.ok && Array.isArray(r.data.domains)) setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });
+                if (my < ocfs2Shown.current || !r.ok || !Array.isArray(r.data.domains)) return;
+                ocfs2Shown.current = my;
+                setOcfs2Stores({ cid, ids: crOcManagedStores(r.data) });
             };
 
             // NS: Dedicated function to refresh only storage list without full reload
