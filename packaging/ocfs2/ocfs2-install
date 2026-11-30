@@ -13,13 +13,16 @@
 #   release <path>
 #   fstab-set <storeid> <device> <mountpoint> ocfs2 <options> 0 0
 #   fstab-remove <storeid>
+#   fstab-orig
 #   end <number of records>
 #
 # Every record is checked before the first one is applied: a manifest with one bad record
 # changes nothing. A file goes to a temporary file next to its place, is checked against
 # its sha256, renamed over the old one and checked again. The first time a file PegaProx
 # did not write is replaced, it is kept as <path>.pegaprox-orig, and a removal puts that
-# back; /etc/fstab is kept as /etc/fstab.pegaprox-orig the first time it is edited. What
+# back. /etc/fstab gets a fresh copy as /etc/fstab.pegaprox-orig whenever its first
+# PegaProx entry goes in; once the last one is out, the copy goes if it matches the file
+# line for line and stays if other lines changed meanwhile. What
 # PegaProx wrote is listed in /var/lib/pegaprox/ocfs2-installed. A removal stops at a file
 # nobody can tell PegaProx wrote; a release leaves it where it is ("foreign"), so tearing a
 # domain down a second time finds the originals the first one put back and goes on. A
@@ -28,7 +31,12 @@
 #
 # The answer: ~~pp-ocfs2-install 1, one line per record, then
 # ~~end pp-ocfs2-install ok|refused|failed <changed>. The same manifest a second time
-# changes nothing and answers "unchanged" for each record and 0 at the end.
+# changes nothing and answers "unchanged" for each record and 0 at the end. An fstab line
+# may name what happened to the copy of /etc/fstab: "set fstab <id> original-kept", and
+# "removed|absent fstab <id> original-dropped|original-differs" (the latter left in place);
+# the copy is not counted as a change. fstab-orig asks after the copy alone, as a teardown
+# does once no datastore is left, and answers "checked fstab-orig", with the same
+# original-dropped or original-differs where there is a copy and no PegaProx entry.
 #
 # For the tests: PEGAPROX_OCFS2_ROOT puts every path under another root, whose files then
 # belong to whoever runs it; PEGAPROX_OCFS2_PATH puts other commands first.
@@ -220,6 +228,10 @@ for r in "${records[@]}"; do
             p=fstab:${fld[1]}
             [[ ${fld[1]} =~ $STOREID_RX ]] || refuse "- that is no datastore id"
             ;;
+        fstab-orig)
+            [ "${#fld[@]}" -eq 1 ] || refuse "- an fstab record has the wrong number of fields"
+            p=fstab-orig
+            ;;
         *) refuse "- the manifest has a record of a kind it does not know" ;;
     esac
     case $seen in *" $p "*) refuse "$p is in the manifest twice" ;; esac
@@ -299,11 +311,31 @@ do_remove() {
     esac
 }
 
+# What became of /etc/fstab.pegaprox-orig in this fstab record, for its answer line
+ORIG=
+
+# With no PegaProx entry left in /etc/fstab, whose lines are "$@": the kept copy goes when
+# it holds exactly these lines, read as do_fstab reads the file (a last line without its
+# newline is a line all the same), and stays when other lines changed since it was taken
+orig_after() {
+    local o=$ROOT/etc/fstab.pegaprox-orig line n=0
+    local -a want=("$@")
+    [ -f "$o" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        { [ "$n" -lt "${#want[@]}" ] && [ "$line" = "${want[n]}" ]; } || { ORIG=' original-differs'; return 0; }
+        n=$((n + 1))
+    done < "$o"
+    if [ "$n" != "${#want[@]}" ]; then ORIG=' original-differs'; return 0; fi
+    rm -f -- "$o" || fail "/etc/fstab.pegaprox-orig could not be removed"
+    ORIG=' original-dropped'
+}
+
 # The two lines of a datastore in /etc/fstab: its marker, then its entry. Any other entry
 # for the same mountpoint is someone else's and stops the edit
 do_fstab() {
-    local op=$1 id=$2 entry=${3:-} f=$ROOT/etc/fstab mp=/mnt/pve/$2 marker line b ours=0 cur='' tmp
+    local op=$1 id=$2 entry=${3:-} f=$ROOT/etc/fstab mp=/mnt/pve/$2 marker line b ours=0 others=0 cur='' tmp
     marker="# pegaprox-ocfs2 $id: managed by PegaProx, it goes with the datastore"
+    ORIG=
     plain_dirs /etc/fstab || fail "/etc/fstab lies below a symbolic link"
     [[ -f $f && ! -L $f ]] || fail "/etc/fstab is missing or a symbolic link"
     [ ! -L "$f.pegaprox-orig" ] || fail "/etc/fstab.pegaprox-orig is a symbolic link"
@@ -319,6 +351,8 @@ do_fstab() {
             ours=$((ours + 1)); skip=1
             continue
         fi
+        # the marker of another datastore
+        case $line in '# pegaprox-ocfs2 '*) others=$((others + 1)) ;; esac
         case $line in '#'*|'') keep+=("$line"); continue ;; esac
         read -r _ b _ <<< "$line"
         [ "$b" != "$mp" ] || fail "/etc/fstab mounts $mp already, in an entry PegaProx did not write"
@@ -338,13 +372,20 @@ do_fstab() {
         keep+=("$marker" "$entry")
     else
         if [ "$ours" = 0 ]; then
-            echo "absent fstab $id"
+            # nothing to take out; a copy an earlier run left may still go
+            if [ "$CHECK" = 0 ] && [ "$others" = 0 ]; then orig_after "${keep[@]}"; fi
+            echo "absent fstab $id$ORIG"
             return 0
         fi
         if [ "$CHECK" = 1 ]; then echo "present fstab $id"; CHANGED=$((CHANGED + 1)); return 0; fi
     fi
-    if [ ! -e "$f.pegaprox-orig" ] && ! grep -q '^# pegaprox-ocfs2 ' "$f"; then
-        cp -p -- "$f" "$f.pegaprox-orig" || fail "/etc/fstab could not be kept as /etc/fstab.pegaprox-orig"
+    # the first PegaProx entry: a fresh copy of the file as it is now, over any older copy
+    if [ "$op" = set ] && [ "$ours" = 0 ] && [ "$others" = 0 ]; then
+        tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-orig-XXXXXX") || fail "no temporary file next to /etc/fstab"
+        if ! cp -p -- "$f" "$tmp"; then rm -f -- "$tmp"; fail "/etc/fstab could not be kept as /etc/fstab.pegaprox-orig"; fi
+        sync -- "$tmp" 2>/dev/null || true
+        mv -f -T -- "$tmp" "$f.pegaprox-orig" || { rm -f -- "$tmp"; fail "/etc/fstab could not be kept as /etc/fstab.pegaprox-orig"; }
+        ORIG=' original-kept'
     fi
     tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-XXXXXX") || fail "no temporary file next to /etc/fstab"
     if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" > "$tmp"; fi
@@ -354,12 +395,33 @@ do_fstab() {
     mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; fail "/etc/fstab could not be put in place"; }
     if [ "$op" = set ]; then
         [ "$(grep -cxF -- "$entry" "$f")" = 1 ] || fail "/etc/fstab reads back without the entry of $id"
-        echo "set fstab $id"
+        echo "set fstab $id$ORIG"
     else
         ! grep -qxF -- "$marker" "$f" || fail "/etc/fstab still has the entry of $id"
-        echo "removed fstab $id"
+        if [ "$others" = 0 ]; then orig_after "${keep[@]}"; fi
+        echo "removed fstab $id$ORIG"
     fi
     CHANGED=$((CHANGED + 1))
+}
+
+# The copy of /etc/fstab on its own: with no PegaProx entry in the file it goes where it
+# matches it, as after the last removal. One a PegaProx entry still has is left alone, and
+# mode check only answers
+do_fstab_orig() {
+    local f=$ROOT/etc/fstab line
+    local -a lines=()
+    ORIG=
+    plain_dirs /etc/fstab || fail "/etc/fstab lies below a symbolic link"
+    [[ -f $f && ! -L $f ]] || fail "/etc/fstab is missing or a symbolic link"
+    [ ! -L "$f.pegaprox-orig" ] || fail "/etc/fstab.pegaprox-orig is a symbolic link"
+    if [ "$CHECK" = 0 ] && [ -f "$f.pegaprox-orig" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in '# pegaprox-ocfs2 '*) echo "checked fstab-orig"; return 0 ;; esac
+            lines+=("$line")
+        done < "$f"
+        orig_after "${lines[@]}"
+    fi
+    echo "checked fstab-orig$ORIG"
 }
 
 for r in "${records[@]}"; do
@@ -370,6 +432,7 @@ for r in "${records[@]}"; do
         release) do_remove "${fld[1]}" release ;;
         fstab-set) do_fstab set "${fld[1]}" "${fld[2]} ${fld[3]} ${fld[4]} ${fld[5]} ${fld[6]} ${fld[7]}" ;;
         fstab-remove) do_fstab remove "${fld[1]}" ;;
+        fstab-orig) do_fstab_orig ;;
     esac
 done
 _end ok 0
