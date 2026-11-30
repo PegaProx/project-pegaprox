@@ -301,7 +301,9 @@ def test_a_minute_caught_up_inside_a_new_leaders_hold_is_not_fired(auto, seed, m
     said = []
     monkeypatch.setattr(_ha, '_wall', lambda: wall)
     monkeypatch.setattr(_ha, 'schedule_now', lambda: _ha.schedule_at(wall))
-    monkeypatch.setattr(_ha, 'missed_schedules', lambda kind, names, window, *a: said.append(names))
+    # an empty list says nothing (missed_schedules returns on it); a slow run can hand one in
+    monkeypatch.setattr(_ha, 'missed_schedules',
+                        lambda kind, names, window, *a: said.append(names) if names else None)
     monkeypatch.setattr(_ha, 'schedule_fired', lambda: None)
     ran, store = [], {}
     monkeypatch.setattr(scheduler, 'load_scheduled_tasks',
