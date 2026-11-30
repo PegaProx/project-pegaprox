@@ -62,19 +62,29 @@ def test_an_earlier_install_that_is_over_is_no_hindrance(node, how):
 
 
 def test_an_install_that_outlasts_the_wait_is_named_and_left_to_finish(node):
-    node.rec('apt-get', 'if [ "$1" = install ]; then sleep 6; fi\n')
+    # the install runs until the test lets it go (a minute at most, should the test break
+    # off before), so the second step meets it still running however slow the machine is
+    release = os.path.join(node.state, 'apt-release')
+    node.rec('apt-get', 'if [ "$1" = install ]; then\n'
+                        '  n=0\n'
+                        f'  while [ ! -e "{release}" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\n'
+                        'fi\n')
     short = T.script('apt').replace(f'APT_RUN={T.APT_RUN}\n', 'APT_RUN=1\n')
     assert short != T.script('apt')
-    res = _run(node, T.apt('install', ['ocfs2-tools']), short)
-    pid = node.read(PIDF).strip()
-    assert pid.isdigit()
-    assert not res['ok'] and f'still runs after 1s (pid {pid}), it is left to finish' in res['error'], res
-    # the real process behind the pid, seen through the node's /proc
-    os.symlink(f'/proc/{pid}', node.path(f'proc/{pid}'))
-    res = _run(node, T.apt('install', ['ocfs2-tools']))
-    assert not res['ok'] and f'still runs (pid {pid})' in res['error'], res
-    assert len(_installs(node)) == 1
-    # nothing killed it: it ends on its own and writes its exit code
+    try:
+        res = _run(node, T.apt('install', ['ocfs2-tools']), short)
+        pid = node.read(PIDF).strip()
+        assert pid.isdigit()
+        assert not res['ok'] and f'still runs after 1s (pid {pid}), it is left to finish' in res['error'], res
+        # the real process behind the pid, seen through the node's /proc
+        os.symlink(f'/proc/{pid}', node.path(f'proc/{pid}'))
+        # the short wait again: a second install that went ahead would fail on it, not hang
+        res = _run(node, T.apt('install', ['ocfs2-tools']), short)
+        assert not res['ok'] and f'still runs (pid {pid})' in res['error'], res
+        assert len(_installs(node)) == 1 and not os.path.exists(node.path(RCF))
+    finally:
+        open(release, 'w').close()
+    # nothing killed it: let go, it ends on its own and writes its exit code
     end = time.monotonic() + 30
     while not os.path.exists(node.path(RCF)) and time.monotonic() < end:
         time.sleep(0.2)

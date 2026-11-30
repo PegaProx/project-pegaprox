@@ -801,15 +801,17 @@ def finish_job(job_id, state, error='', hidden=()):
 
 
 def renew_lease(job_id, holder, lease_seconds, now=None):
-    """Push the lease of a running job out by `lease_seconds` from now. False when the job
-    is not running any more, another holder has it, or its lease ran out already (the sweep
-    may have let go of the claim by then): whoever runs it must stop then."""
+    """Push the lease of a running job out to at least `lease_seconds` from now; a lease
+    that runs longer already (it covers a command still out on a node) stays as it is.
+    False when the job is not running any more, another holder has it, or its lease ran
+    out already (the sweep may have let go of the claim by then): whoever runs it must
+    stop then."""
     lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
     now = time.time() if now is None else now
 
     def work(conn):
         # the sweep's boundary: a lease below int(now) is gone, never revived
-        cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = ?, updated_at = ? "
+        cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = MAX(lease_until, ?), updated_at = ? "
                            "WHERE id = ? AND state = 'running' AND holder = ? AND lease_until >= ?",
                            (int(now) + lease, _iso(now), job_id, holder, int(now)))
         return cur.rowcount == 1

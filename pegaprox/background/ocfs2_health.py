@@ -624,7 +624,7 @@ def _stamps(probes):
 
 def _mounts(t, probes):
     """{storeid: {'mounted_on', 'mounts_unread', 'size_bytes', 'used_bytes'}}: the nodes
-    that read it mounted (None when no node could be read), the nodes whose mounts tell
+    that read it mounted (None when no node told either way), the nodes whose mounts tell
     nothing about it (not read, or a cut list without it), and its size from the first df
     that answered. A mount that debugfs shows holding another OCFS2 (the
     datastore_wrong_device item) is not this datastore: neither the node nor its df counts."""
@@ -638,13 +638,16 @@ def _mounts(t, probes):
             if not p.get('readable') or mt.get('state') != 'ok':
                 unread.append(n)
                 continue
-            read = True
             m = next((x for x in mt['mounts'] if x['target'] == mp), None)
             if m is None:
-                # the list stopped early: the mount may come after where it stopped
+                # the list stopped early: the mount may come after where it stopped, so
+                # this node tells nothing either way
                 if mt.get('more'):
                     unread.append(n)
+                else:
+                    read = True
                 continue
+            read = True
             fs = p.get('fs_state') or {}
             vols = (fs.get('volumes') or {}) if fs.get('state') == 'ok' else {}
             held = next((u for u, v in vols.items() if v.get('device') == m.get('maj_min')), None)

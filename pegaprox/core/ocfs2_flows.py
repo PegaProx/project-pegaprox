@@ -12,7 +12,8 @@ Every change goes the same way:
   POST      the route takes the claim (core/ocfs2_jobs.py), reads the plan again under it
             and starts the job only when the digest is the one the admin agreed to.
   job       the steps of the plan, each with its own deadline, each logged. Before the first
-            write and before each further one: the lease, the role, the switch. Right before
+            write and before each further one: the lease, the role, the switch; and before
+            each command to a node the lease is pushed out over its deadline. Right before
             any mkfs the LUN checks run again on every node of the domain and have to come
             out exactly as in the plan; the mkfs step itself checks the device once more in
             the same script on the node (core/ocfs2_steps.py). confirm_step() before every
@@ -1115,7 +1116,7 @@ def _plan_datastore_mount(p, reaches):
         todo.append(n)
     if not todo and not untold:
         p.add(_item('all_mounted', 'info', f'{sid} is mounted on every node that answered.'))
-    p.ctx.update(datastore=ds, nodes=nodes, todo=todo)
+    p.ctx.update(datastore=ds, nodes=nodes, todo=todo, untold=untold)
     p.facts.update(storeid=sid, nodes=todo)
     p.basis.update(todo=todo)
     if todo:
@@ -1199,6 +1200,46 @@ def _plan_domain_delete(p, reaches):
 # running steps on the nodes
 # ---------------------------------------------------------------------------
 
+# A fan-out waits for a node 30 s over the command's deadline and leaves a late worker be.
+# Pushing the lease out may wait on the database: a command that would leave later than
+# this could still run on the node after the job went on without its answer
+COVER_LATE = 10
+_monotonic = time.monotonic
+
+
+class _Leased:
+    """A node login of a job. A command goes out only after the job's lease was pushed out
+    over the command's deadline (Run.cover): if the keeper stops while it runs, the claim
+    stays with this job until the command is over on the node."""
+
+    def __init__(self, job, shell):
+        self._job, self._shell = job, shell
+        self.node = getattr(shell, 'node', None)
+        # why the last command was held back; None once one went out or was on its way
+        self.held = None
+
+    def run(self, script, data=None, timeout=nodejobs.NODE_TIMEOUT, limit=nodejobs.NODE_OUT_MAX):
+        self.held = None
+        began = _monotonic()
+        why = self._job.cover(timeout)
+        spent = _monotonic() - began
+        if not why and spent > COVER_LATE:
+            why = (f"Pushing the job's lease out took {int(spent)} s; the command would leave too late "
+                   f"for the job to wait for its answer, so it is not sent")
+        if why:
+            # exit 1 and no output: the step and the installer read it as never started
+            self.held = why
+            return 1, '', why
+        return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+
+    def close(self):
+        self._shell.close()
+
+
+def _leased(run, shells):
+    return {n: _Leased(run, s) for n, s in shells.items()}
+
+
 def _on(shells, nodes, call):
     """{node: result of `call`} on every one of `nodes`, FANOUT at a time. No answer is a
     failed result, never a missing one."""
@@ -1208,6 +1249,22 @@ def _on(shells, nodes, call):
     got = nodejobs.per_node({n: shells[n] for n in nodes}, lambda s: ocfs2_steps.run(s, call), call.timeout + 30)
     return {n: got.get(n) if isinstance(got.get(n), dict) else
             {'step': call.step, 'ok': False, 'status': None, 'error': 'no answer in time', 'log': []} for n in nodes}
+
+
+def _mkfs_on(shells, node, call):
+    """The mkfs `call` on `node`, read. A step without an answer may have formatted, but one
+    the lease held back never reached the node: that one formatted nothing and says so."""
+    shell = shells.get(node)
+    leased = isinstance(shell, _Leased)
+    if leased:
+        shell.held = None
+    r = _on(shells, [node], call)[node]
+    held = shell.held if leased else None
+    # the step's own answer names the hold: one that a command an earlier fan-out gave up on
+    # left on this login meanwhile says nothing about this mkfs
+    if held and held in (r.get('error') or '') and not r.get('ok') and r.get('status') is None:
+        r = dict(r, started=False, formatted=False, error=f'not sent, nothing formatted: {held}')
+    return r
 
 
 def _good(results):
@@ -1350,7 +1407,7 @@ def _open(run, mgr, nodes):
         nodejobs.close_all(shells)
         raise nodejobs.StepFailed('login', '; '.join(errors[n] for n in sorted(errors)))
     run.log('login', 'ok', f"Logged in to {', '.join(sorted(shells))}")
-    return shells
+    return _leased(run, shells)
 
 
 def _end(run, trail, step, message, action, what, extra=''):
@@ -1647,7 +1704,7 @@ def run_domain_create(run, plan):
             run.check(step)
             _confirm(step, f'OCFS2 mkfs of heartbeat LUN {w}')
             size = plan.ctx['evidence'][w]['size_bytes']
-            r = _on(shells, [nodes[0]], ocfs2_steps.mkfs_heartbeat(w, name, i, size))[nodes[0]]
+            r = _mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(w, name, i, size))
             if r.get('formatted') is True:
                 trail.formatted.append(w)
             elif r.get('formatted') is None:
@@ -2012,7 +2069,7 @@ def run_datastore_create(run, plan):
         # the check above may take minutes: the switch and the lease once more before mkfs
         run.check(step)
         _confirm(step, f'OCFS2 mkfs of {wwid}')
-        r = _on(shells, [nodes[0]], ocfs2_steps.mkfs_data(wwid, d['name'], sid, slots, f['size_bytes']))[nodes[0]]
+        r = _mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_data(wwid, d['name'], sid, slots, f['size_bytes']))
         if r.get('formatted') is True:
             trail.formatted.append(wwid)
         elif r.get('formatted') is None:
@@ -2221,16 +2278,26 @@ def run_datastore_mount(run, plan):
     d = plan.ctx['domain']
     sid = plan.ctx['datastore']['storeid']
     todo = plan.ctx['todo']
+    # a node with a mount at the mountpoint whose device could not be told answered, but it
+    # was left alone: the job cannot say the datastore is mounted there
+    untold = sorted(plan.ctx.get('untold') or [])
+    unsure = f"whether {sid} is mounted on {', '.join(untold)} cannot be told" if untold else ''
     step = 'login'
     shells = {}
     what = f"OCFS2 datastore {sid} of domain {d['name']}"
     if not todo:
+        if untold:
+            run.log('mount', 'failed', f'Nothing mounted: {unsure}, left alone')
+            _audit(run, 'ocfs2.datastore.mount', f'{what}: nothing mounted, {unsure}')
+            run.finish('partial', f'Nothing mounted: {unsure}')
+            return
         run.log('mount', 'ok', f'{sid} is mounted on every node that answered')
         _audit(run, 'ocfs2.datastore.mount', f'{what}: nothing to mount')
         run.finish('done')
         return
     try:
         shells, errors = nodejobs.open_shells(mgr, todo, opener=_opener)
+        shells = _leased(run, shells)
         for n, why in sorted(errors.items()):
             run.log('login', 'failed', why)
         gen, _o2, cfs = _expected(d)
@@ -2268,10 +2335,13 @@ def run_datastore_mount(run, plan):
         missed = sorted(set(todo) - set(done))
         if done:
             run.log(step, 'ok', f"{sid} mounted on {', '.join(done)}")
-        state = 'done' if not missed else ('partial' if done else 'failed')
+        if untold:
+            run.log('result', 'failed', f'{unsure[0].upper()}{unsure[1:]}; left alone')
+        state = 'done' if not missed and not untold else ('partial' if done else 'failed')
         _audit(run, 'ocfs2.datastore.mount', f"{what}: mounted on {', '.join(done) or 'no node'}"
-               + (f", not on {', '.join(missed)}" if missed else ''))
-        run.finish(state, f"Not mounted on {', '.join(missed)}" if missed else '')
+               + (f", not on {', '.join(missed)}" if missed else '') + (f', {unsure}' if untold else ''))
+        error = '; '.join(([f"Not mounted on {', '.join(missed)}"] if missed else []) + ([unsure] if untold else []))
+        run.finish(state, error[:1].upper() + error[1:])
     except nodejobs.StepFailed as e:
         _end(run, None, e.step, e.message, 'ocfs2.datastore.mount', what)
     except Exception as e:
@@ -2290,6 +2360,7 @@ def run_scripts_update(run, plan):
     what = f"Node scripts {b['version']} of OCFS2 domain {d['name']}"
     try:
         shells, errors = nodejobs.open_shells(mgr, todo, opener=_opener)
+        shells = _leased(run, shells)
         for n, why in sorted(errors.items()):
             run.log('login', 'failed', why)
         run.check('files')

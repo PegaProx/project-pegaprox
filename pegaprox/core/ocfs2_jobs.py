@@ -14,12 +14,20 @@ by this process and within its lease (read from the table, not taken from memory
 instance is the active one, and ocfs2_enabled is on. The switch is read three times in
 all - for the plan, at the POST, and here before the first writing step.
 
+A command on a node runs on after the keeper stops: to its deadline while this process
+lives, and on the node until it ends there. So before each command a step sends through the
+job's node logins the lease is pushed out to cover that deadline (Run.cover; the read-only
+looks of a recheck go without it); a job whose keeper gave up, or whose process died,
+keeps its claim until whatever it sent is over, and the sweep only hands the claim on
+after that.
+
 The thread itself runs on a nodejobs.Board, so it goes through ha.as_job like the QDevice
 setup; the board's claim is a copy of the row's and only keeps this process from starting
 the thread twice.
 """
 
 import logging
+import math
 import os
 import socket
 import threading
@@ -31,6 +39,9 @@ log = logging.getLogger(__name__)
 
 LEASE = 300
 RENEW_EVERY = 60
+# on top of a command's deadline: the login and the start of the script on the node, and
+# the whole seconds the lease is counted in
+COVER_MARGIN = 60
 FINISH_TRIES = 3
 FINISH_PAUSE = 1
 VIEW_KEYS = ('id', 'kind', 'state', 'error', 'created_at', 'finished_at', 'started_by', 'steps')
@@ -41,6 +52,8 @@ SWITCHED_OFF = ('Creating and changing OCFS2 datastores is switched off on this 
 STANDBY = 'This is a standby instance: the active one changes the OCFS2 domains'
 LEASE_LOST = 'This job no longer holds its lease (another instance took over or marked it interrupted)'
 LEASE_UNREAD = 'Whether this job still holds its lease could not be read; it writes nothing more'
+# one command held back: the job goes on where its steps allow it, the next command tries again
+LEASE_NOT_PUSHED = "The job's lease could not be pushed out over the command's deadline"
 
 _board = nodejobs.Board('ocfs2')
 
@@ -180,6 +193,29 @@ class Run:
         refused = write_refusal()
         if refused:
             raise nodejobs.StepFailed(step, refused.message)
+
+    def cover(self, seconds):
+        """None when a command that may run `seconds` on a node can go out now, else why not.
+        The lease is pushed out first to run at least that long plus COVER_MARGIN. A row this
+        job positively lost marks it lost, as check() does; one that could not be written to
+        stops the command and decides nothing more."""
+        if self.lost:
+            return LEASE_LOST
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) \
+                or seconds <= 0:
+            return 'A command without a deadline is never sent'
+        need = math.ceil(seconds) + COVER_MARGIN
+        if need > ocfs2_state.LEASE_MAX:
+            return f'A command that may run {math.ceil(seconds)} s outlasts any lease of a job; it is not sent'
+        try:
+            ok = ocfs2_state.renew_lease(self.id, self.holder, need)
+        except Exception as e:
+            log.warning(f"[OCFS2] job {self.id}: lease not pushed out before a command: {e}")
+            return LEASE_NOT_PUSHED
+        if not ok:
+            self.lost = True
+            return LEASE_LOST
+        return None
 
     def finish(self, state, error=''):
         """End the row in `state`, once. A write that fails is tried again a few times: a job

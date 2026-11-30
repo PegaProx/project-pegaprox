@@ -131,6 +131,28 @@ def test_a_mount_whose_device_cannot_be_told_is_left_alone_and_not_called_mounte
     assert p['facts']['nodes'] == [] and 'all_mounted' not in {i['code'] for i in p['infos']}
 
 
+def test_a_mount_job_with_a_node_it_could_not_tell_does_not_end_done(env):
+    env.c.nodes['node2'].section_rc['blockdev'] = 1
+    row = run_job(env, 'datastore-mount', {'storeid': 'ocfsdata'})
+    assert row['state'] == 'partial', row
+    assert 'node2' in row['error'] and 'cannot be told' in row['error']
+    assert not [s for s in row['steps'] if 'every node that answered' in s['message']]
+    # left alone: nothing went to any node
+    assert not env.c.called('units') and not env.c.called('mount')
+
+
+def test_a_node_it_could_not_tell_keeps_a_mount_job_partial_where_the_rest_went_through(env):
+    env.c.nodes['node2'].section_rc['blockdev'] = 1
+    n3 = env.c.nodes['node3']
+    del n3.mounts['ocfsdata']
+    n3.online = False
+    row = run_job(env, 'datastore-mount', {'storeid': 'ocfsdata'})
+    assert n3.mounts['ocfsdata'] == N.DATA
+    assert row['state'] == 'partial', row
+    assert 'node2' in row['error'] and 'node3' not in row['error']
+    assert {c[0] for c in env.c.called('mount')} == {'node3'}
+
+
 def test_the_datastore_mounted_everywhere_is_mounted_everywhere(env):
     p = plan(env, 'datastore-mount', {'storeid': 'ocfsdata'}).public()
     assert p['ok'] and p['facts']['nodes'] == [] and 'all_mounted' in {i['code'] for i in p['infos']}

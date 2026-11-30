@@ -97,3 +97,21 @@ def test_a_discovered_domain_gets_no_drift_warning(loop):
     t = H._discovered_target(CID, 'ppfound000001', {'nodes': ['node1'], 'numbers': {'node1': 1},
                                                      'hb_wwids': [], 'datastores': []})
     assert H._script_items(t, {'node1': (0, 'x')}) == []
+
+
+def test_mount_lists_all_cut_short_without_the_datastore_leave_it_unknown(loop):
+    # every node answers, but each list stops before it reaches the mountpoint: no node
+    # says the datastore is mounted, and none says it is not
+    cut = ['mount /mnt/pve/other /dev/mapper/x 252:99 rw', 'check skipped', 'more', 'mounts 2']
+    v = _look(loop, health_answers(fw=N.cluster_fw(), override={'mounts': cut}))
+    ds = v['datastores'][0]
+    assert ds['mounted_on'] is None and ds['mounts_unread'] == ['node1', 'node2', 'node3']
+
+
+def test_one_whole_mount_list_without_the_datastore_tells_it_is_not_mounted_there(loop):
+    cut = ['mount /mnt/pve/other /dev/mapper/x 252:99 rw', 'check skipped', 'more', 'mounts 2']
+    answers = health_answers(fw=N.cluster_fw(), per_node={1: {'override': {'mounts': cut}},
+                                                          2: {'mounted': False},
+                                                          3: {'override': {'mounts': cut}}})
+    ds = _look(loop, answers)['datastores'][0]
+    assert ds['mounted_on'] == [] and ds['mounts_unread'] == ['node1', 'node3']

@@ -1102,6 +1102,12 @@ def _doc(step, pairs):
     return '\n'.join(lines) + '\n'
 
 
+# A fan-out waits for a node at most nodejobs.BUDGET_MAX, 30 s over the command's deadline,
+# and a job's node login may spend up to ocfs2_flows.COVER_LATE pushing its lease out first:
+# a step's deadline leaves room for both
+STEP_MAX = nodejobs.BUDGET_MAX - 45
+
+
 def _call(step, pairs, timeout, values, limit=OUT_MAX):
     return Call(step, _doc(step, pairs), int(timeout), limit, values)
 
@@ -1190,7 +1196,7 @@ def units(actions):
         _err('1 to 32 unit actions')
     timeout = 30 + sum(O2CB_STOP_BUDGET if a == 'o2cb-stop' else 310 if a.split(':')[0] in SLOW_ACTIONS else 70
                        for a in acts)
-    return _call('units', [('ACTIONS', ','.join(acts))], min(timeout, nodejobs.BUDGET_MAX), {'actions': acts})
+    return _call('units', [('ACTIONS', ','.join(acts))], min(timeout, STEP_MAX), {'actions': acts})
 
 
 def mount(storeid):
@@ -1224,7 +1230,7 @@ def apt(action, packages):
     if not 1 <= len(pkgs) <= 64 or len(set(pkgs)) != len(pkgs):
         _err('1 to 64 packages, each once')
     timeout = {'simulate': 180, 'install': APT_RUN + 200, 'hold': 150, 'unhold': 150, 'depends': 70 * len(pkgs) + 30}
-    return _call('apt', [('ACTION', action), ('PACKAGES', ','.join(pkgs))], min(timeout[action], nodejobs.BUDGET_MAX),
+    return _call('apt', [('ACTION', action), ('PACKAGES', ','.join(pkgs))], min(timeout[action], STEP_MAX),
                  {'action': action, 'packages': pkgs}, limit=512 * 1024)
 
 
