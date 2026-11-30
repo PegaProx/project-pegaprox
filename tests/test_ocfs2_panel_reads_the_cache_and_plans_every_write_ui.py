@@ -384,7 +384,7 @@ globalThis.fetch = (url) => new Promise(done => { asked.push(url); pending.push(
     ok: true, status: 200, json: async () => ({ jobs }) })); });
 const clearTimeout = () => {};
 const setTimeout = () => 0;
-const alive = { current: true }, jobsSeq = { current: 0 }, seenRunning = { current: null }, adminNow = { current: %s };
+const alive = { current: true }, jobsSeq = { current: 0 }, seenJobs = { current: null }, adminNow = { current: %s };
 const toldEnd = { current: new Set() };
 const onJobEnd = () => { ends += 1; };
 const base = crOcBase('c1'), getAuthHeaders = () => ({});
@@ -724,6 +724,31 @@ def test_runtime_the_storage_list_has_no_plain_delete_for_a_managed_datastore_an
     dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
     page.wait_for_timeout(500)
     assert len([p for m, p in app.server.calls if m == 'GET' and p == f'{C1}/datacenter/storage']) > before
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_directory_storage_offers_no_delete_until_the_status_of_its_cluster_was_read(open_app):
+    stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1},
+              {'storage': 'nfs1', 'type': 'nfs', 'path': '/mnt/pve/nfs1', 'export': '/export/iso', 'content': 'iso'}]
+    app = open_app(extra=_reads(_status([_domain()]), {
+        ('GET', f'{OC}/status'): (500, {'error': 'The OCFS2 domains could not be read'}),
+        ('GET', f'{C1}/datacenter/storage'): (200, stores)}))
+    page = _open_storage(app)
+    page.locator('[data-ocfs2-unread="san-ds1"]').wait_for(timeout=8000)
+    cards = page.locator('.corp-storage-card')
+    unread = cards.filter(has_text='/mnt/pve/san-ds1')
+    assert unread.locator('button.danger').count() == 0
+    assert unread.locator('[data-ocfs2-unread]').get_attribute('title') == 'Whether this storage is a datastore of an ' \
+        'OCFS2 domain PegaProx manages is not read yet for this cluster: Delete waits for it. Refreshing the list reads it again.'
+    # a storage of another type is never such a datastore and keeps its Delete
+    assert cards.filter(has_text='/mnt/pve/nfs1').locator('button.danger').count() == 1
+    # the status answers when the list is read again: the datastore gets its lock
+    app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain()]))
+    head = page.locator('span:text-is("Storage Configuration")').locator('xpath=..')
+    head.locator('button[title="Refresh"]').click()
+    page.locator('[data-ocfs2-managed="san-ds1"]').wait_for(timeout=8000)
+    assert page.locator('[data-ocfs2-unread]').count() == 0
+    assert cards.filter(has_text='/mnt/pve/nfs1').locator('button.danger').count() == 1
     assert not app.errors, app.errors
 
 

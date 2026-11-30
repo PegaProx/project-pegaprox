@@ -9,10 +9,11 @@ not shown as "not mounted". The panel needs storage.view, the route of the statu
 account with cluster.admin, and with cluster.admin it reads the job list on its timer, so an
 aio fix another admin started shows. A job that ended has the storage list around the panel
 read again, once per job, also a job another session started that the job list saw running,
-whether the dialog or the job list sees the end first; an aio fix adds no storage, so its end
-reads only the status again. That list offers no plain Delete for a datastore of a managed
-domain, and an answer older than the one it shows never lands. The aio labels name threads
-wherever they name native.
+or that started and ended between two reads of it, whether the dialog or the job list sees the
+end first; an aio fix adds no storage, so its end reads only the status again. That list offers
+no plain Delete for a datastore of a managed domain, nor for a directory storage while the status
+of the cluster shown is unread, and an answer older than the one it shows never lands. The aio
+labels name threads wherever they name native.
 
 The logic of the components is run in node over a few stand-in hooks; the JSX after it is
 cut off, so only node is needed. LW Nov 2026
@@ -523,6 +524,52 @@ def test_a_job_another_session_started_reads_the_storage_list_again_once_when_it
     assert got['again'] == 1
 
 
+def test_a_job_another_session_ran_between_two_reads_of_the_job_list_ends_once(mod):
+    got = _panel(mod, """
+    let told = 0;
+    const P = { clusterId: 'c1', onJobEnd: () => { told += 1; } };
+    const X = '0123456789abcdef', Y = 'fedcba9876543210', A = '00112233445566ff', Z = 'aabbccddeeff0011';
+    const job = (id, state, kind) => ({ id, kind: kind || 'datastore-create', state });
+    const out = {};
+    let p = render(CrOcfs2, P);
+    await answer('/status', 200, STATUS);
+    await answer('/discover', 200, { domains: [], nodes: {} });
+    // the list the panel opens with names a job that is over already: nothing ends with it
+    await answer('/jobs', 200, { jobs: [job(Y, 'done')] });
+    out.opening = told;
+    // another session creates a datastore, and the job ends before the next tick reads the list
+    let before = urls('/status');
+    ticks[0]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(X, 'done'), job(Y, 'done')] });
+    out.between = [told, urls('/status') - before];
+    ticks[1]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(X, 'done'), job(Y, 'done')] });
+    out.again = told;
+    // an aio fix that ran in between reads the status again, not the storage list
+    before = urls('/status');
+    ticks[2]();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(A, 'done', 'aio-fix'), job(X, 'done'), job(Y, 'done')] });
+    out.fix = [told, urls('/status') - before];
+    // a job whose dialog told the end first is not told again by the list that names it next
+    p = render(CrOcfs2, P);
+    p.ended(job(Z, 'failed'));
+    await settle();
+    await answer('/status', 200, STATUS);
+    await answer('/jobs', 200, { jobs: [job(Z, 'failed'), job(A, 'done', 'aio-fix'), job(X, 'done'), job(Y, 'done')] });
+    out.dialog = told;
+    return out;
+""")
+    assert got['opening'] == 0
+    # the tick's own status read and the one of the end
+    assert got['between'] == [1, 2]
+    assert got['again'] == 1
+    assert got['fix'] == [1, 2]
+    assert got['dialog'] == 2
+
+
 def test_a_job_whose_end_the_panel_was_told_is_not_told_again_by_the_job_list(mod):
     got = _panel(mod, """
     let told = 0;
@@ -642,15 +689,18 @@ async function scenario() {
     section = dc[dc.index("{activeSection === 'storage' && ("):dc.index("{activeSection === 'sdn' && (")]
     deletes = [m.start() for m in re.finditer(r'onClick=\{\(\) => deleteStorage\(s\.storage\)\}', section)]
     gates = [m.start() for m in re.finditer(r'\{ocfs2Managed\(s\.storage\) \? \(', section)]
-    # every Delete of the list (the Corporate cards and the table) sits in the other branch of the check
+    # every Delete of the list (the Corporate cards and the table) sits in the last branch, after the
+    # lock of a managed datastore and the mark of a storage whose state is not read yet
     assert len(deletes) == 2 and len(gates) == 2
     for at in deletes:
         before = section[:at]
-        assert before.rindex('{ocfs2Managed(s.storage) ? (') > before.rindex('</button>'), section[at - 300:at]
-        assert ") : (" in before[before.rindex('{ocfs2Managed(s.storage) ? ('):]
+        branch = before[before.rindex('{ocfs2Managed(s.storage) ? ('):]
+        assert '</button>' not in branch, section[at - 300:at]
+        assert branch.index(') : ocfs2Unread(s.storage) ? (') < branch.rindex(') : (')
     assert section.count("title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}") == 2
+    assert section.count("title={t('ocfs2DeleteUnread')} data-ocfs2-unread={s.storage}") == 2
     delete = dc[dc.index('const deleteStorage = async (storageId) => {'):]
-    assert delete.index('if (ocfs2Managed(storageId)) return;') < delete.index('confirm(')
+    assert delete.index('if (ocfs2Managed(storageId) || ocfs2Unread(storageId)) return;') < delete.index('confirm(')
     # per cluster, from the status (the background's cache), when the section opens and with every
     # read of the storage list
     assert "const ocfs2Managed = (sid) => ocfs2Stores.cid === clusterId && ocfs2Stores.ids.includes(sid);" in dc
@@ -725,6 +775,80 @@ async function scenario() {
     assert got['failed'] == [True, False]
     assert got['kept'] is True
     assert got['urls'] == ['/api/clusters/c1/ocfs2/status'] * 3 + ['/api/clusters/c2/ocfs2/status'] * 5
+
+
+def test_a_directory_storage_offers_no_delete_while_the_status_of_its_cluster_is_unread(mod):
+    dc = _read('web', 'src', 'datacenter.js')
+    state = dc[dc.index('            const [ocfs2Stores, setOcfs2Stores]'):dc.index('            const [showAddStorage')]
+    read = dc[dc.index('            const readOcfs2Stores = async () => {'):]
+    read = read[:read.index('\n            };') + len('\n            };')]
+    delete = dc[dc.index('            const deleteStorage = async (storageId) => {'):]
+    delete = delete[:delete.index('\n            };') + len('\n            };')]
+    got = _run(HOOKS + _head(mod) + """
+function Dc(props) {
+    const clusterId = props.clusterId;
+    const getAuthHeaders = () => ({});
+    const authHeaders = {};
+    const t = (k) => k;
+    const [storage, setStorage] = useState(props.storage);
+%s
+%s
+%s
+    return { readOcfs2Stores, ocfs2Managed, ocfs2Unread, deleteStorage };
+}
+const confirms = [];
+globalThis.confirm = (m) => { confirms.push(m); return false; };
+const STORES = [{ storage: 'san-ds1', type: 'dir' }, { storage: 'nfs1', type: 'nfs' }, { storage: 'local', type: 'dir' }];
+const managed = (storeid) => ({ full: true, switches: { enabled: true }, job_id: null,
+    domains: [{ domain: 'pp1', managed: true, datastores: [{ storeid, storages: [storeid] }] }] });
+const reply = async (n, status, body) => {
+    asked[n].answered = true;
+    asked[n].done({ ok: status >= 200 && status < 300, status, json: async () => body });
+    await settle();
+};
+const look = (p) => {
+    const ids = ['san-ds1', 'nfs1', 'local', 'gone'];
+    return { unread: ids.filter(p.ocfs2Unread), managed: ids.filter(p.ocfs2Managed) };
+};
+// whether a delete got as far as its confirmation
+const asks = async (p, sid) => { const n = confirms.length; await p.deleteStorage(sid); return confirms.length > n; };
+async function scenario() {
+    const out = {};
+    let p = render(Dc, { clusterId: 'c1', storage: STORES });
+    // the section opened and its read has not answered
+    p.readOcfs2Stores();
+    out.opening = look(p);
+    out.openingAsks = [await asks(p, 'san-ds1'), await asks(p, 'nfs1')];
+    await reply(0, 200, managed('san-ds1'));
+    p = render(Dc, { clusterId: 'c1', storage: STORES });
+    out.read = look(p);
+    out.readAsks = [await asks(p, 'san-ds1'), await asks(p, 'local')];
+    // the next cluster's read fails: what the one before answered says nothing about it
+    p = render(Dc, { clusterId: 'c2', storage: STORES });
+    p.readOcfs2Stores();
+    await reply(1, 500, { error: 'The OCFS2 domains could not be read' });
+    p = render(Dc, { clusterId: 'c2', storage: STORES });
+    out.failed = look(p);
+    out.failedAsks = [await asks(p, 'local'), await asks(p, 'nfs1')];
+    // a refresh whose read answers
+    p.readOcfs2Stores();
+    await reply(2, 200, managed('san-other'));
+    p = render(Dc, { clusterId: 'c2', storage: STORES });
+    out.again = look(p);
+    out.againAsks = [await asks(p, 'local')];
+    out.deletes = asked.filter(a => a.method === 'DELETE').length;
+    return out;
+}""" % (state, read, delete))
+    # a directory storage, and one the list does not have, wait for the read; the other types keep Delete
+    assert got['opening'] == {'unread': ['san-ds1', 'local', 'gone'], 'managed': []}
+    assert got['openingAsks'] == [False, True]
+    assert got['read'] == {'unread': [], 'managed': ['san-ds1']}
+    assert got['readAsks'] == [False, True]
+    assert got['failed'] == {'unread': ['san-ds1', 'local', 'gone'], 'managed': []}
+    assert got['failedAsks'] == [False, True]
+    assert got['again'] == {'unread': [], 'managed': []}
+    assert got['againAsks'] == [True]
+    assert got['deletes'] == 0
 
 # --- the words -----------------------------------------------------------------------------
 

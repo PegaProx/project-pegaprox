@@ -1399,8 +1399,8 @@
             const alive = useRef(true);
             const statusSeq = useRef(0);
             const jobsSeq = useRef(0);
-            // the jobs ({ id, kind }) the last job list named running; null until a list was read
-            const seenRunning = useRef(null);
+            // the jobs of the last job list read, id -> { kind, running }; null until a list was read
+            const seenJobs = useRef(null);
             // the jobs whose end went to onJobEnd already, from the job list or from a dialog
             const toldEnd = useRef(new Set());
             const searching = useRef(false);
@@ -1427,13 +1427,20 @@
                 const runs = list.filter(j => j && j.state === 'running' && CR_OC_JOB_RE.test(String(j.id || '')));
                 const live = runs[0];
                 setRunning(live ? { id: live.id, kind: String(live.kind || '') } : null);
-                // a job the last list named running and this one does not has ended, also one another
-                // session started: the status is read again, and the storage list around the panel
-                // once per job. An aio fix adds and removes no Proxmox VE storage
-                const was = seenRunning.current;
-                const now = runs.map(j => ({ id: String(j.id), kind: String(j.kind || '') }));
-                seenRunning.current = now;
-                const gone = (was || []).filter(w => !now.some(j => j.id === w.id) && !toldEnd.current.has(w.id));
+                // a job has ended when the last list named it running and this one does not, or when
+                // this list is the first to name it and it is over already: another session started
+                // it between two reads. The status is read again, and the storage list around the
+                // panel once per job. The first list read ends nothing. An aio fix adds and removes
+                // no Proxmox VE storage
+                const was = seenJobs.current;
+                const now = new Map(list.filter(j => j && CR_OC_JOB_RE.test(String(j.id || '')))
+                    .map(j => [String(j.id), { kind: String(j.kind || ''), running: j.state === 'running' }]));
+                seenJobs.current = now;
+                if (!was) return;
+                const gone = [];
+                const end = (id, kind) => { if (!toldEnd.current.has(id)) gone.push({ id, kind }); };
+                was.forEach((w, id) => { if (w.running && !(now.get(id) || {}).running) end(id, w.kind); });
+                now.forEach((j, id) => { if (!j.running && !was.has(id)) end(id, j.kind); });
                 if (!gone.length) return;
                 gone.forEach(w => toldEnd.current.add(w.id));
                 readStatus();
@@ -1457,8 +1464,7 @@
             // job list saw the end first. The other jobs the list saw running stay watched
             const ended = (job) => {
                 const id = job && typeof job === 'object' && job.id ? String(job.id) : '';
-                if (!id) seenRunning.current = null;
-                else if (seenRunning.current) seenRunning.current = seenRunning.current.filter(w => w.id !== id);
+                if (!id) seenJobs.current = null;
                 changed();
                 if (id && toldEnd.current.has(id)) return;
                 if (id) toldEnd.current.add(id);

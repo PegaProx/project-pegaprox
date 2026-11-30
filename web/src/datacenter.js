@@ -430,6 +430,14 @@
             // list has no plain Delete for them
             const [ocfs2Stores, setOcfs2Stores] = useState({ cid: null, ids: [] });
             const ocfs2Managed = (sid) => ocfs2Stores.cid === clusterId && ocfs2Stores.ids.includes(sid);
+            // a storage may be one while the status of the cluster shown was never read, or every
+            // read of it failed. Such a datastore is a directory storage, so only those wait for a
+            // read; one the list does not have waits as well
+            const ocfs2Unread = (sid) => {
+                if (ocfs2Stores.cid === clusterId) return false;
+                const s = storage.find(x => x.storage === sid);
+                return !s || s.type === 'dir';
+            };
             // an answer older than the one shown never lands: it would put back the ids from before
             // a job ended, or those of the cluster shown before. A newer read that fails takes
             // nothing away from an older one that answered
@@ -1718,7 +1726,7 @@
             };
 
             const deleteStorage = async (storageId) => {
-                if (ocfs2Managed(storageId)) return;
+                if (ocfs2Managed(storageId) || ocfs2Unread(storageId)) return;
                 if (!confirm(t('deleteStorageConfirm'))) return;
                 try {
                     const res = await fetch(`${API_URL}/clusters/${clusterId}/datacenter/storage/${storageId}`, { 
@@ -2638,6 +2646,8 @@
                                                         <button onClick={() => { setNewStorage({...s, enabled: !s.disable}); setShowAddStorage(true); }} className="corp-action-btn" title="Edit"><Icons.Cog style={{width: 13, height: 13}} /></button>
                                                         {ocfs2Managed(s.storage) ? (
                                                             <span className="corp-action-btn" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}><Icons.Lock style={{width: 13, height: 13}} /></span>
+                                                        ) : ocfs2Unread(s.storage) ? (
+                                                            <span className="corp-action-btn" title={t('ocfs2DeleteUnread')} data-ocfs2-unread={s.storage} style={{opacity: 0.4, cursor: 'not-allowed'}}><Icons.Trash style={{width: 13, height: 13}} /></span>
                                                         ) : (
                                                             <button onClick={() => deleteStorage(s.storage)} className="corp-action-btn danger" title={t('delete')}><Icons.Trash style={{width: 13, height: 13}} /></button>
                                                         )}
@@ -2746,6 +2756,10 @@
                                                                 {ocfs2Managed(s.storage) ? (
                                                                     <span className="p-1.5 text-gray-500" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={s.storage}>
                                                                         <Icons.Lock />
+                                                                    </span>
+                                                                ) : ocfs2Unread(s.storage) ? (
+                                                                    <span className="p-1.5 text-gray-500 opacity-50 cursor-not-allowed" title={t('ocfs2DeleteUnread')} data-ocfs2-unread={s.storage}>
+                                                                        <Icons.Trash />
                                                                     </span>
                                                                 ) : (
                                                                     <button

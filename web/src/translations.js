@@ -11217,6 +11217,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'OCFS2-Shared-Datastores werden im Layout Corporate Redesigned unter Datacenter > Storage eingerichtet und angezeigt.',
                 ocfs2DeleteInPanel: 'Ein Datastore einer OCFS2-Domain, die PegaProx verwaltet: Er wird unter OCFS2-Shared-Datastores in Corporate Redesigned entfernt, das ihn zuerst auf jedem Node aushängt.',
+                ocfs2DeleteUnread: 'Ob dieser Storage ein Datastore einer OCFS2-Domain ist, die PegaProx verwaltet, ist für diesen Cluster noch nicht gelesen: Löschen wartet darauf. Ein Aktualisieren der Liste liest es erneut.',
                 ocfs2Title: 'OCFS2-Shared-Datastores',
                 ocfs2SearchAgain: 'Nodes erneut durchsuchen',
                 ocfs2Searching: 'Suche nach OCFS2 auf den Nodes dieses Clusters...',
@@ -23143,6 +23144,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'OCFS2 shared datastores are set up and shown in the Corporate Redesigned layout, under Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'A datastore of an OCFS2 domain PegaProx manages: it is removed under OCFS2 shared datastores in Corporate Redesigned, which unmounts it on every node first.',
+                ocfs2DeleteUnread: 'Whether this storage is a datastore of an OCFS2 domain PegaProx manages is not read yet for this cluster: Delete waits for it. Refreshing the list reads it again.',
                 ocfs2Title: 'OCFS2 shared datastores',
                 ocfs2SearchAgain: 'Search the nodes again',
                 ocfs2Searching: 'Looking for OCFS2 on the nodes of this cluster...',
@@ -34852,6 +34854,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'OCFS2 共享数据存储在 Corporate Redesigned 布局的 Datacenter > Storage 下设置和显示。',
                 ocfs2DeleteInPanel: '这是 PegaProx 管理的 OCFS2 域的数据存储:它在 Corporate Redesigned 的 OCFS2 共享数据存储中移除,那里会先在每个节点上卸载它。',
+                ocfs2DeleteUnread: '尚未读取此存储是否为 PegaProx 管理的 OCFS2 域的数据存储:删除需等待读取。刷新列表会重新读取。',
                 ocfs2Title: 'OCFS2 共享数据存储',
                 ocfs2SearchAgain: '重新搜索节点',
                 ocfs2Searching: '正在此集群的节点上查找 OCFS2...',
@@ -46558,6 +46561,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'Współdzielone datastore OCFS2 konfiguruje się i widzi w układzie Corporate Redesigned, w Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Datastore domeny OCFS2 zarządzanej przez PegaProx: usuwa się go we współdzielonych datastore OCFS2 w Corporate Redesigned, które najpierw odmontowuje go na każdym węźle.',
+                ocfs2DeleteUnread: 'Dla tego klastra nie odczytano jeszcze, czy ten magazyn jest datastore domeny OCFS2 zarządzanej przez PegaProx: usuwanie na to czeka. Odświeżenie listy odczytuje to ponownie.',
                 ocfs2Title: 'Współdzielone datastore OCFS2',
                 ocfs2SearchAgain: 'Przeszukaj węzły ponownie',
                 ocfs2Searching: 'Szukanie OCFS2 na węzłach tego klastra...',
@@ -58461,6 +58465,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'Les datastores partagés OCFS2 se configurent et s\'affichent dans la mise en page Corporate Redesigned, sous Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Un datastore d\'un domaine OCFS2 géré par PegaProx : il se retire sous Datastores partagés OCFS2 dans Corporate Redesigned, qui le démonte d\'abord sur chaque nœud.',
+                ocfs2DeleteUnread: 'Il n\'est pas encore lu pour ce cluster si ce stockage est un datastore d\'un domaine OCFS2 géré par PegaProx : la suppression attend cette lecture. Actualiser la liste le relit.',
                 ocfs2Title: 'Datastores partagés OCFS2',
                 ocfs2SearchAgain: 'Chercher de nouveau sur les nœuds',
                 ocfs2Searching: 'Recherche d\'OCFS2 sur les nœuds de ce cluster...',
@@ -70390,6 +70395,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'Los datastores compartidos OCFS2 se configuran y se muestran en el diseño Corporate Redesigned, en Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Un datastore de un dominio OCFS2 que gestiona PegaProx: se quita en Datastores compartidos OCFS2 de Corporate Redesigned, que primero lo desmonta en cada nodo.',
+                ocfs2DeleteUnread: 'Aún no se ha leído para este clúster si este almacenamiento es un datastore de un dominio OCFS2 que gestiona PegaProx: la eliminación espera esa lectura. Actualizar la lista lo vuelve a leer.',
                 ocfs2Title: 'Datastores compartidos OCFS2',
                 ocfs2SearchAgain: 'Buscar de nuevo en los nodos',
                 ocfs2Searching: 'Buscando OCFS2 en los nodos de este clúster...',
@@ -82298,6 +82304,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'Os datastores compartilhados OCFS2 são configurados e exibidos no layout Corporate Redesigned, em Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Um datastore de um domínio OCFS2 gerenciado pelo PegaProx: ele é removido em Datastores compartilhados OCFS2 no Corporate Redesigned, que primeiro o desmonta em cada nó.',
+                ocfs2DeleteUnread: 'Ainda não foi lido para este cluster se este armazenamento é um datastore de um domínio OCFS2 gerenciado pelo PegaProx: a exclusão aguarda essa leitura. Atualizar a lista lê novamente.',
                 ocfs2Title: 'Datastores compartilhados OCFS2',
                 ocfs2SearchAgain: 'Procurar nos nós novamente',
                 ocfs2Searching: 'Procurando OCFS2 nos nós deste cluster...',
@@ -94192,6 +94199,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'OCFS2 공유 데이터스토어는 Corporate Redesigned 레이아웃의 Datacenter > Storage 에서 설정하고 표시합니다.',
                 ocfs2DeleteInPanel: 'PegaProx가 관리하는 OCFS2 도메인의 데이터스토어입니다: Corporate Redesigned의 OCFS2 공유 데이터스토어에서 제거하며, 그곳에서 먼저 모든 노드에서 언마운트합니다.',
+                ocfs2DeleteUnread: '이 클러스터에서 이 스토리지가 PegaProx가 관리하는 OCFS2 도메인의 데이터스토어인지 아직 읽지 못했습니다: 삭제는 이를 기다립니다. 목록을 새로 고치면 다시 읽습니다.',
                 ocfs2Title: 'OCFS2 공유 데이터스토어',
                 ocfs2SearchAgain: '노드 다시 검색',
                 ocfs2Searching: '이 클러스터의 노드에서 OCFS2를 찾는 중...',
@@ -106076,6 +106084,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'I datastore condivisi OCFS2 si configurano e si vedono nel layout Corporate Redesigned, in Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Un datastore di un dominio OCFS2 gestito da PegaProx: si rimuove in Datastore condivisi OCFS2 di Corporate Redesigned, che prima lo smonta su ogni nodo.',
+                ocfs2DeleteUnread: 'Per questo cluster non è ancora stato letto se questo storage è un datastore di un dominio OCFS2 gestito da PegaProx: l\'eliminazione attende questa lettura. Aggiornare l\'elenco lo rilegge.',
                 ocfs2Title: 'Datastore condivisi OCFS2',
                 ocfs2SearchAgain: 'Cerca di nuovo sui nodi',
                 ocfs2Searching: 'Ricerca di OCFS2 sui nodi di questo cluster...',
@@ -117832,6 +117841,7 @@
                 // LW Nov 2026 - OCFS2 shared datastores (Datacenter > Storage of Corporate Redesigned)
                 ocfs2OnlyInRedesign: 'Общие хранилища OCFS2 настраиваются и отображаются в макете Corporate Redesigned, в разделе Datacenter > Storage.',
                 ocfs2DeleteInPanel: 'Хранилище домена OCFS2, которым управляет PegaProx: оно удаляется в разделе «Общие хранилища OCFS2» макета Corporate Redesigned, который сначала размонтирует его на каждом узле.',
+                ocfs2DeleteUnread: 'Для этого кластера ещё не прочитано, является ли это хранилище хранилищем данных домена OCFS2, которым управляет PegaProx: удаление ждёт этого. Обновление списка прочитает это снова.',
                 ocfs2Title: 'Общие хранилища OCFS2',
                 ocfs2SearchAgain: 'Искать на узлах снова',
                 ocfs2Searching: 'Поиск OCFS2 на узлах этого кластера...',
