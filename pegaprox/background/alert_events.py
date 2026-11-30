@@ -1705,8 +1705,15 @@ def _eval_qdevice(rule, seen):
         else:
             state = 'no daemon'
             name = f"QDevice daemon not answering on {node}"
+            # most often a node that came after the setup, which gives it no certificate and no
+            # daemon. Setting it up again only fits an even node count (the setup refuses odd ones)
+            count = len(v['nodes'])
+            way = ("remove the QDevice in PegaProx and set it up again" if count % 2 == 0 else
+                   f"remove the QDevice in PegaProx; Proxmox VE advises against a QDevice for an odd "
+                   f"number of nodes ({count} here)")
             message = (f"Node {node} answers without a QDevice: its corosync-qdevice daemon is not "
-                       f"running, so it does not reach {qnetd}.")
+                       f"running, so it does not reach {qnetd}. If it joined the cluster after the QDevice "
+                       f"was set up, it got neither the certificate nor the daemon: {way}.")
         if lost:
             message += (f" None of the {len(answered)} nodes PegaProx asked is connected: the cluster "
                         f"may have lost the vote of the QDevice.")

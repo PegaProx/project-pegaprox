@@ -507,6 +507,53 @@ def test_a_daemon_down_next_to_a_connected_one(qc, sent, monkeypatch, db):
     assert sent.names() == ['QDevice daemon not answering on pve2']
 
 
+LATE_WHY = 'If it joined the cluster after the QDevice was set up, it got neither the certificate nor the daemon: '
+
+
+def _join(qc, name, ip):
+    """A node that joined after the setup: in the cluster, reached at its own address, no daemon."""
+    qc.nodes[name] = (ip, True)
+    qc.at[ip] = name
+    qc.q[name] = {}
+    qc.config.fallback_hosts.append(ip)
+
+
+def _messages(sent):
+    return {p['alert_name']: p['message'] for p in sent.push}
+
+
+def test_a_node_without_daemon_is_told_the_likely_cause_and_the_way_out(qc, sent, monkeypatch, db):
+    """Three nodes and a fourth that joined after the setup, with no certificate and no daemon:
+    the alert says so, and with an even count again the QDevice comes out and goes back in. A
+    daemon that runs but lost the QNetd host gets no such advice."""
+    _rules(monkeypatch, _qrule())
+    cut_off = sorted(qc.nodes)[-1]
+    _join(qc, 'late-node', '10.0.0.4')
+    qc.q[cut_off] = _q('Connect failed')
+    E.check_event_alerts(NOW)
+    by_name = _messages(sent)
+    lacking = by_name['QDevice daemon not answering on late-node']
+    assert 'corosync-qdevice daemon is not running' in lacking
+    assert lacking.endswith(LATE_WHY + 'remove the QDevice in PegaProx and set it up again.')
+    # one sentence more, not a manual
+    assert lacking.count('. ') == 1 and 'odd' not in lacking
+    connected_wrong = by_name[f'QDevice not connected on {cut_off}']
+    assert 'joined' not in connected_wrong and 'set it up again' not in connected_wrong
+
+
+def test_on_an_odd_node_count_the_alert_sends_nobody_to_set_it_up_again(qc, sent, monkeypatch, db):
+    """Two nodes that gained a third, the usual case: PegaProx refuses a setup for an odd count
+    and Proxmox VE advises against one, so the alert says remove it and why it stays removed."""
+    _rules(monkeypatch, _qrule())
+    late = sorted(qc.nodes)[-1]
+    qc.q[late] = {}
+    E.check_event_alerts(NOW)
+    lacking = _messages(sent)[f'QDevice daemon not answering on {late}']
+    assert lacking.endswith(LATE_WHY + 'remove the QDevice in PegaProx; Proxmox VE advises against a QDevice '
+                                       'for an odd number of nodes (3 here).')
+    assert 'set it up again' not in lacking and lacking.count('. ') == 1
+
+
 def test_a_qdevice_taken_out_closes_quietly(qc, sent, monkeypatch, db):
     _rules(monkeypatch, _qrule())
     qc.q['pve3'] = _q('Connect failed')

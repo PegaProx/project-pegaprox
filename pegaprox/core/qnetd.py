@@ -2479,9 +2479,43 @@ def _drop_firewall(job, cid, att):
     _close_firewall(job, cid, rec, name, None, 'firewall')
 
 
+def _finish_remove(job, cid, mgr, nodes):
+    """The part of `pvecm qdevice remove` that comes after corosync.conf, for a run that
+    died in it: the QDevice state off every node, the daemon stopped and disabled (where
+    there is one), corosync reloaded. The device is out of the config already, so a node
+    that does not take this is a warning with what to run there, not a failed removal."""
+    shells, errors = _open_shells(mgr, nodes)
+    try:
+        res = _per_node(shells, lambda s: s.run(CLEANUP_SCRIPT, timeout=60), 60)
+        done, bad = [], [f'{n}: {e}' for n, e in sorted(errors.items())]
+        for n in sorted(shells):
+            r = res.get(n)
+            if r is None:
+                bad.append(f'{n}: no answer in time')
+            elif r[0] != 0:
+                bad.append(f'{n}: {_short(r[2], 120) or "rc " + str(r[0])}')
+            else:
+                done.append(n)
+        if bad:
+            job.log(cid, 'remove', 'warning', 'Run systemctl stop corosync-qdevice and systemctl disable '
+                                              'corosync-qdevice by hand on ' + _short('; '.join(bad), 400))
+        else:
+            job.log(cid, 'remove', 'ok', 'QDevice state removed from every node, daemon stopped')
+        rc, err = None, 'no node to run it on'
+        if done:
+            rc, _o, err = shells[done[0]].run(RELOAD_SCRIPT, timeout=60)
+        if rc == 0:
+            job.log(cid, 'corosync_reload', 'ok', f'corosync-cfgtool -R on {done[0]}')
+        else:
+            job.log(cid, 'corosync_reload', 'warning', f'corosync-cfgtool -R: {_short(err, 200) or f"exit {rc}"}; '
+                                                       f'run it by hand on one node')
+    finally:
+        _close(shells)
+
+
 def run_remove(job):
-    """`pvecm qdevice remove` on one node; it cleans every node itself. Then the
-    attachment goes."""
+    """`pvecm qdevice remove` on one node; it cleans every node itself. Where it dies
+    after corosync.conf, PegaProx finishes the rest. Then the attachment goes."""
     from pegaprox.globals import cluster_managers
     from pegaprox.core.db import get_db
     from pegaprox.core import qdevice
@@ -2514,15 +2548,29 @@ def run_remove(job):
             errors.append(str(e))
     if shell is None:
         return fail('remove', '; '.join(errors)[:600] or 'No node of the cluster is online')
+    halfway = False
     try:
         job.log(cid, 'remove', 'running', f'pvecm qdevice remove on {shell.node}')
         rc, out, err = shell.run(REMOVE_SCRIPT, timeout=PVECM_TIMEOUT, limit=64 * 1024)
+        absent = 'No QDevice configured' in f'{out}\n{err}'
+        if rc != 0 and not absent:
+            # pvecm writes corosync.conf without the device first and stops the daemons after
+            # that, node by node; a node without corosync-qdevice (one that joined after the
+            # setup) breaks the second half. Asking again tells whether the first went through
+            rc2, out2, err2 = shell.run(REMOVE_SCRIPT, timeout=PVECM_TIMEOUT, limit=64 * 1024)
+            halfway = rc2 != 0 and 'No QDevice configured' in f'{out2}\n{err2}'
+            if rc2 == 0:
+                # the first try broke off before touching anything (a lock, say) and the
+                # second one did the whole removal
+                rc, out, err = rc2, out2, err2
     finally:
         shell.close()
-    text = f'{out}\n{err}'
-    absent = 'No QDevice configured' in text
-    if rc != 0 and not absent:
+    if rc != 0 and not absent and not halfway:
         return fail('remove', _short(err or out, 400) or f'exit {rc}')
+    if halfway:
+        job.log(cid, 'remove', 'warning', f'pvecm stopped after taking the QDevice out of corosync.conf '
+                                          f'({_short(err or out, 200) or f"exit {rc}"}); PegaProx does the rest')
+        _finish_remove(job, cid, mgr, nodes)
     job.log(cid, 'remove', 'ok', 'The cluster had no QDevice' if absent and rc != 0 else 'QDevice removed')
     att = get_db().list_qnetd_attachments(cluster_id=cid)
     get_db().delete_qnetd_attachment(cid)
