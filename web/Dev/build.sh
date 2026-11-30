@@ -93,6 +93,7 @@ SRC_FILES=(
     cr_modules.js
     cr_blueprints.js
     cr_images.js
+    cr_ocfs2.js
     blueprints.js
     dashboard.js
 )

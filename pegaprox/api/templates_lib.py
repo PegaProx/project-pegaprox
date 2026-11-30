@@ -402,6 +402,19 @@ def _final_image_url(url, probe, check):
         check(hop)
 
 
+def _imported_volume(out, storage, vmid):
+    """The volume qm importdisk reports ("Successfully imported disk as 'unused0:<volid>'", or
+    "unused0: successfully imported disk '<volid>'" from the newer qm). A directory storage
+    names it <vmid>/vm-<vmid>-disk-0.<format>, LVM and ZFS vm-<vmid>-disk-0, so the name is the
+    storage's to give. Only a disk of this VM on this storage is taken; without one the LVM/ZFS
+    name stays, and qm set says so if it is not there."""
+    for vol in re.findall(r"unused[0-9]+:\s*(?:(?i:successfully imported disk)\s+)?'?([^'\s]+)", out or ''):
+        store, _, name = vol.partition(':')
+        if store == storage and re.fullmatch(rf'(?:{vmid}/)?vm-{vmid}-disk-[0-9]+(?:\.(?:raw|qcow2|vmdk))?', name):
+            return vol
+    return f"{storage}:vm-{vmid}-disk-0"
+
+
 def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
     """Background worker: SSH into node, run the qm pipeline."""
     mgr = cluster_managers.get(cluster_id)
@@ -526,14 +539,17 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
         _update_dep(dep_id, progress=50, log_append='VM shell created')
 
         # 3. import disk
-        run(f"qm importdisk {vmid_i} {q_img_path} {q_storage}", 'qm importdisk')
+        imported = run(f"qm importdisk {vmid_i} {q_img_path} {q_storage}", 'qm importdisk')
         _update_dep(dep_id, progress=70, log_append='disk imported')
 
         # 4. attach as scsi0 + cloudinit + boot order
         # the volid passed to qm set is built from the (now-quoted) storage
         # plus the vmid integer; quote the whole arg as a unit so a hostile
         # storage value can't escape.
-        scsi_arg = shlex.quote(f"{storage}:vm-{vmid_i}-disk-0")
+        # aio is a fixed ',aio=native' when the storage is on an OCFS2 datastore, '' elsewhere
+        from pegaprox.background import ocfs2_aio
+        scsi_vol = _imported_volume(imported, storage, vmid_i)
+        scsi_arg = shlex.quote(scsi_vol + ocfs2_aio.attach_suffix(cluster_id, scsi_vol))
         ide_arg = shlex.quote(f"{storage}:cloudinit")
         run(
             f"qm set {vmid_i} --scsihw virtio-scsi-pci "

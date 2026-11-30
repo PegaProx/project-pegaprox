@@ -1,0 +1,114 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 1
+#
+# pegaprox-ocfs2-retry.service, from its timer: starts again what did not come up at boot
+# (a SAN that came later than the node, a heartbeat LUN that was away), the SAN unit and
+# o2cb when o2cb is not running, then every enabled datastore unit whose datastore is not
+# mounted, all in one go as at boot, and last the gate, which sets or lifts the HA
+# maintenance for what it finds.
+#
+# The timer fires 3 minutes after boot and then 2 minutes after each run; once the node is
+# up for half an hour this script makes that every 10 minutes. It never starts a disabled
+# unit: a datastore PegaProx is removing, or o2cb during a teardown. Both disable first and
+# stop or unmount afterwards, so this script looks at what calls for a start (o2cb down, a
+# datastore not mounted) before it looks at whether the unit is enabled: whatever stop it
+# sees, it sees the disable that came before it as well.
+#
+# NS Nov 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+CONF_DIR=$ROOT/etc/pegaprox/ocfs2
+STAMP=$ROOT/run/pegaprox-ocfs2-retry.stamp
+SLOW_AFTER=1800
+SLOW_EVERY=600
+
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+
+log() { printf 'pegaprox-ocfs2-retry: %s\n' "$*"; }
+
+enabled() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = enabled ]; }
+active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+mounted() {
+    local t
+    t=$(findmnt -rn -o FSTYPE --mountpoint "$1" 2>/dev/null) || return 1
+    [ "$t" = ocfs2 ]
+}
+
+if [ ! -e "$CONF_DIR/domain.conf" ]; then
+    log "no OCFS2 domain is set up on this node"
+    exit 0
+fi
+
+up=
+IFS=' .' read -r up _ 2>/dev/null < "$ROOT/proc/uptime" || true
+case $up in ''|*[!0-9]*) up=0 ;; esac
+now=$(date +%s)
+if [ "$up" -ge "$SLOW_AFTER" ] && [ -f "$STAMP" ]; then
+    last=
+    IFS= read -r last 2>/dev/null < "$STAMP" || true
+    case $last in ''|*[!0-9]*) last=0 ;; esac
+    if [ $((now - last)) -lt "$SLOW_EVERY" ] && [ "$last" -le "$now" ]; then
+        exit 0
+    fi
+fi
+mkdir -p -- "${STAMP%/*}"
+printf '%s\n' "$now" > "$STAMP"
+
+failed=0
+if ! active o2cb.service; then
+    # a teardown disables the SAN unit before it stops o2cb
+    if ! enabled pegaprox-ocfs2-san.service; then
+        log "the SAN unit is not enabled, leaving o2cb as it is"
+        failed=1
+    elif enabled o2cb.service; then
+        # o2cb requires the SAN unit through its drop-in: this starts that one first
+        if systemctl start pegaprox-ocfs2-san.service o2cb.service; then
+            log "o2cb is up again"
+        else
+            log "o2cb did not come up, the SAN unit says why"
+            failed=1
+        fi
+    else
+        log "o2cb is not enabled, leaving it as it is"
+        failed=1
+    fi
+fi
+
+if active o2cb.service; then
+    ids=()
+    units=()
+    for f in "$CONF_DIR"/*.conf; do
+        [ -e "$f" ] || continue
+        id=${f##*/}; id=${id%.conf}
+        case $id in domain|bundle) continue ;; esac
+        [[ $id =~ $STOREID_RX ]] || continue
+        mounted "/mnt/pve/$id" && continue
+        enabled "pegaprox-ocfs2@$id.service" || continue
+        ids+=("$id")
+        units+=("pegaprox-ocfs2@$id.service")
+    done
+    # one call, so systemd starts them side by side: a datastore whose map does not come
+    # takes its own wait, not the time of the ones after it. A unit that ran already stays
+    # active without its mount: restart, not start
+    if [ "${#units[@]}" -gt 0 ]; then
+        systemctl restart "${units[@]}" || true
+        for id in "${ids[@]}"; do
+            if mounted "/mnt/pve/$id"; then
+                log "mounted $id"
+            else
+                log "$id is still not mounted, its unit says why"
+                failed=1
+            fi
+        done
+    fi
+fi
+
+if enabled pegaprox-ocfs2-gate.service; then
+    systemctl restart pegaprox-ocfs2-gate.service || failed=1
+fi
+exit "$failed"

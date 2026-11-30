@@ -240,6 +240,11 @@ LEADER_ONLY_READS = frozenset((
     # the OCFS2 status is the cache of the active's own looks (background/ocfs2_health.py):
     # a standby has none, and its empty one would read as domains without trouble
     '/api/clusters/<cluster_id>/ocfs2/status',
+    # a plan's digest is held to the claim of the instance that runs the job, and the jobs
+    # (their claims and leases) are the active's: a standby's would be stale rows
+    '/api/clusters/<cluster_id>/ocfs2/plan',
+    '/api/clusters/<cluster_id>/ocfs2/jobs',
+    '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of

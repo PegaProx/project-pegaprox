@@ -14,7 +14,7 @@
             // check — a non-admin who holds e.g. storage.upload should get the button.
             // #625: a standby keeps the reading ones only.
             const hasPerm = (p) => (!haReadOnly || haReadPermission(p)) && (isAdmin || (Array.isArray(user?.permissions) && user.permissions.includes(p)));
-            const { isCorporate, isCorpRedesigned } = useLayout();
+            const { isCorporate, isCorpRedesigned, isCloud } = useLayout();
             const [loading, setLoading] = useState(true);
             const [datastores, setDatastores] = useState({ shared: [], local: {}, nodes: [] });
             const [selectedStorage, setSelectedStorage] = useState(null);
@@ -1355,7 +1355,9 @@
                         </button>
                     </div>
                     )}
-                    
+                    {/* LW Nov 2026 - Cloud has no Datacenter > Storage, where the other layouts point to the OCFS2 datastores */}
+                    {isCloud && <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>}
+
                     {activeTab === 'sync' && isCorpRedesigned ? (
                         /* LW Nov 2026 - Corporate Redesigned: the Sync and Sync All of the classic sub tab, drawn by CrIsoSync */
                         <CrIsoSync key={clusterId} clusterId={clusterId} call={authFetch} datastores={datastores} dsLoading={loading}

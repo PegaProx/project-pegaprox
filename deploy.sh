@@ -199,6 +199,11 @@ main() {
                 mkdir -p "$INSTALL_DIR/packaging/qnetd"
                 cp "$SCRIPT_DIR/packaging/qnetd/"* "$INSTALL_DIR/packaging/qnetd/"
             fi
+            # the OCFS2 node scripts PegaProx sends to the nodes of a shared datastore
+            if [ -d "$SCRIPT_DIR/packaging/ocfs2" ]; then
+                mkdir -p "$INSTALL_DIR/packaging/ocfs2"
+                cp "$SCRIPT_DIR/packaging/ocfs2/"* "$INSTALL_DIR/packaging/ocfs2/"
+            fi
             # NS Oct 2026 (#1134): the plugins never came along from a checkout. A re-run
             # replaces their code and keeps each plugin's config.json
             if [ -d "$SCRIPT_DIR/plugins" ] && [ -f "$SCRIPT_DIR/packaging/plugins/sync_plugins.py" ]; then

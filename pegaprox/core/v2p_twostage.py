@@ -220,7 +220,7 @@ def _drop_stale_unused(pve_mgr, task, conf, volid):
 
 def _attach(pve_mgr, task, bus, volid):
     hw = getattr(task, '_attach_scsihw', '') if bus == 'scsi' else ''
-    opts = task._disk_attach_opts(bus=bus, hw=hw)
+    opts = task._disk_attach_opts(bus=bus, hw=hw, vol=volid)
     return _qm(pve_mgr, task, f'set {_vmid(task)} --{bus}0 {shlex.quote(volid)}{opts} --boot order={bus}0')
 
 
@@ -286,10 +286,10 @@ def _move_all(pve_mgr, task, src, dst):
             failed.append(key)
             continue
         hw = getattr(task, '_attach_scsihw', '') if dst == 'scsi' else ''
-        opts = task._disk_attach_opts(bus=dst, hw=hw)
+        opts = task._disk_attach_opts(bus=dst, hw=hw, vol=volid)
         rc, _said = _qm(pve_mgr, task, f'set {_vmid(task)} --{dst}{n} {shlex.quote(volid)}{opts}')
         if rc != 0:
-            _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts()}')
+            _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts(vol=volid)}')
             failed.append(key)
         _drop_stale_unused(pve_mgr, task, qm_config(pve_mgr, task), volid)
     _qm(pve_mgr, task, f'set {_vmid(task)} --boot order={dst}0')
@@ -706,8 +706,8 @@ def _others_to_first(pve_mgr, task):
         if _qm(pve_mgr, task, f'set {_vmid(task)} --delete {key}')[0] != 0:
             continue
         if _qm(pve_mgr, task, f'set {_vmid(task)} --{first}{n} {shlex.quote(volid)}'
-                              f'{task._disk_attach_opts(bus=first, hw="")}')[0] != 0:
-            _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts()}')
+                              f'{task._disk_attach_opts(bus=first, hw="", vol=volid)}')[0] != 0:
+            _qm(pve_mgr, task, f'set {_vmid(task)} --{key} {shlex.quote(volid)}{task._disk_attach_opts(vol=volid)}')
         _drop_stale_unused(pve_mgr, task, qm_config(pve_mgr, task), volid)
     task.log(f"  The data disk(s) {', '.join(sorted(keys))} moved to {first.upper()} as well")
 

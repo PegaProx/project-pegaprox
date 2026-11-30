@@ -299,8 +299,11 @@ POST /nodes/<node_name>/update
 POST /nodes/join
 POST /nodes/join/test
 GET /ocfs2/discover
+GET /ocfs2/jobs
+GET /ocfs2/jobs/<job_id>
 GET /ocfs2/luns
 GET /ocfs2/luns/<wwid>/check
+GET /ocfs2/plan
 GET /ocfs2/preflight
 GET /ocfs2/status
 POST /oci/deploy

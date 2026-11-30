@@ -1,0 +1,2491 @@
+# -*- coding: utf-8 -*-
+"""OCFS2 domains and datastores: the plans an admin agrees to and the jobs that carry them
+out - MK Nov 2026
+
+Every change goes the same way:
+
+  plan      read only: the probe of the nodes (core/ocfs2_probe.py) and what core/ocfs2_eval.py
+            makes of it, the deep check of every LUN that gets formatted, the database, the
+            switch, the shipped node scripts. It lists steps, refusals, warnings and facts,
+            and a digest over everything the decision rests on (never over message texts:
+            those say more or less depending on who asks). A refusal has no override.
+  POST      the route takes the claim (core/ocfs2_jobs.py), reads the plan again under it
+            and starts the job only when the digest is the one the admin agreed to.
+  job       the steps of the plan, each with its own deadline, each logged. Before the first
+            write and before each further one: the lease, the role, the switch; and before
+            each command to a node the lease is pushed out over its deadline. Right before
+            any mkfs the LUN checks run again on every node of the domain and have to come
+            out exactly as in the plan; the mkfs step itself checks the device once more in
+            the same script on the node (core/ocfs2_steps.py). confirm_step() before every
+            mkfs and every step that cannot be taken back. A job that fails takes back what
+            it did, in reverse order, as far as it can, and says what stays: a filesystem
+            PegaProx made stays on its LUN, named by WWID.
+
+The node files come from core/ocfs2_files.py and reach the nodes through the shipped
+installer; the steps on the nodes are core/ocfs2_steps.py. Nothing parsed from a node or
+read from a request is ever put into a command line. The PVE storage is created last and
+removed first, through the PVE API like the storage routes; the firewall IPSet and rule
+for o2net through the PVE API as well, whether the firewall is on or not.
+
+This version keeps one managed domain per cluster: the routes address /domain, not one of
+several.
+"""
+
+import logging
+import re
+import threading
+import time
+from urllib.parse import quote
+
+from pegaprox.globals import cluster_managers
+from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_probe, ocfs2_state, ocfs2_steps
+from pegaprox.background import ocfs2_health
+
+log = logging.getLogger(__name__)
+
+OPS = ('domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete',
+       'datastore-mount', 'scripts-update')
+HB_MIN, HB_MAX = 3, 5
+LABEL_MAX = 64
+NAME_MAX = 64
+# a journal of -J block64 takes up to 128 MiB per slot; together they may fill 5 % of the
+# volume, and the allocator wants room of its own on top
+JOURNAL_BYTES = 128 * 1024 * 1024
+JOURNAL_SHARE = 20                 # 1 / 0.05
+ALLOC_RESERVE = 1024 ** 3
+DATA_CLUSTER = 1024 * 1024         # -C 1M
+DATA_BLOCK = 4096
+TYPE_LAST = 8                      # WWID characters the admin types for each LUN formatted
+NAME_KEEP = 3600                   # a planned cluster name holds this long
+VERIFY_WAIT = 150                  # seconds the heartbeat of a fresh domain gets to settle
+VERIFY_EVERY = 10
+API_TIMEOUT = 30
+GUESTS_MAX = 20000
+GUEST_FANOUT = 8
+REFS_BUDGET = 300
+IPSET_COMMENT = 'PegaProx OCFS2 domain {name}: o2net of its nodes'
+FW_TRIES = 5                       # refused rule deletes before the step gives up
+FW_ROUNDS = 32
+_DIGEST_RE = re.compile(r'[0-9a-f]{40,64}')
+RULE_COMMENT = 'PegaProx OCFS2 domain {name}: o2net (TCP 7777)'
+HOLD_ALWAYS = 'ocfs2-tools'
+PVE_CHAIN_MIN = (9, 0, 0)
+VOLUME_CHAIN_TEXT = (
+    'Snapshots as volume chains: a technology preview on Directory storages in Proxmox VE 9.3 that '
+    'needs Proxmox VE 9 on every node. Measured: the VM stops about 0.3 s on a snapshot create, '
+    'whatever its size, and not at all on a delete. Fixed once the storage exists.')
+INTERNAL_TEXT = (
+    'Internal qcow2 snapshots (the Proxmox VE default): measured at 200 GiB fully allocated, the VM '
+    'stops 2.0 s on a snapshot create and the disk IO of every disk stops 1.75 s on a delete, both '
+    'growing with the allocated size. Fixed once the storage exists.')
+AIO_TEXT = ('Disks on OCFS2 over multipath fail with io_uring once their qcow2 grows: PegaProx gives the '
+            'disks it creates there aio=native, and the status lists every other disk that still runs '
+            'io_uring until it is switched and the VM stopped and started.')
+PLAN_CHANGED = 'The state changed since the plan was made: make a new plan'
+
+# what blocks a change on a domain that is not sound: anything that keeps the nodes from
+# agreeing on the cluster or from heartbeating
+DOMAIN_BLOCKERS = frozenset((
+    'cluster_conf_missing', 'cluster_conf_differs', 'cluster_conf_drift', 'o2cb_other_cluster',
+    'o2cb_not_running', 'heartbeat_mode', 'node_identity_changed', 'configfs_nodes_differ',
+    'heartbeat_region_failed', 'heartbeat_region_missing', 'heartbeat_quorum_lost', 'heartbeat_node_missing'))
+# what an import accepts of the LUN refusals: it holds an OCFS2, maybe mounted on the domain
+IMPORT_ACCEPTS = frozenset(('lun_has_ocfs2', 'lun_mounted'))
+
+# the node logins and the clock; the tests set them
+_opener = None
+_mono = time.monotonic
+_sleep = time.sleep
+
+_names_lock = threading.Lock()
+_planned_names = {}                # (cluster id, nodes, heartbeat LUNs) -> (name, when)
+
+
+class PlanError(Exception):
+    """A plan that cannot be made at all (a cluster that is not there); the route's answer."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message, self.status = message, status
+
+
+# ---------------------------------------------------------------------------
+# small pieces
+# ---------------------------------------------------------------------------
+
+def _item(code, severity, message, node=None):
+    return {'code': code, 'severity': severity, 'message': message, 'node': node}
+
+
+def _public(it):
+    sev = it.get('severity')
+    return {'code': it.get('code'), 'severity': sev, 'message': it.get('message') or '', 'node': it.get('node')}
+
+
+def _gib(n):
+    return f'{n / 1024 ** 3:.1f} GiB' if isinstance(n, int) else '?'
+
+
+def _label(mgr, cid):
+    name = getattr(getattr(mgr, 'config', None), 'name', None)
+    return name if isinstance(name, str) and name else cid
+
+
+def never_named(_cid):
+    return False
+
+
+def _pve_url(mgr, path):
+    return f"https://{mgr.host}:{mgr.api_port}/api2/json{path}"
+
+
+def _pve_write(mgr, method, path, data=None, timeout=API_TIMEOUT, params=None):
+    """(ok, why) of a write to the cluster API."""
+    fn = {'POST': mgr._api_post, 'PUT': mgr._api_put, 'DELETE': mgr._api_delete}[method]
+    kw = {'timeout': timeout}
+    if data is not None:
+        kw['data'] = data
+    if params is not None:
+        kw['params'] = params
+    try:
+        resp = fn(_pve_url(mgr, path), **kw)
+    except Exception as e:
+        return False, f'no answer ({type(e).__name__})'
+    if resp.status_code == 200:
+        return True, None
+    try:
+        from pegaprox.api.helpers import pve_refusal
+        text, _errs = pve_refusal(resp.text, f'HTTP {resp.status_code}')
+    except Exception:
+        text = f'HTTP {resp.status_code}'
+    return False, nodejobs.short(text, 300)
+
+
+class _Reads:
+    """The PVE lists one plan reads, each once."""
+
+    def __init__(self, mgr):
+        self.mgr = mgr
+        self._got = {}
+
+    def list(self, path):
+        if path not in self._got:
+            self._got[path] = ocfs2_health.pve_list(self.mgr, path)
+        return self._got[path]
+
+    def online(self):
+        return ocfs2_health.online_nodes(self.list('/nodes') or [])
+
+
+def _managed(cid):
+    """(domain, refusal item) of the one managed domain of a cluster."""
+    found = ocfs2_state.list_domains(cid)
+    if not found:
+        return None, _item('no_domain', 'refusal', 'PegaProx manages no OCFS2 domain in this cluster.')
+    if len(found) > 1:
+        return None, _item('several_domains', 'refusal',
+                           f"This cluster has {len(found)} OCFS2 domains in the database; this version "
+                           f"changes clusters with one only.")
+    return found[0], None
+
+
+def _domain_target(d):
+    return ocfs2_health._managed_target(d)['domain']
+
+
+def _expected(d):
+    """(cluster.conf sha, /etc/default/o2cb sha, configfs sha) a domain row makes."""
+    regions = [lun['region'] for lun in d['hb_luns']]
+    conf = ocfs2_files.cluster_conf(d['name'], d['nodes'], regions)
+    return (ocfs2_files.sha256(conf), ocfs2_files.sha256(ocfs2_files.o2cb_defaults(d['name'], d['threshold'])),
+            ocfs2_files.sha256(ocfs2_files.configfs_text(d['name'], d['threshold'], d['nodes'], regions)))
+
+
+def _bundle():
+    """(bundle, refusal item)."""
+    try:
+        return ocfs2_files.bundle(), None
+    except ocfs2_files.Ocfs2FilesError as e:
+        return None, _item('bundle_unusable', 'refusal', f'The node scripts this PegaProx ships cannot be used: {e}')
+
+
+def _snapshot(d):
+    """What of a domain row a plan rests on."""
+    if d is None:
+        return None
+    return {'name': d['name'], 'threshold': d['threshold'], 'generation': d.get('generation') or '',
+            'hb': [[lun['wwid'], lun.get('region') or ''] for lun in d['hb_luns']],
+            'nodes': [[n['node'], n['number'], n['ip']] for n in d['nodes']],
+            'datastores': [[s['storeid'], s['wwid'], s['fs_uuid'], s['snapshot_mode']] for s in d['datastores']],
+            'targets': list(d.get('targets') or []), 'held': list(d.get('held') or []),
+            'ha_maintenance': bool(d.get('ha_maintenance', True))}
+
+
+# ---------------------------------------------------------------------------
+# where else a LUN is in use (also the LUN list's: api/ocfs2.py)
+# ---------------------------------------------------------------------------
+
+OTHER_CLUSTERS_BUDGET = 30
+
+
+def _storage_text(entry):
+    return ' '.join(str(v) for k, v in entry.items() if k != 'digest').lower()
+
+
+def foreign_luns(cluster_id, wwids, reaches):
+    """({wwid: where else it is used}, [clusters whose storages could not be read], how many
+    more of those the caller does not reach): the LUNs of every OCFS2 domain in the
+    database, and the storage.cfg of every other Proxmox VE cluster of this PegaProx. A LUN
+    in use elsewhere is refused whoever asks, but another cluster, its storages and domains
+    are named only where reaches(cluster id) says so. Raises when the database cannot be
+    read."""
+    out = {}
+    elsewhere = 'another cluster PegaProx manages'
+    for w, u in ocfs2_state.wwids_in_use().items():
+        role = 'heartbeat LUN' if u.get('role') == 'heartbeat' else f"datastore {u.get('storeid')}"
+        if u.get('cluster_id') == cluster_id:
+            out[w] = f"{role} of the OCFS2 domain {u.get('domain')}"
+        elif reaches(u.get('cluster_id')):
+            out[w] = f"{role} of the OCFS2 domain {u.get('domain')} of another cluster"
+        else:
+            out[w] = f'a LUN of an OCFS2 domain of {elsewhere}'
+    others = {cid: m for cid, m in list(cluster_managers.items())
+              if cid != cluster_id and getattr(m, 'cluster_type', 'proxmox') == 'proxmox'}
+    if not others:
+        return out, [], 0
+    from pegaprox.utils.concurrent import run_per_node
+
+    def read(cid):
+        m = others[cid]
+        return ocfs2_health.pve_list(m, '/storage') if getattr(m, 'is_connected', False) else None
+    got = run_per_node({cid: read for cid in others}, max_concurrent=8, timeout=OTHER_CLUSTERS_BUDGET, whole=True)
+    unread, hidden = [], 0
+    for cid in sorted(others):
+        listed = got.get(cid)
+        named = reaches(cid)
+        name = getattr(getattr(others[cid], 'config', None), 'name', None)
+        name = name if isinstance(name, str) and name else cid
+        if not isinstance(listed, list):
+            if named:
+                unread.append(name)
+            else:
+                hidden += 1
+            continue
+        for e in listed:
+            if not isinstance(e, dict):
+                continue
+            text = _storage_text(e)
+            for w in wwids:
+                if w.lower() in text and w not in out:
+                    out[w] = (f"named in the storage {e.get('storage')} of the cluster {name}" if named
+                              else f'named in the storage configuration of {elsewhere}')
+    return out, unread, hidden
+
+
+# ---------------------------------------------------------------------------
+# what the nodes say of a LUN
+# ---------------------------------------------------------------------------
+
+def _probe(mgr, nodes, online, full):
+    out = {n: ocfs2_probe.unreadable(f'{n} is not online in Proxmox VE', full, n) for n in nodes if not online.get(n)}
+    todo = [n for n in nodes if online.get(n)]
+    if todo:
+        out.update(ocfs2_probe.probe_nodes(mgr, todo, full=full, opener=_opener))
+    return out
+
+
+def _sig_types(deep):
+    s = deep.get('signatures') or {}
+    if s.get('state') != 'ok':
+        return None
+    b = s.get('blkid') or {}
+    return sorted({r['type'] for r in s.get('rows') or []} | ({b.get('TYPE')} - {None}) | ({b.get('PTTYPE')} - {None}))
+
+
+def _fingerprint(lun, deep):
+    """What the checks of one LUN found, in a form two runs compare whole: the LUN list's
+    view per node and every deep check, without what differs between nodes by nature (the
+    dm numbers)."""
+    nodes = {n: [e['present'], e['size_bytes'], e['active_paths'], e['total_paths']]
+             for n, e in sorted((lun or {}).get('nodes', {}).items())}
+    checks = {}
+    for n, r in sorted(deep.items()):
+        pr = r.get('pr') or {}
+        checks[n] = [bool(r.get('readable')), r.get('size_bytes'), sorted(r.get('holders') or []),
+                     (r.get('head') or {}).get('nonzero'), (r.get('tail') or {}).get('nonzero'),
+                     (r.get('samples') or {}).get('read'), len((r.get('samples') or {}).get('nonzero') or []),
+                     pr.get('state'), len(pr.get('keys') or []), bool(pr.get('reservation')), _sig_types(r)]
+    lun = lun or {}
+    return {'size': lun.get('size_bytes'), 'id': [lun.get('vendor'), lun.get('model'), lun.get('serial')],
+            'nodes': nodes, 'refused': sorted({f"{i['code']}@{i.get('node') or ''}" for i in lun.get('refusals') or []}),
+            'deep': checks}
+
+
+def lun_evidence(mgr, cid, nodes, wwids, storages, online, reaches=never_named, deep=True, accept=()):
+    """({wwid: {'lun', 'items', 'fingerprint', 'size_bytes'}}, probes): the LUN list's
+    checks of `wwids` on every one of `nodes` (a full probe each) and, with deep, the deep
+    check of each LUN on each node. items are refusals unless their code is in accept."""
+    probes = _probe(mgr, nodes, online, full=True)
+    foreign, unread, hidden = foreign_luns(cid, list(wwids), reaches)
+    cands = {c['wwid']: c for c in ocfs2_eval.lun_candidates(nodes, probes, storages=storages, foreign=foreign)}
+    out = {}
+    for w in wwids:
+        lun = cands.get(w)
+        items = []
+        if lun is None:
+            items.append(_item('lun_missing', 'refusal', f'{w} is no multipath map on any of the nodes.'))
+        else:
+            items.extend(i for i in lun['refusals'] if i['code'] not in accept)
+        if unread or hidden:
+            which = ', '.join(unread + ([f'{hidden} other cluster(s)'] if hidden else []))
+            items.append(_item('lun_other_cluster_unreadable', 'refusal',
+                               f'The storages of {which} could not be read: whether another PegaProx cluster uses '
+                               f'{w} is not known.'))
+        checks = {}
+        if deep:
+            todo = [n for n in nodes if online.get(n)]
+            checks = {n: ocfs2_probe.deep_unreadable(f'{n} is not online in Proxmox VE', w)
+                      for n in nodes if not online.get(n)}
+            if todo:
+                checks.update(ocfs2_probe.deep_check_nodes(mgr, todo, w, opener=_opener))
+            size = (lun or {}).get('size_bytes')
+            for n in nodes:
+                items.extend(i for i in ocfs2_eval.deep_check_items(n, checks[n], size_bytes=size)
+                             if i['severity'] != 'info')
+        out[w] = {'lun': lun, 'items': items, 'fingerprint': _fingerprint(lun, checks),
+                  'size_bytes': (lun or {}).get('size_bytes')}
+    return out, probes
+
+
+def lun_targets(probes, wwids):
+    """['iqn@portal'] of the iSCSI sessions that carry a path of any of `wwids` on any node,
+    sorted; (targets, bad) where bad names a session whose portal cannot be told."""
+    found, bad = set(), []
+    for n, p in sorted(probes.items()):
+        if not (p and p.get('readable')):
+            continue
+        sys_, sess, bd = p.get('iscsi_sys') or {}, p.get('iscsi') or {}, p.get('blockdev') or {}
+        if sys_.get('state') != 'ok' or sess.get('state') != 'ok' or bd.get('state') != 'ok':
+            continue
+        paths = set()
+        for w in wwids:
+            m = bd['maps'].get(w)
+            if m:
+                paths.update(s['name'] for s in m['slaves'])
+        by_sid = {s['sid']: s for s in sess['sessions']}
+        for sid, s in sys_['sessions'].items():
+            if not paths & set(s.get('devices') or []):
+                continue
+            num = int(sid[len('session'):]) if sid[len('session'):].isdigit() else None
+            row = by_sid.get(num)
+            portal = (row or {}).get('portal') or ''
+            portal = portal.rsplit(',', 1)[0] if ',' in portal else portal
+            entry = f"{(row or {}).get('target') or s.get('target')}@{portal}"
+            if row is None or not ocfs2_state.valid_target(entry):
+                bad.append(f'{n} {sid}')
+                continue
+            found.add(entry)
+    return sorted(found), bad
+
+
+# ---------------------------------------------------------------------------
+# the plan
+# ---------------------------------------------------------------------------
+
+class Plan:
+    def __init__(self, op, cid, params):
+        self.op, self.cid, self.params = op, cid, params
+        self.items, self.steps, self.facts = [], [], {}
+        self.type_text = []
+        self.basis = {}
+        self.ctx = {}
+
+    def add(self, items):
+        self.items.extend(items if isinstance(items, list) else [items])
+
+    def step(self, sid, text):
+        self.steps.append({'id': sid, 'text': text})
+
+    @property
+    def refusals(self):
+        return [i for i in self.items if i.get('severity') == 'refusal']
+
+    @property
+    def ok(self):
+        return not self.refusals
+
+    def digest(self):
+        body = {'op': self.op, 'cluster': self.cid, 'params': self.params, 'facts': self.facts,
+                'steps': [s['id'] for s in self.steps], 'type': self.type_text,
+                'items': sorted({f"{i.get('code')}|{i.get('severity')}|{i.get('node') or ''}" for i in self.items}),
+                'basis': self.basis}
+        return nodejobs.digest(body)
+
+    def public(self):
+        return {'op': self.op, 'ok': self.ok, 'digest': self.digest(),
+                'refusals': [_public(i) for i in self.items if i.get('severity') == 'refusal'],
+                'warnings': [_public(i) for i in self.items if i.get('severity') in ('critical', 'warning')],
+                'infos': [_public(i) for i in self.items if i.get('severity') == 'info'],
+                'steps': list(self.steps), 'facts': self.facts,
+                'confirm': {'password': self.op not in ('datastore-mount', 'scripts-update'),
+                            'type_text': list(self.type_text)}}
+
+
+def make_plan(op, cid, mgr, params, reaches=never_named):
+    """The plan of `op` with the checked `params` (see the routes for each op's keys)."""
+    if op not in OPS:
+        raise PlanError(f'{op!r} is no OCFS2 operation')
+    p = Plan(op, cid, params)
+    p.basis['switch'] = ocfs2_state.datastores_enabled()
+    if not p.basis['switch']:
+        p.add(_item('switched_off', 'refusal', ocfs2_jobs.SWITCHED_OFF))
+    b, bad = _bundle()
+    p.basis['bundle'] = [b['version'], b['sha256']] if b else None
+    if bad:
+        p.add(bad)
+    p.ctx.update(bundle=b, mgr=mgr, reads=_Reads(mgr))
+    {'domain-create': _plan_domain_create, 'domain-delete': _plan_domain_delete,
+     'datastore-create': _plan_datastore_create, 'datastore-import': _plan_datastore_import,
+     'datastore-delete': _plan_datastore_delete, 'datastore-mount': _plan_datastore_mount,
+     'scripts-update': _plan_scripts}[op](p, reaches)
+    return p
+
+
+def _cluster_lists(p):
+    """(online, storages, corosync nodes) or refusals for what Proxmox VE did not list."""
+    reads = p.ctx['reads']
+    online = reads.online()
+    storages = reads.list('/storage')
+    cnodes = reads.list('/cluster/config/nodes')
+    for what, got in (('nodes', online), ('storages', storages), ('corosync nodes', cnodes)):
+        if not got:
+            p.add(_item('pve_unreadable', 'refusal', f'Proxmox VE did not list the {what} of this cluster.'))
+    return online or {}, storages, cnodes
+
+
+def _reserve_name(cid, nodes, hb, taken):
+    key = (cid, tuple(nodes), tuple(hb))
+    now = _mono()
+    with _names_lock:
+        for k in [k for k, (_n, at) in _planned_names.items() if now - at > NAME_KEEP]:
+            _planned_names.pop(k, None)
+        held = _planned_names.get(key)
+        mine = {n for k, (n, _at) in _planned_names.items() if k != key}
+    if held and held[0] not in ocfs2_state.managed_names() and held[0] not in taken:
+        return held[0]
+    name = ocfs2_state.new_domain_name(taken=set(taken) | mine)
+    with _names_lock:
+        _planned_names[key] = (name, now)
+    return name
+
+
+def _found_names(probes):
+    out = set()
+    for p in probes.values():
+        if not (p and p.get('readable')):
+            continue
+        if (p.get('configfs') or {}).get('state') == 'ok':
+            out.update(p['configfs']['clusters'])
+        cc = p.get('cluster_conf') or {}
+        if cc.get('state') == 'ok' and cc.get('parsed'):
+            out.update(c.get('name') for c in cc['parsed'].get('clusters', []) if c.get('name'))
+    return out
+
+
+def _plan_domain_create(p, reaches):
+    nodes, hb, arrays = p.params['nodes'], p.params['hb'], p.params['arrays']
+    try:
+        here = ocfs2_state.list_domains(p.cid)
+    except Exception as e:
+        raise PlanError(f'The OCFS2 domains could not be read: {type(e).__name__}', 500)
+    if here:
+        p.add(_item('domain_exists', 'refusal',
+                    f"This cluster has the OCFS2 domain {here[0]['display_name'] or here[0]['name']} already; "
+                    f"this version manages one domain per cluster."))
+    if not HB_MIN <= len(hb) <= HB_MAX:
+        p.add(_item('hb_count', 'refusal', f'A domain gets {HB_MIN} to {HB_MAX} heartbeat LUNs, {len(hb)} chosen.'))
+    if not ocfs2_eval.MIN_NODES <= len(nodes) <= ocfs2_eval.MAX_NODES:
+        p.add(_item('domain_too_small' if len(nodes) < ocfs2_eval.MIN_NODES else 'domain_too_large', 'refusal',
+                    f'A domain has {ocfs2_eval.MIN_NODES} to {ocfs2_eval.MAX_NODES} nodes, {len(nodes)} chosen.'))
+    if {'hb_count', 'domain_too_small', 'domain_too_large'} & {i['code'] for i in p.refusals}:
+        # every LUN gets a deep check on every node below, hundreds of MiB each: not for a
+        # plan that is refused whatever they find
+        return
+    online, storages, cnodes = _cluster_lists(p)
+    if not online or storages is None or cnodes is None:
+        return
+    evidence, probes = lun_evidence(p.ctx['mgr'], p.cid, nodes, hb, storages, online, reaches)
+    pre = ocfs2_eval.preflight(nodes, probes, cnodes, wwids=hb, storages=storages)
+    p.add(pre['items'])
+    for w in hb:
+        p.add(evidence[w]['items'])
+    p.ctx.update(probes=probes, evidence=evidence, storages=storages)
+
+    need = {i['node']: i.get('packages') or [] for i in pre['items'] if i['code'] == 'package_install_needed'}
+    if need and not p.params['packages']:
+        p.add(_item('packages_consent', 'refusal',
+                    'Packages are missing (' + '; '.join(f"{n}: {', '.join(v)}" for n, v in sorted(need.items()))
+                    + '): agree to installing them, or install them yourself first.'))
+    budget = pre.get('budget') or {}
+    threshold = budget.get('threshold') if budget.get('known') else None
+    if threshold is not None and threshold > ocfs2_state.THRESHOLD_MAX:
+        threshold = None
+    numbers = {}
+    ids = {}
+    ips = {}
+    for e in cnodes:
+        n = e.get('node') or e.get('name')
+        if n in nodes:
+            ids[n] = e.get('nodeid')
+            ips[n] = ocfs2_eval._ipv4(e.get('ring0_addr') or e.get('link0') or '')
+    try:
+        numbers = ocfs2_state.assign_numbers({n: ids.get(n) for n in nodes})
+    except ocfs2_state.Ocfs2StateError as e:
+        p.add(_item('o2cb_numbers', 'refusal', str(e)))
+    targets, odd = lun_targets(probes, hb)
+    for o in odd:
+        p.add(_item('target_unreadable', 'refusal', f'Which iSCSI target carries a heartbeat LUN on {o} cannot be told.',
+                    node=o.split(' ')[0]))
+    if len(targets) > ocfs2_state.TARGETS_MAX:
+        p.add(_item('targets_too_many', 'refusal',
+                    f'The heartbeat LUNs come over {len(targets)} iSCSI target portals; domain.conf takes '
+                    f'{ocfs2_state.TARGETS_MAX}.'))
+    name = _reserve_name(p.cid, nodes, hb, _found_names(probes))
+    placement = {}
+    for a in arrays:
+        placement[a] = placement.get(a, 0) + 1
+    if len(placement) == 1:
+        p.add(_item('placement_one_array', 'warning',
+                    f'All heartbeat LUNs sit on {arrays[0]}: an outage of that array fences every node of the domain '
+                    f'at once, and every guest on them restarts, on other storages too.'))
+    else:
+        top = max(placement.values())
+        if top * 2 >= len(arrays):
+            worst = sorted(a for a, c in placement.items() if c == top)
+            p.add(_item('placement_half_on_one', 'warning',
+                        f"{', '.join(worst)} carries {top} of {len(arrays)} heartbeat LUNs: its outage takes half or "
+                        f"more of the regions and fences every node."))
+    for i, (w, a) in enumerate(zip(hb, arrays), 1):
+        p.add(_item('hb_lun_planned', 'info', f'Heartbeat LUN {i}: {w} on {a}, formatted as {name}-hb{i}.'))
+    p.add(_item('aio_option', 'info', AIO_TEXT))
+    p.facts.update(cluster_name=name, threshold=threshold, dead_time_s=ocfs2_eval.dead_time(threshold) if threshold else None,
+                   budget_s=budget.get('budget_s'), numbers=numbers, placement=placement,
+                   packages={n: v for n, v in sorted(need.items())}, targets=targets,
+                   aio_autofix=p.params['aio_autofix'], ha_maintenance=p.params['ha_maintenance'])
+    p.ctx.update(ips=ips, need=need)
+    p.basis.update(evidence={w: evidence[w]['fingerprint'] for w in hb}, ips=ips,
+                   domains=sorted(ocfs2_state.managed_names()))
+    p.type_text = [w[-TYPE_LAST:] for w in hb]
+    p.step('firewall', f'Add the IPSet {ocfs2_eval.ipset_name(name)} with the o2net addresses and a cluster rule '
+                       f'for TCP {ocfs2_eval.O2NET_PORT} from it (also while the firewall is off)')
+    if need:
+        p.step('packages', 'Install ' + '; '.join(f"{', '.join(v)} on {n}" for n, v in sorted(need.items()))
+               + ' after a dry run that removes and upgrades nothing else')
+    p.step('hold', 'Hold ocfs2-tools with apt and guard it with the apt hook while anything is mounted')
+    p.step('files', 'Write the node scripts, units, drop-ins, sysctl, apt hook, cluster.conf and domain.conf '
+                    'on every node (originals kept as .pegaprox-orig)')
+    p.step('units', 'Mask ocfs2.service, reload systemd, enable the SAN and gate units')
+    for i, w in enumerate(hb, 1):
+        p.step(f'mkfs_hb{i}', f'Check {w} again on every node, then format it as heartbeat region {name}-hb{i}')
+    p.step('regions', 'o2cb add-heartbeat for each region, heartbeat mode global, on every node')
+    p.step('san', 'Start the SAN unit: log in the iSCSI targets, find every heartbeat region on every node')
+    p.step('o2cb', 'Write /etc/default/o2cb and domain.conf, systemctl enable --now o2cb on every node')
+    p.step('verify', 'Check both file hashes and configfs on every node and every node heartbeating on every region')
+    p.step('retry', 'Enable the retry timer')
+    p.step('database', 'Keep the domain in the database')
+
+
+def _plan_on_domain(p, full):
+    """(domain, online, storages, cnodes, probes) of a plan on the managed domain, or None."""
+    d, bad = _managed(p.cid)
+    if bad:
+        p.add(bad)
+        return None
+    p.basis['domain'] = _snapshot(d)
+    p.ctx['domain'] = d
+    online, storages, cnodes = _cluster_lists(p)
+    if not online or storages is None or cnodes is None:
+        return None
+    nodes = [n['node'] for n in d['nodes']]
+    return d, online, storages, cnodes, nodes
+
+
+def _domain_sound(p, d, probes, storages, cnodes):
+    res = ocfs2_eval.health(_domain_target(d), probes, storages=storages, cluster_nodes=cnodes)
+    for it in res['items']:
+        if it['code'] in DOMAIN_BLOCKERS and it['severity'] in ('critical', 'warning'):
+            p.add(_item(it['code'], 'refusal', it['message'], it.get('node')))
+    for u in res['unknown']:
+        if u.get('what') in ('probe',) or (u.get('node') and u.get('what') in ('configfs', 'cluster.conf', 'o2cb',
+                                                                                  'heartbeat')):
+            p.add(_item('node_unreadable', 'refusal',
+                        f"{u.get('node') or 'a node'}: {u.get('what')} could not be read ({u.get('why')}).",
+                        u.get('node')))
+    return res
+
+
+def _storeid_items(p, d, sid, storages, adopt=False):
+    """Refusals for a storage id; adopt=True accepts an existing dir storage on its mountpoint
+    (an import after the database was lost). Returns the entry adopted, if any."""
+    try:
+        ocfs2_files.check_storeid(sid)
+    except ocfs2_files.Ocfs2FilesError as e:
+        p.add(_item('storeid_invalid', 'refusal', str(e)))
+        return None
+    mp = ocfs2_files.mountpoint(sid)
+    for dom in ocfs2_state.list_domains(p.cid):
+        if any(s['storeid'] == sid for s in dom['datastores']):
+            p.add(_item('storeid_taken', 'refusal', f'{sid} is a datastore of the OCFS2 domain {dom["name"]} already.'))
+    found = None
+    for e in storages or ():
+        if e.get('storage') == sid:
+            found = e
+        path = ocfs2_eval._norm(e.get('path'))
+        if e.get('storage') != sid and path and ocfs2_eval._under(path, mp):
+            p.add(_item('mountpoint_taken', 'refusal', f"The storage {e.get('storage')} uses {path}, inside {mp}."))
+    if found is None:
+        return None
+    if not adopt:
+        p.add(_item('storeid_taken', 'refusal', f'Proxmox VE has a storage {sid} already.'))
+        return None
+    ism = str(found.get('is_mountpoint') or '').strip().lower()
+    if found.get('type') != 'dir' or ocfs2_eval._norm(found.get('path')) != mp or \
+            not (ism in ocfs2_eval.TRUE or ocfs2_eval._norm(found.get('is_mountpoint')) == mp):
+        p.add(_item('storage_not_adoptable', 'refusal',
+                    f'The storage {sid} is not a directory storage on {mp} that waits for its mount; PegaProx does '
+                    f'not take it over.'))
+        return None
+    return found
+
+
+def _versions_items(p, probes, nodes, mode):
+    vers = ocfs2_eval.pve_versions({n: probes[n] for n in nodes if probes.get(n, {}).get('readable')})
+    if mode == 'volume-chain':
+        p.add(_item('snapshot_mode_chain', 'info', VOLUME_CHAIN_TEXT))
+        old = sorted(n for n in nodes if vers.get(n) is None or vers[n] < PVE_CHAIN_MIN)
+        if old:
+            p.add(_item('volume_chain_needs_pve9', 'refusal',
+                        f"Snapshots as volume chains need Proxmox VE 9 on every node; {', '.join(old)} "
+                        f"run{'s' if len(old) == 1 else ''} an older or unknown version."))
+    else:
+        p.add(_item('snapshot_mode_internal', 'info', INTERNAL_TEXT))
+
+
+def _mountpoint_free(p, nodes, probes, sid, wwid=None):
+    """Refusals for an OCFS2 mounted at the mountpoint of `sid` that is not the one on
+    `wwid` (any, without one): the mount step would read it as this datastore mounted
+    already, and the probe and the storage would land on it."""
+    mp = ocfs2_files.mountpoint(sid)
+    for n in nodes:
+        pr = probes.get(n) or {}
+        mt, bd = pr.get('mounts') or {}, pr.get('blockdev') or {}
+        if not pr.get('readable') or mt.get('state') != 'ok' or bd.get('state') != 'ok':
+            p.add(_item('mountpoint_unreadable', 'refusal', f'Whether {mp} is free on {n} cannot be told.', n))
+            continue
+        mine = (bd['maps'].get(wwid) or {}).get('maj_min') if wwid else None
+        for m in mt['mounts']:
+            if m['target'] == mp and (mine is None or m['maj_min'] != mine):
+                p.add(_item('mountpoint_in_use', 'refusal', f'Another OCFS2 is mounted at {mp} on {n}.', n))
+
+
+def min_size(slots):
+    return slots * JOURNAL_BYTES * JOURNAL_SHARE + ALLOC_RESERVE
+
+
+def _targets_plan(p, d, probes, wwid):
+    have = list(d.get('targets') or [])
+    found, odd = lun_targets(probes, [wwid])
+    for o in odd:
+        p.add(_item('target_unreadable', 'refusal', f'Which iSCSI target carries {wwid} on {o} cannot be told.',
+                    node=o.split(' ')[0]))
+    merged = sorted(set(have) | set(found))
+    if len(merged) > ocfs2_state.TARGETS_MAX:
+        p.add(_item('targets_too_many', 'refusal', f'The domain would log in {len(merged)} iSCSI target portals; '
+                                                   f'domain.conf takes {ocfs2_state.TARGETS_MAX}.'))
+    p.ctx['targets'] = merged
+    # the portals the job writes to domain.conf, whatever the steps and items say of them
+    p.basis['targets'] = merged
+    if merged != sorted(have):
+        p.step('targets', 'Add the iSCSI targets of the LUN to domain.conf, so the SAN unit logs them in at boot')
+    return merged
+
+
+def _plan_datastore_create(p, reaches):
+    got = _plan_on_domain(p, True)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    wwid, sid, mode = p.params['wwid'], p.params['storeid'], p.params['snapshot_mode']
+    _storeid_items(p, d, sid, storages)
+    evidence, probes = lun_evidence(p.ctx['mgr'], p.cid, nodes, [wwid], storages, online, reaches)
+    p.add(evidence[wwid]['items'])
+    _domain_sound(p, d, probes, storages, cnodes)
+    _mountpoint_free(p, nodes, probes, sid)
+    slots = min(ocfs2_state.SLOTS_MAX, max(2 * len(nodes), p.params['slots']))
+    size = evidence[wwid]['size_bytes']
+    need = min_size(slots)
+    if isinstance(size, int) and size < need:
+        p.add(_item('lun_too_small', 'refusal',
+                    f'{wwid} has {_gib(size)}; {slots} slots need at least {_gib(need)} (their journals take '
+                    f'{_gib(slots * JOURNAL_BYTES)}, at most 5 % of the volume, plus room for the allocator). '
+                    f'Grow the LUN on the array or take a larger one.'))
+    la = ocfs2_eval.recommended_localalloc_mb(size or 0, len(nodes), slots) if size else None
+    cost = ocfs2_eval.localalloc_reserved_bytes(la, len(nodes)) if la else None
+    if la:
+        p.add(_item('localalloc_planned', 'info',
+                    f'Local alloc window {la} MB per node: each mounted node keeps {la} MB of the volume for itself '
+                    f'({_gib(cost)} with {len(nodes)} nodes), so a writer does not wait for a dead node.'))
+    _versions_items(p, probes, nodes, mode)
+    p.add(_item('aio_option', 'info', AIO_TEXT))
+    _targets_plan(p, d, probes, wwid)
+    p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes)
+    p.facts.update(slots=slots, min_size_bytes=need, size_bytes=size, localalloc_mb=la, localalloc_cost_bytes=cost,
+                   snapshot_mode=mode, journal_bytes=slots * JOURNAL_BYTES, storeid=sid, wwid=wwid,
+                   nodes=nodes)
+    p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']})
+    p.type_text = [wwid[-TYPE_LAST:]]
+    p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
+    p.step('mkfs', f'Format {wwid} as {sid}: -b 4K -C 1M -T vmstore -J block64 -N {slots} for the domain {d["name"]}')
+    p.step('superblock', 'Read the new filesystem back on every node')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node')
+    p.step('probe', 'O_DIRECT and io_uring probe on every node')
+    p.step('storage', f'Create the Proxmox VE directory storage {sid} ({mode} snapshots)')
+    p.step('database', 'Keep the datastore in the database')
+
+
+def _plan_datastore_import(p, reaches):
+    got = _plan_on_domain(p, True)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    wwid, sid, mode = p.params['wwid'], p.params['storeid'], p.params['snapshot_mode']
+    adopted = _storeid_items(p, d, sid, storages, adopt=True)
+    if adopted is not None and ocfs2_eval.snapshot_mode(adopted) != mode:
+        p.add(_item('snapshot_mode_fixed', 'refusal',
+                    f'The storage {sid} was created with {ocfs2_eval.snapshot_mode(adopted)} snapshots, which '
+                    f'cannot be changed.'))
+    evidence, probes = lun_evidence(p.ctx['mgr'], p.cid, nodes, [wwid], storages, online, reaches, deep=False,
+                                    accept=IMPORT_ACCEPTS)
+    p.add(evidence[wwid]['items'])
+    _domain_sound(p, d, probes, storages, cnodes)
+    sbs = _superblocks(p.ctx['mgr'], [n for n in nodes if online.get(n)], wwid)
+    sb = _import_items(p, d, nodes, sbs, evidence[wwid]['size_bytes'])
+    live = _import_where(p, nodes, probes, wwid, sid, (sb or {}).get('uuid'))
+    _mountpoint_free(p, nodes, probes, sid, wwid)
+    size = (sb or {}).get('fs_size_bytes')
+    slots = (sb or {}).get('slots')
+    la = ocfs2_eval.recommended_localalloc_mb(size, len(nodes), slots) if size and slots else None
+    cost = ocfs2_eval.localalloc_reserved_bytes(la, len(nodes)) if la else None
+    _versions_items(p, probes, nodes, mode)
+    _targets_plan(p, d, probes, wwid)
+    p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, sb=sb, adopted=adopted, live=live)
+    p.facts.update(slots=slots, min_size_bytes=size, size_bytes=evidence[wwid]['size_bytes'], localalloc_mb=la,
+                   localalloc_cost_bytes=cost, snapshot_mode=mode, journal_bytes=slots * JOURNAL_BYTES if slots else None,
+                   storeid=sid, wwid=wwid, fs_uuid=(sb or {}).get('uuid'), nodes=nodes,
+                   storage='adopt' if adopted is not None else 'create')
+    p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']},
+                   superblocks={n: _sb_print(r) for n, r in sorted(sbs.items())}, live=live)
+    p.step('superblock', f'Read the OCFS2 on {wwid} again on every node')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node (a mounted node stays mounted)')
+    p.step('probe', 'O_DIRECT probe on every node')
+    p.step('storage', f'Take over the storage {sid}' if adopted is not None
+           else f'Create the Proxmox VE directory storage {sid} ({mode} snapshots)')
+    p.step('database', 'Keep the datastore in the database')
+
+
+def _import_where(p, nodes, probes, wwid, sid, uuid):
+    """The nodes that have the OCFS2 on `wwid` mounted at the mountpoint of `sid` already;
+    refusals where it is mounted anywhere else or set up under another datastore id. Two
+    storages on one filesystem list every image twice, and freeing the 'unused' copy
+    deletes the disk of a running guest."""
+    mp = ocfs2_files.mountpoint(sid)
+    live = []
+    for n in nodes:
+        pr = probes.get(n) or {}
+        bd, mt, pc = pr.get('blockdev') or {}, pr.get('mounts') or {}, pr.get('pp_conf') or {}
+        if not pr.get('readable') or any(x.get('state') != 'ok' for x in (bd, mt, pc)):
+            p.add(_item('import_mounts_unreadable', 'refusal', f'Where {wwid} is mounted on {n} cannot be told.', n))
+            continue
+        m = bd['maps'].get(wwid)
+        if m:
+            devs = {m['dm'], wwid} | {sl['name'] for sl in m['slaves']}
+            if any(sw.rsplit('/', 1)[-1] in devs for sw in bd['swaps']):
+                p.add(_item('import_lun_is_swap', 'refusal', f'{wwid} is swap on {n}.', n))
+            at = sorted({x['target'] for x in mt['mounts'] if m['maj_min'] and x['maj_min'] == m['maj_min']})
+            for t in at:
+                if t != mp:
+                    p.add(_item('import_mounted_elsewhere', 'refusal',
+                                f'{wwid} is mounted at {t} on {n}: it is taken over under that name or not at all.',
+                                n))
+            if not at and m['maj_min'] in bd['mounted']:
+                p.add(_item('import_mounted_elsewhere', 'refusal',
+                            f'{wwid} is mounted on {n}, but not where the OCFS2 mounts of the node show it.', n))
+            elif mt.get('more') and m['maj_min'] in bd['mounted']:
+                p.add(_item('import_mounts_unreadable', 'refusal',
+                            f'{n} has more OCFS2 mounts than the probe lists: where else {wwid} is mounted cannot be '
+                            f'told.', n))
+            if at == [mp]:
+                live.append(n)
+        for name, kv in sorted((pc.get('files') or {}).items()):
+            other = name[:-len('.conf')] if name.endswith('.conf') else ''
+            if other in ('', 'domain', 'bundle', sid):
+                continue
+            if kv.get('WWID') == wwid or (uuid and ocfs2_state.canonical_uuid(kv.get('UUID')) == uuid):
+                p.add(_item('import_set_up_elsewhere', 'refusal',
+                            f'{n} has this filesystem set up as the datastore {other} '
+                            f'({ocfs2_files.CONF_DIR}/{name}).', n))
+    return live
+
+
+def _superblocks(mgr, nodes, wwid):
+    """{node: superblock step result} of `wwid`, one login per node; reads only."""
+    call = ocfs2_steps.superblock(wwid)
+    shells, errors = nodejobs.open_shells(mgr, nodes, opener=_opener)
+    try:
+        out = _on(shells, sorted(shells), call)
+    finally:
+        nodejobs.close_all(shells)
+    for n, why in errors.items():
+        out[n] = {'step': 'superblock', 'ok': False, 'error': why}
+    return out
+
+
+def _sb_print(r):
+    fs = r.get('fs') or {}
+    on = r.get('mounted_on')
+    # an unread slot map stays None: [] would say nobody has it mounted
+    return [bool(r.get('ok')), fs.get('uuid'), fs.get('cluster'), fs.get('stack'), fs.get('global'), r.get('slots'),
+            r.get('cluster_size'), r.get('fs_size_bytes'), r.get('size_bytes'),
+            sorted(on) if isinstance(on, list) else None]
+
+
+def _import_items(p, d, nodes, sbs, size):
+    """The checks of an OCFS2 to take over; the superblock it agrees on, or None."""
+    seen = []
+    for n in nodes:
+        r = sbs.get(n)
+        if r is None or not r.get('ok'):
+            p.add(_item('superblock_unreadable', 'refusal',
+                        f"What is on the LUN could not be read on {n}: {(r or {}).get('error') or 'no answer'}.", n))
+            continue
+        if not r.get('present') or not r.get('fs'):
+            p.add(_item('import_no_ocfs2', 'refusal', f'The LUN holds no OCFS2 on {n}.', n))
+            continue
+        seen.append((n, r))
+    if not seen or len(seen) != len(nodes):
+        return None
+    first = seen[0][1]
+    fs = first['fs']
+    if any(_sb_print(r)[1:8] != _sb_print(first)[1:8] for _n, r in seen):
+        p.add(_item('import_superblock_differs', 'refusal', 'The nodes read different filesystems on the LUN.'))
+        return None
+    if fs['stack'] != 'o2cb' or fs['cluster'] != d['name']:
+        p.add(_item('import_foreign_cluster', 'refusal',
+                    f"The OCFS2 belongs to the cluster {fs['cluster']} ({fs['stack']}), not to {d['name']}; PegaProx "
+                    f"takes over only a filesystem of this domain."))
+    if not fs['global']:
+        p.add(_item('import_not_global', 'refusal', 'The OCFS2 was formatted for local heartbeat, not global.'))
+    in_db = {s['fs_uuid'] for dom in ocfs2_state.list_domains() for s in dom['datastores']}
+    if fs['uuid'] in in_db:
+        p.add(_item('import_uuid_known', 'refusal', f"The OCFS2 {fs['uuid']} is a datastore of a domain already."))
+    outside = sorted({m for _n, r in seen for m in (r.get('mounted_on') or [])} - set(nodes))
+    if outside:
+        p.add(_item('import_mounted_outside', 'refusal',
+                    f"The OCFS2 is mounted on {', '.join(outside)}, outside the domain."))
+    # only the slot map sees a host outside the domain; the probes look at domain nodes
+    for n, r in seen:
+        if not isinstance(r.get('mounted_on'), list):
+            p.add(_item('import_mounts_unreadable', 'refusal',
+                        f'Which hosts have the OCFS2 mounted could not be read from its slot map on {n}; one outside '
+                        f'the domain may hold it.', n))
+    if not isinstance(first.get('slots'), int) or first['slots'] < len(nodes):
+        p.add(_item('import_slots', 'refusal', f"The OCFS2 has {first.get('slots')} slots for {len(nodes)} nodes."))
+    if first.get('cluster_size') not in ocfs2_state.CLUSTER_SIZES:
+        p.add(_item('import_cluster_size', 'refusal', f"A cluster size of {first.get('cluster_size')} is none PegaProx "
+                                                      f"keeps."))
+    if not isinstance(first.get('fs_size_bytes'), int) or not isinstance(size, int) or first['fs_size_bytes'] > size:
+        p.add(_item('import_size', 'refusal', 'The filesystem is larger than the LUN, or its size cannot be read.'))
+    return {'uuid': fs['uuid'], 'slots': first.get('slots'), 'cluster_size': first.get('cluster_size'),
+            'fs_size_bytes': first.get('fs_size_bytes'), 'label': fs.get('label')}
+
+
+def _plan_datastore_delete(p, reaches):
+    got = _plan_on_domain(p, False)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    sid = p.params['storeid']
+    ds = next((s for s in d['datastores'] if s['storeid'] == sid), None)
+    if ds is None:
+        p.add(_item('no_datastore', 'refusal', f'{sid} is no datastore of the domain.'))
+        return
+    mp = ocfs2_files.mountpoint(sid)
+    on = ocfs2_eval.storages_on_mounts(storages, [mp])
+    inside = sorted(s for s in on if s != sid)
+    for s in inside:
+        p.add(_item('storage_inside', 'refusal', f'The storage {s} lies inside {mp}; remove it first.'))
+    # the job disables and deletes the storage of this id: only while it is the directory
+    # storage on the mountpoint. None at all is fine, a removal that ended after the delete
+    entry = next((e for e in storages or () if e.get('storage') == sid), None)
+    if entry is not None and (entry.get('type') != 'dir' or ocfs2_eval._norm(entry.get('path')) != mp):
+        p.add(_item('storage_not_datastore', 'refusal',
+                    f'The storage {sid} is not the directory storage on {mp} any more; PegaProx does not disable '
+                    f'or delete it.'))
+    probes = _probe(p.ctx['mgr'], nodes, online, full=False)
+    mounted = []
+    for n in nodes:
+        pr = probes[n]
+        if not pr.get('readable') or (pr.get('mounts') or {}).get('state') != 'ok':
+            p.add(_item('node_unreadable', 'refusal', f"Whether {sid} is mounted on {n} cannot be told: "
+                                                      f"{pr.get('error') or 'the mounts could not be read'}.", n))
+            continue
+        if any(m['target'] == mp for m in pr['mounts']['mounts']):
+            mounted.append(n)
+    refs = _references(p.ctx['mgr'], p.ctx['reads'], nodes, sorted(on) or [sid], storages)
+    p.add(refs['items'])
+    # a storage the admin had disabled stays disabled when the job takes its disable back
+    was_disabled = entry is not None and ocfs2_eval.storage_disabled(entry)
+    p.ctx.update(datastore=ds, nodes=nodes, mounted=mounted, has_storage=entry is not None,
+                 was_disabled=was_disabled)
+    p.facts.update(storeid=sid, wwid=ds['wwid'], mounted_on=mounted, nodes=nodes)
+    p.basis.update(mounted=mounted, refs=refs['found'], storage=[entry is not None, was_disabled])
+    p.add(_item('lun_keeps_filesystem', 'info', f"{ds['wwid']} keeps its filesystem; wiping it is up to the array."))
+    p.step('disable', f'Disable the storage {sid} in Proxmox VE')
+    p.step('unmount', f"Disable pegaprox-ocfs2@{sid} and unmount it on {', '.join(mounted) or 'no node'} "
+                      f"(a busy mount stops the job, nothing is killed)")
+    p.step('files', f'Remove {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('storage', f'Delete the storage {sid}')
+    p.step('database', 'Forget the datastore')
+
+
+def _references(mgr, reads, nodes, sids, storages):
+    """What still uses the storages `sids`: volumes on them, guest configs (unused disks and
+    snapshots included), backup jobs, HA resources. {'items', 'found'}; anything that could
+    not be read is a refusal too."""
+    items, found = [], {'volumes': [], 'guests': [], 'backups': [], 'ha': []}
+    sset = set(sids)
+    for sid in sids:
+        entry = next((e for e in storages or () if e.get('storage') == sid), None)
+        if entry is None:
+            continue
+        got = None
+        for n in nodes[:3]:
+            got = reads.list(f"/nodes/{quote(n, safe='')}/storage/{quote(sid, safe='')}/content")
+            if got is not None:
+                break
+        if got is None and not ocfs2_eval.storage_disabled(entry):
+            items.append(_item('refs_unreadable', 'refusal', f'The content of the storage {sid} could not be read.'))
+        for v in got or ():
+            if v.get('content') in ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'):
+                found['volumes'].append(str(v.get('volid'))[:200])
+    if found['volumes']:
+        items.append(_item('storage_has_volumes', 'refusal',
+                           f"{len(found['volumes'])} volume(s) are still on it, the first: {found['volumes'][0]}."))
+    guests = reads.list('/cluster/resources?type=vm')
+    if guests is None:
+        items.append(_item('refs_unreadable', 'refusal', 'The guests of the cluster could not be listed.'))
+        guests = []
+    if len(guests) > GUESTS_MAX:
+        items.append(_item('refs_unreadable', 'refusal', f'The cluster has more than {GUESTS_MAX} guests to check.'))
+        guests = []
+    hits, unread = _guest_refs(mgr, guests, sset)
+    found['guests'] = sorted(hits)
+    for vmid, (key, where) in sorted(hits.items()):
+        items.append(_item('guest_uses_storage', 'refusal', f'Guest {vmid} uses it ({where}, {key}).'))
+    if unread:
+        items.append(_item('refs_unreadable', 'refusal',
+                           f"The configs of {len(unread)} guest(s) could not be read, the first: {unread[0]}."))
+    backups = reads.list('/cluster/backup')
+    if backups is None:
+        items.append(_item('refs_unreadable', 'refusal', 'The backup jobs could not be read.'))
+    for b in backups or ():
+        if b.get('storage') in sset:
+            found['backups'].append(str(b.get('id'))[:64])
+            items.append(_item('backup_job_uses_storage', 'refusal', f"The backup job {b.get('id')} writes to it."))
+    ha_res = reads.list('/cluster/ha/resources')
+    if ha_res is None:
+        items.append(_item('refs_unreadable', 'refusal', 'The HA resources could not be read.'))
+    for r in ha_res or ():
+        m = re.match(r'^(?:vm|ct):([0-9]{1,9})$', str(r.get('sid') or ''))
+        if m and int(m.group(1)) in hits:
+            found['ha'].append(int(m.group(1)))
+            items.append(_item('ha_resource_uses_storage', 'refusal',
+                               f'The HA resource {r.get("sid")} has a disk on it.'))
+    return {'items': items, 'found': found}
+
+
+def _guest_refs(mgr, guests, sids):
+    """({vmid: (key, where)} of the guests whose config or a snapshot config names one of
+    `sids`, [guests not read])."""
+    from pegaprox.utils.concurrent import run_per_node
+    todo = {}
+    for g in guests:
+        vmid = ocfs2_health._vmid(g.get('vmid'))
+        node, kind = g.get('node'), g.get('type')
+        if vmid and isinstance(node, str) and ocfs2_state.NODE_RE.fullmatch(node) and kind in ('qemu', 'lxc'):
+            todo[vmid] = (node, kind)
+
+    def names(cfg):
+        for k, v in (cfg or {}).items():
+            if isinstance(v, str):
+                vol = ocfs2_eval.drive_options(v)[0]
+                if ':' in vol and vol.split(':', 1)[0] in sids:
+                    return k
+        return None
+
+    def one(vmid):
+        node, kind = todo[vmid]
+        base = f"/nodes/{quote(node, safe='')}/{kind}/{vmid}"
+        st, cfg = ocfs2_health.pve_read(mgr, f'{base}/config')
+        if st != 200 or not isinstance(cfg, dict):
+            return 'unread'
+        k = names(cfg)
+        if k:
+            return (k, 'config')
+        st, snaps = ocfs2_health.pve_read(mgr, f'{base}/snapshot')
+        if st != 200 or not isinstance(snaps, list):
+            return 'unread'
+        for s in snaps:
+            sname = s.get('name') if isinstance(s, dict) else None
+            if not isinstance(sname, str) or sname == 'current':
+                continue
+            st, scfg = ocfs2_health.pve_read(mgr, f"{base}/config?snapshot={quote(sname, safe='')}")
+            if st != 200 or not isinstance(scfg, dict):
+                return 'unread'
+            k = names(scfg)
+            if k:
+                return (k, f'snapshot {sname[:40]}')
+        return None
+    if not todo:
+        return {}, []
+    got = run_per_node({v: (lambda v: one(v)) for v in todo}, max_concurrent=GUEST_FANOUT, timeout=REFS_BUDGET,
+                       whole=True)
+    hits, unread = {}, []
+    for v in sorted(todo):
+        r = got.get(v, 'unread')
+        if isinstance(r, tuple):
+            hits[v] = r
+        elif r is not None:
+            unread.append(v)
+    return hits, unread
+
+
+def _plan_datastore_mount(p, reaches):
+    got = _plan_on_domain(p, False)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    sid = p.params['storeid']
+    ds = next((s for s in d['datastores'] if s['storeid'] == sid), None)
+    if ds is None:
+        p.add(_item('no_datastore', 'refusal', f'{sid} is no datastore of the domain.'))
+        return
+    mp = ocfs2_files.mountpoint(sid)
+    probes = _probe(p.ctx['mgr'], nodes, online, full=False)
+    gen, _o2, _cfs = _expected(d)
+    todo, untold = [], []
+    for n in nodes:
+        pr = probes[n]
+        if not pr.get('readable') or (pr.get('mounts') or {}).get('state') != 'ok':
+            p.add(_item('node_unreadable', 'warning', f"{n} could not be read and is left alone: "
+                                                      f"{pr.get('error') or 'the mounts could not be read'}.", n))
+            continue
+        at = [m for m in pr['mounts']['mounts'] if m['target'] == mp]
+        if at:
+            # mounted only when it is this datastore's LUN; another OCFS2 there is no reason
+            # to call it done, nor to mount over it
+            bd = pr.get('blockdev') or {}
+            mine = (bd.get('maps', {}).get(ds['wwid']) or {}).get('maj_min') if bd.get('state') == 'ok' else None
+            if mine and all(m['maj_min'] == mine for m in at):
+                continue
+            untold.append(n)
+            if bd.get('state') != 'ok':
+                p.add(_item('node_unreadable', 'warning', f'Which filesystem is mounted at {mp} on {n} cannot be '
+                                                          f'told; {n} is left alone.', n))
+            else:
+                p.add(_item('mountpoint_in_use', 'refusal', f'Another filesystem than {sid} is mounted at {mp} on '
+                                                            f'{n}.', n))
+            continue
+        cc = pr.get('cluster_conf') or {}
+        if cc.get('state') != 'ok' or not cc.get('present') or cc.get('sha256') != gen:
+            p.add(_item('cluster_conf_differs', 'refusal',
+                        f'/etc/ocfs2/cluster.conf on {n} is not the one of the domain: it is not mounted there before '
+                        f'that is put right.', n))
+        todo.append(n)
+    if not todo and not untold:
+        p.add(_item('all_mounted', 'info', f'{sid} is mounted on every node that answered.'))
+    p.ctx.update(datastore=ds, nodes=nodes, todo=todo, untold=untold)
+    p.facts.update(storeid=sid, nodes=todo)
+    p.basis.update(todo=todo)
+    if todo:
+        p.step('start', f"Start the SAN unit and o2cb on {', '.join(todo)}")
+        p.step('verify', 'Check cluster.conf and configfs against the domain on those nodes')
+        p.step('mount', f'Start pegaprox-ocfs2@{sid} on those nodes; nothing is formatted or written')
+
+
+def _stamp_of(probe):
+    pp = probe.get('pp_conf') or {}
+    if pp.get('state') != 'ok':
+        return None
+    f = pp.get('files', {}).get('bundle.conf') or {}
+    v = f.get('VERSION')
+    return {'version': int(v) if isinstance(v, str) and v.isdigit() else None, 'sha256': f.get('SHA256')}
+
+
+def _plan_scripts(p, reaches):
+    got = _plan_on_domain(p, False)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    b = p.ctx['bundle']
+    probes = _probe(p.ctx['mgr'], nodes, online, full=False)
+    todo, have = [], {}
+    for n in nodes:
+        pr = probes[n]
+        if not pr.get('readable'):
+            p.add(_item('node_unreadable', 'warning',
+                        f"{n} could not be read: it keeps its node scripts and stays listed with them "
+                        f"({pr.get('error') or 'no answer'}).", n))
+            continue
+        st = _stamp_of(pr)
+        have[n] = st
+        todo.append(n)
+    if b:
+        old = sorted(n for n, st in have.items() if not st or st.get('sha256') != b['sha256'])
+        if not old:
+            p.add(_item('scripts_current', 'info', f"Every node that answered runs node scripts {b['version']}."))
+        p.facts.update(shipped=b['version'], nodes={n: (st or {}).get('version') for n, st in sorted(have.items())})
+    p.ctx.update(nodes=nodes, todo=todo)
+    p.basis.update(todo=todo)
+    if todo:
+        p.step('files', f"Write node scripts {b['version'] if b else '?'} on {', '.join(todo)}; nothing is remounted")
+        p.step('reload', 'Reload systemd on those nodes')
+
+
+def _plan_domain_delete(p, reaches):
+    got = _plan_on_domain(p, False)
+    if got is None:
+        return
+    d, online, storages, cnodes, nodes = got
+    if d['datastores']:
+        p.add(_item('domain_has_datastores', 'refusal',
+                    f"The domain still has the datastore(s) {', '.join(s['storeid'] for s in d['datastores'])}: "
+                    f"remove them first."))
+    probes = _probe(p.ctx['mgr'], nodes, online, full=False)
+    for n in nodes:
+        pr = probes[n]
+        mt = pr.get('mounts') or {}
+        if not pr.get('readable') or mt.get('state') != 'ok':
+            p.add(_item('node_unreadable', 'refusal',
+                        f"Whether anything OCFS2 is mounted on {n} cannot be told: {pr.get('error') or 'unreadable'}.",
+                        n))
+            continue
+        for m in mt['mounts']:
+            p.add(_item('ocfs2_mounted', 'refusal', f"{m['target']} is an OCFS2 mounted on {n}.", n))
+    p.ctx.update(nodes=nodes, probes=probes)
+    p.facts.update(cluster_name=d['name'], hb_wwids=[lun['wwid'] for lun in d['hb_luns']], nodes=nodes)
+    p.add(_item('hb_luns_keep_filesystem', 'info',
+                f"The heartbeat LUNs {', '.join(lun['wwid'] for lun in d['hb_luns'])} keep their filesystem."))
+    p.step('timers', 'Stop and disable the retry timer, disable the gate and SAN units')
+    p.step('o2cb', 'Stop o2cb with its drop-in taken aside, on every node')
+    p.step('files', 'Remove what PegaProx wrote (originals it kept come back), unmask ocfs2.service')
+    p.step('hold', 'Release the apt hold')
+    p.step('firewall', f"Delete the firewall rule and the IPSet {ocfs2_eval.ipset_name(d['name'])}")
+    p.step('database', 'Forget the domain')
+
+
+# ---------------------------------------------------------------------------
+# running steps on the nodes
+# ---------------------------------------------------------------------------
+
+# A fan-out waits for a node 30 s over the command's deadline and leaves a late worker be.
+# Pushing the lease out may wait on the database: a command that would leave later than
+# this could still run on the node after the job went on without its answer
+COVER_LATE = 10
+_monotonic = time.monotonic
+
+
+class _Leased:
+    """A node login of a job. A command goes out only after the job's lease was pushed out
+    over the command's deadline (Run.cover): if the keeper stops while it runs, the claim
+    stays with this job until the command is over on the node."""
+
+    def __init__(self, job, shell):
+        self._job, self._shell = job, shell
+        self.node = getattr(shell, 'node', None)
+        # why the last command was held back; None once one went out or was on its way
+        self.held = None
+
+    def run(self, script, data=None, timeout=nodejobs.NODE_TIMEOUT, limit=nodejobs.NODE_OUT_MAX):
+        self.held = None
+        began = _monotonic()
+        why = self._job.cover(timeout)
+        spent = _monotonic() - began
+        if not why and spent > COVER_LATE:
+            why = (f"Pushing the job's lease out took {int(spent)} s; the command would leave too late "
+                   f"for the job to wait for its answer, so it is not sent")
+        if why:
+            # exit 1 and no output: the step and the installer read it as never started
+            self.held = why
+            return 1, '', why
+        return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+
+    def close(self):
+        self._shell.close()
+
+
+def _leased(run, shells):
+    return {n: _Leased(run, s) for n, s in shells.items()}
+
+
+def _on(shells, nodes, call):
+    """{node: result of `call`} on every one of `nodes`, FANOUT at a time. No answer is a
+    failed result, never a missing one."""
+    nodes = [n for n in nodes if n in shells]
+    if not nodes:
+        return {}
+    got = nodejobs.per_node({n: shells[n] for n in nodes}, lambda s: ocfs2_steps.run(s, call), call.timeout + 30)
+    return {n: got.get(n) if isinstance(got.get(n), dict) else
+            {'step': call.step, 'ok': False, 'status': None, 'error': 'no answer in time', 'log': []} for n in nodes}
+
+
+def _mkfs_on(shells, node, call):
+    """The mkfs `call` on `node`, read. A step without an answer may have formatted, but one
+    the lease held back never reached the node: that one formatted nothing and says so."""
+    shell = shells.get(node)
+    leased = isinstance(shell, _Leased)
+    if leased:
+        shell.held = None
+    r = _on(shells, [node], call)[node]
+    held = shell.held if leased else None
+    # the step's own answer names the hold: one that a command an earlier fan-out gave up on
+    # left on this login meanwhile says nothing about this mkfs
+    if held and held in (r.get('error') or '') and not r.get('ok') and r.get('status') is None:
+        r = dict(r, started=False, formatted=False, error=f'not sent, nothing formatted: {held}')
+    return r
+
+
+def _good(results):
+    return sorted(n for n, r in results.items() if r.get('ok'))
+
+
+def _require(run, name, results, what):
+    bad = [f"{n}: {r.get('error') or 'failed'}" for n, r in sorted(results.items()) if not r.get('ok')]
+    if not results:
+        raise nodejobs.StepFailed(name, f'{what}: no node to run it on')
+    if bad:
+        raise nodejobs.StepFailed(name, f'{what} failed on ' + '; '.join(bad))
+    run.log(name, 'ok', f"{what}: {', '.join(sorted(results))}")
+
+
+def _install(shells, nodes, **kw):
+    text, keys = ocfs2_files.manifest(**kw)
+    nodes = [n for n in nodes if n in shells]
+    if not nodes:
+        return {}
+    got = nodejobs.per_node({n: shells[n] for n in nodes}, lambda s: ocfs2_files.run_install(s, text, keys),
+                            ocfs2_files.INSTALL_TIMEOUT + 30)
+    return {n: got.get(n) if isinstance(got.get(n), dict) else
+            {'ok': False, 'status': None, 'changed': None, 'error': 'no answer in time', 'entries': []} for n in nodes}
+
+
+class _Trail:
+    """What a job did, to take back in reverse order when a later step fails."""
+
+    def __init__(self, run):
+        self.run = run
+        self.undo = []
+        self.formatted = []
+        # where mkfs ran without a clean end: it may have written part of a filesystem
+        self.maybe = []
+        # what a failure says instead of "nothing changed" once the job emptied its undo list
+        self.settled = None
+
+    def add(self, what, fn):
+        self.undo.append((what, fn))
+
+    def roll_back(self):
+        if self.run.lost:
+            self.run.log('rollback', 'failed', ocfs2_jobs.LEASE_LOST + ': nothing taken back')
+            return False
+        if not ha.is_active():
+            self.run.log('rollback', 'failed', ocfs2_jobs.STANDBY + ': nothing taken back')
+            return False
+        ok = True
+        for what, fn in reversed(self.undo):
+            try:
+                fn()
+                self.run.log('rollback', 'ok', what)
+            except nodejobs.StepFailed as e:
+                ok = False
+                self.run.log('rollback', 'failed', f'{what}: {e.message}')
+            except Exception as e:
+                ok = False
+                log.error(f"[OCFS2] rollback step of job {self.run.id} broke off: {type(e).__name__}: {e}",
+                          exc_info=True)
+                self.run.log('rollback', 'failed', f'{what}: {type(e).__name__}')
+        return ok
+
+
+def _undo_units(shells, nodes, actions, what):
+    def fn():
+        res = _on(shells, nodes, ocfs2_steps.units(actions))
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', f"{what}: {'; '.join(bad)}")
+    return fn
+
+
+def _undo_install(shells, nodes, what, **kw):
+    def fn():
+        res = _install(shells, nodes, **kw)
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', f"{what}: {'; '.join(bad)}")
+    return fn
+
+
+def _undo_removal(shells, nodes, paths):
+    """The removal of `paths` as they are when the undo runs (the list may grow)."""
+    def fn():
+        res = _install(shells, nodes, removals=sorted(set(paths)))
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'node files: ' + '; '.join(bad))
+    return fn
+
+
+def _confirm(step, what):
+    if not ha.confirm_step(what):
+        raise nodejobs.StepFailed(step, 'The lease of this instance could not be confirmed; nothing was started')
+
+
+def _audit(run, action, text):
+    try:
+        from pegaprox.utils.audit import log_audit
+        mgr = cluster_managers.get(run.cluster_id)
+        log_audit(run.user or 'system', action, text, ip_address=run.ip, cluster=_label(mgr, run.cluster_id),
+                  cluster_id=run.cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] audit of job {run.id} not written: {e}")
+
+
+def _recheck(run, plan, mgr, nodes, wwid):
+    """The LUN checks of the plan again, under the claim, right before mkfs: every refusal
+    and every difference to what the plan found stops the job."""
+    run.log('recheck', 'running', f'Checking {wwid} again on {len(nodes)} node(s)')
+    reads = _Reads(mgr)
+    online, storages = reads.online(), reads.list('/storage')
+    if not online or storages is None:
+        raise nodejobs.StepFailed('recheck', 'Proxmox VE did not list the nodes and storages of the cluster')
+    evidence, _probes = lun_evidence(mgr, run.cluster_id, nodes, [wwid], storages, online)
+    ev = evidence[wwid]
+    refused = [i for i in ev['items'] if i.get('severity') == 'refusal']
+    if refused:
+        raise nodejobs.StepFailed('recheck', f"{wwid} is refused now: " + '; '.join(i['message'] for i in refused[:4]))
+    if ev['fingerprint'] != plan.basis['evidence'][wwid]:
+        raise nodejobs.StepFailed('recheck', f'{wwid} reads otherwise than in the plan ({_what_moved(plan.basis["evidence"][wwid], ev["fingerprint"])}): '
+                                             f'nothing was formatted. Make a new plan')
+    run.log('recheck', 'ok', f'{wwid} reads on every node exactly as in the plan')
+
+
+def _what_moved(a, b):
+    for key in ('size', 'id', 'refused', 'nodes', 'deep'):
+        if a.get(key) != b.get(key):
+            if isinstance(a.get(key), dict):
+                moved = sorted(n for n in set(a[key]) | set(b.get(key) or {}) if a[key].get(n) != (b.get(key) or {}).get(n))
+                return f"{key} on {', '.join(moved)}"
+            return key
+    return 'something'
+
+
+def _open(run, mgr, nodes):
+    shells, errors = nodejobs.open_shells(mgr, nodes, opener=_opener)
+    if errors:
+        nodejobs.close_all(shells)
+        raise nodejobs.StepFailed('login', '; '.join(errors[n] for n in sorted(errors)))
+    run.log('login', 'ok', f"Logged in to {', '.join(sorted(shells))}")
+    return _leased(run, shells)
+
+
+def _end(run, trail, step, message, action, what, extra=''):
+    """A job that failed at `step`: log it, take back what it did, audit, end the row."""
+    run.log(step, 'failed', message)
+    rolled = trail.roll_back() if trail and trail.undo else None
+    kept = ''
+    if trail and trail.formatted:
+        kept = f" {', '.join(trail.formatted)} now carr{'ies' if len(trail.formatted) == 1 else 'y'} an OCFS2 " \
+               f"filesystem PegaProx made; it stays on the LUN."
+    if trail and trail.maybe:
+        kept += f" {', '.join(trail.maybe)} may carry part of an OCFS2 filesystem: mkfs ran on it without a " \
+                f"clean end. Check the LUN before it is used for anything else."
+    if kept:
+        run.log('result', 'failed', kept.strip())
+    if rolled is not None:
+        outcome = 'rolled back' if rolled else 'rollback incomplete'
+    else:
+        outcome = (trail.settled if trail else None) or 'nothing changed'
+    _audit(run, action, f'{what} failed at {step} ({outcome}): {nodejobs.short(message, 200)}.{kept}{extra}')
+    run.finish('failed', nodejobs.short(f'{message} ({outcome}).{kept}', ocfs2_state.MESSAGE_MAX))
+
+
+# ---------------------------------------------------------------------------
+# firewall (PVE API)
+# ---------------------------------------------------------------------------
+
+def _ipset_entries(mgr, name):
+    st, data = ocfs2_health.pve_read(mgr, f"/cluster/firewall/ipset/{quote(name, safe='')}")
+    if st != 200 or not isinstance(data, list):
+        return None
+    return {str(e.get('cidr')) for e in data if isinstance(e, dict)}
+
+
+def _our_rules(rules, name):
+    srcs = (f'+{name}', f'+dc/{name}')
+    return [r for r in rules if isinstance(r, dict) and str(r.get('source') or '').lower() in srcs
+            and str(r.get('type') or '').lower() == 'in' and str(r.get('action') or '').upper() == 'ACCEPT'
+            and str(r.get('proto') or '').lower() == 'tcp' and ocfs2_eval._dport_has(r.get('dport'), ocfs2_eval.O2NET_PORT)]
+
+
+def firewall_state(mgr, cluster_name, ips):
+    """('ok' | 'missing' | 'unknown', why) of the IPSet and rule of a domain in the PVE firewall."""
+    name = ocfs2_eval.ipset_name(cluster_name)
+    sets = ocfs2_health.pve_list(mgr, '/cluster/firewall/ipset')
+    rules = ocfs2_health.pve_list(mgr, '/cluster/firewall/rules')
+    if sets is None or rules is None:
+        return 'unknown', 'the firewall configuration of the cluster could not be read'
+    if not any(str(s.get('name') or '').lower() == name for s in sets):
+        return 'missing', f'the IPSet {name} is missing'
+    have = _ipset_entries(mgr, name)
+    if have is None:
+        return 'unknown', f'the IPSet {name} could not be read'
+    lacking = sorted(ip for ip in ips if ip not in have and f'{ip}/32' not in have)
+    if lacking:
+        return 'missing', f"the IPSet {name} lacks {', '.join(lacking)}"
+    if not any(str(r.get('enable', 1)) not in ('0', 'False', 'false') for r in _our_rules(rules, name)):
+        return 'missing', f'no enabled rule lets TCP {ocfs2_eval.O2NET_PORT} in from +{name}'
+    return 'ok', None
+
+
+def firewall_refusal(cluster_id):
+    """The text of a refusal to switch the cluster firewall on, or None: while a domain of the
+    cluster lacks its IPSet or rule, switching on cuts o2net and every node fences itself."""
+    try:
+        domains = ocfs2_state.list_domains(cluster_id)
+    except Exception:
+        return 'Whether an OCFS2 domain needs a firewall rule first could not be read from the database'
+    if not domains:
+        return None
+    mgr = cluster_managers.get(cluster_id)
+    for d in domains:
+        state, why = firewall_state(mgr, d['name'], [n['ip'] for n in d['nodes']])
+        if state != 'ok':
+            label = d['display_name'] or d['name']
+            return (f"The OCFS2 domain {label} ({d['name']}) needs its firewall rule before the firewall goes on: "
+                    f"{why}. Switching it on now would cut o2net and fence every node of the domain.")
+    return None
+
+
+def _ensure_firewall(run, trail, mgr, cluster_name, ips):
+    name = ocfs2_eval.ipset_name(cluster_name)
+    sets = ocfs2_health.pve_list(mgr, '/cluster/firewall/ipset')
+    rules = ocfs2_health.pve_list(mgr, '/cluster/firewall/rules')
+    if sets is None or rules is None:
+        raise nodejobs.StepFailed('firewall', 'The firewall configuration of the cluster could not be read')
+    if any(str(s.get('name') or '').lower() == name for s in sets) or _our_rules(rules, name):
+        # a fresh random name: one that is there already is nobody's to change
+        raise nodejobs.StepFailed('firewall', f'The IPSet {name} or a rule for it is there already')
+    ok, why = _pve_write(mgr, 'POST', '/cluster/firewall/ipset',
+                         {'name': name, 'comment': IPSET_COMMENT.format(name=cluster_name)})
+    if not ok:
+        raise nodejobs.StepFailed('firewall', f'The IPSet {name} could not be created: {why}')
+    trail.add(f'IPSet {name} deleted', lambda: _drop_firewall(mgr, cluster_name, 'rollback'))
+    for ip in sorted(ips):
+        ok, why = _pve_write(mgr, 'POST', f"/cluster/firewall/ipset/{quote(name, safe='')}",
+                             {'cidr': ip, 'comment': 'o2net'})
+        if not ok:
+            raise nodejobs.StepFailed('firewall', f'{ip} could not be added to {name}: {why}')
+    ok, why = _pve_write(mgr, 'POST', '/cluster/firewall/rules',
+                         {'type': 'in', 'action': 'ACCEPT', 'source': f'+{name}', 'proto': 'tcp',
+                          'dport': str(ocfs2_eval.O2NET_PORT), 'enable': 1, 'pos': 0,
+                          'comment': RULE_COMMENT.format(name=cluster_name)})
+    if not ok:
+        raise nodejobs.StepFailed('firewall', f'The rule for TCP {ocfs2_eval.O2NET_PORT} could not be created: {why}')
+    state, why = firewall_state(mgr, cluster_name, ips)
+    if state != 'ok':
+        raise nodejobs.StepFailed('firewall', f'The firewall reads otherwise than written: {why}')
+    run.log('firewall', 'ok', f"IPSet {name} with {', '.join(sorted(ips))} and a rule for TCP {ocfs2_eval.O2NET_PORT}")
+
+
+def _drop_firewall(mgr, cluster_name, step):
+    """Delete the rule(s) and the IPSet of a domain, as far as they are there."""
+    name = ocfs2_eval.ipset_name(cluster_name)
+    # a rule is deleted by its position, which any other edit of the list moves: one rule
+    # at a time, read fresh, with the digest of the list it was read from, so Proxmox VE
+    # refuses the delete rather than take out whatever rule took our place
+    misses = 0
+    for _ in range(FW_ROUNDS):
+        rules = ocfs2_health.pve_list(mgr, '/cluster/firewall/rules')
+        if rules is None:
+            raise nodejobs.StepFailed(step, 'The firewall rules of the cluster could not be read')
+        ours = _our_rules(rules, name)
+        if not ours:
+            break
+        r = max(ours, key=lambda x: x.get('pos') if type(x.get('pos')) is int else -1)
+        pos, digest = r.get('pos'), r.get('digest')
+        if type(pos) is not int or pos < 0 or not (isinstance(digest, str) and _DIGEST_RE.fullmatch(digest)):
+            raise nodejobs.StepFailed(step, f'Proxmox VE listed the rule for {name} without its position or digest; '
+                                            f'it is not deleted blind')
+        ok, why = _pve_write(mgr, 'DELETE', f'/cluster/firewall/rules/{pos}', params={'digest': digest})
+        if not ok:
+            misses += 1
+            if misses >= FW_TRIES:
+                raise nodejobs.StepFailed(step, f'The rule for {name} could not be deleted: {why}')
+    else:
+        raise nodejobs.StepFailed(step, f'The rules for {name} did not go after {FW_ROUNDS} deletes')
+    sets = ocfs2_health.pve_list(mgr, '/cluster/firewall/ipset')
+    if sets is None:
+        raise nodejobs.StepFailed(step, 'The IPSets of the cluster could not be read')
+    if not any(str(s.get('name') or '').lower() == name for s in sets):
+        return
+    for cidr in sorted(_ipset_entries(mgr, name) or ()):
+        ok, why = _pve_write(mgr, 'DELETE', f"/cluster/firewall/ipset/{quote(name, safe='')}/{quote(cidr, safe='')}")
+        if not ok:
+            raise nodejobs.StepFailed(step, f'{cidr} could not be taken out of {name}: {why}')
+    ok, why = _pve_write(mgr, 'DELETE', f"/cluster/firewall/ipset/{quote(name, safe='')}")
+    if not ok:
+        raise nodejobs.StepFailed(step, f'The IPSet {name} could not be deleted: {why}')
+
+
+# ---------------------------------------------------------------------------
+# domain create
+# ---------------------------------------------------------------------------
+
+def held_packages(depends):
+    """What the apt hold and the hook guard: ocfs2-tools and those of its runtime
+    dependencies that belong to it. Shared system libraries (libc6, glib) stay out: held,
+    no security update of them would reach any domain node for as long as anything is
+    mounted, which is always."""
+    out = {HOLD_ALWAYS}
+    for d in depends or ():
+        name = d.get('name') if isinstance(d, dict) else None
+        if isinstance(name, str) and ocfs2_state.PACKAGE_RE.fullmatch(name) and d.get('state') == 'installed' \
+                and (name.startswith('ocfs2') or name.startswith('libocfs2') or name.startswith('libo2')):
+            out.add(name)
+    return sorted(out)
+
+
+def _verified(res, d, gen, o2sha, cfs, numbers):
+    """Why a verify result does not show a domain node in shape, or None."""
+    if not res.get('ok'):
+        return res.get('error') or 'no answer'
+    if res['cluster_conf'] != gen:
+        return 'cluster.conf differs from the one of the domain'
+    if res['o2cb_defaults'] != o2sha:
+        return '/etc/default/o2cb differs from the one of the domain'
+    if res['o2cb'] != 'active':
+        return f"o2cb is {res['o2cb']}"
+    if res['configfs'] != cfs:
+        return 'the cluster in configfs differs from the domain'
+    hb = res.get('heartbeat')
+    if not hb:
+        return 'the heartbeat cannot be read'
+    if hb['failed_regions']:
+        return 'a heartbeat region failed'
+    if len(hb['live_regions']) != len(d['hb_luns']) or len(hb['quorum_regions']) != len(d['hb_luns']):
+        return f"{len(hb['live_regions'])} of {len(d['hb_luns'])} heartbeat regions live"
+    want = set(numbers)
+    if set(hb['livenodes']) != want:
+        return f"the heartbeat sees nodes {' '.join(map(str, hb['livenodes'])) or 'none'}"
+    for lun in d['hb_luns']:
+        if set(res['hbregions'].get(lun['region'], [])) != want:
+            return f"not every node heartbeats on {lun['region']}"
+    return None
+
+
+def _verify_domain(run, shells, nodes, d):
+    gen, o2sha, cfs = _expected(d)
+    numbers = [n['number'] for n in d['nodes']]
+    end = _mono() + VERIFY_WAIT
+    while True:
+        res = _on(shells, nodes, ocfs2_steps.verify(d['name']))
+        bad = {n: _verified(r, d, gen, o2sha, cfs, numbers) for n, r in res.items()}
+        bad = {n: why for n, why in bad.items() if why}
+        if not bad:
+            run.log('verify', 'ok', f"Both hashes and configfs agree on {', '.join(sorted(res))}, every node "
+                                    f"heartbeats on all {len(d['hb_luns'])} regions")
+            return
+        if _mono() >= end:
+            raise nodejobs.StepFailed('verify', '; '.join(f'{n}: {w}' for n, w in sorted(bad.items())))
+        _sleep(VERIFY_EVERY)
+
+
+def run_domain_create(run, plan):
+    mgr = plan.ctx['mgr']
+    p = plan.params
+    nodes = list(p['nodes'])
+    name = plan.facts['cluster_name']
+    threshold = plan.facts['threshold']
+    ips = plan.ctx['ips']
+    numbers = plan.facts['numbers']
+    rows = [{'node': n, 'number': numbers[n], 'ip': ips[n]} for n in nodes]
+    trail = _Trail(run)
+    step = 'login'
+    shells = {}
+    what = f'OCFS2 domain {name} ({p["name"] or "no display name"}) on {", ".join(nodes)}'
+    try:
+        shells = _open(run, mgr, nodes)
+        step = 'firewall'
+        run.check(step)
+        _ensure_firewall(run, trail, mgr, name, [ips[n] for n in nodes])
+
+        need = plan.ctx['need']
+        if need:
+            step = 'packages'
+            run.check(step)
+            pk = sorted({x for v in need.values() for x in v})
+            for n in sorted(need):
+                sim = _on(shells, [n], ocfs2_steps.apt('simulate', need[n]))[n]
+                if not sim.get('ok') or sim.get('remove') or [u for u in sim.get('upgrade') or []
+                                                             if u['package'] not in need[n]]:
+                    raise nodejobs.StepFailed(step, f"{n}: the dry run of apt would remove or upgrade other "
+                                                    f"packages, or failed: {sim.get('error') or 'see the node'}")
+                res = _on(shells, [n], ocfs2_steps.apt('install', need[n]))
+                _require(run, step, res, f"Installed {', '.join(need[n])}")
+            run.log(step, 'ok', f"Packages {', '.join(pk)} are installed; they stay if a later step fails")
+
+        step = 'hold'
+        run.check(step)
+        dep = _on(shells, [nodes[0]], ocfs2_steps.apt('depends', [HOLD_ALWAYS]))[nodes[0]]
+        if not dep.get('ok'):
+            raise nodejobs.StepFailed(step, f"apt-cache depends of {HOLD_ALWAYS} failed: {dep.get('error')}")
+        held = held_packages(dep.get('depends'))
+        res = _on(shells, nodes, ocfs2_steps.apt('hold', held))
+        trail.add('apt hold released', _undo_apt_hold(shells, _good(res), held))
+        _require(run, step, res, f"apt-mark hold {', '.join(held)}")
+
+        step = 'files'
+        run.check(step)
+        b = plan.ctx['bundle']
+        files = ocfs2_files.bundle_files(b)
+        base = ocfs2_files.cluster_conf(name, rows, [])
+        files[ocfs2_files.CLUSTER_CONF] = base
+        files[ocfs2_files.DOMAIN_CONF] = ocfs2_files.domain_conf(
+            name, [w for w in p['hb']], plan.facts['targets'], ha_maintenance=p['ha_maintenance'],
+            conf_sha256=ocfs2_files.sha256(base),
+            configfs_sha256=ocfs2_files.sha256(ocfs2_files.configfs_text(name, threshold, rows, [])), held=held)
+        # what the removal takes back grows with the second write below; a file the
+        # installer never wrote is not its to remove (the package's /etc/default/o2cb)
+        written = sorted(files)
+        res = _install(shells, nodes, files=files)
+        trail.add('node files removed, originals back', _undo_removal(shells, nodes, written))
+        _require(run, step, res, f'{len(files)} node files written')
+
+        step = 'units'
+        run.check(step)
+        acts = ['daemon-reload', 'mask:ocfs2.service', 'sysctl', 'enable:pegaprox-ocfs2-san.service',
+                'enable:pegaprox-ocfs2-gate.service']
+        res = _on(shells, nodes, ocfs2_steps.units(acts))
+        # the kernel values first: a unit that does not stop must not keep panic_on_oops on
+        trail.add('panic settings back, units disabled, ocfs2.service unmasked', _undo_units(
+            shells, nodes, ['sysctl-restore', 'disable:pegaprox-ocfs2-gate.service', 'stop:pegaprox-ocfs2-san.service',
+                            'disable:pegaprox-ocfs2-san.service', 'unmask:ocfs2.service', 'daemon-reload'],
+            'units'))
+        _require(run, step, res, 'ocfs2.service masked, SAN and gate units enabled')
+
+        regions = []
+        for i, w in enumerate(p['hb'], 1):
+            step = f'mkfs_hb{i}'
+            run.check(step)
+            _recheck(run, plan, mgr, nodes, w)
+            # the check above may take minutes: the switch and the lease once more before mkfs
+            run.check(step)
+            _confirm(step, f'OCFS2 mkfs of heartbeat LUN {w}')
+            size = plan.ctx['evidence'][w]['size_bytes']
+            r = _mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(w, name, i, size))
+            if r.get('formatted') is True:
+                trail.formatted.append(w)
+            elif r.get('formatted') is None:
+                trail.maybe.append(w)
+            if not r.get('ok'):
+                raise nodejobs.StepFailed(step, f"{nodes[0]}: {r.get('error') or 'mkfs failed'}"
+                                          + (f" (found: {', '.join(r.get('hits') or [])})" if r.get('hits') else ''))
+            regions.append(r['sb']['uuid'])
+            run.log(step, 'ok', f'{w} formatted as {name}-hb{i} (region {r["sb"]["uuid"]}) on {nodes[0]}')
+
+        step = 'regions'
+        run.check(step)
+        conf = ocfs2_files.cluster_conf(name, rows, regions)
+        res = _on(shells, nodes, ocfs2_steps.regions(name, p['hb']))
+        _require(run, step, res, 'Regions added, heartbeat mode global')
+        moved = sorted(n for n, r in res.items() if r['conf_sha256'] != ocfs2_files.sha256(conf)
+                       or [x['uuid'] for x in r['regions']] != regions)
+        if moved:
+            raise nodejobs.StepFailed(step, f"cluster.conf on {', '.join(moved)} reads otherwise than PegaProx "
+                                            f"computed it after o2cb added the regions")
+
+        # not before the regions exist: the unit refuses a heartbeat LUN that carries no
+        # global heartbeat of this cluster, and an empty one carries none
+        step = 'san'
+        run.check(step)
+        res = _on(shells, nodes, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service']))
+        _require(run, step, res, 'SAN unit started, every heartbeat region there')
+
+        step = 'o2cb'
+        run.check(step)
+        hb_luns = [{'wwid': w, 'array': a, 'region': r} for w, a, r in zip(p['hb'], p['arrays'], regions)]
+        drow = {'name': name, 'threshold': threshold, 'hb_luns': hb_luns, 'nodes': rows}
+        written.append(ocfs2_files.O2CB_DEFAULTS)
+        res = _install(shells, nodes, files=ocfs2_files.domain_files(drow, plan.facts['targets'],
+                                                                     ha_maintenance=p['ha_maintenance'], held=held))
+        _require(run, step, res, '/etc/default/o2cb and domain.conf written')
+        res = _on(shells, nodes, ocfs2_steps.units(['enable-now:o2cb.service']))
+        # every node: one that did not answer may have come online all the same
+        trail.add('o2cb stopped and disabled', _undo_units(
+            shells, nodes, ['o2cb-stop', 'o2cb-dropin-discard', 'disable:o2cb.service'], 'o2cb'))
+        _require(run, step, res, 'o2cb enabled and online')
+
+        step = 'verify'
+        _verify_domain(run, shells, nodes, drow)
+
+        step = 'retry'
+        run.check(step)
+        res = _on(shells, nodes, ocfs2_steps.units(['enable-now:pegaprox-ocfs2-retry.timer']))
+        trail.add('retry timer stopped', _undo_units(
+            shells, _good(res), ['stop:pegaprox-ocfs2-retry.timer', 'disable:pegaprox-ocfs2-retry.timer'], 'retry'))
+        _require(run, step, res, 'Retry timer enabled')
+
+        step = 'database'
+        run.check(step)
+        ocfs2_state.insert_domain(run.cluster_id, name, threshold=threshold, hb_luns=hb_luns,
+                                  display_name=p['name'], aio_autofix=p['aio_autofix'],
+                                  ha_maintenance=p['ha_maintenance'], targets=plan.facts['targets'], held=held,
+                                  generation=ocfs2_files.sha256(conf), created_by=run.user, nodes=rows)
+        run.log(step, 'ok', f'Domain {name} kept')
+        _audit(run, 'ocfs2.domain.create', f"{what} created: threshold {threshold}, heartbeat LUNs "
+                                           f"{', '.join(p['hb'])}")
+        run.finish('done')
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        _end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)), 'ocfs2.domain.create', what)
+    except Exception as e:
+        log.error(f"[OCFS2] domain create {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.domain.create', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def _undo_apt_hold(shells, nodes, held, action='unhold'):
+    def fn():
+        res = _on(shells, nodes, ocfs2_steps.apt(action, held))
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', f'apt {action}: ' + '; '.join(bad))
+    return fn
+
+
+# ---------------------------------------------------------------------------
+# domain delete
+# ---------------------------------------------------------------------------
+
+def _domain_reinstall(run, shells, nodes, d, b):
+    """Put a domain's files, units and o2cb back on `nodes`, from the database."""
+    def fn():
+        files = ocfs2_files.bundle_files(b)
+        files.update(ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
+                                              held=d.get('held') or []))
+        res = _install(shells, nodes, files=files)
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        # the files above bring the drop-in back; a copy the stop held aside goes
+        acts = ['o2cb-dropin-discard', 'daemon-reload', 'mask:ocfs2.service', 'sysctl',
+                'enable:pegaprox-ocfs2-san.service', 'enable:pegaprox-ocfs2-gate.service',
+                'start:pegaprox-ocfs2-san.service', 'enable-now:o2cb.service', 'enable-now:pegaprox-ocfs2-retry.timer']
+        res = _on(shells, _good(res), ocfs2_steps.units(acts))
+        bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'domain back on the nodes: ' + '; '.join(bad))
+    return fn
+
+
+def run_domain_delete(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    nodes = plan.ctx['nodes']
+    trail = _Trail(run)
+    step = 'login'
+    shells = {}
+    what = f"OCFS2 domain {d['name']} ({d['display_name'] or 'no display name'})"
+    hb = ', '.join(lun['wwid'] for lun in d['hb_luns'])
+    try:
+        shells = _open(run, mgr, nodes)
+        step = 'timers'
+        run.check(step)
+        acts = ['stop:pegaprox-ocfs2-retry.timer', 'disable:pegaprox-ocfs2-retry.timer',
+                'disable:pegaprox-ocfs2-gate.service', 'disable:pegaprox-ocfs2-san.service']
+        res = _on(shells, nodes, ocfs2_steps.units(acts))
+        # every node: one whose later action failed, or that gave no answer, may have its
+        # timer stopped already, and enabling what is enabled changes nothing
+        trail.add('timer and units enabled again', _undo_units(
+            shells, nodes, ['enable:pegaprox-ocfs2-san.service', 'enable:pegaprox-ocfs2-gate.service',
+                            'enable-now:pegaprox-ocfs2-retry.timer'], 'units'))
+        _require(run, step, res, 'Retry timer stopped, gate and SAN units disabled')
+
+        step = 'o2cb'
+        run.check(step)
+        _confirm(step, f"o2cb stop of the OCFS2 domain {d['name']}")
+        res = _on(shells, nodes, ocfs2_steps.units(['o2cb-stop', 'disable:o2cb.service']))
+        trail.add('o2cb online again', _undo_units(
+            shells, _good(res) + [n for n, r in res.items() if not r.get('ok') and any(
+                a['action'] == 'o2cb-stop' and a['result'] == 'done' for a in r.get('actions') or [])],
+            ['o2cb-dropin-restore', 'enable-now:o2cb.service'], 'o2cb'))
+        _require(run, step, res, 'o2cb stopped and disabled')
+
+        step = 'files'
+        run.check(step)
+        b = plan.ctx['bundle']
+        paths = sorted(set(ocfs2_files.bundle_files(b)) | {ocfs2_files.CLUSTER_CONF, ocfs2_files.O2CB_DEFAULTS,
+                                                           ocfs2_files.DOMAIN_CONF})
+        # released, not removed: a node an earlier teardown cleaned has the package's
+        # /etc/default/o2cb back, which is no file of ours to stop at
+        res = _install(shells, nodes, releases=paths)
+        # the o2cb stop's undo puts the drop-in back from its held copy; with the files gone,
+        # the whole domain has to come back instead
+        trail.undo = [u for u in trail.undo if u[0] != 'o2cb online again']
+        trail.add('domain written back to the nodes', _domain_reinstall(run, shells, nodes, d, b))
+        _require(run, step, res, 'PegaProx files removed, kept originals back')
+        foreign = sorted({e['key'] for r in res.values() for e in r.get('entries') or () if e['result'] == 'foreign'})
+        if foreign:
+            run.log(step, 'ok', f"Not written by PegaProx, left as they are: {', '.join(foreign)}")
+        res = _on(shells, nodes, ocfs2_steps.units(['o2cb-dropin-discard', 'unmask:ocfs2.service', 'daemon-reload',
+                                                     'sysctl-restore']))
+        _require(run, step, res, 'ocfs2.service unmasked, systemd reloaded, panic settings back')
+
+        step = 'hold'
+        run.check(step)
+        held = sorted(set(d.get('held') or []) | {HOLD_ALWAYS})
+        res = _on(shells, nodes, ocfs2_steps.apt('unhold', held))
+        # the domain that comes back on a failure comes back held
+        trail.add('apt hold back', _undo_apt_hold(shells, nodes, held, 'hold'))
+        _require(run, step, res, f"apt hold of {', '.join(held)} released")
+        trail.undo = []          # past here the nodes are clean: nothing to take back
+        # a job that ends before the row is gone leaves the domain listed with its nodes
+        # clean; every step above passes on such a node, so a second teardown finishes it
+        trail.settled = 'the nodes are clean; a domain still listed goes with another teardown'
+
+        # the nodes are clean from here on: a firewall that does not answer leaves its rule
+        # behind (it only lets o2net in) rather than a domain whose nodes are gone
+        step = 'firewall'
+        run.check(step)
+        left = ''
+        try:
+            _drop_firewall(mgr, d['name'], step)
+            run.log(step, 'ok', f"Rule and IPSet {ocfs2_eval.ipset_name(d['name'])} deleted")
+        except nodejobs.StepFailed as e:
+            left = f"The rule and IPSet {ocfs2_eval.ipset_name(d['name'])} stay: {e.message}. Delete them by hand."
+            run.log(step, 'failed', left)
+
+        step = 'database'
+        run.check(step)
+        if not ocfs2_state.delete_domain(d['name'], run.cluster_id):
+            raise nodejobs.StepFailed(step, 'The domain was gone from the database already')
+        run.log(step, 'ok', f"Domain {d['name']} forgotten; the heartbeat LUNs {hb} keep their filesystem")
+        _audit(run, 'ocfs2.domain.delete', f"{what} removed; the heartbeat LUNs {hb} keep their filesystem"
+               + (f'. {left}' if left else ''))
+        run.finish('partial' if left else 'done', left)
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        _end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)), 'ocfs2.domain.delete', what)
+    except Exception as e:
+        log.error(f"[OCFS2] domain delete {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.domain.delete', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+# ---------------------------------------------------------------------------
+# datastores
+# ---------------------------------------------------------------------------
+
+def _domain_conf_files(d, targets):
+    return {ocfs2_files.DOMAIN_CONF: ocfs2_files.domain_files(
+        d, targets, ha_maintenance=d.get('ha_maintenance', True), held=d.get('held') or [])[ocfs2_files.DOMAIN_CONF]}
+
+
+def _targets_step(run, trail, shells, nodes, d, targets):
+    if sorted(targets) == sorted(d.get('targets') or []):
+        return
+    run.check('targets')
+    res = _install(shells, nodes, files=_domain_conf_files(d, targets))
+    trail.add('domain.conf back to its targets', _undo_install(
+        shells, nodes, 'domain.conf', files=_domain_conf_files(d, d.get('targets') or [])))
+    _require(run, 'targets', res, f"domain.conf logs in {len(targets)} iSCSI target portal(s)")
+
+
+def _storage_create(run, trail, mgr, sid, nodes, mode):
+    # qcow2: thin, and both snapshot modes need it; a raw file on a directory takes none
+    body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': 'images',
+            'is_mountpoint': 'yes', 'shared': 1, 'preallocation': 'off', 'format': 'qcow2',
+            'nodes': ','.join(sorted(nodes))}
+    if mode == 'volume-chain':
+        body['snapshot-as-volume-chain'] = 1
+    ok, why = _pve_write(mgr, 'POST', '/storage', body)
+    if not ok:
+        raise nodejobs.StepFailed('storage', f'Proxmox VE did not create the storage {sid}: {why}')
+    trail.add(f'storage {sid} deleted', lambda: _storage_drop(mgr, sid, 'rollback'))
+    _storage_check(mgr, sid, nodes, mode)
+    run.log('storage', 'ok', f'Directory storage {sid} on {ocfs2_files.mountpoint(sid)}, shared, {mode} snapshots')
+
+
+def _storage_check(mgr, sid, nodes, mode):
+    st, e = ocfs2_health.pve_read(mgr, f"/storage/{quote(sid, safe='')}")
+    if st != 200 or not isinstance(e, dict):
+        raise nodejobs.StepFailed('storage', f'The storage {sid} could not be read back')
+    bad = []
+    if e.get('type') != 'dir' or ocfs2_eval._norm(e.get('path')) != ocfs2_files.mountpoint(sid):
+        bad.append('type or path')
+    if str(e.get('shared', 0)) not in ('1', 'True', 'true'):
+        bad.append('shared')
+    ism = str(e.get('is_mountpoint') or '').lower()
+    if ism not in ocfs2_eval.TRUE and ocfs2_eval._norm(e.get('is_mountpoint')) != ocfs2_files.mountpoint(sid):
+        bad.append('is_mountpoint')
+    if ocfs2_eval.snapshot_mode(e) != mode:
+        bad.append('snapshot mode')
+    if bad:
+        raise nodejobs.StepFailed('storage', f"The storage {sid} reads back otherwise ({', '.join(bad)})")
+
+
+def _storage_drop(mgr, sid, step):
+    ok, why = _pve_write(mgr, 'DELETE', f"/storage/{quote(sid, safe='')}")
+    if not ok:
+        raise nodejobs.StepFailed(step, f'The storage {sid} could not be deleted: {why}')
+
+
+def _new_targets(plan, d):
+    """The targets the domain row gets with a new datastore, None when they stay."""
+    return plan.ctx['targets'] if plan.ctx['targets'] != sorted(d.get('targets') or []) else None
+
+
+def _wrote(res, key, results):
+    """Whether an installer answer may have changed `key`: it says so, or it broke off
+    before it said anything of it."""
+    said = {e['key']: e['result'] for e in res.get('entries') or ()}
+    if key in said:
+        return said[key] in results
+    return not res.get('ok')
+
+
+def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
+    """conf, fstab, unit and mount on every node. The undo takes back what this job made and
+    nothing else: a node in `live` had the datastore mounted before (an import of one in
+    use) and keeps all of it, elsewhere an entry the installer left unchanged stays, and
+    the unit goes off only where the job wrote the conf."""
+    conf, line = ocfs2_files.datastore_files(cluster, row)
+    path = ocfs2_files.datastore_conf_path(sid)
+    unit = ocfs2_files.mount_unit(sid)
+    made = {'conf': [], 'fstab': [], 'unit': [], 'mount': []}
+    # a rollback runs them last first: the unit goes off before the unmount, or the retry
+    # timer may mount the datastore again in between
+    trail.add(f'{sid}.conf and fstab entry removed where this job wrote them',
+              _undo_datastore_files(shells, made, sid, path))
+    trail.add(f'{sid} unmounted where this job mounted it', _undo_unmount(shells, made['mount'], sid))
+    trail.add(f'{unit} disabled where this job set it up', _undo_units(
+        shells, made['unit'], [f'disable:{unit}', 'daemon-reload'], 'unit'))
+    res = _install(shells, nodes, files=conf, fstab_set={sid: line})
+    for n, r in sorted(res.items()):
+        if n in live:
+            continue
+        if _wrote(r, path, ('written',)):
+            made['conf'].append(n)
+            made['unit'].append(n)
+        if _wrote(r, f'fstab {sid}', ('set',)):
+            made['fstab'].append(n)
+    _require(run, 'files', res, f'{path} and fstab entry written')
+    res = _on(shells, nodes, ocfs2_steps.units(['daemon-reload', f'enable:{unit}']))
+    _require(run, 'mount', res, f'{unit} enabled')
+    res = _on(shells, nodes, ocfs2_steps.mount(sid))
+    # a mount that gave no clear answer may have happened all the same; an unmount of
+    # nothing answers 'already'
+    made['mount'].extend(n for n, r in sorted(res.items()) if n not in live and not r.get('already'))
+    _require(run, 'mount', res, f'{sid} mounted')
+
+
+def _undo_datastore_files(shells, made, sid, path):
+    def fn():
+        bad = []
+        groups = {}
+        for n in sorted(set(made['conf']) | set(made['fstab'])):
+            groups.setdefault((n in made['conf'], n in made['fstab']), []).append(n)
+        for (conf, fstab), group in sorted(groups.items()):
+            res = _install(shells, group, removals=[path] if conf else (), fstab_remove=[sid] if fstab else ())
+            bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'datastore files: ' + '; '.join(bad))
+    return fn
+
+
+def _undo_unmount(shells, nodes, sid):
+    def fn():
+        res = _on(shells, nodes, ocfs2_steps.unmount(sid))
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'unmount: ' + '; '.join(bad))
+    return fn
+
+
+def _probe_step(run, shells, nodes, sid, io_uring):
+    res = _on(shells, nodes, ocfs2_steps.probe(sid, io_uring=io_uring))
+    _require(run, 'probe', res, 'O_DIRECT write and read')
+    if io_uring:
+        eio = sorted(n for n, r in res.items() if r.get('io_uring') == 'eio')
+        other = sorted(f"{n} {r.get('io_uring')}" for n, r in res.items() if r.get('io_uring') not in ('ok', 'eio'))
+        if eio:
+            run.log('probe', 'warning', f"io_uring fails with EIO on {', '.join(eio)}: disks there need aio=native, "
+                                        f"PegaProx sets it on the disks it makes and lists the others")
+        if other:
+            run.log('probe', 'warning', f"The io_uring probe did not tell: {', '.join(other)}")
+
+
+def run_datastore_create(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    nodes = plan.ctx['nodes']
+    f = plan.facts
+    sid, wwid, slots, mode = f['storeid'], f['wwid'], f['slots'], f['snapshot_mode']
+    trail = _Trail(run)
+    step = 'login'
+    shells = {}
+    what = f"OCFS2 datastore {sid} on {wwid} in domain {d['name']}"
+    try:
+        shells = _open(run, mgr, nodes)
+        step = 'targets'
+        run.check(step)
+        _targets_step(run, trail, shells, nodes, d, plan.ctx['targets'])
+
+        step = 'mkfs'
+        run.check(step)
+        _recheck(run, plan, mgr, nodes, wwid)
+        # the check above may take minutes: the switch and the lease once more before mkfs
+        run.check(step)
+        _confirm(step, f'OCFS2 mkfs of {wwid}')
+        r = _mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_data(wwid, d['name'], sid, slots, f['size_bytes']))
+        if r.get('formatted') is True:
+            trail.formatted.append(wwid)
+        elif r.get('formatted') is None:
+            trail.maybe.append(wwid)
+        if not r.get('ok'):
+            raise nodejobs.StepFailed(step, f"{nodes[0]}: {r.get('error') or 'mkfs failed'}"
+                                      + (f" (found: {', '.join(r.get('hits') or [])})" if r.get('hits') else ''))
+        uuid = r['sb']['uuid']
+        run.log(step, 'ok', f'{wwid} formatted as {sid} ({uuid}), {slots} slots, on {nodes[0]}')
+
+        step = 'superblock'
+        sbs = _on(shells, nodes, ocfs2_steps.superblock(wwid))
+        bad = sorted(n for n, x in sbs.items() if not x.get('ok') or (x.get('fs') or {}).get('uuid') != uuid
+                     or x['fs']['cluster'] != d['name'] or x['fs']['stack'] != 'o2cb' or not x['fs']['global']
+                     or x.get('slots') != slots or x.get('cluster_size') != DATA_CLUSTER
+                     or not isinstance(x.get('fs_size_bytes'), int))
+        if bad:
+            raise nodejobs.StepFailed(step, f"The new filesystem reads otherwise on {', '.join(bad)}")
+        fs_size = sbs[nodes[0]]['fs_size_bytes']
+        run.log(step, 'ok', f'Every node reads {uuid} of {d["name"]} ({_gib(fs_size)})')
+
+        row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': uuid, 'size_bytes': fs_size,
+               'localalloc_mb': f['localalloc_mb']}
+        step = 'files'
+        run.check(step)
+        _mount_all(run, trail, shells, nodes, sid, row, d['name'])
+
+        step = 'probe'
+        _probe_step(run, shells, nodes, sid, True)
+
+        step = 'storage'
+        run.check(step)
+        _storage_create(run, trail, mgr, sid, nodes, mode)
+
+        step = 'database'
+        run.check(step)
+        ocfs2_state.insert_datastore(d['name'], storeid=sid, wwid=wwid, fs_uuid=uuid, slots=slots,
+                                     cluster_size=DATA_CLUSTER, size_bytes=fs_size, localalloc_mb=f['localalloc_mb'],
+                                     snapshot_mode=mode, created_by=run.user, targets=_new_targets(plan, d))
+        run.log(step, 'ok', f'Datastore {sid} kept')
+        _audit(run, 'ocfs2.datastore.create', f'{what} created ({slots} slots, {mode} snapshots, '
+                                              f'localalloc {f["localalloc_mb"]} MB)')
+        run.finish('done')
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        _end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)), 'ocfs2.datastore.create', what)
+    except Exception as e:
+        log.error(f"[OCFS2] datastore create {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.create', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def run_datastore_import(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    nodes = plan.ctx['nodes']
+    f = plan.facts
+    sid, wwid, mode, sb = f['storeid'], f['wwid'], f['snapshot_mode'], plan.ctx['sb']
+    trail = _Trail(run)
+    step = 'login'
+    shells = {}
+    what = f"OCFS2 datastore {sid} on {wwid} in domain {d['name']}"
+    try:
+        shells = _open(run, mgr, nodes)
+        step = 'superblock'
+        run.check(step)
+        sbs = _on(shells, nodes, ocfs2_steps.superblock(wwid))
+        moved = sorted(n for n, x in sbs.items() if _sb_print(x) != plan.basis['superblocks'].get(n))
+        if moved:
+            raise nodejobs.StepFailed(step, f"The OCFS2 on {wwid} reads otherwise than in the plan on "
+                                            f"{', '.join(moved)}: make a new plan")
+        run.log(step, 'ok', f"Every node reads {sb['uuid']} as in the plan")
+
+        step = 'targets'
+        _targets_step(run, trail, shells, nodes, d, plan.ctx['targets'])
+
+        row = {'storeid': sid, 'wwid': wwid, 'fs_uuid': sb['uuid'], 'size_bytes': sb['fs_size_bytes'],
+               'localalloc_mb': f['localalloc_mb']}
+        # where it is in use, a failure later leaves the datastore as it found it
+        live = set(plan.ctx['live']) | {m for x in sbs.values() for m in x.get('mounted_on') or ()}
+        step = 'files'
+        run.check(step)
+        _mount_all(run, trail, shells, nodes, sid, row, d['name'], live=live & set(nodes))
+
+        step = 'probe'
+        _probe_step(run, shells, nodes, sid, False)
+
+        step = 'storage'
+        run.check(step)
+        if plan.ctx['adopted'] is not None:
+            _storage_check(mgr, sid, nodes, mode)
+            run.log(step, 'ok', f'The storage {sid} is taken over as it is')
+        else:
+            _storage_create(run, trail, mgr, sid, nodes, mode)
+
+        step = 'database'
+        run.check(step)
+        ocfs2_state.insert_datastore(d['name'], storeid=sid, wwid=wwid, fs_uuid=sb['uuid'], slots=sb['slots'],
+                                     cluster_size=sb['cluster_size'], size_bytes=sb['fs_size_bytes'],
+                                     localalloc_mb=f['localalloc_mb'], snapshot_mode=mode, created_by=run.user,
+                                     targets=_new_targets(plan, d))
+        run.log(step, 'ok', f'Datastore {sid} kept')
+        _audit(run, 'ocfs2.datastore.import', f"{what} taken over ({sb['slots']} slots, {mode} snapshots)")
+        run.finish('done')
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        _end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)), 'ocfs2.datastore.import', what)
+    except Exception as e:
+        log.error(f"[OCFS2] datastore import {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.import', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def run_datastore_delete(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    ds = plan.ctx['datastore']
+    nodes = plan.ctx['nodes']
+    sid, wwid = ds['storeid'], ds['wwid']
+    unit = ocfs2_files.mount_unit(sid)
+    trail = _Trail(run)
+    step = 'login'
+    shells = {}
+    what = f"OCFS2 datastore {sid} on {wwid} in domain {d['name']}"
+    try:
+        shells = _open(run, mgr, nodes)
+        if plan.ctx['has_storage']:
+            step = 'disable'
+            run.check(step)
+            ok, why = _pve_write(mgr, 'PUT', f"/storage/{quote(sid, safe='')}", {'disable': 1})
+            if not ok:
+                raise nodejobs.StepFailed(step, f'The storage {sid} could not be disabled: {why}')
+            if not plan.ctx.get('was_disabled'):
+                trail.add(f'storage {sid} enabled again', lambda: _storage_enable(mgr, sid))
+            run.log(step, 'ok', f'Storage {sid} disabled')
+
+        step = 'unmount'
+        run.check(step)
+        res = _on(shells, nodes, ocfs2_steps.units([f'disable:{unit}']))
+        trail.add(f'{unit} enabled again', _undo_units(shells, _good(res), [f'enable:{unit}'], 'unit'))
+        _require(run, step, res, f'{unit} disabled')
+        res = _on(shells, nodes, ocfs2_steps.unmount(sid))
+        gone = [n for n, r in res.items() if r.get('ok') and not r.get('already')]
+        trail.add(f'{sid} mounted again', _undo_mount(shells, gone, sid))
+        busy = {n: r for n, r in res.items() if r.get('busy')}
+        if busy:
+            raise nodejobs.StepFailed(step, '; '.join(f"{n}: {r.get('error')}" for n, r in sorted(busy.items()))
+                                      + '. Nothing was killed: stop what uses it, then remove it again')
+        _require(run, step, res, f'{sid} unmounted')
+
+        step = 'files'
+        run.check(step)
+        conf, line = ocfs2_files.datastore_files(d['name'], ds)
+        res = _install(shells, nodes, removals=list(conf), fstab_remove=[sid])
+        trail.add(f'{sid}.conf and fstab entry written again', _undo_install(
+            shells, nodes, 'datastore files', files=conf, fstab_set={sid: line}))
+        _require(run, step, res, f'{ocfs2_files.datastore_conf_path(sid)} and fstab entry removed')
+        res = _on(shells, nodes, ocfs2_steps.units(['daemon-reload']))
+        _require(run, step, res, 'systemd reloaded')
+
+        if plan.ctx['has_storage']:
+            step = 'storage'
+            run.check(step)
+            _confirm(step, f'deleting the storage {sid}')
+            _storage_drop(mgr, sid, step)
+            trail.undo = []
+            trail.settled = (f'the storage {sid} is deleted and no node mounts it any more; a datastore still listed '
+                             f'goes with another removal')
+            run.log(step, 'ok', f'Storage {sid} deleted')
+
+        step = 'database'
+        run.check(step)
+        ocfs2_state.delete_datastore(run.cluster_id, sid)
+        run.log(step, 'ok', f'Datastore {sid} forgotten; {wwid} keeps its filesystem')
+        _audit(run, 'ocfs2.datastore.delete', f'{what} removed; {wwid} keeps its filesystem')
+        run.finish('done')
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
+            ocfs2_steps.StepError) as e:
+        _end(run, trail, getattr(e, 'step', step), getattr(e, 'message', str(e)), 'ocfs2.datastore.delete', what)
+    except Exception as e:
+        log.error(f"[OCFS2] datastore delete {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.delete', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def _storage_enable(mgr, sid):
+    ok, why = _pve_write(mgr, 'PUT', f"/storage/{quote(sid, safe='')}", {'delete': 'disable'})
+    if not ok:
+        raise nodejobs.StepFailed('rollback', f'The storage {sid} could not be enabled again: {why}')
+
+
+def _undo_mount(shells, nodes, sid):
+    def fn():
+        res = _on(shells, nodes, ocfs2_steps.mount(sid))
+        bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'mount: ' + '; '.join(bad))
+    return fn
+
+
+def run_datastore_mount(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    sid = plan.ctx['datastore']['storeid']
+    todo = plan.ctx['todo']
+    # a node with a mount at the mountpoint whose device could not be told answered, but it
+    # was left alone: the job cannot say the datastore is mounted there
+    untold = sorted(plan.ctx.get('untold') or [])
+    unsure = f"whether {sid} is mounted on {', '.join(untold)} cannot be told" if untold else ''
+    step = 'login'
+    shells = {}
+    what = f"OCFS2 datastore {sid} of domain {d['name']}"
+    if not todo:
+        if untold:
+            run.log('mount', 'failed', f'Nothing mounted: {unsure}, left alone')
+            _audit(run, 'ocfs2.datastore.mount', f'{what}: nothing mounted, {unsure}')
+            run.finish('partial', f'Nothing mounted: {unsure}')
+            return
+        run.log('mount', 'ok', f'{sid} is mounted on every node that answered')
+        _audit(run, 'ocfs2.datastore.mount', f'{what}: nothing to mount')
+        run.finish('done')
+        return
+    try:
+        shells, errors = nodejobs.open_shells(mgr, todo, opener=_opener)
+        shells = _leased(run, shells)
+        for n, why in sorted(errors.items()):
+            run.log('login', 'failed', why)
+        gen, _o2, cfs = _expected(d)
+        left = sorted(shells)
+        step = 'verify'
+        run.check(step)
+        res = _on(shells, left, ocfs2_steps.verify(d['name']))
+        for n, r in sorted(res.items()):
+            if not r.get('ok') or r['cluster_conf'] != gen:
+                run.log(step, 'failed', f"{n}: cluster.conf is not the one of the domain"
+                                        f"{'' if r.get('ok') else ' (' + str(r.get('error')) + ')'}; left alone")
+                left.remove(n)
+        step = 'start'
+        run.check(step)
+        res = _on(shells, left, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'start:o2cb.service']))
+        for n, r in sorted(res.items()):
+            if not r.get('ok'):
+                run.log(step, 'failed', f"{n}: {r.get('error')}")
+                left.remove(n)
+        step = 'verify'
+        res = _on(shells, left, ocfs2_steps.verify(d['name']))
+        for n, r in sorted(res.items()):
+            if not r.get('ok') or r['configfs'] != cfs or r['cluster_conf'] != gen:
+                run.log(step, 'failed', f'{n}: configfs does not match the domain; not mounted there')
+                left.remove(n)
+        step = 'mount'
+        run.check(step)
+        res = _on(shells, left, ocfs2_steps.mount(sid))
+        done = []
+        for n, r in sorted(res.items()):
+            if r.get('ok'):
+                done.append(n)
+            else:
+                run.log(step, 'failed', f"{n}: {r.get('error')}")
+        missed = sorted(set(todo) - set(done))
+        if done:
+            run.log(step, 'ok', f"{sid} mounted on {', '.join(done)}")
+        if untold:
+            run.log('result', 'failed', f'{unsure[0].upper()}{unsure[1:]}; left alone')
+        state = 'done' if not missed and not untold else ('partial' if done else 'failed')
+        _audit(run, 'ocfs2.datastore.mount', f"{what}: mounted on {', '.join(done) or 'no node'}"
+               + (f", not on {', '.join(missed)}" if missed else '') + (f', {unsure}' if untold else ''))
+        error = '; '.join(([f"Not mounted on {', '.join(missed)}"] if missed else []) + ([unsure] if untold else []))
+        run.finish(state, error[:1].upper() + error[1:])
+    except nodejobs.StepFailed as e:
+        _end(run, None, e.step, e.message, 'ocfs2.datastore.mount', what)
+    except Exception as e:
+        log.error(f"[OCFS2] mount {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, None, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.mount', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def run_scripts_update(run, plan):
+    mgr = plan.ctx['mgr']
+    d = plan.ctx['domain']
+    b = plan.ctx['bundle']
+    todo = plan.ctx['todo']
+    shells = {}
+    what = f"Node scripts {b['version']} of OCFS2 domain {d['name']}"
+    try:
+        shells, errors = nodejobs.open_shells(mgr, todo, opener=_opener)
+        shells = _leased(run, shells)
+        for n, why in sorted(errors.items()):
+            run.log('login', 'failed', why)
+        run.check('files')
+        res = _install(shells, sorted(shells), files=ocfs2_files.bundle_files(b))
+        done = []
+        for n, r in sorted(res.items()):
+            if r.get('ok'):
+                done.append(n)
+            else:
+                run.log('files', 'failed', f"{n}: {r.get('error')}")
+        if done:
+            run.log('files', 'ok', f"Node scripts {b['version']} on {', '.join(done)}")
+            res = _on(shells, done, ocfs2_steps.units(['daemon-reload']))
+            for n, r in sorted(res.items()):
+                if not r.get('ok'):
+                    # the files are new, the units systemd runs are not: not done there
+                    run.log('reload', 'failed', f"{n}: {r.get('error')}")
+                    done.remove(n)
+        drift = sorted(set(plan.ctx['nodes']) - set(done))
+        if drift:
+            run.log('result', 'failed', f"Still on older node scripts: {', '.join(drift)}")
+        state = 'done' if not drift else ('partial' if done else 'failed')
+        _audit(run, 'ocfs2.scripts.update', f"{what} written on {', '.join(done) or 'no node'}"
+               + (f"; drift stays on {', '.join(drift)}" if drift else ''))
+        run.finish(state, f"Not updated: {', '.join(drift)}" if drift else '')
+    except nodejobs.StepFailed as e:
+        _end(run, None, e.step, e.message, 'ocfs2.scripts.update', what)
+    except Exception as e:
+        log.error(f"[OCFS2] scripts update {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, None, 'files', f'{type(e).__name__} - see the PegaProx log', 'ocfs2.scripts.update', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+def run_domain_options(run, d, ha_maintenance):
+    """domain.conf with the new HA maintenance switch on every node, then the row."""
+    mgr = cluster_managers.get(run.cluster_id)
+    nodes = [n['node'] for n in d['nodes']]
+    shells = {}
+    what = f"OCFS2 domain {d['name']}: HA maintenance on a missing mount {'on' if ha_maintenance else 'off'}"
+    trail = _Trail(run)
+    try:
+        if mgr is None:
+            raise nodejobs.StepFailed('login', 'The cluster is gone from PegaProx')
+        shells = _open(run, mgr, nodes)
+        run.check('files')
+        new = dict(d, ha_maintenance=ha_maintenance)
+        res = _install(shells, nodes, files=_domain_conf_files(new, d.get('targets') or []))
+        trail.add('domain.conf back as it was', _undo_install(shells, _good(res), 'domain.conf',
+                                                              files=_domain_conf_files(d, d.get('targets') or [])))
+        _require(run, 'files', res, 'domain.conf written')
+        ocfs2_state.update_domain(d['name'], run.cluster_id, ha_maintenance=ha_maintenance)
+        run.log('database', 'ok', 'Option kept')
+        _audit(run, 'ocfs2.domain.options', what)
+        run.finish('done')
+    except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError) as e:
+        _end(run, trail, getattr(e, 'step', 'files'), getattr(e, 'message', str(e)), 'ocfs2.domain.options', what)
+    except Exception as e:
+        log.error(f"[OCFS2] options {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
+        _end(run, trail, 'files', f'{type(e).__name__} - see the PegaProx log', 'ocfs2.domain.options', what)
+    finally:
+        nodejobs.close_all(shells)
+
+
+RUNNERS = {'domain-create': run_domain_create, 'domain-delete': run_domain_delete,
+           'datastore-create': run_datastore_create, 'datastore-import': run_datastore_import,
+           'datastore-delete': run_datastore_delete, 'datastore-mount': run_datastore_mount,
+           'scripts-update': run_scripts_update}
+
+
+def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named):
+    """Take the claim, read the plan again under it and launch the job when its digest is
+    `agreed`. Returns the job view; raises ocfs2_jobs.Refused (403 switched off, 409 claim
+    held, plan changed or refused, 503 standby)."""
+    refused = ocfs2_jobs.write_refusal()
+    if refused:
+        raise refused
+    domain = None
+    if op != 'domain-create':
+        d, _bad = _managed(cid)
+        domain = d['name'] if d else None
+    run = ocfs2_jobs.Run(cid, op, domain=domain or '', digest=agreed, user=user, ip=ip)
+    run.start()
+    try:
+        run.log('plan', 'running', 'Reading the plan again under the claim')
+        plan = make_plan(op, cid, mgr, params, reaches)
+        if not nodejobs.same_digest(plan.digest(), agreed):
+            run.log('plan', 'failed', PLAN_CHANGED)
+            run.finish('failed', PLAN_CHANGED)
+            raise ocfs2_jobs.Refused(PLAN_CHANGED, 409, 'plan_changed')
+        if not plan.ok:
+            why = '; '.join(i['message'] for i in plan.refusals[:3])
+            run.log('plan', 'failed', why)
+            run.finish('failed', why)
+            raise ocfs2_jobs.Refused(f'The plan has refusals: {why}', 409, 'plan_refused')
+        run.log('plan', 'ok', f'The plan you agreed to holds ({len(plan.steps)} steps)')
+    except ocfs2_jobs.Refused:
+        raise
+    except PlanError as e:
+        run.finish('failed', e.message)
+        raise ocfs2_jobs.Refused(e.message, e.status)
+    except Exception as e:
+        log.error(f"[OCFS2] plan of {op} on {cid} broke off: {type(e).__name__}: {e}", exc_info=True)
+        run.finish('failed', 'The plan could not be read again - see the PegaProx log')
+        raise
+    ocfs2_jobs.launch(run, RUNNERS[op], plan)
+    return ocfs2_jobs.view(run.row())
+
+
+def start_options(cid, d, ha_maintenance, user='', ip=None):
+    refused = ocfs2_jobs.write_refusal()
+    if refused:
+        raise refused
+    run = ocfs2_jobs.Run(cid, 'domain-options', domain=d['name'], user=user, ip=ip)
+    run.start()
+    # domain.conf is written whole from the row: read it again under the claim, a job that
+    # ended in between (an import that added a target) changed it
+    try:
+        fresh = ocfs2_state.get_domain(d['name'], cid)
+    except Exception as e:
+        log.warning(f"[OCFS2] domain {d['name']} could not be read again: {e}")
+        run.finish('failed', 'The domain could not be read again')
+        raise ocfs2_jobs.Refused('The OCFS2 domain could not be read again', 500)
+    if fresh is None:
+        run.finish('failed', PLAN_CHANGED)
+        raise ocfs2_jobs.Refused(f"The OCFS2 domain {d['name']} is gone from the database", 409, 'plan_changed')
+    ocfs2_jobs.launch(run, run_domain_options, fresh, ha_maintenance)
+    return ocfs2_jobs.view(run.row())

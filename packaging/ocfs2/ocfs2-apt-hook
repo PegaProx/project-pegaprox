@@ -1,0 +1,78 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 1
+#
+# DPkg::Pre-Install-Pkgs hook of /etc/apt/apt.conf.d/90-pegaprox-ocfs2, with apt's package
+# list in version 3 on stdin (removals included). While an OCFS2 filesystem is mounted on
+# this node it stops apt before dpkg touches ocfs2-tools or one of the packages PegaProx
+# holds with it (HELD in domain.conf): their maintainer scripts stop o2cb, rewrite its
+# configuration or unmask ocfs2.service, whose stop runs umount -a and fuser -km.
+#
+# Nothing mounted: everything passes. Mounted and the list cannot be read: it stops apt,
+# since it cannot tell what dpkg would do.
+#
+# NS Nov 2026
+set -euo pipefail
+export LC_ALL=C
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+CONF=$ROOT/etc/pegaprox/ocfs2/domain.conf
+
+say() { printf 'pegaprox-ocfs2: %s\n' "$*" >&2; }
+
+# /proc/self/mounts, not findmnt: reading it cannot hang, and dpkg waits on this
+mounts=()
+while read -r _ target fstype _; do
+    if [ "$fstype" = ocfs2 ]; then mounts+=("${target//[![:graph:]]/?}"); fi
+done < "$ROOT/proc/self/mounts"
+if [ "${#mounts[@]}" -eq 0 ]; then
+    cat > /dev/null || true
+    exit 0
+fi
+
+declare -A guard=([ocfs2-tools]=1)
+held=$(sed -n 's/^HELD=//p' "$CONF" 2>/dev/null | tail -n 1 || true)
+if [ -n "$held" ]; then
+    IFS=, read -r -a list <<< "$held"
+    for p in "${list[@]}"; do
+        if [[ $p =~ ^[a-z0-9][a-z0-9+.-]{0,63}$ ]]; then guard[$p]=1; fi
+    done
+fi
+
+IFS= read -r head || head=
+case $head in
+    'VERSION 2'|'VERSION 3') ;;
+    *)
+        say "an OCFS2 filesystem is mounted (${mounts[0]}) and apt's package list cannot be read: stopping"
+        exit 1
+        ;;
+esac
+# the configuration dump ends at the first empty line; without one there is no list
+listed=0
+while IFS= read -r line; do
+    if [ -z "$line" ]; then listed=1; break; fi
+done
+if [ "$listed" != 1 ]; then
+    say "an OCFS2 filesystem is mounted (${mounts[0]}) and apt's package list never started: stopping"
+    exit 1
+fi
+hit=()
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    if [ "$n" -gt 100000 ]; then
+        say "an OCFS2 filesystem is mounted (${mounts[0]}) and apt's package list is longer than this hook reads: stopping"
+        exit 1
+    fi
+    pkg=${line%% *}
+    pkg=${pkg%%:*}
+    [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]{0,63}$ ]] || continue
+    if [ -n "${guard[$pkg]+x}" ]; then hit+=("$pkg"); fi
+done
+if [ "${#hit[@]}" -gt 0 ]; then
+    say "an OCFS2 filesystem is mounted (${mounts[*]}); PegaProx keeps apt off ${hit[*]} until it is unmounted"
+    say "put the node into maintenance in PegaProx and unmount its datastores first"
+    exit 1
+fi
+exit 0
