@@ -150,7 +150,7 @@ logged_in() {
 read_conf "$CONF" domain_key || die "$CONF_ERR"
 CLUSTER=${C[CLUSTER]:-}
 HB=${C[HB_WWIDS]:-}
-[ -n "$CLUSTER" ] && [ -n "$HB" ] || die "$CONF names no cluster or no heartbeat LUN"
+[[ -n $CLUSTER && -n $HB ]] || die "$CONF names no cluster or no heartbeat LUN"
 IFS=, read -r -a hbs <<< "$HB"
 targets=()
 [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"

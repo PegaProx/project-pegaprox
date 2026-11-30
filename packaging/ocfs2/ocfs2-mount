@@ -205,14 +205,14 @@ do_start() {
     [ "${C[STOREID]:-}" = "$ID" ] || die "$f is the description of another datastore"
     [ "${C[MOUNTPOINT]:-}" = "$MP" ] || die "$f names a mountpoint other than $MP"
     WWID=${C[WWID]:-}; UUID=${C[UUID]:-}; CLUSTER=${C[CLUSTER]:-}; MIN=${C[MIN_SIZE]:-}
-    [ -n "$WWID" ] && [ -n "$UUID" ] && [ -n "$CLUSTER" ] && [ -n "$MIN" ] || die "$f is incomplete"
+    [[ -n $WWID && -n $UUID && -n $CLUSTER && -n $MIN ]] || die "$f is incomplete"
     dconf=$ROOT/etc/pegaprox/ocfs2/domain.conf
     read_conf "$dconf" domain_key || die "$CONF_ERR"
     domain=${C[CLUSTER]:-}
     want_conf=${C[CONF_SHA256]:-}
     want_cfs=${C[CONFIGFS_SHA256]:-}
     [ "$domain" = "$CLUSTER" ] || die "the datastore belongs to cluster $CLUSTER, the domain of this node is ${domain:-none}"
-    [ -n "$want_conf" ] && [ -n "$want_cfs" ] || die "$dconf holds no configuration hashes to check against"
+    [[ -n $want_conf && -n $want_cfs ]] || die "$dconf holds no configuration hashes to check against"
 
     # mounting before the fstab entry exists leaves a mount unit that systemd takes down
     # first at shutdown, while the guests still run
@@ -279,7 +279,7 @@ do_stop() {
             log "unmounted $MP"
             return 0
         fi
-        [ "$RC" != 124 ] && [ "$SECONDS" -lt "$until" ] || break
+        { [ "$RC" != 124 ] && [ "$SECONDS" -lt "$until" ]; } || break
         sleep 3
     done
     log "$MP is still busy, it stays mounted; using it:"

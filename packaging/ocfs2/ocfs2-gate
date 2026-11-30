@@ -37,7 +37,7 @@ PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
 
 log() { printf 'pegaprox-ocfs2-gate: %s\n' "$*"; }
 
-# shellcheck disable=SC2329 # read_conf calls these two by name
+# shellcheck disable=SC2317,SC2329 # read_conf calls these two by name
 domain_key() {
     case $1 in
         FORMAT) echo '^1$' ;;
@@ -50,7 +50,7 @@ domain_key() {
         *) return 1 ;;
     esac
 }
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 store_key() {
     case $1 in
         FORMAT) echo '^1$' ;;
@@ -148,7 +148,7 @@ on_its_map() {
 
 # 4 KiB with O_DIRECT|O_DSYNC into a file of its own and read back the same way: the IO
 # path the guests take. Run behind _bounded, a write that hangs counts as failed
-# shellcheck disable=SC2329 # through _bounded
+# shellcheck disable=SC2317,SC2329 # through _bounded
 _odirect() {
     local f=$1 rc=1
     rm -f -- "$f"

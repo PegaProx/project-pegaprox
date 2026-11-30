@@ -172,7 +172,7 @@ total=0
 done_=0
 while IFS= read -r line; do
     total=$((total + ${#line} + 1))
-    [ "${#line}" -le "$MAX_LINE" ] && [ "$total" -le "$MAX_TOTAL" ] || refuse "- the manifest is larger than PegaProx sends"
+    { [ "${#line}" -le "$MAX_LINE" ] && [ "$total" -le "$MAX_TOTAL" ]; } || refuse "- the manifest is larger than PegaProx sends"
     if [[ $line =~ ^end\ ([0-9]{1,4})$ ]]; then
         [ "${BASH_REMATCH[1]}" -eq "${#records[@]}" ] || refuse "- the manifest lost records on the way"
         done_=1
@@ -195,7 +195,7 @@ for r in "${records[@]}"; do
             [ "${fld[2]}" = "$want" ] || refuse "$p takes mode $want only"
             [[ ${fld[3]} =~ ^[0-9a-f]{64}$ ]] || refuse "$p has no sha256"
             b=${fld[4]:-}
-            [[ $b =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && [ $((${#b} % 4)) -eq 0 ] || refuse "$p has content that is no base64"
+            { [[ $b =~ ^[A-Za-z0-9+/]*={0,2}$ ]] && [ $((${#b} % 4)) -eq 0 ]; } || refuse "$p has content that is no base64"
             # the content against its sha256 here already, or a bad second file would stop
             # the apply after the first one is in place
             got=$(printf '%s' "$b" | base64 -d | sha256sum) || refuse "$p has content that does not decode"
@@ -212,7 +212,7 @@ for r in "${records[@]}"; do
             [[ ${fld[1]} =~ $STOREID_RX ]] || refuse "- that is no datastore id"
             [[ ${fld[2]} =~ ^/dev/disk/by-id/dm-uuid-mpath-$WWID_RX$ ]] || refuse "fstab ${fld[1]} names no multipath map by its WWID"
             [ "${fld[3]}" = "/mnt/pve/${fld[1]}" ] || refuse "fstab ${fld[1]} mounts elsewhere than /mnt/pve/${fld[1]}"
-            [ "${fld[4]}" = ocfs2 ] && [ "${fld[6]}" = 0 ] && [ "${fld[7]}" = 0 ] || refuse "fstab ${fld[1]} is no OCFS2 entry"
+            { [ "${fld[4]}" = ocfs2 ] && [ "${fld[6]}" = 0 ] && [ "${fld[7]}" = 0 ]; } || refuse "fstab ${fld[1]} is no OCFS2 entry"
             [[ ${fld[5]} =~ $OPTS_RX ]] || refuse "fstab ${fld[1]} has options other than PegaProx sets"
             ;;
         fstab-remove)
@@ -267,7 +267,7 @@ do_file() {
 do_remove() {
     local p=$1 t=$ROOT$1 o=$ROOT$1.pegaprox-orig d release=${2:-}
     plain_dirs "$p" || fail "$p lies below a symbolic link"
-    [ ! -L "$t" ] && [ ! -L "$o" ] || fail "$p or its kept original is a symbolic link"
+    [[ ! -L $t && ! -L $o ]] || fail "$p or its kept original is a symbolic link"
     if [ -f "$o" ]; then
         if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
         # off the list before the original goes back: a run that stops in between leaves
@@ -305,7 +305,7 @@ do_fstab() {
     local op=$1 id=$2 entry=${3:-} f=$ROOT/etc/fstab mp=/mnt/pve/$2 marker line b ours=0 cur='' tmp
     marker="# pegaprox-ocfs2 $id: managed by PegaProx, it goes with the datastore"
     plain_dirs /etc/fstab || fail "/etc/fstab lies below a symbolic link"
-    [ -f "$f" ] && [ ! -L "$f" ] || fail "/etc/fstab is missing or a symbolic link"
+    [[ -f $f && ! -L $f ]] || fail "/etc/fstab is missing or a symbolic link"
     [ ! -L "$f.pegaprox-orig" ] || fail "/etc/fstab.pegaprox-orig is a symbolic link"
     local -a keep=()
     local skip=0
