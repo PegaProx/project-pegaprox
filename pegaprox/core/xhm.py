@@ -353,14 +353,14 @@ def plan_xcpng_to_pve(source_cluster_id, source_vmid, target_cluster_id):
     pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_windows else _XCP_DEFAULT_OSTYPE
 
     # BIOS mode
-    boot_policy = ''
+    pve_bios = 'seabios'
     try:
         api = src._api()
         ref = src._resolve_vm(source_vmid)
-        boot_policy = api.VM.get_HVM_boot_policy(ref)
-    except:
+        pve_bios = _xcp_bios({'HVM_boot_policy': api.VM.get_HVM_boot_policy(ref),
+                              'HVM_boot_params': api.VM.get_HVM_boot_params(ref)})
+    except Exception:
         pass
-    pve_bios = 'ovmf' if 'uefi' in boot_policy.lower() else 'seabios'
 
     # disks (skip empty/CD)
     disks_info = []
@@ -653,10 +653,11 @@ def _run_xcpng_to_pve(task):
         task.set_phase('planning')
         task.progress = 2
 
-        api = src_mgr._api()
-        if not api:
+        if not src_mgr._api():
             task.set_phase('failed', 'Cannot connect to XCP-ng XAPI')
             return
+        # never the proxy of the session we start with: the manager replaces it during the copy
+        api = _LiveXapi(task.source_cluster, src_mgr)
 
         vm_ref = src_mgr._resolve_vm(task.source_vmid)
         power = api.VM.get_power_state(vm_ref)
@@ -713,7 +714,6 @@ def _run_xcpng_to_pve(task):
         # === TRANSFER ===
         task.set_phase('transfer')
 
-        session_ref = src_mgr._session._session
         host_url = f"https://{src_mgr.host}"
         ssl_verify = getattr(src_mgr.config, 'ssl_verification', False)
 
@@ -721,7 +721,7 @@ def _run_xcpng_to_pve(task):
 
         for idx, vdi in enumerate(vdi_list):
             if task.cancel_event.is_set():
-                task.set_phase('failed', 'Cancelled')
+                task.set_phase('failed', 'Cancelled' + _volumes_left(task, imported_volumes))
                 return
 
             disk_key = f"disk-{idx}"
@@ -736,9 +736,9 @@ def _run_xcpng_to_pve(task):
 
             total = vdi['size']
             copied = 0
-            size_kb = max(1, (total + 1023) // 1024)  # round UP so an exact seek_bytes write can't ENOSPC
             vol_id = ''
             dev_path = ''
+            rbd_dev = ''
             ssh = None
             _MAX_ATTEMPTS = 5
             pve_host = pve_user = pve_pass = pve_key = None
@@ -747,7 +747,8 @@ def _run_xcpng_to_pve(task):
             try:
                 pve_host = _resolve_pve_node_ip(tgt_mgr, task.target_node)
                 if not pve_host:
-                    task.set_phase('failed', f'Cannot resolve IP for PVE node {task.target_node}')
+                    task.set_phase('failed', f'Cannot resolve IP for PVE node {task.target_node}'
+                                   + _volumes_left(task, imported_volumes))
                     return
 
                 pve_user = node_login(tgt_mgr.config)
@@ -759,42 +760,28 @@ def _run_xcpng_to_pve(task):
                                    key_path=pve_key, port=pve_port,
                                    cluster_id=getattr(tgt_mgr, 'id', None))
 
-                # allocate the target volume ONCE (resume writes into it at an offset)
-                alloc_cmd = f"pvesm alloc {shlex.quote(task.target_storage)} {new_vmid} '' {size_kb}"
-                _, a_out, a_err = ssh.exec_command(alloc_cmd, timeout=30)
-                a_exit = a_out.channel.recv_exit_status()
-                alloc_output = a_out.read().decode('utf-8', errors='replace').strip()
-                # LVM spits warnings before the actual volume line
-                for line in alloc_output.splitlines():
-                    line = line.strip()
-                    m = re.search(r"successfully created '([^']+)'", line)
-                    if m:
-                        vol_id = m.group(1)
-                        break
+                # allocate the target volume ONCE (resume writes into it at an offset); a part
+                # KiB at the end counts whole, so an exact seek_bytes write can't ENOSPC
+                vol_id, why = _alloc_raw_volume(ssh, task.target_storage, new_vmid, total)
                 if not vol_id:
-                    for line in reversed(alloc_output.splitlines()):
-                        line = line.strip()
-                        if line and not line.startswith('WARNING'):
-                            vol_id = line
-                            break
-                if a_exit != 0 or not vol_id:
-                    err_msg = a_err.read().decode('utf-8', errors='replace')[:300]
-                    task.set_phase('failed', f'pvesm alloc failed: {err_msg or alloc_output[:300]}')
                     ssh.close()
+                    task.set_phase('failed', f'pvesm alloc failed: {why}' + _volumes_left(task, imported_volumes))
                     return
                 task.log(f"  Allocated {vol_id}")
 
                 # get device/file path
-                _, p_out, _ = ssh.exec_command(f"pvesm path {vol_id}", timeout=10)
+                _, p_out, _ = ssh.exec_command(f"pvesm path {shlex.quote(vol_id)}", timeout=10)
                 p_out.channel.recv_exit_status()
                 dev_path = p_out.read().decode('utf-8', errors='replace').strip()
                 if not dev_path:
-                    task.set_phase('failed', f'pvesm path returned empty for {vol_id}')
+                    left = _free_partial(ssh, vol_id)
                     ssh.close()
+                    task.set_phase('failed', f'pvesm path returned empty for {vol_id}'
+                                   + _left_behind(task, vol_id, left) + _volumes_left(task, imported_volumes))
                     return
-                # RBD storage returns URI like rbd:pool/image:conf=... which dd can't handle
-                # (#272) and qemu-img dd can't seek a pipe, so rbd can only restart from 0.
-                is_rbd = dev_path.startswith('rbd:')
+                # an RBD image is written through a kernel device (#272: dd opens no rbd: url),
+                # so it seeks and resumes like any other block device
+                dev_path, rbd_dev = _rbd_block_device(ssh, tgt_mgr, task, vol_id, dev_path)
 
                 # === retry/resume the export -> dd write loop ===
                 # #546: resume on transient breaks. The budget counts CONSECUTIVE
@@ -809,17 +796,20 @@ def _run_xcpng_to_pve(task):
                 while stalls < _MAX_ATTEMPTS and attempts < hard_cap:
                     attempts += 1
                     progress_before = copied
-                    # re-read the session ref each attempt: the background XAPI poller may
-                    # have refreshed it, and a stale ref is one way XCP-ng drops the export.
+                    # the session the pool's manager has now, for each attempt: it logs in anew
+                    # during a long copy and logs the old one out, and XCP-ng drops an export
+                    # that runs under that one
                     try:
-                        session_ref = src_mgr._session._session
-                    except Exception:
-                        pass
+                        session_ref = _xcp_session_ref(task.source_cluster, src_mgr)
+                    except Exception as e:
+                        last_err = f'no XAPI session for the export: {e}'
+                        task.log(f"  {last_err}")
+                        stalls += 1
+                        time.sleep(min(30, 2 ** stalls))
+                        continue
 
                     headers = None
-                    if is_rbd:
-                        copied = 0  # rbd can't resume mid-pipe -> full re-send
-                    elif copied > 0:
+                    if copied > 0:
                         headers = {'Range': f'bytes={copied}-'}
 
                     export_url = f"{base_export_url}&session_id={session_ref}"
@@ -850,12 +840,9 @@ def _run_xcpng_to_pve(task):
                                     copied = 0
 
                         seek = copied
-                        if is_rbd:
-                            write_cmd = f"qemu-img dd -f raw -O raw bs=4M if=/dev/stdin of='{dev_path}'"
-                        else:
-                            # status=none: stderr carries ONLY errors (ENOSPC/zvol-full), no summary noise
-                            write_cmd = (f"dd of='{dev_path}' bs=4M seek={seek} oflag=seek_bytes "
-                                         f"conv=notrunc,fdatasync status=none")
+                        # status=none: stderr carries ONLY errors (ENOSPC/zvol-full), no summary noise
+                        write_cmd = (f"dd of={shlex.quote(dev_path)} bs=4M seek={seek} oflag=seek_bytes "
+                                     f"conv=notrunc,fdatasync status=none")
                         dd_in, dd_out, dd_err = ssh.exec_command(write_cmd, timeout=7200)
 
                         stream_ok = True
@@ -864,9 +851,10 @@ def _run_xcpng_to_pve(task):
                                 if task.cancel_event.is_set():
                                     try: dd_in.close()
                                     except Exception: pass
-                                    left = _free_partial(ssh, vol_id)
+                                    left = _free_partial(ssh, vol_id, rbd_dev)
                                     ssh.close()
-                                    task.set_phase('failed', 'Cancelled' + _left_behind(task, vol_id, left))
+                                    task.set_phase('failed', 'Cancelled' + _left_behind(task, vol_id, left)
+                                                   + _volumes_left(task, imported_volumes))
                                     return
                                 dd_in.write(chunk)
                                 copied += len(chunk)
@@ -911,10 +899,10 @@ def _run_xcpng_to_pve(task):
 
                 if not transfer_ok:
                     # free the partial volume so failed attempts don't leave orphans (#546)
-                    left = _free_partial(ssh, vol_id)
+                    left = _free_partial(ssh, vol_id, rbd_dev)
                     ssh.close()
                     task.set_phase('failed', f'Transfer failed after {attempts} attempt(s): {last_err}'
-                                   + _left_behind(task, vol_id, left))
+                                   + _left_behind(task, vol_id, left) + _volumes_left(task, imported_volumes))
                     return
 
                 task.log(f"  Written {copied/(1024**3):.1f} GB to {vol_id}")
@@ -922,6 +910,9 @@ def _run_xcpng_to_pve(task):
                     'vol_id': vol_id, 'bootable': vdi.get('bootable', False),
                     'index': idx,
                 })
+                # PVE maps the image again when the guest starts, this map was only for dd
+                _rbd_unmap(ssh, rbd_dev, task)
+                rbd_dev = ''
                 ssh.close()
 
             except Exception as e:
@@ -932,16 +923,17 @@ def _run_xcpng_to_pve(task):
                     pass
                 # #546: don't leave the partial target volume behind on an unexpected error
                 left = ''
-                if vol_id and pve_host:
+                if vol_id and pve_host and all(v['vol_id'] != vol_id for v in imported_volumes):
                     try:
                         _s = _connect_ssh(pve_host, pve_user, pve_pass, key_path=pve_key, port=pve_port,
                                           cluster_id=getattr(tgt_mgr, 'id', None))
-                        left = _free_partial(_s, vol_id)
+                        left = _free_partial(_s, vol_id, rbd_dev)
                         try: _s.close()
                         except Exception: pass
                     except Exception as e2:
                         left = str(e2)[:160] or type(e2).__name__
-                task.set_phase('failed', f'Transfer error: {e}' + _left_behind(task, vol_id, left))
+                task.set_phase('failed', f'Transfer error: {e}' + _left_behind(task, vol_id, left)
+                               + _volumes_left(task, imported_volumes))
                 return
 
         if not imported_volumes:
@@ -951,51 +943,55 @@ def _run_xcpng_to_pve(task):
         task.progress = 80
 
         if task.cancel_event.is_set():
-            task.set_phase('failed', 'Cancelled')
+            # every disk is copied: the volumes stay for the user to look at or remove
+            task.set_phase('failed', 'Cancelled' + _volumes_left(task, imported_volumes))
             return
 
         # === CREATING ===
         task.set_phase('creating')
 
-        vm_rec = api.VM.get_record(vm_ref)
-        platform = vm_rec.get('platform', {})
-        is_win = platform.get('viridian', '').lower() == 'true'
-        pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_win else _XCP_DEFAULT_OSTYPE
-        memory_mb = int(vm_rec.get('memory_static_max', 1073741824)) // (1024 * 1024)
-        vcpus = int(vm_rec.get('VCPUs_max', 1))
-
-        boot_policy = ''
+        # the copied volumes are on the target from here on, and a run that fails before its
+        # VM holds them says which they are
         try:
-            boot_policy = api.VM.get_HVM_boot_policy(vm_ref)
-        except:
-            pass
-        bios = 'ovmf' if 'uefi' in boot_policy.lower() else 'seabios'
+            vm_rec = api.VM.get_record(vm_ref)
+            platform = vm_rec.get('platform') or {}
+            is_win = str(platform.get('viridian', '')).lower() == 'true'
+            pve_ostype = _XCP_VIRIDIAN_OSTYPE if is_win else _XCP_DEFAULT_OSTYPE
+            memory_mb = int(vm_rec.get('memory_static_max', 1073741824)) // (1024 * 1024)
+            vcpus = int(vm_rec.get('VCPUs_max', 1))
+            bios = _xcp_bios(vm_rec)
 
-        # create empty VM shell
-        create_data = {
-            'vmid': new_vmid,
-            'name': task.vm_name,
-            'memory': memory_mb,
-            'cores': vcpus,
-            'sockets': 1,
-            'ostype': pve_ostype,
-            'bios': bios,
-            'scsihw': 'virtio-scsi-single',
-            'boot': f'order=scsi0',
-        }
+            # create empty VM shell
+            create_data = {
+                'vmid': new_vmid,
+                'name': _pve_vm_name(task, task.vm_name, new_vmid),
+                'memory': memory_mb,
+                'cores': vcpus,
+                'sockets': 1,
+                'ostype': pve_ostype,
+                'bios': bios,
+                'scsihw': 'virtio-scsi-single',
+                'boot': f'order=scsi0',
+            }
 
-        # network
-        net_map = task.network_map or {}
-        vm_nets = vm_rec.get('VIFs', [])
-        for i, vif_ref in enumerate(vm_nets[:4]):  # max 4 NICs
-            try:
-                vif = api.VIF.get_record(vif_ref)
-                src_net = api.network.get_name_label(vif.get('network', 'OpaqueRef:NULL'))
-                bridge = net_map.get(src_net, net_map.get(str(i), 'vmbr0'))
-                create_data[f'net{i}'] = f'virtio,bridge={bridge}'
-            except:
-                if i == 0:
-                    create_data['net0'] = 'virtio,bridge=vmbr0'
+            # network: by the name of the source network, else by NIC index. A NIC whose
+            # network cannot be read keeps its place, it used to vanish past the first one
+            net_map = task.network_map or {}
+            vm_nets = vm_rec.get('VIFs') or []
+            for i, vif_ref in enumerate(vm_nets[:4]):  # max 4 NICs
+                src_net = ''
+                try:
+                    net_ref = api.VIF.get_record(vif_ref).get('network') or 'OpaqueRef:NULL'
+                    if net_ref != 'OpaqueRef:NULL':
+                        src_net = api.network.get_name_label(net_ref)
+                except Exception as e:
+                    task.log(f"NIC {i}: its XCP-ng network could not be read ({e}), mapped by index")
+                bridge = (net_map.get(src_net) if src_net else None) or net_map.get(str(i))
+                create_data[f'net{i}'] = f'virtio,bridge={bridge}' if bridge else 'virtio,bridge=vmbr0'
+        except Exception as e:
+            task.set_phase('failed', f'Reading the source VM for its new config failed: {e}'
+                           + _volumes_left(task, imported_volumes))
+            return
 
         try:
             resp = tgt_mgr._api_post(
@@ -1004,10 +1000,11 @@ def _run_xcpng_to_pve(task):
             )
             if resp.status_code not in (200, 201):
                 err_body = resp.json() if resp.headers.get('content-type', '').startswith('application/json') else {}
-                task.set_phase('failed', f"Failed to create VM: {err_body.get('errors', resp.text[:200])}")
+                task.set_phase('failed', f"Failed to create VM: {err_body.get('errors', resp.text[:200])}"
+                               + _volumes_left(task, imported_volumes))
                 return
         except Exception as e:
-            task.set_phase('failed', f'VM creation failed: {e}')
+            task.set_phase('failed', f'VM creation failed: {e}' + _volumes_left(task, imported_volumes))
             return
         if not _pve_create_done(tgt_mgr, task, resp, new_vmid, imported_volumes):
             return
@@ -1021,10 +1018,14 @@ def _run_xcpng_to_pve(task):
         if not _attach_pve_volumes(tgt_mgr, task, new_vmid, imported_volumes):
             return
 
-        # EFI disk for UEFI
+        # EFI disk for UEFI. The Microsoft keys go to a guest that had Secure Boot on and to every
+        # Windows one, as in the V2P import: its boot manager is signed by Microsoft, and without
+        # the keys OVMF PXE-looped it. XCP-ng reads a missing secureboot key as off.
         if bios == 'ovmf':
             try:
-                efi_data = {'efidisk0': f'{task.target_storage}:1,efitype=4m,pre-enrolled-keys=1'}
+                sb = str(platform.get('secureboot', '')).lower() in ('true', 'auto')
+                keys = '1' if (sb or is_win) else '0'
+                efi_data = {'efidisk0': f'{task.target_storage}:1,efitype=4m,pre-enrolled-keys={keys}'}
                 tgt_mgr._api_post(
                     f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu/{new_vmid}/config",
                     data=efi_data
@@ -1183,10 +1184,10 @@ def _run_pve_to_xcpng(task):
                 # PVE's volume-id convention is reliable: `.qcow2` suffix on
                 # the volid → qcow2 inside. Filesystem-vs-block-device path
                 # shape is irrelevant for format detection.
-                if d['path'].endswith('.qcow2'):
-                    d['format'] = 'qcow2'
-                else:
-                    d['format'] = 'raw'
+                # A dir/NFS/CIFS storage holds .vmdk images as well; read as raw
+                # they went up as VMDK container bytes and the VDI did not boot.
+                fmt = re.search(r'\.(qcow2|vmdk)$', d['path'])
+                d['format'] = fmt.group(1) if fmt else 'raw'
             else:
                 # fallback: try to figure out path from volume id
                 d['path'] = None
@@ -1202,16 +1203,18 @@ def _run_pve_to_xcpng(task):
         # === TRANSFER ===
         task.set_phase('transfer')
 
-        xapi = tgt_mgr._api()
-        if not xapi:
+        if not tgt_mgr._api():
             task.set_phase('failed', 'Cannot connect to XCP-ng XAPI')
             return
 
         try:
-            session_ref = tgt_mgr._session._session
-        except AttributeError:
+            _xcp_session_ref(task.target_cluster, tgt_mgr)
+        except Exception:
             task.set_phase('failed', 'Cannot get XAPI session ref')
             return
+        # each call and each upload takes the session the pool's manager has then, the
+        # one of the start is logged out once the manager logs in anew
+        xapi = _LiveXapi(task.target_cluster, tgt_mgr)
 
         xcp_host_url = f"https://{tgt_mgr.host}"
         ssl_verify = getattr(tgt_mgr.config, 'ssl_verification', False)
@@ -1272,6 +1275,8 @@ def _run_pve_to_xcpng(task):
 
             # SSH into PVE, stream disk -> PegaProx -> HTTP PUT to XCP-ng
             try:
+                # read per disk, before the export starts: no session of an earlier disk
+                session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
                 pve_user = node_login(src_mgr.config)
                 pve_pass = ssh_password_to(src_mgr, pve_host)
                 pve_key = getattr(src_mgr.config, 'ssh_key', '')
@@ -1298,8 +1303,9 @@ def _run_pve_to_xcpng(task):
                 # symmetry (rbd was working anyway because `qemu-img dd` doesn't
                 # call ftruncate, but `-` is the documented stdout sigil and
                 # keeps both branches consistent).
-                if disk['format'] == 'qcow2':
-                    export_cmd = f"qemu-img convert -f qcow2 -O raw '{disk['path']}' -"
+                if disk['format'] != 'raw':
+                    # qcow2 and vmdk alike: XCP-ng takes the disk's own bytes, not its container
+                    export_cmd = f"qemu-img convert -f {disk['format']} -O raw {shlex.quote(disk['path'])} -"
                 elif disk['path'].startswith('rbd:'):
                     export_cmd = f"qemu-img dd -f raw -O raw bs=4M if='{disk['path']}' of=/dev/stdout"
                 else:
@@ -1659,6 +1665,22 @@ def _pve_guest_identity(raw):
     return {k: raw.get(k) for k in ('smbios1', 'vmgenid', 'meta', 'name') if raw.get(k)}
 
 
+def _pve_vm_name(task, name, vmid):
+    """The name of the new guest as Proxmox VE takes it: a DNS name. XCP-ng and ESXi names
+    carry spaces and underscores, and the create call refused them once every disk was
+    copied. The ESXi import in v2p names its guests by the same rule."""
+    raw = str(name or '')
+    pve = re.sub(r'-{2,}', '-', re.sub(r'[^a-zA-Z0-9\-]', '-', raw)).strip('-')
+    if not pve:
+        pve = f'vm-{vmid}'
+    elif not pve[0].isalpha():
+        pve = f'vm-{pve}'
+    pve = pve[:63].rstrip('-')
+    if raw and pve != raw:
+        task.log(f"VM name '{raw}' is '{pve}' on Proxmox VE (it takes DNS names only)")
+    return pve
+
+
 def _next_pve_vmid(pve_mgr):
     """Ask the target cluster for the next free VMID.
 
@@ -1812,9 +1834,12 @@ def _scp_host(host):
     return f'[{h}]' if is_ipv6_literal(h) else h
 
 
-def _free_partial(ssh, vol_id):
+def _free_partial(ssh, vol_id, mapped=''):
     """Free the partial target volume of a failed transfer. '' when it went, else why not:
-    pvesm's error, or what the call raised (a refused lease too)."""
+    pvesm's error, or what the call raised (a refused lease too). `mapped`: the kernel map
+    of an RBD image this run made, undone first, as Ceph removes no image that is mapped."""
+    if mapped:
+        _rbd_unmap(ssh, mapped)
     try:
         _, out, err = ssh.exec_command(f"pvesm free {shlex.quote(vol_id)}", timeout=15)
         why = err.read().decode('utf-8', errors='replace').strip()[:160]
@@ -1833,12 +1858,216 @@ def _left_behind(task, vol_id, why):
             f"'pvesm free {vol_id}'")
 
 
+def _volumes_left(task, volumes):
+    """What a run that failed before its VM existed adds about the volumes it copied."""
+    vols = [v['vol_id'] for v in volumes or () if v.get('vol_id')]
+    if not vols:
+        return ''
+    logger.warning(f"[XHM:{task.id}] copied volumes left on {task.target_node}: {', '.join(vols)}")
+    return (f" - the source VM stays; the copied volumes ({', '.join(vols)}) are left on "
+            f"{task.target_storage} of {task.target_node}: remove each with 'pvesm free <volume>'")
+
+
+def _raw_alloc_cmd(storage, vmid, size_bytes):
+    """The pvesm alloc of a target volume for size_bytes of raw data, in whole KiB (a part one
+    at the end counts whole).
+
+    MK Nov 2026 - every leg writes raw bytes into it (dd, qemu-img -O raw). Without --format
+    the storage's default applies, and PVE 9 hands out qcow2 on an LVM with volume chains:
+    the copy overwrote the qcow2 header and the disk read as 'Image is not in qcow2 format'
+    (#1398). raw is valid on every storage for VM images, block storages take nothing else,
+    and the volume gets no .qcow2 name, so the attach reads it as raw as well.
+    Not v2p's _pvesm_alloc_disk: that one falls back to qcow2 on file storages, and a raw
+    copy into a qcow2 file is the same broken disk again."""
+    kb = max(1, (int(size_bytes or 0) + 1023) // 1024)
+    return f"pvesm alloc {shlex.quote(str(storage))} {vmid} '' {kb} --format raw"
+
+
+def _alloc_raw_volume(ssh, storage, vmid, size_bytes):
+    """Allocate the raw target volume on the node behind ssh: (volume, '') or ('', why not).
+    pvesm says why on stderr and exits non-zero, its stdout then holds nothing to read."""
+    _, out, err = ssh.exec_command(_raw_alloc_cmd(storage, vmid, size_bytes), timeout=30)
+    said = out.read().decode('utf-8', errors='replace').strip()
+    why = err.read().decode('utf-8', errors='replace').strip()
+    rc = out.channel.recv_exit_status()
+    vol_id = _allocated_volid(said)
+    if rc == 0 and vol_id:
+        return vol_id, ''
+    return '', (why or said or f'exit {rc}')[:300]
+
+
+def _is_block_device(ssh, path, tries=1):
+    """Whether the node has a block device at path; tries > 1 gives udev a second each."""
+    for n in range(tries):
+        if n:
+            time.sleep(1)
+        try:
+            _, out, _ = ssh.exec_command(f"test -b {shlex.quote(path)}", timeout=15)
+            if out.channel.recv_exit_status() == 0:
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _rbd_unmap(ssh, dev, task=None):
+    """Undo a kernel map of an RBD image this run made. '' when it went, else why not; with
+    a task the log says so and names the command."""
+    if not dev:
+        return ''
+    try:
+        _, out, err = ssh.exec_command(f"rbd unmap {shlex.quote(dev)}", timeout=60)
+        why = err.read().decode('utf-8', errors='replace').strip()[:160]
+        rc = out.channel.recv_exit_status()
+        why = '' if rc == 0 else (why or f'exit {rc}')
+    except Exception as e:
+        why = str(e)[:160] or type(e).__name__
+    if why and task is not None:
+        task.log(f"  {dev} stays mapped on {task.target_node} ({why}): run 'rbd unmap {dev}' there")
+    return why
+
+
+def _rbd_block_device(ssh, tgt_mgr, task, vol_id, dev_path):
+    """Where a raw copy into vol_id writes: (path, map), map being the kernel map of an RBD
+    image this run made and undoes after the copy ('' for none). Every storage but RBD
+    gets the path pvesm named.
+
+    MK Nov 2026 - for RBD pvesm path names a krbd image under /dev/rbd-pve, which is only
+    there while the image is mapped, and a librbd one as an rbd: url. dd onto the unmapped
+    krbd path made a plain file in /dev and left the image empty, qemu-img on the url tried
+    to create the image the alloc had just made. The image is mapped as the V2P import maps
+    it (_rbd_map_args, the storage's conf and keyring), and nothing goes out before the node
+    has a block device for it. A krbd map PVE made itself stays PVE's."""
+    path = str(dev_path or '').strip()
+    if not path:
+        raise RuntimeError(f'pvesm path named no path for {vol_id}')
+    if not path.startswith(('rbd:', '/dev/rbd')):
+        return path, ''
+    if path.startswith('/dev/') and _is_block_device(ssh, path):
+        return path, ''
+    from pegaprox.core import v2p
+    opts = {} if path.startswith('rbd:') else \
+        v2p._ceph_storage_opts(tgt_mgr, task.target_node, task.target_storage)
+    args = v2p._rbd_map_args(path, opts)
+    if not args:
+        raise RuntimeError(f'no Ceph pool and image in the path of {vol_id}: {path[:120]}')
+    _, out, err = ssh.exec_command('rbd ' + ' '.join(shlex.quote(a) for a in args), timeout=90)
+    said = out.read().decode('utf-8', errors='replace').strip()
+    why = err.read().decode('utf-8', errors='replace').strip()
+    rc = out.channel.recv_exit_status()
+    dev = next((ln.strip() for ln in reversed(said.splitlines()) if ln.strip().startswith('/dev/rbd')), '')
+    if rc != 0 or not dev:
+        raise RuntimeError(f"rbd map of {vol_id} failed: {(why or said or f'exit {rc}')[:200]} - the copy "
+                           f"needs the rbd tool (ceph-common) and the storage's keyring on {task.target_node}")
+    if not _is_block_device(ssh, dev, tries=5):
+        _rbd_unmap(ssh, dev)
+        raise RuntimeError(f'{vol_id} was mapped as {dev}, but the node has no block device there')
+    task.log(f"  Mapped {vol_id} as {dev} for the copy")
+    return dev, dev
+
+
+def _allocated_volid(output):
+    """The volume a pvesm alloc answer names, '' when it names none. LVM puts its warnings
+    in front of that line, and an error line is no volume."""
+    lines = [ln.strip() for ln in str(output or '').splitlines() if ln.strip()]
+    for line in lines:
+        m = re.search(r"successfully created '([^']+)'", line)
+        if m:
+            return m.group(1)
+    for line in reversed(lines):
+        if not line.startswith('WARNING'):
+            return line if re.fullmatch(r"[\w.-]+:\S+", line) else ''
+    return ''
+
+
 def _ssh_cleanup(ssh, path):
     """Remove temp file via SSH, ignore errors."""
     try:
         ssh.exec_command(f"rm -f '{path}'", timeout=10)
     except:
         pass
+
+
+def _xcp_pool(cluster_id, mgr):
+    """The manager of the pool as it is now: a pool edited in the settings runs under a new one,
+    and the old one hands out no session any more."""
+    live = cluster_managers.get(cluster_id)
+    return live if live is not None and callable(getattr(live, '_api', None)) else mgr
+
+
+def _xcp_session_ref(cluster_id, mgr):
+    """The session ref the raw VDI urls carry, read when the request goes out. _api() logs in
+    again first where the manager has to."""
+    pool = _xcp_pool(cluster_id, mgr)
+    ref = getattr(getattr(pool, '_session', None), '_session', None) if pool._api() else None
+    if not ref:
+        raise ConnectionError(f'XCP-ng pool {cluster_id} has no XAPI session')
+    return ref
+
+
+def _xapi_unset(value, where):
+    """Where a call's argument holds None, '' when nowhere. XAPI has no null: XenAPI sends
+    None as nil, and the pool answers INTERNAL_ERROR "Expected string, got 'N'"."""
+    if value is None:
+        return where
+    if isinstance(value, dict):
+        parts = ((f"{where}, field '{k}'", v) for k, v in value.items())
+    elif isinstance(value, (list, tuple)):
+        parts = ((f'{where}, item {i}', v) for i, v in enumerate(value))
+    else:
+        return ''
+    for at, v in parts:
+        hit = _xapi_unset(v, at)
+        if hit:
+            return hit
+    return ''
+
+
+class _LiveXapi:
+    """The XAPI of a pool for a run that takes hours: every call asks the pool's manager for
+    the session it has at that moment.
+
+    MK Nov 2026 - the runs kept the proxy _api() gave them at the start. While a disk copies
+    the manager logs in anew (a keepalive that timed out on the busy link, the pool edited in
+    the settings) and logs the old session out. XenAPI then sends each call of the old proxy
+    with session None, and the first call after the copy failed with INTERNAL_ERROR
+    "Expected string, got 'N'", the disks copied and no VM made (#1398). A None among the
+    arguments gets the same answer from the pool, so it stops here and names the field."""
+
+    def __init__(self, cluster_id, mgr, path=''):
+        self._cluster_id = cluster_id
+        self._mgr = mgr
+        self._path = path
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return _LiveXapi(self._cluster_id, self._mgr, f'{self._path}.{name}' if self._path else name)
+
+    def __call__(self, *args):
+        for n, arg in enumerate(args, 1):
+            hit = _xapi_unset(arg, f'argument {n}')
+            if hit:
+                raise ValueError(f'XAPI {self._path}: {hit} has no value (None), the pool takes none')
+        call = _xcp_pool(self._cluster_id, self._mgr)._api()
+        if not call:
+            raise ConnectionError(f'XCP-ng pool {self._cluster_id} is not connected')
+        for part in self._path.split('.'):
+            call = getattr(call, part)
+        return call(*args)
+
+    def __repr__(self):
+        return f'<XAPI of {self._cluster_id}: {self._path or "-"}>'
+
+
+def _xcp_bios(vm_rec):
+    """ovmf for a VM that boots UEFI on XCP-ng, seabios otherwise. XCP-ng 8 keeps the
+    firmware in HVM_boot_params (firmware=uefi) under the policy 'BIOS order', so the
+    policy alone named every UEFI guest BIOS."""
+    params = vm_rec.get('HVM_boot_params')
+    firmware = str(params.get('firmware') or '') if isinstance(params, dict) else ''
+    policy = str(vm_rec.get('HVM_boot_policy') or '')
+    return 'ovmf' if firmware.lower() == 'uefi' or 'uefi' in policy.lower() else 'seabios'
 
 
 def _xcp_drop_template_disks(api, vm_ref):
@@ -2129,7 +2358,7 @@ def _run_esxi_to_pve(task):
 
         for idx, disk in enumerate(disks):
             if task.cancel_event.is_set():
-                task.set_phase('failed', 'Cancelled')
+                task.set_phase('failed', 'Cancelled' + _volumes_left(task, imported_volumes))
                 return
 
             vmdk = disk.get('vmdk_file', '')
@@ -2145,7 +2374,7 @@ def _run_esxi_to_pve(task):
             # parse datastore from VMDK path: [datastore1] vm/vm.vmdk
             ds_match = re.match(r'\[(.+?)\]\s*(.+)', vmdk)
             if not ds_match:
-                task.set_phase('failed', f'Cannot parse VMDK path: {vmdk}')
+                task.set_phase('failed', f'Cannot parse VMDK path: {vmdk}' + _volumes_left(task, imported_volumes))
                 return
             datastore_name = ds_match.group(1)
             vmdk_rel_path = ds_match.group(2)
@@ -2160,7 +2389,8 @@ def _run_esxi_to_pve(task):
             from pegaprox.utils.sanitization import validate_esxi_path_component
             _pcs = [datastore_name] + [c for c in vmdk_rel_path.split('/') if c]
             if not all(validate_esxi_path_component(c) for c in _pcs):
-                task.set_phase('failed', f'Unsafe ESXi path component in VMDK path: {vmdk!r}')
+                task.set_phase('failed', f'Unsafe ESXi path component in VMDK path: {vmdk!r}'
+                               + _volumes_left(task, imported_volumes))
                 return
 
             # find flat vmdk (actual data file)
@@ -2168,7 +2398,7 @@ def _run_esxi_to_pve(task):
             if flat_path.endswith('.vmdk') and '-flat.vmdk' not in flat_path:
                 flat_path = flat_path.replace('.vmdk', '-flat.vmdk')
 
-            ssh_pve, mount_dir, tmp_path, vol_id = None, '', '', ''
+            ssh_pve, mount_dir, tmp_path, vol_id, rbd_dev = None, '', '', '', ''
             try:
                 ssh_pve = _connect_ssh(pve_host, pve_user, pve_pass,
                                        key_path=pve_key, port=pve_port,
@@ -2276,53 +2506,36 @@ def _run_esxi_to_pve(task):
                     scp_exit = scp_out.channel.recv_exit_status()
                     if scp_exit != 0:
                         err_msg = scp_err.read().decode()[:200]
-                        task.set_phase('failed', f'SCP failed: {err_msg}')
+                        task.set_phase('failed', f'SCP failed: {err_msg}' + _volumes_left(task, imported_volumes))
                         ssh_pve.close()
                         return
 
                     # allocate volume and convert
-                    size_kb = max(1, cap // 1024)
-                    alloc_cmd = f"pvesm alloc {shlex.quote(task.target_storage)} {new_vmid} '' {size_kb}"
-                    _, a_out, a_err = ssh_pve.exec_command(alloc_cmd, timeout=30)
-                    a_out.channel.recv_exit_status()
-                    alloc_output = a_out.read().decode().strip()
-                    vol_id = ''
-                    for line in alloc_output.splitlines():
-                        m = re.search(r"successfully created '([^']+)'", line)
-                        if m:
-                            vol_id = m.group(1)
-                            break
+                    vol_id, why = _alloc_raw_volume(ssh_pve, task.target_storage, new_vmid, cap)
                     if not vol_id:
-                        for line in reversed(alloc_output.splitlines()):
-                            line = line.strip()
-                            if line and not line.startswith('WARNING'):
-                                vol_id = line
-                                break
-
-                    if not vol_id:
-                        task.set_phase('failed', f'pvesm alloc failed: {alloc_output[:200]}')
-                        ssh_pve.close()
-                        return
+                        # the handler below removes the scp copy and closes the client
+                        raise RuntimeError(f'pvesm alloc failed: {why}')
 
                     # get device path
-                    _, p_out, _ = ssh_pve.exec_command(f"pvesm path {vol_id}", timeout=10)
+                    _, p_out, _ = ssh_pve.exec_command(f"pvesm path {shlex.quote(vol_id)}", timeout=10)
                     p_out.channel.recv_exit_status()
-                    dev_path = p_out.read().decode().strip()
+                    dev_path, rbd_dev = _rbd_block_device(ssh_pve, tgt_mgr, task, vol_id,
+                                                          p_out.read().decode().strip())
 
                     # qemu-img convert -> raw directly to storage. The file is the -flat
                     # extent, raw data: read as raw. NS Oct 2026 (#1106) - with -f vmdk a
                     # descriptor dropped on the datastore under that name was parsed as
                     # root here and its extent paths followed
-                    conv_cmd = f"qemu-img convert -f raw -O raw '{tmp_path}' '{dev_path}'"
+                    conv_cmd = f"qemu-img convert -f raw -O raw {_q_local(tmp_path)} {_q_local(dev_path)}"
                     task.log(f"  Converting VMDK to raw...")
                     _, conv_out, conv_err = ssh_pve.exec_command(conv_cmd, timeout=7200)
                     conv_exit = conv_out.channel.recv_exit_status()
                     if conv_exit != 0:
                         err_msg = conv_err.read().decode()[:200]
                         ssh_pve.exec_command(f"rm -f {tmp_path}", timeout=10)
-                        left = _free_partial(ssh_pve, vol_id)
+                        left = _free_partial(ssh_pve, vol_id, rbd_dev)
                         task.set_phase('failed', f'qemu-img convert failed: {err_msg}'
-                                       + _left_behind(task, vol_id, left))
+                                       + _left_behind(task, vol_id, left) + _volumes_left(task, imported_volumes))
                         ssh_pve.close()
                         return
 
@@ -2330,33 +2543,23 @@ def _run_esxi_to_pve(task):
                     ssh_pve.exec_command(f"rm -f {tmp_path}", timeout=10)
                     task.log(f"  Imported as {vol_id}")
                     imported_volumes.append({'vol_id': vol_id, 'bootable': idx == 0, 'index': idx})
+                    _rbd_unmap(ssh_pve, rbd_dev, task)
+                    rbd_dev = ''
                     ssh_pve.close()
                     continue
 
                 # SSHFS worked - convert directly from mount
                 sshfs_vmdk = f"{mount_dir}/{flat_path}"
-                size_kb = max(1, cap // 1024)
 
-                alloc_cmd = f"pvesm alloc {shlex.quote(task.target_storage)} {new_vmid} '' {size_kb}"
-                _, a_out, a_err = ssh_pve.exec_command(alloc_cmd, timeout=30)
-                a_out.channel.recv_exit_status()
-                alloc_output = a_out.read().decode().strip()
-                vol_id = ''
-                for line in alloc_output.splitlines():
-                    m = re.search(r"successfully created '([^']+)'", line)
-                    if m:
-                        vol_id = m.group(1)
-                        break
+                vol_id, why = _alloc_raw_volume(ssh_pve, task.target_storage, new_vmid, cap)
                 if not vol_id:
-                    for line in reversed(alloc_output.splitlines()):
-                        line = line.strip()
-                        if line and not line.startswith('WARNING'):
-                            vol_id = line
-                            break
+                    # an error line is no volume to convert into; the handler below unmounts
+                    raise RuntimeError(f'pvesm alloc failed: {why}')
 
-                _, p_out, _ = ssh_pve.exec_command(f"pvesm path {vol_id}", timeout=10)
+                _, p_out, _ = ssh_pve.exec_command(f"pvesm path {shlex.quote(vol_id)}", timeout=10)
                 p_out.channel.recv_exit_status()
-                dev_path = p_out.read().decode().strip()
+                dev_path, rbd_dev = _rbd_block_device(ssh_pve, tgt_mgr, task, vol_id,
+                                                      p_out.read().decode().strip())
 
                 # convert from SSHFS mount directly to storage volume
                 # NS Jul 2026 (CodeAnt RCE) — shlex.quote both paths (defense-in-depth on top of
@@ -2373,14 +2576,16 @@ def _run_esxi_to_pve(task):
 
                 if conv_exit != 0:
                     err_msg = conv_err.read().decode()[:200]
-                    left = _free_partial(ssh_pve, vol_id) if vol_id else ''
+                    left = _free_partial(ssh_pve, vol_id, rbd_dev) if vol_id else ''
                     task.set_phase('failed', f'qemu-img convert failed: {err_msg}'
-                                   + _left_behind(task, vol_id, left))
+                                   + _left_behind(task, vol_id, left) + _volumes_left(task, imported_volumes))
                     ssh_pve.close()
                     return
 
                 task.log(f"  Imported as {vol_id}")
                 imported_volumes.append({'vol_id': vol_id, 'bootable': idx == 0, 'index': idx})
+                _rbd_unmap(ssh_pve, rbd_dev, task)
+                rbd_dev = ''
                 ssh_pve.close()
                 task.update_progress(disk_key, cap, cap)
 
@@ -2391,7 +2596,7 @@ def _run_esxi_to_pve(task):
                 left = ''
                 if ssh_pve is not None:
                     if vol_id and all(v['vol_id'] != vol_id for v in imported_volumes):
-                        left = _left_behind(task, vol_id, _free_partial(ssh_pve, vol_id))
+                        left = _left_behind(task, vol_id, _free_partial(ssh_pve, vol_id, rbd_dev))
                     if mount_dir or tmp_path:
                         undo = []
                         if tmp_path:
@@ -2413,7 +2618,7 @@ def _run_esxi_to_pve(task):
                                      f"{pve_host}: run 'fusermount -u {mount_dir}' there")
                     try: ssh_pve.close()
                     except Exception: pass
-                task.set_phase('failed', f'Transfer error: {e}{left}')
+                task.set_phase('failed', f'Transfer error: {e}{left}' + _volumes_left(task, imported_volumes))
                 return
 
         if not imported_volumes:
@@ -2427,7 +2632,7 @@ def _run_esxi_to_pve(task):
 
         create_data = {
             'vmid': new_vmid,
-            'name': task.vm_name,
+            'name': _pve_vm_name(task, task.vm_name or data.get('name'), new_vmid),
             'memory': memory_mb,
             'cores': cpu_count,
             'sockets': 1,
@@ -2445,10 +2650,11 @@ def _run_esxi_to_pve(task):
             )
             if resp.status_code not in (200, 201):
                 err_body = resp.json() if 'json' in resp.headers.get('content-type', '') else {}
-                task.set_phase('failed', f"VM creation failed: {err_body.get('errors', resp.text[:200])}")
+                task.set_phase('failed', f"VM creation failed: {err_body.get('errors', resp.text[:200])}"
+                               + _volumes_left(task, imported_volumes))
                 return
         except Exception as e:
-            task.set_phase('failed', f'VM creation failed: {e}')
+            task.set_phase('failed', f'VM creation failed: {e}' + _volumes_left(task, imported_volumes))
             return
         if not _pve_create_done(tgt_mgr, task, resp, new_vmid, imported_volumes):
             return
@@ -2513,16 +2719,19 @@ def _run_esxi_to_xcpng(task):
             return
 
         # XCP-ng XAPI connection
-        xapi = tgt_mgr._api()
-        if not xapi:
+        if not tgt_mgr._api():
             task.set_phase('failed', 'Cannot connect to XCP-ng XAPI')
             return
 
         try:
-            session_ref = tgt_mgr._session._session
-        except AttributeError:
+            _xcp_session_ref(task.target_cluster, tgt_mgr)
+        except Exception:
             task.set_phase('failed', 'Cannot get XAPI session ref')
             return
+        # as in the leg from Proxmox: never the session the run started with
+        xapi = _LiveXapi(task.target_cluster, tgt_mgr)
+        # XAPI takes no None for the name of the clone below
+        task.vm_name = task.vm_name or data.get('name') or f'esxi-{task.source_vmid}'
 
         xcp_host_url = f"https://{tgt_mgr.host}"
         ssl_verify = getattr(tgt_mgr.config, 'ssl_verification', False)
@@ -2650,6 +2859,7 @@ def _run_esxi_to_xcpng(task):
                     return
 
                 # stream raw to XCP-ng import_raw_vdi
+                session_ref = _xcp_session_ref(task.target_cluster, tgt_mgr)
                 import_url = (f"{xcp_host_url}/import_raw_vdi?"
                               f"session_id={session_ref}&vdi={new_vdi_uuid}&format=raw")
 

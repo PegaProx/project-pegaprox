@@ -370,11 +370,17 @@ EXITS = {
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_ping_host', 'socket'): (1, 'read'),
     ('pegaprox/utils/ssh.py', '_ssh_exec._make_sock', 'socket'): (1, 'guard'),
     ('pegaprox/core/xhm.py', '_connect_ssh', 'ssh-paramiko'): (3, 'guard'),
-    ('pegaprox/core/xhm.py', '_run_xcpng_to_pve', 'ssh-exec'): (3, 'client'),
+    ('pegaprox/core/xhm.py', '_run_xcpng_to_pve', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/xhm.py', '_run_pve_to_xcpng', 'ssh-exec'): (2, 'client'),
-    ('pegaprox/core/xhm.py', '_run_esxi_to_pve', 'ssh-exec'): (15, 'client'),
+    ('pegaprox/core/xhm.py', '_run_esxi_to_pve', 'ssh-exec'): (13, 'client'),
     ('pegaprox/core/xhm.py', '_ssh_cleanup', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xhm.py', '_free_partial', 'ssh-exec'): (1, 'client'),
+    # the pvesm alloc of both legs onto Proxmox, and the kernel map of an RBD target image,
+    # on the client of _connect_ssh the leg hands them
+    ('pegaprox/core/xhm.py', '_alloc_raw_volume', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/xhm.py', '_is_block_device', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/xhm.py', '_rbd_block_device', 'ssh-exec'): (1, 'client'),
+    ('pegaprox/core/xhm.py', '_rbd_unmap', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/xhm.py', '_run_esxi_to_xcpng', 'subprocess'): (2, 'local'),
     ('pegaprox/core/incremental_repl.py', '_relay_pipe', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/incremental_repl.py', '_relay_pipe._slurp', 'ssh-exec'): (1, 'client'),
@@ -534,13 +540,15 @@ def test_the_inventory_counts_what_the_report_says():
     # less the console servers on port+1 and port+2 (their subprocess calls, the listening
     # socket and three copies of the VNC relay, now one relay and the terminal on the main
     # port), and the file PUT, GET and key read of the Windows preparation in a running guest,
-    # less the three execs of the multipath routes, which go through NodeShell now:
-    # 250 calls out of this process, 153 (function, kind) pairs in 139 functions; 46 of them
-    # guarded at the exit and 84 execs on a client from a guarded factory. No route relies on
+    # less the three execs of the multipath routes, which go through NodeShell now, and the
+    # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
+    # of an RBD target image in three more:
+    # 251 calls out of this process, 157 (function, kind) pairs in 143 functions; 46 of them
+    # guarded at the exit and 85 execs on a client from a guarded factory. No route relies on
     # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 250 and len(EXITS) == 153
-    assert len({(f, q) for f, q, _k in EXITS}) == 139
-    assert by['guard'] == 46 and by['client'] == 84
+    assert sum(n for n, _v in EXITS.values()) == 251 and len(EXITS) == 157
+    assert len({(f, q) for f, q, _k in EXITS}) == 143
+    assert by['guard'] == 46 and by['client'] == 85
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
