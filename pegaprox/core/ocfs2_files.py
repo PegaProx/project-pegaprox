@@ -46,6 +46,8 @@ MANIFEST_FORMAT = 1
 CLUSTER_CONF = '/etc/ocfs2/cluster.conf'
 O2CB_DEFAULTS = '/etc/default/o2cb'
 CONF_DIR = '/etc/pegaprox/ocfs2'
+# the installer's copy of /etc/fstab from before the first PegaProx entry
+FSTAB_ORIG = '/etc/fstab.pegaprox-orig'
 DOMAIN_CONF = CONF_DIR + '/domain.conf'
 BUNDLE_CONF = CONF_DIR + '/bundle.conf'
 MOUNT_BASE = '/mnt/pve'
@@ -541,11 +543,14 @@ def mode_of(path):
     return None
 
 
-def manifest(files=None, removals=(), fstab_set=None, fstab_remove=(), check=False, releases=()):
+def manifest(files=None, removals=(), fstab_set=None, fstab_remove=(), check=False, releases=(), fstab_orig=False):
     """The stdin of the installer. files {path: str|bytes} to write (the mode is the one the
     installer's list gives the path), removals [path], fstab_set {storeid: fstab_line()},
     fstab_remove [storeid]; check=True only compares. releases [path] are removals that
     leave a file PegaProx did not write in place ("foreign") instead of failing on it.
+    fstab_orig=True adds a last record for FSTAB_ORIG: with no PegaProx entry left in
+    /etc/fstab, the copy goes where it matches the file (a teardown sends it, for a copy an
+    older run left behind).
     Returns (text, keys): keys are what each answer line names, in order, for
     parse_install()."""
     records, keys = [], []
@@ -576,6 +581,9 @@ def manifest(files=None, removals=(), fstab_set=None, fstab_remove=(), check=Fal
     for sid in fstab_remove or ():
         records.append(f'fstab-remove {check_storeid(sid)}')
         keys.append(f'fstab {sid}')
+    if fstab_orig:
+        records.append('fstab-orig')
+        keys.append('fstab-orig')
     if len(set(keys)) != len(keys):
         _err('the manifest would name one file or fstab entry twice', 'files')
     if not records:
@@ -592,7 +600,12 @@ def manifest(files=None, removals=(), fstab_set=None, fstab_remove=(), check=Fal
 _ANSWER = re.compile(r'^(written|unchanged|same|differs|missing|restored|removed|absent|present|foreign) '
                      r'(/[A-Za-z0-9@._/-]{1,200}?)( original-kept)?$')
 _ANSWER_FSTAB = re.compile(r'^(set|unchanged|same|differs|missing|removed|absent|present) fstab '
-                           r'([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])$')
+                           r'([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])( original-(kept|dropped|differs))?$')
+# what an fstab line may say of FSTAB_ORIG: a fresh copy with the first entry, and once no
+# entry is left, whether the copy went or stays because the file differs from it now
+_FSTAB_ORIG = {'set': ('kept',), 'removed': ('dropped', 'differs'), 'absent': ('dropped', 'differs')}
+# the fstab-orig record: no word when there is no copy or a PegaProx entry still uses it
+_ANSWER_ORIG = re.compile(r'^checked fstab-orig( original-(dropped|differs))?$')
 _PROBLEM = re.compile(r'^(refused|failed) ([\x20-\x7e]{1,600})$')
 CHANGES = ('written', 'restored', 'removed', 'set')
 
@@ -604,7 +617,11 @@ def _install_unreadable(error):
 def parse_install(rc, out, err='', keys=None):
     """The answer of the installer: {'ok', 'status' ('ok' | 'refused' | 'failed' | None),
     'changed' (files written, restored, removed, fstab entries set; or differences found in
-    check mode), 'error' (str|None), 'entries' [{'key', 'result', 'original_kept'}]}.
+    check mode), 'error' (str|None), 'entries' [{'key', 'result', 'original_kept',
+    'fstab_orig'}]}. fstab_orig is None but on an fstab line that names FSTAB_ORIG: 'kept'
+    (a fresh copy with the first entry, original_kept too), 'dropped' (no entry left and
+    the copy matched the file, so it went) or 'differs' (no entry left, the copy stays).
+    The fstab-orig record answers with the key 'fstab-orig' and the result 'checked'.
 
     ok only for an exit 0 with the whole frame, status ok, nothing refused or failed, and,
     with `keys` from manifest(), exactly one answer line for each record in their order.
@@ -630,11 +647,20 @@ def parse_install(rc, out, err='', keys=None):
     for line in body[:-1]:
         a = _ANSWER.match(line)
         f = _ANSWER_FSTAB.match(line) if not a else None
-        p = _PROBLEM.match(line) if not (a or f) else None
+        o = _ANSWER_ORIG.match(line) if not (a or f) else None
+        p = _PROBLEM.match(line) if not (a or f or o) else None
         if a:
-            entries.append({'key': a.group(2), 'result': a.group(1), 'original_kept': bool(a.group(3))})
+            entries.append({'key': a.group(2), 'result': a.group(1), 'original_kept': bool(a.group(3)),
+                            'fstab_orig': None})
         elif f:
-            entries.append({'key': f'fstab {f.group(2)}', 'result': f.group(1), 'original_kept': False})
+            orig = f.group(4)
+            if orig and orig not in _FSTAB_ORIG.get(f.group(1), ()):
+                return _install_unreadable('a line of the installer\'s answer is none it prints')
+            entries.append({'key': f'fstab {f.group(2)}', 'result': f.group(1), 'original_kept': orig == 'kept',
+                            'fstab_orig': orig})
+        elif o:
+            entries.append({'key': 'fstab-orig', 'result': 'checked', 'original_kept': False,
+                            'fstab_orig': o.group(2)})
         elif p and problem is None:
             problem = f'{p.group(1)}: {p.group(2)}'
         else:

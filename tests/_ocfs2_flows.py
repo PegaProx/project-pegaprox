@@ -1,7 +1,9 @@
 """A made-up cluster of three nodes that the OCFS2 jobs can change, end to end and without a network.
 
-Nodes keep what the node installer wrote, their units, whether o2cb runs, what is mounted;
-the LUNs (those of _ocfs2_node) keep what was formatted on them. FakeShell answers the
+Nodes keep what the node installer wrote, their units, whether o2cb runs, what is mounted,
+the unit states units-keep noted and the installer's copy of /etc/fstab (fstab_orig, the
+admin's own lines of the file at the first PegaProx entry; fstab_lines are those lines
+now); the LUNs (those of _ocfs2_node) keep what was formatted on them. FakeShell answers the
 probe from that state in the formats of _ocfs2_node, runs the installer manifest and every
 step document the way the shipped scripts answer them, and writes down each call. A test
 fails a step on a node with fail[(node, key)] = 'why' (every call) or ['why'] (the first call
@@ -77,6 +79,9 @@ class Node:
         self.section_rc = {}           # probe section -> exit code it ends with
         self.kernel = dict(KERNEL_OWN)  # panic_on_oops and panic as the kernel runs them
         self.kept = None               # what the sysctl action kept of them
+        self.units_kept = None         # {'o2cb': unit file state, 'ocfs2': masked|unmasked} of units-keep
+        self.fstab_lines = ['/dev/pve/root / ext4 errors=remount-ro 0 1']
+        self.fstab_orig = None
 
     # --- what the node runs -----------------------------------------------------------------
 
@@ -204,7 +209,7 @@ class Node:
         assert lines[-1] == f'end {len(lines) - 3}'
         out, changed = ['~~pp-ocfs2-install 1'], 0
         for rec in lines[2:-1]:
-            kind, rest = rec.split(' ', 1)
+            kind, _, rest = rec.partition(' ')
             if kind == 'file':
                 path, mode, digest, b64 = rest.split(' ')
                 assert F.mode_of(path) == int(mode, 8), path
@@ -243,15 +248,30 @@ class Node:
                 if self.fstab.get(sid) == line:
                     out.append(f'unchanged fstab {sid}')
                 else:
+                    first = not self.fstab
+                    if first:
+                        self.fstab_orig = list(self.fstab_lines)
                     self.fstab[sid] = line
-                    out.append(f'set fstab {sid}')
+                    out.append(f"set fstab {sid}{' original-kept' if first else ''}")
                     changed += 1
             elif kind == 'fstab-remove':
-                if self.fstab.pop(rest, None) is None:
-                    out.append(f'absent fstab {rest}')
-                else:
-                    out.append(f'removed fstab {rest}')
-                    changed += 1
+                result = 'absent' if self.fstab.pop(rest, None) is None else 'removed'
+                orig = ''
+                if not self.fstab and self.fstab_orig is not None:
+                    if self.fstab_orig == self.fstab_lines:
+                        self.fstab_orig, orig = None, ' original-dropped'
+                    else:
+                        orig = ' original-differs'
+                out.append(f'{result} fstab {rest}{orig}')
+                changed += result == 'removed'
+            elif kind == 'fstab-orig':
+                orig = ''
+                if not self.fstab and self.fstab_orig is not None:
+                    if self.fstab_orig == self.fstab_lines:
+                        self.fstab_orig, orig = None, ' original-dropped'
+                    else:
+                        orig = ' original-differs'
+                out.append(f'checked fstab-orig{orig}')
             else:
                 raise AssertionError(rec)
         out.append(f'~~end pp-ocfs2-install ok {changed}')
@@ -457,12 +477,13 @@ class FakeShell:
         out = []
         for k, a in enumerate(acts):
             self.c.calls.append((self.node, f'units:{a}', None))
+            self.said = 'ok'
             why = self._failed(f'units:{a}') or self._act(a)
             if why:
                 out.append(f'fail {a} {why}')
                 out += [f'skipped {b}' for b in acts[k + 1:]]
                 return self._frame('units', out, 'failed')
-            out.append(f'done {a} ok')
+            out.append(f'done {a} {self.said}')
         return self._frame('units', out)
 
     def _act(self, a):
@@ -480,6 +501,33 @@ class FakeShell:
         if a == 'sysctl-restore':
             if n.kept is not None:
                 n.kernel, n.kept = n.kept, None
+            return None
+        if a == 'units-keep':
+            k = n.units_kept
+            if k is None:
+                # a node without ocfs2-tools has no o2cb to note
+                gone = 'ocfs2-tools' in self.c.missing.get(self.node, ())
+                k = n.units_kept = {'o2cb': 'not-installed' if gone else n.units['o2cb.service'][0],
+                                    'ocfs2': 'masked' if n.units['ocfs2.service'][0] == 'masked' else 'unmasked'}
+                self.said = f"o2cb.service {k['o2cb']}, ocfs2.service {k['ocfs2']}"
+            else:
+                self.said = f"kept before: o2cb.service {k['o2cb']}, ocfs2.service {k['ocfs2']}"
+            return None
+        if a == 'units-restore':
+            k = n.units_kept
+            st = n.units['ocfs2.service']
+            if k and k['ocfs2'] == 'masked':
+                st[0] = 'masked'
+            elif st[0] == 'masked':
+                st[0] = 'disabled'
+            o2cb = n.units['o2cb.service']
+            if k and k['o2cb'] == 'enabled':
+                o2cb[0] = 'enabled'
+            elif k and o2cb[0] == 'enabled':
+                # never a stop: a running o2cb keeps running
+                o2cb[0] = 'disabled'
+            n.units_kept = None
+            self.said = f"o2cb.service {k['o2cb']}, ocfs2.service {k['ocfs2']}" if k else 'nothing kept'
             return None
         if a == 'o2cb-stop':
             if n.mounts:
@@ -623,6 +671,9 @@ class FakeShell:
         if action == 'install':
             for p in pkgs:
                 n.packages[p] = PKG_VERSION
+            if 'ocfs2-tools' in pkgs:
+                # the package's own postinst enables o2cb
+                n.units['o2cb.service'][0] = 'enabled'
             self.c.missing.pop(self.node, None)
             return self._frame('apt', [f'installed {p} {PKG_VERSION}' for p in pkgs])
         if action == 'hold':

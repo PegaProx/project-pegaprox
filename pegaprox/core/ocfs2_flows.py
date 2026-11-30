@@ -23,7 +23,12 @@ Every change goes the same way:
 
 The node files come from core/ocfs2_files.py and reach the nodes through the shipped
 installer; the steps on the nodes are core/ocfs2_steps.py. Nothing parsed from a node or
-read from a request is ever put into a command line. The PVE storage is created last and
+read from a request is ever put into a command line. What a node had before PegaProx
+touched it is kept on the node and put back by a teardown: its own copies of the files
+PegaProx writes, the panic settings, and whether o2cb.service was enabled and
+ocfs2.service masked; the packages stay. The PegaProx lines of /etc/fstab go with their
+datastores, and the copy of the file taken with the first of them goes where the file
+matches it again. The PVE storage is created last and
 removed first, through the PVE API like the storage routes; the firewall IPSet and rule
 for o2net through the PVE API as well, whether the firewall is on or not.
 
@@ -496,12 +501,19 @@ def _plan_domain_create(p, reaches):
     nodes, hb, arrays = p.params['nodes'], p.params['hb'], p.params['arrays']
     try:
         here = ocfs2_state.list_domains(p.cid)
+        # a create holds the claim of the cluster, a teardown that of its domain: one whose
+        # row is gone already still sets the unit states back on the nodes
+        busy = [j for j in ocfs2_state.running_jobs(p.cid) if j['claim'] != ocfs2_jobs.claim_of(p.cid)]
     except Exception as e:
         raise PlanError(f'The OCFS2 domains could not be read: {type(e).__name__}', 500)
     if here:
         p.add(_item('domain_exists', 'refusal',
                     f"This cluster has the OCFS2 domain {here[0]['display_name'] or here[0]['name']} already; "
                     f"this version manages one domain per cluster."))
+    if busy:
+        p.add(_item('job_running', 'refusal',
+                    f"The job {busy[0]['kind']} is still running on this cluster and may still change its nodes; "
+                    f"prepare the domain once it has ended."))
     if not HB_MIN <= len(hb) <= HB_MAX:
         p.add(_item('hb_count', 'refusal', f'A domain gets {HB_MIN} to {HB_MAX} heartbeat LUNs, {len(hb)} chosen.'))
     if not ocfs2_eval.MIN_NODES <= len(nodes) <= ocfs2_eval.MAX_NODES:
@@ -576,6 +588,8 @@ def _plan_domain_create(p, reaches):
     p.basis.update(evidence={w: evidence[w]['fingerprint'] for w in hb}, ips=ips,
                    domains=sorted(ocfs2_state.managed_names()))
     p.type_text = [w[-TYPE_LAST:] for w in hb]
+    p.step('unit-states', f'Note on every node whether o2cb.service is enabled and ocfs2.service masked '
+                          f'({ocfs2_steps.UNITS_KEPT}, the first time only), so a teardown sets them back')
     p.step('firewall', f'Add the IPSet {ocfs2_eval.ipset_name(name)} with the o2net addresses and a cluster rule '
                        f'for TCP {ocfs2_eval.O2NET_PORT} from it (also while the firewall is off)')
     if need:
@@ -747,7 +761,8 @@ def _plan_datastore_create(p, reaches):
     p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
     p.step('mkfs', f'Format {wwid} as {sid}: -b 4K -C 1M -T vmstore -J block64 -N {slots} for the domain {d["name"]}')
     p.step('superblock', 'Read the new filesystem back on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
+                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node')
     p.step('probe', 'O_DIRECT and io_uring probe on every node')
     p.step('storage', f'Create the Proxmox VE directory storage {sid} ({mode} snapshots)')
@@ -787,7 +802,8 @@ def _plan_datastore_import(p, reaches):
     p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']},
                    superblocks={n: _sb_print(r) for n, r in sorted(sbs.items())}, live=live)
     p.step('superblock', f'Read the OCFS2 on {wwid} again on every node')
-    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('files', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node '
+                    f'(the first PegaProx entry keeps /etc/fstab as {ocfs2_files.FSTAB_ORIG})')
     p.step('mount', f'Enable and start pegaprox-ocfs2@{sid} on every node (a mounted node stays mounted)')
     p.step('probe', 'O_DIRECT probe on every node')
     p.step('storage', f'Take over the storage {sid}' if adopted is not None
@@ -955,7 +971,8 @@ def _plan_datastore_delete(p, reaches):
     p.step('disable', f'Disable the storage {sid} in Proxmox VE')
     p.step('unmount', f"Disable pegaprox-ocfs2@{sid} and unmount it on {', '.join(mounted) or 'no node'} "
                       f"(a busy mount stops the job, nothing is killed)")
-    p.step('files', f'Remove {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node')
+    p.step('files', f'Remove {ocfs2_files.datastore_conf_path(sid)} and the fstab entry on every node; with the '
+                    f'last PegaProx entry gone, {ocfs2_files.FSTAB_ORIG} goes where it still matches /etc/fstab')
     p.step('storage', f'Delete the storage {sid}')
     p.step('database', 'Forget the datastore')
 
@@ -1190,10 +1207,13 @@ def _plan_domain_delete(p, reaches):
                 f"The heartbeat LUNs {', '.join(lun['wwid'] for lun in d['hb_luns'])} keep their filesystem."))
     p.step('timers', 'Stop and disable the retry timer, disable the gate and SAN units')
     p.step('o2cb', 'Stop o2cb with its drop-in taken aside, on every node')
-    p.step('files', 'Remove what PegaProx wrote (originals it kept come back), unmask ocfs2.service')
+    p.step('files', f'Remove what PegaProx wrote (originals it kept come back), unmask ocfs2.service; '
+                    f'{ocfs2_files.FSTAB_ORIG} goes where it still matches /etc/fstab')
     p.step('hold', 'Release the apt hold')
     p.step('firewall', f"Delete the firewall rule and the IPSet {ocfs2_eval.ipset_name(d['name'])}")
     p.step('database', 'Forget the domain')
+    p.step('unit-states', 'Enable o2cb.service again and mask ocfs2.service again where they were before the '
+                          'domain, without starting or stopping either')
 
 
 # ---------------------------------------------------------------------------
@@ -1637,6 +1657,19 @@ def run_domain_create(run, plan):
     what = f'OCFS2 domain {name} ({p["name"] or "no display name"}) on {", ".join(nodes)}'
     try:
         shells = _open(run, mgr, nodes)
+        # before anything changes a node, packages included: a node that gets ocfs2-tools
+        # from this job has no o2cb to note and ends a teardown with it disabled
+        step = 'unit-states'
+        run.check(step)
+        res = _on(shells, nodes, ocfs2_steps.units(['units-keep']))
+        # first in, so last out: whatever a rollback undid before, the units end as noted.
+        # Only where the note is there, or a node with none would get ocfs2.service unmasked
+        noted = _good(res)
+        if noted:
+            trail.add('o2cb.service and ocfs2.service as they were before', _undo_units(
+                shells, noted, ['units-restore'], 'unit states'))
+        _require(run, step, res, 'o2cb.service and ocfs2.service noted as they are')
+
         step = 'firewall'
         run.check(step)
         _ensure_firewall(run, trail, mgr, name, [ips[n] for n in nodes])
@@ -1809,6 +1842,66 @@ def _domain_reinstall(run, shells, nodes, d, b):
     return fn
 
 
+def _unit_states_back(run, shells, nodes):
+    """units-restore on every node of a teardown whose domain is gone. Returns what is left
+    to do by hand, '' when nothing is: a node that fails, or a job that may not write any
+    more, is logged and named, never raised for."""
+    step = 'unit-states'
+    try:
+        run.check(step)
+    except nodejobs.StepFailed as e:
+        return _units_by_hand(run, {e.message: sorted(nodes)})
+    res = _on(shells, nodes, ocfs2_steps.units(['units-restore']))
+    back, none, bad = [], [], {}
+    for n, r in sorted(res.items()):
+        if not r.get('ok'):
+            bad.setdefault(r.get('error') or 'no answer', []).append(n)
+            continue
+        said = (r.get('actions') or [{}])[0].get('detail') or ''
+        if said == 'nothing kept':
+            none.append(n)
+        else:
+            back.append(f'{n}: {said}')
+    if back:
+        run.log(step, 'ok', f"o2cb.service and ocfs2.service set back as noted before the domain - {'; '.join(back)}")
+    if none:
+        run.log(step, 'ok', f"Nothing noted on {', '.join(none)} (a domain from an earlier PegaProx, or a node "
+                            f"cleaned already): ocfs2.service unmasked, o2cb.service left disabled")
+    return _units_by_hand(run, bad) if bad else ''
+
+
+def _units_by_hand(run, bad):
+    """What a teardown leaves to the admin for nodes whose unit states did not go back; `bad`
+    is {why: [nodes]}. One sentence per kind of trouble, what to do first in each, so a long
+    list of nodes cannot cut it off."""
+    kept = ocfs2_steps.UNITS_KEPT
+    kinds = {}
+    for why, ns in sorted(bad.items(), key=lambda x: x[1]):
+        if 'nothing kept' in why:
+            kind = 'bare'
+        elif 'not as this step writes it' in why or 'not a plain file' in why:
+            kind = 'unread'
+        else:
+            kind = 'noted'
+        kinds.setdefault(kind, []).append(f"{', '.join(ns)} ({why})")
+    said = []
+    if 'noted' in kinds:
+        said.append(f"Set o2cb.service and ocfs2.service back by hand as {kept} notes them, then delete that "
+                    f"file (o2cb.service enabled where it says o2cb.service=enabled, else disabled; ocfs2.service "
+                    f"masked where it says ocfs2.service=masked, else unmasked; with no such file, only unmask "
+                    f"ocfs2.service), on {'; '.join(kinds['noted'])}.")
+    if 'unread' in kinds:
+        said.append(f"Check {kept} by hand, it is not as PegaProx writes it and nothing was set from it: set "
+                    f"o2cb.service and ocfs2.service as they were before the domain, then delete it, on "
+                    f"{'; '.join(kinds['unread'])}.")
+    if 'bare' in kinds:
+        said.append(f"Only unmask ocfs2.service by hand (no note was taken before the domain), on "
+                    f"{'; '.join(kinds['bare'])}.")
+    left = ' '.join(said)
+    run.log('unit-states', 'failed', left)
+    return left
+
+
 def run_domain_delete(run, plan):
     mgr = plan.ctx['mgr']
     d = plan.ctx['domain']
@@ -1848,8 +1941,9 @@ def run_domain_delete(run, plan):
         paths = sorted(set(ocfs2_files.bundle_files(b)) | {ocfs2_files.CLUSTER_CONF, ocfs2_files.O2CB_DEFAULTS,
                                                            ocfs2_files.DOMAIN_CONF})
         # released, not removed: a node an earlier teardown cleaned has the package's
-        # /etc/default/o2cb back, which is no file of ours to stop at
-        res = _install(shells, nodes, releases=paths)
+        # /etc/default/o2cb back, which is no file of ours to stop at. With no datastore
+        # left, a copy of /etc/fstab an older PegaProx never took away goes as well
+        res = _install(shells, nodes, releases=paths, fstab_orig=True)
         # the o2cb stop's undo puts the drop-in back from its held copy; with the files gone,
         # the whole domain has to come back instead
         trail.undo = [u for u in trail.undo if u[0] != 'o2cb online again']
@@ -1858,6 +1952,7 @@ def run_domain_delete(run, plan):
         foreign = sorted({e['key'] for r in res.values() for e in r.get('entries') or () if e['result'] == 'foreign'})
         if foreign:
             run.log(step, 'ok', f"Not written by PegaProx, left as they are: {', '.join(foreign)}")
+        _fstab_orig_left(run, step, res)
         res = _on(shells, nodes, ocfs2_steps.units(['o2cb-dropin-discard', 'unmask:ocfs2.service', 'daemon-reload',
                                                      'sysctl-restore']))
         _require(run, step, res, 'ocfs2.service unmasked, systemd reloaded, panic settings back')
@@ -1878,19 +1973,28 @@ def run_domain_delete(run, plan):
         # behind (it only lets o2net in) rather than a domain whose nodes are gone
         step = 'firewall'
         run.check(step)
-        left = ''
+        fw_left = ''
         try:
             _drop_firewall(mgr, d['name'], step)
             run.log(step, 'ok', f"Rule and IPSet {ocfs2_eval.ipset_name(d['name'])} deleted")
         except nodejobs.StepFailed as e:
-            left = f"The rule and IPSet {ocfs2_eval.ipset_name(d['name'])} stay: {e.message}. Delete them by hand."
-            run.log(step, 'failed', left)
+            fw_left = f"The rule and IPSet {ocfs2_eval.ipset_name(d['name'])} stay: {e.message}. Delete them by hand."
+            run.log(step, 'failed', fw_left)
 
         step = 'database'
         run.check(step)
         if not ocfs2_state.delete_domain(d['name'], run.cluster_id):
             raise nodejobs.StepFailed(step, 'The domain was gone from the database already')
         run.log(step, 'ok', f"Domain {d['name']} forgotten; the heartbeat LUNs {hb} keep their filesystem")
+        trail.settled = (f'the domain is gone; o2cb.service and ocfs2.service may still be as the teardown left '
+                         f'them, {ocfs2_steps.UNITS_KEPT} on a node notes how they were')
+
+        # last, so that a teardown that has to run again still finds the note: a second one
+        # unmasks ocfs2.service in its files step like the first and needs the note to mask
+        # it again. With the domain gone, what cannot be set back is left to the admin
+        step = 'unit-states'
+        units_left = _unit_states_back(run, shells, nodes)
+        left = ' '.join(x for x in (fw_left, units_left) if x)
         _audit(run, 'ocfs2.domain.delete', f"{what} removed; the heartbeat LUNs {hb} keep their filesystem"
                + (f'. {left}' if left else ''))
         run.finish('partial' if left else 'done', left)
@@ -1988,7 +2092,7 @@ def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
     # a rollback runs them last first: the unit goes off before the unmount, or the retry
     # timer may mount the datastore again in between
     trail.add(f'{sid}.conf and fstab entry removed where this job wrote them',
-              _undo_datastore_files(shells, made, sid, path))
+              _undo_datastore_files(run, shells, made, sid, path))
     trail.add(f'{sid} unmounted where this job mounted it', _undo_unmount(shells, made['mount'], sid))
     trail.add(f'{unit} disabled where this job set it up', _undo_units(
         shells, made['unit'], [f'disable:{unit}', 'daemon-reload'], 'unit'))
@@ -2011,15 +2115,29 @@ def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
     _require(run, 'mount', res, f'{sid} mounted')
 
 
-def _undo_datastore_files(shells, made, sid, path):
+def _fstab_orig_left(run, step, res):
+    """One line in the job log for the nodes where an fstab removal left no PegaProx entry
+    and still kept FSTAB_ORIG, because other lines of /etc/fstab changed since the copy was
+    taken. No failure: the file is the admin's to compare."""
+    left = sorted({n for n, r in res.items() for e in r.get('entries') or () if e.get('fstab_orig') == 'differs'})
+    if left:
+        run.log(step, 'warning', f"{ocfs2_files.FSTAB_ORIG} stays on {', '.join(left)}: no PegaProx entry is left in "
+                                 f"/etc/fstab, but other lines of it changed since PegaProx took the copy, so it is "
+                                 f"yours to compare and delete.")
+
+
+def _undo_datastore_files(run, shells, made, sid, path):
     def fn():
         bad = []
         groups = {}
         for n in sorted(set(made['conf']) | set(made['fstab'])):
             groups.setdefault((n in made['conf'], n in made['fstab']), []).append(n)
+        every = {}
         for (conf, fstab), group in sorted(groups.items()):
             res = _install(shells, group, removals=[path] if conf else (), fstab_remove=[sid] if fstab else ())
             bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+            every.update(res)
+        _fstab_orig_left(run, 'rollback', every)
         if bad:
             raise nodejobs.StepFailed('rollback', 'datastore files: ' + '; '.join(bad))
     return fn
@@ -2229,6 +2347,9 @@ def run_datastore_delete(run, plan):
         trail.add(f'{sid}.conf and fstab entry written again', _undo_install(
             shells, nodes, 'datastore files', files=conf, fstab_set={sid: line}))
         _require(run, step, res, f'{ocfs2_files.datastore_conf_path(sid)} and fstab entry removed')
+        # named once the job is through: a rollback writes the entry back, and with it a
+        # fresh copy of /etc/fstab over the one that differed
+        removed = res
         res = _on(shells, nodes, ocfs2_steps.units(['daemon-reload']))
         _require(run, step, res, 'systemd reloaded')
 
@@ -2246,6 +2367,7 @@ def run_datastore_delete(run, plan):
         run.check(step)
         ocfs2_state.delete_datastore(run.cluster_id, sid)
         run.log(step, 'ok', f'Datastore {sid} forgotten; {wwid} keeps its filesystem')
+        _fstab_orig_left(run, 'files', removed)
         _audit(run, 'ocfs2.datastore.delete', f'{what} removed; {wwid} keeps its filesystem')
         run.finish('done')
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,

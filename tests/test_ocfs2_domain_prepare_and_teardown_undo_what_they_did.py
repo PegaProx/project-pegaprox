@@ -40,6 +40,8 @@ def _clean(env, formatted=()):
         assert not node.held, name
         # the panic settings go back now, not at the next boot
         assert node.kernel == KERNEL_OWN and node.kept is None, (name, node.kernel)
+        # o2cb as the node had it before (disabled), and no note of the unit states is left
+        assert node.units['o2cb.service'][0] != 'enabled' and node.units_kept is None, name
     assert env.pve.ipsets == {} and env.pve.rules == []
     assert ocfs2_state.list_domains(CID) == []
     assert set(env.c.formatted) == set(formatted)

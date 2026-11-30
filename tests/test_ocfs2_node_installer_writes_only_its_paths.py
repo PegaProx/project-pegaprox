@@ -13,8 +13,9 @@
     a release leaves it in place without failing
   * the list of what PegaProx wrote is never lost to a copy that could not be written, and
     a restore that stops halfway keeps the original for the next run
-  * the fstab entry of a datastore goes in with its marker and out again, and an entry for
-    the same mountpoint someone else wrote stops the edit
+  * the fstab entry of a datastore goes in with its marker and out again, the copy of
+    /etc/fstab taken with it goes once the file matches it again, and an entry for the same
+    mountpoint someone else wrote stops the edit
   * without a test root it runs as root only
   * Python's list of paths and modes (ocfs2_files.ALLOWED) is the installer's
   * parse_install() reads only the whole answer as success
@@ -309,17 +310,22 @@ def test_a_release_leaves_a_file_pegaprox_did_not_write_where_it_is_and_goes_on(
 def test_the_fstab_entry_goes_in_with_its_marker_and_out_again(box):
     line = F.fstab_line(STOREID, DATA, 4096)
     out, res = box.install(fstab_set={STOREID: line})
-    assert res['ok'] and res['entries'] == [{'key': f'fstab {STOREID}', 'result': 'set', 'original_kept': False}]
+    assert res['ok'] and res['entries'] == [{'key': f'fstab {STOREID}', 'result': 'set', 'original_kept': True,
+                                             'fstab_orig': 'kept'}]
     assert box.read('/etc/fstab.pegaprox-orig') == '/dev/pve/root / ext4 errors=remount-ro 0 1\n'
     # a new window size replaces the line in place, the original stays the first one
     line2 = F.fstab_line(STOREID, DATA, 2048)
     out, res = box.install(fstab_set={STOREID: line2})
     assert res['ok'] and box.read('/etc/fstab').count(STOREID + ' ') == 1 and line2 in box.read('/etc/fstab')
     assert box.read('/etc/fstab.pegaprox-orig') == '/dev/pve/root / ext4 errors=remount-ro 0 1\n'
+    assert not res['entries'][0]['original_kept']
+    # the last entry out: the copy matches the file again and goes with it
     out, res = box.install(fstab_remove=[STOREID])
     assert res['ok'] and box.read('/etc/fstab') == '/dev/pve/root / ext4 errors=remount-ro 0 1\n'
+    assert res['entries'][0]['fstab_orig'] == 'dropped' and not os.path.exists(box.p('/etc/fstab.pegaprox-orig'))
     out, res = box.install(fstab_remove=[STOREID])
     assert res['ok'] and res['entries'][0]['result'] == 'absent' and res['changed'] == 0
+    assert res['entries'][0]['fstab_orig'] is None
 
 
 def test_an_fstab_entry_someone_else_wrote_for_the_mountpoint_stops_the_edit(box):

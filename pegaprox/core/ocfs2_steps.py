@@ -30,7 +30,9 @@ after "log "):
   superblock  what is on one LUN (mounted.ocfs2 -d and -f, debugfs.ocfs2): for an import
               and to check a fresh mkfs from every node
   region      o2cb add-heartbeat for each heartbeat LUN, o2cb heartbeat-mode global
-  units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside
+  units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside;
+              the panic settings and the unit states of o2cb and ocfs2.service noted
+              before the first domain and set back by a teardown
   mount       one datastore's unit started or stopped; never umount -l or -f, never a kill:
               a busy mount aborts with the processes that use it. Only the filesystem on
               the map of the LUN the datastore's conf names counts as the datastore; another
@@ -72,11 +74,15 @@ STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'a
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask')
-PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'o2cb-stop', 'o2cb-dropin-restore',
-                 'o2cb-dropin-discard')
+PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop',
+                 'o2cb-dropin-restore', 'o2cb-dropin-discard')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
 # o2cb-stop waits for a reload, the stop and, when o2cb stays up, a second reload
 O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
+# units-restore: a mask or unmask, then perhaps an enable or a disable, 60 s each
+UNITS_RESTORE_BUDGET = 60 + 60 + 20
+# where units-keep notes o2cb.service and ocfs2.service as they were before the first domain
+UNITS_KEPT = '/var/lib/pegaprox/ocfs2-units-before'
 APT_ACTIONS = ('simulate', 'install', 'hold', 'unhold', 'depends')
 
 
@@ -486,7 +492,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -507,6 +513,8 @@ HELD=$ROOT/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf
 # what panic_on_oops and panic were before the first apply; on disk, so a teardown after a
 # reboot still knows them
 KEPT=$ROOT/var/lib/pegaprox/ocfs2-sysctl-before
+# the same for o2cb.service's unit file state and whether ocfs2.service was masked
+UNITS_KEPT=$ROOT/var/lib/pegaprox/ocfs2-units-before
 _doc
 _need ACTIONS
 IFS=, read -r -a acts <<< "${DOC[ACTIONS]}"
@@ -551,6 +559,37 @@ _keep_sysctl() {
     return 1
   fi
 }
+# the unit file state of $1 as is-enabled names it, not-installed where systemd has no file
+# of it; a failure where neither can be told
+_file_state() {
+  local s
+  s=$(_state is-enabled "$1")
+  if [ "$s" = not-found ]; then echo not-installed; return 0; fi
+  if [[ $s =~ ^[a-z][a-z-]{0,30}$ ]]; then echo "$s"; return 0; fi
+  # an older systemd prints nothing for a unit it has no file of
+  if [ -n "$s" ] || [ "$(systemctl show -p LoadState --value -- "$1" 2>/dev/null || true)" != not-found ]; then
+    return 1
+  fi
+  echo not-installed
+}
+# UNITS_KEPT read strictly into K_O2CB and K_OCFS2: its two lines in their order, nothing more
+K_O2CB=
+K_OCFS2=
+_units_kept() {
+  local line k v n=0
+  K_O2CB=; K_OCFS2=
+  [[ -f $UNITS_KEPT && ! -L $UNITS_KEPT ]] || { WHY="${UNITS_KEPT#"$ROOT"} is not a plain file"; return 1; }
+  while IFS= read -r line; do
+    n=$((n + 1))
+    k=${line%%=*}; v=${line#*=}
+    case $n:$k in
+      1:o2cb.service) [[ $v =~ ^[a-z][a-z-]{0,30}$ ]] && K_O2CB=$v ;;
+      2:ocfs2.service) [[ $v =~ ^(masked|unmasked)$ ]] && K_OCFS2=$v ;;
+      *) false ;;
+    esac || { WHY="${UNITS_KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+  done < "$UNITS_KEPT"
+  [[ -n $K_O2CB && -n $K_OCFS2 ]] || { WHY="${UNITS_KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+}
 _act() {
   local v u s
   case $A in
@@ -587,6 +626,66 @@ _act() {
       fi
       rm -f -- "$KEPT"
       _ok "panic_on_oops $oops, panic $pan" ;;
+    units-keep)
+      # the first record stays: a later one would only see what PegaProx set up itself
+      [ ! -L "$UNITS_KEPT" ] || { WHY="${UNITS_KEPT#"$ROOT"} is a symbolic link"; return 1; }
+      if [ -e "$UNITS_KEPT" ]; then
+        _units_kept || return 1
+        _ok "kept before: o2cb.service $K_O2CB, ocfs2.service $K_OCFS2"
+        return 0
+      fi
+      local o m tmp
+      o=$(_file_state o2cb.service) || { WHY="the unit file state of o2cb.service could not be read"; return 1; }
+      m=$(_file_state ocfs2.service) || { WHY="whether ocfs2.service is masked could not be read"; return 1; }
+      if [ "$m" = masked ]; then m=masked; else m=unmasked; fi
+      mkdir -p -- "${UNITS_KEPT%/*}"
+      tmp=$(mktemp "${UNITS_KEPT%/*}/.ocfs2-units-XXXXXX") || { WHY="no temporary file next to ${UNITS_KEPT#"$ROOT"}"; return 1; }
+      if ! printf 'o2cb.service=%s\nocfs2.service=%s\n' "$o" "$m" > "$tmp"; then
+        rm -f -- "$tmp"
+        WHY="${UNITS_KEPT#"$ROOT"} could not be written"
+        return 1
+      fi
+      sync -- "$tmp" 2>/dev/null || true
+      mv -f -T -- "$tmp" "$UNITS_KEPT" || { rm -f -- "$tmp"; WHY="${UNITS_KEPT#"$ROOT"} could not be written"; return 1; }
+      _ok "o2cb.service $o, ocfs2.service $m" ;;
+    units-restore)
+      # never a start or a stop: o2cb is enabled where it was enabled and disabled where it
+      # was not (the package's postinst may have enabled it since), ocfs2.service masked
+      # again only where it was masked. With nothing kept (a domain from before the record,
+      # a node cleaned already) ocfs2.service ends unmasked and o2cb stays as it is
+      local was=kept
+      if [ -e "$UNITS_KEPT" ] || [ -L "$UNITS_KEPT" ]; then
+        _units_kept || return 1
+      else
+        was=nothing; K_O2CB=; K_OCFS2=unmasked
+      fi
+      if [ "$K_OCFS2" = masked ]; then v=mask; else v=unmask; fi
+      _bounded 60 _sc "$v" -- ocfs2.service
+      s=$(_state is-enabled ocfs2.service)
+      if [ "$RC" != 0 ] || { [ "$v" = mask ] && [ "$s" != masked ]; } || { [ "$v" = unmask ] && [ "$s" = masked ]; }; then
+        printf '%s' "$OUT" | _log
+        WHY="ocfs2.service is $(_safe "${s:-unknown}") after systemctl $v (exit $RC)"
+        # the flow tells the admin something else when there was no note to go by
+        [ "$was" = kept ] || WHY="nothing kept; $WHY"
+        return 1
+      fi
+      v=
+      if [ "$K_O2CB" = enabled ]; then
+        v=enable
+      elif [ -n "$K_O2CB" ] && [ "$(_state is-enabled o2cb.service)" = enabled ]; then
+        v=disable
+      fi
+      if [ -n "$v" ]; then
+        _bounded 60 _sc "$v" -- o2cb.service
+        s=$(_state is-enabled o2cb.service)
+        if [ "$RC" != 0 ] || { [ "$v" = enable ] && [ "$s" != enabled ]; } || { [ "$v" = disable ] && [ "$s" = enabled ]; }; then
+          printf '%s' "$OUT" | _log
+          WHY="o2cb.service is $(_safe "${s:-unknown}") after systemctl $v (exit $RC)"
+          return 1
+        fi
+      fi
+      rm -f -- "$UNITS_KEPT" || { WHY="${UNITS_KEPT#"$ROOT"} could not be removed"; return 1; }
+      if [ "$was" = kept ]; then _ok "o2cb.service $K_O2CB, ocfs2.service $K_OCFS2"; else _ok "nothing kept"; fi ;;
     o2cb-stop)
       while read -r _ t f _; do
         [ "$f" = ocfs2 ] && { WHY="an OCFS2 filesystem is mounted at $(_safe "$t")"; return 1; }
@@ -1183,19 +1282,31 @@ def _action(a):
     return a
 
 
+def _budget(a):
+    if a == 'o2cb-stop':
+        return O2CB_STOP_BUDGET
+    if a == 'units-restore':
+        return UNITS_RESTORE_BUDGET
+    return 310 if a.split(':')[0] in SLOW_ACTIONS else 70
+
+
 def units(actions):
     """systemctl actions, run in order, the first failure stops the rest: 'daemon-reload',
     'sysctl' (keeps panic_on_oops and panic as they were the first time, then applies
     /etc/sysctl.d/90-pegaprox-ocfs2.conf), 'sysctl-restore' (sets the kept values back),
-    'o2cb-stop' (refused while any
-    OCFS2 is mounted; takes the drop-in aside, reloads, stops, puts it back if o2cb does
-    not stop), 'o2cb-dropin-restore', 'o2cb-dropin-discard', or '<verb>:<unit>' / (verb, unit)
-    with verb in UNIT_VERBS and unit in UNITS or pegaprox-ocfs2@<storeid>.service."""
+    'units-keep' (notes in UNITS_KEPT, the first time only, o2cb.service's unit file state
+    and whether ocfs2.service is masked), 'units-restore' (enables o2cb.service where it
+    was enabled and disables it where it was not, masks ocfs2.service where it was masked
+    and unmasks it elsewhere, then drops the note; it never starts or stops a unit, and with
+    nothing noted it only unmasks ocfs2.service and answers "nothing kept"), 'o2cb-stop'
+    (refused while any OCFS2 is mounted; takes the drop-in aside, reloads, stops, puts it
+    back if o2cb does not stop), 'o2cb-dropin-restore', 'o2cb-dropin-discard', or
+    '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
+    pegaprox-ocfs2@<storeid>.service."""
     acts = [_action(a) for a in actions or ()]
     if not 1 <= len(acts) <= 32:
         _err('1 to 32 unit actions')
-    timeout = 30 + sum(O2CB_STOP_BUDGET if a == 'o2cb-stop' else 310 if a.split(':')[0] in SLOW_ACTIONS else 70
-                       for a in acts)
+    timeout = 30 + sum(_budget(a) for a in acts)
     return _call('units', [('ACTIONS', ','.join(acts))], min(timeout, STEP_MAX), {'actions': acts})
 
 
