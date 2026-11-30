@@ -223,7 +223,8 @@ def test_pruning_drops_a_wait_a_newer_look_found_fine_and_reads_each_look_once(r
 
     def cached(cid, name):
         reads.append(name)
-        return {'checked_at': 200.0, 'items': [{'code': 'disk_io_uring', 'vmid': 432, 'disk': 'scsi0'}]}
+        return {'checked_at': 200.0, 'items': [{'code': 'disk_io_uring', 'vmid': 432, 'disk': 'scsi0',
+                                                'pending_fix': True}]}
     monkeypatch.setattr(H, 'cached', cached)
     A._prune_waiting()
     assert sorted(A._waiting[CID]) == [432] and reads == [N.CLUSTER]

@@ -15006,7 +15006,21 @@ echo "AGENT_INSTALLED_OK"
                 if full and vm_type == 'qemu':
                     from pegaprox.background import ocfs2_aio
                     if ocfs2_aio.on_ocfs2(self.id, target_storage):
+                        # a running VM's disks, shared ones too, are copied by a mirror that keeps
+                        # each drive's aio; a clone from a snapshot goes through qemu-img instead
+                        if not snapname:
+                            refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage,
+                                                                  every=True)
+                            if refusal:
+                                return {'success': False, 'error': refusal}
                         data['format'] = 'qcow2'
+            elif full and vm_type == 'qemu' and not snapname:
+                # with no target each disk is copied onto its own storage, one already on OCFS2
+                # by the same mirror
+                from pegaprox.background import ocfs2_aio
+                refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, None, every=True)
+                if refusal:
+                    return {'success': False, 'error': refusal}
             if description:
                 data['description'] = description
             # #709 — PVE only allows a FULL clone of a running container from a snapshot; the caller
@@ -15102,7 +15116,9 @@ echo "AGENT_INSTALLED_OK"
             if onto:
                 if online:
                     for target in onto:
-                        refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target)
+                        # only the disks the map sends onto this target
+                        refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target,
+                                                              targetstorage=options.get('targetstorage'))
                         if refusal:
                             return {'success': False, 'error': refusal}
                 copied = ocfs2_aio.drives_elsewhere(self, node, vmid, onto)
