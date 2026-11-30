@@ -15038,9 +15038,10 @@ echo "AGENT_INSTALLED_OK"
                 # MK Oct 2026 - newid is a new guest, the search index forgets an older one there
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, vm_type, newid)
-                # PVE copies the drive options, no aio among them: set once the clone is there
+                # PVE copies the drive options, no aio among them: set once the clone is there.
+                # Also followed while the datastores cannot be read, the follow-up asks again
                 from pegaprox.background import ocfs2_aio
-                if vm_type == 'qemu' and ocfs2_aio.ocfs2_storages(self.id):
+                if vm_type == 'qemu' and ocfs2_aio.may_have_ocfs2(self.id):
                     ocfs2_aio.follow(self.id, result.get('data'), newid, None, 'clone')
                 return {'success': True, 'data': result.get('data')}
             else:
@@ -15121,7 +15122,7 @@ echo "AGENT_INSTALLED_OK"
                                                               targetstorage=options.get('targetstorage'))
                         if refusal:
                             return {'success': False, 'error': refusal}
-                copied = ocfs2_aio.drives_elsewhere(self, node, vmid, onto)
+                copied = ocfs2_aio.drives_copied(self, node, vmid, options.get('targetstorage'), onto)
                 if copied is None:
                     return {'success': False, 'error': f'The config of VM {vmid} could not be read; PegaProx '
                                                        f'migrates no disk of it onto OCFS2 blind'}

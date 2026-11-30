@@ -8,7 +8,9 @@ clone from a snapshot goes through qemu-img, a stopped VM through a plain copy, 
 copies nothing and a container has no mirror; those go as before. A migration's targetstorage
 sends each source storage to its own target, a bare storage id taking the rest: an OCFS2 target
 checks only the drives the map sends there. The map is split the way Proxmox VE splits a list,
-at commas, semicolons and blanks.
+at commas, semicolons and blanks. After an offline migration the drives that get aio are the
+ones it copied onto OCFS2: a disk on a storage that is not shared, which the map sends there,
+whatever storage it sat on before. A disk on a shared storage stays where it is.
 
 MK Nov 2026
 """
@@ -16,7 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from _ocfs2_guests import GuestApi
+import _ocfs2_node as N
+from _ocfs2_guests import GuestApi, cache_domain
 from _ocfs2_pve import CID, seed_domain
 from pegaprox.background import ocfs2_aio as A
 from pegaprox.background import ocfs2_health as H
@@ -114,16 +117,16 @@ def test_a_full_clone_with_no_target_checks_the_disks_already_on_ocfs2(rig):
 
 
 @pytest.mark.parametrize('status,config,reads', [
-    ('running', {'scsi0': 'ocfsdata:612/vm-612-disk-0.qcow2,aio=native'}, 2),
-    ('stopped', {'scsi0': 'ocfsdata:612/vm-612-disk-0.qcow2'}, 2),
-    # nothing on OCFS2: the config tells, the state is not asked
-    ('running', {'scsi0': 'shared:vm-612-disk-0', 'scsi1': 'local-lvm:vm-612-disk-1'}, 1),
+    ('running', {'scsi0': 'ocfsdata:612/vm-612-disk-0.qcow2,aio=native'}, ['config?current=1', 'status/current']),
+    ('stopped', {'scsi0': 'ocfsdata:612/vm-612-disk-0.qcow2'}, ['config?current=1', 'status/current']),
+    # nothing on OCFS2: the config tells, block storages are no dir storage, the state is not asked
+    ('running', {'scsi0': 'shared:vm-612-disk-0', 'scsi1': 'local-lvm:vm-612-disk-1'}, ['config?current=1']),
 ], ids=['native', 'stopped', 'nothing-on-ocfs2'])
 def test_a_full_clone_with_no_target_that_copies_nothing_through_io_uring_on_ocfs2_goes(rig, status, config, reads):
     rig.add(612, status=status, config=config)
     res = _manager(rig).clone_vm('node1', 612, 'qemu', 613)
     assert res['success'] is True and len(_clones(rig)) == 1
-    assert len(rig.gets) == reads
+    assert [p if p == '/storage' else p.split('/qemu/612/')[1] for p in rig.gets] == reads
 
 
 @pytest.mark.parametrize('read', ['status/current', 'config?current=1'])
@@ -137,11 +140,13 @@ def test_a_full_clone_with_no_target_of_a_vm_that_cannot_be_read_is_refused(rig,
         assert 'cannot tell whether a disk' in res['error']
 
 
-def test_a_full_clone_with_no_target_on_a_cluster_without_ocfs2_reads_nothing(rig, monkeypatch):
-    monkeypatch.setattr(A, 'ocfs2_storages', lambda cid, storages=None: set())
+def test_a_full_clone_with_no_target_on_a_cluster_without_ocfs2_reads_nothing(rig):
+    from pegaprox.core import ocfs2_state
+    ocfs2_state.get_db().conn.execute('DELETE FROM ocfs2_domains')
+    ocfs2_state.get_db().conn.commit()
     rig.add(620, status='running', config={'scsi0': 'shared:vm-620-disk-0'})
     assert _manager(rig).clone_vm('node1', 620, 'qemu', 621)['success'] is True
-    assert rig.gets == [] and len(_clones(rig)) == 1
+    assert rig.gets == [] and len(_clones(rig)) == 1 and A._follow == []
 
 
 def test_a_full_clone_of_a_container_reads_no_vm(rig):
@@ -205,6 +210,43 @@ def test_a_map_split_at_semicolons_or_blanks_finds_its_ocfs2_target(rig, targets
     # offline the copied disk is followed for its aio
     res = _migrate(rig, 613, targetstorage, online=False)
     assert res['success'] is True and [(f['vmid'], f['drives']) for f in A._follow] == [(613, ['scsi0'])]
+
+
+def _followed():
+    return [(f['vmid'], f['drives']) for f in A._follow]
+
+
+def _chain_not_shared(api):
+    # a dir storage on the OCFS2 mount, added without the shared flag
+    api.storages = [dict(e, shared=0) if e['storage'] == 'ocfschain' else e for e in N.STORAGES]
+    cache_domain(api, storages=api.storages)
+
+
+def test_a_disk_the_map_moves_from_one_ocfs2_storage_to_another_is_followed(rig):
+    _chain_not_shared(rig)
+    rig.add(640, config={'scsi0': 'local-lvm:vm-640-disk-0', 'scsi1': 'ocfschain:640/vm-640-disk-1.qcow2',
+                         'scsi2': 'ocfsdata:640/vm-640-disk-2.qcow2'})
+    res = _migrate(rig, 640, 'local-lvm:ocfschain,ocfschain:ocfsdata,ocfsdata:ocfschain', online=False)
+    assert res['success'] is True
+    # scsi1 is copied from one OCFS2 storage onto the other; scsi2 is on a shared one and stays
+    assert _followed() == [(640, ['scsi0', 'scsi1'])]
+
+
+def test_a_shared_disk_the_map_does_not_send_anywhere_is_not_followed(rig):
+    cache_domain(rig)
+    rig.add(641, config={'scsi0': 'local-lvm:vm-641-disk-0', 'scsi1': 'ocfsdata:641/vm-641-disk-1.qcow2',
+                         'scsi2': 'local:641/vm-641-disk-2.qcow2'})
+    res = _migrate(rig, 641, 'local-lvm:ocfschain', online=False)
+    assert res['success'] is True
+    # local goes onto local on the target node, ocfsdata stays: neither is copied onto OCFS2
+    assert _followed() == [(641, ['scsi0'])]
+
+
+def test_a_storage_list_that_cannot_be_read_follows_a_drive_too_many_rather_than_one_too_few(rig):
+    rig.fail.add('/storage')
+    rig.add(642, config={'scsi0': 'local-lvm:vm-642-disk-0', 'scsi1': 'shared:vm-642-disk-1'})
+    res = _migrate(rig, 642, 'ocfsdata', online=False)
+    assert res['success'] is True and _followed() == [(642, ['scsi0', 'scsi1'])]
 
 
 @pytest.mark.parametrize('value,want', [

@@ -65,6 +65,7 @@ _inflight = set()                 # clusters a look of this loop is under way on
 _cycle = {'running': False, 'started': None, 'finished': None, 'duration_s': None, 'domains': 0,
           'skipped': 0}
 _active_since = [None]
+_domain_clusters = [None]         # the clusters with a managed domain at the cycle's last read
 _last_prune = [0.0]
 _stop = threading.Event()
 _thread = None
@@ -292,19 +293,22 @@ def _guest(seen, where, vmid):
 
 
 def guests_on(seen, nodes, on_mounts, end):
-    """(guests, unknown, notes) for the disk scan: the guests with a volume on these storages,
-    each with its config and pending changes. guests is None when the list itself could not
-    be read; unknown names what was left out, notes are info items (volumes no guest owns)."""
+    """(guests, unknown, notes, held) for the disk scan: the guests with a volume on these
+    storages, each with its config and pending changes. guests is None when the list itself
+    could not be read; unknown names what was left out, notes are info items (volumes no guest
+    owns). held the ids of every guest with a volume there, read or not; None when the
+    contents could not be listed."""
     if not on_mounts:
-        return [], [], []
+        return [], [], [], set()
     vmids, why = _contents(seen, nodes, on_mounts, end)
     if vmids is None:
-        return None, [{'node': None, 'what': 'guest disks', 'why': why}], []
+        return None, [{'node': None, 'what': 'guest disks', 'why': why}], [], None
     if not vmids:
-        return [], [], []
+        return [], [], [], set()
     res = seen.list('/cluster/resources?type=vm')
     if res is None:
-        return None, [{'node': None, 'what': 'guest disks', 'why': 'the guest list could not be read'}], []
+        # every owner of a volume counts, gone or not
+        return None, [{'node': None, 'what': 'guest disks', 'why': 'the guest list could not be read'}], [], vmids
     where, listed = {}, set()
     for r in res:
         v = _vmid(r.get('vmid'))
@@ -334,7 +338,7 @@ def guests_on(seen, nodes, on_mounts, end):
     if todo and left <= 0:
         unknown.append({'node': None, 'what': 'guest disks',
                         'why': f'no time left for the configs of {len(todo)} guest(s)'})
-        return [], unknown, notes
+        return [], unknown, notes, vmids & listed
     got = {}
     if todo:
         from pegaprox.utils.concurrent import run_per_node
@@ -344,7 +348,7 @@ def guests_on(seen, nodes, on_mounts, end):
     if len(guests) < len(todo):
         unknown.append({'node': None, 'what': 'guest disks',
                         'why': f'the configs of {len(todo) - len(guests)} guest(s) could not be read'})
-    return guests, unknown, notes
+    return guests, unknown, notes, vmids & listed
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +576,11 @@ def _refresh_discovered(t, probes, storages, cluster_nodes):
 # ---------------------------------------------------------------------------
 
 def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, storages_on=None, mounts=None,
-           scripts=None):
+           scripts=None, guests_read=(), guests_whole=False, guests_unread=None):
+    """guests_read the guests whose config the look read, guests_whole whether that is every
+    guest with a volume on the datastores. guests_unread the guests with a volume there whose
+    config it did not read, None when not every storage was listed: a guest in neither list
+    has no volume there."""
     ds = []
     storages_on = dict(storages_on or {})
     for d in t['domain'].get('datastores') or []:
@@ -586,7 +594,9 @@ def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, stora
             'display_name': t.get('display_name') or '', 'state': state, 'items': items, 'unknown': unknown,
             'nodes': nodes, 'datastores': ds, 'checked_at': _now(),
             'duration_s': round(_mono() - started, 2), 'deadline_s': deadline, 'lawinmoves': moves or {},
-            'storages_on': storages_on, 'scripts': dict(scripts or {})}
+            'storages_on': storages_on, 'scripts': dict(scripts or {}),
+            'guests_read': sorted(guests_read), 'guests_whole': bool(guests_whole),
+            'guests_unread': None if guests_unread is None else sorted(guests_unread)}
 
 
 _shipped_lock = threading.Lock()
@@ -715,14 +725,20 @@ def _look(t, seen):
     cluster_nodes = seen.list('/cluster/config/nodes')
     if storages is None:
         extra.append({'node': None, 'what': 'storages', 'why': 'the storage list could not be read'})
-    guests, on = None, {}
+    guests, on, guests_whole, held = None, {}, False, None
     if storages is not None:
         mps = [d.get('mountpoint') or f"/mnt/pve/{d.get('storeid')}" for d in t['domain'].get('datastores') or []]
         on = ocfs2_eval.storages_on_mounts(storages, mps)
         readable_first = [n for n in nodes if probes[n].get('readable')] + \
                          [n for n in nodes if not probes[n].get('readable')]
-        guests, why, notes = guests_on(seen, readable_first, on, end)
+        guests, why, notes, held = guests_on(seen, readable_first, on, end)
         extra.extend(why)
+        # a disabled storage lists no volume, so its guests are not known to be read
+        hidden = any(ocfs2_eval.storage_disabled(o.get('entry') or {}) for o in on.values())
+        guests_whole = guests is not None and not why and not hidden
+        if hidden:
+            held = None
+    unread = None if held is None else set(held) - {g['vmid'] for g in guests or ()}
     with _lock:
         prev = (_cache.get((t['cluster_id'], t['name'])) or {}).get('lawinmoves')
     res = ocfs2_eval.health(t['domain'], probes, storages=storages, guests=guests, previous=prev,
@@ -734,7 +750,9 @@ def _look(t, seen):
     node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error')} for n, p in probes.items()}
     _store(_entry(t, state, items, unknown, node_view, started, deadline, res['lawinmoves'],
                   {sid: o['mountpoint'] for sid, o in on.items()}, _mounts(t, probes),
-                  {n: (st[0] if st else None) for n, st in stamps.items()}))
+                  {n: (st[0] if st else None) for n, st in stamps.items()},
+                  guests_read=[g['vmid'] for g in guests or ()], guests_whole=guests_whole,
+                  guests_unread=unread))
     if not t['managed']:
         names = [e.get('node') or e.get('name') for e in cluster_nodes or ()]
         _refresh_discovered(t, probes, storages, [n for n in names if isinstance(n, str)])
@@ -784,6 +802,8 @@ def run_cycle():
         except Exception as e:
             log.warning(f"[OCFS2] domains unreadable, no status cycle: {e}")
             return False
+        with _lock:
+            _domain_clusters[0] = frozenset(d['cluster_id'] for d in managed)
         _forget_gone(managed)
         todo = plan(targets(managed))
         if todo:
@@ -831,8 +851,8 @@ def _view(e, now):
     v = dict(e)
     # the status route adds its own fields to each datastore; they stay out of the cache
     v['datastores'] = [dict(ds) for ds in e.get('datastores') or []]
-    v.pop('lawinmoves', None)
-    v.pop('storages_on', None)
+    for k in ('lawinmoves', 'storages_on', 'guests_read', 'guests_whole', 'guests_unread'):
+        v.pop(k, None)
     age = max(0, int(now - e['checked_at']))
     v['age_s'] = age
     if age > STALE_AFTER:
@@ -891,6 +911,21 @@ def cached(cid, name):
     with _lock:
         e = _cache.get((cid, name))
         return None if e is None else dict(e, items=list(e.get('items') or []))
+
+
+def without_ocfs2(cid):
+    """True when this process can tell without the database that a cluster has no OCFS2
+    domain: the last domain list of a status cycle held none of it, and no look and no
+    discovery holds one. False when it cannot tell, before the first cycle and on a standby.
+    A domain made since that read is not seen; the disks PegaProx puts on it get their aio
+    on their own."""
+    with _lock:
+        held = _domain_clusters[0]
+        if held is None or cid in held or cid in _inflight:
+            return False
+        if (_discovered.get(cid) or {}).get('domains'):
+            return False
+        return not any(c == cid for c, _name in _cache)
 
 
 def storages_seen(cid):
@@ -977,6 +1012,8 @@ def _loop():
                 _prune()
             else:
                 _active_since[0] = None
+                # the active one may add a domain meanwhile
+                _domain_clusters[0] = None
         except Exception as e:
             log.error(f"[OCFS2] status cycle failed: {e}")
         while not _stop.is_set() and _mono() - began < INTERVAL:

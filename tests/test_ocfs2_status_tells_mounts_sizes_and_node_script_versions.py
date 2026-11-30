@@ -19,6 +19,7 @@ from pegaprox.globals import cluster_managers
 @pytest.fixture
 def loop(db, monkeypatch):
     monkeypatch.setattr(H, '_cache', {})
+    monkeypatch.setattr(H, '_domain_clusters', [None])
     monkeypatch.setattr(H, '_discovered', {})
     monkeypatch.setattr(H, '_inflight', set())
     monkeypatch.setattr(H, '_cycle', dict(H._cycle))

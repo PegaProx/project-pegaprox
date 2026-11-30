@@ -78,6 +78,8 @@ _KEY = re.compile(r'[a-z][a-z0-9_-]{0,31}')
 _CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 # 'store:32' or 'store:0.5': Proxmox VE allocates a new volume of that many GiB
 _ALLOCATE = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*:[0-9]+(?:\.[0-9]+)?')
+# a dir storage names a guest image <vmid>/<file>, a linked one <vmid>/<base>/<vmid>/<file>
+_DIR_IMAGE = re.compile(r'[0-9]+/')
 
 SWITCHED_OFF = ('Creating and changing OCFS2 datastores is switched off on this server '
                 '(Settings, OCFS2 datastores)')
@@ -158,6 +160,12 @@ def drive_volume(value):
 def drive_storage(value):
     vol = drive_volume(value)
     return vol.split(':', 1)[0] if ':' in vol else None
+
+
+def _dir_image(value):
+    """Whether a drive's volume is named as a dir storage names an image, <vmid>/<file>.
+    Every OCFS2 storage is a dir storage: a volume of LVM, ZFS or RBD is never on one."""
+    return bool(_DIR_IMAGE.match(drive_volume(value).partition(':')[2]))
 
 
 def aio_for(cache):
@@ -252,6 +260,21 @@ def _storages_known(cluster_id, storages=None):
     return out, whole
 
 
+def _unsure(cluster_id, whole):
+    """Whether a storage the database would name may be missing from what was read: the
+    table could not be read, and the status loop cannot tell that the cluster has no OCFS2
+    domain at all."""
+    return not whole and not ocfs2_health.without_ocfs2(cluster_id)
+
+
+def may_have_ocfs2(cluster_id):
+    """Whether a copy on this cluster may land on OCFS2: a storage is known to be there, or
+    the datastores could not be read and the cluster may have one. For a caller that follows
+    a copy, where one followed too many settles at once and one missed is never fixed."""
+    known, whole = _storages_known(cluster_id)
+    return bool(known) or _unsure(cluster_id, whole)
+
+
 def on_ocfs2(cluster_id, storage, entry=None):
     """Whether the PVE storage `storage` lies on an OCFS2 datastore (DB and cache only).
     `entry`, its /storage entry, lets a dir storage below a known mount count before a look
@@ -320,12 +343,17 @@ def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None, 
     and with `targetstorage` (a migration's map) only those it sends to `target_storage`;
     `every` for every disk, shared or not (a full clone); `every` with no `target_storage` is
     a full clone that copies each disk onto its own storage, and checks the disks already on
-    OCFS2. Reads nothing without an OCFS2 target, or with no target on a cluster without
-    OCFS2; the VM, and /storage for None, otherwise."""
+    OCFS2, a dir storage made below a known mount since the last look among them (/storage
+    tells). While the datastores cannot be read, every disk of it on a dir storage counts;
+    a volume of a block storage is never on OCFS2. Reads nothing without an OCFS2 target, or
+    with no target on a cluster without OCFS2; the VM, and /storage for None, otherwise."""
     in_place = every and target_storage is None
     if in_place:
-        known = ocfs2_storages(cluster_id)
-        if not known:
+        known, whole = _storages_known(cluster_id)
+        if _unsure(cluster_id, whole):
+            # None: which storages are on OCFS2 is not known
+            known = None
+        elif not known:
             return None
     elif not on_ocfs2(cluster_id, target_storage):
         return None
@@ -334,14 +362,21 @@ def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None, 
     except (TypeError, ValueError):
         return 'PegaProx moves nothing onto OCFS2 for a VM id it cannot read'
     base = f"/nodes/{quote(str(node), safe='')}/qemu/{vmid}"
-    cfg = None
+    cfg, unsure = None, False
     if in_place:
         # the config first: a VM with no disk on OCFS2 needs nothing more
         cfg = _get(mgr, f'{base}/config?current=1')
         if not isinstance(cfg, dict):
             return (f'The config of VM {vmid} could not be read, so PegaProx cannot tell whether a disk of it '
                     f'is on OCFS2; it does not clone the VM blind')
-        if not any(_is_disk(k, cfg[k]) and drive_storage(cfg[k]) in known for k in cfg):
+        stores = {drive_storage(cfg[k]) for k in cfg if _is_disk(k, cfg[k]) and _dir_image(cfg[k])} - {None}
+        if known is not None and stores - known:
+            listed = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
+            known = None if listed is None else known | ocfs2_storages(cluster_id, listed)
+        # while that is not known, each dir storage of the VM may be one
+        unsure = known is None
+        known = stores if unsure else stores & known
+        if not known:
             return None
     st = _get(mgr, f'{base}/status/current')
     if not isinstance(st, dict) or st.get('status') not in ('running', 'stopped'):
@@ -353,8 +388,7 @@ def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None, 
     if not isinstance(cfg, dict):
         return f'The config of VM {vmid} could not be read; PegaProx copies no disk of it onto OCFS2 blind'
     if every:
-        drives = [k for k in cfg if _is_disk(k, cfg[k])
-                  and (not in_place or drive_storage(cfg[k]) in known)]
+        drives = [k for k in cfg if _is_disk(k, cfg[k]) and (not in_place or drive_storage(cfg[k]) in known)]
     elif drives is None:
         listed = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
         if listed is None:
@@ -369,6 +403,11 @@ def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None, 
                  and ocfs2_eval.drive_options(cfg[d])[1].get('aio') not in ('native', 'threads'))
     if not bad:
         return None
+    if unsure:
+        return (f"VM {vmid} runs {', '.join(bad)} with io_uring, and PegaProx cannot tell right now whether "
+                f"they lie on OCFS2, where io_uring fails as soon as the copy grows its qcow2: the OCFS2 "
+                f"datastores or the storages could not be read. Try again in a moment, or clone the VM "
+                f"while it is stopped.")
     return (f"VM {vmid} runs {', '.join(bad)} with io_uring, and io_uring fails on OCFS2 as soon as the copy "
             f"grows its qcow2. Copy it while the VM is stopped, or set aio=native on it and stop and start "
             f"the VM first.")
@@ -421,18 +460,30 @@ def storage_route(value, source):
     return default or source
 
 
-def drives_elsewhere(mgr, node, vmid, storage):
-    """The disk keys of a VM that are not on `storage` (one id or several) now: what a
-    migration onto it may copy there, so that only those get aio once it is done. None when
-    the config cannot be read."""
-    targets = {storage} if isinstance(storage, str) else set(storage or ())
+def drives_copied(mgr, node, vmid, targetstorage, onto):
+    """The disk keys of a VM that a migration with this targetstorage copies onto one of
+    `onto`, so that only those get aio once it is done: a disk on a storage that is not
+    shared, which the map sends there (Proxmox VE leaves a disk on a shared storage where it
+    is, whatever the map says). A storage list that cannot be read counts none as shared,
+    and a drive whose storage does not read may go anywhere: one followed too many keeps
+    its aio unless it is on OCFS2 with io_uring. None when the config cannot be read."""
+    targets = {onto} if isinstance(onto, str) else set(onto or ())
     try:
         cfg = _get(mgr, f"/nodes/{quote(str(node), safe='')}/qemu/{int(vmid)}/config?current=1")
     except (TypeError, ValueError):
         return None
     if not isinstance(cfg, dict):
         return None
-    return sorted(k for k in cfg if _is_disk(k, cfg[k]) and drive_storage(cfg[k]) not in targets)
+    listed = ocfs2_health.pve_list(mgr, '/storage', timeout=API_TIMEOUT)
+    shared = {e.get('storage') for e in listed or () if str(e.get('shared', '0')).strip() in ocfs2_eval.TRUE}
+    out = []
+    for k in sorted(cfg):
+        if not _is_disk(k, cfg[k]):
+            continue
+        sid = drive_storage(cfg[k])
+        if sid is None or (sid not in shared and storage_route(targetstorage, sid) in targets):
+            out.append(k)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1093,12 +1144,28 @@ def _look_began(e):
     return (e.get('checked_at') or 0) - took
 
 
+def _missed_by(e):
+    """missed(vmid) for a cached look: True when the look says nothing of that guest's
+    drives. A look speaks for a guest whose config it read, and for one with no volume on
+    the datastores when it listed every storage there (its disks went elsewhere, or it is
+    gone)."""
+    if e.get('guests_whole'):
+        return lambda vmid: False
+    unread = e.get('guests_unread')
+    if unread is None:
+        read = set(e.get('guests_read') or ())
+        return lambda vmid: vmid not in read
+    unread = set(unread)
+    return lambda vmid: vmid in unread
+
+
 def _prune_waiting():
     """A drive waiting for its guest's stop and start leaves the list once a look that began
     after the change no longer finds its aio change pending: the guest was stopped and
     started, the disk went elsewhere, or the change was reverted (then the drive is listed
     as to fix again). A look that began before the change may have read the guest before it
-    and settles nothing. The guest leaves with its last drive."""
+    and settles nothing, nor does one that did not read the guest and cannot tell that it has
+    no volume on the datastores. The guest leaves with its last drive."""
     with _lock:
         todo = [(cid, vmid, w.get('domain'), w['at']) for cid, ws in _waiting.items() for vmid, w in ws.items()]
     looks = {}
@@ -1112,11 +1179,14 @@ def _prune_waiting():
             for it in (e or {}).get('items') or ():
                 if it.get('code') == 'disk_io_uring' and it.get('pending_fix'):
                     held.setdefault(it.get('vmid'), set()).add(it.get('disk'))
-            looks[(cid, domain)] = None if not e else (_look_began(e), held)
+            looks[(cid, domain)] = None if not e else (_look_began(e), held, _missed_by(e))
         look = looks[(cid, domain)]
         if look is None or look[0] <= at:
             continue
-        keep = look[1].get(vmid) or set()
+        _began, pend, missed = look
+        if missed(vmid):
+            continue
+        keep = pend.get(vmid) or set()
         with _lock:
             cur = (_waiting.get(cid) or {}).get(vmid)
             # a change written since the copy above is newer than the look: it stays
@@ -1346,6 +1416,7 @@ def status(cluster_id, domain, now=None, vmid_ok=None):
         row = None
     e = ocfs2_health.cached(cluster_id, domain) or {}
     checked = e.get('checked_at') or 0
+    missed = _missed_by(e)
     guests = {}
 
     def guest(vmid, node=None):
@@ -1370,7 +1441,9 @@ def status(cluster_id, domain, now=None, vmid_ok=None):
             if r['state'] == 'pending':
                 g['waiting'].append(r['drive'])
     for vmid, w in waits.items():
-        if w['at'] >= checked or vmid in guests:
+        # a look that neither read the guest nor found it without a volume there says nothing
+        # of its wait
+        if w['at'] >= checked or vmid in guests or missed(vmid):
             g = guest(vmid, w.get('node'))
             g['name'] = g['name'] or w.get('name') or ''
             # what the write saw, until the live view says otherwise

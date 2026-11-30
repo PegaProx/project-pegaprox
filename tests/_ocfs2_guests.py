@@ -146,7 +146,7 @@ class GuestApi:
 
 def cache_domain(api, cid=CID, name=N.CLUSTER, managed=True, checked_at=None, storages=None):
     """Put a status look at the domain into the cache of ocfs2_health, with the disk items the
-    evaluation finds in the guests of `api` as they are now."""
+    evaluation finds in the guests of `api` as they are now; the look read every guest."""
     on = ocfs2_eval.storages_on_mounts(api.storages if storages is None else storages, [MP])
     guests = [{'node': g['node'], 'vmid': v, 'type': 'qemu', 'config': dict(g['config']),
                'pending': dict(g['pending'])} for v, g in sorted(api.guests.items())]
@@ -155,7 +155,8 @@ def cache_domain(api, cid=CID, name=N.CLUSTER, managed=True, checked_at=None, st
              'datastores': [{'storeid': 'ocfsdata', 'wwid': N.DATA, 'uuid': N.DATA_UUID, 'mountpoint': MP,
                              'storages': sorted(on) if not managed else []}],
              'checked_at': time.time() if checked_at is None else checked_at, 'duration_s': 0.1,
-             'deadline_s': 60, 'lawinmoves': {}, 'storages_on': {sid: MP for sid in on}}
+             'deadline_s': 60, 'lawinmoves': {}, 'storages_on': {sid: MP for sid in on},
+             'guests_read': [g['vmid'] for g in guests], 'guests_whole': True}
     with ocfs2_health._lock:
         ocfs2_health._cache[(cid, name)] = entry
     if not managed:

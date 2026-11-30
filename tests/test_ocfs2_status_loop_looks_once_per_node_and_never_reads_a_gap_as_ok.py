@@ -25,6 +25,7 @@ DISK = 'ocfsdata:101/vm-101-disk-0.qcow2,size=32G'
 @pytest.fixture
 def loop(db, monkeypatch):
     monkeypatch.setattr(H, '_cache', {})
+    monkeypatch.setattr(H, '_domain_clusters', [None])
     monkeypatch.setattr(H, '_discovered', {})
     monkeypatch.setattr(H, '_inflight', set())
     monkeypatch.setattr(H, '_active_since', [None])
@@ -289,8 +290,10 @@ def test_no_time_left_for_the_guest_configs_is_unknown_and_reads_none(loop, monk
     # the contents fit in, the configs no more
     clock = iter([0.0, 0.0, 10.0, 10.0, 10.0])
     monkeypatch.setattr(H, '_mono', lambda: next(clock))
-    guests, unknown, _notes = H.guests_on(seen, ['node1'], on, 5.0)
+    guests, unknown, _notes, held = H.guests_on(seen, ['node1'], on, 5.0)
     assert guests == [] and [u['why'] for u in unknown] == ['no time left for the configs of 1 guest(s)']
+    # the guest still has its volume there, read or not
+    assert held == {GUEST}
     assert not [p for p in pve.asked if p.endswith('/pending')]
 
 

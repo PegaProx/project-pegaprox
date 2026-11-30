@@ -224,9 +224,11 @@ def test_pruning_drops_a_wait_a_newer_look_found_fine_and_reads_each_look_once(r
     def cached(cid, name):
         reads.append(name)
         return {'checked_at': 200.0, 'items': [{'code': 'disk_io_uring', 'vmid': 432, 'disk': 'scsi0',
-                                                'pending_fix': True}]}
+                                                'pending_fix': True}],
+                'guests_read': [431, 432], 'guests_whole': True}
     monkeypatch.setattr(H, 'cached', cached)
     A._prune_waiting()
+    # 433 was not read by a look that read every guest on the datastores: it has no disk there now
     assert sorted(A._waiting[CID]) == [432] and reads == [N.CLUSTER]
 
 
