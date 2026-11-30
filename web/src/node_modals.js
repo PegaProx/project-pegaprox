@@ -3272,6 +3272,20 @@
             return t('qdeviceConnectedOf').replace('{up}', answered.filter(n => n.connected).length).replace('{n}', answered.length);
         }
 
+        // the one next step for nodes without a daemon, by the node count of the cluster: set up
+        // again only where Proxmox VE supports a QDevice. The buttons are named by their own labels,
+        // and only for someone who has them (access: useQnetdAccess); anyone else is told who does
+        function qdeviceMissingStep(t, count, access) {
+            const even = count % 2 === 0;
+            if (!access) return even ? t('qdeviceMissingEvenAdmin') : t('qdeviceMissingOddAdmin').replace('{n}', () => String(count));
+            const removeLabel = () => t('qdevRemove');
+            if (even) {
+                return t('qdeviceMissingEven').replace('{remove}', removeLabel).replace('{setup}', () => t('qdevSetup'))
+                    .replace('{install}', () => t('qdevInstallPackages'));
+            }
+            return t('qdeviceMissingOdd').replace('{remove}', removeLabel).replace('{n}', () => String(count));
+        }
+
         function QdeviceDot({ q }) {
             const { t } = useTranslation();
             const tone = qdeviceTone(q);
@@ -3280,6 +3294,8 @@
 
         function QdeviceDetail({ q, clusterName, clusterId, corporate = false, onClose, onChanged }) {
             const { t } = useTranslation();
+            // what QdeviceRemoveButton checks too: whether this user has Remove and Set up at all
+            const access = useQnetdAccess();
             const d = q && q.present ? q : null;
             const muted = corporate ? { color: 'var(--corp-text-secondary)' } : undefined;
             const remove = (
@@ -3314,6 +3330,27 @@
                 <div data-qdevice-stale="" className={corporate ? 'p-2 text-[12px]' : 'bg-yellow-500/10 border border-yellow-500/30 rounded p-3 text-sm text-yellow-300'}
                     style={corporate ? { border: '1px solid var(--color-warning)', color: 'var(--color-warning)' } : undefined}>
                     {t('qdeviceStale')}
+                </div>
+            ) : null;
+            // LW Nov 2026 - nodes that answered without a daemon next to a QDevice: what a node that
+            // joined after the setup looks like, or one whose daemon stopped. Not asked or no answer
+            // says nothing either way, and a stale read is no reason to send anyone off removing it
+            const nodeCount = ((d && d.nodes) || []).length;
+            const lacking = d && !d.stale ? (d.nodes || []).filter(n => n && n.answered && n.present === false).map(n => n.node) : [];
+            const warnColor = corporate ? { color: 'var(--color-warning)' } : undefined;
+            const lackNote = lacking.length ? (
+                <div data-qdevice-lacking={lacking.join(',')} data-qdevice-lacking-count={nodeCount % 2 === 0 ? 'even' : 'odd'}
+                    className={corporate ? 'flex items-start gap-2 p-2 text-[12px]' : 'flex items-start gap-2 bg-yellow-500/10 border border-yellow-500/30 rounded p-3 text-sm text-gray-300'}
+                    style={corporate ? { border: '1px solid var(--color-warning)', color: 'var(--corp-text-secondary)' } : undefined}>
+                    <span className={corporate ? 'flex flex-shrink-0' : 'flex flex-shrink-0 text-yellow-300'} style={warnColor}><Icons.AlertTriangle /></span>
+                    <div className="space-y-1">
+                        <div className={corporate ? 'font-medium' : 'font-medium text-yellow-300'} style={warnColor}>
+                            {t('qdeviceMissingNodes').replace('{nodes}', () => lacking.join(', '))}
+                        </div>
+                        <div>{t('qdeviceMissingWhy')}</div>
+                        <div data-qdevice-lacking-step={access ? 'buttons' : 'admin'}>{qdeviceMissingStep(t, nodeCount, access)}</div>
+                        <div data-qdevice-lacking-stopped="">{t('qdeviceMissingStopped')}</div>
+                    </div>
                 </div>
             ) : null;
             const rows = ((d && d.nodes) || []).map(n => {
@@ -3371,6 +3408,7 @@
                     <div className="p-4 space-y-4">
                         {note}
                         {staleNote}
+                        {lackNote}
                         {!d &&<div className="text-[13px]" style={muted}>{t('qdeviceNoDaemon')}</div>}
                         {d && (
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -3415,6 +3453,7 @@
                         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-sm">
                             {note}
                             {staleNote}
+                            {lackNote}
                             {!d &&<div className="text-gray-400">{t('qdeviceNoDaemon')}</div>}
                             {d && (
                                 <>

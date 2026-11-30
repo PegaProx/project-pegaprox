@@ -28,7 +28,10 @@ LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 KEYS = ['qdeviceTitle', 'qdeviceQnetdHost', 'qdeviceModel', 'qdeviceAlgorithm', 'qdeviceTieBreaker', 'qdeviceState',
         'qdeviceLastPoll', 'qdeviceEchoReply', 'qdeviceAnsweredBy', 'qdeviceApiHost', 'qdevicePerNode',
         'qdeviceNoDaemon', 'qdeviceNotAsked', 'qdeviceNoAnswer', 'qdeviceReadAt', 'qdeviceConnectedOf', 'qdeviceNote',
-        'qdeviceAlertTitle', 'qdeviceAlertHelp', 'qdeviceAlertSummary', 'qdeviceStale']
+        'qdeviceAlertTitle', 'qdeviceAlertHelp', 'qdeviceAlertSummary', 'qdeviceStale',
+        # the note on nodes without a daemon (test_qdevice_view_says_what_to_do_for_a_node_without_daemon_ui.py)
+        'qdeviceMissingNodes', 'qdeviceMissingWhy', 'qdeviceMissingEven', 'qdeviceMissingOdd', 'qdeviceMissingEvenAdmin',
+        'qdeviceMissingOddAdmin', 'qdeviceMissingStopped']
 NOTE_EN = ('The QNetd host is not a Proxmox node. PegaProx sees it only through the QDevice daemons of the '
            'cluster nodes: its connection state and answer times, not its own CPU, memory or updates.')
 STALE_EN = 'Not readable right now - showing what was read last'
