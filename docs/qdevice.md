@@ -366,7 +366,7 @@ The setup is a wizard in three steps:
    the cluster certificate put in place, corosync-qdevice started) and in the cluster
    (the `quorum.device` section in `corosync.conf` with address and port, corosync
    reloaded, the expected votes before and after) - with the warnings and the checks
-   below. Tick **I agree that PegaProx makes these changes on <cluster>**, then
+   below. Tick **I agree that PegaProx makes these changes on** *cluster*, then
    **Start setup**.
 
 Working out the plan changes nothing anywhere. Any change of an option works it out again
@@ -595,20 +595,74 @@ helper for each connection, nothing needs a restart. Updating corosync-qnetd res
 for a moment. The clusters keep quorum while all their nodes run; plan it outside rolling
 updates of those clusters.
 
+## Adding or removing nodes
+
+A setup covers the nodes that are in the cluster at that time. `pvecm qdevice setup` expects
+corosync-qdevice installed on each of them beforehand; the setup in PegaProx installs it where
+it is missing, with **Install corosync-qdevice where it is missing**. Each node then gets its
+certificate in `/etc/corosync/qdevice` and the daemon enabled and started. A node that joins
+later gets the `quorum.device` section with `corosync.conf`, but no certificate and no
+running daemon, often not even the package. The Proxmox VE documentation (Cluster Manager,
+Corosync External Vote Support) says to remove the QDevice before you add or remove a node;
+once the node count is even again, it can be set up again.
+
+PegaProx shows a node like that in the QDevice view of the cluster as **No QDevice daemon**,
+and a note above the nodes names it and gives the next step: an administrator on an instance
+that acts reads it with the names of the buttons, anyone else reads that an administrator can
+do it. A QDevice alert rule raises `QDevice daemon not answering on <node>` for it.
+Only a node that answered without a daemon counts: one PegaProx did not ask, or that gave no
+answer, may well run its daemon and is not named. A node that was part of the setup and whose
+daemon stopped looks the same; there `systemctl start corosync-qdevice` on that node is
+enough (see [Troubleshooting](#troubleshooting)).
+
+To get the vote of every node again after a node joined:
+
+1. **Remove QDevice** in the QDevice view of the cluster. Every node of the cluster has to
+   be online for it. `pvecm qdevice remove` takes the QDevice out of `corosync.conf` first
+   and then stops and disables the daemon node by node; on a node without the package that
+   step fails and pvecm gives up. PegaProx then does the rest itself - the daemon stopped
+   and disabled and `/etc/corosync/qdevice` removed on every node, `corosync-cfgtool -R` on
+   one - and the job log says so. Removing it by hand instead, install `corosync-qdevice` on
+   the new node first (`apt install corosync-qdevice`).
+2. **Even node count:** **Set up QDevice** next to the nodes, as in
+   [Set up a cluster](#set-up-a-cluster), with **Install corosync-qdevice where it is missing**
+   left ticked (the default): that puts the package on the new node. If you pick the same
+   QNetd host, it may still hold the certificate of the first setup; the plan or the run
+   offers to replace it, as described under [Set up a cluster](#set-up-a-cluster), and here
+   that certificate is this cluster's own.
+
+   **Odd node count:** leave it removed. Proxmox VE advises against a QDevice for an odd
+   number of nodes, and PegaProx refuses to set one up. Once the count is even again, set
+   it up as above.
+
+To take a node out, remove the QDevice while that node still runs (again every node has to be
+online), then power the node off and remove it from the cluster with `pvecm delnode` as the
+Proxmox VE documentation describes, and set the QDevice up again if the count is even. A node
+that is already down for good leaves no other order: `pvecm qdevice remove` refuses while a
+node is offline, so remove that node from the cluster first, then the QDevice.
+
 ## Remove
 
 **A cluster's QDevice:** **Remove QDevice** in the cluster's QDevice view (type `REMOVE`
 to confirm). PegaProx runs `pvecm qdevice remove` on one node, drops the attachment, and
 has the helper take out the firewall rules it added for that cluster on the QNetd host
 (only those, see [The firewall](#the-firewall); one it cannot take out is a warning in the
-job log). `pvecm qdevice remove` by hand on a node does the same on the cluster side, but PegaProx
+job log). Every node of the cluster has to be online: pvecm refuses otherwise, and the job
+fails with its message. Where pvecm stops after it took the QDevice out of `corosync.conf` -
+on a node without corosync-qdevice, see [Adding or removing nodes](#adding-or-removing-nodes) -
+PegaProx stops and disables the daemon on every node itself and reloads corosync; a node it
+cannot do that on is a warning in the job log with the commands to run there.
+`pvecm qdevice remove` by hand on a node does the same on the cluster side, but PegaProx
 does not notice it: the cluster stays attached to that QNetd host in PegaProx (the host's
 card still lists it and **Delete** on the card is refused), and the firewall rules PegaProx
 added for it stay on the QNetd host. So remove a QDevice that PegaProx set up with
 **Remove QDevice**. After a removal by hand, delete those rules on the QNetd host by hand
 (ufw: the rules with the comment `pegaprox-qnetd <cluster>`; firewalld: the rich rules for
 the node addresses); to clear the attachment, set the QDevice of that cluster up again with
-PegaProx and then use **Remove QDevice**. The
+PegaProx and then use **Remove QDevice**. Where that setup is refused (an odd node count), the
+request behind **Remove QDevice** clears it as well: `POST /api/clusters/<id>/qdevice/remove`
+as an administrator (see [the API description](openapi.md)) runs pvecm, which answers that the
+cluster has no QDevice, and then drops the attachment and the firewall rules. The
 cluster's certificate stays on the QNetd host; it is harmless there, and the plan of a later
 setup of a cluster of that name shows it and offers to replace it.
 
@@ -770,6 +824,19 @@ by hand.
 **`corosync-qdevice` missing on a node** - tick
 **Install corosync-qdevice where it is missing**, or `apt install corosync-qdevice` on
 each node.
+
+**No QDevice daemon on one node** - the QDevice view lists the node as
+**No QDevice daemon** while the cluster has a QDevice. Most often the node joined the
+cluster after the QDevice was set up: see [Adding or removing nodes](#adding-or-removing-nodes).
+If the node was part of the setup, its daemon stopped: `systemctl start corosync-qdevice` on
+that node starts it again, and `systemctl status corosync-qdevice` and
+`journalctl -u corosync-qdevice` there say why it stopped. A `pvecm qdevice remove` by hand
+that stopped at a node without the package has taken the QDevice out of `corosync.conf`
+already; finish what it left undone - `systemctl stop corosync-qdevice` and
+`systemctl disable corosync-qdevice` on every node that has the package, then
+`corosync-cfgtool -R` on one node. PegaProx's attachment of that cluster stays after a removal
+by hand; [Remove](#remove) says how to clear it. With an even node count, set the QDevice up
+again.
 
 **"dnf finds no corosync-qnetd"** (or yum, zypper) - on RHEL and its rebuilds,
 corosync-qnetd is in the High Availability repository: `dnf config-manager --set-enabled
