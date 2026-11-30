@@ -104,11 +104,11 @@ STEP=__STEP__
 printf '~~pp-ocfs2-step %s 1\n' "$STEP"
 _end() { printf '~~end pp-ocfs2-step %s %s\n' "$STEP" "$1"; exit "$2"; }
 _refuse() { printf 'refused %s\n' "$*"; _end refused 3; }
-# shellcheck disable=SC2329 # the helpers below are the frame of every step, not all use each
+# shellcheck disable=SC2317,SC2329 # the helpers below are the frame of every step, not all use each
 _fail() { printf 'failed %s\n' "$*"; _end failed 1; }
 _safe() { local s=${1//[![:print:]]/?}; printf '%s' "${s:0:300}"; }
 # lines of a command's output, never more than a screen of them
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 _log() { local l n=0; while IFS= read -r l; do n=$((n + 1)); [ "$n" -le 40 ] || break; printf 'log %s\n' "$(_safe "$l")"; done; }
 
 declare -A DOC=()
@@ -155,7 +155,7 @@ OUT=
 RC=0
 # shellcheck disable=SC2034 # a step that reads no list from OUT leaves it be
 CUT=0
-# shellcheck disable=SC2329,SC2034
+# shellcheck disable=SC2317,SC2329,SC2034
 _bounded() {
   local t=$1 fd line stop end
   shift
@@ -185,7 +185,7 @@ _PARTS = collections.OrderedDict([
 '''),
     ('rx_pkg', r'''RX_PKG='^[a-z0-9][a-z0-9+.-]{0,63}$'
 '''),
-    ('sc', r'''# shellcheck disable=SC2329 # through _bounded
+    ('sc', r'''# shellcheck disable=SC2317,SC2329 # through _bounded
 _sc() { systemctl "$@" 2>&1; }
 
 '''),
@@ -209,7 +209,7 @@ _dm_of() {
   [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
   DM=$d
 }
-# shellcheck disable=SC2329 # a step that reads no size leaves it be
+# shellcheck disable=SC2317,SC2329 # a step that reads no size leaves it be
 _bytes_of() {
   local s=
   IFS= read -r s 2>/dev/null < "$ROOT/sys/block/$1/size" || [ -n "$s" ] || { echo 0; return; }
@@ -290,7 +290,7 @@ HITS=0
 _hit() { printf 'hit %s\n' "$(_safe "$*")"; HITS=$((HITS + 1)); }
 # the slow reads come first, so that what tells whether something uses the LUN is looked
 # at last, right before mkfs
-# shellcheck disable=SC2329 # through _bounded
+# shellcheck disable=SC2317,SC2329 # through _bounded
 _zero() {
   dd if="$ROOT$DEV" bs=1M iflag=direct,skip_bytes,count_bytes skip="$1" count=16777216 status=none |
     cmp -s -n 16777216 - /dev/zero
@@ -363,7 +363,7 @@ esac
 
 # the last look: the same map behind the same link with the size the plan saw, and time
 # left for mkfs within the wait
-_dm_of "$WWID" && [ "$DM" = "$FIRST" ] || _refuse "the map of $WWID changed while it was checked"
+{ _dm_of "$WWID" && [ "$DM" = "$FIRST" ]; } || _refuse "the map of $WWID changed while it was checked"
 [ "$(_bytes_of "$DM")" = "$SIZE" ] || _refuse "the size of $WWID changed while it was checked"
 [ "$SECONDS" -le "$CHECK_BUDGET" ] || _refuse "the checks took ${SECONDS}s, too long to format inside PegaProx's wait"
 printf 'mkfs start\n'
@@ -448,7 +448,7 @@ _doc
 _need CLUSTER WWIDS
 CLUSTER=${DOC[CLUSTER]}
 CONF=$ROOT/etc/ocfs2/cluster.conf
-[ -f "$CONF" ] && [ ! -L "$CONF" ] || _refuse "there is no /etc/ocfs2/cluster.conf to add regions to"
+[[ -f $CONF && ! -L $CONF ]] || _refuse "there is no /etc/ocfs2/cluster.conf to add regions to"
 grep -qxF "	name = $CLUSTER" "$CONF" || _refuse "/etc/ocfs2/cluster.conf does not describe $CLUSTER"
 IFS=, read -r -a wwids <<< "${DOC[WWIDS]}"
 declare -A uuid=()
@@ -541,7 +541,7 @@ _keep_sysctl() {
   [ ! -L "$KEPT" ] || { WHY="${KEPT#"$ROOT"} is a symbolic link"; return 1; }
   [ ! -e "$KEPT" ] || return 0
   a=$(_kernel panic_on_oops); b=$(_kernel panic)
-  [[ $a =~ ^-?[0-9]{1,10}$ ]] && [[ $b =~ ^-?[0-9]{1,10}$ ]] || { WHY="panic_on_oops and panic could not be read"; return 1; }
+  { [[ $a =~ ^-?[0-9]{1,10}$ ]] && [[ $b =~ ^-?[0-9]{1,10}$ ]]; } || { WHY="panic_on_oops and panic could not be read"; return 1; }
   mkdir -p -- "${KEPT%/*}"
   tmp=$(mktemp "${KEPT%/*}/.ocfs2-sysctl-XXXXXX") || { WHY="no temporary file next to ${KEPT#"$ROOT"}"; return 1; }
   # errexit does not hold inside _act: a short write would become the baseline for good
@@ -568,19 +568,19 @@ _act() {
       # removing the file changes nothing until the next boot: the node gets its own
       # values back now
       if [ ! -e "$KEPT" ] && [ ! -L "$KEPT" ]; then _ok "nothing kept"; return 0; fi
-      [ -f "$KEPT" ] && [ ! -L "$KEPT" ] || { WHY="${KEPT#"$ROOT"} is not a plain file"; return 1; }
+      [[ -f $KEPT && ! -L $KEPT ]] || { WHY="${KEPT#"$ROOT"} is not a plain file"; return 1; }
       local k line n=0 oops='' pan=''
       while IFS= read -r line; do
         n=$((n + 1))
         k=${line%%=*}; v=${line#*=}
-        [ "$n" -le 2 ] && [[ $v =~ ^-?[0-9]{1,10}$ ]] || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+        { [ "$n" -le 2 ] && [[ $v =~ ^-?[0-9]{1,10}$ ]]; } || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
         case $k in
           panic_on_oops) [ -z "$oops" ] && oops=$v ;;
           panic) [ -z "$pan" ] && pan=$v ;;
           *) false ;;
         esac || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
       done < "$KEPT"
-      [ -n "$oops" ] && [ -n "$pan" ] || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+      [[ -n $oops && -n $pan ]] || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
       if ! { printf '%s\n' "$oops" > "$ROOT/proc/sys/kernel/panic_on_oops" && printf '%s\n' "$pan" > "$ROOT/proc/sys/kernel/panic"; }; then
         WHY="panic_on_oops and panic could not be set back"
         return 1
@@ -709,7 +709,7 @@ _only_ours() {
   [ "$rc" != 2 ] || _fail "$CONF names no single LUN, so whether the OCFS2 at $MP is $ID cannot be told; it stays mounted"
   [ "$rc" = 0 ] || _fail "$MP holds an OCFS2 filesystem that is not on the LUN of $ID; it stays mounted"
 }
-# shellcheck disable=SC2329 # through _bounded
+# shellcheck disable=SC2317,SC2329 # through _bounded
 _fuser() { fuser -vm "$MP" 2>&1; }
 # the processes on the mount, as fuser -v lists them; nothing is ever killed
 _users() {
@@ -785,7 +785,7 @@ HOST=$(hostname -s 2>/dev/null || true)
 [[ $HOST =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || _fail "the short host name of this node is not one Proxmox VE takes"
 # each probe writes a file of its own: the gate probes the same mount on its own schedule,
 # and a probe that hangs may still hold its file when the next one runs
-# shellcheck disable=SC2329 # through _bounded, like _uring
+# shellcheck disable=SC2317,SC2329 # through _bounded, like _uring
 _odirect() {
   local f rc=1
   f=$(mktemp -- "$1.XXXXXX") || return 1
@@ -798,7 +798,7 @@ _odirect() {
 }
 # a fresh qcow2 that grows under io_uring with O_DIRECT: what fails with EIO on OCFS2 over
 # dm-multipath, where PVE picks io_uring for a disk without an aio setting
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 _uring() {
   local f rc=0
   f=$(mktemp -- "$1.XXXXXX") || return 3
