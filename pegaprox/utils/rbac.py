@@ -749,6 +749,8 @@ def check_tenant_quota(tenant_id, add_cores=0, add_mem_gb=0, add_vms=1, add_disk
             # a cluster that did not answer cannot show that a held guest arrived
             rows = None if getattr(vms, 'unavailable', False) is True else {}
             for vm in (vms or []):
+                if not counts_as_guest(vm):
+                    continue
                 fp = guest_footprint(vm, alloc)
                 used_vms += 1
                 used_cores += fp['cores']
@@ -826,6 +828,17 @@ def _num(v):
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def counts_as_guest(row):
+    """True for a row of the guest list that is a tenant's VM or container. Templates the
+    hoster keeps for deploys are nobody's guests, and the XCP-ng and ESXi managers put their
+    hosts into the same list, which counted each host as a VM with all its cores and memory.
+    A row without a type still counts, as before: undercounting is the side a quota must
+    not err on. MK Dec 2026"""
+    if not isinstance(row, dict):
+        return False
+    return row.get('type') in (None, 'qemu', 'lxc') and row.get('template') not in (1, '1', True)
 
 
 def guest_footprint(row, alloc=None):
