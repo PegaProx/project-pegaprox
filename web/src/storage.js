@@ -2000,15 +2000,6 @@
             ) : (
                 /* Storage Balancing Tab with Storage Clusters */
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    {/* Experimental warning */}
-                    <div className="lg:col-span-3 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-xl flex items-center gap-3">
-                        <span className="text-2xl">🧪</span>
-                        <div>
-                            <p className="text-yellow-400 font-medium">{t('experimentalFeature') || 'Experimental Feature'}</p>
-                            <p className="text-yellow-300/70 text-sm">{t('storageBalancingExperimental') || 'Storage Balancing is still experimental. We appreciate your feedback!'}</p>
-                        </div>
-                    </div>
-                    
                     {/* Storage Clusters List */}
                             <div className="lg:col-span-1 bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden">
                                 <div className="p-4 border-b border-proxmox-border bg-proxmox-dark flex justify-between items-center">
