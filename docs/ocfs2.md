@@ -473,7 +473,8 @@ the password). The job takes the domain down itself
 domain.conf on every node, reads back what each node runs, keeps the new dead time and
 brings the domain back. A node that came up meanwhile with the old threshold, after a
 reboot for example, makes the job put the old files back everywhere; one that came up with
-the new one is part of the change.
+the new one is part of the change. When the job fails after that, such a node goes down
+again and comes back with the old files, so every node ends on one threshold.
 
 The status says when a shorter one is possible (`dead_time_fast_possible`). It warns when
 a domain runs the fast one while neither its regions nor its paths allow it any more, and
@@ -494,6 +495,8 @@ does it itself, and its plan refuses while:
   or its HA resource wants it started (`window_ha_started`): shut them down first;
 - a node is out for maintenance (`window_node_in_maintenance`), cannot be read, or its
   o2cb.service is starting or stopping;
+- a node has an OCFS2 mounted that is none of the domain's datastores
+  (`window_foreign_mount`): o2cb stops only with nothing mounted;
 - a filesystem check runs (`fsck_running`);
 - a Proxmox VE storage on a datastore has no `is_mountpoint`
   (`window_storage_not_mountpoint`): with the datastore unmounted Proxmox VE would write
@@ -504,10 +507,13 @@ maintenance marker on every node first, so the retry timer starts nothing, the m
 refuse and the gate leaves HA alone; then it unmounts every datastore through its unit and
 stops o2cb. At its end it starts o2cb where it stopped it, checks each node against the
 domain, removes the marker and mounts the datastores where they were. A failure before the
-change is kept takes all of it back. After that the job goes forward, ends as partial and
-names what did not come back; the retry timer mounts the rest once o2cb runs. A node that
-still holds the marker shows as `maint_marker_stale`: rejoin it. Proxmox VE shows the
-storages on the datastores as unavailable meanwhile. This has not run in the lab yet.
+change is kept takes all of it back, on every node a step went to (one whose answer got lost
+may have done it); Repair regions puts the old region files back on every node before o2cb
+starts again, and its database step is kept whole or not at all. After that the job goes
+forward, also when it may no longer write (its lease, the switch, the HA role), ends as
+partial and names what did not come back; the retry timer mounts the rest once o2cb runs. A
+node that still holds the marker shows as `maint_marker_stale`: rejoin it. Proxmox VE shows
+the storages on the datastores as unavailable meanwhile. This has not run in the lab yet.
 
 PegaProx also checks it against HA: Proxmox VE HA restarts the guests of a dead node about
 120 s after it went, and the other nodes need about 30 s past the dead time to recover its
@@ -542,8 +548,9 @@ timeouts through the QEMU guest agent, on demand:
   timeout, set by hand or by another rule, is never lowered, and a guest that already
   waits long enough is left alone. Only what reads back counts as done. No command goes
   into a guest after the call has answered; a change that was sent and did not report
-  back in time is listed as `unconfirmed`, so check that guest again. Every guest is
-  audited.
+  back as set (no answer in time, or an agent error or an answer PegaProx cannot read
+  once Proxmox VE took it) is listed as `unconfirmed`, so check that guest again. Every
+  guest is audited.
 
 The status shows `guest_timeouts_unchecked` until this PegaProx checked the domain (the
 result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
@@ -761,9 +768,11 @@ on the node itself, with 128 KiB clusters split into subclusters (`extended_l2`)
 then attaches them. That avoids the zero fill around a first write: in the lab small first
 writes on thin got 1.8 times faster, level with thin on ext4. Whatever refuses or fails on
 the way falls back to Proxmox VE's own allocation of the same drive, and the answer says
-so. Disks made in the Proxmox VE GUI keep 64 KiB; on a volume-chain storage Proxmox VE 9.3
-gives every snapshot overlay this layout by itself. Subcluster disks made by PegaProx have
-not run in the lab yet.
+so. A call that gets no answer, or an answer that does not say how it ended (a proxy that
+lost the node behind it, such as 596 from pveproxy), may still be carried out: PegaProx
+deletes no disk it made then and names each one in the answer. Disks made in the Proxmox
+VE GUI keep 64 KiB; on a volume-chain storage Proxmox VE 9.3 gives every snapshot overlay
+this layout by itself. Subcluster disks made by PegaProx have not run in the lab yet.
 
 ### Discard and the daily trim
 
