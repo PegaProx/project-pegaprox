@@ -1172,6 +1172,11 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     if cloned.get('_cicustom_user'):
         # PVE would write that file as the user data, without the login asked for
         return 'the template brings its own Cloud-Init user data'
+    boot = cloned.get('boot_disk') or facts['boot_disk']
+    boot_gb = cloned.get('_boot_gb') or facts['_boot_gb']
+    if form['disk'] < boot_gb:
+        # PVE cannot shrink it, and the quota holds only the disk asked for
+        return 'the template grew after it was checked, so the VM is larger than the disk asked for'
     # no bridge is set: the VM keeps the template's NIC. sockets as checked and counted: the
     # template's may have changed before the clone copied them
     ci = {'cores': form['cores'], 'sockets': facts['_sockets'], 'memory': form['memory'],
@@ -1189,12 +1194,12 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
         ci['delete'] = ','.join(delete)
     if not mgr.update_vm_config(node, new_vmid, 'qemu', ci).get('success'):
         return 'configuring the VM failed'
-    if form['disk'] > facts['_boot_gb']:
+    if form['disk'] > boot_gb:
         # the template's own boot disk, not always scsi0. Not resize_vm_disk: it answers before
         # PVE has run the resize, and a failed resize only shows in that task
         url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/qemu/{new_vmid}/resize"
         try:
-            resp = mgr._api_put(url, data={'disk': facts['boot_disk'], 'size': f"{form['disk']}G"})
+            resp = mgr._api_put(url, data={'disk': boot, 'size': f"{form['disk']}G"})
             upid = resp.json().get('data') if resp.status_code == 200 else None
         except Exception:
             # _api_put passes a timeout or a dropped connection on; the VM still has to be removed

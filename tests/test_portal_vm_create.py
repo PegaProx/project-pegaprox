@@ -1081,3 +1081,17 @@ def test_a_clone_that_cannot_take_the_login_is_removed(api, estate, monkeypatch,
     assert m.delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
     assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'so it was removed' in d], audits
     assert '105' not in rbac.load_vm_acls().get('cluster_a', {})
+
+
+def test_a_template_that_grew_before_the_clone_is_removed(api, estate, monkeypatch, audits):
+    """PVE cannot shrink the clone's boot disk, and the quota holds only the disk asked for."""
+    m = estate['cluster_a']
+    copied = {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}
+    _template_config(m, clone=dict(copied, scsi0='local-lvm:vm-105-disk-0,size=10G'))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert isinstance(res, tuple) and res[1] == 500 and 'grew' in res[0]['error'], res
+    m.update_vm_config.assert_not_called()
+    assert m.delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
