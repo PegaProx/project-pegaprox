@@ -39,7 +39,7 @@ def test_a_removal_that_ends_below_three_with_a_mount_is_refused():
 
 def test_a_dead_region_at_three_with_a_mount_cannot_leave():
     got = R.feasible({'count': 3, 'dead': ['U1'], 'remove': [], 'after': 3}, running(), mounted_after=True)
-    assert codes(got) == ['region_dead_pinned'] and 'unmounts' in got[0]['message']
+    assert codes(got) == ['region_dead_pinned'] and 'Repair regions runs offline' in got[0]['message']
     assert R.feasible({'count': 4, 'dead': ['U1'], 'remove': [], 'after': 3}, running(), mounted_after=True) == []
     assert R.feasible({'count': 3, 'dead': ['U1'], 'remove': [], 'after': 3}, running(), mounted_after=False) == []
 

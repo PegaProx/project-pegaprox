@@ -120,6 +120,8 @@ TITLES = {
     'storage_not_mountpoint': 'a storage has no is_mountpoint',
     'storage_mountpoint_wrong_path': 'a storage waits for the wrong mountpoint',
     'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
+    # a warning for the modes that make new space slow on OCFS2, information for the others
+    'storage_preallocation_mode': 'how a storage allocates new disks',
     'storage_not_shared': 'a storage is not marked shared',
     'storage_content_unsupported': 'a storage takes more than images',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
@@ -452,7 +454,7 @@ def _managed_target(d, running=None):
         'display_name': d.get('display_name') or '', 'nodes': nodes,
         'domain': {
             'cluster_name': d['name'], 'threshold': d['threshold'], 'generation': d.get('generation') or None,
-            'managed': True,
+            'managed': True, 'cluster_id': d['cluster_id'],
             'nodes': {n['node']: {'number': n['number'], 'ip': n['ip']} for n in d['nodes']},
             # the region LUNs in o2cb's order, a datastore's among them where it is one
             'hb_wwids': [r['wwid'] for r in d.get('regions') or []],
@@ -462,12 +464,14 @@ def _managed_target(d, running=None):
             'placement_ack': d.get('placement_ack') or '',
             'pending': pending_of(d, running),
             'ha_expected': d.get('ha_expected', True), 'pause_on_error': d.get('pause_on_error', False),
+            'dead_time': d.get('dead_time') or 'standard', 'dead_time_basis': d.get('dead_time_basis') or '',
+            'plan_nodes': d.get('plan_nodes') or 0,
             'datastores': [{'storeid': s['storeid'], 'wwid': s['wwid'], 'uuid': s['fs_uuid'],
                             'size_bytes': s['size_bytes'], 'slots': s['slots'],
                             'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
                             'preallocation': s.get('preallocation', 'off'), 'guest_trim': s.get('guest_trim', False),
                             'space_reclaim': s.get('space_reclaim', 'daily'), 'fs_features': s.get('fs_features', ''),
-                            'created_at': s.get('created_at')}
+                            'subclusters': s.get('subclusters', False), 'created_at': s.get('created_at')}
                            for s in d['datastores']],
         },
     }

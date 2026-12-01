@@ -2953,6 +2953,11 @@ class PegaProxDB:
                         CHECK (pending = '' OR (json_valid(pending) AND json_type(pending) = 'object')),
                     ha_expected INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1)),
                     pause_on_error INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1)),
+                    dead_time TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN ('standard', 'fast')),
+                    dead_time_basis TEXT NOT NULL DEFAULT ''
+                        CHECK (dead_time_basis IN ('', 'spread', 'measured')),
+                    plan_nodes INTEGER NOT NULL DEFAULT 0
+                        CHECK (typeof(plan_nodes) = 'integer' AND plan_nodes BETWEEN 0 AND 32),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -2962,8 +2967,11 @@ class PegaProxDB:
             # what domain.conf carries besides the rows above (the switch of the gate, the
             # iSCSI targets the SAN unit logs in, the packages the apt hook guards), how many
             # regions the domain aims for and on which arrays, the o2cb numbers that left, a
-            # node or region change not finished yet, and two options. Tables made before
-            # these columns get them here
+            # node or region change not finished yet, two options, the dead time mode its
+            # threshold was worked out with and what allowed a fast one (the spread of the
+            # regions, or the measured paths the admin vouched for), and the most nodes it is
+            # planned for (0: never said, older rows). Tables made before these columns get
+            # them here
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
             for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
                               ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
@@ -2978,7 +2986,13 @@ class PegaProxDB:
                               ('pending', "TEXT NOT NULL DEFAULT '' CHECK (pending = '' OR "
                                           "(json_valid(pending) AND json_type(pending) = 'object'))"),
                               ('ha_expected', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1))"),
-                              ('pause_on_error', "INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1))")):
+                              ('pause_on_error', "INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1))"),
+                              ('dead_time', "TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN "
+                                            "('standard', 'fast'))"),
+                              ('dead_time_basis', "TEXT NOT NULL DEFAULT '' CHECK (dead_time_basis IN "
+                                                  "('', 'spread', 'measured'))"),
+                              ('plan_nodes', "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(plan_nodes) = 'integer' "
+                                             "AND plan_nodes BETWEEN 0 AND 32)")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
             cursor.execute('''
@@ -3027,6 +3041,7 @@ class PegaProxDB:
                     space_reclaim TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN ('daily', 'off')),
                     fs_features TEXT NOT NULL DEFAULT ''
                         CHECK (length(fs_features) <= 512 AND fs_features NOT GLOB '*[^a-z0-9 -]*'),
+                    subclusters INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1)),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -3035,8 +3050,9 @@ class PegaProxDB:
                         ON DELETE CASCADE
                 )
             ''')
-            # how new disks are allocated, whether guests may discard, the daily trim, and
-            # the superblock features as the last look read them ('' = not read yet)
+            # how new disks are allocated, whether guests may discard, the daily trim, the
+            # superblock features as the last look read them ('' = not read yet), and whether
+            # PegaProx makes the new qcow2 disks there itself, with subclusters
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_datastores)').fetchall()}
             for col, decl in (('preallocation', "TEXT NOT NULL DEFAULT 'off' CHECK (preallocation IN "
                                                 "('off', 'metadata', 'falloc', 'full'))"),
@@ -3044,7 +3060,8 @@ class PegaProxDB:
                               ('space_reclaim', "TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN "
                                                 "('daily', 'off'))"),
                               ('fs_features', "TEXT NOT NULL DEFAULT '' CHECK (length(fs_features) <= 512 AND "
-                                              "fs_features NOT GLOB '*[^a-z0-9 -]*')")):
+                                              "fs_features NOT GLOB '*[^a-z0-9 -]*')"),
+                              ('subclusters', "INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1))")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_datastores ADD COLUMN {col} {decl}')
             # Every LUN a domain owns, one row each: a datastore's (role datastore, the same

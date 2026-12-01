@@ -4,8 +4,9 @@ o2cb.init online looks up every region of cluster.conf by its device and, when o
 missing, stops the heartbeat of the node while it still exits 0. So the region of a LUN that
 is gone from a running node leaves first, one node at a time, before anything is added; no
 region is added on a node while one of its regions has no device. At 3 regions with a mount
-o2cb lets none go: the LUN has to come back, or every node unmounts and the regions are
-rewritten while o2cb is stopped.
+o2cb lets none go: the LUN has to come back, or Repair regions runs offline (offline=1): the
+job takes the domain down on every node, rewrites the regions while o2cb is stopped and
+brings the domain back.
 
 MK Dec 2026
 """
@@ -57,6 +58,33 @@ def test_at_three_regions_with_a_mount_a_dead_one_cannot_leave(env):
     p = plan(env, 'regions-apply', APPLY)
     assert 'region_dead_pinned' in {i['code'] for i in p.refusals}
     assert not p.ok
+
+
+def test_offline_the_dead_one_leaves_with_the_domain_down_and_the_domain_comes_back(env):
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    gone(env, N.HB[1])
+    env.c.retry_fires = True
+    p = plan(env, 'regions-apply', dict(APPLY, offline=True))
+    assert p.ok, p.public()['refusals']
+    assert [s['id'] for s in p.public()['steps']] == ['hold', 'unmount', 'o2cb-stop', 'regions-offline', 'database',
+                                                      'o2cb-start', 'release', 'mount']
+    row = run_job(env, 'regions-apply', dict(APPLY, offline=True))
+    assert row['state'] == 'done', row
+    d = ocfs2_state.list_domains(CID)[0]
+    assert N.HB[1] not in [r['wwid'] for r in d['regions']] and len(d['regions']) >= 3
+    for n, node in env.c.nodes.items():
+        assert node.online and node.maint_marker is None, n
+        assert node.mounts == {'ocfsdata': N.DATA, 'ocfsfree': N.FREE}, n
+        assert FR.node_regions(env.c, n) == [r['uuid'] for r in d['regions']], n
+
+
+def test_offline_with_a_guest_running_on_the_datastores_is_refused(env):
+    import _ocfs2_fake_offline as O
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    gone(env, N.HB[1])
+    O.guests(env, {101: {'status': 'running'}})
+    p = plan(env, 'regions-apply', dict(APPLY, offline=True))
+    assert 'window_guests_running' in {i['code'] for i in p.refusals}
 
 
 def test_no_region_is_added_on_a_node_whose_region_lacks_its_device(env):

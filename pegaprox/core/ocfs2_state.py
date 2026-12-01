@@ -69,6 +69,15 @@ THRESHOLD_MIN, THRESHOLD_MAX = 3, 61
 REGIONS_MAX = 32                     # heartbeat regions per cluster in the kernel
 REGION_TARGETS = (3, 4, 5)
 REGION_TARGET_DEFAULT = 4
+# standard: o2cb's own 31 at least; fast: down to what the paths need (ocfs2_eval)
+DEAD_TIME_MODES = ('standard', 'fast')
+# what allowed a fast dead time: the regions spread so no array can fence a node, or the path
+# budget every node measured, with the admin's typed word. '' for standard (and a fast row of
+# an older backup, which then counts as resting on the spread)
+DEAD_TIME_BASES = ('', 'spread', 'measured')
+# the most nodes a domain is planned to grow to, which sets the journal slots of its datastores;
+# 0 in a row means it was never said, which reads as the node count
+PLAN_NODES_MAX = 32
 POSITION_MAX = 1000000
 LUN_ROLES = ('datastore', 'heartbeat')
 # a heartbeat LUN PegaProx formatted as one, or a datastore LUN kept as a region after its
@@ -88,6 +97,8 @@ FILL_LIMIT_MIN, FILL_LIMIT_MAX, FILL_LIMIT_DEFAULT = 80, 95, 90
 SNAPSHOT_MODES = ('internal', 'volume-chain')
 PREALLOC_MODES = ('off', 'metadata', 'falloc', 'full')
 RECLAIM_MODES = ('daily', 'off')
+# new qcow2 disks made by PegaProx with 128 KiB clusters and subclusters; off until proven
+SUBCLUSTERS_DEFAULT = False
 FEATURES_RE = re.compile(r'[a-z0-9 -]{0,512}')
 
 # a node or region change between its first touch of a node and its database step
@@ -501,6 +512,13 @@ def _check_domain(f):
     target = f.get('region_target', REGION_TARGET_DEFAULT)
     if type(target) is not int or target not in REGION_TARGETS:
         raise Ocfs2StateError('region_target is one of ' + ', '.join(map(str, REGION_TARGETS)), 'region_target')
+    dead = f.get('dead_time', 'standard')
+    if dead not in DEAD_TIME_MODES:
+        raise Ocfs2StateError('dead_time is one of ' + ', '.join(DEAD_TIME_MODES), 'dead_time')
+    basis = f.get('dead_time_basis', '')
+    if basis not in DEAD_TIME_BASES or (dead == 'standard' and basis):
+        raise Ocfs2StateError("dead_time_basis is spread or measured for the fast dead time, '' for the standard "
+                              "one", 'dead_time_basis')
     return {
         'name': _match(f.get('name'), NAME_RE, 'name', 'pp and 10 lowercase letters or digits'),
         'cluster_id': _text(f.get('cluster_id'), 'cluster_id', CLUSTER_ID_MAX, empty_ok=False),
@@ -522,6 +540,9 @@ def _check_domain(f):
         'pending': _pending(f.get('pending')),
         'ha_expected': _flag(f, 'ha_expected', True),
         'pause_on_error': _flag(f, 'pause_on_error', False),
+        'dead_time': dead,
+        'dead_time_basis': basis,
+        'plan_nodes': _int(f.get('plan_nodes', 0), 'plan_nodes', 0, PLAN_NODES_MAX),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -571,6 +592,7 @@ def _check_datastore(f):
         'space_reclaim': f.get('space_reclaim', 'daily'),
         'fs_features': _match(f.get('fs_features', ''), FEATURES_RE, 'fs_features',
                               'feature names in lowercase, separated by spaces'),
+        'subclusters': _flag(f, 'subclusters', SUBCLUSTERS_DEFAULT),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -705,12 +727,13 @@ def _check_job(f):
 
 _DOMAIN_COLS = ('name', 'cluster_id', 'display_name', 'heartbeat_mode', 'threshold', 'generation', 'aio_autofix',
                 'ha_maintenance', 'targets', 'held', 'region_target', 'primary_array', 'placement_ack', 'retired',
-                'pending', 'ha_expected', 'pause_on_error', 'created_by', 'created_at', 'updated_at')
+                'pending', 'ha_expected', 'pause_on_error', 'dead_time', 'dead_time_basis', 'plan_nodes',
+                'created_by', 'created_at', 'updated_at')
 _DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error')
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'fs_features',
-                   'created_by', 'created_at', 'updated_at')
+                   'subclusters', 'created_by', 'created_at', 'updated_at')
 _LUN_COLS = ('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source', 'region_pref',
              'added_at', 'updated_at')
 # what d['regions'] holds of each region, in o2cb's order
@@ -737,6 +760,7 @@ def _domain_out(r, nodes, datastores, luns):
 def _datastore_out(r):
     s = {k: r[k] for k in _DATASTORE_COLS}
     s['guest_trim'] = bool(r['guest_trim'])
+    s['subclusters'] = bool(r['subclusters'])
     return s
 
 
@@ -943,7 +967,8 @@ def _settle(conn, name, cluster_id, expect_generation=None):
 
 
 _STORE_ARGS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb', 'snapshot_mode',
-               'preallocation', 'guest_trim', 'space_reclaim', 'fs_features', 'fill_limit', 'created_by')
+               'preallocation', 'guest_trim', 'space_reclaim', 'fs_features', 'subclusters', 'fill_limit',
+               'created_by')
 _STORE_LUN_ARGS = ('array_key', 'array_source', 'region_pref')
 # what a region entry of insert_domain, add_regions and adopt_domain may say
 _ENTRY_KEYS = frozenset(('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source',
@@ -997,7 +1022,8 @@ def _place(entries, rows, now):
 
 def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, display_name='', aio_autofix=True,
                   ha_maintenance=True, pause_on_error=False, ha_expected=True, targets=(), held=(), created_by='',
-                  region_target=REGION_TARGET_DEFAULT, primary_array='', placement_ack=''):
+                  region_target=REGION_TARGET_DEFAULT, primary_array='', placement_ack='', dead_time='standard',
+                  dead_time_basis='', plan_nodes=0):
     """A new domain with its nodes, its regions and the datastore formatted with it, all in
     one transaction; returns the generation the rows make.
 
@@ -1007,14 +1033,17 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
     datastore names its wwid and fs_uuid, and none when no entry does. datastore: the
     keywords of insert_datastore but created_by, targets and adopt, or None - a domain of
     an older backup comes without one, a job always brings it. Refused when a LUN, a
-    volume or a node is taken."""
+    volume or a node is taken. dead_time: the mode the threshold was worked out with,
+    dead_time_basis what allowed a fast one (DEAD_TIME_BASES); plan_nodes: the most nodes the
+    domain is planned for (0: not said)."""
     now = _now()
     d = _check_domain({'name': name, 'cluster_id': cluster_id, 'display_name': display_name,
                        'threshold': threshold, 'aio_autofix': aio_autofix, 'ha_maintenance': ha_maintenance,
                        'pause_on_error': pause_on_error, 'ha_expected': ha_expected, 'targets': targets,
                        'held': held, 'region_target': region_target, 'primary_array': primary_array,
-                       'placement_ack': placement_ack, 'created_by': created_by,
-                       'created_at': now, 'updated_at': now})
+                       'placement_ack': placement_ack, 'created_by': created_by, 'dead_time': dead_time,
+                       'dead_time_basis': dead_time_basis, 'plan_nodes': plan_nodes, 'created_at': now,
+                       'updated_at': now})
     if not isinstance(nodes, (list, tuple)):
         raise Ocfs2StateError('nodes is a list', 'nodes')
     members = [_check_node(dict(n, added_at=now) if isinstance(n, dict) else {}) for n in nodes]
@@ -1041,7 +1070,8 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
     return _write(work)
 
 
-_UPDATABLE = ('display_name', 'aio_autofix', 'ha_maintenance', 'targets', 'held', 'ha_expected', 'pause_on_error')
+_UPDATABLE = ('display_name', 'aio_autofix', 'ha_maintenance', 'targets', 'held', 'ha_expected', 'pause_on_error',
+              'plan_nodes')
 
 
 def _update_domain(name, cluster_id, fields):
@@ -1061,13 +1091,41 @@ def _update_domain(name, cluster_id, fields):
 
 def update_domain(name, cluster_id, **fields):
     """Change what a job or an option may change of a domain: display_name, aio_autofix,
-    ha_maintenance, targets, held, ha_expected, pause_on_error. Everything is checked as a
+    ha_maintenance, targets, held, ha_expected, pause_on_error, plan_nodes. Everything is checked as a
     whole row before the write. False when there is no such domain in that cluster. The
     generation is none of these: the helpers that change nodes or regions compute it."""
     odd = sorted(set(fields) - set(_UPDATABLE))
     if odd:
         raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])
     return _update_domain(name, cluster_id, fields)
+
+
+def plan_nodes_of(d):
+    """The most nodes a domain row is planned for: what it says, never fewer than it has."""
+    return max(int(d.get('plan_nodes') or 0), len(d.get('nodes') or ()))
+
+
+def set_dead_time(name, cluster_id, *, threshold, mode, expect_threshold, basis=''):
+    """The threshold and the dead time mode of a domain, together, and what allowed a fast one
+    (basis, DEAD_TIME_BASES): o2net compares the heartbeat timeout in its handshake, so the job
+    that changes them rewrites the nodes' files while the domain runs on none. expect_threshold
+    is what the job read; a row that moved on since is not overwritten (Ocfs2StateError).
+    False when there is no such domain."""
+    def work(conn):
+        cur = _domains('WHERE name = ? AND cluster_id = ?', (name, cluster_id), conn)
+        if not cur:
+            return False
+        if cur[0]['threshold'] != expect_threshold:
+            raise Ocfs2StateError(f"the threshold of {name} is {cur[0]['threshold']} now, not {expect_threshold}",
+                                  'threshold')
+        row = {k: cur[0][k] for k in _DOMAIN_COLS}
+        row.update(threshold=threshold, dead_time=mode, dead_time_basis=basis, updated_at=_now())
+        packed = _domain_row(_check_domain(row))
+        return conn.execute('UPDATE ocfs2_domains SET threshold = ?, dead_time = ?, dead_time_basis = ?, '
+                            'updated_at = ? WHERE name = ? AND cluster_id = ?',
+                            (packed['threshold'], packed['dead_time'], packed['dead_time_basis'],
+                             packed['updated_at'], name, cluster_id)).rowcount == 1
+    return _write(work)
 
 
 def set_region_policy(domain, cluster_id, *, region_target=None, primary_array=None, placement_ack=None):
@@ -1115,8 +1173,8 @@ def insert_domain_node(domain, node, number, ip):
 
 def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, size_bytes, localalloc_mb,
                      snapshot_mode, preallocation='off', guest_trim=False, space_reclaim='daily', fs_features='',
-                     array_key='', array_source='unknown', region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT,
-                     created_by='', targets=None, adopt=False):
+                     subclusters=SUBCLUSTERS_DEFAULT, array_key='', array_source='unknown', region_pref='auto',
+                     fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None, adopt=False):
     """A datastore of `domain` and its LUN row, no region. snapshot_mode is what its PVE
     storage was created with and has no default. Refused when the LUN or its volume belongs
     to a domain already; with adopt=True the LUN is a heartbeat LUN of this domain whose
@@ -1128,9 +1186,9 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
                              'cluster_size': cluster_size, 'size_bytes': size_bytes,
                              'localalloc_mb': localalloc_mb, 'snapshot_mode': snapshot_mode,
                              'preallocation': preallocation, 'guest_trim': guest_trim,
-                             'space_reclaim': space_reclaim, 'fs_features': fs_features, 'fill_limit': fill_limit,
-                             'created_by': created_by, 'array_key': array_key, 'array_source': array_source,
-                             'region_pref': region_pref}, now)
+                             'space_reclaim': space_reclaim, 'fs_features': fs_features, 'subclusters': subclusters,
+                             'fill_limit': fill_limit, 'created_by': created_by, 'array_key': array_key,
+                             'array_source': array_source, 'region_pref': region_pref}, now)
     if targets is not None:
         targets = json.dumps(_names_list(targets, TARGET_RE, 'targets', TARGETS_MAX, 'iSCSI targets',
                                          check=valid_target), separators=(',', ':'))
@@ -1161,14 +1219,14 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
 
 
 _DS_UPDATABLE = ('fill_limit', 'size_bytes', 'slots', 'localalloc_mb', 'preallocation', 'guest_trim',
-                 'space_reclaim', 'fs_features')
+                 'space_reclaim', 'fs_features', 'subclusters')
 
 
 def update_datastore(cluster_id, storeid, **fields):
     """Change what a job or an option may change of a datastore: its fill limit, the size,
     slots and local alloc window a grow or slot change leaves, and the allocation, discard,
-    trim and feature facts. Checked as a whole row before the write. False when there is
-    no such datastore."""
+    trim, feature and subcluster facts. Checked as a whole row before the write. False when
+    there is no such datastore."""
     odd = sorted(set(fields) - set(_DS_UPDATABLE))
     if odd:
         raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])
@@ -1182,8 +1240,9 @@ def update_datastore(cluster_id, storeid, **fields):
         row.update(fields, updated_at=_now())
         checked = _check_datastore(row)
         sets = {k: checked[k] for k in list(fields) + ['updated_at']}
-        if 'guest_trim' in sets:
-            sets['guest_trim'] = int(sets['guest_trim'])
+        for flag in ('guest_trim', 'subclusters'):
+            if flag in sets:
+                sets[flag] = int(sets[flag])
         cols = ', '.join(f'{k} = ?' for k in sets)
         return conn.execute(f'UPDATE ocfs2_datastores SET {cols} WHERE cluster_id = ? AND storeid = ?',
                             tuple(sets.values()) + (cluster_id, storeid)).rowcount == 1

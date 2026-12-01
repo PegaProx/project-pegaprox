@@ -67,6 +67,7 @@ _OP_MODULES = (
     'pegaprox.core.ocfs2_maint',
     'pegaprox.core.ocfs2_datapath',
     'pegaprox.core.ocfs2_offline',
+    'pegaprox.core.ocfs2_deadtime',
 )
 _OP_MODULE_NAMES = ('OPS', 'PLANS', 'RUNNERS', 'PARAMS', 'BLOCKERS', 'NO_PASSWORD')
 # heartbeat LUNs a new domain may bring besides its first datastore LUN
@@ -77,6 +78,9 @@ NAME_MAX = 64
 # volume, and the allocator wants room of its own on top
 JOURNAL_BYTES = 128 * 1024 * 1024
 JOURNAL_SHARE = 20                 # 1 / 0.05
+# a new filesystem gets a slot for each node the domain is planned to grow to and this many
+# more, so growing needs no offline slot change; never fewer than twice the nodes it has
+SLOTS_SPARE = 8
 ALLOC_RESERVE = 1024 ** 3
 DATA_CLUSTER = 1024 * 1024         # -C 1M
 DATA_BLOCK = 4096
@@ -117,13 +121,15 @@ CHAIN_DEFAULT_MIN_PVE = (9, 3, 0)
 # what mkfs -T vmstore gives every filesystem PegaProx formats (ocfs2-tools 1.8.8)
 MKFS_FEATURES = frozenset(('unwritten', 'refcount'))
 PREALLOC_TEXT = {
-    'off': 'Thin: a disk takes space as its guest writes. After a node crash, writes that allocate wait the '
-           'whole dead time.',
-    'metadata': 'Metadata: the qcow2 tables are written when a disk is made, its data stays thin. After a node '
-                'crash, writes that allocate wait the whole dead time.',
+    'off': 'Thin (recommended): a disk takes space as its guest writes, appended at the end of the image, the '
+           'quickest way to new space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
+    'metadata': 'Metadata: the qcow2 tables are written when a disk is made, its data stays thin. On OCFS2 a write '
+                'into new space is much slower that way, measured 6 to 8 times slower than thin for small writes. '
+                'After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
-              'thin, so the datastore cannot run full under a guest. Writes into the reserved space still wait '
-              'the whole dead time after a node crash.',
+              'thin, so the datastore cannot run full under a guest. On OCFS2 a write into the reserved space is '
+              'much slower, measured 6 to 8 times slower than thin for small writes, and it still waits the whole '
+              'dead time after a node crash.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
@@ -661,13 +667,15 @@ def _plan_domain_create(p, reaches):
     # the first datastore, formatted by this job: what a datastore plan checks of it
     _storeid_items(p, None, sid, storages)
     _mountpoint_free(p, nodes, probes, sid)
-    slots = min(ocfs2_state.SLOTS_MAX, max(2 * len(nodes), p.params['slots']))
+    plan_nodes = _plan_nodes(p, len(nodes))
+    slots = slots_for(len(nodes), plan_nodes, p.params['slots'])
     size = evidence[data]['size_bytes']
     need = min_size(slots)
     if isinstance(size, int) and size < need:
         p.add(_item('lun_too_small', 'refusal',
-                    f'{data} has {_gib(size)}; {slots} slots need at least {_gib(need)}. Grow the LUN on the array or '
-                    f'take a larger one.'))
+                    f'{data} has {_gib(size)}; {slots} slots need at least {_gib(need)}. Grow the LUN on the array, '
+                    f'take a larger one, or plan the domain for fewer nodes.'))
+    _slots_planned(p, slots, plan_nodes, len(nodes))
     la = ocfs2_eval.recommended_localalloc_mb(size or 0, len(nodes), slots) if size else None
     cost = ocfs2_eval.localalloc_reserved_bytes(la, len(nodes)) if la else None
     _versions_items(p, probes, nodes, mode)
@@ -706,7 +714,24 @@ def _plan_domain_create(p, reaches):
     labels = {w: a for w, a in zip(hb, arrays) if a}
     if p.params.get('array'):
         labels[data] = p.params['array']
+    # the regions are picked with the standard threshold: a LUN's own paths fit the fast one
+    # whenever they fit the standard one, since fast covers the budget of every LUN
     chosen, rp = ocfs2_regions.plan_domain_create(p, nodes, probes, threshold, data, hb, labels)
+    dead = p.params.get('dead_time') or ocfs2_eval.DEAD_TIME_DEFAULT
+    fast = ocfs2_eval.fast_dead_time(budget, counts=rp['per_array'], total=rp['count'], nodes=nodes,
+                                     probes=probes)
+    if dead == 'fast' and threshold is not None:
+        if fast['allowed']:
+            threshold = fast['threshold']
+            p.items = [i for i in p.items if i.get('code') != 'threshold_planned']
+            p.add(ocfs2_eval.fast_planned(budget, fast))
+        else:
+            p.add(ocfs2_eval.fast_refusal(fast))
+    elif fast['allowed']:
+        p.add(_item('dead_time_fast_possible', 'info',
+                    f"A fast dead time of {fast['seconds']} s instead of {fast['standard_seconds']} s is possible: "
+                    f"{ocfs2_eval.FAST_WHY[fast['why']]}. It is set when the domain is created; a later change "
+                    f"takes the domain down on every node."))
     p.add(ocfs2_eval.ha_timing_items(threshold))
     for i, w in enumerate(hb, 1):
         p.add(_item('hb_lun_planned', 'info', f'Heartbeat LUN {i}: {w}, formatted as {name}-hb{i}.'))
@@ -718,12 +743,17 @@ def _plan_domain_create(p, reaches):
                    storeid=sid, wwid=data, hb=list(hb), slots=slots, min_size_bytes=need, size_bytes=size,
                    localalloc_mb=la, localalloc_cost_bytes=cost, snapshot_mode=mode,
                    journal_bytes=slots * JOURNAL_BYTES, preallocation=pre_mode, guest_trim=trim, space_reclaim=reclaim,
-                   region_order=chosen)
+                   region_order=chosen, plan_nodes=plan_nodes,
+                   dead_time=ocfs2_eval.dead_time_view(dead, threshold, budget, fast))
     p.ctx.update(ips=ips, need=need_pk, region_arrays=ocfs2_regions.lun_arrays(
         {n: pr for n, pr in probes.items() if pr.get('readable')}, wwids, labels))
     p.basis.update(evidence={w: evidence[w]['fingerprint'] for w in wwids}, ips=ips,
                    domains=sorted(ocfs2_state.managed_names()))
     p.type_text = [w[-TYPE_LAST:] for w in wwids]
+    if dead == 'fast' and fast['allowed'] and fast['ack']:
+        # the regions alone do not keep a stalled array from fencing: the admin vouches for
+        # the path timeouts every node told
+        p.type_text.append(ocfs2_eval.FAST_ACK.format(seconds=fast['seconds']))
     p.step('unit-states', f'Note on every node whether o2cb.service is enabled and ocfs2.service masked '
                           f'({ocfs2_steps.UNITS_KEPT}, the first time only), so a teardown sets them back')
     p.step('firewall', f'Add the IPSet {ocfs2_eval.ipset_name(name)} with the o2net addresses and a cluster rule '
@@ -862,6 +892,32 @@ def min_size(slots):
     return slots * JOURNAL_BYTES * JOURNAL_SHARE + ALLOC_RESERVE
 
 
+def slots_for(nodes, plan_nodes, asked=0):
+    """The journal slots mkfs gives a new filesystem of a domain with `nodes` nodes that is
+    planned for `plan_nodes`: room for the plan and SLOTS_SPARE more, twice the nodes at
+    least, more where the admin asked for more; SLOTS_MAX at most."""
+    return min(ocfs2_state.SLOTS_MAX, max(2 * nodes, plan_nodes + SLOTS_SPARE, asked or 0))
+
+
+def _plan_nodes(p, count, stored=0):
+    """The plan_nodes of a plan: what it asks, else what the domain row says, else the node
+    count. Fewer than the nodes there are is refused."""
+    asked = p.params.get('plan_nodes')
+    want = asked if asked is not None else max(stored or 0, count)
+    if want < count:
+        p.add(_item('plan_nodes_below_nodes', 'refusal',
+                    f'The domain has {count} nodes; plan it for {count} or more, not {want}.'))
+        return count
+    return want
+
+
+def _slots_planned(p, slots, plan_nodes, count):
+    p.add(_item('slots_planned', 'info',
+                f'{slots} journal slots ({_gib(slots * JOURNAL_BYTES)} of journal) for a domain of {count} nodes '
+                f'planned for {plan_nodes}: growing past {slots} nodes needs more slots first, which takes the '
+                f'datastore offline on every node.'))
+
+
 def _targets_plan(p, d, probes, wwid):
     have = list(d.get('targets') or [])
     found, odd = lun_targets(probes, [wwid])
@@ -891,14 +947,16 @@ def _plan_datastore_create(p, reaches):
     p.add(evidence[wwid]['items'])
     _domain_sound(p, d, probes, storages, cnodes)
     _mountpoint_free(p, nodes, probes, sid)
-    slots = min(ocfs2_state.SLOTS_MAX, max(2 * len(nodes), p.params['slots']))
+    plan_nodes = _plan_nodes(p, len(nodes), d.get('plan_nodes'))
+    slots = slots_for(len(nodes), plan_nodes, p.params['slots'])
     size = evidence[wwid]['size_bytes']
     need = min_size(slots)
     if isinstance(size, int) and size < need:
         p.add(_item('lun_too_small', 'refusal',
                     f'{wwid} has {_gib(size)}; {slots} slots need at least {_gib(need)} (their journals take '
                     f'{_gib(slots * JOURNAL_BYTES)}, at most 5 % of the volume, plus room for the allocator). '
-                    f'Grow the LUN on the array or take a larger one.'))
+                    f'Grow the LUN on the array, take a larger one, or plan the domain for fewer nodes.'))
+    _slots_planned(p, slots, plan_nodes, len(nodes))
     la = ocfs2_eval.recommended_localalloc_mb(size or 0, len(nodes), slots) if size else None
     cost = ocfs2_eval.localalloc_reserved_bytes(la, len(nodes)) if la else None
     if la:
@@ -913,7 +971,7 @@ def _plan_datastore_create(p, reaches):
     p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes)
     p.facts.update(slots=slots, min_size_bytes=need, size_bytes=size, localalloc_mb=la, localalloc_cost_bytes=cost,
                    snapshot_mode=mode, journal_bytes=slots * JOURNAL_BYTES, storeid=sid, wwid=wwid,
-                   nodes=nodes, preallocation=pre, guest_trim=trim, space_reclaim=reclaim)
+                   nodes=nodes, preallocation=pre, guest_trim=trim, space_reclaim=reclaim, plan_nodes=plan_nodes)
     p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']})
     p.type_text = [wwid[-TYPE_LAST:]]
     p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
@@ -965,6 +1023,11 @@ def _plan_datastore_import(p, reaches):
     _mountpoint_free(p, nodes, probes, sid, wwid)
     size = (sb or {}).get('fs_size_bytes')
     slots = (sb or {}).get('slots')
+    plan_nodes = _plan_nodes(p, len(nodes), d.get('plan_nodes'))
+    if isinstance(slots, int) and len(nodes) <= slots < plan_nodes:
+        p.add(_item('slots_short_of_plan', 'warning',
+                    f'The OCFS2 has {slots} journal slots and the domain is planned for {plan_nodes} nodes: growing '
+                    f'past {slots} nodes needs more slots first, which takes this datastore offline on every node.'))
     la = ocfs2_eval.recommended_localalloc_mb(size, len(nodes), slots) if size and slots else None
     cost = ocfs2_eval.localalloc_reserved_bytes(la, len(nodes)) if la else None
     _versions_items(p, probes, nodes, mode)
@@ -981,7 +1044,7 @@ def _plan_datastore_import(p, reaches):
                    localalloc_cost_bytes=cost, snapshot_mode=mode, journal_bytes=slots * JOURNAL_BYTES if slots else None,
                    storeid=sid, wwid=wwid, fs_uuid=(sb or {}).get('uuid'), nodes=nodes,
                    storage='adopt' if adopted is not None else 'create', preallocation=pre, guest_trim=trim,
-                   space_reclaim=reclaim, fs_features=feats)
+                   space_reclaim=reclaim, fs_features=feats, plan_nodes=plan_nodes)
     p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']},
                    superblocks={n: _sb_print(r) for n, r in sorted(sbs.items())}, live=live)
     p.step('superblock', f'Read the OCFS2 on {wwid} again on every node')
@@ -2201,10 +2264,14 @@ def run_domain_create(run, plan):
                                   ha_maintenance=p['ha_maintenance'], targets=plan.facts['targets'], held=held,
                                   created_by=run.user, region_target=p.get('region_target') or
                                   ocfs2_state.REGION_TARGET_DEFAULT, primary_array=p.get('primary_array') or '',
-                                  placement_ack=rp['ack_key'] if p.get('placement_ack') and rp['ack_key'] else '')
+                                  placement_ack=rp['ack_key'] if p.get('placement_ack') and rp['ack_key'] else '',
+                                  dead_time=f['dead_time']['mode'],
+                                  dead_time_basis=ocfs2_eval.dead_time_basis(f['dead_time']),
+                                  plan_nodes=f['plan_nodes'])
         run.log(step, 'ok', f'Domain {name} kept with the datastore {sid}')
-        _audit(run, 'ocfs2.domain.create', f"{what} created: threshold {threshold}, datastore {sid} on {data}, "
-                                           f"regions on {', '.join(chosen)}")
+        _audit(run, 'ocfs2.domain.create', f"{what} created: threshold {threshold} ({f['dead_time']['mode']} dead "
+                                           f"time), datastore {sid} on {data} with {f['slots']} slots, regions on "
+                                           f"{', '.join(chosen)}")
         run.finish('done')
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
             ocfs2_steps.StepError) as e:
@@ -2724,6 +2791,7 @@ def run_datastore_create(run, plan):
                                      space_reclaim=row['space_reclaim'], fs_features=feats, created_by=run.user,
                                      targets=_new_targets(plan, d))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        _raise_plan_nodes(run, d, f.get('plan_nodes'))
         failed = _store_regions_run(run, plan, shells, d)
         _audit(run, 'ocfs2.datastore.create', f'{what} created ({slots} slots, {mode} snapshots, '
                                               f'localalloc {f["localalloc_mb"]} MB, preallocation {pre})'
@@ -2806,6 +2874,7 @@ def run_datastore_import(run, plan):
                                      created_by=run.user, targets=_new_targets(plan, d),
                                      adopt=bool(plan.ctx.get('adopt_region')))
         run.log(step, 'ok', f'Datastore {sid} kept')
+        _raise_plan_nodes(run, d, plan.facts.get('plan_nodes'))
         failed = _store_regions_run(run, plan, shells, d)
         _audit(run, 'ocfs2.datastore.import', f"{what} taken over ({sb['slots']} slots, {mode} snapshots)"
                + (f'; {failed}' if failed else ''))
@@ -2903,6 +2972,21 @@ def run_datastore_delete(run, plan):
         _end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.delete', what)
     finally:
         nodejobs.close_all(shells)
+
+
+def _raise_plan_nodes(run, d, plan_nodes):
+    """A datastore planned for more nodes than the domain row says raises what the row says,
+    so the next datastore gets those slots too. The datastore is kept already: a failure here
+    is logged, not taken back."""
+    if not isinstance(plan_nodes, int) or plan_nodes <= (d.get('plan_nodes') or 0):
+        return
+    try:
+        ocfs2_state.update_domain(d['name'], run.cluster_id, plan_nodes=plan_nodes)
+        run.log('database', 'ok', f"The domain is planned for {plan_nodes} nodes from now on")
+    except Exception as e:
+        log.warning(f"[OCFS2] plan_nodes of {d['name']} not kept: {type(e).__name__}: {e}")
+        run.log('database', 'ok', f'The datastore is kept; the domain still says {d.get("plan_nodes") or "nothing"} '
+                                  f'for its planned nodes ({type(e).__name__})')
 
 
 def _store_regions_run(run, plan, shells, d):

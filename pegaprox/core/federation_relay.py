@@ -145,6 +145,8 @@ _EXCLUDED = {
         ('POST', '/ocfs2/guests-recover'), ('GET', '/ocfs2/fast-clone'), ('GET', '/ocfs2/fast-clone/<job_id>'),
         # a live read on the nodes, one per cluster at a time, held where the cluster is led
         ('GET', '/ocfs2/datastores/<storeid>/locks'),
+        # commands in the guests through their agent, and what they read feeds the status there
+        ('GET', '/ocfs2/guest-timeouts'), ('POST', '/ocfs2/guest-timeouts'),
         # the offline work holds the claim like the jobs above; a support bundle carries the SAN
         # layout and kernel logs of the hosts and is never handed to another site
         ('POST', '/ocfs2/datastores/<storeid>/fsck'), ('POST', '/ocfs2/datastores/<storeid>/slots'),

@@ -13,7 +13,7 @@ only), key as calls lists it:
   probe, verify, apt:<action>, login
 
 With retry_fires the retry timer of a node runs right after every unmount, as it may on a
-real one. FakePve is the PVE API of the cluster with the storage list and the firewall
+real one, and mounts again unless the node holds the maintenance marker. FakePve is the PVE API of the cluster with the storage list and the firewall
 IPSets and rules as state; fail_writes holds (method, path) that answer 500, a rule delete
 with a digest the rule list no longer has is refused as Proxmox VE refuses it, and
 before_write(method, path) lets a test change the state between a read and a write.
@@ -107,6 +107,7 @@ class Node:
         self.fstab_lines = ['/dev/pve/root / ext4 errors=remount-ro 0 1']
         self.fstab_orig = None
         self.maint_marker = None       # the time leave-hold wrote, None without the marker
+        self.kernel_threshold = None   # the threshold o2cb took when it came up, where not what the files say
         self.ha_marker = False         # the gate asked HA for maintenance of this node
         self.fsck_units = {}           # storeid -> active state of its pegaprox-ocfs2-fsck@ unit
         self.results = {}              # storeid -> {KEY: value} of its last fsck run here
@@ -123,7 +124,7 @@ class Node:
 
     def configfs_text(self):
         name, nodes, regions = self.conf()
-        return F.configfs_text(name, self.threshold(), nodes, regions)
+        return F.configfs_text(name, self.kernel_threshold or self.threshold(), nodes, regions)
 
     def unit_known(self, unit):
         if unit in UNITS_BASE:
@@ -572,7 +573,7 @@ class FakeShell:
             if dropin in n.files:
                 n.held_aside_text = n.files.pop(dropin)
                 n.held_aside = True
-            n.online = False
+            n.online, n.kernel_threshold = False, None
             n.units['o2cb.service'][1] = 'inactive'
             if F.O2CB_DEFAULTS in n.files:
                 n.files[F.O2CB_DEFAULTS] = n.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=true', 'O2CB_ENABLED=false')
@@ -673,7 +674,7 @@ class FakeShell:
         w = n.mounts.pop(sid)
         if self.c.retry_fires and n.units.get('pegaprox-ocfs2-retry.timer', ['', ''])[1] == 'active' and \
                 n.units.get(f'pegaprox-ocfs2@{sid}.service', [''])[0] == 'enabled' and \
-                F.datastore_conf_path(sid) in n.files:
+                F.datastore_conf_path(sid) in n.files and n.maint_marker is None:
             # ocfs2-retry runs right then: an enabled unit with its conf and no mount gets a restart
             n.mounts[sid] = w
         return self._frame('mount', [f'unmounted {sid}'])

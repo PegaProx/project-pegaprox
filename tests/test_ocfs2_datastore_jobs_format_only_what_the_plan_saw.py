@@ -53,7 +53,7 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
     assert row['state'] == 'done', row
     mkfs = env.c.called('mkfs')
     assert [(c[0], c[2]['KIND'], c[2]['WWID'], c[2]['LABEL'], c[2]['SLOTS']) for c in mkfs] == \
-        [('node1', 'data', N.FREE, 'ocfsnew', '6')]
+        [('node1', 'data', N.FREE, 'ocfsnew', '11')]
     uuid = env.c.formatted[N.FREE]['uuid']
     line = F.fstab_line('ocfsnew', N.FREE, 4096)
     for n, node in env.c.nodes.items():
@@ -68,7 +68,7 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
     assert max(i for i, c in enumerate(calls) if c in ('mount:ocfsnew', 'probe')) < storage_at
     ds = [s for s in ocfs2_state.list_domains(CID)[0]['datastores'] if s['storeid'] == 'ocfsnew'][0]
     assert (ds['wwid'], ds['fs_uuid'], ds['slots'], ds['localalloc_mb'], ds['snapshot_mode'], ds['cluster_size']) == \
-        (N.FREE, uuid, 6, 4096, 'internal', 1048576)
+        (N.FREE, uuid, 11, 4096, 'internal', 1048576)
     probe = [s for s in row['steps'] if s['step'] == 'probe' and s['state'] == 'warning']
     assert probe and 'EIO' in probe[0]['message']
 
@@ -94,8 +94,8 @@ def test_the_plan_tells_slots_sizes_and_the_local_alloc_window(env):
     assert f['journal_bytes'] == 12 * 128 * 1024 ** 2 and f['localalloc_cost_bytes'] == 3 * 4096 * 1024 ** 2
     assert f['min_size_bytes'] == 12 * 128 * 1024 ** 2 * 20 + 1024 ** 3
     assert p['confirm']['type_text'] == [N.FREE[-8:]]
-    # fewer slots than two per node are raised to that
-    assert plan(env, 'datastore-create', dict(NEW, slots=1)).public()['facts']['slots'] == 6
+    # fewer slots than the nodes the domain is planned for and 8 more are raised to that
+    assert plan(env, 'datastore-create', dict(NEW, slots=1)).public()['facts']['slots'] == 11
 
 
 @pytest.mark.parametrize('change,code', [

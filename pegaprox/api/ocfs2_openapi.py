@@ -121,6 +121,22 @@ def _store_options():
     }
 
 
+def _plan_nodes():
+    from pegaprox.core import ocfs2_flows, ocfs2_state
+    return {'type': 'integer', 'minimum': 1, 'maximum': ocfs2_state.PLAN_NODES_MAX,
+            'description': f'the most nodes the domain is planned to grow to; mkfs gives it that many slots and '
+                           f'{ocfs2_flows.SLOTS_SPARE} more, twice the nodes at least (default: what the domain '
+                           f'says, else its node count)'}
+
+
+def _dead_time_mode():
+    from pegaprox.core import ocfs2_eval
+    return {'type': 'string', 'enum': list(ocfs2_eval.DEAD_TIME_MODES),
+            'description': 'standard: never below threshold 31 (60 s); fast: down to what the paths need, never '
+                           'below 11 (20 s), only where no single array can fence a node or with the typed '
+                           'acknowledgement of the measured path timeouts (default standard)'}
+
+
 def _store_regions():
     from pegaprox.core import ocfs2_state
     return {
@@ -136,7 +152,7 @@ def parts():
     """{(openapi path, method): part} of every route described here."""
     out = {}
     for group in (_reads, _plan, _writes, _options, _jobs, _generic, _regions, _members, _operations,
-                  _datapath, _lock_waits, _offline_work):
+                  _datapath, _lock_waits, _offline_work, _dead_time, _guest_timeouts):
         for key, part in group().items():
             if key in out:
                 raise ValueError(f'{key[1].upper()} {key[0]} is described twice')
@@ -185,7 +201,7 @@ def _reads():
 
 
 def _plan():
-    from pegaprox.core import ocfs2_files, ocfs2_state
+    from pegaprox.core import ocfs2_eval, ocfs2_files, ocfs2_flows, ocfs2_state
     creates, stores = 'domain-create', 'datastore-create, datastore-import'
     offline = 'datastore-fsck, datastore-slots'
     return {
@@ -203,9 +219,15 @@ def _plan():
                 _q('wwid', f'{creates}, {stores}: the WWID of the datastore LUN; heartbeat-add: of the LUN to format'),
                 _q('storeid', f'{creates}, {stores}, datastore-delete, datastore-mount, datastore-rescan, '
                               f'datastore-grow, datastore-evacuate, {offline}: the storage id'),
-                _q('slots', f'{creates}, datastore-create: node slots, 0 for twice the nodes of the domain (default 0); '
-                            'datastore-slots: the node slots it gets, more than it has',
+                _q('slots', f'{creates}, datastore-create: node slots at least, 0 for the planned nodes and '
+                            f'{ocfs2_flows.SLOTS_SPARE} more, twice the nodes at least (default 0); datastore-slots: '
+                            f'the node slots it gets, more than it has',
                    {'type': 'integer', 'minimum': 0, 'maximum': ocfs2_state.SLOTS_MAX}),
+                _q('plan_nodes', f'{creates}, {stores}: the most nodes the domain is planned to grow to (default: '
+                                 f'what the domain says, else its node count)',
+                   {'type': 'integer', 'minimum': 1, 'maximum': ocfs2_state.PLAN_NODES_MAX}),
+                _q('dead_time', f'{creates}, dead-time: standard (default) or fast',
+                   {'type': 'string', 'enum': list(ocfs2_eval.DEAD_TIME_MODES)}),
                 _q('snapshot_mode', f'{stores}: default internal',
                    {'type': 'string', 'enum': list(ocfs2_state.SNAPSHOT_MODES)}),
                 _q('preallocation', f'{stores}: how new disks take their space; datastore-create default off, '
@@ -233,6 +255,8 @@ def _plan():
                 _q('adopt', "regions-apply: 1 takes the nodes' state into the database, nothing changes on a node "
                             "(default 0)", _FLAG),
                 _q('absent_ok', 'regions-apply: 1 goes ahead without the nodes that are off (default 0)', _FLAG),
+                _q('offline', 'regions-apply: 1 takes the domain down on every node for the change and brings it back '
+                              'at its end, every guest on its datastores stopped first (default 0)', _FLAG),
                 _q('node', 'node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the '
                            'job install what the node lacks); maint-leave, maint-rejoin, maint-packages: the '
                            'node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one',
@@ -287,9 +311,13 @@ def _writes():
                 'packages': {'type': 'boolean'},
                 'aio_autofix': {'type': 'boolean'},
                 'ha_maintenance': {'type': 'boolean'},
+                'plan_nodes': _plan_nodes(),
+                'dead_time': _dead_time_mode(),
                 'digest': _DIGEST,
                 'password': _PASSWORD,
-                'typed': _typed(),
+                'typed': dict(_typed(), description=_typed()['description'] + '; with dead_time fast, the '
+                                                                              'acknowledgement last where the '
+                                                                              'plan asks it'),
             }, required=('nodes', 'wwid', 'storeid', 'digest', 'password', 'typed')),
             'responses': dict(_PASSWORD_WRITE),
         },
@@ -302,6 +330,7 @@ def _writes():
                 'snapshot_mode': modes,
                 **_store_options(),
                 **_store_regions(),
+                'plan_nodes': _plan_nodes(),
                 'digest': _DIGEST,
                 'password': _PASSWORD,
                 'typed': _typed(),
@@ -315,6 +344,7 @@ def _writes():
                 'snapshot_mode': modes,
                 **_store_options(),
                 **_store_regions(),
+                'plan_nodes': _plan_nodes(),
                 'digest': _DIGEST,
                 'password': _PASSWORD,
             }, required=('wwid', 'storeid', 'digest', 'password')),
@@ -438,6 +468,10 @@ def _regions():
                                                             "changes on a node"},
                 'absent_ok': {'type': 'boolean', 'description': 'go ahead without the nodes that are off; they get '
                                                                 'the new list before they mount again'},
+                'offline': {'type': 'boolean', 'description': 'take the domain down on every node for the change '
+                                                              '(the way out of a dead region at 3 regions) and bring it '
+                                                              'back at its end; every guest on its datastores stopped '
+                                                              'first'},
                 'digest': _DIGEST, 'password': _PASSWORD,
             }, required=('digest', 'password')),
             'responses': dict(_PASSWORD_WRITE),
@@ -617,14 +651,18 @@ def _datapath():
                                'description': 'from this fill level PegaProx makes no new disks, clones or '
                                               'snapshots there; taken while OCFS2 changes are off too'},
                 **_store_options(),
+                'subclusters': {'type': 'boolean',
+                                'description': 'PegaProx makes the new qcow2 disks it creates there itself, with '
+                                               '128 KiB clusters and subclusters (default false); a disk that cannot '
+                                               'be made that way is allocated by Proxmox VE as before'},
             }),
             'responses': {
-                '200': 'Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim}, '
-                       'affects ("new disks only" after a preallocation change)}',
+                '200': 'Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, '
+                       'subclusters}, affects ("new disks only" after a preallocation or subclusters change)}',
                 '202': 'The daily trim changes through a job that writes the reclaim file on every node: '
                        '{success, datastore, job_id, job}',
-                '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim and space_reclaim '
-                       'of the values listed, at least one of them',
+                '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim and '
+                       'subclusters of the values listed, at least one of them',
                 '403': 'Insufficient permissions (cluster.admin and storage.config), the caller does not reach the '
                        'whole cluster, or code switched_off for anything but fill_limit while OCFS2 changes are off',
                 '404': 'Cluster not found, or no OCFS2 datastore PegaProx manages under this id',
@@ -821,6 +859,93 @@ def _offline_work():
                 **bundle_read,
                 '200': 'The bundle, application/gzip, as an attachment',
                 '409': 'The bundle is still being collected (code bundle_running) or failed (code bundle_failed)',
+            },
+        },
+    }
+
+
+def _dead_time():
+    return {
+        (f'{BASE}/domain/dead-time', 'post'): {
+            'requestBody': _json({
+                'dead_time': _dead_time_mode(),
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+                'typed': {'type': 'array', 'items': {'type': 'string'},
+                          'description': 'what the plan asks to type (confirm.type_text): the acknowledgement of '
+                                         'the fast dead time where only the measured path timeouts allow it'},
+            }, required=('dead_time', 'digest', 'password')),
+            'responses': {
+                **_PASSWORD_WRITE,
+                '400': 'Bad request: dead_time is neither standard nor fast, no digest of a plan (code '
+                       'consent_required), or typed is not what the plan asks (code typed)',
+                '403': 'The caller has not the Admin role or does not reach the whole cluster, or code '
+                       'switched_off while OCFS2 changes are off',
+                '409': _PLAN_409 + '; the job takes the domain down on every node and back up, so the plan refuses '
+                                   'while a guest on its datastores runs or HA wants one started '
+                                   '(window_guests_running, window_ha_started) or a node is out for maintenance',
+            },
+        },
+    }
+
+
+def _guest_timeouts():
+    """How long the guests on the datastores of a domain wait for a disk, read and set."""
+    from pegaprox.core import ocfs2_guest_timeouts as G, ocfs2_state
+    most = G.GUESTS_MAX
+    domain = {'type': 'string', 'pattern': f'^{ocfs2_state.NAME_RE.pattern}$',
+              'description': 'the name of the OCFS2 domain'}
+    return {
+        (f'{BASE}/guest-timeouts', 'get'): {
+            'query': [
+                _q('domain', 'The OCFS2 domain', domain, required=True),
+                _q('guests', f'Up to {most} VM ids, separated by commas; left out: the running VMs on the '
+                             f'datastores of the domain, those not read before first, {most} at most'),
+            ],
+            'responses': {
+                '200': '{domain, recommended_s (max(180, dead time + path budget + 60)), basis {dead_time_s, '
+                       'budget_s, budget_measured, stall_s}, checked [{vmid, node, name, os (linux|windows), disks '
+                       '[{dev, seconds (null: virtio-blk, no command timeout), kind (scsi|virtio|other|registry)}], '
+                       'ok, reason, min_s}], unchecked [{vmid, code, reason}], unchecked_more}; unchecked codes: '
+                       'not_on_datastore, not_running, over_limit, no_time, unreadable, agent_off, agent_silent, '
+                       'exec_blocked, agent_error, os_unknown, no_disks. A VM the caller may not configure is '
+                       'left out',
+                '400': 'Bad request: domain or guests is not one, or not a Proxmox VE cluster',
+                '403': 'Insufficient permissions (cluster.admin and vm.config, on every VM named), or the caller '
+                       'does not reach the whole cluster',
+                '404': 'Cluster not found, or no OCFS2 domain PegaProx manages under this name',
+                '409': 'The guest disk timeouts of this cluster are read or set right now (code '
+                       'OCFS2_READ_BUSY)',
+                '500': 'The domain or the timeouts could not be read',
+                '502': 'Proxmox VE did not list its storages, the content of a datastore or the guests',
+                '503': _STANDBY_503,
+            },
+        },
+        (f'{BASE}/guest-timeouts', 'post'): {
+            'requestBody': _json({
+                'domain': domain,
+                'guests': {'type': 'array', 'items': {'type': 'integer', 'minimum': 1}, 'minItems': 1,
+                           'maxItems': most, 'description': 'the running VMs to set; each needs a disk on a '
+                                                            'datastore of the domain'},
+                'password': _PASSWORD,
+            }, required=('domain', 'guests', 'password')),
+            'responses': {
+                '200': '{domain, recommended_s, done [vmid], failed [{vmid, code, reason}], restart_needed [vmid], '
+                       'unchanged [vmid]}: Linux gets the udev rule ' + G.RULE_FILE + ' and its disks the timeout '
+                       'now; Windows gets TimeOutValue, which it reads when it starts next. A guest that waits at '
+                       'least as long already is done and unchanged, and a longer timeout is never lowered; only a '
+                       'value that reads back counts as done. failed codes are those of GET plus write_failed, '
+                       'not_taken and unconfirmed (the change was sent and did not report back before the call ended; '
+                       'no guest gets a change after the answer)',
+                '400': 'Bad request: domain or guests is not one',
+                '401': _PASSWORD_401,
+                '403': _SWITCH_403 + ', or vm.config or vm.console is missing on one of the guests',
+                '404': 'Cluster not found, or no OCFS2 domain PegaProx manages under this name',
+                '409': 'The guest disk timeouts of this cluster are read or set right now (code OCFS2_READ_BUSY)',
+                '429': _TOO_MANY_429,
+                '500': 'The domain could not be read, or the change broke off',
+                '502': 'Proxmox VE did not list its storages, the content of a datastore or the guests',
+                '503': _WRITE_503,
             },
         },
     }

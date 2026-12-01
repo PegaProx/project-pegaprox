@@ -6090,6 +6090,12 @@ _PENDING_MASKED = ('cipassword',)
 _SECRET_CONFIG_KEYS = frozenset({'cipassword', 'password'})
 
 
+def _subclusters_said(result):
+    # which new disks the node made on an OCFS2 datastore, and which PVE allocated instead
+    got = (result or {}).get('ocfs2_subclusters')
+    return {'ocfs2_subclusters': got} if got else {}
+
+
 def _config_changes_text(updates, shown=5):
     """The first keys of a config change as key=value for its audit line. The trail is
     read with cluster.view, so a secret key is named with *** for its value."""
@@ -6707,9 +6713,10 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
         user = getattr(request, 'session', {}).get('user', 'system')
         changes = _config_changes_text(config_updates)
         log_audit(user, 'vm.config_changed', f"{vm_type.upper()} {vmid} config updated: {changes}", cluster=manager.config.name)
-        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {})})
+        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
+                        **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error']}), 500
+        return jsonify({'error': result['error'], **_subclusters_said(result)}), 500
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/sanitize-boot-order', methods=['POST'])
@@ -8285,9 +8292,10 @@ def add_disk_api(cluster_id, node, vm_type, vmid):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'vm.disk_added', f"{vm_type.upper()} {vmid} - disk added: {disk_config.get('size', 'unknown')}GB on {disk_config.get('storage', 'default')}", cluster=manager.config.name)
-        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {})})
+        return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
+                        **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error']}), 500
+        return jsonify({'error': result['error'], **_subclusters_said(result)}), 500
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>', methods=['DELETE'])

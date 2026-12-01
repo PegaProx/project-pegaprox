@@ -62,7 +62,10 @@ The data path (core/ocfs2_datapath.py, core/ocfs2_clone.py, background/ocfs2_dri
 
   PUT .../ocfs2/datastores/<storeid>/options    fill limit (with the switch off too), how new
                                                 disks allocate, guest TRIM, the daily trim
-                                                (a job); cluster.admin and storage.config
+                                                (a job), whether PegaProx makes new qcow2 disks
+                                                there itself with subclusters (database only;
+                                                core/ocfs2_subclusters.py); cluster.admin and
+                                                storage.config
   POST .../ocfs2/drive-fix                      discard and the error policy on the listed
                                                 guest disks, as a job
   POST .../ocfs2/guests-recover                 guests of a node that lost part of its SAN,
@@ -110,6 +113,26 @@ other reads that log in, not behind the switch since it writes nothing (core/ocf
   GET .../ocfs2/datastores/<storeid>/locks?node=   the oldest lock waiters of the datastore
                                     on that node, the file and VM behind each, and from the
                                     master of each lock who holds it and who else waits
+
+The dead time (core/ocfs2_deadtime.py) is chosen with the domain (dead_time standard or fast)
+and is part of every node's o2net handshake, so it changes later only while the domain runs
+on no node; the Admin role and the password as the domain itself, the typed acknowledgement
+where the fast one asks it:
+
+  POST .../ocfs2/domain/dead-time               /etc/default/o2cb and domain.conf on every node
+                                                with the new threshold, then the row
+
+How long the guests on a domain's datastores wait for a disk (core/ocfs2_guest_timeouts.py),
+through the QEMU guest agent of each, on demand and at most 50 guests a call; cluster.admin
+and vm.config on every guest, as the guest agent's file read, one such call per cluster at a
+time:
+
+  GET .../ocfs2/guest-timeouts?domain=[&guests=]   the disk timeout each running guest has now,
+                                    against the one recommended for the domain
+  POST .../ocfs2/guest-timeouts      set it to the recommended one in the listed guests (a udev
+                                    rule on Linux, TimeOutValue on Windows); vm.console on each
+                                    as well, since it writes in the guest as root, the switch
+                                    and the password; every guest audited
 """
 
 import logging
@@ -120,8 +143,8 @@ from flask import Blueprint, jsonify, request, send_file
 
 from pegaprox.globals import cluster_managers
 from pegaprox.core import (
-    ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_eval, ocfs2_flows, ocfs2_jobs, ocfs2_members, ocfs2_offline,
-    ocfs2_probe, ocfs2_state, ocfs2_watch,
+    ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_deadtime, ocfs2_eval, ocfs2_flows, ocfs2_guest_timeouts,
+    ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_state, ocfs2_watch,
 )
 from pegaprox.background import ocfs2_aio, ocfs2_drive_fix, ocfs2_health
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -348,12 +371,26 @@ def _defaults():
             'guest_trim': ocfs2_eval.GUEST_TRIM_DEFAULT, 'space_reclaim': ocfs2_flows.DEFAULT_RECLAIM,
             'space_reclaim_modes': list(ocfs2_state.RECLAIM_MODES), 'fill_limit': ocfs2_state.FILL_LIMIT_DEFAULT,
             'region_target': ocfs2_state.REGION_TARGET_DEFAULT, 'region_targets': list(ocfs2_state.REGION_TARGETS),
-            'aio_autofix': True, 'ha_maintenance': True, 'ha_expected': True, 'pause_on_error': False}
+            'aio_autofix': True, 'ha_maintenance': True, 'ha_expected': True, 'pause_on_error': False,
+            'dead_time': ocfs2_eval.DEAD_TIME_DEFAULT, 'dead_time_modes': list(ocfs2_eval.DEAD_TIME_MODES),
+            'plan_nodes_max': ocfs2_state.PLAN_NODES_MAX, 'slots_spare': ocfs2_flows.SLOTS_SPARE,
+            'subclusters': ocfs2_state.SUBCLUSTERS_DEFAULT}
 
 
 def _options_of(d):
     return {k: d.get(k, dflt) for k, dflt in (('aio_autofix', True), ('ha_maintenance', True),
                                               ('ha_expected', True), ('pause_on_error', False))}
+
+
+def _dead_time_of(d, v):
+    """The dead time of a managed domain: mode and threshold from its row, what the fast one
+    would give and whether it is allowed from the last look (None before the first one)."""
+    seen = (v.get('views') or {}).get('ocfs2_deadtime') or {}
+    out = {k: seen.get(k) for k in ('fast_allowed', 'fast_why', 'fast_ack', 'budget_s', 'fast_threshold',
+                                    'fast_seconds', 'standard_threshold', 'standard_seconds')}
+    out.update(mode=d.get('dead_time') or ocfs2_eval.DEAD_TIME_DEFAULT, threshold=d['threshold'],
+               seconds=ocfs2_eval.dead_time(d['threshold']), basis=d.get('dead_time_basis') or '')
+    return out
 
 
 def _status_more(cluster_id, views, vmid_ok):
@@ -371,6 +408,8 @@ def _status_more(cluster_id, views, vmid_ok):
         d = rows.get(v['domain'])
         v['managed'] = d is not None
         v['options'] = _options_of(d) if d else None
+        v['dead_time'] = _dead_time_of(d, v) if d else None
+        v['plan_nodes'] = ocfs2_state.plan_nodes_of(d) if d else None
         pend = (d or {}).get('pending')
         if vmid_ok is None:
             v['pending'] = {'kind': pend['kind'], 'node': pend.get('node'), 'job_id': pend['job_id'],
@@ -380,8 +419,8 @@ def _status_more(cluster_id, views, vmid_ok):
         for ds in v.get('datastores') or []:
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
-            ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit')} \
-                if row else None
+            ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit',
+                                                     'subclusters')} if row else None
             if vmid_ok is None:
                 # the LUN under it, cluster.admin only: the array an admin named, its place among
                 # the heartbeat regions (None: it carries none) and whether it may carry one
@@ -638,10 +677,12 @@ def _one(raw, rx):
 
 
 def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, array=None, region_target=None,
-                   primary_array=None, placement_ack=False, single_region_ack=False):
+                   primary_array=None, placement_ack=False, single_region_ack=False, dead_time=None):
     """(params, error) of a domain plan, the same from the query and from the body. store: the
     first datastore as _store_params read it; hb the extra heartbeat LUNs (none at all is
-    fine), arrays one name per heartbeat LUN ('' leaves it to the probe)."""
+    fine), arrays one name per heartbeat LUN ('' leaves it to the probe). dead_time goes into
+    the params only when it is fast, plan_nodes (in store) only when given: a plain domain
+    plans the same with or without them."""
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= NODES_MAX or \
             not all(isinstance(n, str) and ocfs2_state.NODE_RE.fullmatch(n) for n in nodes) or \
             len(set(nodes)) != len(nodes):
@@ -663,6 +704,10 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, a
     name = _text(name if name is not None else '', ocfs2_flows.NAME_MAX)
     if name is None:
         return None, 'name: up to 64 characters'
+    if dead_time is not None and dead_time not in ocfs2_eval.DEAD_TIME_MODES:
+        return None, f"dead_time: {' or '.join(ocfs2_eval.DEAD_TIME_MODES)}"
+    if store.get('plan_nodes') is not None and store['plan_nodes'] < len(nodes):
+        return None, f'plan_nodes: at least the {len(nodes)} nodes the domain starts with'
     for key, v in (('packages', packages), ('aio_autofix', aio), ('ha_maintenance', ha_maint),
                    ('placement_ack', placement_ack), ('single_region_ack', single_region_ack)):
         if not isinstance(v, bool):
@@ -672,7 +717,8 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, a
                 array=_text(array, ocfs2_flows.LABEL_MAX) if array else '',
                 region_target=region_target or ocfs2_state.REGION_TARGET_DEFAULT,
                 primary_array=_text(primary_array, ocfs2_flows.LABEL_MAX) if primary_array else '',
-                placement_ack=placement_ack, single_region_ack=single_region_ack), None
+                placement_ack=placement_ack, single_region_ack=single_region_ack,
+                **({'dead_time': 'fast'} if dead_time == 'fast' else {})), None
 
 
 def _region_store_params(array, region_pref, placement_ack):
@@ -700,11 +746,12 @@ def _int_or(raw):
 
 
 def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=None, guest_trim=None,
-                  space_reclaim=None, keep_unset=False):
+                  space_reclaim=None, keep_unset=False, plan_nodes=None):
     """(params, error) of a new datastore, the same from the query and from the body; also the
     datastore part of a domain plan. guest_trim True, False or None (the default). keep_unset:
     a preallocation left out stays None, for an import that keeps the one of a storage it
-    takes over."""
+    takes over. plan_nodes: the most nodes the domain is planned for, which sets the slots;
+    in the params only when given."""
     if _one(wwid, ocfs2_state.WWID_RE) is None:
         return None, 'wwid: not a WWID'
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
@@ -717,6 +764,8 @@ def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=
         return None, 'guest_trim: true or false'
     if space_reclaim is not None and space_reclaim not in ocfs2_state.RECLAIM_MODES:
         return None, f"space_reclaim: one of {', '.join(ocfs2_state.RECLAIM_MODES)}"
+    if plan_nodes is not None and (type(plan_nodes) is not int or not 1 <= plan_nodes <= ocfs2_state.PLAN_NODES_MAX):
+        return None, f'plan_nodes: a whole number from 1 to {ocfs2_state.PLAN_NODES_MAX}'
     out = {'wwid': wwid, 'storeid': storeid, 'snapshot_mode': mode,
            'preallocation': preallocation if preallocation is not None or keep_unset
            else ocfs2_flows.DEFAULT_PREALLOCATION,
@@ -726,6 +775,8 @@ def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=
         if type(slots) is not int or not 0 <= slots <= ocfs2_state.SLOTS_MAX:
             return None, f'slots: a whole number up to {ocfs2_state.SLOTS_MAX}'
         out['slots'] = slots
+    if plan_nodes is not None:
+        out['plan_nodes'] = plan_nodes
     return out, None
 
 
@@ -755,7 +806,8 @@ def _query_params(op):
         store, why = _store_params(a.get('wwid'), a.get('storeid'), _int_or(a.get('slots', '0')),
                                    a.get('snapshot_mode', 'internal'), preallocation=a.get('preallocation'),
                                    guest_trim=None if trim is None else _BOOL.get(trim, trim),
-                                   space_reclaim=a.get('space_reclaim'))
+                                   space_reclaim=a.get('space_reclaim'),
+                                   plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None)
         if why:
             return None, why
         return _create_params(got, hb, arrays, a.get('name', ''), _flag(a.get('packages'), False),
@@ -763,7 +815,8 @@ def _query_params(op):
                               array=a.get('array') or None, region_target=_int_or(a.get('region_target'))
                               if a.get('region_target') else None, primary_array=a.get('primary_array') or None,
                               placement_ack=_flag(a.get('placement_ack'), False),
-                              single_region_ack=_flag(a.get('single_region_ack'), False))
+                              single_region_ack=_flag(a.get('single_region_ack'), False),
+                              dead_time=a.get('dead_time'))
     if op in ('datastore-create', 'datastore-import'):
         raw = a.get('slots', '0')
         # ASCII digits only: str.isdigit() also takes a superscript two, which int() refuses
@@ -772,7 +825,8 @@ def _query_params(op):
         params, why = _store_params(a.get('wwid'), a.get('storeid'), slots, a.get('snapshot_mode', 'internal'),
                                     with_slots=op == 'datastore-create', preallocation=a.get('preallocation'),
                                     guest_trim=None if trim is None else _BOOL.get(trim, trim),
-                                    space_reclaim=a.get('space_reclaim'), keep_unset=op == 'datastore-import')
+                                    space_reclaim=a.get('space_reclaim'), keep_unset=op == 'datastore-import',
+                                    plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None)
         if why:
             return None, why
         more, why = _region_store_params(a.get('array'), a.get('region_pref'), _flag(a.get('placement_ack'), False))
@@ -812,11 +866,15 @@ def _delete_params(sid, keep, ack):
     return out
 
 
-def _typed(data, hb):
-    """Whether data['typed'] is the last characters of every LUN that gets formatted."""
+def _typed(data, hb, ack=False):
+    """Whether data['typed'] is the last characters of every LUN that gets formatted. ack: one
+    more text may follow, the acknowledgement a fast dead time can ask; the job compares the
+    whole list with what its plan asks."""
     want = [w[-ocfs2_flows.TYPE_LAST:] for w in hb]
     got = data.get('typed')
-    return isinstance(got, list) and got == want
+    if not isinstance(got, list):
+        return False
+    return got == want or (ack and len(got) == len(want) + 1 and got[:-1] == want and isinstance(got[-1], str))
 
 
 def _start(cluster_id, mgr, op, params, data, vet=None):
@@ -891,7 +949,8 @@ def ocfs2_domain_create(cluster_id):
         return _bad('hb: a list of {"wwid", "array"}')
     store, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
                                data.get('snapshot_mode', 'internal'), preallocation=data.get('preallocation'),
-                               guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'))
+                               guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
+                               plan_nodes=data.get('plan_nodes'))
     if why:
         return _bad(why)
     params, why = _create_params(data.get('nodes'), [h.get('wwid') for h in hb], [h.get('array', '') for h in hb],
@@ -899,7 +958,8 @@ def ocfs2_domain_create(cluster_id):
                                  data.get('ha_maintenance', True), store=store, array=data.get('array') or None,
                                  region_target=data.get('region_target'), primary_array=data.get('primary_array') or None,
                                  placement_ack=data.get('placement_ack', False),
-                                 single_region_ack=data.get('single_region_ack', False))
+                                 single_region_ack=data.get('single_region_ack', False),
+                                 dead_time=data.get('dead_time'))
     if why:
         return _bad(why)
     mgr, err = _writable(cluster_id)
@@ -908,9 +968,9 @@ def ocfs2_domain_create(cluster_id):
     bad = _digest_given(data)
     if bad:
         return bad
-    if not _typed(data, [params['wwid']] + params['hb']):
+    if not _typed(data, [params['wwid']] + params['hb'], ack=params.get('dead_time') == 'fast'):
         return _bad('typed: the last 8 characters of the datastore LUN, then of every heartbeat LUN, in the order of '
-                    'the plan')
+                    'the plan, and the acknowledgement of the fast dead time where the plan asks it')
     bad = _password(data, 'preparing an OCFS2 domain')
     if bad:
         return bad
@@ -942,7 +1002,8 @@ def ocfs2_datastore_create(cluster_id):
         return _bad('The request body must be a JSON object')
     params, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
                                 data.get('snapshot_mode', 'internal'), preallocation=data.get('preallocation'),
-                                guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'))
+                                guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
+                                plan_nodes=data.get('plan_nodes'))
     if why:
         return _bad(why)
     more, why = _region_store_params(data.get('array'), data.get('region_pref'), data.get('placement_ack', False))
@@ -973,7 +1034,7 @@ def ocfs2_datastore_import(cluster_id):
     params, why = _store_params(data.get('wwid'), data.get('storeid'), None, data.get('snapshot_mode', 'internal'),
                                 with_slots=False, preallocation=data.get('preallocation'),
                                 guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
-                                keep_unset=True)
+                                keep_unset=True, plan_nodes=data.get('plan_nodes'))
     if why:
         return _bad(why)
     more, why = _region_store_params(data.get('array'), data.get('region_pref'), data.get('placement_ack', False))
@@ -1508,7 +1569,7 @@ def ocfs2_kernels_remove(kernel):
 # the data path: datastore options, the drive fix, guest recovery, fast clones
 # ---------------------------------------------------------------------------
 
-_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim')
+_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters')
 
 
 def _ds_view(ds):
@@ -1518,14 +1579,15 @@ def _ds_view(ds):
 def _ds_options_bad(data):
     """None when every option of the body is one this route takes, else the 400 text."""
     if data is None or not data or not set(data) <= set(_DS_OPTIONS):
-        return 'fill_limit, preallocation, guest_trim and space_reclaim, at least one of them'
+        return 'fill_limit, preallocation, guest_trim, space_reclaim and subclusters, at least one of them'
     fl = data.get('fill_limit', ocfs2_state.FILL_LIMIT_DEFAULT)
     if type(fl) is not int or not ocfs2_state.FILL_LIMIT_MIN <= fl <= ocfs2_state.FILL_LIMIT_MAX:
         return f'fill_limit: a whole number from {ocfs2_state.FILL_LIMIT_MIN} to {ocfs2_state.FILL_LIMIT_MAX}'
     if 'preallocation' in data and data['preallocation'] not in ocfs2_state.PREALLOC_MODES:
         return f"preallocation: one of {', '.join(ocfs2_state.PREALLOC_MODES)}"
-    if 'guest_trim' in data and not isinstance(data['guest_trim'], bool):
-        return 'guest_trim: true or false'
+    for flag in ('guest_trim', 'subclusters'):
+        if flag in data and not isinstance(data[flag], bool):
+            return f'{flag}: true or false'
     if 'space_reclaim' in data and data['space_reclaim'] not in ocfs2_state.RECLAIM_MODES:
         return f"space_reclaim: one of {', '.join(ocfs2_state.RECLAIM_MODES)}"
     return None
@@ -1534,7 +1596,7 @@ def _ds_options_bad(data):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/options', methods=['PUT'])
 @require_auth(perms=['cluster.admin', 'storage.config'])
 def ocfs2_datastore_options(cluster_id, storeid):
-    """The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim"""
+    """The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks"""
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
         return _bad('This is not a storage id')
     data = _body()
@@ -1593,7 +1655,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     try:
         if 'preallocation' in changed:
             ocfs2_datapath.set_preallocation(mgr, cluster_id, ds, changed['preallocation'], user, ip)
-        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim') if k in changed}
+        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim', 'subclusters') if k in changed}
         if rest and not ocfs2_state.update_datastore(cluster_id, storeid, **rest):
             return jsonify({'error': f'{storeid} is gone from the database'}), 404
     except ocfs2_datapath.OptionRefused as e:
@@ -1609,7 +1671,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     fresh = next((s for s in (ocfs2_state.get_domain(d['name'], cluster_id) or d)['datastores']
                   if s['storeid'] == storeid), ds)
     body = {'success': True, 'datastore': _ds_view(fresh)}
-    if 'preallocation' in changed:
+    if {'preallocation', 'subclusters'} & set(changed):
         body['affects'] = 'new disks only'
     if view:
         body.update(job_id=view['id'], job=view)
@@ -1897,3 +1959,141 @@ def ocfs2_support_bundle_download(cluster_id, bundle_id):
     resp = send_file(fh, mimetype='application/gzip', as_attachment=True, download_name=filename, max_age=0)
     resp.headers['X-Content-SHA256'] = digest
     return resp
+
+
+# ---------------------------------------------------------------------------
+# the dead time
+# ---------------------------------------------------------------------------
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/domain/dead-time', methods=['POST'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_domain_dead_time(cluster_id):
+    """Set the dead time of the domain (standard or fast) while it runs on no node: /etc/default/o2cb and domain.conf on every node, then the row"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    try:
+        params = ocfs2_deadtime.params_dead_time(data)
+    except ocfs2_flows.ParamError as e:
+        return _bad(str(e))
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, 'changing the dead time of the OCFS2 domain')
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'dead-time', params, data)
+
+
+# ---------------------------------------------------------------------------
+# guest disk timeouts
+# ---------------------------------------------------------------------------
+
+_VMID = re.compile(r'[1-9][0-9]{0,8}')
+
+
+def _guest_ids(raw):
+    """([vmid], None) of a list of VM ids, (None, the 400 text) for anything else."""
+    most = ocfs2_guest_timeouts.GUESTS_MAX
+    if not isinstance(raw, list) or not 1 <= len(raw) <= most:
+        return None, f'guests: a list of 1 to {most} VM ids'
+    if not all(type(v) is int and 1 <= v <= 999999999 for v in raw):
+        return None, 'guests: VM ids are whole numbers'
+    if len(set(raw)) != len(raw):
+        return None, 'guests: a VM listed twice'
+    return list(raw), None
+
+
+def _timeouts_domain(cluster_id, name):
+    """(domain row, None) of a managed domain of the cluster, else (None, the answer)."""
+    try:
+        d = ocfs2_state.get_domain(name, cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] domain {name} of {cluster_id}: {e}")
+        return None, (jsonify({'error': 'The OCFS2 domains could not be read'}), 500)
+    if d is None:
+        return None, (jsonify({'error': f'{name} is no OCFS2 domain PegaProx manages here'}), 404)
+    return d, None
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/guest-timeouts', methods=['GET'])
+@require_auth(perms=['cluster.admin', 'vm.config'])
+def ocfs2_guest_timeouts_read(cluster_id):
+    """The disk timeouts inside the running guests on the datastores of ?domain=, read through their guest agent"""
+    name = request.args.get('domain')
+    if not (isinstance(name, str) and ocfs2_state.NAME_RE.fullmatch(name)):
+        return _bad('domain: the name of an OCFS2 domain')
+    raw, why = _names(request.args.get('guests'), 'guests', _VMID, ocfs2_guest_timeouts.GUESTS_MAX, 9)
+    if why:
+        return _bad(why)
+    guests = [int(v) for v in raw] if raw is not None else None
+    mgr, err = _live(cluster_id)
+    if err:
+        return err
+    user = _caller()
+    for vmid in guests or ():
+        if not user_can_access_vm(user, cluster_id, vmid, 'vm.config', 'qemu'):
+            return jsonify({'error': f'Permission denied: vm.config on VM {vmid}'}), 403
+    d, err = _timeouts_domain(cluster_id, name)
+    if err:
+        return err
+
+    def may(vmid):
+        try:
+            return user_can_access_vm(user, cluster_id, vmid, 'vm.config', 'qemu')
+        except Exception:
+            return False
+    try:
+        with _OneAtATime(f'{cluster_id}/guest-timeouts'):
+            got = ocfs2_guest_timeouts.check(mgr, cluster_id, d, guests, may)
+    except _Busy:
+        return jsonify({'error': 'The guest disk timeouts of this cluster are read or set right now; try again '
+                                 'once that is done', 'code': 'OCFS2_READ_BUSY'}), 409
+    except ocfs2_guest_timeouts.CheckError as e:
+        return jsonify({'error': e.message}), e.status
+    except Exception as e:
+        log.warning(f"[OCFS2] guest disk timeouts of {name} on {cluster_id}: {type(e).__name__}: {e}")
+        return jsonify({'error': 'The guest disk timeouts could not be read'}), 500
+    return jsonify(got)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/guest-timeouts', methods=['POST'])
+@require_auth(perms=['cluster.admin', 'vm.config', 'vm.console'])
+def ocfs2_guest_timeouts_set(cluster_id):
+    """Set the disk timeout inside the listed guests to the one recommended for the domain, through their guest agent"""
+    data = _body()
+    if data is None or not set(data) <= {'domain', 'guests', 'password'}:
+        return _bad('The request body is {"domain": ..., "guests": [...], "password": ...}')
+    name = data.get('domain')
+    if not (isinstance(name, str) and ocfs2_state.NAME_RE.fullmatch(name)):
+        return _bad('domain: the name of an OCFS2 domain')
+    guests, why = _guest_ids(data.get('guests'))
+    if why:
+        return _bad(why)
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    user = _caller()
+    # what this writes in a guest, it writes as root: a console's worth on each of them
+    for vmid in guests:
+        for perm in ('vm.config', 'vm.console'):
+            if not user_can_access_vm(user, cluster_id, vmid, perm, 'qemu'):
+                return jsonify({'error': f'Permission denied: {perm} on VM {vmid}'}), 403
+    bad = _password(data, 'setting the disk timeouts of guests')
+    if bad:
+        return bad
+    d, err = _timeouts_domain(cluster_id, name)
+    if err:
+        return err
+    try:
+        with _OneAtATime(f'{cluster_id}/guest-timeouts'):
+            got = ocfs2_guest_timeouts.apply(mgr, cluster_id, d, guests, _user(), get_client_ip())
+    except _Busy:
+        return jsonify({'error': 'The guest disk timeouts of this cluster are read or set right now; try again '
+                                 'once that is done', 'code': 'OCFS2_READ_BUSY'}), 409
+    except ocfs2_guest_timeouts.CheckError as e:
+        return jsonify({'error': e.message}), e.status
+    except Exception as e:
+        log.warning(f"[OCFS2] setting guest disk timeouts of {name} on {cluster_id}: {type(e).__name__}: {e}")
+        return jsonify({'error': 'The guest disk timeouts could not be set'}), 500
+    return jsonify(got)

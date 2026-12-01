@@ -47,6 +47,11 @@ O2NET_PORT = 7777
 # controllers takes longer than any timeout on the node says
 THRESHOLD_CAP = 61
 THRESHOLD_FLOOR = 31
+# the fast dead time goes down to what the paths need, never below 11 (20 s); allowed only
+# where a stalled array cannot fence a node or an admin vouches for the measured paths
+THRESHOLD_FAST_FLOOR = 11
+DEAD_TIME_MODES = ('standard', 'fast')
+DEAD_TIME_DEFAULT = 'standard'
 HB_INTERVAL_S = 2
 DEFAULT_POLLING = 5
 REQUIRED_PACKAGES = ('ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
@@ -169,10 +174,13 @@ def _slaves_by_map(probe, wwids=None):
 # the heartbeat threshold
 # ---------------------------------------------------------------------------
 
-def threshold_for(budget_s):
+def threshold_for(budget_s, mode=DEAD_TIME_DEFAULT):
     """The o2cb threshold for a budget in seconds: budget/2 + 1, rounded up, never below
-    THRESHOLD_FLOOR."""
-    return max(THRESHOLD_FLOOR, math.ceil(budget_s / 2) + 1)
+    THRESHOLD_FLOOR, or THRESHOLD_FAST_FLOOR for the fast dead time."""
+    if mode not in DEAD_TIME_MODES:
+        raise ValueError(f'a dead time is one of {", ".join(DEAD_TIME_MODES)}')
+    floor = THRESHOLD_FAST_FLOOR if mode == 'fast' else THRESHOLD_FLOOR
+    return max(floor, math.ceil(budget_s / 2) + 1)
 
 
 def dead_time(threshold):
@@ -195,9 +203,13 @@ def effective_budget(probes, wwids=None):
     'wwid'}]}. 'known' is False when a node could not be read, a map's queueing could not be
     told, or a map queues forever (no_path_retry queue: no budget covers it). 'unread' holds
     the problems that are a gap in what came back rather than something the nodes run;
-    'queue_forever' the maps that queue forever, which the status names on their own."""
+    'queue_forever' the maps that queue forever, which the status names on their own.
+
+    'complete' is True only when nothing in the budget was assumed: known, every path of every
+    map counted carries a timeout the node told, and multipathd told its polling interval.
+    'loose' lists what kept it from that ([str]); the fast dead time goes by it."""
     problems, unread, parts, worst, best = [], [], [], None, -1
-    forever = []
+    forever, loose = [], []
 
     def gap(node, text):
         problems.append(text)
@@ -223,6 +235,8 @@ def effective_budget(probes, wwids=None):
             continue
         poll_txt = mpx['config']['defaults'].get('polling_interval')
         polling = int(poll_txt) if poll_txt and poll_txt.isdigit() else DEFAULT_POLLING
+        if not (poll_txt and poll_txt.isdigit()):
+            loose.append(f'{node}: multipathd did not tell its polling_interval, {DEFAULT_POLLING} s assumed')
         transport = {}
         for sid, s in p['iscsi_sys']['sessions'].items():
             if s['recovery_tmo'] is None and s['devices']:
@@ -257,6 +271,9 @@ def effective_budget(probes, wwids=None):
                 continue
             checks = q['checks'] or 0
             found = [transport[s['name']] for s in m['slaves'] if s['name'] in transport]
+            bare = sorted(s['name'] for s in m['slaves'] if s['name'] not in transport)
+            if found and bare:
+                loose.append(f"{node}: no timeout for the path(s) {', '.join(bare[:4])} of {wwid}")
             if not found:
                 # a datastore sits on iSCSI or FC; what else carries this map has no timeout here
                 problems.append(f'{node}: no iSCSI session or FC port carries the paths of {wwid}')
@@ -275,16 +292,113 @@ def effective_budget(probes, wwids=None):
         return {'known': False, 'budget_s': None, 'needed': None, 'threshold': None, 'dead_time_s': None,
                 'over_cap': False, 'worst': worst, 'parts': parts,
                 'problems': problems or ['no multipath map to measure'], 'unread': unread,
-                'queue_forever': forever}
+                'queue_forever': forever, 'complete': False, 'loose': loose}
     needed = math.ceil(best / 2) + 1
     thr = threshold_for(best)
     return {'known': True, 'budget_s': best, 'needed': needed, 'threshold': thr, 'dead_time_s': dead_time(thr),
             'over_cap': needed > THRESHOLD_CAP, 'worst': worst, 'parts': parts, 'problems': [], 'unread': [],
-            'queue_forever': []}
+            'queue_forever': [], 'complete': not loose, 'loose': loose}
 
 
 def forever_text(node, wwid):
     return f'{node}: {wwid} queues forever (no_path_retry queue)'
+
+
+# ---------------------------------------------------------------------------
+# the dead time: standard (floor 31) or fast (down to what the paths need)
+# ---------------------------------------------------------------------------
+
+FAST_WHY = {
+    'spread': 'no array carries half or more of the heartbeat regions, so an array that stalls cannot fence a node',
+    'measured': 'every node told the timeout of every path; an array that stalls longer than they say would fence '
+                'the nodes, so it takes your typed acknowledgement',
+    'not_spread': 'an array carries half or more of the heartbeat regions (or the array of one cannot be told), and '
+                  'not every node told the timeout of every path',
+    'no_gain': 'the paths need the standard dead time or more already',
+    'budget_unknown': 'the path timeouts cannot be worked out',
+    'budget_exceeded': 'the paths need more than the highest threshold',
+}
+FAST_ACK = 'dead time {seconds} s'
+
+
+def array_loss_tolerated(counts, total):
+    """Whether every node keeps running when any one array is lost: counts {array: regions}
+    as per_array gives them ('?' for a region whose array cannot be told), total the region
+    count. o2hb fences once half or more of its regions failed, so no array may carry more
+    than tolerance(total) of them; with one or two regions that is none, so they never do."""
+    if type(total) is not int or not counts or sum(counts.values()) != total:
+        return False
+    if any(not a or a == '?' for a in counts):
+        return False
+    return all(c <= tolerance(total) for c in counts.values())
+
+
+def budget_measured(budget, nodes, probes):
+    """The budget covers every one of `nodes`, each read, and assumed nothing (complete)."""
+    nodes = list(nodes or ())
+    return bool(budget.get('known') and budget.get('complete') and nodes
+                and all((probes.get(n) or {}).get('readable') for n in nodes))
+
+
+def fast_dead_time(budget, *, counts, total, nodes, probes):
+    """What the fast dead time gives and whether it may be chosen: allowed where the regions
+    sit so that no single array can fence a node, else where every node measured its whole
+    path budget, then only with the admin's typed acknowledgement (ack). Never where it gives
+    nothing over the standard one.
+
+    {'allowed', 'why' (a FAST_WHY key), 'ack', 'threshold', 'seconds' (of fast),
+    'standard_threshold', 'standard_seconds'}; the numbers are None without a budget."""
+    out = {'allowed': False, 'why': 'budget_unknown', 'ack': False, 'threshold': None, 'seconds': None,
+           'standard_threshold': None, 'standard_seconds': None}
+    if not budget.get('known'):
+        return out
+    std, fast = threshold_for(budget['budget_s']), threshold_for(budget['budget_s'], 'fast')
+    out.update(threshold=fast, seconds=dead_time(fast), standard_threshold=std, standard_seconds=dead_time(std))
+    if budget.get('over_cap') or fast > THRESHOLD_CAP:
+        return dict(out, why='budget_exceeded')
+    if fast >= std:
+        return dict(out, why='no_gain')
+    if array_loss_tolerated(counts, total):
+        return dict(out, allowed=True, why='spread')
+    if budget_measured(budget, nodes, probes):
+        return dict(out, allowed=True, why='measured', ack=True)
+    return dict(out, why='not_spread')
+
+
+def dead_time_view(mode, threshold, budget, fast):
+    """The dead time of a domain as the status and the plans show it."""
+    return {'mode': mode, 'threshold': threshold,
+            'seconds': dead_time(threshold) if type(threshold) is int else None,
+            'fast_allowed': fast['allowed'], 'fast_why': fast['why'], 'fast_ack': fast['ack'],
+            'budget_s': budget.get('budget_s') if budget.get('known') else None,
+            'fast_threshold': fast['threshold'], 'fast_seconds': fast['seconds'],
+            'standard_threshold': fast['standard_threshold'], 'standard_seconds': fast['standard_seconds']}
+
+
+def dead_time_basis(view):
+    """What a domain row keeps of the dead time view of a plan: why the fast one was allowed
+    (spread or measured), '' for the standard one."""
+    return (view.get('fast_why') or '') if view.get('mode') == 'fast' else ''
+
+
+def fast_refusal(fast):
+    """The refusal of a plan that asks for the fast dead time where it is not allowed."""
+    secs = f" ({fast['seconds']} s instead of {fast['standard_seconds']} s)" if fast['seconds'] else ''
+    return item('dead_time_fast_refused', 'refusal',
+                f"The fast dead time{secs} is not possible here: {FAST_WHY[fast['why']]}. Keep the standard "
+                f"dead time, or spread the heartbeat regions over three arrays or more.", why=fast['why'])
+
+
+def fast_planned(budget, fast):
+    """The info of a plan that sets the fast dead time; the threshold_planned of preflight
+    goes by the standard one."""
+    w = budget.get('worst') or {}
+    return item('threshold_planned', 'info',
+                f"Threshold {fast['threshold']}, the fast dead time: a node counts as dead after {fast['seconds']} s "
+                f"instead of {fast['standard_seconds']} s (paths hold I/O up to {budget['budget_s']} s on "
+                f"{w.get('node') or '?'}); {FAST_WHY[fast['why']]}.",
+                threshold=fast['threshold'], needed=budget.get('needed'), dead_time_s=fast['seconds'],
+                budget_s=budget['budget_s'], mode='fast')
 
 
 def budget_items(budget, *, preflight=True, configured=None, chosen=True):
@@ -1014,13 +1128,24 @@ def storage_prealloc(entry):
     return str(entry.get('preallocation') or '').strip()[:32] or 'metadata'
 
 
+# Measured on OCFS2 (small writes into new space): metadata and falloc leave holes spread over
+# the image, and filling a hole is what is slow there, 6-8 times thin, which appends new
+# clusters at the end of the image. Written (full) has no first write at all
 PREALLOC_SAID = {
-    'off': 'thin: they take space as their guests write',
-    'metadata': 'with their qcow2 tables written, the data thin',
-    'falloc': 'with their whole size reserved on the datastore while the array stays thin',
-    'full': 'with their whole size written, so the guests only overwrite (the array allocates it unless it '
-            'detects zeros)',
+    'off': 'thin: they take space as their guests write, appended at the end of each image, the quickest way to '
+           'new space on OCFS2 and the recommended choice',
+    'metadata': 'with their qcow2 tables written and the data thin: on OCFS2 a write into new space is much slower '
+                'that way, measured 6 to 8 times slower than thin for small writes, and less of the space stays '
+                'thin. Thin (off) is the recommended choice',
+    'falloc': 'with their whole size reserved on the datastore while the array stays thin: on OCFS2 a write into '
+              'that reserved space is much slower, measured 6 to 8 times slower than thin for small writes, and '
+              'the reserved space is no longer thin on the datastore. Thin (off) is the recommended choice, written '
+              '(full) the one for guests that must not wait for new space',
+    'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
+            'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }
+# the modes that make a write into new space slow on OCFS2
+PREALLOC_SLOW = ('metadata', 'falloc')
 
 
 def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cluster_node_names=None):
@@ -1069,7 +1194,7 @@ def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cl
                             f'The storage {sid} preallocates ({pre}) and keeps snapshots as volume chains: each '
                             f'snapshot can reserve the whole size of the disk once more.', storage=sid, mode=pre))
         else:
-            out.append(item('storage_preallocation_mode', 'info',
+            out.append(item('storage_preallocation_mode', 'warning' if pre in PREALLOC_SLOW else 'info',
                             f"The storage {sid} makes new disks {PREALLOC_SAID.get(pre, f'with preallocation {pre}')}.",
                             storage=sid, mode=pre))
         if str(e.get('shared', '0')).strip() not in TRUE:
@@ -1698,6 +1823,8 @@ _ITEM_MODULES = (
     'pegaprox.core.ocfs2_maint',
     'pegaprox.core.ocfs2_datapath',
     'pegaprox.core.ocfs2_watch',
+    'pegaprox.core.ocfs2_deadtime',
+    'pegaprox.core.ocfs2_guest_timeouts',
 )
 
 
@@ -2020,10 +2147,12 @@ def _unit_items(look):
             if not have:
                 items.append(item('dropin_missing', 'warning',
                                   f'The PegaProx drop-in for {d}.service is missing on {n}.', node=n, unit=f'{d}.service'))
+        # a fence ends in a panic: without these the node halts there and stays down
         if u['sysctl'].get('panic_on_oops') != 1 or not u['sysctl'].get('panic'):
-            items.append(item('panic_sysctl', 'warning',
+            items.append(item('panic_sysctl', 'critical',
                               f"{n} has kernel.panic_on_oops={u['sysctl'].get('panic_on_oops')} and "
-                              f"kernel.panic={u['sysctl'].get('panic')}; o2cb fencing needs 1 and a reboot delay.", node=n))
+                              f"kernel.panic={u['sysctl'].get('panic')}: a fence there halts the node until someone "
+                              f"resets it, instead of rebooting it. o2cb fencing needs 1 and a reboot delay.", node=n))
     return items
 
 

@@ -79,7 +79,7 @@ def test_a_new_database_has_the_tables_and_their_indexes(db):
     cols = {r[1] for r in db.conn.execute('PRAGMA table_info(ocfs2_datastores)')}
     assert {'snapshot_mode', 'fill_limit', 'localalloc_mb', 'fs_uuid', 'wwid', 'slots', 'cluster_size',
             'size_bytes', 'storeid', 'domain', 'cluster_id', 'preallocation', 'guest_trim', 'space_reclaim',
-            'fs_features'} <= cols
+            'fs_features', 'subclusters'} <= cols
     cols = {r[1] for r in db.conn.execute('PRAGMA table_info(ocfs2_domains)')}
     assert {'region_target', 'primary_array', 'placement_ack', 'retired', 'pending', 'ha_expected',
             'pause_on_error'} <= cols
@@ -208,6 +208,7 @@ BAD = [
     ('ocfs2_datastores', 'cluster_id', 'c2'),
     ('ocfs2_datastores', 'preallocation', 'thick'), ('ocfs2_datastores', 'preallocation', ''),
     ('ocfs2_datastores', 'guest_trim', 2), ('ocfs2_datastores', 'space_reclaim', 'weekly'),
+    ('ocfs2_datastores', 'subclusters', 2),
     ('ocfs2_datastores', 'fs_features', 'Refcount'), ('ocfs2_datastores', 'fs_features', 'a;b'),
     ('ocfs2_datastores', 'fs_features', 'a' * 513),
     ('ocfs2_kernels', 'kernel', 'pve-7'), ('ocfs2_kernels', 'kernel', '7.0 x'), ('ocfs2_kernels', 'kernel', ''),
@@ -284,7 +285,8 @@ def test_a_standby_gets_the_domains_whole(env, db, seed):
     st.log_job_step(job, 'preflight', 'ok', 'three nodes')
     st.add_kernel('7.0.14-26-pve', 'ran a week on the test nodes', 'alice')
     # every new column with a value that is not its default
-    st.update_datastore('c1', 'ocfs2data1', guest_trim=True, space_reclaim='off', fs_features='refcount unwritten')
+    st.update_datastore('c1', 'ocfs2data1', guest_trim=True, space_reclaim='off', fs_features='refcount unwritten',
+                        subclusters=True)
     st.update_domain('pptest000001', 'c1', ha_expected=False, pause_on_error=True)
     st.set_region_policy('pptest000001', 'c1', region_target=5, primary_array='array-0', placement_ack='half_on')
     st.set_lun('c1', wwid(1, 0xd0), region_pref='exclude')

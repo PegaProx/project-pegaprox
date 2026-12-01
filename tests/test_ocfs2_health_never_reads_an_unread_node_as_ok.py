@@ -162,7 +162,9 @@ def test_mixed_versions_threshold_drift_and_units():
     res = check(domain(per_node={3: {'threshold': 31}}, **GOOD))
     assert 'threshold_drift' in codes(res, 'warning')
     res = check(domain(per_node={2: {'ocfs2_unit': 'enabled', 'dropins': (1, 0), 'panic': ('0', '0')}}, **GOOD))
-    assert {'ocfs2_service_not_masked', 'dropin_missing', 'panic_sysctl'} <= codes(res, 'warning')
+    assert {'ocfs2_service_not_masked', 'dropin_missing'} <= codes(res, 'warning')
+    # a fence without the panic settings halts the node for good
+    assert 'panic_sysctl' in codes(res, 'critical')
 
 
 def test_paths_that_now_need_a_higher_threshold_draw_a_warning():

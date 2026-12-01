@@ -323,6 +323,8 @@ FORWARDED_READS = LEADER_ONLY_READS | XCPNG_TASK_READS | frozenset((
     '/api/clusters/<cluster_id>/ocfs2/preflight',
     # and the live read of who holds a cluster lock (core/ocfs2_watch.py)
     '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/locks',
+    # the guest disk timeouts: read through the guest agents, kept for the status of the active
+    '/api/clusters/<cluster_id>/ocfs2/guest-timeouts',
 ))
 # The one rule every plugin route is served behind (api/plugins.py plugin_proxy). A
 # plugin handler serves every method from one function and most never look at which

@@ -333,7 +333,8 @@ def _format_one(entry):
     old['hb_luns'] = [{'wwid': x['wwid'], 'array': x['array_key'], 'region': x['uuid']}
                       for x in entry['luns'] if x['role'] == 'heartbeat']
     old['datastores'] = [{k: v for k, v in s.items() if k not in ('preallocation', 'guest_trim', 'space_reclaim',
-                                                                  'fs_features')} for s in entry['datastores']]
+                                                                  'fs_features', 'subclusters')}
+                         for s in entry['datastores']]
     return old
 
 

@@ -41,6 +41,7 @@ CALLS = {
     'locks': T.locks('waiters', 'ocfsdata', DATA, 'D0000000000000000000000000000001'),
     'fsck': T.fsck('status', 'ocfsdata', offline_id='0123456789abcdef'),
     'slots': T.slots_set('ocfsdata', DATA, U, CLUSTER, 12),
+    'subdisk': T.subdisk('ocfsdata', DATA, 101, 'vm-101-disk-1.qcow2', 34359738368, 'off', '0123456789abcdef'),
 }
 GOOD = {
     'mkfs': ['dev dm-9 107374182400', 'mkfs start', 'mkfs rc 0', f'sb o2cb {CLUSTER} G {U} ocfsnew'],
@@ -74,6 +75,7 @@ GOOD = {
     'fsck': ['unit inactive', 'result FORMAT=1', 'result STATE=done', 'result OFFLINE_ID=0123456789abcdef',
              'result RC=0'],
     'slots': ['before 8', 'tunefs start', 'tunefs rc 0', 'slots 12'],
+    'subdisk': ['made vm-101-disk-1.qcow2 34359738368 1310727'],
 }
 
 

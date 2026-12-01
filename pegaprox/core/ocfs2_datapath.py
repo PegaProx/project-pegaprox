@@ -70,7 +70,6 @@ TITLES = {
     'paths_differ_between_nodes': 'the nodes see a LUN on different numbers of paths',
 }
 INFO_TITLES = {
-    'storage_preallocation_mode': 'how a storage allocates new disks',
     'datastore_disks_without_discard': 'guest disks pass no discards to a datastore with guest TRIM',
     'disk_error_policy': 'guest disks have no error policy',
     'disk_cache_buffered': 'guest disks use the host page cache',

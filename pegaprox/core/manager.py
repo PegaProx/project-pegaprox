@@ -16790,7 +16790,11 @@ echo "AGENT_INSTALLED_OK"
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
-            response = self._api_post(url, data=data)
+            # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
+            # on the node first; anything that does not work out goes to PVE's own allocation
+            from pegaprox.core import ocfs2_subclusters
+            response, subdisks = ocfs2_subclusters.create(self, self.id, node, vmid, url, data)
+            sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
             
             if response.status_code == 200:
                 task_data = response.json()
@@ -16813,11 +16817,11 @@ echo "AGENT_INSTALLED_OK"
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] VM creation failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] VM creation error: {e}")
@@ -19012,17 +19016,23 @@ echo "AGENT_INSTALLED_OK"
             # PVE gets a cloud-init or root password as sent, the log line its key only
             self.logger.info(f"Updating {vm_type}/{vmid} config: {redact_secrets(config_updates)}")
             
-            response = self._api_put(url, data=config_updates)
+            sub = {}
+            if vm_type == 'qemu':
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, config_updates)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=config_updates)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Config updated for {vm_type}/{vmid}")
                 if vm_type == 'qemu':
                     ocfs2_aio.touch(self.id, vmid)
-                return {'success': True, 'message': 'Configuration updated'}
+                return {'success': True, 'message': 'Configuration updated', **sub}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Config update failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] Update config error: {e}")
@@ -20136,13 +20146,20 @@ echo "AGENT_INSTALLED_OK"
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             # MK: Use PUT for config updates (not POST)
-            response = self._api_put(url, data=data)
+            sub = {}
+            if vm_type == 'qemu':
+                # MK Dec 2026 - on an OCFS2 datastore with subclusters the node makes the qcow2 first
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, data)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=data)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Added disk {disk_id} to {vm_type}/{vmid}")
-                return {'success': True, 'message': f'Disk {disk_id} added'}
+                return {'success': True, 'message': f'Disk {disk_id} added', **sub}
             else:
-                return {'success': False, 'error': response.text}
+                return {'success': False, 'error': response.text, **sub}
                 
         except Exception as e:
             return {'success': False, 'error': str(e)}

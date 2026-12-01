@@ -143,9 +143,13 @@ def _with(sid, **change):
     # waits for a mount that never comes: never active, but nothing is written either
     ('ocfschain', {'is_mountpoint': 'yes'}, 'storage_mountpoint_wrong_path', 'warning'),
     ('ocfschain', {'is_mountpoint': '/mnt/pve/ocfsdata/chain'}, 'storage_mountpoint_wrong_path', 'warning'),
-    # a choice of the datastore, not a fault; drift from it is the data path part's to tell
-    ('ocfsdata', {'preallocation': None}, 'storage_preallocation_mode', 'info'),
+    # a choice of the datastore; drift from it is the data path part's to tell. Metadata (PVE's
+    # own default when the key is left out) and falloc make new space slow on OCFS2: a warning
+    ('ocfsdata', {'preallocation': None}, 'storage_preallocation_mode', 'warning'),
+    ('ocfsdata', {'preallocation': 'metadata'}, 'storage_preallocation_mode', 'warning'),
+    ('ocfsdata', {'preallocation': 'falloc'}, 'storage_preallocation_mode', 'warning'),
     ('ocfsdata', {'preallocation': 'full'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'off'}, 'storage_preallocation_mode', 'info'),
     ('ocfschain', {'preallocation': 'falloc'}, 'storage_falloc_chain', 'warning'),
     ('ocfschain', {'preallocation': 'full'}, 'storage_falloc_chain', 'warning'),
     ('ocfsdata', {'shared': None}, 'storage_not_shared', 'warning'),

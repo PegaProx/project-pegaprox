@@ -406,8 +406,8 @@ def feasible(change, facts, *, mounted_after):
         items.append(_item('region_dead_pinned', 'refusal',
                            f"{len(dead)} region LUN(s) are gone and the domain has {count} regions: o2cb lets none go "
                            f"while anything is mounted, and no region can be added while one is missing. The LUN must "
-                           f"come back, or every node unmounts the domain's datastores and Repair regions runs while "
-                           f"o2cb is stopped everywhere."))
+                           f"come back, or Repair regions runs offline: it takes the domain down on every node for "
+                           f"that (every guest on its datastores stopped first) and brings it back."))
     elif dead and mounted_after:
         # the dead ones go before a node that lacks a region gets it back, so its own count holds them
         for n, f in sorted(facts.items()):
@@ -998,6 +998,7 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                     f"outage fences every node. Acknowledge it as the primary array, or add a heartbeat LUN on a third "
                     f"array or site."))
     _placement_items(p, rp, acked)
+    _fast_items(p, d, rp, per_array([w for w in current if w in by], by), len(current), repair=repair)
     if rp['three_for_spread']:
         p.add(_item('regions_three_for_spread', 'info', 'Three regions on three arrays: any one array may fail; a '
                                                         'fourth would put half of them on one array.'))
@@ -1053,6 +1054,26 @@ def _files_off(d, f, probe):
     kv = (pp.get('files') or {}).get('domain.conf') if pp.get('state') == 'ok' else None
     return isinstance(kv, dict) and (kv.get('CONF_SHA256') != gen or
                                      kv.get('HB_WWIDS') != ','.join(w for w, _u in ocfs2_files.regions_of(d)))
+
+
+def _fast_items(p, d, rp, counts_before, total_before, *, repair):
+    """A fast dead time the spread of the regions allowed, without the admin's typed word,
+    holds only while no array carries half of them. A change that ends the spread is refused;
+    a repair, which cannot wait, and a change on regions that lost it already, say it."""
+    if (d.get('dead_time') or 'standard') != 'fast' or d.get('dead_time_basis') == 'measured':
+        return
+    if ocfs2_eval.array_loss_tolerated(rp['per_array'], rp['count']):
+        return
+    secs = ocfs2_eval.dead_time(d['threshold'])
+    text = (f"The domain runs the fast dead time ({secs} s) because no array carries half of its heartbeat "
+            f"regions; after this change one does, or the array of one cannot be told, and an array that stalls "
+            f"longer than {secs} s fences every node.")
+    if repair or not ocfs2_eval.array_loss_tolerated(counts_before, total_before):
+        p.add(_item('dead_time_fast_spread_lost', 'warning',
+                    text + ' Spread the regions again, or set the dead time again.'))
+    else:
+        p.add(_item('dead_time_fast_spread_lost', 'refusal',
+                    text + ' Keep the regions on three arrays or more, or set the standard dead time first.'))
 
 
 def _placement_items(p, rp, acked):
@@ -1151,7 +1172,8 @@ def params_apply(args):
     prim = args.get('primary_array')
     return {'region_target': target, 'primary_array': None if prim is None else _label(prim, 'primary_array'),
             'placement_ack': _flag(args.get('placement_ack'), 'placement_ack'),
-            'adopt': _flag(args.get('adopt'), 'adopt'), 'absent_ok': _flag(args.get('absent_ok'), 'absent_ok')}
+            'adopt': _flag(args.get('adopt'), 'adopt'), 'absent_ok': _flag(args.get('absent_ok'), 'absent_ok'),
+            'offline': _flag(args.get('offline'), 'offline')}
 
 
 def _hb_index(d, probes):
@@ -1351,6 +1373,13 @@ def _plan_regions_apply(p, reaches):
         # a node Proxmox VE has offline is the one absent_ok leaves out (it keeps its old list)
         p.items = [i for i in p.items if not (i.get('code') == 'node_unreadable' and i.get('node')
                                               and not online.get(i['node']))]
+    if p.params.get('offline'):
+        # the way out of a dead region at three with mounts: the domain down on every node for it
+        from pegaprox.core import ocfs2_window as W
+        w = W.plan(p, d, nodes, probes, storages, 'Repair regions offline')
+        if w is not None and _plan_offline(p, d, nodes, probes, online, readable, window=True):
+            W.steps_up(p, w)
+        return
     if readable and not any(f['running'] for f in readable.values()):
         return _plan_offline(p, d, nodes, probes, online, readable)
     rp = plan_change(p, d, nodes, probes, online, mode='best', target=target, primary=primary,
@@ -1366,12 +1395,14 @@ def _plan_regions_apply(p, reaches):
            + (f", and end the unfinished change of job {p.ctx['takeover']}" if p.ctx.get('takeover') else ''))
 
 
-def _plan_offline(p, d, nodes, probes, online, readable):
-    """No node runs o2cb: cluster.conf and domain.conf are written on every node for a region
-    set of the LUNs every node has; the retry timer or Mount brings the nodes back."""
+def _plan_offline(p, d, nodes, probes, online, readable, window=False):
+    """No node runs o2cb, or none will (window: the job takes the domain down first and brings
+    it up after): cluster.conf and domain.conf are written on every node for a region set of
+    the LUNs every node has; without the window the retry timer or Mount brings the nodes
+    back. True when it planned."""
     if len(readable) != len(nodes):
         p.add(_item('region_node_unreachable', 'refusal', 'Every node has to answer before its files are rewritten.'))
-        return
+        return False
     gone = set()
     for f in readable.values():
         gone |= {r['wwid'] for r in d['regions'] if r['wwid'] not in (f['maps'] or {})}
@@ -1384,13 +1415,14 @@ def _plan_offline(p, d, nodes, probes, online, readable):
                      else d.get('primary_array') or '', mode='best', leaving=gone, mounted=False)
     if not rp['chosen']:
         p.add(_item('regions_none', 'refusal', 'No LUN of the domain is there on every node to carry a region.'))
-        return
+        return False
     acked = p.params['placement_ack'] or (rp['ack_key'] and d.get('placement_ack') == rp['ack_key'])
     if rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal', f"{rp['half_on']} would carry half or more of the regions: "
                                                       f"acknowledge it as the primary array."))
     _placement_items(p, rp, acked)
     by = {c['wwid']: c for c in cands}
+    _fast_items(p, d, rp, per_array([w for w in current if w in by], by), len(current), repair=True)
     uuid_of = {r['wwid']: r['uuid'] for r in d['regions']}
     drop = [uuid_of[w] for w in current if w not in rp['chosen']]
     adds = [_entry_for(by[w]) for w in rp['add']]
@@ -1400,10 +1432,14 @@ def _plan_offline(p, d, nodes, probes, online, readable):
                                       outcome='offline')
     p.ctx['offline'] = {'drop': drop, 'add': adds, 'nodes': nodes}
     p.basis['offline'] = [drop, [e['wwid'] for e in adds], {n: _shape(f) for n, f in sorted(readable.items())}]
-    p.add(_item('regions_offline', 'info', 'No node runs o2cb: the region list is rewritten on every node; Mount or '
-                                           'the retry timer brings the nodes back.'))
+    p.add(_item('regions_offline', 'info',
+                'The domain goes down on every node, the region list is rewritten on every node, and the job '
+                'brings the domain back.' if window else
+                'No node runs o2cb: the region list is rewritten on every node; Mount or the retry timer brings the '
+                'nodes back.'))
     p.step('regions-offline', 'Write cluster.conf and domain.conf of the new regions on every node')
     p.step('database', 'Keep the regions in the database')
+    return True
 
 
 def _end_partial(run, step, message, action, what, left):
@@ -1426,7 +1462,12 @@ def _job(run, plan, action, what, body):
             nodes = plan.ctx['offline']['nodes']
         shells = FL._open(run, mgr, sorted(set(nodes) | set(plan.ctx.get('login_too') or ()))) if nodes else {}
         done = body(shells, trail, left, step)
-        FL._audit(run, action, f'{what}: {done}')
+        # a body that took the domain down says what did not come back up
+        done, short = done if isinstance(done, tuple) else (done, None)
+        FL._audit(run, action, f'{what}: {done}' + (f'; not back yet: {nodejobs.short(short, 300)}' if short else ''))
+        if short:
+            run.finish('partial', nodejobs.short(f'{done}; not back yet: {short}', ocfs2_state.MESSAGE_MAX))
+            return
         run.finish('done')
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError, ocfs2_steps.StepError) as e:
         where, msg = getattr(e, 'step', step[0]), getattr(e, 'message', str(e))
@@ -1516,7 +1557,7 @@ def run_regions_apply(run, plan):
                                    f"run them")
             return f"the nodes' state taken: {len(a['regions'])} regions"
         if plan.ctx.get('offline'):
-            return _run_offline(run, plan, shells, d, step)
+            return _run_offline(run, plan, shells, d, step, trail)
         ch = plan.ctx.get('region_change')
         after = d
         if ch:
@@ -1533,9 +1574,14 @@ def run_regions_apply(run, plan):
     _job(run, plan, 'ocfs2.regions.apply', f"OCFS2 domain {d['name']}: heartbeat regions", body)
 
 
-def _run_offline(run, plan, shells, d, step):
-    off = plan.ctx['offline']
+def _run_offline(run, plan, shells, d, step, trail):
+    from pegaprox.core import ocfs2_window as W
+    off, w = plan.ctx['offline'], plan.ctx.get('window')
     nxt = with_regions(without_regions(d, off['drop']), off['add'])
+    stopped = []
+    if w:
+        step[0] = 'down'
+        stopped = W.down(run, trail, shells, d, w)
     step[0] = 'regions-offline'
     run.check(step[0])
     res = FL._on(shells, off['nodes'], ocfs2_steps.verify(d['name']))
@@ -1556,7 +1602,15 @@ def _run_offline(run, plan, shells, d, step):
         ocfs2_state.add_regions(d['name'], run.cluster_id, off['add'], expect_generation=ocfs2_files.generation(nxt))
     ocfs2_state.clear_pending(d['name'], run.cluster_id)
     _save_policy(run, d, plan)
-    return f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
+    done = f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
+    if not w:
+        return done
+    # kept: the domain comes up with the new regions, nothing is taken back
+    trail.undo = []
+    trail.settled = 'the regions are changed; the domain may not be back on every node'
+    step[0] = 'up'
+    left = W.up(run, shells, ocfs2_state.get_domain(d['name'], run.cluster_id), w, stopped)
+    return done + ', the domain up again', '; '.join(left) or None
 
 
 PLANS = {'heartbeat-add': _plan_heartbeat_add, 'heartbeat-release': _plan_heartbeat_release,

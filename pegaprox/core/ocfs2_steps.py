@@ -59,6 +59,9 @@ after "log "):
   locks       reads only: the oldest lock waiters of one datastore on the node, the path of
               each inode and the master and queues of each lock (debugfs.ocfs2 findpath and
               dlm_locks), or the queues of named locks on their master
+  subdisk     a new qcow2 image of a VM on a datastore, made with 128 KiB clusters and
+              subclusters (qemu-img create, which the PVE API cannot ask for), under a
+              temporary name, read back and linked into place; never over a file that is there
 
 Builders return a Call; run(shell, call) sends it and parse(call, rc, out, err) reads the
 answer: {'step', 'ok', 'status', 'error', 'log', ...}. ok is True only for a whole answer
@@ -87,7 +90,7 @@ APT_RUN = 900
 Call = collections.namedtuple('Call', 'step data timeout limit values')
 
 STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt', 'member', 'slotwatch',
-         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots')
+         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
@@ -2593,6 +2596,89 @@ if _count; then printf 'slots %s\n' "$N"; else printf 'unknown slots\n'; fi
 _end ok 0
 '''
 
+# A new disk image of a VM on a datastore, made with the layout that keeps the first write into
+# a cluster from filling the rest of it with zeros: 128 KiB clusters, split into subclusters.
+# Only on the node that has this datastore's LUN mounted at its place, read-write; the image
+# goes to a temporary name first and is linked into place, so a file of that name made
+# meanwhile is never overwritten. What the step made goes again when it does not end well
+_SUBDISK = r'''_key() {
+  case $1 in
+    STOREID) echo "$RX_STOREID" ;;
+    WWID) echo "$RX_WWID" ;;
+    VMID) echo '^[1-9][0-9]{0,8}$' ;;
+    FILE) echo '^vm-[1-9][0-9]{0,8}-disk-[0-9]{1,3}[.]qcow2$' ;;
+    SIZE) echo '^[1-9][0-9]{0,15}$' ;;
+    PREALLOC) echo '^(off|metadata|falloc|full)$' ;;
+    WAIT) echo '^[1-9][0-9]{0,3}$' ;;
+    TAG) echo '^[0-9a-f]{16}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need STOREID WWID VMID FILE SIZE PREALLOC WAIT TAG
+ID=${DOC[STOREID]}; VMID=${DOC[VMID]}; FILE=${DOC[FILE]}; SIZE=${DOC[SIZE]}; PRE=${DOC[PREALLOC]}
+case $ID in domain|bundle) _refuse "bad_name $ID is no datastore id" ;; esac
+n=${FILE#vm-}
+n=${n%%-disk-*}
+[ "$n" = "$VMID" ] || _refuse "bad_name $FILE is no image of VM $VMID"
+[ $((SIZE % 512)) = 0 ] || _refuse "bad_size $SIZE bytes is no whole number of sectors"
+MP=/mnt/pve/$ID
+_mounted "$MP" || _refuse "not_mounted $MP is no OCFS2 mount on this node"
+_dm_of "${DOC[WWID]}" || _refuse "not_ours the LUN of $ID has no multipath map on this node"
+DEV=
+IFS= read -r DEV 2>/dev/null < "$ROOT/sys/block/$DM/dev" || [ -n "$DEV" ] || _refuse "not_ours the device numbers of $DM cannot be read"
+GOT=$(findmnt -rn -o MAJ:MIN --mountpoint "$MP" 2>/dev/null) || GOT=
+if [ -z "$DEV" ] || [ "$GOT" != "$DEV" ]; then _refuse "not_ours $MP is not mounted from the LUN of $ID"; fi
+OPTS=$(findmnt -rn -o OPTIONS --mountpoint "$MP" 2>/dev/null) || OPTS=
+case ,$OPTS, in *,ro,*) _refuse "read_only $MP is mounted read-only on this node" ;; esac
+command -v qemu-img >/dev/null 2>&1 || _refuse "no_qemu_img qemu-img is not installed on this node"
+DIR=$ROOT$MP/images/$VMID
+DST=$DIR/$FILE
+TMP=$DIR/.pp-subdisk-${DOC[TAG]}-$FILE
+MADE=()
+MADE_DIR=0
+# never prints: the end line may be out already
+# shellcheck disable=SC2317,SC2329 # through the trap
+_undo() {
+  local f
+  for f in "${MADE[@]}"; do rm -f -- "$f"; done
+  if [ "$MADE_DIR" = 1 ]; then rmdir -- "$DIR" 2>/dev/null || true; fi
+}
+trap _undo EXIT
+if [ ! -e "$DIR" ] && [ ! -L "$DIR" ]; then
+  mkdir -m 0755 -- "$DIR" || _fail "$MP/images/$VMID could not be made"
+  MADE_DIR=1
+fi
+[[ -d $DIR && ! -L $DIR ]] || _refuse "dir_bad $MP/images/$VMID is no directory"
+[[ ! -e $DST && ! -L $DST ]] || _refuse "exists $FILE is there already"
+MADE+=("$TMP")
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_create() { qemu-img create -q -f qcow2 -o "cluster_size=131072,extended_l2=on,preallocation=$PRE" "$TMP" "$SIZE" 2>&1; }
+_bounded "${DOC[WAIT]}" _create
+[ "$RC" != 124 ] || _fail "qemu-img create did not end within ${DOC[WAIT]} s"
+[ "$RC" = 0 ] || _fail "qemu-img create ended with exit $RC: $(_safe "${OUT%%$'\n'*}")"
+# the human answer: the child node of the file below carries no virtual size line of its own
+_bounded 20 qemu-img info -U -- "$TMP"
+[ "$RC" = 0 ] || _fail "qemu-img cannot read the new image back"
+VS=$(printf '%s' "$OUT" | sed -n 's/^virtual size: .*(\([0-9]\{1,20\}\) bytes)$/\1/p' | head -n 1)
+CS=$(printf '%s' "$OUT" | sed -n 's/^cluster_size: \([0-9]\{1,12\}\)$/\1/p' | head -n 1)
+L2=$(printf '%s' "$OUT" | sed -n 's/^ *extended l2: \([a-z]\{4,5\}\)$/\1/p' | head -n 1)
+if [ "$CS" != 131072 ] || [ "$L2" != true ] || [ "$VS" != "$SIZE" ]; then
+  _fail "layout_differs the new image reads back with cluster size ${CS:-?}, subclusters ${L2:-?}, ${VS:-?} bytes"
+fi
+if ! ln -- "$TMP" "$DST"; then
+  [ ! -e "$DST" ] || _refuse "exists $FILE was made meanwhile"
+  _fail "$FILE could not be linked into place"
+fi
+MADE+=("$DST")
+rm -f -- "$TMP"
+INO=$(stat -c '%i' -- "$DST") || _fail "$FILE cannot be read back"
+printf 'made %s %s %s\n' "$FILE" "$VS" "$INO"
+MADE=()
+MADE_DIR=0
+_end ok 0
+'''
+
 _USES = {
     'mkfs': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
     'superblock': ('rx_wwid', 'dm', 'sb'),
@@ -2611,12 +2697,13 @@ _USES = {
     'locks': ('rx_wwid', 'rx_storeid', 'dm'),
     'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm'),
     'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb'),
+    'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
            'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT, 'member': _MEMBER, 'slotwatch': _SLOTWATCH,
            'san-setup': _SAN_SETUP, 'reach': _REACH, 'grow': _GROW, 'clone': _CLONE, 'locks': _LOCKS,
-           'fsck': _FSCK, 'slots': _SLOTS}
+           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK}
 
 
 def _compose(step):
@@ -3146,6 +3233,40 @@ def slots_set(storeid, wwid, uuid, cluster, slots):
                  {'storeid': sid, 'wwid': w, 'uuid': u, 'cluster': cluster, 'slots': slots})
 
 
+SUBDISK_FILE_RE = re.compile(r'vm-([1-9][0-9]{0,8})-disk-([0-9]{1,3})\.qcow2')
+SUBDISK_SIZE_MAX = 64 * 1024 ** 4
+# full writes every byte while PegaProx waits; past this PVE allocates the disk in its own task
+SUBDISK_FULL_MAX = 64 * 1024 ** 3
+SUBDISK_WAIT = 60
+_TAG = re.compile(r'[0-9a-f]{16}')
+
+
+def subdisk(storeid, wwid, vmid, file, size_bytes, preallocation, tag):
+    """Make the qcow2 image `file` of VM `vmid` on the datastore `storeid` (its LUN `wwid`),
+    `size_bytes` large, with 128 KiB clusters and subclusters and the preallocation given; it
+    is refused when the file is there. tag names the temporary file."""
+    sid, w = _checked(F.check_storeid, storeid), _checked(F.check_wwid, wwid)
+    if type(vmid) is not int or not 1 <= vmid <= 999999999:
+        _err('a VM id is a whole number from 1 to 999999999')
+    m = SUBDISK_FILE_RE.fullmatch(file) if isinstance(file, str) else None
+    if not m or int(m.group(1)) != vmid:
+        _err(f'{file!r} is no qcow2 image name of VM {vmid}')
+    if type(size_bytes) is not int or not 0 < size_bytes <= SUBDISK_SIZE_MAX or size_bytes % 512:
+        _err('the size is a whole number of 512-byte sectors, up to 64 TiB')
+    if preallocation not in S.PREALLOC_MODES:
+        _err(f"preallocation is one of {', '.join(S.PREALLOC_MODES)}")
+    if preallocation == 'full' and size_bytes > SUBDISK_FULL_MAX:
+        _err('an image this large with preallocation full takes longer than this step waits')
+    if not isinstance(tag, str) or not _TAG.fullmatch(tag):
+        _err('tag: 16 hex digits')
+    # full writes zeros: about 1.4 s per GiB measured, twice that allowed
+    wait = SUBDISK_WAIT if preallocation != 'full' else 30 + 2 * -(-size_bytes // 1024 ** 3)
+    return _call('subdisk', [('STOREID', sid), ('WWID', w), ('VMID', vmid), ('FILE', file), ('SIZE', size_bytes),
+                             ('PREALLOC', preallocation), ('WAIT', wait), ('TAG', tag)], wait + 20 + 30,
+                 {'storeid': sid, 'wwid': w, 'vmid': vmid, 'file': file, 'size': size_bytes,
+                  'preallocation': preallocation})
+
+
 # ---------------------------------------------------------------------------
 # the answers
 # ---------------------------------------------------------------------------
@@ -3297,6 +3418,9 @@ _LINES = {
         'unit': re.compile(r'^unit ([a-z-]{1,20})$'),
         'result': re.compile(rf'^result ([A-Z][A-Z0-9_]{{0,31}})=({_SAFE}{{0,200}})$'),
         'noresult': re.compile(r'^noresult$'),
+    },
+    'subdisk': {
+        'made': re.compile(r'^made (vm-[0-9]{1,9}-disk-[0-9]{1,3}\.qcow2) ([0-9]{1,20}) ([0-9]{1,20})$'),
     },
     'slots': {
         'before': re.compile(r'^before ([0-9]{1,3})$'),
@@ -4053,10 +4177,26 @@ def _p_slots(call, res, got):
     res['_why'] = f'the volume does not read back with {want} node slots'
 
 
+def _p_subdisk(call, res, got):
+    res['made'] = None
+    for _v, m in got:
+        if res['made'] is not None:
+            raise _Odd('the image is answered twice')
+        res['made'] = {'file': m.group(1), 'size': int(m.group(2)), 'inode': int(m.group(3))}
+    made = res['made']
+    if made and (made['file'] != call.values['file'] or made['size'] != call.values['size']):
+        raise _Odd('the image answered is not the one asked for')
+    if made and res['status'] != 'ok':
+        raise _Odd('it made the image and did not end ok')
+    if res['status'] == 'ok' and not made:
+        raise _Odd('it ended ok without the image')
+    res['_complete'] = res['status'] == 'ok'
+
+
 _PARSE = {'mkfs': _p_mkfs, 'superblock': _p_superblock, 'region': _p_region, 'units': _p_units, 'mount': _p_mount,
           'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt, 'member': _p_member, 'slotwatch': _p_slotwatch,
           'san-setup': _p_san, 'reach': _p_reach, 'grow': _p_grow, 'clone': _p_clone, 'locks': _p_locks,
-          'fsck': _p_fsck, 'slots': _p_slots}
+          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk}
 
 
 def run(shell, call):

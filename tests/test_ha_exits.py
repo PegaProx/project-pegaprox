@@ -1259,6 +1259,8 @@ READ_SITES = [
     ('pegaprox/background/ocfs2_health.py', '_look', {'probe_nodes': 1}),
     # the support bundle of a domain: the logins and one read-only script per node
     ('pegaprox/core/ocfs2_bundle.py', 'collect', {'open_shells': 1, 'per_node': 1}),
+    # the disk timeouts inside a guest, read through its agent by a fixed script that writes nothing
+    ('pegaprox/core/ocfs2_guest_timeouts.py', '_start_exec', {'_api_post': 1}),
 ]
 
 
