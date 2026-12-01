@@ -953,10 +953,10 @@ def _vm_templates(mgr, vc):
 
 
 def _template_facts(mgr, node, vmid):
-    """A template's boot disk and its size, the size of all its disks, its sockets, its vcpus and
-    whether it has a Cloud-Init drive (blueprints.template_facts), whether it still is a template
-    (_template), brings its own Cloud-Init user data (_cicustom_user) or SSH keys (_sshkeys),
-    from one GET of its config. None when the config cannot be read."""
+    """A template's (or a clone's) boot disk and its size, the size of all its disks, its sockets,
+    its vcpus and whether it has a Cloud-Init drive (blueprints.template_facts), whether it still
+    is a template (_template), brings its own Cloud-Init user data (_cicustom_user) or SSH keys
+    (_sshkeys), from one GET of its config. None when the config cannot be read."""
     from pegaprox.api.blueprints import _read_config, template_facts
     raw = _read_config(mgr, node, vmid)
     if not raw:
@@ -1161,9 +1161,17 @@ def _vm_template_check(mgr, vc, form):
 
 def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     """The clone's config, its boot disk's size and its grant to the customer. None when all of it
-    went through, else what failed."""
+    went through, else what failed. The clone has what the template had when the clone copied
+    it, which may be more than the template had when it was checked, so its own config decides
+    what is taken out of it."""
     from pegaprox.utils import rbac
     from urllib.parse import quote
+    cloned = _template_facts(mgr, node, new_vmid)
+    if cloned is None:
+        return "reading the new VM's config failed"
+    if cloned.get('_cicustom_user'):
+        # PVE would write that file as the user data, without the login asked for
+        return 'the template brings its own Cloud-Init user data'
     # no bridge is set: the VM keeps the template's NIC. sockets as checked and counted: the
     # template's may have changed before the clone copied them
     ci = {'cores': form['cores'], 'sockets': facts['_sockets'], 'memory': form['memory'],
@@ -1171,9 +1179,9 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     delete = []
     if form['sshkey']:
         ci['sshkeys'] = quote(form['sshkey'], safe='')   # PVE takes sshkeys url-encoded only
-    elif facts.get('_sshkeys'):
+    elif cloned.get('_sshkeys'):
         delete.append('sshkeys')   # the clone keeps the template's keys, the customer gave none
-    if facts.get('_vcpus'):
+    if cloned.get('_vcpus'):
         # the clone keeps the template's vcpus: the guest would start with that many vCPUs,
         # not the cores x sockets the cap and the quota count (and not at all with more)
         delete.append('vcpus')
@@ -1376,10 +1384,12 @@ def _create_vm():
         if holds:
             try:
                 with rbac.quota_tenant_lock(tenant_id):
-                    # the grow hold first: if it cannot be taken, the two holds stay until the end
+                    # the grow hold first: if it cannot be taken, the two holds stay until the end.
+                    # It goes once the cluster shows the grown VM; its ttl outlasts the config
+                    # and the resize wait below (600 s), so the resize cannot outlive it
                     rbac.quota_hold(tenant_id, cluster_id,
                                     {k: adds[k] for k in ('cores', 'memory_gb', 'disk_gb')},
-                                    vmids=[new_vmid], grow=True, base={}, ttl=600)
+                                    vmids=[new_vmid], grow=True, base={}, ttl=1800)
                     for tok in holds:
                         rbac.quota_release(tok)
                     holds = []

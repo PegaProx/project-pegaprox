@@ -8,7 +8,7 @@ check that:
   - only a whitelisted ID that is a real template on that node gets cloned, and the template's
     config decides the boot disk, the vCPUs (cores x sockets) and the disk the quota counts; a
     template with its own Cloud-Init user data is refused, and the VM keeps neither the template's
-    vcpus nor its SSH keys,
+    vcpus nor its SSH keys, as the clone's own config shows them after the clone,
   - the VMID comes from the tenant's range, and two creates at once never get the same one,
   - the quota check happens under the portal's lock and the quota lock
     (rbac.quota_tenant_lock), and the clone after both are released; the holds give way to a
@@ -31,6 +31,7 @@ and the manager's log line must contain neither.
 import contextlib
 import json
 import logging
+import time
 import types
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, quote
@@ -77,10 +78,17 @@ def _as(api, username, body, **session):
         yield
 
 
-def _template_config(m, raw=None, status=200):
-    """Answer GET .../qemu/9000/config (blueprints._read_config) with raw."""
+def _template_config(m, raw=None, status=200, clone=None):
+    """Answer GET .../qemu/9000/config (blueprints._read_config) with raw, and the clone's config
+    with clone: by default what a clone copies, raw without its template flag."""
     raw = TEMPLATE_RAW if raw is None else raw
-    m._api_get.side_effect = lambda url, **kw: _ok(status, raw if url.endswith('/qemu/9000/config') else None)
+    clone = {k: v for k, v in raw.items() if k != 'template'} if clone is None else clone
+
+    def get(url, **kw):
+        if url.endswith('/qemu/9000/config'):
+            return _ok(status, raw)
+        return _ok(status, clone if url.endswith('/config') else None)
+    m._api_get.side_effect = get
 
 
 def _ok(status=200, data=None):
@@ -509,9 +517,10 @@ def test_the_check_holds_both_locks_and_the_clone_neither(api, estate, monkeypat
 
 def test_the_holds_count_the_vm_while_it_clones_and_give_way_to_a_grow_hold(api, estate, monkeypatch, quota):
     """While cloning: a hold for the VM, tied to its VMID, and one for its size. After the clone:
-    one grow hold for what the clone's row does not show yet."""
+    one grow hold for what the clone's row does not show yet, which outlasts the resize wait
+    (600 s) still ahead of it."""
     m = estate['cluster_a']
-    while_cloning, after_clone = [], []
+    while_cloning, after_clone, grow_ttl = [], [], []
 
     def clone(*a, **kw):
         while_cloning.extend((h['adds'], h['vmids'], h['grow']) for h in _holds())
@@ -519,6 +528,7 @@ def test_the_holds_count_the_vm_while_it_clones_and_give_way_to_a_grow_hold(api,
 
     def configure(*a, **kw):
         after_clone.extend((h['adds'], h['vmids'], h['grow']) for h in _holds())
+        grow_ttl.extend(h['until'] - time.time() for h in _holds() if h['grow'])
         return {'success': True}
     m.clone_vm.side_effect = clone
     m.update_vm_config.side_effect = configure
@@ -532,6 +542,7 @@ def test_the_holds_count_the_vm_while_it_clones_and_give_way_to_a_grow_hold(api,
         ({'vms': 1.0, 'cores': 0.0, 'memory_gb': 0.0, 'disk_gb': 0.0}, {105}, False),
         (size, set(), False)], key=str), while_cloning
     assert after_clone == [(size, {105}, True)], after_clone
+    assert len(grow_ttl) == 1 and grow_ttl[0] > 1200, grow_ttl
 
 
 @pytest.mark.parametrize('fail', ['clone_call', 'clone_task', 'config', 'exception'])
@@ -1032,3 +1043,41 @@ def test_the_template_ssh_keys_do_not_stay_on_the_vm(api, estate, monkeypatch, t
     sent = m.update_vm_config.call_args.args[3]
     assert sent.get('delete') == delete, sent
     assert sent.get('sshkeys') == (quote(KEY, safe='') if customer_key else None), sent
+
+
+@pytest.mark.parametrize('template_has,clone_has,delete', [
+    ({}, {'sshkeys': TEMPLATE_KEY, 'vcpus': 2, 'cores': 2}, 'sshkeys,vcpus'),
+    ({'sshkeys': TEMPLATE_KEY}, {}, None)], ids=['added_before_the_clone', 'removed_before_the_clone'])
+def test_the_clones_own_config_decides_what_is_taken_out(api, estate, monkeypatch, template_has, clone_has, delete):
+    """The template can change between its check and the clone: the clone's config, read after
+    the clone, decides which of its keys and vcpus are deleted."""
+    m = estate['cluster_a']
+    clone = {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}
+    _template_config(m, dict(TEMPLATE_RAW, **template_has), clone=dict(clone, **clone_has))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', {k: v for k, v in VM_FORM.items() if k != 'ssh_key'}):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple), res
+    assert m.update_vm_config.call_args.args[3].get('delete') == delete
+
+
+@pytest.mark.parametrize('clone', ['user_data', 'unreadable'])
+def test_a_clone_that_cannot_take_the_login_is_removed(api, estate, monkeypatch, audits, clone):
+    """A Cloud-Init user data file the template got after its check would replace the customer's
+    login; a clone whose config cannot be read cannot be checked for one."""
+    m = estate['cluster_a']
+    copied = {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}
+    if clone == 'user_data':
+        _template_config(m, clone=dict(copied, cicustom='user=local:snippets/user.yaml'))
+    else:
+        m._api_get.side_effect = lambda url, **kw: _ok(data=TEMPLATE_RAW if url.endswith('/qemu/9000/config') else None)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert isinstance(res, tuple) and res[1] == 500, res
+    m.update_vm_config.assert_not_called()
+    assert m.delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
+    assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'so it was removed' in d], audits
+    assert '105' not in rbac.load_vm_acls().get('cluster_a', {})
