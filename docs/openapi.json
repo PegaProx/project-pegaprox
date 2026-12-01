@@ -55113,7 +55113,8 @@
                 "maint-packages",
                 "guests-recover",
                 "datastore-fsck",
-                "datastore-slots"
+                "datastore-slots",
+                "dead-time"
               ]
             },
             "description": "The change to plan"
@@ -55220,7 +55221,31 @@
               "minimum": 0,
               "maximum": 255
             },
-            "description": "domain-create, datastore-create: node slots, 0 for twice the nodes of the domain (default 0); datastore-slots: the node slots it gets, more than it has"
+            "description": "domain-create, datastore-create: node slots at least, 0 for the planned nodes and 8 more, twice the nodes at least (default 0); datastore-slots: the node slots it gets, more than it has"
+          },
+          {
+            "name": "plan_nodes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "description": "domain-create, datastore-create, datastore-import: the most nodes the domain is planned to grow to (default: what the domain says, else its node count)"
+          },
+          {
+            "name": "dead_time",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "standard",
+                "fast"
+              ]
+            },
+            "description": "domain-create, dead-time: standard (default) or fast"
           },
           {
             "name": "snapshot_mode",
@@ -55408,6 +55433,19 @@
               ]
             },
             "description": "regions-apply: 1 goes ahead without the nodes that are off (default 0)"
+          },
+          {
+            "name": "offline",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "regions-apply: 1 takes the domain down on every node for the change and brings it back at its end, every guest on its datastores stopped first (default 0)"
           },
           {
             "name": "node",
@@ -55657,6 +55695,20 @@
                   "ha_maintenance": {
                     "type": "boolean"
                   },
+                  "plan_nodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "the most nodes the domain is planned to grow to; mkfs gives it that many slots and 8 more, twice the nodes at least (default: what the domain says, else its node count)"
+                  },
+                  "dead_time": {
+                    "type": "string",
+                    "enum": [
+                      "standard",
+                      "fast"
+                    ],
+                    "description": "standard: never below threshold 31 (60 s); fast: down to what the paths need, never below 11 (20 s), only where no single array can fence a node or with the typed acknowledgement of the measured path timeouts (default standard)"
+                  },
                   "digest": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{64}$",
@@ -55671,7 +55723,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan"
+                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan; with dead_time fast, the acknowledgement last where the plan asks it"
                   }
                 }
               }
@@ -55900,6 +55952,12 @@
                     "type": "boolean",
                     "description": "accept that one array carries half or more of the heartbeat regions"
                   },
+                  "plan_nodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "the most nodes the domain is planned to grow to; mkfs gives it that many slots and 8 more, twice the nodes at least (default: what the domain says, else its node count)"
+                  },
                   "digest": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{64}$",
@@ -56051,6 +56109,12 @@
                   "placement_ack": {
                     "type": "boolean",
                     "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
+                  "plan_nodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "the most nodes the domain is planned to grow to; mkfs gives it that many slots and 8 more, twice the nodes at least (default: what the domain says, else its node count)"
                   },
                   "digest": {
                     "type": "string",
@@ -56943,6 +57007,10 @@
                   "absent_ok": {
                     "type": "boolean",
                     "description": "go ahead without the nodes that are off; they get the new list before they mount again"
+                  },
+                  "offline": {
+                    "type": "boolean",
+                    "description": "take the domain down on every node for the change (the way out of a dead region at 3 regions) and bring it back at its end; every guest on its datastores stopped first"
                   },
                   "digest": {
                     "type": "string",
@@ -57919,13 +57987,13 @@
         ],
         "responses": {
           "200": {
-            "description": "Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim}, affects (\"new disks only\" after a preallocation change)}"
+            "description": "Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, subclusters}, affects (\"new disks only\" after a preallocation or subclusters change)}"
           },
           "202": {
             "description": "The daily trim changes through a job that writes the reclaim file on every node: {success, datastore, job_id, job}"
           },
           "400": {
-            "description": "Bad request: not a storage id, or fill_limit, preallocation, guest_trim and space_reclaim of the values listed, at least one of them"
+            "description": "Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim and subclusters of the values listed, at least one of them"
           },
           "401": {
             "description": "Not authenticated"
@@ -57949,7 +58017,7 @@
             "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
           }
         },
-        "summary": "The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim",
+        "summary": "The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks",
         "parameters": [
           {
             "name": "cluster_id",
@@ -58002,6 +58070,10 @@
                       "off"
                     ],
                     "description": "the daily trim that hands freed space back to the array (default daily)"
+                  },
+                  "subclusters": {
+                    "type": "boolean",
+                    "description": "PegaProx makes the new qcow2 disks it creates there itself, with 128 KiB clusters and subclusters (default false); a disk that cannot be made that way is allocated by Proxmox VE as before"
                   }
                 }
               }
@@ -58898,6 +58970,290 @@
           "cluster.admin"
         ],
         "description": "The file of a support bundle of this cluster that this instance holds, application/gzip, once it is done; X-Content-SHA256 carries its sha256"
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/dead-time": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_domain_dead_time_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: dead_time is neither standard nor fast, no digest of a plan (code consent_required), or typed is not what the plan asks (code typed)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "The caller has not the Admin role or does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused); the job takes the domain down on every node and back up, so the plan refuses while a guest on its datastores runs or HA wants one started (window_guests_running, window_ha_started) or a node is out for maintenance"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Set the dead time of the domain (standard or fast) while it runs on no node: /etc/default/o2cb and domain.conf on every node, then the row",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "dead_time",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "dead_time": {
+                    "type": "string",
+                    "enum": [
+                      "standard",
+                      "fast"
+                    ],
+                    "description": "standard: never below threshold 31 (60 s); fast: down to what the paths need, never below 11 (20 s), only where no single array can fence a node or with the typed acknowledgement of the measured path timeouts (default standard)"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "what the plan asks to type (confirm.type_text): the acknowledgement of the fast dead time where only the measured path timeouts allow it"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/guest-timeouts": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_guest_timeouts_read_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "{domain, recommended_s (max(180, dead time + path budget + 60)), basis {dead_time_s, budget_s, budget_measured, stall_s}, checked [{vmid, node, name, os (linux|windows), disks [{dev, seconds (null: virtio-blk, no command timeout), kind (scsi|virtio|other|registry)}], ok, reason, min_s}], unchecked [{vmid, code, reason}], unchecked_more}; unchecked codes: not_on_datastore, not_running, over_limit, no_time, unreadable, agent_off, agent_silent, exec_blocked, agent_error, os_unknown, no_disks. A VM the caller may not configure is left out"
+          },
+          "400": {
+            "description": "Bad request: domain or guests is not one, or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions (cluster.admin and vm.config, on every VM named), or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or no OCFS2 domain PegaProx manages under this name"
+          },
+          "409": {
+            "description": "The guest disk timeouts of this cluster are read or set right now (code OCFS2_READ_BUSY)"
+          },
+          "500": {
+            "description": "The domain or the timeouts could not be read"
+          },
+          "502": {
+            "description": "Proxmox VE did not list its storages, the content of a datastore or the guests"
+          },
+          "503": {
+            "description": "This is a standby instance, or the cluster is not connected"
+          }
+        },
+        "summary": "The disk timeouts inside the running guests on the datastores of ?domain=, read through their guest agent",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^pp[a-z0-9]{10}$",
+              "description": "the name of the OCFS2 domain"
+            },
+            "description": "The OCFS2 domain"
+          },
+          {
+            "name": "guests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Up to 50 VM ids, separated by commas; left out: the running VMs on the datastores of the domain, those not read before first, 50 at most"
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "vm.config"
+        ]
+      },
+      "post": {
+        "operationId": "ocfs2.ocfs2_guest_timeouts_set_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "{domain, recommended_s, done [vmid], failed [{vmid, code, reason}], restart_needed [vmid], unchanged [vmid]}: Linux gets the udev rule /etc/udev/rules.d/60-pegaprox-disk-timeout.rules and its disks the timeout now; Windows gets TimeOutValue, which it reads when it starts next. A guest that waits at least as long already is done and unchanged, and a longer timeout is never lowered; only a value that reads back counts as done. failed codes are those of GET plus write_failed, not_taken and unconfirmed (the change was sent and did not report back before the call ended; no guest gets a change after the answer)"
+          },
+          "400": {
+            "description": "Bad request: domain or guests is not one"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.config or vm.console is missing on one of the guests"
+          },
+          "404": {
+            "description": "Cluster not found, or no OCFS2 domain PegaProx manages under this name"
+          },
+          "409": {
+            "description": "The guest disk timeouts of this cluster are read or set right now (code OCFS2_READ_BUSY)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The domain could not be read, or the change broke off"
+          },
+          "502": {
+            "description": "Proxmox VE did not list its storages, the content of a datastore or the guests"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Set the disk timeout inside the listed guests to the one recommended for the domain, through their guest agent",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "domain",
+                  "guests",
+                  "password"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "pattern": "^pp[a-z0-9]{10}$",
+                    "description": "the name of the OCFS2 domain"
+                  },
+                  "guests": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": "the running VMs to set; each needs a disk on a datastore of the domain"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "vm.config",
+          "vm.console"
+        ]
       }
     },
     "/api/clusters/{cluster_id}/nodes/{node}/shellws": {
