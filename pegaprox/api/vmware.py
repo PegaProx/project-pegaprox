@@ -1579,9 +1579,12 @@ def start_vmware_migration(vmware_id, vm_id):
                                          f"443 ({_gp_reach})")
         return jsonify({'dry_run': True, 'vm_name': vm_name, **_plan})
     if _plan is not None and not _plan['ok']:
+        # an OCFS2 datastore at its fill limit is a state of the target, not a bad request
+        _locked = bool(_plan.get('ocfs2_fill_locked'))
         return jsonify({'error': 'The migration plan does not fit the target node: '
                                  + '; '.join(_plan['errors']),
-                        'errors': _plan['errors'], 'warnings': _plan['warnings']}), 400
+                        'errors': _plan['errors'], 'warnings': _plan['warnings'],
+                        **({'code': 'OCFS2_FILL_LOCKED'} if _locked else {})}), 409 if _locked else 400
 
     # MK Oct 2026 - one job per guest. Taken here under the lock the bulk runs take theirs
     # with, given back when the job returns or on any way out below before it started
@@ -2047,6 +2050,16 @@ def _v2p_plan(mgr, vm_id, data, opts, vm_detail, inv=None, exp=None):
         if why:
             plan['errors'].append(why.replace(' Nothing was copied, the source VM was not touched.', ''))
             plan['ok'] = False
+    # MK Dec 2026 - the disks land on the target storages: none onto an OCFS2 datastore they
+    # would take past its fill limit
+    if plan['ok']:
+        from pegaprox.core import ocfs2_fill
+        adds = {r['storage']: r['needed_bytes'] for r in plan.get('storages') or () if r.get('storage')}
+        fill = ocfs2_fill.refusal(pve, data['target_cluster'], sorted(adds), 'import', adds)
+        if fill:
+            plan['errors'].append(fill)
+            plan['ok'] = False
+            plan['ocfs2_fill_locked'] = True
     # MK Nov 2026 (#1253) - the wizard's review and each guest of a bulk check list these
     fw_warn = _v2p.firmware_mismatch(vd, bios)
     if fw_warn:

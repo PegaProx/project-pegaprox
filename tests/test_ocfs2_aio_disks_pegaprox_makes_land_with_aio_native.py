@@ -34,6 +34,15 @@ from test_storage_balancing_members import _Pve, _cycles, _group, _guest, _store
 DISK = 'ocfsdata:{v}/vm-{v}-disk-0.qcow2,iothread=1,size=32G'
 
 
+@pytest.fixture(autouse=True)
+def _room(monkeypatch):
+    # every datastore has room here: the fill lock (core/ocfs2_fill.py) has tests of its own
+    from pegaprox.core import ocfs2_fill
+    for name in ('refusal', 'config_refusal', 'clone_refusal', 'drives_refusal', 'migrate_refusal',
+                 'snapshot_refusal', 'restore_refusal'):
+        monkeypatch.setattr(ocfs2_fill, name, lambda *a, **kw: None)
+
+
 @pytest.fixture
 def rig(db, monkeypatch):
     for name, empty in (('_dirty', {}), ('_follow', []), ('_tasks_seen', {}), ('_looked', {}), ('_fixed', {}),

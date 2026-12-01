@@ -171,6 +171,13 @@ def run_cross_cluster_balance_check(group):
     vm_name = vm.get('name', 'unnamed')
     vm_type = vm.get('type', 'qemu')
 
+    # MK Dec 2026 - not onto an OCFS2 datastore of the target at its fill limit
+    from pegaprox.core import ocfs2_fill
+    fill = ocfs2_fill.remote_refusal(hi_mgr, source_node, vmid, vm_type, lo_cid, target_storage)
+    if fill:
+        logger.warning(f"[XCLB] Group '{group_name}': {vm_type}/{vmid} not to {lo_cid} - {fill}")
+        return
+
     # an automatic leader that lost its lease starts no migration (#625); the token,
     # the fingerprint and the migration follow within the lease this confirms
     if not ha.confirm_step(f'cross-cluster balancing of {vmid}'):

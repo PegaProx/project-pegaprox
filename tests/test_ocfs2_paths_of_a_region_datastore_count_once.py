@@ -1,6 +1,7 @@
 """A datastore whose LUN carries a heartbeat region is in the region list and in the
 datastore list of a domain: its paths are looked at once, and a missing or degraded map
-gives one item per node, not two. The region LUNs keep their order in the status.
+gives one item per node, not two, with the heartbeat code. The region LUNs keep their order in
+the status.
 
 MK Dec 2026
 """
@@ -20,9 +21,14 @@ def test_a_degraded_region_datastore_is_one_item():
     domain = {'hb_wwids': [DATA, HB], 'datastores': [{'storeid': 'ocfsdata', 'wwid': DATA}]}
     items = E._path_health(_look(domain, [{'wwid': DATA, 'active_paths': 1, 'total_paths': 2},
                                           {'wwid': HB, 'active_paths': 2, 'total_paths': 2}]))
-    assert [(i['code'], i['wwid']) for i in items] == [('paths_degraded', DATA)]
+    assert [(i['code'], i['wwid']) for i in items] == [('heartbeat_lun_degraded', DATA)]
     items = E._path_health(_look(domain, []))
-    assert [(i['code'], i['wwid']) for i in items] == [('lun_missing', DATA), ('lun_missing', HB)]
+    assert [(i['code'], i['wwid']) for i in items] == [('heartbeat_lun_missing', DATA), ('heartbeat_lun_missing', HB)]
+    # a datastore that carries no region keeps the plain codes
+    plain = {'hb_wwids': [HB], 'datastores': [{'storeid': 'ocfsdata', 'wwid': DATA}]}
+    items = E._path_health(_look(plain, [{'wwid': DATA, 'active_paths': 1, 'total_paths': 2},
+                                         {'wwid': HB, 'active_paths': 2, 'total_paths': 2}]))
+    assert [(i['code'], i['wwid']) for i in items] == [('paths_degraded', DATA)]
 
 
 def test_the_status_lists_the_region_luns_in_their_order():

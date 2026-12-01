@@ -245,6 +245,14 @@ LEADER_ONLY_READS = frozenset((
     '/api/clusters/<cluster_id>/ocfs2/plan',
     '/api/clusters/<cluster_id>/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>',
+    # the tested kernels are a table the active writes; its reboot gate reads it there
+    '/api/ocfs2/kernels',
+    # whether a fast clone can run reads the active's status cache and jobs; the job is its row
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone',
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone/<job_id>',
+    # a support bundle lives in the process of the active that collected it, file and all
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>',
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>/download',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -313,6 +321,8 @@ FORWARDED_READS = LEADER_ONLY_READS | XCPNG_TASK_READS | frozenset((
     '/api/clusters/<cluster_id>/ocfs2/luns',
     '/api/clusters/<cluster_id>/ocfs2/luns/<wwid>/check',
     '/api/clusters/<cluster_id>/ocfs2/preflight',
+    # and the live read of who holds a cluster lock (core/ocfs2_watch.py)
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/locks',
 ))
 # The one rule every plugin route is served behind (api/plugins.py plugin_proxy). A
 # plugin handler serves every method from one function and most never look at which

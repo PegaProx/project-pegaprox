@@ -843,6 +843,9 @@ AUTOMATIONS = {
     # the lease of a running OCFS2 job, pushed out every minute: this host's database only;
     # the job itself runs on the board of core/nodejobs.py (ha.as_job)
     ('pegaprox/core/ocfs2_jobs.py', 'Run.start'): (1, 'local'),
+    # the support bundle of an OCFS2 domain an admin asked for: one script per node that
+    # only reads, in ha.reading() (READ_SITES), GETs of the PVE API and a file of this host
+    ('pegaprox/core/ocfs2_bundle.py', '_spawn'): (1, 'read'),
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
@@ -1254,6 +1257,8 @@ READ_SITES = [
     # the probe of the nodes of one OCFS2 domain by the status loop: a fixed script that
     # writes nothing, one SSH call per node (core/ocfs2_probe.py)
     ('pegaprox/background/ocfs2_health.py', '_look', {'probe_nodes': 1}),
+    # the support bundle of a domain: the logins and one read-only script per node
+    ('pegaprox/core/ocfs2_bundle.py', 'collect', {'open_shells': 1, 'per_node': 1}),
 ]
 
 

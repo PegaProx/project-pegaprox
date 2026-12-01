@@ -5867,6 +5867,8 @@ def start_rolling_update(cluster_id):
       instead of skipping them (default: False); the disks are copied over the network
     - migrate_templates: bool - Move the node's templates with it, offline (default: False, Proxmox only)
     - relax_anti_affinity: bool - Let negative affinity rules give way during the run (default: False, Proxmox only)
+    - ocfs2_packages: bool - Update the held OCFS2 packages of a node while it is out of its domain
+      (default: False, Proxmox only)
     - ceph_health_gate: str - 'off', 'degraded' or 'strict': hold the run when Ceph does not
       come back healthy after a node (default: 'off')
     - evacuation_timeout: int - Timeout in seconds for VM evacuation (default: 1800 = 30 min)
@@ -5918,6 +5920,8 @@ def start_rolling_update(cluster_id):
         # instead of skipping them outright. Off by default - it copies blocks over the
         # cluster network and can take ages on bigger VMs.
         allow_local_disks = _rolling_flag(data, 'allow_local_disks', False)
+        # MK Dec 2026 - opt-in: the held OCFS2 packages go along while the node is out of its domain
+        ocfs2_packages = _rolling_flag(data, 'ocfs2_packages', False)
         # MK: Configurable timeouts (GitHub Issue fix), 30 min / 15 min / 10 min by default
         evacuation_timeout = _rolling_seconds(data, 'evacuation_timeout', 1800)
         update_timeout = _rolling_seconds(data, 'update_timeout', 900)
@@ -5994,6 +5998,7 @@ def start_rolling_update(cluster_id):
             'ceph_health_gate': ceph_health_gate,  # NS #403 part 2
             'migrate_templates': migrate_templates,  # #763
             'relax_anti_affinity': relax_anti_affinity,  # #954
+            'ocfs2_packages': ocfs2_packages,
             'force_all': force_all,
             'evacuation_timeout': evacuation_timeout,
             'update_timeout': update_timeout,
@@ -6071,6 +6076,7 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
     ceph_health_gate = state.get('ceph_health_gate') or 'off'
     migrate_templates = bool(state.get('migrate_templates'))
     relax_anti_affinity = bool(state.get('relax_anti_affinity'))
+    ocfs2_packages = bool(state.get('ocfs2_packages'))
     evacuation_timeout = int(state.get('evacuation_timeout') or 1800)
     update_timeout = int(state.get('update_timeout') or 900)
     reboot_timeout = int(state.get('reboot_timeout') or 600)
@@ -6158,6 +6164,33 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             if status != 'running':
                 return False
             _log(f"▶ Continued - looking at the quorum again before {node_name} goes on")
+
+    def _ocfs2_holds(idx, node_name, phase):
+        """MK Dec 2026 - a node of an OCFS2 domain goes into maintenance and gets its update only
+        while its domain can spare it (core/ocfs2_maint.py): the run waits, paused with reason
+        'ocfs2', and each Continue looks again. A risk the admin accepted for this node goes on.
+        False when the run was cancelled meanwhile."""
+        if is_xcpng:
+            return True
+        from pegaprox.core import ocfs2_maint
+        while True:
+            accepted = [a.split(':', 1)[1] for a in (rolling_runs.current(mgr) or {}).get('ocfs2_risk_accepted') or ()
+                        if isinstance(a, str) and a.startswith(f'{node_name}:')]
+            verdict = ocfs2_maint.rolling_gate(mgr, node_name, phase, sleep=time.sleep,
+                                               stop=lambda: _status() != 'running', accepted=accepted,
+                                               include_reboot=include_reboot)
+            if verdict.get('ok'):
+                if not verdict.get('skipped'):
+                    _log(f"OCFS2 domain of {node_name}: it can spare the node ({phase})")
+                return True
+            if _status() != 'running':
+                return False
+            details, line = ocfs2_maint.rolling_hold(verdict, phase)
+            logging.warning(f"[RollingUpdate] Paused before {node_name} ({phase}): OCFS2 {verdict.get('code')}")
+            status = _hold(ocfs2_maint.PAUSE_REASON, 'paused_ocfs2', details, {'index': idx, 'phase': phase}, line)
+            if status != 'running':
+                return False
+            _log(f"▶ Continued - looking at the OCFS2 domain again before {node_name} goes on")
 
     def _pending(node_name):
         """How many updates the node has, None when that could not be read."""
@@ -6293,6 +6326,8 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 return 'stop'
             if not _quorum_holds(idx, node_name, 'maintenance'):
                 return 'stop'
+            if not _ocfs2_holds(idx, node_name, 'maintenance'):
+                return 'stop'
             # NS: force-refresh maintenance state from PVE before each node (#141)
             refresh = getattr(mgr, 'refresh_maintenance_status', None)
             if callable(refresh):
@@ -6426,12 +6461,20 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 return 'stop'
             if not _quorum_holds(idx, node_name, 'updating'):
                 return 'stop'
+            if not _ocfs2_holds(idx, node_name, 'updating'):
+                return 'stop'
             # Step 2: Run apt update/upgrade
             _phase(node_name, 'updating', f"Installing updates on {node_name}")
             logging.info(f"[RollingUpdate] Installing updates on {node_name}")
 
             if not ha.confirm_step(f'update of {node_name}'):
                 raise Exception('this instance does not hold the lease of its group')
+            if ocfs2_packages and not is_xcpng:
+                from pegaprox.core import ocfs2_maint
+                got = ocfs2_maint.update_packages(mgr, node_name, who)
+                if got is not None:
+                    _log(f"OCFS2 packages on {node_name}: {got.get('state')}"
+                         + (f" - {got.get('message')}" if got.get('message') else ''))
             update_task = mgr.start_node_update(node_name, reboot=include_reboot)
 
             if not update_task:
@@ -6465,6 +6508,20 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
 
             if update_task.status != 'completed':
                 raise Exception(f"Update timed out after {update_timeout}s (status: {update_task.status})")
+
+            # MK Dec 2026 - the OCFS2 domain held the reboot: the node stays in maintenance and the
+            # run waits; Continue installs again (apt does nothing twice) and asks once more
+            held = getattr(update_task, 'reboot_held', None)
+            if held:
+                from pegaprox.core import ocfs2_maint
+                details, line = ocfs2_maint.rolling_hold(held, 'updating')
+                _set(node=(node_name, {'updated': True}), log="✓ Updates installed, the reboot is held")
+                status = _hold(ocfs2_maint.PAUSE_REASON, 'paused_ocfs2', details, {'index': idx, 'phase': 'updating'},
+                               line)
+                if status != 'running':
+                    return 'stop'
+                _log(f"▶ Continued - {node_name} is updated and asked for its reboot again")
+                return run_node(idx, node_name, 'updating', False)
 
             # Step 4: only wait for a reboot if one was ACTUALLY issued for THIS node.
             # #715 (robertdahlem) - include_reboot is the global toggle; the per-node needrestart
@@ -6563,7 +6620,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             _still_in_maint = node_name in mgr.nodes_in_maintenance or (recheck and held)
             if node_rebooted and _still_in_maint:
                 time.sleep(30)
-            exited = not _still_in_maint or mgr.exit_maintenance_mode(node_name)
+            # MK Dec 2026 - an OCFS2 node mounts its datastores again before HA lets go of it
+            from pegaprox.core import ocfs2_maint
+            sync = ocfs2_maint.exit_kwargs(mgr, 'sync')
+            exited = not _still_in_maint or mgr.exit_maintenance_mode(node_name, **sync)
             if not exited:
                 # the task mostly takes it out during the wait above, or while this exit runs, and
                 # then this one finds nothing to do. Only a node still in maintenance after it gets
@@ -6740,9 +6800,13 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 # always try to exit maintenance + clear ceph flags on failure (#141)
                 try:
                     exited = mgr.exit_maintenance_mode(node_name)
+                    from pegaprox.core import ocfs2_maint
+                    job = None if exited or is_xcpng else ocfs2_maint.rejoin_job_of(mgr, node_name)
                     if exited:
                         _set(node=(node_name, {'in_maintenance': False}),
                              log=f"Maintenance mode disabled for {node_name} after failure")
+                    elif job:
+                        _log(f"{node_name}: maintenance ends through the OCFS2 rejoin job {job}")
                     else:
                         _log(f"⚠ Could not disable maintenance for {node_name} - check manually")
                 except Exception as maint_err:
@@ -6914,7 +6978,10 @@ def resume_rolling_update(cluster_id):
     MK Oct 2026 - one that no worker waits for here (interrupted by a restart or a switch to
     another instance, or paused before one) gets a worker that looks at its node again and
     goes on from the phase it was in. A run paused for its quorum looks at it again on a
-    Continue; {"accept_quorum_risk": true} takes that one node down all the same."""
+    Continue; {"accept_quorum_risk": true} takes that one node down all the same. One paused
+    by its OCFS2 domain goes on past a busy mount with {"accept_ocfs2_risk": true}, past a domain
+    below three nodes only with the node name in "typed"; nothing else of the domain is
+    accepted."""
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) - cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -6932,6 +6999,13 @@ def resume_rolling_update(cluster_id):
     accept_risk = data.get('accept_quorum_risk', False)
     if not isinstance(accept_risk, bool):
         return jsonify({'error': 'accept_quorum_risk must be true or false'}), 400
+    accept_ocfs2 = data.get('accept_ocfs2_risk', False)
+    if not isinstance(accept_ocfs2, bool):
+        return jsonify({'error': 'accept_ocfs2_risk must be true or false'}), 400
+    from pegaprox.core import ocfs2_maint
+    typed = ocfs2_maint.typed_text(data.get('typed'))
+    if typed is False:
+        return jsonify({'error': 'typed: the node name, as text or as a list of one'}), 400
     manager = cluster_managers[cluster_id]
     opened = rolling_runs.open_run(manager, cluster_id)
     if opened is None:
@@ -6962,6 +7036,16 @@ def resume_rolling_update(cluster_id):
             risk_node = (state.get('paused_details') or {}).get('node') or state.get('current_node') or ''
             risk = {'add': {'quorum_risk_accepted': risk_node}}
             said = f"{paused_reason}, the quorum risk accepted for {risk_node}"
+        elif accept_ocfs2:
+            # MK Dec 2026 - only what ocfs2_maint lets an admin accept, a small domain with its node typed
+            details = state.get('paused_details') or {}
+            code, risk_node = details.get('code'), details.get('node') or state.get('current_node') or ''
+            if paused_reason != ocfs2_maint.PAUSE_REASON or code not in ocfs2_maint.ACCEPTABLE:
+                return jsonify({'error': 'Only a run paused for an OCFS2 risk an admin may accept can go on anyway'}), 400
+            if code in ocfs2_maint.TYPED and typed != risk_node:
+                return jsonify({'error': f'Type the node name to accept {code}', 'code': 'typed'}), 400
+            risk = {'add': {'ocfs2_risk_accepted': f'{risk_node}:{code}'}}
+            said = f"{paused_reason}, the OCFS2 risk {code} accepted for {risk_node}"
         if rolling_runs.worker_here(cluster_id, manager):
             log_audit(usr, 'node.rolling_update_resumed', f"Rolling update continued (was paused: {said})",
                       cluster=name)

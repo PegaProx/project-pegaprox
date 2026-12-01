@@ -798,6 +798,12 @@ def deploy(cluster_id):
         return jsonify({'error': 'the template has no valid cores, memory or disk size'}), 400
     if _t_cores < 1 or _t_mem < 1 or _t_disk < 1:
         return jsonify({'error': 'the template has no valid cores, memory or disk size'}), 400
+    # MK Dec 2026 - qm importdisk copies the image onto the storage: not onto an OCFS2
+    # datastore at its fill limit, or one whose level cannot be read
+    from pegaprox.core import ocfs2_fill
+    _fill = ocfs2_fill.refusal(mgr, cluster_id, [storage], 'template deploy')
+    if _fill:
+        return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
     dep_id = uuid.uuid4().hex[:12]
 
     def _deploy_alive():

@@ -1,0 +1,76 @@
+"""A region LUN that is gone (Repair regions, ocfs2_regions regions-apply).
+
+o2cb.init online looks up every region of cluster.conf by its device and, when one is
+missing, stops the heartbeat of the node while it still exits 0. So the region of a LUN that
+is gone from a running node leaves first, one node at a time, before anything is added; no
+region is added on a node while one of its regions has no device. At 3 regions with a mount
+o2cb lets none go: the LUN has to come back, or every node unmounts and the regions are
+rewritten while o2cb is stopped.
+
+MK Dec 2026
+"""
+import pytest
+
+import _ocfs2_node as N
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import CID, WITH_DATASTORE, make_env, plan, run_job
+from pegaprox.core import ocfs2_state
+
+APPLY = {'region_target': None, 'primary_array': None, 'placement_ack': False, 'adopt': False, 'absent_ok': False}
+FREE_STORAGE = {'storage': 'ocfsfree', 'type': 'dir', 'path': '/mnt/pve/ocfsfree', 'content': 'images', 'shared': 1,
+                'is_mountpoint': 'yes'}
+
+
+@pytest.fixture
+def env(db, monkeypatch):
+    e = make_env(monkeypatch, storages=WITH_DATASTORE)
+    e.pve.data['/storage'].append(dict(FREE_STORAGE))
+    FR.online_regions()
+    return e
+
+
+def gone(env, wwid, nodes=('node1', 'node2', 'node3')):
+    for n in nodes:
+        env.c.nodes[n].gone = {wwid}
+
+
+def test_the_dead_region_leaves_first_and_its_replacement_comes_after(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA], heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    gone(env, N.HB[2])
+    row = run_job(env, 'regions-apply', APPLY)
+    assert row['state'] == 'done', row
+    steps = [s['step'] for s in row['steps'] if s['state'] == 'ok']
+    assert steps.index('regions-dead') < steps.index('regions-add')
+    d = ocfs2_state.list_domains(CID)[0]
+    assert [r['wwid'] for r in d['regions']] == [N.HB[0], N.HB[1], N.DATA, N.FREE]
+    # one node after the other for the dead one, every node at once for the new one
+    dead = [c[0] for c in env.c.calls if c[1] == 'region' and c[2] == f'remove:{N.REGIONS[2]}']
+    assert dead == ['node1', 'node2', 'node3']
+    added = [k for k, c in enumerate(env.c.calls) if c[1] == 'region' and c[2] == f'add:{N.FREE}']
+    last_dead = max(k for k, c in enumerate(env.c.calls) if c[1] == 'region' and c[2].startswith('remove:'))
+    assert added and min(added) > last_dead
+
+
+def test_at_three_regions_with_a_mount_a_dead_one_cannot_leave(env):
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    gone(env, N.HB[1])
+    p = plan(env, 'regions-apply', APPLY)
+    assert 'region_dead_pinned' in {i['code'] for i in p.refusals}
+    assert not p.ok
+
+
+def test_no_region_is_added_on_a_node_whose_region_lacks_its_device(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.DATA], heartbeat=N.HB[:2], stores=(N.DATA, N.FREE))
+    env.c.nodes['node2'].gone = {N.HB[1]}
+    from pegaprox.core import ocfs2_flows as FL, ocfs2_steps as T
+    shell = {'node2': env.c.opener(None, 'node2')}
+    res = FL._on(shell, ['node2'], T.region_add(N.CLUSTER, [N.FREE], online=True))['node2']
+    assert res['status'] == 'refused' and 'no device' in res['error']
+    assert FR.node_regions(env.c, 'node2') == [N.REGIONS[0], N.REGIONS[1], N.DATA_UUID]
+
+
+def test_a_lun_that_came_back_needs_no_change(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA], heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    p = plan(env, 'regions-apply', APPLY)
+    assert p.ok and not p.ctx.get('region_change')
+    assert 'regions_as_planned' in {i['code'] for i in p.items}

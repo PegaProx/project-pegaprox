@@ -70,7 +70,7 @@ def test_a_look_logs_in_to_each_node_once_and_keeps_what_it_found(loop):
     assert v['unknown'] == [] and v['age_s'] == 0
     assert loop.count == {'node1': 1, 'node2': 1, 'node3': 1}
     assert all(s.closed for s in loop.shells)
-    assert v['nodes'] == {n: {'readable': True, 'error': None} for n in N.NODES}
+    assert v['nodes'] == {n: {'readable': True, 'error': None, 'online': True} for n in N.NODES}
     assert [d['storeid'] for d in v['datastores']] == ['ocfsdata']
     # the health probe, never the full one with its reads of every LUN
     assert all(s.scripts[0][0] == H.ocfs2_probe.HEALTH_SCRIPT for s in loop.shells)

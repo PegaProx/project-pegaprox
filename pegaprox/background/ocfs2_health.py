@@ -119,14 +119,14 @@ TITLES = {
     'storage_path_unclear': 'a storage path walks up with ..',
     'storage_not_mountpoint': 'a storage has no is_mountpoint',
     'storage_mountpoint_wrong_path': 'a storage waits for the wrong mountpoint',
-    'storage_preallocation': 'a storage preallocates',
+    'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
     'storage_not_shared': 'a storage is not marked shared',
     'storage_content_unsupported': 'a storage takes more than images',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
     'volume_chain_needs_pve9': 'volume chain snapshots need Proxmox VE 9 on every node',
     'container_on_ocfs2': 'a container lives on OCFS2',
     'disk_io_uring': 'a guest disk runs with io_uring',
-    'disk_discard_on': 'a guest disk has discard=on',
+    'disk_cache_unsafe': 'a guest disk uses cache=unsafe',
     'localalloc_below_recommendation': 'a local alloc window is below the recommendation',
     'localalloc_throttled': 'a local alloc window is throttled',
     'localalloc_window_moves': 'a local alloc window keeps moving',
@@ -361,10 +361,11 @@ def _guest(seen, where, vmid):
 
 def guests_on(seen, nodes, on_mounts, end):
     """(guests, unknown, notes, held) for the disk scan: the guests with a volume on these
-    storages, each with its config and pending changes. guests is None when the list itself
-    could not be read; unknown names what was left out, notes are info items (volumes no guest
-    owns). held the ids of every guest with a volume there, read or not; None when the
-    contents could not be listed."""
+    storages, each with its config and pending changes, and the 'status' (None where the
+    guest list says none) and 'template' the guest list gives it. guests is None when the
+    list itself could not be read; unknown names what was left out, notes are info items
+    (volumes no guest owns). held the ids of every guest with a volume there, read or not;
+    None when the contents could not be listed."""
     if not on_mounts:
         return [], [], [], set()
     vmids, why = _contents(seen, nodes, on_mounts, end)
@@ -376,13 +377,18 @@ def guests_on(seen, nodes, on_mounts, end):
     if res is None:
         # every owner of a volume counts, gone or not
         return None, [{'node': None, 'what': 'guest disks', 'why': 'the guest list could not be read'}], [], vmids
-    where, listed = {}, set()
+    where, listed, state = {}, set(), {}
     for r in res:
         v = _vmid(r.get('vmid'))
         listed.add(v)
         if v in vmids and r.get('type') in ('qemu', 'lxc') and isinstance(r.get('node'), str) \
                 and ocfs2_state.NODE_RE.fullmatch(r['node']):
             where[v] = (r['node'], r['type'])
+            # whether HA has to restart it and whether it is a template: the HA coverage
+            # of the datastores counts what runs, never a template
+            st = r.get('status')
+            state[v] = {'status': st if isinstance(st, str) and len(st) <= 16 else None,
+                        'template': str(r.get('template') or '0') in ('1', 'True', 'true')}
     unknown, notes = [], []
     # the guest list holds every guest config of the cluster: an owner it does not hold is
     # gone, and its volume (left by a destroy, a failed restore, a copy) is no guest's disk
@@ -411,7 +417,7 @@ def guests_on(seen, nodes, on_mounts, end):
         from pegaprox.utils.concurrent import run_per_node
         got = run_per_node({v: (lambda vv: _guest(seen, where[vv], vv)) for v in todo},
                            max_concurrent=GUEST_FANOUT, timeout=left, whole=True)
-    guests = [got[v] for v in todo if isinstance(got.get(v), dict)]
+    guests = [dict(got[v], **state[v]) for v in todo if isinstance(got.get(v), dict)]
     if len(guests) < len(todo):
         unknown.append({'node': None, 'what': 'guest disks',
                         'why': f'the configs of {len(todo) - len(guests)} guest(s) could not be read'})
@@ -796,9 +802,13 @@ def _store(entry):
 
 
 def _look(t, seen):
+    from pegaprox.core import ocfs2_members       # it imports this module
     started = _mono()
     nodes = list(t['nodes'])
-    deadline = look_deadline(len(nodes))
+    # a node taken out as dead is looked at again while Proxmox VE lists it online: one that
+    # runs the domain again with its old files is no member, yet it writes on the regions
+    watch = [n for n in ocfs2_members.watch_nodes(t) if n not in nodes]
+    deadline = look_deadline(len(nodes) + len(watch))
     end = started + deadline
     mgr = seen.mgr
     if not nodes:
@@ -815,7 +825,8 @@ def _look(t, seen):
     for n in nodes:
         if n not in seen.probes and online is not None and not online.get(n):
             seen.probes[n] = ocfs2_probe.unreadable(f'{n} is not online in Proxmox VE', node=n)
-    todo = [n for n in nodes if n not in seen.probes]
+    watch = [n for n in watch if online and online.get(n)]
+    todo = [n for n in nodes + watch if n not in seen.probes]
     if todo:
         # the probe reads and writes nothing; in an automatic group a plain thread's SSH
         # command is refused unless it says so
@@ -858,9 +869,11 @@ def _look(t, seen):
                             kernels=seen.kernels() if t['managed'] else None)
     stamps = _stamps(probes)
     unknown = res['unknown'] + extra
-    items = res['items'] + notes + _script_items(t, stamps)
+    items = res['items'] + notes + _script_items(t, stamps) + \
+        ocfs2_members.back_items(t['name'], {n: seen.probes[n] for n in watch})
     state = ocfs2_eval.summarize(items, unknown)
-    node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error')} for n, p in probes.items()}
+    node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error'),
+                     'online': None if online is None else bool(online.get(n))} for n, p in probes.items()}
     _store(_entry(t, state, items, unknown, node_view, started, deadline, res['lawinmoves'],
                   {sid: o['mountpoint'] for sid, o in on.items()}, _mounts(t, probes),
                   {n: (st[0] if st else None) for n, st in stamps.items()},
@@ -1109,6 +1122,31 @@ def alert_view(cid, now=None):
 # the loop
 # ---------------------------------------------------------------------------
 
+def _follow():
+    """After a cycle: the mount of each datastore whose check went on past its job and has
+    ended clean since (core/ocfs2_offline.py follow), at most one start per cluster. Only
+    with OCFS2 changes switched on; what breaks is logged and the next cycle tries again."""
+    if not ocfs2_state.datastores_enabled():
+        return
+    from pegaprox.core import ocfs2_offline
+    with _lock:
+        entries = sorted(((cid, dict(e)) for (cid, _n), e in _cache.items() if e.get('managed')),
+                         key=lambda x: (x[0], x[1]['domain']))
+    asked = set()
+    for cid, e in entries:
+        if cid in asked or _stop.is_set() or not ha.is_active():
+            continue
+        try:
+            due, started = ocfs2_offline.follow(cid, e, now=_now())
+        except Exception as exc:
+            log.error(f"[OCFS2] mount after a check on {cid} failed: {type(exc).__name__}: {exc}")
+            continue
+        if due:
+            asked.add(cid)
+            if started:
+                log.info(f"[OCFS2] mount job {started.get('id')} started on {cid} after a clean check")
+
+
 def _loop():
     while not _stop.is_set():
         began = _mono()
@@ -1122,6 +1160,7 @@ def _loop():
                 from pegaprox.core import ocfs2_jobs
                 ocfs2_jobs.sweep()
                 run_cycle()
+                _follow()
                 _prune()
             else:
                 _active_since[0] = None
@@ -1129,6 +1168,13 @@ def _loop():
                 _domain_clusters[0] = None
         except Exception as e:
             log.error(f"[OCFS2] status cycle failed: {e}")
+        # support bundles live in this process: on a standby, or after a restart, the files
+        # of the directory belong to no bundle any more and go
+        try:
+            from pegaprox.core import ocfs2_bundle
+            ocfs2_bundle.sweep()
+        except Exception as e:
+            log.error(f"[OCFS2] support bundles not swept: {e}")
         while not _stop.is_set() and _mono() - began < INTERVAL:
             _stop.wait(min(TICK, max(0.0, INTERVAL - (_mono() - began))))
 

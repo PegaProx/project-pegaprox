@@ -6,7 +6,7 @@ MK Nov 2026
 """
 from pegaprox.core import ocfs2_eval as E
 from pegaprox.core import ocfs2_probe as P
-from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, REGIONS, STORAGES, domain
+from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, HB, REGIONS, STORAGES, domain
 
 
 def test_a_running_domain_unknown_to_the_database_is_found():
@@ -44,9 +44,17 @@ def test_a_full_probe_also_finds_an_unmounted_datastore_of_the_domain():
     d = E.discover(probes, storages=STORAGES)[0]
     second = next(x for x in d['datastores'] if x['uuid'] == 'D0000000000000000000000000000002')
     assert second == {'uuid': 'D0000000000000000000000000000002', 'label': 'second', 'mountpoint': None,
-                      'mounted_on': [], 'wwid': FREE, 'storages': []}
+                      'mounted_on': [], 'wwid': FREE, 'storages': [], 'region': False}
     # the heartbeat LUNs carry OCFS2 too, but they are regions, not datastores
     assert {x['uuid'] for x in d['datastores']} == {DATA_UUID, 'D0000000000000000000000000000002'}
+    assert [(r['wwid'], r['role']) for r in d['region_list']] == [(w, 'heartbeat') for w in HB]
+    # an unmounted data LUN that heartbeats is still a datastore, flagged as a region
+    for p in probes.values():
+        p['configfs']['clusters'][CLUSTER]['regions']['D0000000000000000000000000000002'] = {'dev': None}
+    d = E.discover(probes, storages=STORAGES)[0]
+    second = next(x for x in d['datastores'] if x['uuid'] == 'D0000000000000000000000000000002')
+    assert second['region'] is True
+    assert ('D0000000000000000000000000000002', 'datastore') in {(r['uuid'], r['role']) for r in d['region_list']}
 
 
 def test_nodes_that_could_not_be_read_are_named():

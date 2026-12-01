@@ -29,7 +29,12 @@ after "log "):
               question about an OCFS2 it finds aborts
   superblock  what is on one LUN (mounted.ocfs2 -d and -f, debugfs.ocfs2) and the features
               it was formatted with: for an import and to check a fresh mkfs from every node
-  region      o2cb add-heartbeat for each heartbeat LUN, o2cb heartbeat-mode global
+  region      adds regions by WWID or removes them by UUID with o2cb, and with ONLINE brings
+              the running cluster to the new set (o2cb.init online). Neither exit code says
+              anything: before the online every region cluster.conf keeps must be on a map
+              of this node, a region o2cb holds (pinned) is never removed, and afterwards
+              what runs is compared with what ran: a region lost on the way fails the step,
+              one the kernel kept goes back into cluster.conf by its UUID and fails it too
   units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside;
               the panic settings and the unit states of o2cb and ocfs2.service noted
               before the first domain and set back by a teardown; the marker that holds a
@@ -48,6 +53,12 @@ after "log "):
               scripts, the OCFS2 mounts and the o2net peers
   apt         apt-get -s, install (which simulates again and refuses removals and upgrades
               of other packages), apt-mark hold and unhold, apt-cache depends
+  clone       the images of a stopped VM reflinked into the directory of the empty VM
+              PegaProx made for a fast clone, under the source's config lock and only while
+              both configs are the ones read; what it made goes again when it fails
+  locks       reads only: the oldest lock waiters of one datastore on the node, the path of
+              each inode and the master and queues of each lock (debugfs.ocfs2 findpath and
+              dlm_locks), or the queues of named locks on their master
 
 Builders return a Call; run(shell, call) sends it and parse(call, rc, out, err) reads the
 answer: {'step', 'ok', 'status', 'error', 'log', ...}. ok is True only for a whole answer
@@ -60,6 +71,7 @@ import re
 
 from pegaprox.core import nodejobs
 from pegaprox.core import ocfs2_files as F
+from pegaprox.core import ocfs2_probe as P
 from pegaprox.core import ocfs2_state as S
 
 FORMAT = '1'
@@ -74,7 +86,8 @@ APT_RUN = 900
 
 Call = collections.namedtuple('Call', 'step data timeout limit values')
 
-STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt')
+STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt', 'member', 'slotwatch',
+         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
@@ -97,6 +110,10 @@ HA_MARKER = '/var/lib/pegaprox/ocfs2-ha-maint'
 # ha-manager gets 30 s, the marker and the answer the rest
 HA_RELEASE_BUDGET = 50
 APT_ACTIONS = ('simulate', 'install', 'hold', 'unhold', 'depends')
+# the live lock read: one volume, so more of it than a health look takes for all of them
+LOCK_ACTIONS = ('waiters', 'owners')
+LOCKS_EXPLAIN_MAX = 32 * 1024 * 1024
+LOCK_WAITERS_EXPLAIN = 8
 
 
 class StepError(ValueError):
@@ -378,6 +395,18 @@ case $RC in
   0) _hit signature "blkid $(printf '%s' "$OUT" | sed -n 's/^TYPE=//p' | head -n 1)" ;;
   *) _refuse "blkid did not answer (exit $RC)" ;;
 esac
+# a heartbeat region of any cluster on the map or one of its paths, whatever its signature reads
+for r in "$ROOT"/sys/kernel/config/cluster/*/heartbeat/*/dev; do
+  [ -f "$r" ] || continue
+  v=; IFS= read -r v 2>/dev/null < "$r" || true
+  [ -n "$v" ] || continue
+  for d in "$DM" "${slaves[@]}"; do
+    if [ "$v" = "$d" ]; then
+      c=${r%/heartbeat/*}
+      _hit region "${c##*/}"
+    fi
+  done
+done
 [ "$HITS" = 0 ] || _refuse "$WWID is in use or not empty on this node"
 
 # the last look: the same map behind the same link with the size the plan saw, and time
@@ -475,47 +504,213 @@ _end ok 0
 _REGION = r'''_key() {
   case $1 in
     CLUSTER) echo "$RX_CLUSTER" ;;
-    WWIDS) echo "list:1:32:$RX_WWID" ;;
+    ACTION) echo '^(add|remove)$' ;;
+    WWIDS) echo "list:1:8:$RX_WWID" ;;
+    UUIDS) echo 'list:1:8:^[0-9A-F]{32}$' ;;
+    ONLINE) echo '^[01]$' ;;
+    MODE_GLOBAL) echo '^[01]$' ;;
     *) return 1 ;;
   esac
 }
 _doc
-_need CLUSTER WWIDS
+_need CLUSTER ACTION ONLINE
 CLUSTER=${DOC[CLUSTER]}
+ACTION=${DOC[ACTION]}
 CONF=$ROOT/etc/ocfs2/cluster.conf
-[[ -f $CONF && ! -L $CONF ]] || _refuse "there is no /etc/ocfs2/cluster.conf to add regions to"
+C=$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat
+D=$ROOT/sys/kernel/debug/o2hb
+if [ "$ACTION" = add ]; then
+  _need WWIDS
+  [ -z "${DOC[UUIDS]+x}" ] || _refuse "UUIDS names regions to remove, not to add"
+else
+  _need UUIDS
+  [ -z "${DOC[WWIDS]+x}${DOC[MODE_GLOBAL]+x}" ] || _refuse "a removal takes neither WWIDS nor MODE_GLOBAL"
+fi
+[[ -f $CONF && ! -L $CONF ]] || _refuse "there is no /etc/ocfs2/cluster.conf to change regions in"
 grep -qxF "	name = $CLUSTER" "$CONF" || _refuse "/etc/ocfs2/cluster.conf does not describe $CLUSTER"
-IFS=, read -r -a wwids <<< "${DOC[WWIDS]}"
-declare -A uuid=()
-for w in "${wwids[@]}"; do
-  _dm_of "$w" || _refuse "$w has no multipath map on this node"
-  [ "$(_bytes_of "$DM")" -gt 0 ] || _refuse "the map of $w has no size on this node"
-  rc=0
-  _sb "$BYID$w" || rc=$?
-  [ "$rc" = 0 ] || _refuse "$w carries no OCFS2 heartbeat region"
-  read -r st cl fl u _ <<< "$SB"
-  if [ "$st" != o2cb ] || [ "$cl" != "$CLUSTER" ] || [ "$fl" != G ] || ! [[ $u =~ ^[0-9A-F]{32}$ ]]; then
-    _refuse "$w is no global heartbeat region of $CLUSTER"
+LIVE=0
+if [ "${DOC[ONLINE]}" = 1 ] && [ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER" ]; then LIVE=1; fi
+
+_inconf() { grep -qxF "	region = $1" "$CONF"; }
+_confregions() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line =~ ^[[:space:]]*region[[:space:]]*=[[:space:]]*([0-9A-F]{32})[[:space:]]*$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+  done < "$CONF"
+}
+# "uuid dev pid" of every region configfs has, '-' for what is not set yet
+_cfg() {
+  local r u d p v
+  for r in "$C"/*/; do
+    [ -d "$r" ] || continue
+    u=${r%/}; u=${u##*/}
+    [[ $u =~ ^[0-9A-F]{32}$ ]] || continue
+    d=-; p=-
+    v=; IFS= read -r v 2>/dev/null < "${r}dev" || true
+    if [[ $v =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then d=$v; fi
+    v=; IFS= read -r v 2>/dev/null < "${r}pid" || true
+    if [[ $v =~ ^[0-9]{1,10}$ ]]; then p=$v; fi
+    printf '%s %s %s\n' "$u" "$d" "$p"
+  done
+}
+# what o2cb runs: a region with its device and its writer
+_running() {
+  local u d p
+  while read -r u d p; do
+    if [ "$d" != - ] && [ "$p" != - ]; then printf '%s\n' "$u"; fi
+  done < <(_cfg)
+}
+# the region UUIDs on a multipath map of this node, from one scan of every device
+declare -A ONMAP=()
+_scan() {
+  local line t b u
+  local -a f
+  _bounded 60 mounted.ocfs2 -d
+  if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then return 1; fi
+  while IFS= read -r line; do
+    read -r -a f <<< "$line"
+    if [ "${#f[@]}" -lt 5 ] || [ "${f[1]}" != o2cb ] || [ "${f[2]}" != "$CLUSTER" ] || [ "${f[3]}" != G ]; then
+      continue
+    fi
+    [[ ${f[4]} =~ ^[0-9A-F]{32}$ ]] || continue
+    t=$(readlink -f -- "$ROOT${f[0]}" 2>/dev/null) || continue
+    b=${t##*/}
+    [[ $b =~ ^dm-[0-9]{1,6}$ ]] || continue
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$b/dm/uuid" || true
+    [ "${u#mpath-}" != "$u" ] || continue
+    ONMAP[${f[4]}]=$b
+  done <<< "$OUT"
+}
+declare -A GOING=()
+# o2cb.init online looks each region of cluster.conf up by its UUID, and one it does not find
+# stops the heartbeat of the node while it still exits 0: before an online every region that
+# stays has to be on a map here
+_precheck() {
+  local u lack=
+  _scan || _refuse "mounted.ocfs2 did not scan the devices (exit $RC): whether every region has its device here cannot be told"
+  while IFS= read -r u; do
+    [ -z "${GOING[$u]+x}" ] || continue
+    [ -n "${ONMAP[$u]+x}" ] || lack+=" $u"
+  done < <(_confregions)
+  [ -z "$lack" ] || _refuse "region(s)$lack of cluster.conf have no device on this node: an online would stop every heartbeat here"
+}
+
+mapfile -t BEFORE < <(_running)
+declare -A SAID=()
+want=()
+if [ "$ACTION" = add ]; then
+  IFS=, read -r -a items <<< "${DOC[WWIDS]}"
+  declare -A uuid=()
+  for w in "${items[@]}"; do
+    _dm_of "$w" || _refuse "$w has no multipath map on this node"
+    [ "$(_bytes_of "$DM")" -gt 0 ] || _refuse "the map of $w has no size on this node"
+    rc=0
+    _sb "$BYID$w" || rc=$?
+    [ "$rc" = 0 ] || _refuse "$w carries no OCFS2 heartbeat region"
+    read -r st cl fl u _ <<< "$SB"
+    if [ "$st" != o2cb ] || [ "$cl" != "$CLUSTER" ] || [ "$fl" != G ] || ! [[ $u =~ ^[0-9A-F]{32}$ ]]; then
+      _refuse "$w is no global heartbeat region of $CLUSTER"
+    fi
+    uuid[$w]=$u
+  done
+  [ "$LIVE" = 0 ] || _precheck
+  for w in "${items[@]}"; do
+    u=${uuid[$w]}
+    want+=("$u")
+    if _inconf "$u"; then
+      printf 'region %s %s present\n' "$w" "$u"
+      continue
+    fi
+    _bounded 60 o2cb add-heartbeat "$CLUSTER" "$BYID$w"
+    [ "$RC" = 0 ] || _fail "o2cb add-heartbeat for $w ended with exit $RC"
+    _inconf "$u" || _fail "o2cb add-heartbeat for $w left no region in cluster.conf"
+    printf 'region %s %s added\n' "$w" "$u"
+  done
+  if [ "${DOC[MODE_GLOBAL]:-0}" = 1 ]; then
+    _bounded 60 o2cb heartbeat-mode "$CLUSTER" global
+    [ "$RC" = 0 ] || _fail "o2cb heartbeat-mode ended with exit $RC"
+    grep -qxF '	heartbeat_mode = global' "$CONF" || _fail "cluster.conf is not in global heartbeat mode afterwards"
+    printf 'mode global\n'
   fi
-  uuid[$w]=$u
-done
-for w in "${wwids[@]}"; do
-  u=${uuid[$w]}
-  if grep -qxF "	region = $u" "$CONF"; then
-    printf 'region %s %s present\n' "$w" "$u"
-    continue
+else
+  IFS=, read -r -a items <<< "${DOC[UUIDS]}"
+  for u in "${items[@]}"; do GOING[$u]=1; done
+  if [ "$LIVE" = 1 ]; then
+    for u in "${items[@]}"; do
+      [ -d "$C/$u" ] || continue
+      pin=; IFS= read -r pin 2>/dev/null < "$D/$u/pinned" || true
+      if [ "$pin" = 1 ]; then
+        printf 'pinned %s\n' "$u"
+        _refuse "o2cb holds region $u: this node has a mount and 3 or fewer regions"
+      fi
+      [ "$pin" = 0 ] || _refuse "whether o2cb holds region $u cannot be read"
+    done
+    _precheck
   fi
-  _bounded 60 o2cb add-heartbeat "$CLUSTER" "$BYID$w"
-  [ "$RC" = 0 ] || _fail "o2cb add-heartbeat for $w ended with exit $RC"
-  grep -qxF "	region = $u" "$CONF" || _fail "o2cb add-heartbeat for $w left no region in cluster.conf"
-  printf 'region %s %s added\n' "$w" "$u"
-done
-_bounded 60 o2cb heartbeat-mode "$CLUSTER" global
-[ "$RC" = 0 ] || _fail "o2cb heartbeat-mode ended with exit $RC"
-grep -qxF '	heartbeat_mode = global' "$CONF" || _fail "cluster.conf is not in global heartbeat mode afterwards"
-printf 'mode global\n'
+  for u in "${items[@]}"; do
+    if ! _inconf "$u"; then
+      SAID[$u]=absent
+      continue
+    fi
+    _bounded 60 o2cb remove-heartbeat "$CLUSTER" "$u"
+    [ "$RC" = 0 ] || _fail "o2cb remove-heartbeat for $u ended with exit $RC"
+    ! _inconf "$u" || _fail "o2cb remove-heartbeat left region $u in cluster.conf"
+    SAID[$u]=removed
+  done
+fi
+
+lost=; kept=; idle=; unconf=
+if [ "${DOC[ONLINE]}" = 0 ]; then
+  printf 'online skipped\n'
+elif [ "$LIVE" = 0 ]; then
+  printf 'online offline\n'
+else
+  _bounded $((60 + 20 * ${#items[@]})) o2cb.init online "$CLUSTER"
+  printf '%s' "$OUT" | _log
+  printf 'online done\n'
+  # its exit code says nothing: what runs afterwards does
+  tries=0
+  while :; do
+    NOW=" $(_running | tr '\n' ' ') "
+    idle=
+    for u in "${want[@]}"; do
+      case $NOW in *" $u "*) ;; *) idle+=" $u" ;; esac
+    done
+    if [ -z "$idle" ] || [ "$tries" -ge 20 ]; then break; fi
+    tries=$((tries + 1))
+    sleep 1
+  done
+  for u in "${BEFORE[@]}"; do
+    [ -z "${GOING[$u]+x}" ] || continue
+    case $NOW in
+      *" $u "*) ;;
+      *) printf 'lost %s\n' "$u"; lost+=" $u" ;;
+    esac
+  done
+  if [ "$ACTION" = remove ]; then
+    for u in "${items[@]}"; do
+      [ -d "$C/$u" ] || continue
+      # remove-heartbeat dropped the stanza and the kernel kept the region: back by its UUID,
+      # and only cluster.conf afterwards tells whether that worked
+      _bounded 60 o2cb add-heartbeat "$CLUSTER" "$u"
+      SAID[$u]=kept
+      if _inconf "$u"; then kept+=" $u"; else unconf+=" $u"; fi
+    done
+  fi
+fi
+if [ "$ACTION" = remove ]; then
+  for u in "${items[@]}"; do printf 'region %s %s\n' "$u" "${SAID[$u]}"; done
+fi
+while read -r u d p; do printf 'cfg %s %s %s\n' "$u" "$d" "$p"; done < <(_cfg)
+while IFS= read -r u; do printf 'confregion %s\n' "$u"; done < <(_confregions)
 sum=$(sha256sum < "$CONF")
 printf 'conf %s\n' "${sum%% *}"
+[ -z "$lost" ] || _fail "o2cb stopped region(s)$lost while it went online"
+[ -z "$unconf" ] || _fail "the kernel kept region(s)$unconf and o2cb add-heartbeat did not put them back into cluster.conf"
+[ -z "$kept" ] || _fail "the kernel kept region(s)$kept; they are back in cluster.conf"
+[ -z "$idle" ] || _fail "region(s)$idle did not start"
 _end ok 0
 '''
 
@@ -839,7 +1034,7 @@ _end ok 0
 
 _MOUNT = r'''_key() {
   case $1 in
-    ACTION) echo '^(mount|unmount)$' ;;
+    ACTION) echo '^(mount|unmount|users)$' ;;
     STOREID) echo "$RX_STOREID" ;;
     *) return 1 ;;
   esac
@@ -891,6 +1086,19 @@ _users() {
   done <<< "$OUT"
   [ "$n" -eq 0 ]
 }
+if [ "${DOC[ACTION]}" = users ]; then
+  # read only: who holds the mount, for a reboot that would unmount it under them
+  if ! _mounted "$MP"; then
+    printf 'unmounted %s already\n' "$ID"
+    _end ok 0
+  fi
+  _only_ours
+  rc=0
+  _users || rc=$?
+  [ "$rc" != 2 ] || _fail "whether processes use $MP cannot be told (fuser exit $RC)"
+  if [ "$rc" = 1 ]; then printf 'inuse %s\n' "$ID"; else printf 'idle %s\n' "$ID"; fi
+  _end ok 0
+fi
 if [ "${DOC[ACTION]}" = mount ]; then
   if _mounted "$MP"; then
     _only_ours
@@ -1280,6 +1488,1111 @@ esac
 _end ok 0
 '''
 
+# --- the node set of a running member, and the looks a node change takes -----------------
+
+# register-cluster (or a whole o2cb.init online) on a member whose cluster.conf the installer
+# has just rewritten with another node set. Judged by configfs, never by the exit: o2cb says
+# 0 where the kernel kept the old set. Nothing here stops a region, unmounts or touches a unit
+_MEMBER = r'''_key() {
+  case $1 in
+    CLUSTER) echo "$RX_CLUSTER" ;;
+    MODE) echo '^(register|online)$' ;;
+    CONF_SHA256|O2CB_SHA256|BEFORE_SHA256|AFTER_SHA256) echo '^[0-9a-f]{64}$' ;;
+    THRESHOLD) echo '^[0-9]{1,2}$' ;;
+    REGIONS) echo 'list:1:32:^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}@[0-9A-F]{32}$' ;;
+    NODES) echo 'list:1:255:^[0-9]{1,3}:[A-Za-z0-9-]{1,63}:[0-9]{1,3}(\.[0-9]{1,3}){3}$' ;;
+    GONE) echo '^[0-9]{1,3}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need CLUSTER MODE CONF_SHA256 O2CB_SHA256 BEFORE_SHA256 AFTER_SHA256 THRESHOLD REGIONS NODES
+CLUSTER=${DOC[CLUSTER]}
+MODE=${DOC[MODE]}
+CONF=$ROOT/etc/ocfs2/cluster.conf
+O2CB=$ROOT/etc/default/o2cb
+C=$ROOT/sys/kernel/config/cluster/$CLUSTER
+D=$ROOT/sys/kernel/debug/o2hb
+NC=$ROOT/sys/kernel/debug/o2net/connected_nodes
+R=
+_read1() {
+  R=
+  IFS= read -r R 2>/dev/null < "$1" || [ -n "$R" ] || return 1
+  R=${R//[![:graph:]]/?}
+}
+_sum() { local s; s=$(sha256sum < "$1") || return 1; printf '%s' "${s%% *}"; }
+# the canonical text of the verify step, so both hash configfs alike
+_cfs_text() {
+  local c=$ROOT/sys/kernel/config/cluster/$1 v d n num ip port r
+  printf 'cluster %s\n' "$1"
+  for v in heartbeat/mode heartbeat/dead_threshold idle_timeout_ms keepalive_delay_ms reconnect_delay_ms; do
+    _read1 "$c/$v" || return 1
+    printf '%s %s\n' "${v#heartbeat/}" "$R"
+  done
+  for d in "$c"/node/*/; do
+    [ -d "$d" ] || continue
+    n=${d%/}; n=${n##*/}
+    _read1 "$d/num" || return 1; num=$R
+    _read1 "$d/ipv4_address" || return 1; ip=$R
+    _read1 "$d/ipv4_port" || return 1; port=$R
+    printf 'node %s %s %s %s\n' "$num" "${n//[![:graph:]]/?}" "$ip" "$port"
+  done | sort -n -k2,2 || return 1
+  for r in "$c"/heartbeat/*/; do
+    [ -d "$r" ] || continue
+    r=${r%/}; r=${r##*/}
+    printf 'region %s\n' "${r//[![:graph:]]/?}"
+  done | sort
+}
+CFS=
+_cfs() { local s; s=$(_cfs_text "$CLUSTER" | sha256sum) || return 1; CFS=${s%% *}; }
+_running() {
+  local r
+  for r in "$C"/heartbeat/*/; do
+    [ -d "$r" ] || continue
+    r=${r%/}; r=${r##*/}
+    if [[ $r =~ ^[0-9A-F]{32}$ ]]; then printf '%s\n' "$r"; fi
+  done
+  return 0
+}
+_count() {
+  local v
+  local -a vals
+  if [ ! -r "$1" ]; then printf -- '-'; return 0; fi
+  v=$(head -c 4096 "$1" | tr -s '\n\t ' '   ')
+  read -r -a vals <<< "$v"
+  printf '%s' "${#vals[@]}"
+}
+# whether the node number $2 is in the number list of the file $1
+_has() {
+  local v
+  v=$(head -c 4096 "$1" 2>/dev/null | tr -s '\n\t ' '   ') || return 1
+  [[ " $v " == *" $2 "* ]]
+}
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_o2() { o2cb "$@" 2>&1; }
+# shellcheck disable=SC2317,SC2329
+_o2init() { o2cb.init "$@" 2>&1; }
+_post() {
+  local -a now
+  _cfs || _fail "the configuration of $CLUSTER in configfs cannot be read afterwards"
+  printf 'configfs %s\n' "$CFS"
+  mapfile -t now < <(_running)
+  printf 'post regions %s quorum %s\n' "${#now[@]}" "$(_count "$D/quorum_regions")"
+}
+[[ -f $CONF && ! -L $CONF ]] || _refuse "/etc/ocfs2/cluster.conf is not a plain file"
+[ "$(_sum "$CONF")" = "${DOC[CONF_SHA256]}" ] || _refuse "/etc/ocfs2/cluster.conf is not the one PegaProx wrote for this change"
+[[ -f $O2CB && ! -L $O2CB ]] || _refuse "/etc/default/o2cb is not a plain file"
+[ "$(_sum "$O2CB")" = "${DOC[O2CB_SHA256]}" ] || _refuse "/etc/default/o2cb is not the one of the domain"
+[ -d "$C" ] || _refuse "o2cb does not run $CLUSTER on this node"
+if ! _read1 "$C/heartbeat/mode" || [ "$R" != global ]; then _refuse "the heartbeat of $CLUSTER is not in global mode"; fi
+if ! _read1 "$C/heartbeat/dead_threshold" || [ "$R" != "${DOC[THRESHOLD]}" ]; then
+  _refuse "the heartbeat of $CLUSTER runs with another threshold than the domain"
+fi
+_cfs || _fail "the configuration of $CLUSTER in configfs cannot be read"
+if [ "$CFS" = "${DOC[AFTER_SHA256]}" ]; then
+  printf 'state after\n'
+  _post
+  _end ok 0
+fi
+[ "$CFS" = "${DOC[BEFORE_SHA256]}" ] || _refuse "configfs runs neither the old nor the new node set of $CLUSTER"
+me=$(hostname -s 2>/dev/null || true)
+found=
+IFS=, read -r -a nodes <<< "${DOC[NODES]}"
+for e in "${nodes[@]}"; do
+  n=${e#*:}; n=${n%%:*}
+  if [ "$n" = "$me" ]; then found=1; fi
+done
+# register drops every node cluster.conf no longer names, and the kernel pins the one it runs on
+[ -n "$found" ] || _refuse "this node ($(_safe "$me")) is not in the node set it is to run"
+IFS=, read -r -a regions <<< "${DOC[REGIONS]}"
+for e in "${regions[@]}"; do
+  w=${e%@*}; u=${e#*@}
+  _dm_of "$w" || _refuse "region LUN $w has no multipath map on this node"
+  [ "$(_bytes_of "$DM")" -gt 0 ] || _refuse "the map of $w has no size on this node"
+  rc=0
+  _sb "$BYID$w" || rc=$?
+  [ "$rc" = 0 ] || _refuse "what $w carries cannot be read"
+  read -r st cl fl su _ <<< "$SB"
+  if [ "$st" != o2cb ] || [ "$cl" != "$CLUSTER" ] || [ "$fl" != G ] || [ "$su" != "$u" ]; then
+    _refuse "$w does not carry region $u of $CLUSTER"
+  fi
+  [ -d "$C/heartbeat/$u" ] || _refuse "region $u does not run on this node"
+  printf 'region %s %s running\n' "$u" "$DM"
+done
+if [ -n "${DOC[GONE]+x}" ]; then
+  g=${DOC[GONE]}
+  if _has "$D/livenodes" "$g"; then _refuse "node $g still heartbeats here"; fi
+  for r in "$D"/*/; do
+    [ -d "$r" ] || continue
+    if _has "${r}livenodes" "$g"; then _refuse "node $g still heartbeats on a region here"; fi
+  done
+  if [ -r "$NC" ] && _has "$NC" "$g"; then _refuse "o2net is still connected to node $g"; fi
+  printf 'gone %s absent\n' "$g"
+fi
+mapfile -t pre < <(_running)
+printf 'pre regions %s quorum %s\n' "${#pre[@]}" "$(_count "$D/quorum_regions")"
+if [ "$MODE" = online ]; then
+  _bounded 120 _o2init online "$CLUSTER"
+else
+  _bounded 120 _o2 register-cluster "$CLUSTER"
+fi
+printf 'apply rc %s\n' "$RC"
+printf '%s' "$OUT" | _log
+_post
+lost=0
+for u in "${pre[@]}"; do
+  if [ ! -d "$C/heartbeat/$u" ]; then
+    printf 'lost %s\n' "$u"
+    lost=1
+  fi
+done
+[ "$lost" = 0 ] || _fail "a heartbeat region stopped on this node during the change"
+[ "$CFS" = "${DOC[AFTER_SHA256]}" ] || _fail "configfs does not run the new node set after o2cb $MODE (exit $RC)"
+_end ok 0
+'''
+
+# Whether one o2cb number is alive anywhere this member can see it: in the heartbeat of the
+# node and of each region, in o2net, and with DISK=1 in its slot on the region LUNs. Reads only
+_SLOTWATCH = r'''_key() {
+  case $1 in
+    CLUSTER) echo "$RX_CLUSTER" ;;
+    NUMBER) echo '^([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-4])$' ;;
+    SAMPLES) echo '^[2-5]$' ;;
+    EVERY) echo '^([2-9]|10)$' ;;
+    DISK) echo '^[01]$' ;;
+    REGIONS) echo 'list:1:32:^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}@[0-9A-F]{32}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need CLUSTER NUMBER SAMPLES EVERY DISK
+N=${DOC[NUMBER]}
+D=$ROOT/sys/kernel/debug/o2hb
+NC=$ROOT/sys/kernel/debug/o2net/connected_nodes
+regions=()
+if [ "${DOC[DISK]}" = 1 ]; then
+  _need REGIONS
+  IFS=, read -r -a regions <<< "${DOC[REGIONS]}"
+fi
+_has() {
+  local v
+  v=$(head -c 4096 "$1" 2>/dev/null | tr -s '\n\t ' '   ') || return 1
+  [[ " $v " == *" $N "* ]]
+}
+for ((i = 1; i <= DOC[SAMPLES]; i++)); do
+  [ "$i" -eq 1 ] || sleep "${DOC[EVERY]}"
+  if [ -r "$D/livenodes" ]; then
+    live=0; where=
+    if _has "$D/livenodes"; then live=1; fi
+    for r in "$D"/*/; do
+      [ -d "$r" ] || continue
+      u=${r%/}; u=${u##*/}
+      [[ $u =~ ^[0-9A-F]{32}$ ]] || continue
+      if _has "${r}livenodes"; then live=1; where="$where${where:+ }$u"; fi
+    done
+    printf 'live %s %s %s\n' "$i" "$live" "${where:--}"
+  else
+    printf 'live %s unknown -\n' "$i"
+  fi
+  if [ ! -r "$NC" ]; then
+    printf 'net %s unknown\n' "$i"
+  elif _has "$NC"; then
+    printf 'net %s 1\n' "$i"
+  else
+    printf 'net %s 0\n' "$i"
+  fi
+  for e in "${regions[@]}"; do
+    w=${e%@*}; u=${e#*@}
+    if ! _dm_of "$w"; then printf 'slot %s %s unread\n' "$i" "$u"; continue; fi
+    bs=; IFS= read -r bs 2>/dev/null < "$ROOT/sys/block/$DM/queue/logical_block_size" || true
+    # debugfs.ocfs2 reads 512-byte heartbeat blocks only
+    if [ "$bs" != 512 ]; then printf 'slot %s %s unsupported\n' "$i" "$u"; continue; fi
+    _bounded 10 debugfs.ocfs2 -R hb "$BYID$w"
+    if [ "$RC" != 0 ] || [ "$CUT" = 1 ]; then
+      printf 'log %s\n' "$(_safe "debugfs.ocfs2 on $w: exit $RC")"
+      printf 'slot %s %s unread\n' "$i" "$u"
+      continue
+    fi
+    sq=; gen=; bad=
+    while read -r a b c d _; do
+      [ "$a" = "$N:" ] || continue
+      if [[ $b =~ ^[0-9]{1,3}$ && $c =~ ^[0-9a-fA-F]{1,16}$ && $d =~ ^[0-9a-fA-F]{1,16}$ ]]; then
+        sq=$c; gen=$d
+      else
+        bad=1
+      fi
+    done <<< "$OUT"
+    if [ -n "$bad" ]; then
+      printf 'slot %s %s unread\n' "$i" "$u"
+    elif [ -n "$sq" ]; then
+      printf 'slot %s %s %s %s\n' "$i" "$u" "$sq" "$gen"
+    else
+      printf 'slot %s %s empty\n' "$i" "$u"
+    fi
+  done
+done
+_end ok 0
+'''
+
+# iSCSI and multipath on a node that joins a domain, within narrow lines: node records of the
+# domain's targets on the default interface only (never a discovery, never an interface
+# record), multipath -a for the domain's WWIDs, an FC rescan. CHAP secrets are never read
+# or copied and multipath.conf is never written. read tells what is there and changes nothing
+_SAN_SETUP = r'''_key() {
+  case $1 in
+    ACTION) echo '^(read|apply)$' ;;
+    TARGETS) echo 'list:0:16:^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$' ;;
+    RT) echo 'list:0:16:^[^#,]{1,300}#[0-9]{1,3}$' ;;
+    WWIDS) echo "list:1:128:$RX_WWID" ;;
+    PATHS) echo 'list:1:128:^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}#[1-8]$' ;;
+    PVE_MP|FC) echo '^[01]$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION WWIDS PATHS PVE_MP FC
+targets=(); rts=()
+declare -A RTO_OF=() WANT=()
+if [ -n "${DOC[TARGETS]+x}" ]; then IFS=, read -r -a targets <<< "${DOC[TARGETS]}"; fi
+if [ -n "${DOC[RT]+x}" ]; then IFS=, read -r -a rts <<< "${DOC[RT]}"; fi
+IFS=, read -r -a wwids <<< "${DOC[WWIDS]}"
+IFS=, read -r -a ps <<< "${DOC[PATHS]}"
+for e in "${rts[@]}"; do RTO_OF[${e%#*}]=${e##*#}; done
+for e in "${ps[@]}"; do WANT[${e%#*}]=${e##*#}; done
+for w in "${wwids[@]}"; do [ -n "${WANT[$w]+x}" ] || _refuse "PATHS names no path count for $w"; done
+R=
+_read1() {
+  R=
+  IFS= read -r R 2>/dev/null < "$1" || [ -n "$R" ] || return 1
+  R=${R//[![:graph:]]/?}
+}
+SESS=
+SESS_OK=0
+_sessions() {
+  SESS=; SESS_OK=0
+  _bounded 15 iscsiadm -m session
+  # 21: no session at all
+  if [ "$RC" = 0 ] || [ "$RC" = 21 ]; then SESS_OK=1; fi
+  if [ "$RC" = 0 ]; then SESS=$OUT; fi
+  return 0
+}
+_sessions_of() {
+  local line n=0
+  local -a cols
+  if [ "$SESS_OK" != 1 ]; then printf -- '-'; return 0; fi
+  while IFS= read -r line; do
+    read -r -a cols <<< "$line"
+    [ "${#cols[@]}" -ge 4 ] || continue
+    if [ "${cols[3]}" = "$1" ] && [ "${cols[2]%,*}" = "$2" ]; then n=$((n + 1)); fi
+  done <<< "$SESS"
+  printf '%s' "$n"
+}
+# three keys of the default interface's record and nothing else: the CHAP user and secret
+# stay where they are
+REC=; AUTH=; START=; RTO=
+_record() {
+  local k eq v
+  REC=absent; AUTH=unknown; START=-; RTO=-
+  _bounded 15 iscsiadm -m node -T "$1" -p "$2" -I default -o show
+  if [ "$RC" != 0 ]; then return 0; fi
+  REC=present
+  while read -r k eq v; do
+    [ "$eq" = = ] || continue
+    case $k in
+      node.session.auth.authmethod)
+        case $v in None|none) AUTH=none ;; CHAP|chap) AUTH=chap ;; *) AUTH=unknown ;; esac ;;
+      node.startup)
+        if [[ $v =~ ^[a-z]{1,16}$ ]]; then START=$v; fi ;;
+      node.session.timeo.replacement_timeout)
+        if [[ $v =~ ^[0-9]{1,6}$ ]]; then RTO=$v; fi ;;
+    esac
+  done <<< "$OUT"
+  return 0
+}
+WW=$ROOT/etc/multipath/wwids
+_listed() { [[ -f $WW && ! -L $WW ]] && grep -qxF "/$1/" "$WW"; }
+ACT=0; TOT=0
+_paths() {
+  local sl st
+  ACT=0; TOT=0
+  _dm_of "$1" || return 1
+  for sl in "$ROOT/sys/block/$DM/slaves"/*; do
+    [ -e "$sl" ] || continue
+    TOT=$((TOT + 1))
+    st=; IFS= read -r st 2>/dev/null < "$ROOT/sys/block/${sl##*/}/device/state" || true
+    if [ "$st" = running ]; then ACT=$((ACT + 1)); fi
+  done
+  return 0
+}
+_map() {
+  if _paths "$1"; then
+    printf 'map %s %s %s %s %s\n' "$1" "$DM" "$ACT" "$TOT" "$(_bytes_of "$DM")"
+  else
+    printf 'map %s - 0 0 0\n' "$1"
+  fi
+}
+_fc_hosts() {
+  local h n
+  for h in "$ROOT"/sys/class/fc_host/host*/; do
+    [ -d "$h" ] || continue
+    n=${h%/}; n=${n##*/}
+    if [[ $n =~ ^host[0-9]{1,5}$ ]]; then printf '%s\n' "$n"; fi
+  done
+  return 0
+}
+if [ "${DOC[ACTION]}" = read ]; then
+  init=-
+  f=$ROOT/etc/iscsi/initiatorname.iscsi
+  if [[ -f $f && ! -L $f ]]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in
+        InitiatorName=*)
+          v=${line#InitiatorName=}
+          if [[ $v =~ ^iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?$ ]]; then init=$v; fi ;;
+      esac
+    done < "$f"
+  fi
+  printf 'initiator %s\n' "$init"
+  while IFS= read -r h; do
+    if _read1 "$ROOT/sys/class/fc_host/$h/port_name" && [[ $R =~ ^0x[0-9a-fA-F]{16}$ ]]; then
+      printf 'fcport %s %s\n' "$h" "$R"
+    fi
+  done < <(_fc_hosts)
+  _sessions
+  for t in "${targets[@]}"; do
+    _record "${t%@*}" "${t##*@}"
+    printf 'record %s %s auth %s startup %s rt %s\n' "$t" "$REC" "$AUTH" "$START" "$RTO"
+    printf 'session %s %s\n' "$t" "$(_sessions_of "${t%@*}" "${t##*@}")"
+  done
+  for w in "${wwids[@]}"; do
+    if _listed "$w"; then printf 'wwid %s listed\n' "$w"; else printf 'wwid %s absent\n' "$w"; fi
+    _map "$w"
+  done
+  M=$ROOT/etc/multipath.conf
+  if [[ -f $M && ! -L $M ]]; then s=$(sha256sum < "$M"); printf 'mpconf %s\n' "${s%% *}"; else printf 'mpconf absent\n'; fi
+  for f in "$ROOT"/etc/multipath/conf.d/*.conf; do
+    [[ -f $f && ! -L $f ]] || continue
+    n=${f##*/}
+    [[ $n =~ ^[A-Za-z0-9._-]{1,64}$ ]] || continue
+    s=$(sha256sum < "$f")
+    printf 'mpconfd %s %s\n' "$n" "${s%% *}"
+  done
+  _end ok 0
+fi
+for t in "${targets[@]}"; do [ -n "${RTO_OF[$t]+x}" ] || _refuse "RT names no replacement timeout for $t"; done
+added=()
+for t in "${targets[@]}"; do
+  iqn=${t%@*}; portal=${t##*@}
+  _record "$iqn" "$portal"
+  [ "$REC" = absent ] || continue
+  _bounded 30 iscsiadm -m node -o new -T "$iqn" -p "$portal" -I default
+  [ "$RC" = 0 ] || _fail "the iSCSI record of $t could not be made (exit $RC)"
+  for kv in node.startup=manual "node.session.timeo.replacement_timeout=${RTO_OF[$t]}"; do
+    _bounded 30 iscsiadm -m node -T "$iqn" -p "$portal" -I default -o update -n "${kv%%=*}" -v "${kv#*=}"
+    [ "$RC" = 0 ] || _fail "${kv%%=*} of the iSCSI record of $t could not be set (exit $RC)"
+  done
+  # read back as open-iscsi keeps it: a record stored for another interface or portal group
+  # would leave the node without it at the next boot
+  _record "$iqn" "$portal"
+  if [ "$REC" != present ] || [ "$START" != manual ] || [ "$RTO" != "${RTO_OF[$t]}" ]; then
+    _fail "the iSCSI record of $t does not read back as it was written"
+  fi
+  printf 'added record %s\n' "$t"
+  added+=("record $t")
+done
+_sessions
+for t in "${targets[@]}"; do
+  iqn=${t%@*}; portal=${t##*@}
+  n=$(_sessions_of "$iqn" "$portal")
+  if [ "$n" != - ] && [ "$n" -gt 0 ]; then printf 'login %s ok\n' "$t"; continue; fi
+  _bounded 30 iscsiadm -m node -T "$iqn" -p "$portal" -I default --login
+  if [ "$RC" = 0 ]; then
+    printf 'login %s ok\n' "$t"
+  else
+    printf '%s' "$OUT" | _log
+    printf 'login %s failed %s\n' "$t" "$RC"
+  fi
+done
+if [ "${DOC[PVE_MP]}" = 0 ]; then
+  for w in "${wwids[@]}"; do
+    if _listed "$w"; then continue; fi
+    _bounded 30 multipath -a "$w"
+    [ "$RC" = 0 ] || _fail "multipath -a $w ended with exit $RC"
+    printf 'added wwid %s\n' "$w"
+    added+=("wwid $w")
+  done
+fi
+if [ "${DOC[FC]}" = 1 ]; then
+  while IFS= read -r h; do
+    s=$ROOT/sys/class/scsi_host/$h/scan
+    if [ -w "$s" ]; then
+      printf '%s\n' '- - -' > "$s" || true
+      printf 'rescan %s\n' "$h"
+    fi
+  done < <(_fc_hosts)
+fi
+for w in "${wwids[@]}"; do
+  if ! _dm_of "$w"; then _bounded 30 multipath "$w"; fi
+done
+stop=$((SECONDS + 120))
+while :; do
+  short=0
+  for w in "${wwids[@]}"; do
+    if ! _paths "$w" || [ "$ACT" -lt "${WANT[$w]}" ]; then short=1; fi
+  done
+  [ "$short" = 1 ] || break
+  [ "$SECONDS" -lt "$stop" ] || break
+  sleep 3
+done
+if [ "${#added[@]}" -gt 0 ]; then
+  NOTE=$ROOT/var/lib/pegaprox/ocfs2-san-added
+  mkdir -p -- "${NOTE%/*}"
+  tmp=$(mktemp "${NOTE%/*}/.ocfs2-san-XXXXXX") || _fail "no temporary file next to ${NOTE#"$ROOT"}"
+  if ! { if [ -f "$NOTE" ]; then cat -- "$NOTE"; fi; printf '%s\n' "${added[@]}"; } > "$tmp" || ! mv -f -T -- "$tmp" "$NOTE"; then
+    rm -f -- "$tmp"
+    _fail "${NOTE#"$ROOT"} could not be written"
+  fi
+fi
+for w in "${wwids[@]}"; do _map "$w"; done
+[ "$short" = 0 ] || _fail "not every LUN of the domain has its paths on this node"
+_end ok 0
+'''
+
+# TCP 7777 of every member from a node that is about to join: before any member changes, a
+# firewall that drops o2net shows here. pve-firewall applies a new rule within 10 s
+_REACH = r'''_key() {
+  case $1 in
+    ADDRS) echo 'list:1:254:^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ;;
+    WAIT) echo '^[0-9]{1,3}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ADDRS WAIT
+IFS=, read -r -a addrs <<< "${DOC[ADDRS]}"
+declare -A got=() why=()
+stop=$((SECONDS + DOC[WAIT]))
+while :; do
+  left=0
+  for ip in "${addrs[@]}"; do
+    [ "${got[$ip]:-}" != ok ] || continue
+    rc=0
+    # shellcheck disable=SC2016 # $1 is the inner shell's: the address goes in as an argument
+    why[$ip]=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/7777"' _ "$ip" 2>&1 | head -n 1) || rc=$?
+    case $rc in
+      0) got[$ip]=ok ;;
+      124) got[$ip]=timeout ;;
+      *) got[$ip]=refused ;;
+    esac
+    [ "${got[$ip]}" = ok ] || left=$((left + 1))
+  done
+  [ "$left" -gt 0 ] || break
+  [ "$SECONDS" -lt "$stop" ] || break
+  sleep 2
+done
+bad=0
+for ip in "${addrs[@]}"; do
+  if [ "${got[$ip]}" != ok ] && [ -n "${why[$ip]}" ]; then printf 'log %s\n' "$(_safe "$ip: ${why[$ip]}")"; fi
+  printf 'reach %s %s\n' "$ip" "${got[$ip]}"
+  [ "${got[$ip]}" = ok ] || bad=1
+done
+[ "$bad" = 0 ] || _fail "TCP 7777 of a node of the domain cannot be reached from here"
+_end ok 0
+'''
+
+_GROW = r'''_key() {
+  case $1 in
+    ACTION) echo '^(measure|rescan|resize|tunefs)$' ;;
+    WWID) echo "$RX_WWID" ;;
+    STOREID) echo "$RX_STOREID" ;;
+    UUID) echo '^[0-9A-F]{32}$' ;;
+    BLOCKS) echo '^[1-9][0-9]{0,13}$' ;;
+    SINCE) echo '^[0-9]{1,12}$' ;;
+    TIMEOUT) echo '^[1-9][0-9]{0,4}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION WWID STOREID UUID
+A=${DOC[ACTION]}
+WWID=${DOC[WWID]}
+ID=${DOC[STOREID]}
+case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
+if [ "$A" = tunefs ]; then _need BLOCKS TIMEOUT; fi
+MP=/mnt/pve/$ID
+DEV=$BYID$WWID
+_dm_of "$WWID" || _fail "$WWID has no multipath map on this node"
+DMDEV=; IFS= read -r DMDEV 2>/dev/null < "$ROOT/sys/block/$DM/dev" || true
+# the map's name as multipathd keeps it: with friendly names it is no WWID, so it is looked
+# up by the WWID and held against the dm node, never taken for granted
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_maps() { multipathd show maps raw format '%n %w'; }
+# shellcheck disable=SC2317,SC2329
+_paths() { multipathd show paths raw format '%m %d %t %T'; }
+_bounded 20 _maps
+if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then _fail "multipathd did not list its maps (exit $RC)"; fi
+NAME=
+while read -r n w _; do
+  [ "${w:-}" = "$WWID" ] || continue
+  [ -z "$NAME" ] || _fail "multipathd lists $WWID twice"
+  NAME=$n
+done <<< "$OUT"
+[[ $NAME =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]] || _fail "multipathd names no map for $WWID"
+dmname=; IFS= read -r dmname 2>/dev/null < "$ROOT/sys/block/$DM/dm/name" || true
+[ "$dmname" = "$NAME" ] || _fail "the map $NAME of $WWID is not $DM"
+declare -a PDEV=() PST=() PCK=()
+_list_paths() {
+  local m d t c
+  PDEV=(); PST=(); PCK=()
+  _bounded 20 _paths
+  if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then _fail "multipathd did not list its paths (exit $RC)"; fi
+  while read -r m d t c _; do
+    [ "${m:-}" = "$NAME" ] || continue
+    [[ $d =~ ^[A-Za-z0-9._-]{1,32}$ ]] || _fail "multipathd lists a path of $NAME that is no device name"
+    PDEV+=("$d"); PST+=("${t:-?}"); PCK+=("${c:-?}")
+  done <<< "$OUT"
+  [ "${#PDEV[@]}" -gt 0 ] || _fail "multipathd lists no path of $NAME"
+}
+_word() {
+  if [[ $1 =~ ^[a-z][a-z/_-]{0,19}$ ]]; then printf '%s' "$1"; else printf 'other'; fi
+}
+# every path active and its checker ready, at least two of them
+_paths_sound() {
+  local i
+  [ "${#PDEV[@]}" -ge 2 ] || return 1
+  for i in "${!PDEV[@]}"; do
+    if [ "${PST[$i]}" != active ] || [ "${PCK[$i]}" != ready ]; then return 1; fi
+  done
+}
+MOUNT=none
+MAJMIN=-
+_mount_state() {
+  local line t o
+  MOUNT=none; MAJMIN=-
+  line=$(findmnt -rn -o FSTYPE,MAJ:MIN,OPTIONS --mountpoint "$MP" 2>/dev/null || true)
+  read -r t MAJMIN o <<< "$line"
+  if [ "${t:-}" != ocfs2 ]; then MOUNT=none; MAJMIN=-; return 0; fi
+  case ,${o:-}, in *,ro,*) MOUNT=ro ;; *) MOUNT=rw ;; esac
+  [[ ${MAJMIN:-} =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || MAJMIN=-
+}
+FSUUID=-
+RECOVERY=unknown
+# the volume behind this map in debugfs: its UUID and the nodes it recovers
+_fs_state() {
+  local f id u rec want
+  FSUUID=-; RECOVERY=unknown
+  want=${DMDEV/:/,}
+  for f in "$ROOT"/sys/kernel/debug/ocfs2/*/fs_state; do
+    [ -f "$f" ] || continue
+    _bounded 5 cat -- "$f"
+    [ "$RC" = 0 ] || continue
+    id=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Device => Id: \([0-9]\{1,5\},[0-9]\{1,8\}\)[[:space:]].*/\1/p' | head -n 1)
+    if [ -z "$want" ] || [ "$id" != "$want" ]; then continue; fi
+    u=$(printf '%s' "$OUT" | sed -n 's/^.*Uuid: \([0-9A-F]\{32\}\)[[:space:]].*$/\1/p' | head -n 1)
+    rec=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Recovery => Pid: -\{0,1\}[0-9]\{1,10\}[[:space:]]*Nodes: \(.*\)$/\1/p' | head -n 1)
+    [ -n "$u" ] && FSUUID=$u
+    rec=${rec//,/ }
+    if [ "$rec" = None ] || [ -z "$rec" ]; then
+      RECOVERY=none
+    elif [[ $rec =~ ^[0-9]{1,3}( [0-9]{1,3}){0,63}$ ]]; then
+      RECOVERY=$rec
+    fi
+    return 0
+  done
+}
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_df() { df -B1 --output=size,used -- "$MP"; }
+# shellcheck disable=SC2317,SC2329
+_dmesg() { dmesg --time-format iso; }
+_facts() {
+  local i size used t line n=0 since=${DOC[SINCE]:-0} at rx
+  printf 'clock %s\n' "$(date +%s)"
+  printf 'map %s %s %s\n' "$NAME" "$DM" "$(_bytes_of "$DM")"
+  for i in "${!PDEV[@]}"; do
+    printf 'path %s %s %s %s\n' "${PDEV[$i]}" "$(_word "${PST[$i]}")" "$(_word "${PCK[$i]}")" "$(_bytes_of "${PDEV[$i]}")"
+  done
+  _mount_state
+  printf 'mount %s %s\n' "$MOUNT" "$MAJMIN"
+  _fs_state
+  printf 'fs %s\n' "$FSUUID"
+  printf 'recovery %s\n' "$RECOVERY"
+  if [ "$MOUNT" = none ]; then
+    printf 'df unknown\n'
+  else
+    _bounded 8 _df
+    read -r size used <<< "$(printf '%s' "$OUT" | sed -n '2p')"
+    if [ "$RC" = 0 ] && [[ ${size:-} =~ ^[0-9]{1,19}$ ]] && [[ ${used:-} =~ ^[0-9]{1,19}$ ]]; then
+      printf 'df %s %s\n' "$size" "$used"
+    else
+      printf 'df unknown\n'
+    fi
+  fi
+  t=0
+  pgrep -x tunefs.ocfs2 >/dev/null 2>&1 || t=$?
+  case $t in 0) printf 'tunefsproc running\n' ;; 1) printf 'tunefsproc none\n' ;; *) printf 'tunefsproc unknown\n' ;; esac
+  _bounded 10 _dmesg
+  if [ "$RC" != 0 ]; then
+    printf 'kmsg unknown\n'
+  else
+    rx="beyond end of device|ocfs2.*ERROR|OCFS2.*ERROR|I/O error, dev ${DM}[^0-9]"
+    local -a hits=()
+    while IFS= read -r line; do
+      [[ $line =~ $rx ]] || continue
+      at=$(date -d "${line%% *}" +%s 2>/dev/null || echo 0)
+      if ! [[ $at =~ ^[0-9]{1,12}$ ]] || [ "$at" -lt "$since" ]; then continue; fi
+      n=$((n + 1))
+      [ "${#hits[@]}" -ge 5 ] || hits+=("$line")
+    done <<< "$OUT"
+    printf 'kmsg %s\n' "$n"
+    for line in "${hits[@]}"; do printf 'kmsgline %s\n' "$(_safe "$line")"; done
+  fi
+  printf 'kernel %s\n' "$(_safe "$(uname -r 2>/dev/null || echo -)")"
+}
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_rescan() { printf '1\n' > "$ROOT/sys/block/$1/device/rescan"; }
+_list_paths
+case $A in
+  rescan)
+    for d in "${PDEV[@]}"; do
+      [[ $d =~ ^sd[a-z]{1,4}$ ]] || _refuse "the path $d of $NAME is no SCSI disk; PegaProx rescans SCSI paths only"
+    done
+    for d in "${PDEV[@]}"; do
+      _bounded 30 _rescan "$d"
+      [ "$RC" = 0 ] || _fail "the rescan of $d did not end within 30 s (exit $RC)"
+      printf 'rescanned %s %s\n' "$d" "$(_bytes_of "$d")"
+    done
+    _list_paths ;;
+  resize)
+    _paths_sound || _refuse "not every path of $NAME is active and ready, or it has fewer than two"
+    want=
+    for d in "${PDEV[@]}"; do
+      b=$(_bytes_of "$d")
+      [ -n "$want" ] || want=$b
+      [ "$b" = "$want" ] || _refuse "the paths of $NAME do not agree on the size of the LUN"
+    done
+    [ "$want" -gt "$(_bytes_of "$DM")" ] || _refuse "the paths of $NAME are not larger than its map"
+    _bounded 60 multipathd resize map "$NAME"
+    if [ "$RC" != 0 ] || ! printf '%s' "$OUT" | grep -qx ok; then
+      printf '%s' "$OUT" | _log
+      _fail "multipathd resize map $NAME did not answer ok (exit $RC)"
+    fi
+    printf 'resized %s\n' "$(_bytes_of "$DM")"
+    _list_paths ;;
+  tunefs)
+    # everything once more right before: what the plan and the job saw may have changed
+    _paths_sound || _refuse "not every path of $NAME is active and ready, or it has fewer than two"
+    B=${DOC[BLOCKS]}
+    [ "$(_bytes_of "$DM")" -ge $((B * 4096)) ] || _refuse "the map of $NAME is smaller than the size asked for"
+    _mount_state
+    [ "$MOUNT" = rw ] || _refuse "$MP is not mounted read-write here"
+    [ "$MAJMIN" = "$DMDEV" ] || _refuse "$MP is not mounted from $NAME"
+    _fs_state
+    [ "$FSUUID" = "${DOC[UUID]}" ] || _refuse "the filesystem on $NAME is not the one of $ID"
+    if pgrep -x tunefs.ocfs2 >/dev/null 2>&1; then _refuse "tunefs.ocfs2 runs on this node already"; fi
+    # shellcheck disable=SC2317,SC2329 # through _bounded
+    _tune() { tunefs.ocfs2 -S "$DEV" "${DOC[BLOCKS]}" 2>&1; }
+    printf 'tunefs start\n'
+    _bounded "${DOC[TIMEOUT]}" _tune
+    if [ "$RC" = 124 ]; then
+      printf 'tunefs timeout\n'
+      _fail "tunefs.ocfs2 did not end within ${DOC[TIMEOUT]} s; it may still run, the filesystem grows group by group"
+    fi
+    TRC=$RC
+    printf 'tunefs rc %s\n' "$TRC"
+    printf '%s' "$OUT" | _log
+    _bounded 30 debugfs.ocfs2 -R 'stat //global_bitmap' "$DEV"
+    cl=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Bitmap Total: \([0-9]\{1,12\}\)[[:space:]].*/\1/p' | head -n 1)
+    if [ -n "$cl" ]; then printf 'clusters %s\n' "$cl"; fi
+    [ "$TRC" = 0 ] || _fail "tunefs.ocfs2 ended with exit $TRC"
+    [ -n "$cl" ] || _fail "tunefs.ocfs2 ended, but debugfs.ocfs2 did not tell the size it left" ;;
+esac
+_facts
+_end ok 0
+'''
+
+# the fast clone: images of a stopped VM reflinked into the directory of a VM PegaProx made
+# empty a moment ago, under Proxmox VE's own config lock of the source. A refusal starts
+# with its code; what this run made goes again on any way out but the last line
+_CLONE = r'''_key() {
+  case $1 in
+    VMID|NEWID) echo '^[1-9][0-9]{0,8}$' ;;
+    STOREID) echo "$RX_STOREID" ;;
+    UUID) echo '^[0-9A-F]{32}$' ;;
+    CONF_SHA1|NEW_SHA1) echo '^[0-9a-f]{40}$' ;;
+    NEW_NODE) echo '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ;;
+    FILES) echo 'list:1:16:^(vm|base)-[0-9]{1,9}-disk-[0-9]{1,3}\.(qcow2|raw)/vm-[0-9]{1,9}-disk-[0-9]{1,3}\.(qcow2|raw)$' ;;
+    TAG) echo '^[0-9a-f]{16}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need VMID NEWID STOREID UUID CONF_SHA1 NEW_NODE NEW_SHA1 FILES TAG
+VMID=${DOC[VMID]}; NEWID=${DOC[NEWID]}; ID=${DOC[STOREID]}; TAG=${DOC[TAG]}
+case $ID in domain|bundle) _refuse "bad_name $ID is no datastore id" ;; esac
+[ "$VMID" != "$NEWID" ] || _refuse "bad_name the clone needs an id of its own"
+IFS=, read -r -a PAIRS <<< "${DOC[FILES]}"
+declare -A SEEN=()
+for pr in "${PAIRS[@]}"; do
+  s=${pr%%/*}; d=${pr#*/}
+  v=${s#*-}; v=${v%%-disk-*}
+  n=${d#vm-}; n=${n%%-disk-*}
+  [ "$v" = "$VMID" ] || _refuse "bad_name $s is no image of VM $VMID"
+  [ "$n" = "$NEWID" ] || _refuse "bad_name $d is no image of VM $NEWID"
+  [ "${s##*.}" = "${d##*.}" ] || _refuse "bad_name $s and $d are not of one format"
+  [ -z "${SEEN[$d]+x}" ] || _refuse "bad_name $d is named twice"
+  SEEN[$d]=1
+done
+MP=/mnt/pve/$ID
+_mounted "$MP" || _refuse "not_mounted $MP is no OCFS2 mount on this node"
+OPTS=$(findmnt -rn -o OPTIONS --mountpoint "$MP" 2>/dev/null) || OPTS=
+case ,$OPTS, in *,ro,*) _refuse "read_only $MP is mounted read-only on this node" ;; esac
+# the refcount tree a reflink needs: incompat bit 0x1000 of the mounted filesystem
+_bounded 10 head -c 16384 "$ROOT/sys/kernel/debug/ocfs2/${DOC[UUID]}/fs_state"
+INC=$(printf '%s' "$OUT" | sed -n 's/^ *Features => .*Incompat: \(0x[0-9A-Fa-f]\{1,8\}\).*/\1/p' | head -n 1)
+[[ $RC = 0 && -n $INC ]] || _refuse "features_unknown the features of $ID cannot be read on this node"
+(( 16#${INC#0x} & 0x1000 )) || _refuse "no_refcount $ID was formatted without the refcount feature"
+CONF=$ROOT/etc/pve/local/qemu-server/$VMID.conf
+NEWCONF=$ROOT/etc/pve/nodes/${DOC[NEW_NODE]}/qemu-server/$NEWID.conf
+[[ -f $CONF && ! -L $CONF ]] || _refuse "not_on_this_node VM $VMID has no config on this node"
+[[ -f $NEWCONF && ! -L $NEWCONF ]] || _refuse "new_vm_changed VM $NEWID has no config on ${DOC[NEW_NODE]}"
+# what Proxmox VE's start, migrate and config writes of the source wait for as well
+LOCKD=$ROOT/var/lock/qemu-server
+[ -d "$LOCKD" ] || mkdir -m 0755 -- "$LOCKD" 2>/dev/null || true
+exec {LK}>>"$LOCKD/lock-$VMID.conf" || _refuse "vm_busy the config lock of VM $VMID cannot be opened"
+flock -w 60 "$LK" || _refuse "vm_busy VM $VMID stays locked by another task"
+SUM=$(sha1sum < "$CONF") || SUM=
+[ "${SUM%% *}" = "${DOC[CONF_SHA1]}" ] || _refuse "config_changed the config of VM $VMID changed since it was read"
+SUM=$(sha1sum < "$NEWCONF") || SUM=
+[ "${SUM%% *}" = "${DOC[NEW_SHA1]}" ] || _refuse "new_vm_changed VM $NEWID is no longer the empty VM PegaProx made"
+_bounded 30 qm status "$VMID"
+[[ $RC = 0 && ${OUT%%$'\n'*} = 'status: stopped' ]] || _refuse "vm_not_stopped VM $VMID is not stopped"
+SRC=$ROOT$MP/images/$VMID
+DST=$ROOT$MP/images/$NEWID
+[[ -d $SRC && ! -L $SRC ]] || _refuse "no_source_dir $MP/images/$VMID is no directory"
+MADE=()
+MADE_DIR=0
+# never prints: the end line may be out already
+# shellcheck disable=SC2317,SC2329 # through the trap
+_undo() {
+  local f
+  for f in "${MADE[@]}"; do rm -f -- "$f"; done
+  if [ "$MADE_DIR" = 1 ]; then rmdir -- "$DST" 2>/dev/null || true; fi
+}
+trap _undo EXIT
+if [ ! -e "$DST" ] && [ ! -L "$DST" ]; then
+  mkdir -m 0755 -- "$DST" || _fail "$MP/images/$NEWID could not be made"
+  MADE_DIR=1
+fi
+[[ -d $DST && ! -L $DST ]] || _refuse "dst_dir_bad $MP/images/$NEWID is no directory"
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_cp() { cp --reflink=always --preserve=mode -- "$1" "$2" 2>&1; }
+for pr in "${PAIRS[@]}"; do
+  s=${pr%%/*}; d=${pr#*/}
+  src=$SRC/$s; dst=$DST/$d; tmp=$DST/.pp-clone-$TAG-$d
+  [[ -f $src && ! -L $src ]] || _refuse "src_missing $s is no regular file of VM $VMID"
+  [[ ! -e $dst && ! -L $dst ]] || _refuse "exists $d is there already"
+  _bounded 20 qemu-img info -U --output=json -- "$src"
+  [ "$RC" = 0 ] || _refuse "image_unreadable qemu-img cannot read $s"
+  case $OUT in *'"backing-filename"'*) _refuse "backing_file $s has a backing file (a linked clone)" ;; esac
+  printf '%s' "$OUT" | grep -Eq "\"format\": *\"${s##*.}\"" || _refuse "format_differs $s is no ${s##*.} image"
+  MADE+=("$tmp")
+  _bounded 60 _cp "$src" "$tmp"
+  if [ "$RC" != 0 ]; then
+    case $OUT in *'Operation not supported'*|*'Invalid cross-device link'*) _refuse "reflink_unsupported cp cannot reflink $s here" ;; esac
+    _fail "cp --reflink of $s ended with exit $RC: $(_safe "${OUT%%$'\n'*}")"
+  fi
+  ln -- "$tmp" "$dst" || _fail "$d could not be linked into place"
+  MADE+=("$dst")
+  rm -f -- "$tmp"
+  INFO=$(stat -c '%s %i' -- "$dst") || _fail "$d cannot be read back"
+  printf 'cloned %s %s\n' "$d" "$INFO"
+done
+MADE=()
+MADE_DIR=0
+_end ok 0
+'''
+
+# Who waits for which cluster lock, and who holds it. Nothing here writes: debugfs.ocfs2 opens
+# the LUN read-only, and locking_filter, which would change what every admin sees, stays as it is
+_LOCKS = r'''_key() {
+  case $1 in
+    ACTION) echo '^(waiters|owners)$' ;;
+    STOREID) echo "$RX_STOREID" ;;
+    WWID) echo "$RX_WWID" ;;
+    UUID) echo '^[0-9A-F]{32}$' ;;
+    NAMES) echo 'list:1:8:^[A-Z][0-9A-Fa-f]{6,40}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION STOREID WWID UUID
+ID=${DOC[STOREID]}
+case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
+if [ "${DOC[ACTION]}" = owners ]; then
+  _need NAMES
+elif [ -n "${DOC[NAMES]+x}" ]; then
+  _refuse "NAMES goes with owners only"
+fi
+command -v debugfs.ocfs2 >/dev/null 2>&1 || _fail "debugfs.ocfs2 is not installed"
+_dm_of "${DOC[WWID]}" || _fail "${DOC[WWID]} is no multipath map on this node"
+DEV=/dev/$DM
+# the master of one lock as the DLM of this node knows it, and the queues it shows: every
+# queue on the master, the own lock elsewhere
+# shellcheck disable=SC2317,SC2329 # called by name below
+_queues() {
+  local n=$1 owner line k=0
+  _bounded 4 debugfs.ocfs2 -R "dlm_locks $n" "$DEV"
+  owner=$(printf '%s' "$OUT" | sed -n 's/.*Owner: *\([0-9]\{1,3\}\).*/\1/p' | head -n 1)
+  if [ "$RC" != 0 ] || [ -z "$owner" ]; then
+    printf 'unread %s\n' "$n"
+    return 0
+  fi
+  printf 'owner %s %s\n' "$n" "$owner"
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*(Granted|Converting|Blocked)[[:space:]]+([0-9]{1,3})[[:space:]]+(NL|CR|CW|PR|PW|EX|IV)([[:space:]]|$) ]]; then
+      k=$((k + 1))
+      [ "$k" -le 32 ] || break
+      printf 'queue %s %s %s %s\n' "$n" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+    fi
+  done <<< "$OUT"
+}
+if [ "${DOC[ACTION]}" = owners ]; then
+  IFS=, read -r -a WANT <<< "${DOC[NAMES]}"
+  for n in "${WANT[@]}"; do _queues "$n"; done
+  _end ok 0
+fi
+LS=$ROOT/sys/kernel/debug/ocfs2/${DOC[UUID]}/locking_state
+[ -r "$LS" ] || _fail "${DOC[UUID]} has no lock state on this node: it is not mounted here, or debugfs is not"
+# without CONFIG_OCFS2_FS_STATS every wait reads 0, which is no "nobody waits"
+fs=-
+k=$(uname -r 2>/dev/null || true)
+if [[ $k =~ ^[A-Za-z0-9.+_~-]{1,64}$ ]] && [ -r "$ROOT/boot/config-$k" ]; then
+  if grep -qs '^CONFIG_OCFS2_FS_STATS=y' "$ROOT/boot/config-$k"; then fs=1; else fs=0; fi
+fi
+printf 'stats %s\n' "$fs"
+now=${EPOCHREALTIME//[!0-9]/}
+NAMES=()
+ended=0
+while read -r -a f; do
+  case ${f[0]:-} in
+    count) printf 'count %s %s %s %s %s\n' "${f[1]:-}" "${f[2]:-}" "${f[3]:-}" "${f[4]:-}" "${f[5]:-}" ;;
+    wait)
+      [[ ${f[1]:-} =~ ^[A-Z][0-9A-Fa-f]{6,40}$ ]] || continue
+      printf 'waiter %s %s %s %s\n' "${f[1]}" "${f[2]:-}" "${f[3]:-}" "${f[4]:-}"
+      NAMES+=("${f[1]}") ;;
+    end) ended=1 ;;
+  esac
+done < <(head -c __READ1__ -- "$LS" | awk -v now="${now:-0}" -v lim=__READ__ -v top=__WAITERS__ -v tops=1 '__AWK__')
+[ "$ended" = 1 ] || _fail "the lock state could not be read to its end"
+for n in ${NAMES[@]+"${NAMES[@]}"}; do
+  # an inode lock: its type, 6 pad, then 16 hex digits of the block, which is the inode number
+  case ${n:0:1} in
+    M|W|O|D|T|F)
+      if [ "${#n}" -ge 23 ]; then
+        _bounded 4 debugfs.ocfs2 -R "findpath <$((16#${n:7:16}))>" "$DEV"
+        p=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*[0-9]\{1,20\}[[:space:]]\{1,\}\(\/.*\)$/\1/p' | head -n 1)
+        if [ "$RC" = 0 ] && [ -n "$p" ]; then printf 'path %s %s\n' "$n" "$(_safe "$p")"; else printf 'nopath %s\n' "$n"; fi
+      fi ;;
+  esac
+  _queues "$n"
+done
+_end ok 0
+'''.replace('__READ1__', str(LOCKS_EXPLAIN_MAX + 1)).replace('__READ__', str(LOCKS_EXPLAIN_MAX)) \
+    .replace('__WAITERS__', str(LOCK_WAITERS_EXPLAIN)).replace('__AWK__', P.LOCKSTATE_AWK)
+
+# The offline work on a datastore held offline on every node. free: nothing on this node uses
+# the volume (no mount at the mountpoint or of the map, no DLM domain of it, no fsck unit
+# running), and on the node that runs the check the slot map on the LUN says no node anywhere
+# has it mounted. start: the fsck unit of this very hold, on the node the hold names; it never
+# stops one. status: the unit's state, the result file and the tail of the log.
+_FSCK = r'''_key() {
+  case $1 in
+    ACTION) echo '^(free|start|status)$' ;;
+    STOREID) echo "$RX_STOREID" ;;
+    WWID) echo "$RX_WWID" ;;
+    UUID) echo '^[0-9A-F]{32}$' ;;
+    SLOTMAP) echo '^[01]$' ;;
+    OFFLINE_ID) echo '^[0-9a-f]{16}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION STOREID
+ID=${DOC[STOREID]}
+case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
+MP=/mnt/pve/$ID
+UNIT=pegaprox-ocfs2-fsck@$ID.service
+CONF=/etc/pegaprox/ocfs2/$ID.conf
+RESULT=/var/lib/pegaprox/ocfs2-fsck-$ID.result
+FLOG=/var/log/pegaprox/ocfs2-fsck-$ID.log
+# the active state of the fsck unit in one word; unknown when systemctl gives none
+_state() {
+  local s
+  _bounded 20 _sc is-active -- "$UNIT"
+  s=${OUT%%$'\n'*}
+  [[ $s =~ ^[a-z-]{1,20}$ ]] || s=unknown
+  printf '%s' "$s"
+}
+_runs() { case $1 in active|activating|deactivating|reloading|unknown) return 0 ;; esac; return 1; }
+case ${DOC[ACTION]} in
+  free)
+    _need WWID UUID SLOTMAP
+    WWID=${DOC[WWID]}
+    UUID=${DOC[UUID]}
+    t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null || true)
+    [ -z "$t" ] || _fail "$MP is mounted on this node ($(_safe "$t"))"
+    if _dm_of "$WWID"; then
+      dev=
+      IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$DM/dev" || [ -n "$dev" ] || _fail "the device numbers of $DM cannot be read"
+      while read -r _ _ mm _ at _; do
+        [ "$mm" != "$dev" ] || _fail "$WWID is mounted on this node at $(_safe "$at")"
+      done < "$ROOT/proc/self/mountinfo"
+    elif [ "${DOC[SLOTMAP]}" = 1 ]; then
+      _fail "the multipath map of $WWID is not there"
+    fi
+    # the DLM domain stays while anything of the volume is mounted, whatever the device
+    [ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || _fail "this node is still in the DLM domain of $ID"
+    s=$(_state)
+    ! _runs "$s" || _fail "$UNIT is $s"
+    if [ "${DOC[SLOTMAP]}" = 1 ]; then
+      _bounded 20 mounted.ocfs2 -f "$BYID$WWID"
+      row=$(printf '%s' "$OUT" | sed -n '2p')
+      hdr=$(printf '%s' "$OUT" | sed -n '1p')
+      col=${hdr%%Nodes*}
+      if [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
+        _fail "the slot map of $WWID could not be read (exit $RC)"
+      fi
+      nodes=${row:${#col}}
+      nodes=${nodes%"${nodes##*[![:space:]]}"}
+      [ "$nodes" = 'Not mounted' ] || _fail "$ID is mounted on $(_safe "$nodes")"
+    fi
+    printf 'free %s\n' "$ID"
+    _end ok 0 ;;
+  start)
+    _need OFFLINE_ID
+    OID=${DOC[OFFLINE_ID]}
+    HOST=$(hostname -s 2>/dev/null || true)
+    [[ $HOST =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || _refuse "the short host name of this node is not one Proxmox VE takes"
+    if [ ! -f "$ROOT$CONF" ] || [ -L "$ROOT$CONF" ]; then _refuse "$CONF is missing"; fi
+    ids=0; nodes=0; node=; n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      n=$((n + 1))
+      [ "$n" -le 200 ] || _refuse "$CONF is longer than PegaProx writes it"
+      case $line in
+        OFFLINE_ID=*) ids=$((ids + 1)); [ "${line#OFFLINE_ID=}" = "$OID" ] || _refuse "$CONF holds $ID offline under another hold" ;;
+        FSCK_NODE=*) nodes=$((nodes + 1)); node=${line#FSCK_NODE=} ;;
+      esac
+    done < "$ROOT$CONF"
+    if [ "$ids" != 1 ] || [ "$nodes" != 1 ]; then _refuse "$CONF does not hold $ID offline for a check"; fi
+    [ "$node" = "$HOST" ] || _refuse "the check of $ID is for $(_safe "$node"), this is $HOST"
+    s=$(_state)
+    ! _runs "$s" || _refuse "$UNIT is $s already"
+    _bounded 20 _sc reset-failed -- "$UNIT"
+    _bounded 30 _sc start --no-block -- "$UNIT"
+    if [ "$RC" != 0 ]; then
+      printf '%s' "$OUT" | _log
+      _fail "systemctl start of $UNIT ended with exit $RC"
+    fi
+    printf 'started %s\n' "$ID"
+    printf 'unit %s\n' "$(_state)"
+    _end ok 0 ;;
+  status)
+    printf 'unit %s\n' "$(_state)"
+    if [ -f "$ROOT$RESULT" ] && [ ! -L "$ROOT$RESULT" ]; then
+      n=0
+      while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [ "$n" -le 16 ] || _fail "$RESULT is longer than the fsck unit writes it"
+        [[ $line =~ ^[A-Z][A-Z0-9_]{0,31}=[[:print:]]{0,200}$ ]] || _fail "line $n of $RESULT is none the fsck unit writes"
+        printf 'result %s\n' "$line"
+      done < <(head -c 4096 -- "$ROOT$RESULT")
+    else
+      printf 'noresult\n'
+    fi
+    if [ -f "$ROOT$FLOG" ]; then tail -n 30 -- "$ROOT$FLOG" 2>/dev/null | _log; fi
+    _end ok 0 ;;
+esac
+'''
+
+# More node slots on a datastore that no node has mounted: tunefs.ocfs2 -N on the one node
+# the job picked, after the same proof the fsck unit asks for (map, superblock, no mount here,
+# no DLM domain, o2cb online, the slot map naming no node). It prints the count before and
+# the count read back; the check afterwards is the fsck unit's, in check mode.
+_SLOTS = r'''_key() {
+  case $1 in
+    ACTION) echo '^set$' ;;
+    STOREID) echo "$RX_STOREID" ;;
+    WWID) echo "$RX_WWID" ;;
+    UUID) echo '^[0-9A-F]{32}$' ;;
+    CLUSTER) echo "$RX_CLUSTER" ;;
+    SLOTS) echo '^[1-9][0-9]{0,2}$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION STOREID WWID UUID CLUSTER SLOTS
+ID=${DOC[STOREID]}
+WWID=${DOC[WWID]}
+UUID=${DOC[UUID]}
+CLUSTER=${DOC[CLUSTER]}
+SLOTS=${DOC[SLOTS]}
+case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
+if [ "$SLOTS" -lt 2 ] || [ "$SLOTS" -gt 255 ]; then _refuse "a datastore takes 2 to 255 node slots"; fi
+MP=/mnt/pve/$ID
+DEV=$BYID$WWID
+_dm_of "$WWID" || _refuse "the multipath map of $WWID is not there"
+dev=
+IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$DM/dev" || [ -n "$dev" ] || _refuse "the device numbers of $DM cannot be read"
+t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null || true)
+[ -z "$t" ] || _refuse "$MP is mounted on this node"
+while read -r _ _ mm _ at _; do
+  [ "$mm" != "$dev" ] || _refuse "$WWID is mounted on this node at $(_safe "$at")"
+done < "$ROOT/proc/self/mountinfo"
+[ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || _refuse "this node is still in the DLM domain of $ID"
+[ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER" ] || _refuse "o2cb runs no cluster $CLUSTER on this node"
+rc=0
+_sb "$DEV" || rc=$?
+[ "$rc" = 0 ] || _refuse "the superblock of $WWID cannot be read"
+read -r st cl fl uu _ <<< "$SB"
+[ "$st $cl $fl $uu" = "o2cb $CLUSTER G $UUID" ] || _refuse "$WWID does not carry $UUID of $CLUSTER with global heartbeat"
+_bounded 20 mounted.ocfs2 -f "$DEV"
+row=$(printf '%s' "$OUT" | sed -n '2p')
+hdr=$(printf '%s' "$OUT" | sed -n '1p')
+col=${hdr%%Nodes*}
+if [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
+  _refuse "the slot map of $WWID could not be read (exit $RC)"
+fi
+nodes=${row:${#col}}
+nodes=${nodes%"${nodes##*[![:space:]]}"}
+[ "$nodes" = 'Not mounted' ] || _refuse "$ID is mounted on $(_safe "$nodes")"
+N=
+_count() {
+  N=
+  _bounded 30 debugfs.ocfs2 -R stats "$DEV"
+  [ "$RC" = 0 ] || return 1
+  N=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Max Node Slots: \([0-9]\{1,3\}\)$/\1/p' | head -n 1)
+  [ -n "$N" ]
+}
+_count || _refuse "the node slots of $WWID cannot be read"
+printf 'before %s\n' "$N"
+if [ "$N" = "$SLOTS" ]; then
+  printf 'slots %s\n' "$N"
+  _end ok 0
+fi
+[ "$N" -lt "$SLOTS" ] || _refuse "$ID has $N node slots, more than $SLOTS"
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_tunefs() { tunefs.ocfs2 -N "$1" "$2" 2>&1; }
+printf 'tunefs start\n'
+_bounded 300 _tunefs "$SLOTS" "$DEV"
+trc=$RC
+printf 'tunefs rc %s\n' "$trc"
+printf '%s' "$OUT" | _log
+if _count; then printf 'slots %s\n' "$N"; else printf 'unknown slots\n'; fi
+[ "$trc" = 0 ] || _fail "tunefs.ocfs2 -N $SLOTS ended with exit $trc"
+[ "$N" = "$SLOTS" ] || _fail "$ID reads back with ${N:-an unknown number of} node slots after tunefs.ocfs2"
+_end ok 0
+'''
+
 _USES = {
     'mkfs': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
     'superblock': ('rx_wwid', 'dm', 'sb'),
@@ -1289,10 +2602,21 @@ _USES = {
     'probe': ('rx_storeid', 'mounted'),
     'verify': ('rx_cluster',),
     'apt': ('rx_pkg',),
+    'member': ('rx_cluster', 'dm', 'sb'),
+    'slotwatch': ('rx_cluster', 'dm'),
+    'san-setup': ('rx_wwid', 'dm'),
+    'reach': (),
+    'grow': ('rx_wwid', 'rx_storeid', 'dm'),
+    'clone': ('rx_storeid', 'mounted'),
+    'locks': ('rx_wwid', 'rx_storeid', 'dm'),
+    'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm'),
+    'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb'),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
-           'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT}
+           'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT, 'member': _MEMBER, 'slotwatch': _SLOTWATCH,
+           'san-setup': _SAN_SETUP, 'reach': _REACH, 'grow': _GROW, 'clone': _CLONE, 'locks': _LOCKS,
+           'fsck': _FSCK, 'slots': _SLOTS}
 
 
 def _compose(step):
@@ -1375,16 +2699,51 @@ def superblock(wwid):
     return _call('superblock', [('WWID', wwid)], 150, {'wwid': wwid})
 
 
-def regions(cluster, wwids):
-    """o2cb add-heartbeat for each of `wwids` (formatted heartbeat LUNs of `cluster`) in
-    this order, then o2cb heartbeat-mode global."""
+# LUNs or regions one region call takes: an online after each batch keeps a call well inside
+# a step's deadline
+REGION_CALL_MAX = 8
+
+
+def region_add(cluster, wwids, *, online, mode_global=False):
+    """o2cb add-heartbeat for each of `wwids` (LUNs formatted for `cluster` with a global
+    heartbeat) in this order; with online the running cluster takes them in at once, every
+    other region it runs stays, and each new one has to start. mode_global also sets the
+    heartbeat mode, for a cluster.conf that has no region yet (domain create)."""
     cluster = _checked(F.check_name, cluster)
     ws = [_checked(F.check_wwid, w) for w in wwids or ()]
-    if not 1 <= len(ws) <= S.REGIONS_MAX or len(set(ws)) != len(ws):
-        _err(f'1 to {S.REGIONS_MAX} heartbeat LUNs, each once')
-    # per LUN the superblock read (20 s) and add-heartbeat (60 s), then heartbeat-mode (60 s)
-    return _call('region', [('CLUSTER', cluster), ('WWIDS', ','.join(ws))], 90 + 80 * len(ws),
-                 {'cluster': cluster, 'wwids': ws})
+    if not 1 <= len(ws) <= REGION_CALL_MAX or len(set(ws)) != len(ws):
+        _err(f'1 to {REGION_CALL_MAX} region LUNs, each once')
+    n = len(ws)
+    # per LUN its superblock (20 s) and add-heartbeat (60 s); online: the device scan, the
+    # online itself and up to 20 s for the regions to start
+    timeout = 30 + 80 * n + (60 if mode_global else 0) + ((60 + 60 + 20 * n + 25) if online else 0)
+    if timeout > STEP_MAX:
+        _err('that region call would take longer than a step may')
+    pairs = [('CLUSTER', cluster), ('ACTION', 'add'), ('WWIDS', ','.join(ws)), ('ONLINE', 1 if online else 0)]
+    if mode_global:
+        pairs.append(('MODE_GLOBAL', 1))
+    return _call('region', pairs, timeout, {'cluster': cluster, 'action': 'add', 'wwids': ws, 'uuids': [],
+                                            'online': bool(online), 'mode_global': bool(mode_global)})
+
+
+def region_remove(cluster, uuids, *, online=True):
+    """o2cb remove-heartbeat of each region in `uuids`; with online the running cluster lets
+    them go. A region o2cb holds (pinned) refuses the call before anything changes, and one
+    the kernel keeps after the online goes back into cluster.conf by its UUID."""
+    cluster = _checked(F.check_name, cluster)
+    us = [_checked(F.check_region, u) for u in uuids or ()]
+    if not 1 <= len(us) <= REGION_CALL_MAX or len(set(us)) != len(us):
+        _err(f'1 to {REGION_CALL_MAX} regions, each once')
+    n = len(us)
+    # remove-heartbeat (60 s) per region; online: the device scan, the online, the wait, and
+    # add-heartbeat (60 s) for each region the kernel may have kept
+    timeout = 30 + 60 * n + ((60 + 60 + 20 * n + 25 + 60 * n) if online else 0)
+    if timeout > STEP_MAX:
+        _err('that region call would take longer than a step may')
+    return _call('region', [('CLUSTER', cluster), ('ACTION', 'remove'), ('UUIDS', ','.join(us)),
+                            ('ONLINE', 1 if online else 0)], timeout,
+                 {'cluster': cluster, 'action': 'remove', 'wwids': [], 'uuids': us, 'online': bool(online),
+                  'mode_global': False})
 
 
 def _action(a):
@@ -1476,6 +2835,317 @@ def apt(action, packages):
                  {'action': action, 'packages': pkgs}, limit=512 * 1024)
 
 
+MEMBER_MODES = ('register', 'online')
+MEMBER_TIMEOUT = 200
+REACH_PORT_WAIT = 5
+
+
+def _region_pairs(regions):
+    out = []
+    for r in regions or ():
+        if not isinstance(r, (tuple, list)) or len(r) != 2:
+            _err('a region is (wwid, uuid)')
+        out.append(f'{_checked(F.check_wwid, r[0])}@{_checked(F.check_region, r[1])}')
+    if not 1 <= len(out) <= S.REGIONS_MAX or len(set(out)) != len(out):
+        _err(f'1 to {S.REGIONS_MAX} regions, each once')
+    return out
+
+
+def _node_rows(nodes):
+    rows = []
+    for n in nodes or ():
+        if not isinstance(n, dict):
+            _err('a node is {node, number, ip}')
+        num = n.get('number')
+        if type(num) is not int or not 0 <= num <= S.NUMBER_MAX:
+            _err(f'an o2cb node number is 0 to {S.NUMBER_MAX}')
+        rows.append((num, _checked(F.check_node, n.get('node')), _checked(F.check_ipv4, n.get('ip'))))
+    if not rows or any(len({r[i] for r in rows}) != len(rows) for i in range(3)):
+        _err('a node set has nodes, each with a number, name and address of its own')
+    return sorted(rows)
+
+
+def member(cluster, *, mode, conf_sha, o2cb_sha, before_sha, after_sha, threshold, regions, nodes, gone=None):
+    """The node set `nodes` ([{'node', 'number', 'ip'}]) on a running member whose cluster.conf
+    already is the one of that set (conf_sha): register-cluster (mode 'register') or o2cb.init
+    online ('online'), done only while configfs hashes to before_sha, judged by after_sha
+    afterwards. regions [(wwid, uuid)] must all run there; gone, an o2cb number the member must
+    no longer see heartbeat or connected."""
+    cluster = _checked(F.check_name, cluster)
+    if mode not in MEMBER_MODES:
+        _err(f'mode is one of {", ".join(MEMBER_MODES)}')
+    shas = {k: _checked(F.check_sha256, v, k) for k, v in (('conf_sha', conf_sha), ('o2cb_sha', o2cb_sha),
+                                                          ('before_sha', before_sha), ('after_sha', after_sha))}
+    if shas['before_sha'] == shas['after_sha']:
+        _err('the node set before and after are the same')
+    threshold = _checked(F.check_threshold, threshold)
+    regs = _region_pairs(regions)
+    rows = _node_rows(nodes)
+    pairs = [('CLUSTER', cluster), ('MODE', mode), ('CONF_SHA256', shas['conf_sha']),
+             ('O2CB_SHA256', shas['o2cb_sha']), ('BEFORE_SHA256', shas['before_sha']),
+             ('AFTER_SHA256', shas['after_sha']), ('THRESHOLD', threshold), ('REGIONS', ','.join(regs)),
+             ('NODES', ','.join(f'{a}:{b}:{c}' for a, b, c in rows))]
+    if gone is not None:
+        if type(gone) is not int or not 0 <= gone <= S.NUMBER_MAX or gone in {r[0] for r in rows}:
+            _err('gone is an o2cb number outside the node set')
+        pairs.append(('GONE', gone))
+    return _call('member', pairs, MEMBER_TIMEOUT,
+                 {'cluster': cluster, 'mode': mode, 'regions': [r.split('@')[1] for r in regs],
+                  'after': shas['after_sha'], 'before': shas['before_sha'], 'gone': gone})
+
+
+def slotwatch(cluster, number, *, regions=(), samples=3, every=5, disk=False):
+    """Whether the o2cb number `number` heartbeats or is connected anywhere the node sees it,
+    `samples` looks `every` seconds apart; with disk, also its slot on each region LUN."""
+    cluster = _checked(F.check_name, cluster)
+    if type(number) is not int or not 0 <= number <= S.NUMBER_MAX:
+        _err(f'an o2cb node number is 0 to {S.NUMBER_MAX}')
+    if type(samples) is not int or not 2 <= samples <= 5 or type(every) is not int or not 2 <= every <= 10:
+        _err('2 to 5 looks, 2 to 10 seconds apart')
+    pairs = [('CLUSTER', cluster), ('NUMBER', number), ('SAMPLES', samples), ('EVERY', every),
+             ('DISK', 1 if disk else 0)]
+    regs = []
+    if disk:
+        regs = _region_pairs(regions)
+        pairs.append(('REGIONS', ','.join(regs)))
+    timeout = 30 + samples * every + (samples * len(regs) * 12 if disk else 0)
+    if timeout > STEP_MAX:
+        _err('that many looks at that many regions take longer than a step may')
+    return _call('slotwatch', pairs, timeout, {'cluster': cluster, 'number': number, 'samples': samples,
+                                                'regions': [r.split('@')[1] for r in regs], 'disk': bool(disk)})
+
+
+def san_setup(action, *, targets=(), rt=None, wwids=(), paths=None, pve_multipath=False, fc_rescan=False):
+    """iSCSI and multipath of a joining node: 'read' tells the initiator, the FC ports, the
+    records and sessions of `targets` (iqn@portal), whether each of `wwids` is on the
+    multipath list, its map and paths, and the multipath configuration's hashes; 'apply'
+    makes the missing records (default interface, startup manual, replacement timeout rt[t]),
+    logs them in, multipath -a for the WWIDs unless Proxmox VE manages multipath, an FC
+    rescan with fc_rescan, and waits until each map has paths[w] active paths."""
+    if action not in ('read', 'apply'):
+        _err("action is 'read' or 'apply'")
+    tgts = list(targets or ())
+    if len(tgts) > S.TARGETS_MAX or len(set(tgts)) != len(tgts) or not all(S.valid_target(t) for t in tgts):
+        _err(f'at most {S.TARGETS_MAX} iSCSI targets as iqn@portal, each once')
+    ws = [_checked(F.check_wwid, w) for w in wwids or ()]
+    if not 1 <= len(ws) <= 128 or len(set(ws)) != len(ws):
+        _err('1 to 128 WWIDs, each once')
+    paths = dict(paths or {})
+    if set(paths) != set(ws) or not all(type(paths[w]) is int and 1 <= paths[w] <= 8 for w in ws):
+        _err('a path count of 1 to 8 for each WWID')
+    pairs = [('ACTION', action)]
+    if tgts:
+        pairs.append(('TARGETS', ','.join(tgts)))
+    if action == 'apply' and tgts:
+        rt = dict(rt or {})
+        if set(rt) != set(tgts) or not all(type(rt[t]) is int and 0 <= rt[t] <= 999 for t in tgts):
+            _err('a replacement timeout of 0 to 999 s for each target')
+        # '#' and not '=': the document splits each line at its first '='
+        pairs.append(('RT', ','.join(f'{t}#{rt[t]}' for t in tgts)))
+    pairs += [('WWIDS', ','.join(ws)), ('PATHS', ','.join(f'{w}#{paths[w]}' for w in ws)),
+              ('PVE_MP', 1 if pve_multipath else 0), ('FC', 1 if fc_rescan else 0)]
+    if action == 'read':
+        timeout = 60 + 35 * len(tgts) + 5 * len(ws)
+    else:
+        timeout = 60 + 45 * len(tgts) + 40 * len(ws) + 150
+    return _call('san-setup', pairs, min(timeout, STEP_MAX),
+                 {'action': action, 'targets': tgts, 'wwids': ws, 'paths': paths})
+
+
+def reach(addrs, wait=45):
+    """A TCP connect to port 7777 of each of `addrs`, failures tried again for `wait` seconds."""
+    ips = [_checked(F.check_ipv4, a) for a in addrs or ()]
+    if not 1 <= len(ips) <= 254 or len(set(ips)) != len(ips):
+        _err('1 to 254 addresses, each once')
+    if type(wait) is not int or not 0 <= wait <= 999:
+        _err('wait is 0 to 999 seconds')
+    # the last pass may start right before the wait runs out and try every address once more
+    timeout = wait + REACH_PORT_WAIT * len(ips) + 32
+    if timeout > STEP_MAX:
+        _err('that many addresses take longer than a step may')
+    return _call('reach', [('ADDRS', ','.join(ips)), ('WAIT', wait)], timeout, {'addrs': ips})
+
+
+def users(storeid):
+    """Who holds the mount of a datastore, read only: 'inuse' with the processes fuser names,
+    'idle', or 'unmounted already'. Nothing is unmounted or killed."""
+    sid = _checked(F.check_storeid, storeid)
+    return _call('mount', [('ACTION', 'users'), ('STOREID', sid)], 60, {'action': 'users', 'storeid': sid})
+
+
+# the facts of a grow step cost one multipathd listing, debugfs, df and dmesg, each bounded
+GROW_FACTS = 90
+GROW_RESIZE = 60
+BLOCKS_MAX = 10 ** 14 - 1
+_UUID_RX = re.compile(r'[0-9A-F]{32}')
+
+
+def _grow(action, wwid, storeid, uuid, extra, timeout, values=None):
+    wwid, sid = _checked(F.check_wwid, wwid), _checked(F.check_storeid, storeid)
+    if not isinstance(uuid, str) or not _UUID_RX.fullmatch(uuid):
+        _err('a filesystem UUID is 32 hex digits in upper case')
+    pairs = [('ACTION', action), ('WWID', wwid), ('STOREID', sid), ('UUID', uuid)] + list(extra)
+    return _call('grow', pairs, min(timeout, STEP_MAX),
+                 dict(values or {}, action=action, wwid=wwid, storeid=sid, uuid=uuid))
+
+
+def grow_measure(wwid, storeid, uuid, since=None):
+    """What a node sees of a datastore's LUN, read only: the map by its WWID (whatever
+    multipathd calls it), every path with its state and size, the mount, the volume in
+    debugfs and a recovery, df, a running tunefs.ocfs2, the kernel lines since `since` (the
+    node's clock) that a grow must not leave behind, the running kernel."""
+    extra = []
+    if since is not None:
+        if type(since) is not int or not 0 <= since < 10 ** 12:
+            _err('since is a time of the node, in seconds')
+        extra.append(('SINCE', since))
+    return _grow('measure', wwid, storeid, uuid, extra, GROW_FACTS)
+
+
+def grow_rescan(wwid, storeid, uuid, paths):
+    """Each SCSI path of the map reads its size again (sysfs rescan, 30 s each), then the
+    facts. Refused for a map with a path that is no sd device."""
+    if type(paths) is not int or not 1 <= paths <= 64:
+        _err('a map has 1 to 64 paths')
+    return _grow('rescan', wwid, storeid, uuid, (), 30 + 35 * paths + GROW_FACTS)
+
+
+def grow_resize(wwid, storeid, uuid):
+    """multipathd resize map, refused unless every path is active and ready, there are two
+    or more, they agree on the size and it is larger than the map."""
+    return _grow('resize', wwid, storeid, uuid, (), GROW_RESIZE + 30 + GROW_FACTS)
+
+
+def grow_tunefs(wwid, storeid, uuid, blocks, timeout):
+    """tunefs.ocfs2 -S to exactly `blocks` (of 4 KiB), with the checks of the map, its paths,
+    the mount and the volume once more in the same script right before."""
+    if type(blocks) is not int or not 1 <= blocks <= BLOCKS_MAX:
+        _err('blocks is a whole number of 4 KiB blocks')
+    if type(timeout) is not int or not 1 <= timeout <= STEP_MAX - GROW_FACTS - 60:
+        _err('the deadline of tunefs.ocfs2 does not fit into one step')
+    return _grow('tunefs', wwid, storeid, uuid, [('BLOCKS', blocks), ('TIMEOUT', timeout)],
+                 timeout + 60 + GROW_FACTS, {'blocks': blocks, 'timeout': timeout})
+
+
+CLONE_FILE_RE = re.compile(r'(vm|base)-([0-9]{1,9})-disk-([0-9]{1,3})\.(qcow2|raw)')
+CLONE_NEW_RE = re.compile(r'vm-([0-9]{1,9})-disk-([0-9]{1,3})\.(qcow2|raw)')
+CLONE_PAIRS_MAX = 16
+_SHA1 = re.compile(r'[0-9a-f]{40}')
+
+
+def clone_copy(vmid, newid, storeid, uuid, conf_sha1, new_node, new_sha1, pairs, tag):
+    """Reflink the images `pairs` [(source file, new file)] of the stopped VM `vmid` on
+    `storeid` into images/<newid>/, on the node that holds the VM's config, under the VM's
+    config lock and only while its config still has the sha1 `conf_sha1` and the empty VM
+    `newid` on `new_node` still has `new_sha1`. uuid: the datastore's filesystem, whose
+    refcount feature the step checks. tag names the step's temporary files."""
+    for v in (vmid, newid):
+        if type(v) is not int or not 1 <= v <= 999999999:
+            _err('a VM id is a whole number from 1 to 999999999')
+    if vmid == newid:
+        _err('the clone needs an id of its own')
+    sid = _checked(F.check_storeid, storeid)
+    u = str(uuid or '').replace('-', '').upper()
+    if not re.fullmatch(r'[0-9A-F]{32}', u):
+        _err('uuid: the filesystem UUID of the datastore')
+    if not all(isinstance(x, str) and _SHA1.fullmatch(x) for x in (conf_sha1, new_sha1)):
+        _err('the configs are pinned by their sha1')
+    if not isinstance(new_node, str) or not S.NODE_RE.fullmatch(new_node):
+        _err('new_node: the node the new VM was made on')
+    if not isinstance(tag, str) or not re.fullmatch(r'[0-9a-f]{16}', tag):
+        _err('tag: 16 hex digits')
+    pairs = list(pairs or ())
+    if not 1 <= len(pairs) <= CLONE_PAIRS_MAX:
+        _err(f'1 to {CLONE_PAIRS_MAX} images')
+    files = []
+    for pair in pairs:
+        src, dst = pair if isinstance(pair, (tuple, list)) and len(pair) == 2 else (None, None)
+        ms = CLONE_FILE_RE.fullmatch(src) if isinstance(src, str) else None
+        md = CLONE_NEW_RE.fullmatch(dst) if isinstance(dst, str) else None
+        if not ms or not md or int(ms.group(2)) != vmid or int(md.group(1)) != newid or ms.group(4) != md.group(3):
+            _err(f'{pair!r} is no pair of an image of VM {vmid} and one of VM {newid}')
+        files.append(dst)
+    if len(set(files)) != len(files):
+        _err('an image of the new VM is named twice')
+    # per image qemu-img 20 s and cp 60 s, a reflink takes milliseconds; the lock waits 60 s
+    timeout = min(STEP_MAX, 60 + 30 + 10 + 90 * len(pairs))
+    return _call('clone', [('VMID', vmid), ('NEWID', newid), ('STOREID', sid), ('UUID', u),
+                           ('CONF_SHA1', conf_sha1), ('NEW_NODE', new_node), ('NEW_SHA1', new_sha1),
+                           ('FILES', ','.join(f'{a}/{b}' for a, b in pairs)), ('TAG', tag)], timeout,
+                 {'vmid': vmid, 'newid': newid, 'storeid': sid, 'files': files})
+
+
+_LOCK_NAME = re.compile(r'[A-Z][0-9A-Fa-f]{6,40}')
+_VOLUME = re.compile(r'[0-9A-F]{32}')
+
+
+def locks(action, storeid, wwid, uuid, names=()):
+    """The live lock read of the datastore `storeid` (its LUN `wwid`, its volume `uuid`):
+    'waiters' reads the LOCK_WAITERS_EXPLAIN oldest waiters on the node with the path of each
+    inode and the master and queues of each lock; 'owners' the queues of `names` (up to 8) on
+    the node that masters them."""
+    if action not in LOCK_ACTIONS:
+        _err(f'{action!r} is no lock read')
+    sid, wwid = _checked(F.check_storeid, storeid), _checked(F.check_wwid, wwid)
+    if not isinstance(uuid, str) or not _VOLUME.fullmatch(uuid):
+        _err('a volume UUID is 32 hex digits in upper case')
+    names = list(names or ())
+    if action == 'waiters' and names:
+        _err('the waiters are read without names')
+    if action == 'owners' and not (1 <= len(names) <= LOCK_WAITERS_EXPLAIN and len(set(names)) == len(names)
+                                   and all(isinstance(n, str) and _LOCK_NAME.fullmatch(n) for n in names)):
+        _err(f'1 to {LOCK_WAITERS_EXPLAIN} lock names, each once')
+    pairs = [('ACTION', action), ('STOREID', sid), ('WWID', wwid), ('UUID', uuid)]
+    if names:
+        pairs.append(('NAMES', ','.join(names)))
+    # 4 s per debugfs.ocfs2 call: a path and the queues of each waiter, or the queues of each name
+    return _call('locks', pairs, 90 if action == 'waiters' else 60,
+                 {'action': action, 'storeid': sid, 'wwid': wwid, 'uuid': uuid, 'names': names})
+
+
+_OFFLINE_ID = re.compile(r'[0-9a-f]{16}')
+
+
+def _oid(offline_id):
+    if not isinstance(offline_id, str) or not _OFFLINE_ID.fullmatch(offline_id):
+        _err('the id of an offline hold is 16 hex digits')
+    return offline_id
+
+
+def fsck(action, storeid, *, wwid=None, uuid=None, slotmap=False, offline_id=None):
+    """The offline work of a datastore on one node: 'free' (wwid and uuid of its volume;
+    slotmap also asks the slot map on the LUN, on the node that runs the check), 'start' (the
+    fsck unit of the hold offline_id, on the node it names) or 'status' (the unit, the result,
+    the log; offline_id tells the parser which result is this hold's)."""
+    sid = _checked(F.check_storeid, storeid)
+    if action == 'free':
+        w, u = _checked(F.check_wwid, wwid), _checked(F.check_region, uuid)
+        return _call('fsck', [('ACTION', 'free'), ('STOREID', sid), ('WWID', w), ('UUID', u),
+                              ('SLOTMAP', 1 if slotmap else 0)], 90,
+                     {'action': 'free', 'storeid': sid, 'wwid': w, 'uuid': u, 'slotmap': bool(slotmap)})
+    if action == 'start':
+        oid = _oid(offline_id)
+        return _call('fsck', [('ACTION', 'start'), ('STOREID', sid), ('OFFLINE_ID', oid)], 120,
+                     {'action': 'start', 'storeid': sid, 'offline_id': oid})
+    if action == 'status':
+        oid = _oid(offline_id)
+        return _call('fsck', [('ACTION', 'status'), ('STOREID', sid)], 45,
+                     {'action': 'status', 'storeid': sid, 'offline_id': oid})
+    _err(f'{action!r} is no action of the fsck step')
+
+
+def slots_set(storeid, wwid, uuid, cluster, slots):
+    """tunefs.ocfs2 -N <slots> on the volume of a datastore no node has mounted."""
+    sid, w = _checked(F.check_storeid, storeid), _checked(F.check_wwid, wwid)
+    u, cluster = _checked(F.check_region, uuid), _checked(F.check_name, cluster)
+    if type(slots) is not int or not 2 <= slots <= S.SLOTS_MAX:
+        _err(f'node slots are 2 to {S.SLOTS_MAX}')
+    # two reads of the slot map and the superblock, tunefs itself, the count read back
+    return _call('slots', [('ACTION', 'set'), ('STOREID', sid), ('WWID', w), ('UUID', u), ('CLUSTER', cluster),
+                           ('SLOTS', slots)], 450,
+                 {'storeid': sid, 'wwid': w, 'uuid': u, 'cluster': cluster, 'slots': slots})
+
+
 # ---------------------------------------------------------------------------
 # the answers
 # ---------------------------------------------------------------------------
@@ -1494,7 +3164,7 @@ _SB = rf'([a-z0-9]{{1,16}}) ([A-Za-z0-9_.-]{{1,16}}) (G|-) ({_U})( {_SAFE}{{0,64
 _LINES = {
     'mkfs': {
         'dev': re.compile(r'^dev (dm-[0-9]{1,6}) ([0-9]{1,19})$'),
-        'hit': re.compile(rf'^hit (holder|partition|mounted|swap|lvm-pv|signature|head|tail)( {_SAFE}{{0,300}})?$'),
+        'hit': re.compile(rf'^hit (holder|partition|mounted|swap|lvm-pv|signature|head|tail|region)( {_SAFE}{{0,300}})?$'),
         'mkfs': re.compile(r'^mkfs (start|rc ([0-9]{1,3}))$'),
         'sb': re.compile(rf'^sb {_SB}$'),
     },
@@ -1510,7 +3180,12 @@ _LINES = {
         'unknown': re.compile(r'^unknown (mountedon|geometry|features|clusters)$'),
     },
     'region': {
-        'region': re.compile(rf'^region ({_W}) ({_U}) (added|present)$'),
+        'region': re.compile(rf'^region (?:({_W}) ({_U}) (added|present)|({_U}) (removed|absent|kept))$'),
+        'pinned': re.compile(rf'^pinned ({_U})$'),
+        'online': re.compile(r'^online (done|skipped|offline)$'),
+        'lost': re.compile(rf'^lost ({_U})$'),
+        'cfg': re.compile(rf'^cfg ({_U}) ([A-Za-z0-9._-]{{1,32}}|-) ([0-9]{{1,10}}|-)$'),
+        'confregion': re.compile(rf'^confregion ({_U})$'),
         'mode': re.compile(r'^mode global$'),
         'conf': re.compile(rf'^conf ({_SHA})$'),
     },
@@ -1524,6 +3199,8 @@ _LINES = {
         'unmounted': re.compile(rf'^unmounted ({_SID})( already)?$'),
         'user': re.compile(rf'^user ([0-9]{{1,10}}) ({_SAFE}{{1,300}})$'),
         'busy': re.compile(rf'^busy ({_SID})$'),
+        'inuse': re.compile(rf'^inuse ({_SID})$'),
+        'idle': re.compile(rf'^idle ({_SID})$'),
     },
     'probe': {
         'odirect': re.compile(r'^odirect (ok|failed|hanging)$'),
@@ -1550,6 +3227,82 @@ _LINES = {
         'held': re.compile(r'^held ([a-z0-9][a-z0-9+.-]{0,63})$'),
         'unheld': re.compile(r'^unheld ([a-z0-9][a-z0-9+.-]{0,63})$'),
         'dep': re.compile(r'^dep ([a-z0-9][a-z0-9+.-]{0,63}) ([a-z0-9][a-z0-9+.:-]{0,80}) (installed|absent|virtual)$'),
+    },
+    'member': {
+        'state': re.compile(r'^state after$'),
+        'region': re.compile(rf'^region ({_U}) (dm-[0-9]{{1,6}}) running$'),
+        'gone': re.compile(r'^gone ([0-9]{1,3}) absent$'),
+        'pre': re.compile(r'^pre regions ([0-9]{1,2}) quorum ([0-9]{1,2}|-)$'),
+        'apply': re.compile(r'^apply rc ([0-9]{1,3})$'),
+        'configfs': re.compile(rf'^configfs ({_SHA})$'),
+        'post': re.compile(r'^post regions ([0-9]{1,2}) quorum ([0-9]{1,2}|-)$'),
+        'lost': re.compile(rf'^lost ({_U})$'),
+    },
+    'slotwatch': {
+        'live': re.compile(rf'^live ([1-5]) (0|1|unknown) (-|{_U}(?: {_U}){{0,31}})$'),
+        'net': re.compile(r'^net ([1-5]) (0|1|unknown)$'),
+        'slot': re.compile(rf'^slot ([1-5]) ({_U}) (?:([0-9a-fA-F]{{1,16}}) ([0-9a-fA-F]{{1,16}})|(empty|unread|unsupported))$'),
+    },
+    'san-setup': {
+        'initiator': re.compile(r'^initiator (-|iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(?::[A-Za-z0-9.:_-]{1,200})?)$'),
+        'fcport': re.compile(r'^fcport (host[0-9]{1,5}) (0x[0-9a-fA-F]{16})$'),
+        'record': re.compile(r'^record (\S{1,300}) (present|absent) auth (none|chap|unknown) startup ([a-z]{1,16}|-) '
+                             r'rt ([0-9]{1,6}|-)$'),
+        'session': re.compile(r'^session (\S{1,300}) ([0-9]{1,4}|-)$'),
+        'wwid': re.compile(rf'^wwid ({_W}) (listed|absent)$'),
+        'map': re.compile(rf'^map ({_W}) (dm-[0-9]{{1,6}}|-) ([0-9]{{1,3}}) ([0-9]{{1,3}}) ([0-9]{{1,19}})$'),
+        'mpconf': re.compile(rf'^mpconf ({_SHA}|absent)$'),
+        'mpconfd': re.compile(rf'^mpconfd ([A-Za-z0-9._-]{{1,64}}) ({_SHA})$'),
+        'added': re.compile(r'^added (record|wwid) (\S{1,300})$'),
+        'login': re.compile(r'^login (\S{1,300}) (ok|failed ([0-9]{1,3}))$'),
+        'rescan': re.compile(r'^rescan (host[0-9]{1,5})$'),
+    },
+    'reach': {
+        'reach': re.compile(r'^reach ([0-9]{1,3}(?:\.[0-9]{1,3}){3}) (ok|timeout|refused)$'),
+    },
+    'grow': {
+        'clock': re.compile(r'^clock ([0-9]{1,12})$'),
+        'map': re.compile(rf'^map ({_W}) (dm-[0-9]{{1,6}}) ([0-9]{{1,19}})$'),
+        'path': re.compile(r'^path ([A-Za-z0-9._-]{1,32}) ([a-z][a-z/_-]{0,19}) ([a-z][a-z/_-]{0,19}) ([0-9]{1,19})$'),
+        'mount': re.compile(r'^mount (?:(rw|ro) ([0-9]{1,5}:[0-9]{1,8})|(none) -)$'),
+        'fs': re.compile(rf'^fs ({_U}|-)$'),
+        'recovery': re.compile(r'^recovery (none|unknown|[0-9]{1,3}(?: [0-9]{1,3}){0,63})$'),
+        'df': re.compile(r'^df (?:([0-9]{1,19}) ([0-9]{1,19})|unknown)$'),
+        'tunefsproc': re.compile(r'^tunefsproc (running|none|unknown)$'),
+        'kmsg': re.compile(r'^kmsg ([0-9]{1,9}|unknown)$'),
+        'kmsgline': re.compile(rf'^kmsgline ({_SAFE}{{1,300}})$'),
+        'kernel': re.compile(rf'^kernel ({_SAFE}{{1,64}})$'),
+        'rescanned': re.compile(r'^rescanned (sd[a-z]{1,4}) ([0-9]{1,19})$'),
+        'resized': re.compile(r'^resized ([0-9]{1,19})$'),
+        'tunefs': re.compile(r'^tunefs (start|timeout|rc ([0-9]{1,3}))$'),
+        'clusters': re.compile(r'^clusters ([0-9]{1,12})$'),
+    },
+    'clone': {
+        'cloned': re.compile(r'^cloned (vm-[0-9]{1,9}-disk-[0-9]{1,3}\.(?:qcow2|raw)) ([0-9]{1,20}) ([0-9]{1,20})$'),
+    },
+    'locks': {
+        'stats': re.compile(r'^stats (0|1|-)$'),
+        'count': re.compile(r'^count ([0-9]{1,12}) ([0-9]{1,12}) ([0-9]{1,12}) ([0-9]{1,12}) ([01])$'),
+        'waiter': re.compile(r'^waiter ([A-Z][0-9A-Fa-f]{6,40}) (-1|[0-9]{1,20}) (-1|[0-5]) (-1|[0-5])$'),
+        'path': re.compile(rf'^path ([A-Z][0-9A-Fa-f]{{6,40}}) (/{_SAFE}{{0,299}})$'),
+        'nopath': re.compile(r'^nopath ([A-Z][0-9A-Fa-f]{6,40})$'),
+        'owner': re.compile(r'^owner ([A-Z][0-9A-Fa-f]{6,40}) ([0-9]{1,3})$'),
+        'queue': re.compile(r'^queue ([A-Z][0-9A-Fa-f]{6,40}) (Granted|Converting|Blocked) ([0-9]{1,3}) '
+                            r'(NL|CR|CW|PR|PW|EX|IV)$'),
+        'unread': re.compile(r'^unread ([A-Z][0-9A-Fa-f]{6,40})$'),
+    },
+    'fsck': {
+        'free': re.compile(rf'^free ({_SID})$'),
+        'started': re.compile(rf'^started ({_SID})$'),
+        'unit': re.compile(r'^unit ([a-z-]{1,20})$'),
+        'result': re.compile(rf'^result ([A-Z][A-Z0-9_]{{0,31}})=({_SAFE}{{0,200}})$'),
+        'noresult': re.compile(r'^noresult$'),
+    },
+    'slots': {
+        'before': re.compile(r'^before ([0-9]{1,3})$'),
+        'tunefs': re.compile(r'^tunefs (start|rc ([0-9]{1,3}))$'),
+        'slots': re.compile(r'^slots ([0-9]{1,3})$'),
+        'unknown': re.compile(r'^unknown slots$'),
     },
 }
 
@@ -1712,17 +3465,56 @@ def _p_superblock(call, res, got):
 
 
 def _p_region(call, res, got):
-    res.update(regions=[], conf_sha256=None, mode=None)
-    for v, m in got:
-        if v == 'region':
+    """regions [{'wwid', 'uuid', 'added'}] of an add, removed {uuid: removed|absent|kept} of a
+    removal, pinned [uuid], online (done, skipped, offline), lost [uuid], cfg {uuid: {'dev',
+    'pid'}}, running [uuid with both], confregions (cluster.conf order), mode, conf_sha256. A
+    failed or refused answer keeps what it told: the undo needs to know what was added."""
+    v = call.values
+    res.update(regions=[], removed={}, pinned=[], online=None, lost=[], cfg={}, running=[], confregions=[],
+               mode=None, conf_sha256=None)
+    told = collections.Counter()
+    for verb, m in got:
+        key = (verb, m.group(1) or m.group(4)) if verb in ('region', 'pinned', 'lost', 'cfg', 'confregion') \
+            else (verb,)
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f'{verb} is there twice')
+        if verb == 'region' and m.group(1):
+            if v['action'] != 'add':
+                raise _Odd('a removal answered with an added region')
             res['regions'].append({'wwid': m.group(1), 'uuid': m.group(2), 'added': m.group(3) == 'added'})
-        elif v == 'mode':
+        elif verb == 'region':
+            if v['action'] != 'remove':
+                raise _Odd('an addition answered with a removed region')
+            res['removed'][m.group(4)] = m.group(5)
+        elif verb == 'pinned':
+            res['pinned'].append(m.group(1))
+        elif verb == 'online':
+            res['online'] = m.group(1)
+        elif verb == 'lost':
+            res['lost'].append(m.group(1))
+        elif verb == 'cfg':
+            dev = None if m.group(2) == '-' else m.group(2)
+            res['cfg'][m.group(1)] = {'dev': dev, 'pid': _opt(m.group(3))}
+            if dev and m.group(3) != '-':
+                res['running'].append(m.group(1))
+        elif verb == 'confregion':
+            if len(res['confregions']) >= S.REGIONS_MAX:
+                raise _Odd('cluster.conf names more regions than o2cb takes')
+            res['confregions'].append(m.group(1))
+        elif verb == 'mode':
             res['mode'] = 'global'
-        elif v == 'conf':
+        elif verb == 'conf':
             res['conf_sha256'] = m.group(1)
-    res['_complete'] = [r['wwid'] for r in res['regions']] == call.values['wwids'] and res['mode'] == 'global' \
-        and res['conf_sha256'] is not None
-    res['_why'] = 'not every heartbeat LUN was answered for'
+    if v['action'] == 'add':
+        answered = [r['wwid'] for r in res['regions']] == v['wwids']
+        started = res['online'] != 'done' or all(r['uuid'] in res['running'] for r in res['regions'])
+        whole = answered and started and (res['mode'] == 'global') == v['mode_global']
+    else:
+        whole = list(res['removed']) == v['uuids'] and all(x in ('removed', 'absent') for x in res['removed'].values())
+    online_ok = res['online'] in (('done', 'offline') if v['online'] else ('skipped',))
+    res['_complete'] = whole and online_ok and not res['lost'] and not res['pinned'] and res['conf_sha256'] is not None
+    res['_why'] = 'the region change did not come out whole'
 
 
 def _p_units(call, res, got):
@@ -1740,11 +3532,16 @@ def _p_units(call, res, got):
 
 
 def _p_mount(call, res, got):
-    res.update(mounted=None, already=False, busy=False, users=[])
+    res.update(mounted=None, already=False, busy=False, users=[], in_use=None)
     sid = call.values['storeid']
     for v, m in got:
-        if v in ('mounted', 'unmounted', 'busy') and m.group(1) != sid:
+        if v in ('mounted', 'unmounted', 'busy', 'inuse', 'idle') and m.group(1) != sid:
             raise _Odd('the answer is for another datastore')
+        if v in ('inuse', 'idle'):
+            if call.values['action'] != 'users' or res['in_use'] is not None:
+                raise _Odd('who holds the mount is told only once and only when asked')
+            res['in_use'], res['mounted'] = v == 'inuse', True
+            continue
         if v == 'mounted':
             res['mounted'], res['already'] = True, bool(m.group(2))
         elif v == 'unmounted':
@@ -1758,6 +3555,9 @@ def _p_mount(call, res, got):
     if res['busy']:
         names = ', '.join(f"{u['command']} ({u['pid']}, {u['user']})" for u in res['users'][:10])
         res['error'] = f'{sid} is busy' + (f': {names}' if names else '')
+    if call.values['action'] == 'users':
+        res['_complete'] = (res['mounted'] is False and res['already']) or res['in_use'] is not None
+        return
     want = call.values['action'] == 'mount'
     res['_complete'] = res['mounted'] is want and not res['busy']
 
@@ -1859,8 +3659,404 @@ def _p_apt(call, res, got):
     res['_why'] = f'apt {action} did not answer for every package'
 
 
+# where each fact of the member step stands; a region and a lost region come once per region
+_MEMBER_ORDER = {'state': 0, 'region': 1, 'gone': 2, 'pre': 3, 'apply': 4, 'configfs': 5, 'post': 6, 'lost': 7}
+
+
+def _p_member(call, res, got):
+    res.update(already=False, regions=[], gone=None, pre=None, apply_rc=None, configfs=None, post=None, lost=[])
+    told = collections.Counter()
+    last = -1
+    for v, m in got:
+        rank = _MEMBER_ORDER[v]
+        if rank < last:
+            raise _Odd(f'{v} comes out of its order')
+        last = rank
+        if v not in ('region', 'lost'):
+            told[v] += 1
+            if told[v] > 1:
+                raise _Odd(f'{v} is there twice')
+        if v == 'state':
+            res['already'] = True
+        elif v == 'region':
+            res['regions'].append(m.group(1))
+        elif v == 'gone':
+            res['gone'] = int(m.group(1))
+        elif v in ('pre', 'post'):
+            res[v] = {'regions': int(m.group(1)), 'quorum': None if m.group(2) == '-' else int(m.group(2))}
+        elif v == 'apply':
+            res['apply_rc'] = int(m.group(1))
+        elif v == 'configfs':
+            res['configfs'] = m.group(1)
+        elif v == 'lost':
+            res['lost'].append(m.group(1))
+    if len(set(res['regions'])) != len(res['regions']) or len(set(res['lost'])) != len(res['lost']):
+        raise _Odd('a region is told twice')
+    if res['already'] and (res['regions'] or res['pre'] or res['apply_rc'] is not None or res['lost']):
+        raise _Odd('the node set is the new one and is changed all the same')
+    if res['status'] != 'ok':
+        return
+    v = call.values
+    if res['lost'] or res['configfs'] != v['after'] or res['post'] is None:
+        raise _Odd('it ended ok without the new node set or with a region lost')
+    if (res['gone'] is None) != (v['gone'] is None or res['already']) or \
+            (res['gone'] is not None and res['gone'] != v['gone']):
+        raise _Odd('the node that leaves is not the one asked about')
+    res['_complete'] = res['already'] or (res['regions'] == v['regions'] and res['pre'] is not None
+                                          and res['apply_rc'] is not None)
+    res['_why'] = 'the answer lacks a region or the change itself'
+
+
+def _slot_verdict(vals):
+    if 'unsupported' in vals:
+        return 'unsupported'
+    if 'unread' in vals:
+        return 'unread'
+    if all(x == 'empty' for x in vals):
+        return 'empty'
+    # a slot that starts being written between two looks moves as well
+    seqs = {x[0].lower() if isinstance(x, tuple) else None for x in vals}
+    return 'active' if len(seqs) > 1 else 'quiet'
+
+
+def _p_slotwatch(call, res, got):
+    v = call.values
+    n, regions = v['samples'], v['regions']
+    res.update(samples=[], slots={}, live=False, net=False, unknown=False, verdict=None)
+    want = []
+    for i in range(1, n + 1):
+        want += [('live', i), ('net', i)] + [('slot', i, u) for u in regions]
+    seen = []
+    looks = {i: {'live': None, 'where': [], 'net': None} for i in range(1, n + 1)}
+    raw = {u: [] for u in regions}
+    for verb, m in got:
+        i = int(m.group(1))
+        key = (verb, i) if verb != 'slot' else (verb, i, m.group(2))
+        seen.append(key)
+        if seen != want[:len(seen)]:
+            raise _Odd(f'{verb} {i} is not the fact that comes next')
+        if verb == 'live':
+            looks[i]['live'] = None if m.group(2) == 'unknown' else m.group(2) == '1'
+            looks[i]['where'] = [] if m.group(3) == '-' else m.group(3).split(' ')
+        elif verb == 'net':
+            looks[i]['net'] = None if m.group(2) == 'unknown' else m.group(2) == '1'
+        else:
+            raw[m.group(2)].append(m.group(5) or (m.group(3), m.group(4)))
+    res['samples'] = [looks[i] for i in range(1, n + 1)]
+    res['slots'] = {u: _slot_verdict(vals) for u, vals in raw.items() if vals}
+    res['live'] = any(s['live'] for s in res['samples'])
+    res['net'] = any(s['net'] for s in res['samples'])
+    res['unknown'] = any(s['live'] is None or s['net'] is None for s in res['samples'][:len(seen)]) or \
+        'unread' in res['slots'].values()
+    if res['live'] or res['net']:
+        res['verdict'] = 'live'
+    elif 'active' in res['slots'].values():
+        res['verdict'] = 'slot_active'
+    elif res['unknown']:
+        res['verdict'] = 'unknown'
+    else:
+        res['verdict'] = 'quiet'
+    res['_complete'] = seen == want
+    res['_why'] = 'not every look was answered for'
+
+
+def _p_san(call, res, got):
+    v = call.values
+    targets, wwids, read = v['targets'], v['wwids'], v['action'] == 'read'
+    res.update(initiator=None, fcports={}, records={}, sessions={}, listed={}, maps={}, mpconf=None, mpconfd={},
+               added={'records': [], 'wwids': []}, logins={}, rescanned=[])
+    told = collections.Counter()
+    only = {'read': ('initiator', 'fcport', 'record', 'session', 'wwid', 'map', 'mpconf', 'mpconfd'),
+            'apply': ('added', 'login', 'rescan', 'map')}[v['action']]
+    for verb, m in got:
+        if verb not in only:
+            raise _Odd(f'{verb} is no fact of {v["action"]}')
+        key = (verb,) if verb in ('initiator', 'mpconf') else (verb, m.group(1)) if verb != 'added' else \
+            (verb, m.group(1), m.group(2))
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f'{" ".join(key)} is there twice')
+        if verb in ('record', 'session', 'login') and m.group(1) not in targets or \
+                verb in ('wwid', 'map') and m.group(1) not in wwids:
+            raise _Odd(f'{verb} names something it was not asked about')
+        if verb == 'initiator':
+            res['initiator'] = None if m.group(1) == '-' else m.group(1)
+        elif verb == 'fcport':
+            res['fcports'][m.group(1)] = m.group(2).lower()
+        elif verb == 'record':
+            res['records'][m.group(1)] = {'present': m.group(2) == 'present', 'auth': m.group(3),
+                                          'startup': None if m.group(4) == '-' else m.group(4),
+                                          'rt': None if m.group(5) == '-' else int(m.group(5))}
+        elif verb == 'session':
+            res['sessions'][m.group(1)] = None if m.group(2) == '-' else int(m.group(2))
+        elif verb == 'wwid':
+            res['listed'][m.group(1)] = m.group(2) == 'listed'
+        elif verb == 'map':
+            res['maps'][m.group(1)] = {'dm': None if m.group(2) == '-' else m.group(2), 'active': int(m.group(3)),
+                                       'total': int(m.group(4)), 'size_bytes': int(m.group(5))}
+        elif verb == 'mpconf':
+            res['mpconf'] = None if m.group(1) == 'absent' else m.group(1)
+        elif verb == 'mpconfd':
+            res['mpconfd'][m.group(1)] = m.group(2)
+        elif verb == 'added':
+            kind, what = m.group(1), m.group(2)
+            if what not in (targets if kind == 'record' else wwids):
+                raise _Odd(f'added names a {kind} it was not asked about')
+            res['added']['records' if kind == 'record' else 'wwids'].append(what)
+        elif verb == 'login':
+            res['logins'][m.group(1)] = 'ok' if m.group(2) == 'ok' else int(m.group(3))
+        elif verb == 'rescan':
+            res['rescanned'].append(m.group(1))
+    if read:
+        res['_complete'] = told[('initiator',)] == 1 and told[('mpconf',)] == 1 and \
+            set(res['records']) == set(targets) == set(res['sessions']) and \
+            set(res['listed']) == set(wwids) == set(res['maps'])
+        res['_why'] = 'the answer lacks a target or a LUN'
+        return
+    short = [w for w, mp in res['maps'].items() if mp['active'] < v['paths'][w]]
+    if res['status'] == 'ok' and short:
+        raise _Odd('it ended ok with a LUN short of its paths')
+    res['_complete'] = set(res['logins']) == set(targets) and set(res['maps']) == set(wwids)
+    res['_why'] = 'the answer lacks a target or a LUN'
+
+
+def _p_reach(call, res, got):
+    res['reach'] = {}
+    for _v, m in got:
+        if m.group(1) not in call.values['addrs'] or m.group(1) in res['reach']:
+            raise _Odd('an address is told twice or was not asked about')
+        res['reach'][m.group(1)] = m.group(2)
+    if res['status'] == 'ok' and any(x != 'ok' for x in res['reach'].values()):
+        raise _Odd('it ended ok with an address it did not reach')
+    res['_complete'] = list(res['reach']) == call.values['addrs']
+    res['_why'] = 'not every address was answered for'
+
+
+_GROW_FACTS = ('clock', 'map', 'mount', 'fs', 'recovery', 'df', 'tunefsproc', 'kmsg', 'kernel')
+
+
+def _p_grow(call, res, got):
+    res.update(clock=None, map=None, paths=[], mount=None, maj_min=None, fs=None, recovery=None, df=None,
+               tunefs_running=None, kmsg=None, kmsg_lines=[], kernel=None, rescanned={}, resized=None,
+               tunefs={'started': False, 'rc': None, 'timeout': False}, clusters=None)
+    action = call.values['action']
+    told = collections.Counter()
+    for v, m in got:
+        if v == 'kmsgline':
+            res['kmsg_lines'].append(m.group(1))
+            continue
+        if v in ('path', 'rescanned'):
+            key = (v, m.group(1))
+        elif v == 'tunefs':
+            key = (v, 'start' if m.group(1) == 'start' else 'end')
+        else:
+            key = (v,)
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f'{" ".join(key)} is there twice')
+        if v == 'clock':
+            res['clock'] = int(m.group(1))
+        elif v == 'map':
+            res['map'] = {'name': m.group(1), 'dm': m.group(2), 'bytes': int(m.group(3))}
+        elif v == 'path':
+            res['paths'].append({'dev': m.group(1), 'dm_state': m.group(2), 'checker': m.group(3),
+                                 'bytes': int(m.group(4))})
+        elif v == 'mount':
+            res['mount'] = m.group(3) or m.group(1)
+            res['maj_min'] = m.group(2)
+        elif v == 'fs':
+            res['fs'] = None if m.group(1) == '-' else m.group(1)
+        elif v == 'recovery':
+            res['recovery'] = None if m.group(1) == 'unknown' else ([] if m.group(1) == 'none' else _ints(m.group(1)))
+        elif v == 'df':
+            res['df'] = {'size': int(m.group(1)), 'used': int(m.group(2))} if m.group(1) else None
+        elif v == 'tunefsproc':
+            res['tunefs_running'] = {'running': True, 'none': False}.get(m.group(1))
+        elif v == 'kmsg':
+            res['kmsg'] = None if m.group(1) == 'unknown' else int(m.group(1))
+        elif v == 'kernel':
+            res['kernel'] = m.group(1)
+        elif v == 'rescanned':
+            res['rescanned'][m.group(1)] = int(m.group(2))
+        elif v == 'resized':
+            res['resized'] = int(m.group(1))
+        elif v == 'tunefs':
+            if m.group(1) == 'start':
+                res['tunefs']['started'] = True
+            elif m.group(1) == 'timeout':
+                res['tunefs']['timeout'] = True
+            else:
+                res['tunefs']['rc'] = int(m.group(2))
+        elif v == 'clusters':
+            res['clusters'] = int(m.group(1))
+    if len(res['kmsg_lines']) > 5 or (res['kmsg_lines'] and not res['kmsg']):
+        raise _Odd('more kernel lines than counted')
+    t = res['tunefs']
+    if action != 'tunefs' and (t['started'] or told[('tunefs', 'end')] or res['clusters'] is not None):
+        raise _Odd('a grow step that did not run tunefs.ocfs2 tells of it')
+    if told[('tunefs', 'end')] and not t['started']:
+        raise _Odd('tunefs.ocfs2 ended without a start')
+    if (action != 'rescan' and res['rescanned']) or (action != 'resize' and res['resized'] is not None):
+        raise _Odd('the answer is for another grow action')
+    measured = all(told[(k,)] == 1 for k in _GROW_FACTS) and bool(res['paths'])
+    done = {
+        'measure': True,
+        'rescan': bool(res['rescanned']) and set(res['rescanned']) == {p['dev'] for p in res['paths']},
+        'resize': res['resized'] is not None,
+        'tunefs': t['started'] and t['rc'] == 0 and res['clusters'] is not None,
+    }[action]
+    res['_complete'] = measured and done
+    res['_why'] = 'the answer lacks a part of what the node sees of the LUN'
+
+
+def _p_clone(call, res, got):
+    res['cloned'] = []
+    for _v, m in got:
+        res['cloned'].append({'file': m.group(1), 'size': int(m.group(2)), 'inode': int(m.group(3))})
+    names = [c['file'] for c in res['cloned']]
+    if len(set(names)) != len(names) or not set(names) <= set(call.values['files']):
+        raise _Odd('the images answered are not the ones sent')
+    if res['status'] == 'ok' and names != call.values['files']:
+        raise _Odd('it ended ok without every image')
+    res['_complete'] = res['status'] == 'ok'
+
+
+def _p_locks(call, res, got):
+    res.update(stats=None, lockres=None, waiting=None, busy=None, odd=None, cut=None, waiters=[], paths={},
+               owners={}, queues={}, unread=[])
+    told, nopath = collections.Counter(), set()
+    waiters = set()
+    asked = set(call.values['names'])
+    for v, m in got:
+        if v in ('stats', 'count'):
+            told[v] += 1
+            if told[v] > 1:
+                raise _Odd(f'{v} is there twice')
+        name = m.group(1)
+        if v == 'stats':
+            res['stats'] = {'1': True, '0': False, '-': None}[name]
+        elif v == 'count':
+            res['lockres'], res['waiting'], res['busy'], res['odd'] = (int(m.group(i)) for i in (1, 2, 3, 4))
+            res['cut'] = m.group(5) == '1'
+        elif v == 'waiter':
+            if name in waiters:
+                raise _Odd('a waiter is there twice')
+            waiters.add(name)
+            res['waiters'].append({'name': name, 'age_us': None if m.group(2) == '-1' else int(m.group(2)),
+                                   'level': int(m.group(3)), 'requested': int(m.group(4))})
+        elif v in ('path', 'nopath'):
+            if name not in waiters or name in res['paths'] or name in nopath:
+                raise _Odd('a path of no waiter, or twice')
+            if v == 'path':
+                res['paths'][name] = m.group(2)
+            else:
+                nopath.add(name)
+        elif v in ('owner', 'unread'):
+            if name not in (waiters | asked) or name in res['owners'] or name in res['unread']:
+                raise _Odd('a lock answered that was not asked, or twice')
+            if v == 'owner':
+                res['owners'][name] = int(m.group(2))
+            else:
+                res['unread'].append(name)
+        elif v == 'queue':
+            if name not in res['owners']:
+                raise _Odd('a queue of a lock without its master')
+            res['queues'].setdefault(name, []).append({'queue': m.group(2), 'node': int(m.group(3)),
+                                                       'level': m.group(4)})
+    answered = set(res['owners']) | set(res['unread'])
+    if call.values['action'] == 'waiters':
+        inodes = {n for n in waiters if n[0] in 'MWODTF' and len(n) >= 23}
+        res['_complete'] = told['stats'] == 1 and told['count'] == 1 and answered == waiters \
+            and set(res['paths']) | nopath == inodes
+    else:
+        if told or waiters:
+            raise _Odd('the queues of named locks came with waiters')
+        res['_complete'] = answered == asked
+    res['_why'] = 'not every lock was answered for'
+
+
+# the states of a unit that may still run fsck; one systemctl could not name counts as running
+FSCK_RUNNING = ('active', 'activating', 'deactivating', 'reloading', 'unknown')
+
+
+def _p_fsck(call, res, got):
+    res.update(free=False, started=False, unit=None, result=None, ours=False)
+    action, sid = call.values['action'], call.values['storeid']
+    told, result, empty = collections.Counter(), {}, False
+    for v, m in got:
+        if v in ('free', 'started') and m.group(1) != sid:
+            raise _Odd('the answer is for another datastore')
+        key = (v, m.group(1)) if v == 'result' else (v,)
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f"{' '.join(key)} is there twice")
+        if v == 'free':
+            res['free'] = True
+        elif v == 'started':
+            res['started'] = True
+        elif v == 'unit':
+            res['unit'] = m.group(1)
+        elif v == 'noresult':
+            empty = True
+        elif v == 'result':
+            result[m.group(1)] = m.group(2)
+    # each action prints its own lines and none of another's
+    mine = {'free': {'free'}, 'start': {'started', 'unit'}, 'status': {'unit', 'result', 'noresult'}}[action]
+    if {k[0] for k in told} - mine:
+        raise _Odd(f'the {action} answer carries lines of another action')
+    if empty and result:
+        raise _Odd('a result and none at once')
+    if action == 'free':
+        res['_complete'] = res['free']
+    elif action == 'start':
+        res['_complete'] = res['started'] and res['unit'] is not None
+    else:
+        res['result'] = result or None
+        res['ours'] = bool(result) and result.get('OFFLINE_ID') == call.values['offline_id']
+        res['_complete'] = res['unit'] is not None and (empty or bool(result))
+    res['_why'] = f'the {action} answer lacks a part'
+
+
+def _p_slots(call, res, got):
+    res.update(before=None, started=False, tunefs_rc=None, slots=None)
+    told = collections.Counter()
+    for v, m in got:
+        if v == 'tunefs':
+            key = 'tunefs start' if m.group(1) == 'start' else 'tunefs rc'
+        else:
+            key = 'slots' if v == 'unknown' else v
+        told[key] += 1
+        if told[key] > 1:
+            raise _Odd(f'{key} is there twice')
+        if v == 'before':
+            res['before'] = int(m.group(1))
+        elif v == 'tunefs' and m.group(1) == 'start':
+            res['started'] = True
+        elif v == 'tunefs':
+            res['tunefs_rc'] = int(m.group(2))
+        elif v == 'slots':
+            res['slots'] = int(m.group(1))
+    # started is set before any of these raises: a tunefs that may have run is never "nothing ran"
+    if res['status'] == 'refused' and res['started']:
+        raise _Odd('tunefs ran in spite of a refusal')
+    if told['tunefs rc'] and not res['started']:
+        raise _Odd('an exit of a tunefs that never started')
+    if res['status'] != 'ok':
+        return
+    want = call.values['slots']
+    if res['before'] is None or not told['slots']:
+        raise _Odd('it ended ok without the slot count before and after')
+    if res['started']:
+        res['_complete'] = res['tunefs_rc'] == 0 and res['slots'] == want
+    else:
+        res['_complete'] = res['before'] == want and res['slots'] == want
+    res['_why'] = f'the volume does not read back with {want} node slots'
+
+
 _PARSE = {'mkfs': _p_mkfs, 'superblock': _p_superblock, 'region': _p_region, 'units': _p_units, 'mount': _p_mount,
-          'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt}
+          'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt, 'member': _p_member, 'slotwatch': _p_slotwatch,
+          'san-setup': _p_san, 'reach': _p_reach, 'grow': _p_grow, 'clone': _p_clone, 'locks': _p_locks,
+          'fsck': _p_fsck, 'slots': _p_slots}
 
 
 def run(shell, call):

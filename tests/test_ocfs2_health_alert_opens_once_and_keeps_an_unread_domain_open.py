@@ -220,9 +220,9 @@ def test_every_critical_and_warning_code_of_the_evaluation_has_a_text():
     codes |= set(re.findall(r"'(kmsg_[a-z_]+)'", health))
     deep_or_lun = {c for c in codes if c.startswith(('deep_', 'lun_')) and c != 'lun_missing'}
     preflight_only = {'domain_even_size', 'corosync_second_link', 'link0_single_nic', 'multipathd_not_running',
-                      'multipath_managed_by_pve', 'multipath_owner_unknown', 'wwid_not_in_pve_allowlist',
-                      'mixed_kernel_series'}
-    missing = sorted(codes - deep_or_lun - preflight_only - set(H.TITLES))
+                      'multipath_managed_by_pve', 'multipath_owner_unknown', 'wwid_not_in_pve_allowlist'}
+    # with the codes of the parts of the look in other modules (mixed_kernel_series is one now)
+    missing = sorted(codes - deep_or_lun - preflight_only - set(H.titles()))
     assert missing == []
     for t in list(H.TITLES.values()) + list(H.INFO_TITLES.values()):
         assert not re.search(r'[0-9a-f]{16}|/mnt|/dev|\{', t), t

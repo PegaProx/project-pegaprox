@@ -17,9 +17,13 @@ MK Dec 2026
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import CID, DOMAIN_PARAMS, PLAIN, WITH_DATASTORE, Cluster, db_domain, make_env, plan, run_job
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import CID, PLAIN, WITH_DATASTORE, Cluster, db_domain, make_env, plan, run_job
 from pegaprox.background import ocfs2_health as H
 from pegaprox.core import ocfs2_files as F, ocfs2_flows as FL, ocfs2_state
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
 
 OLD_LINE = F.fstab_line('ocfsdata', N.DATA, 4096).replace(',X-fstrim.notrim', '')
 

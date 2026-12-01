@@ -238,3 +238,14 @@ def test_every_answer_a_route_can_give_is_documented(api):
             missing.append(f"{method.upper()} {route}: {', '.join(gap)}")
     assert not missing, ('answers a route gives that the description leaves out - add them in '
                          'pegaprox/api/ocfs2_openapi.py and regenerate: ' + '; '.join(missing))
+
+
+def test_the_plan_names_every_value_an_op_module_reads_from_the_query(paths):
+    q = _query(paths[f'{BASE}/plan']['get'])
+    read = set()
+    for op in ocfs2_flows.ops():
+        fn = ocfs2_flows.params_of(op)
+        if fn is not None:
+            read |= set(re.findall(r"\bargs\.get\('(\w+)'", _source(fn)))
+    assert {'storeid', 'mode', 'slots'} <= read
+    assert read <= set(q), sorted(read - set(q))

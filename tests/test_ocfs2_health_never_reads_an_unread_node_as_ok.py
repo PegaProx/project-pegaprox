@@ -146,10 +146,12 @@ def test_the_io_uring_probe_of_a_datastore_job_raises_no_alarm():
 
 def test_paths_degraded_gone_or_a_lun_missing():
     res = check(domain(paths=1, **GOOD))
-    assert {i['wwid'] for i in res['items'] if i['code'] == 'paths_degraded'} == {DATA} | set(HB)
+    # a region LUN has codes of its own: without it the node does not rejoin the domain
+    assert {i['wwid'] for i in res['items'] if i['code'] == 'paths_degraded'} == {DATA}
+    assert {i['wwid'] for i in res['items'] if i['code'] == 'heartbeat_lun_degraded'} == set(HB)
     probes = domain(**GOOD)
     probes['node1']['multipath']['devices'] = [d for d in probes['node1']['multipath']['devices'] if d['wwid'] != HB[1]]
-    assert any(i['code'] == 'lun_missing' and i['wwid'] == HB[1] for i in check(probes)['items'])
+    assert any(i['code'] == 'heartbeat_lun_missing' and i['wwid'] == HB[1] for i in check(probes)['items'])
     probes = domain(**GOOD)
     next(d for d in probes['node1']['multipath']['devices'] if d['wwid'] == DATA)['active_paths'] = 0
     assert 'paths_failed' in codes(check(probes), 'critical')
@@ -195,15 +197,16 @@ def test_a_rule_that_is_switched_off_or_for_another_port_does_not_count():
 
 
 def test_the_fill_level():
+    # the local alloc windows of the three nodes count (core/ocfs2_fill.py): 12 GiB on 100
     probes = domain(**GOOD)
     for p in probes.values():
         p['mounts']['mounts'][0].update(used_bytes=int(102 * 1024 ** 3 * 0.96 / 1.02), size_bytes=100 * 1024 ** 3)
-    item = next(i for i in check(probes)['items'] if i['code'] == 'fill_level')
+    item = next(i for i in check(probes)['items'] if i['code'] == 'fill_locked')
     assert item['severity'] == 'critical' and item['percent'] >= 95
     for p in probes.values():
-        p['mounts']['mounts'][0].update(used_bytes=85 * 1024 ** 3)
-    items = [i for i in check(probes)['items'] if i['code'] == 'fill_level']
-    assert len(items) == 1 and items[0]['severity'] == 'warning'
+        p['mounts']['mounts'][0].update(used_bytes=70 * 1024 ** 3)
+    items = [i for i in check(probes)['items'] if i['code'] in ('fill_level', 'fill_locked')]
+    assert len(items) == 1 and items[0]['code'] == 'fill_level' and items[0]['severity'] == 'warning'
 
 
 def test_a_recovery_in_progress():
@@ -321,12 +324,21 @@ def test_a_timeout_the_node_did_not_tell_is_unknown_not_a_warning(spoil, why):
     assert 'threshold_budget_unknown' not in codes(res)
 
 
-@pytest.mark.parametrize('queueing,why', [('on', 'queues forever'), ('12 sec', 'counts down')])
-def test_a_lun_that_queues_forever_or_counts_down_is_a_warning_not_silence(queueing, why):
-    res = check(domain(per_node={3: {'queueing': queueing}}, **GOOD))
+def test_a_lun_that_counts_down_is_a_warning_not_silence():
+    res = check(domain(per_node={3: {'queueing': '12 sec'}}, **GOOD))
     item = next(i for i in res['items'] if i['code'] == 'threshold_budget_unknown')
-    assert item['severity'] == 'warning' and why in item['message'] and res['unknown'] == []
+    assert item['severity'] == 'warning' and 'counts down' in item['message'] and res['unknown'] == []
     assert res['state'] == 'warning'
+
+
+def test_a_lun_that_queues_forever_is_critical_and_named_once():
+    """No budget covers it, and a node that loses only that LUN never fences: the data path
+    part says so as critical, the budget does not repeat it as a warning."""
+    res = check(domain(per_node={3: {'queueing': 'on'}}, **GOOD))
+    forever = [i for i in res['items'] if i['code'] == 'apd_queue_forever']
+    assert [(i['node'], i['severity']) for i in forever] == [('node3', 'critical')]
+    assert 'threshold_budget_unknown' not in codes(res) and res['unknown'] == []
+    assert res['state'] == 'critical'
 
 
 def test_an_unread_filesystem_state_is_unknown_and_hides_no_window_moves():
@@ -365,8 +377,9 @@ def test_the_fill_level_comes_from_a_node_that_has_the_datastore_mounted(kw):
     probes = domain(per_node={1: kw}, **GOOD)
     for n in ('node2', 'node3'):
         probes[n]['mounts']['mounts'][0].update(used_bytes=97 * 1024 ** 3, size_bytes=100 * 1024 ** 3)
-    items = [i for i in check(probes)['items'] if i['code'] == 'fill_level']
-    assert len(items) == 1 and items[0]['severity'] == 'critical' and items[0]['percent'] == 97.0
+    items = [i for i in check(probes)['items'] if i['code'] in ('fill_level', 'fill_locked')]
+    # 97 GiB used and the 12 GiB of windows: past the limit
+    assert len(items) == 1 and items[0]['severity'] == 'critical' and items[0]['percent'] == 109.0
 
 
 def test_a_mount_df_gave_no_size_for_is_an_unknown_fill_level():

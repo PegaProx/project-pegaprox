@@ -136,7 +136,20 @@ _EXCLUDED = {
     'san': frozenset({
         ('POST', '/ocfs2/datastores'), ('POST', '/ocfs2/datastores/import'),
         ('DELETE', '/ocfs2/datastores/<storeid>'), ('POST', '/ocfs2/datastores/<storeid>/mount'),
-        ('PUT', '/ocfs2/domain/options'), ('POST', '/ocfs2/aio-fix')}),
+        ('PUT', '/ocfs2/domain/options'), ('POST', '/ocfs2/aio-fix'),
+        # the array and heartbeat preference of a LUN feed the next region plan there
+        ('PUT', '/ocfs2/luns/<wwid>'),
+        ('POST', '/ocfs2/datastores/<storeid>/rescan'), ('POST', '/ocfs2/datastores/<storeid>/grow'),
+        ('POST', '/ocfs2/datastores/<storeid>/evacuate'), ('POST', '/ocfs2/domain/nodes/<node>/rejoin'),
+        ('PUT', '/ocfs2/datastores/<storeid>/options'), ('POST', '/ocfs2/drive-fix'),
+        ('POST', '/ocfs2/guests-recover'), ('GET', '/ocfs2/fast-clone'), ('GET', '/ocfs2/fast-clone/<job_id>'),
+        # a live read on the nodes, one per cluster at a time, held where the cluster is led
+        ('GET', '/ocfs2/datastores/<storeid>/locks'),
+        # the offline work holds the claim like the jobs above; a support bundle carries the SAN
+        # layout and kernel logs of the hosts and is never handed to another site
+        ('POST', '/ocfs2/datastores/<storeid>/fsck'), ('POST', '/ocfs2/datastores/<storeid>/slots'),
+        ('POST', '/ocfs2/support-bundles'), ('GET', '/ocfs2/support-bundles/<bundle_id>'),
+        ('GET', '/ocfs2/support-bundles/<bundle_id>/download')}),
 }
 _ADMIN_PERMS = frozenset({'admin.scripts', 'admin.settings'})
 

@@ -629,11 +629,39 @@ def _member_stats(members, rows, node):
 
 def _spread(stats):
     """(imbalance, fullest, emptiest) over the usable members; (None, None, None) with fewer
-    than two of them, which is no figure at all rather than 0 points."""
+    than two of them, which is no figure at all rather than 0 points. MK Dec 2026 - an OCFS2
+    member at its fill limit, of unknown level or kept from taking disks by its domain is no
+    target (core/ocfs2_fill.py); it may still be the one disks leave."""
+    from pegaprox.core import ocfs2_fill
     usable = sorted((s for s in stats if s.get('usable')), key=lambda s: s['usage_percent'], reverse=True)
     if len(usable) < 2:
         return None, None, None
-    return usable[0]['usage_percent'] - usable[-1]['usage_percent'], usable[0], usable[-1]
+    targets = [s for s in usable[1:] if ocfs2_fill.target_ok(s)]
+    if not targets:
+        return None, None, None
+    return usable[0]['usage_percent'] - targets[-1]['usage_percent'], usable[0], targets[-1]
+
+
+def _ocfs2_members(cluster_id, stats):
+    """The members with what OCFS2 adds to them: the fill level counting the local alloc
+    windows, the limit and whether they take disks. Members on no OCFS2 datastore stay as they
+    are; nothing is read for a cluster without one."""
+    from pegaprox.core import ocfs2_fill
+    from pegaprox.background import ocfs2_aio
+    if not stats or not ocfs2_aio.ocfs2_storages(cluster_id):
+        return stats
+    lv = ocfs2_fill.levels(None, cluster_id)
+    return [ocfs2_fill.member_view(cluster_id, m, lv) for m in stats]
+
+
+def _over_limit(stats):
+    """The usable OCFS2 member at its fill limit, with somewhere to send disks to, or None."""
+    from pegaprox.core import ocfs2_fill
+    full = [s for s in stats if s.get('usable') and (s.get('ocfs2') or {}).get('locked')]
+    others = [s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)]
+    if not full or not others:
+        return None, None
+    return full[0], sorted(others, key=lambda s: s['usage_percent'])[0]
 
 
 def _shared_member(name, rows, online):
@@ -1039,16 +1067,21 @@ def get_storage_cluster_status(cluster_id, sc_id):
             # Cache storage stats for 30 seconds
             _storage_cache.set(cluster_id, cache_key, cached, ttl_seconds=30)
         storage_stats, read_error = cached
+        storage_stats = _ocfs2_members(cluster_id, storage_stats)
         
         # Calculate imbalance within this storage cluster, over the members that could be read
         imbalance, source_storage, target_storage = _spread(storage_stats)
+        # MK Dec 2026 - an OCFS2 member over its fill limit sheds disks whatever the spread says
+        over, to = _over_limit(storage_stats)
+        if over is not None:
+            source_storage, target_storage = over, to
         
         # Generate recommendations if imbalance exceeds threshold
         recommendations = []
         threshold = sc_config.get('threshold', 20)
         max_recommendations = _bounded_worker_int(request.args.get('max_recommendations', 10), 10, 1, 100)
         
-        if imbalance is not None and imbalance > threshold and sc_config.get('enabled', True):
+        if (over is not None or (imbalance is not None and imbalance > threshold)) and sc_config.get('enabled', True):
             local_node = _local_node(source_storage, target_storage)
             
             # Try to get VM list from cache
@@ -1154,18 +1187,11 @@ def get_storage_cluster_status(cluster_id, sc_id):
                     
                     # Check disk is on source storage (must be in this storage cluster)
                     if value.startswith(source_storage['storage'] + ':'):
-                        disk_size = 0
-                        if 'size=' in value:
-                            try:
-                                size_match = value.split('size=')[1].split(',')[0]
-                                if 'G' in size_match:
-                                    disk_size = float(size_match.replace('G', '')) * 1024**3
-                                elif 'M' in size_match:
-                                    disk_size = float(size_match.replace('M', '')) * 1024**2
-                                elif 'T' in size_match:
-                                    disk_size = float(size_match.replace('T', '')) * 1024**4
-                            except:
-                                pass
+                        from pegaprox.core import ocfs2_fill
+                        disk_size = ocfs2_fill.size_of(value) or 0
+                        # a move that would take an OCFS2 target past its fill limit is no recommendation
+                        if not ocfs2_fill.balance_allows(target_storage, disk_size):
+                            continue
                         
                         rec = {
                             'type': 'move_disk',
@@ -1178,7 +1204,9 @@ def get_storage_cluster_status(cluster_id, sc_id):
                             'target': target_storage['storage'],
                             'disk_size': disk_size,
                             'movable': True,
-                            'reason': f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {target_storage['storage']} ({target_storage['usage_percent']}%)"
+                            'reason': (f"Over its OCFS2 fill limit: {source_storage['storage']} "
+                                       f"({source_storage['usage_percent']}%) → {target_storage['storage']}" if over
+                                       else f"Balance: {source_storage['storage']} ({source_storage['usage_percent']}%) → {target_storage['storage']} ({target_storage['usage_percent']}%)")
                         }
                         if vm_type == 'lxc' and vm_status == 'running':
                             rec.update(movable=False, blocked='ct_running', blocked_reason=CT_RUNNING_REASON)
@@ -1301,6 +1329,12 @@ def execute_storage_migration(cluster_id):
         # containers, and the user read '{"data":null}' from the 501
         if vm_type == 'lxc' and vm_status == 'running':
             return jsonify({'error': f'Container {vmid} is running: {CT_RUNNING_REASON}'}), 409
+
+        # MK Dec 2026 - nothing onto an OCFS2 datastore that this disk would take past its fill limit
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type, {disk: target_storage})
+        if fill:
+            return jsonify({'error': fill, 'code': ocfs2_fill.LOCK_CODE}), 409
 
         # MK Nov 2026 - onto OCFS2 a running drive must not be on io_uring, and the moved one
         # gets aio once the move is through
@@ -1516,9 +1550,15 @@ def run_auto_storage_balance():
                             # Cache for 60 seconds
                             _storage_cache.set(cluster_id, cache_key, cached, ttl_seconds=60)
                         storage_stats, read_error = cached
+                        storage_stats = _ocfs2_members(cluster_id, storage_stats)
                         
                         # Calculate imbalance, over the members that could be read and are up
                         imbalance, source, target = _spread(storage_stats)
+                        # MK Dec 2026 - an OCFS2 member over its fill limit sheds one disk per check,
+                        # whatever the spread (core/ocfs2_fill.py)
+                        over, to = _over_limit(storage_stats)
+                        if over is not None:
+                            source, target = over, to
                         if imbalance is None:
                             # said once, not at every check of the group
                             if active_key not in _unbalanceable_groups:
@@ -1531,7 +1571,7 @@ def run_auto_storage_balance():
                         
                         # NS: tolerance deadband to prevent storage ping-pong
                         effective_threshold = sc.get('threshold', 20) + sc.get('tolerance', 5)
-                        if imbalance is None or imbalance <= effective_threshold:
+                        if over is None and (imbalance is None or imbalance <= effective_threshold):
                             # Update last run time
                             with _storage_config_lock:
                                 # Re-find the cluster in case it changed
@@ -1720,6 +1760,16 @@ def run_auto_storage_balance():
                                     continue
                                 
                                 if value.startswith(source_storage + ':'):
+                                    # nothing that takes an OCFS2 target past its fill limit, read right
+                                    # before the move; an unknown level skips this disk, not the loop
+                                    from pegaprox.core import ocfs2_fill
+                                    if not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
+                                        continue
+                                    fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type,
+                                                                     {key: target_storage})
+                                    if fill:
+                                        logging.info(f"Auto-balance: {key} of VM {vmid} stays: {fill}")
+                                        continue
                                     # a running drive on io_uring is not copied onto OCFS2 (core of it in
                                     # background/ocfs2_aio.py); the next guest may go instead
                                     onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(cluster_id, target_storage)

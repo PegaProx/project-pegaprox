@@ -792,7 +792,9 @@ def alert_scope(user, cluster_id):
 # HA rules held off over them, which the maintenance plan does not show such a caller either.
 # Status, counts and the note stay; the note names no guest.
 MAINTENANCE_GUEST_FIELDS = ('failed_vms', 'pending_vms', 'current_vm', 'off_pin_vms',
-                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on')
+                            'templates_moved', 'templates_left', 'ha_rules_off', 'ha_rules_kept_on',
+                            # how the node left its OCFS2 domain: a busy leave names what held a mount
+                            'ocfs2')
 
 
 def sees_whole_maintenance(user, cluster_id):
@@ -1758,9 +1760,14 @@ def rolling_wind_down(mgr, who, settle=15, sleep=time.sleep):
             except Exception as e:
                 logging.error(f"[RollingUpdate] exit of the maintenance of {nn} failed: {e}")
                 ok = False
+            from pegaprox.core import ocfs2_maint
+            job = None if ok else ocfs2_maint.rejoin_job_of(mgr, nn)
             if ok:
                 rolling_runs.change(mgr, node=(nn, {'in_maintenance': False}),
                                     log=f"✓ {nn} maintenance cleared on retry")
+            elif job:
+                # the job takes it out once its datastores are mounted again
+                rolling_runs.change(mgr, log=f"{nn}: maintenance ends through the OCFS2 rejoin job {job}")
             else:
                 rolling_runs.change(mgr, add={'failed_nodes': {'node': nn, 'error': 'Stuck in maintenance after rolling update'}},
                                     log=f"✗ {nn} STILL stuck - run `ha-manager crm-command node-maintenance "

@@ -857,6 +857,17 @@ def migration_target(cluster_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
+    # MK Dec 2026 - the receiving side checks its own storages: no guest lands on an OCFS2
+    # datastore of this cluster at its fill limit
+    body = request.get_json(silent=True)
+    names = body.get('storages') if isinstance(body, dict) else None
+    if isinstance(names, list) and names:
+        from pegaprox.core import ocfs2_fill
+        from pegaprox.globals import cluster_managers
+        fill = ocfs2_fill.refusal(cluster_managers.get(cluster_id), cluster_id,
+                                  [n for n in names if isinstance(n, str)], 'migration')
+        if fill:
+            return _fail(409, ocfs2_fill.LOCK_CODE, fill)
     try:
         # the member that sent it, which follows the task and drops the token: the account's
         # home only when that is the same site (not for one signed in through its home)

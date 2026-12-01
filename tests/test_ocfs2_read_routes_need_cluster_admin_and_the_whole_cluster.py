@@ -110,6 +110,18 @@ def test_the_admin_and_a_cluster_admin_read_the_whole_status(world, kind):
     assert world.logins.count == {}
 
 
+def test_a_cluster_admin_reads_the_array_region_and_preference_of_each_datastore_lun(world):
+    """The datastore entries carry the LUN's array, its place among the heartbeat regions and
+    whether it may carry one (the region badge and the heartbeat select of the panel)."""
+    from pegaprox.core import ocfs2_state
+    _status_entry(ITEMS, UNKNOWN)
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region'], ds['region_pref']) == (None, None, 'auto')
+    ocfs2_state.set_lun(CID, N.DATA, array_key='array-b', region_pref='prefer')
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region'], ds['region_pref']) == ('array-b', None, 'prefer')
+
+
 def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     _status_entry(ITEMS, UNKNOWN)
     r = world.as_['operator'].get(STATUS)
@@ -128,7 +140,10 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
                                 'snapshot_mode': 'internal', 'offline': None,
                                 'options': {'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
-                                            'fill_limit': 90}}]
+                                            'fill_limit': 90},
+                                # no figure the lock could go by yet, and no look at the LUN
+                                'fill_limit': 90, 'effective_pct': None, 'locked': None, 'reserve_bytes': None,
+                                'lun_size_bytes': None, 'can_grow': False}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 

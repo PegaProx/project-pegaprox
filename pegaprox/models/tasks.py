@@ -78,6 +78,8 @@ class MaintenanceTask:
         # MK Nov 2026 (#1395) - guests Proxmox HA refused the move we asked for and moves off
         # the node itself: pending until the wait, not failed
         self.left_to_ha = []
+        # MK Dec 2026 - how a node of an OCFS2 domain left it for this maintenance (core/ocfs2_maint.py)
+        self.ocfs2 = None
 
     def to_dict(self):
         return {
@@ -100,6 +102,7 @@ class MaintenanceTask:
             'ha_rules_off': self.ha_rules_off,
             'ha_rules_kept_on': self.ha_rules_kept_on,
             'off_pin_vms': self.off_pin_vms,
+            'ocfs2': self.ocfs2,
         }
 
 
@@ -119,6 +122,8 @@ class UpdateTask:
         self.reboot_issued = False
         self.back_online = False
         self.reboot_waited = 0
+        # why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
+        self.reboot_held = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -140,6 +145,7 @@ class UpdateTask:
             'output_lines': self.output_lines[-20:],  # Last 20 lines for UI
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
+            'reboot_held': self.reboot_held,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
 

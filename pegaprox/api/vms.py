@@ -1905,6 +1905,13 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     if _qerr:
         return _qerr
 
+    # MK Dec 2026 - no restore onto an OCFS2 datastore at its fill limit; without a storage
+    # Proxmox VE picks one, which may be such a datastore
+    from pegaprox.core import ocfs2_fill
+    _fill = ocfs2_fill.restore_refusal(manager, cluster_id, target_storage)
+    if _fill:
+        return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
+
     try:
         host, port = manager.host, manager.api_port
         session = manager._create_session()
@@ -3517,6 +3524,16 @@ def set_maintenance_mode(cluster_id, node_name):
     usr = getattr(request, 'session', {}).get('user', 'system')
 
     if enable:
+        # MK Dec 2026 - a node of an OCFS2 domain goes only while the domain can spare it; a
+        # domain below three nodes takes the node name typed as the admin's word
+        if getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+            from pegaprox.core import ocfs2_maint
+            small = ocfs2_maint.typed_text(data.get('accept_small_domain'))
+            refused = ocfs2_maint.maintenance_refusal(
+                mgr, node_name, accepted=('ocfs2_domain_small',) if small == node_name else ())
+            if refused:
+                return jsonify({'error': refused['message'], 'code': 'OCFS2_MAINTENANCE_REFUSED',
+                                'reason': refused['code'], 'typed': refused.get('typed')}), 409
         # #763, #954 - the evacuation options of the rolling update, for this
         # node: its templates move with it, and the negative affinity rules over its guests
         # are off until it leaves maintenance. Both off unless asked for, Proxmox only.
@@ -3547,13 +3564,7 @@ def set_maintenance_mode(cluster_id, node_name):
             'task': task.to_dict()
         })
     else:
-        success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
-        if success:
-            log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode", cluster=mgr.config.name)
-            broadcast_action('maintenance_exit', 'node', node_name, {}, cluster_id, usr)
-            return jsonify({'message': f'Exited maintenance mode for {node_name}'})
-        else:
-            return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
+        return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance', methods=['GET'])
 @require_auth(perms=['node.view'])
@@ -3595,14 +3606,31 @@ def exit_maintenance_mode_api(cluster_id, node_name):
     
     mgr = cluster_managers[cluster_id]
     usr = getattr(request, 'session', {}).get('user', 'system')
-    success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
+    return _maintenance_exit(mgr, cluster_id, node_name, usr)
 
+
+def _maintenance_exit(mgr, cluster_id, node_name, usr):
+    """The answer of a maintenance exit. MK Dec 2026 - a node of an OCFS2 domain mounts its
+    datastores again first: the exit starts that job and answers 202, the job takes the node out
+    once it is through; 409 when it could not start or OCFS2 changes are off and a datastore is
+    not mounted."""
+    in_maint = node_name in (getattr(mgr, 'nodes_in_maintenance', None) or {})
+    success = mgr.exit_maintenance_mode(node_name, **_maintenance_extras(mgr, who=usr))
     if success:
         log_audit(usr, 'node.maintenance_exited', f"Node {node_name} exited maintenance mode", cluster=mgr.config.name)
         broadcast_action('maintenance_exit', 'node', node_name, {}, cluster_id, usr)
         return jsonify({'message': f'Exited maintenance mode for {node_name}'})
-    else:
-        return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
+    held = (getattr(mgr, '_maint_exit_held', None) or {}).get(node_name) if in_maint else None
+    if held:
+        from pegaprox.core import ocfs2_maint
+        job = ocfs2_maint.rejoin_job_of(mgr, node_name)
+        if job:
+            log_audit(usr, 'node.maintenance_exit_started', f"Node {node_name} leaves maintenance through the OCFS2 "
+                      f"rejoin job {job}", cluster=mgr.config.name)
+            return jsonify({'message': f'{node_name} mounts its OCFS2 datastores again first and then leaves '
+                                       f'maintenance', 'job_id': job, 'code': 'OCFS2_REJOIN_STARTED'}), 202
+        return jsonify({'error': held, 'code': 'OCFS2_REJOIN_FAILED'}), 409
+    return jsonify({'error': f'Node {node_name} is not in maintenance mode'}), 400
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node_name>/maintenance/acknowledge', methods=['POST'])
@@ -4117,6 +4145,13 @@ def remove_node_from_cluster(cluster_id, node_name):
     if not data.get('confirm'):
         return jsonify({'success': False, 'error': 'Confirmation required'}), 400
 
+    # MK Dec 2026 - a node of an OCFS2 domain leaves the domain first: taken out of the
+    # Proxmox VE cluster alone, every member's o2cb still counts it and its slot stays taken
+    from pegaprox.core import ocfs2_members
+    _member = ocfs2_members.membership_refusal(cluster_id, node_name)
+    if _member:
+        return jsonify({'success': False, 'error': _member[1], 'code': 'OCFS2_DOMAIN_MEMBER'}), _member[0]
+
     # #941 - pvecm delnode goes over SSH, and with SSH switched off the stored key used
     # to log in here all the same
     _blocked = ssh_blocked_for(mgr)
@@ -4449,6 +4484,13 @@ def node_action_api(cluster_id, node_name, action):
     maintenance_task = mgr.nodes_in_maintenance[node_name]
     if maintenance_task.status not in ['completed', 'completed_with_errors']:
         return jsonify({'error': 'Evacuation still in progress'}), 400
+
+    # MK Dec 2026 - the same gate as before a rolling update's reboot: the OCFS2 domain can spare
+    # the node, its next kernel runs OCFS2, a mount still there is left on the way
+    from pegaprox.core import ocfs2_maint
+    held = ocfs2_maint.reboot_refusal(mgr, node_name)
+    if held:
+        return jsonify({'error': held['message'], 'code': 'OCFS2_REBOOT_HELD', 'reason': held['code']}), 409
     
     user = getattr(request, 'session', {}).get('user', 'system')
     
@@ -5162,6 +5204,18 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
 
     manager = cluster_managers[cluster_id]
     data = request.json or {}
+    method = data.get('method', 'copy')
+    if method not in ('copy', 'reflink'):
+        return jsonify({'error': "method: 'copy' or 'reflink'"}), 400
+    if method == 'reflink':
+        # MK Dec 2026 - a fast clone runs a step as root on a node of the OCFS2 domain: never for
+        # a caller confined to part of the cluster, never through another site
+        if request.session.get('fed_relay'):
+            return jsonify({'error': 'A fast clone is started at the site that leads the cluster',
+                            'code': 'relayed'}), 403
+        _cerr = require_unconfined(cluster_id, user=user)
+        if _cerr:
+            return _cerr
     # MK Nov 2026 - on Proxmox VE the target node goes into the Cloud-Init config path below:
     # a node name only (XCP-ng takes no target and its host names may hold spaces)
     from pegaprox.utils.sanitization import validate_hostname
@@ -5203,6 +5257,27 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             quota_hold_alive(vmids=[newid])
         else:
             return jsonify({'error': 'Could not get next VMID'}), 500
+
+    if method == 'reflink':
+        from pegaprox.core import ocfs2_clone
+        from pegaprox.utils.audit import get_client_ip
+        if not str(newid).isdigit() or not 1 <= int(newid) <= 999999999:
+            return jsonify({'error': 'newid: a VM id'}), 400
+        # the Cloud-Init keys go into the create of the new VM, not onto it afterwards
+        try:
+            job = ocfs2_clone.start(cluster_id, manager, node, vmid, int(newid), name=data.get('name'),
+                                    description=data.get('description'), target_node=data.get('target_node'),
+                                    target_storage=data.get('target_storage'),
+                                    ci={k: data[k] for k in ocfs2_clone.CI_KEYS if data.get(k)},
+                                    user=request.session.get('user', ''), ip=get_client_ip())
+        except ocfs2_clone.CloneRefused as e:
+            return jsonify({'error': e.message, 'code': e.code}), e.status
+        log_audit(request.session.get('user', 'system'), 'vm.cloned',
+                  f"QEMU {vmid} cloned to {newid}" + (f" as '{data.get('name')}'" if data.get('name') else '')
+                  + ' (fast clone)', cluster=manager.config.name)
+        push_immediate_update(cluster_id, delay=0.5)
+        return jsonify({'success': True, 'method': 'reflink', 'newid': int(newid), 'job_id': job['id'],
+                        **({'quota_warning': _qwarn} if _qwarn else {})}), 202
 
     result = manager.clone_vm(
         node=node,
@@ -10486,6 +10561,13 @@ def _execute_replication(job, paced=False):
             _update_repl_status(db, job_id, 'error', why)
             logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
             return
+        # MK Dec 2026 - the replica lands whole on target_storage: not on an OCFS2 datastore at its fill limit
+        from pegaprox.core import ocfs2_fill
+        why = ocfs2_fill.remote_refusal(source_mgr, source_node, vmid, vm_type, target_cid, target_storage)
+        if why:
+            _update_repl_status(db, job_id, 'error', why)
+            logging.error(f"[XCREPL] Job {job_id}: ABORT - {why}")
+            return
 
         logging.info(f"[XCREPL] Job {job_id}: replicating {vm_type}/{vmid} from {source_node} -> {target_node} ({target_cid})")
 
@@ -14191,6 +14273,15 @@ def cross_cluster_migrate_api():
 
     source_manager = cluster_managers[source_cluster_id]
     target_manager = cluster_managers[target_cluster_id]
+
+    # MK Dec 2026 - the disks are copied onto the target's storages: none onto an OCFS2
+    # datastore there at its fill limit
+    if not _dry:
+        from pegaprox.core import ocfs2_fill
+        _fill = ocfs2_fill.remote_refusal(source_manager, source_node, vmid, vm_type, target_cluster_id,
+                                          target_storage)
+        if _fill:
+            return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
 
     # MK Oct 2026 - the quota before the preflight (a refused preflight answers 409 and lets the
     # hold go again); a dry run takes no hold, its preflight weighs the quota itself.

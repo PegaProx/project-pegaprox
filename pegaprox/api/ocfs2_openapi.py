@@ -121,10 +121,22 @@ def _store_options():
     }
 
 
+def _store_regions():
+    from pegaprox.core import ocfs2_state
+    return {
+        'array': {'type': 'string', 'description': 'array or controller of the LUN; left out, the probe tells it'},
+        'region_pref': {'type': 'string', 'enum': list(ocfs2_state.REGION_PREFS),
+                        'description': 'whether the LUN should carry a heartbeat region (default auto)'},
+        'placement_ack': {'type': 'boolean', 'description': 'accept that one array carries half or more of the '
+                                                            'heartbeat regions'},
+    }
+
+
 def parts():
     """{(openapi path, method): part} of every route described here."""
     out = {}
-    for group in (_reads, _plan, _writes, _options, _jobs, _generic):
+    for group in (_reads, _plan, _writes, _options, _jobs, _generic, _regions, _members, _operations,
+                  _datapath, _lock_waits, _offline_work):
         for key, part in group().items():
             if key in out:
                 raise ValueError(f'{key[1].upper()} {key[0]} is described twice')
@@ -173,23 +185,26 @@ def _reads():
 
 
 def _plan():
-    from pegaprox.core import ocfs2_state
+    from pegaprox.core import ocfs2_files, ocfs2_state
     creates, stores = 'domain-create', 'datastore-create, datastore-import'
+    offline = 'datastore-fsck, datastore-slots'
     return {
         (f'{BASE}/plan', 'get'): {
             'query': [
                 _q('op', 'The change to plan', {'type': 'string', 'enum': _ops()}, required=True),
                 _q('nodes', f'{creates}: the node names of the domain, comma separated'),
-                _q('hb', f'{creates}: the WWIDs of the heartbeat LUNs, comma separated'),
-                _q('arrays', f'{creates}: one array or controller label per heartbeat LUN, comma '
-                             f'separated, in the order of hb'),
+                _q('hb', f'{creates}: the WWIDs of up to 5 heartbeat LUNs besides the datastore LUN, comma separated'),
+                _q('arrays', f'{creates}: one array or controller name per heartbeat LUN, comma separated, in the '
+                             f'order of hb; an empty one leaves it to what the probe finds'),
                 _q('name', f'{creates}: the display name of the domain, up to 64 characters'),
                 _q('packages', f'{creates}: 1 lets the job install missing packages (default 0)', _FLAG),
                 _q('aio_autofix', f'{creates}: the aio auto-fix of the domain (default 1)', _FLAG),
                 _q('ha_maintenance', f'{creates}: HA maintenance on a missing mount (default 1)', _FLAG),
-                _q('wwid', f'{stores}: the WWID of the LUN'),
-                _q('storeid', f'{stores}, datastore-delete, datastore-mount: the storage id'),
-                _q('slots', 'datastore-create: node slots, 0 for twice the nodes of the domain (default 0)',
+                _q('wwid', f'{creates}, {stores}: the WWID of the datastore LUN; heartbeat-add: of the LUN to format'),
+                _q('storeid', f'{creates}, {stores}, datastore-delete, datastore-mount, datastore-rescan, '
+                              f'datastore-grow, datastore-evacuate, {offline}: the storage id'),
+                _q('slots', f'{creates}, datastore-create: node slots, 0 for twice the nodes of the domain (default 0); '
+                            'datastore-slots: the node slots it gets, more than it has',
                    {'type': 'integer', 'minimum': 0, 'maximum': ocfs2_state.SLOTS_MAX}),
                 _q('snapshot_mode', f'{stores}: default internal',
                    {'type': 'string', 'enum': list(ocfs2_state.SNAPSHOT_MODES)}),
@@ -201,6 +216,35 @@ def _plan():
                    {'type': 'string', 'enum': list(ocfs2_state.RECLAIM_MODES)}),
                 _q('release', 'datastore-mount: 1 brings back a datastore whose fsck did not end clean (default 0)',
                    _FLAG),
+                _q('array', f'{creates}, {stores}, heartbeat-add: the array or controller of the LUN; left out, the '
+                            f'probe tells it'),
+                _q('region_pref', f'{stores}: whether the LUN should carry a heartbeat region (default auto)',
+                   {'type': 'string', 'enum': list(ocfs2_state.REGION_PREFS)}),
+                _q('region_target', f'{creates}, regions-apply: heartbeat regions the domain aims for (default 4)',
+                   {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)}),
+                _q('primary_array', f'{creates}, regions-apply: the array whose outage the domain does not survive'),
+                _q('placement_ack', 'every op that may move regions: 1 accepts that one array carries half or more '
+                                    'of them (default 0)', _FLAG),
+                _q('single_region_ack', f'{creates}: 1 starts the domain with one region when fewer than 3 LUNs can '
+                                        f'carry one (default 0)', _FLAG),
+                _q('keep_as_heartbeat', 'datastore-delete: 1 keeps the LUN as a heartbeat LUN when its region cannot '
+                                        'go (default 0)', _FLAG),
+                _q('wwids', 'heartbeat-release: 1 to 5 heartbeat LUNs, comma separated'),
+                _q('adopt', "regions-apply: 1 takes the nodes' state into the database, nothing changes on a node "
+                            "(default 0)", _FLAG),
+                _q('absent_ok', 'regions-apply: 1 goes ahead without the nodes that are off (default 0)', _FLAG),
+                _q('node', 'node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the '
+                           'job install what the node lacks); maint-leave, maint-rejoin, maint-packages: the '
+                           'node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one',
+                   {'type': 'string', 'pattern': f'^{ocfs2_state.NODE_RE.pattern}$'}),
+                _q('mode', 'datastore-fsck: check (the default, changes nothing) or repair',
+                   {'type': 'string', 'enum': list(ocfs2_files.FSCK_MODES)}),
+                _q('remount', 'datastore-fsck: 0 leaves the datastore offline after a clean run (default 1)', _FLAG),
+                _q('stop_guests', 'datastore-slots: 1 shuts the guests with a disk on it down first and starts them '
+                                  'again at the end (default 0)', _FLAG),
+                _q('guests', 'guests-recover: the VM ids to stop, move and start again, 1 to 20, comma separated'),
+                _q('target', 'guests-recover: the healthy node they start on',
+                   {'type': 'string', 'pattern': f'^{ocfs2_state.NODE_RE.pattern}$'}),
             ],
             'responses': {
                 '400': 'Bad request: op is no OCFS2 operation, a value the plan does not take, or not '
@@ -225,8 +269,20 @@ def _writes():
         (f'{BASE}/domain', 'post'): {
             'requestBody': _json({
                 'nodes': {'type': 'array', 'items': {'type': 'string'}},
-                'hb': {'type': 'array', 'items': {'type': 'object', 'required': ['wwid', 'array'],
-                                                  'properties': {'wwid': wwid, 'array': {'type': 'string'}}}},
+                'wwid': wwid,
+                'storeid': storeid,
+                'slots': {'type': 'integer', 'minimum': 0, 'maximum': ocfs2_state.SLOTS_MAX},
+                'snapshot_mode': modes,
+                **_store_options(),
+                'array': {'type': 'string', 'description': 'array or controller of the datastore LUN'},
+                'hb': {'type': 'array', 'maxItems': 5,
+                       'items': {'type': 'object', 'required': ['wwid'],
+                                 'properties': {'wwid': wwid, 'array': {'type': 'string'}}}},
+                'region_target': {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)},
+                'primary_array': {'type': 'string'},
+                'placement_ack': {'type': 'boolean'},
+                'single_region_ack': {'type': 'boolean', 'description': 'start with one heartbeat region when '
+                                                                        'fewer than 3 LUNs can carry one'},
                 'name': {'type': 'string'},
                 'packages': {'type': 'boolean'},
                 'aio_autofix': {'type': 'boolean'},
@@ -234,7 +290,7 @@ def _writes():
                 'digest': _DIGEST,
                 'password': _PASSWORD,
                 'typed': _typed(),
-            }, required=('nodes', 'hb', 'digest', 'password', 'typed')),
+            }, required=('nodes', 'wwid', 'storeid', 'digest', 'password', 'typed')),
             'responses': dict(_PASSWORD_WRITE),
         },
         (f'{BASE}/domain', 'delete'): {'requestBody': confirmed, 'responses': dict(_PASSWORD_WRITE)},
@@ -245,6 +301,7 @@ def _writes():
                 'slots': {'type': 'integer', 'minimum': 0, 'maximum': ocfs2_state.SLOTS_MAX},
                 'snapshot_mode': modes,
                 **_store_options(),
+                **_store_regions(),
                 'digest': _DIGEST,
                 'password': _PASSWORD,
                 'typed': _typed(),
@@ -257,13 +314,21 @@ def _writes():
                 'storeid': storeid,
                 'snapshot_mode': modes,
                 **_store_options(),
+                **_store_regions(),
                 'digest': _DIGEST,
                 'password': _PASSWORD,
             }, required=('wwid', 'storeid', 'digest', 'password')),
             'responses': dict(_PASSWORD_WRITE),
         },
-        (f'{BASE}/datastores/{{storeid}}', 'delete'): {'requestBody': confirmed,
-                                                      'responses': dict(_PASSWORD_WRITE)},
+        (f'{BASE}/datastores/{{storeid}}', 'delete'): {
+            'requestBody': _json({
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+                'keep_as_heartbeat': {'type': 'boolean', 'description': 'keep the LUN as a heartbeat LUN of the '
+                                                                        'domain when its region cannot go'},
+                'placement_ack': {'type': 'boolean'},
+            }, required=('digest', 'password')),
+            'responses': dict(_PASSWORD_WRITE)},
         (f'{BASE}/datastores/{{storeid}}/mount', 'post'): {
             'requestBody': _json({
                 'digest': _DIGEST,
@@ -344,4 +409,418 @@ def _generic():
             '409': 'Switching the firewall on while an OCFS2 domain of the cluster lacks its IPSet or '
                    'its o2net rule (code OCFS2_FIREWALL_RULE_MISSING)',
         }},
+    }
+
+
+def _regions():
+    from pegaprox.core import ocfs2_state
+    wwid = _rx(ocfs2_state.WWID_RE)
+    ack = {'type': 'boolean', 'description': 'accept that one array carries half or more of the heartbeat regions'}
+    return {
+        (f'{BASE}/heartbeat-luns', 'post'): {
+            'requestBody': _json({'wwid': wwid, 'array': {'type': 'string'}, 'placement_ack': ack,
+                                  'digest': _DIGEST, 'password': _PASSWORD, 'typed': _typed()},
+                                 required=('wwid', 'digest', 'password', 'typed')),
+            'responses': dict(_PASSWORD_WRITE),
+        },
+        (f'{BASE}/heartbeat-luns/release', 'post'): {
+            'requestBody': _json({'wwids': {'type': 'array', 'items': wwid, 'minItems': 1, 'maxItems': 5},
+                                  'placement_ack': ack, 'digest': _DIGEST, 'password': _PASSWORD},
+                                 required=('wwids', 'digest', 'password')),
+            'responses': dict(_PASSWORD_WRITE),
+        },
+        (f'{BASE}/regions', 'post'): {
+            'requestBody': _json({
+                'region_target': {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)},
+                'primary_array': {'type': 'string'},
+                'placement_ack': ack,
+                'adopt': {'type': 'boolean', 'description': "take the nodes' state into the database; nothing "
+                                                            "changes on a node"},
+                'absent_ok': {'type': 'boolean', 'description': 'go ahead without the nodes that are off; they get '
+                                                                'the new list before they mount again'},
+                'digest': _DIGEST, 'password': _PASSWORD,
+            }, required=('digest', 'password')),
+            'responses': dict(_PASSWORD_WRITE),
+        },
+        (f'{BASE}/luns/{{wwid}}', 'put'): {
+            'requestBody': _json({'array': {'type': ['string', 'null'],
+                                            'description': 'the array or controller, null for the detected one'},
+                                  'region_pref': {'type': 'string', 'enum': list(ocfs2_state.REGION_PREFS)}}),
+            'responses': {
+                '200': 'Saved: {success, lun}',
+                '400': 'Bad request: not a WWID, neither array nor region_pref, or a value they do not take',
+                '403': _SWITCH_403,
+                '404': 'Cluster not found, or no OCFS2 domain of this cluster owns the LUN',
+                '500': 'The LUN could not be saved',
+                '503': _WRITE_503,
+            },
+        },
+    }
+
+
+DELNODE = '/api/clusters/{cluster_id}/nodes/{node_name}/cluster-membership'
+
+
+def _members():
+    from pegaprox.core import ocfs2_state
+    node = _rx(ocfs2_state.NODE_RE)
+    confirmed = {'digest': _DIGEST, 'password': _PASSWORD}
+    return {
+        (f'{BASE}/domain/nodes', 'post'): {
+            'requestBody': _json({
+                'node': node,
+                'packages': {'type': 'boolean', 'description': 'let the job install the packages the node lacks '
+                                                              '(default false)'},
+                **confirmed,
+            }, required=('node', 'digest', 'password')),
+            'responses': dict(_PASSWORD_WRITE),
+        },
+        (f'{BASE}/domain/nodes/{{node}}', 'delete'): {
+            'requestBody': _json(dict(confirmed), required=('digest', 'password')),
+            'responses': dict(_PASSWORD_WRITE),
+        },
+        (f'{BASE}/domain/nodes/{{node}}/dead', 'post'): {
+            'requestBody': _json({
+                **confirmed,
+                'typed': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 1,
+                          'description': 'the node name, as the plan asks (confirm.type_text)'},
+            }, required=('digest', 'password', 'typed')),
+            'responses': dict(_PASSWORD_WRITE, **{'400': _WRITE_400 + ', or typed is not the node name'}),
+        },
+        (DELNODE, 'delete'): {'responses': {
+            '409': 'The node is a node of an OCFS2 domain of the cluster (code OCFS2_DOMAIN_MEMBER): take it out of '
+                   'the domain first; or the removal needs SSH, which this cluster does not allow',
+            '503': 'Whether the node is a node of an OCFS2 domain could not be read (code OCFS2_DOMAIN_MEMBER); '
+                   'nothing was changed',
+        }},
+    }
+
+
+def _operations():
+    """Rescan, grow, evacuate, rejoin, the tested kernels, and what a domain adds to the
+    maintenance, node action, rolling update, move, snapshot and restore routes."""
+    agreed = _json({'digest': _DIGEST}, required=('digest',))
+    with_password = _json({'digest': _DIGEST, 'password': _PASSWORD}, required=('digest', 'password'))
+    grow_403 = ('Insufficient permissions (cluster.admin and storage.config on the whole cluster), code '
+                'switched_off while OCFS2 changes are off, or code grow_switched_off while online grow is off')
+    nodes = '/api/clusters/{cluster_id}/nodes/{node_name}'
+    kernel_403 = 'Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)'
+    kernel_list = ('The list: {kernels [{kernel, kind, source (shipped or admin), result, note, added_by, '
+                   'added_at}], shipped [release], list_version}')
+    fill_409 = ('An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its '
+                'fill level cannot be read (code OCFS2_FILL_LOCKED)')
+    # text, or a list of one text like the other typed confirmations
+    typed_node = {'oneOf': [{'type': 'string'},
+                            {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 1}]}
+    return {
+        (f'{BASE}/datastores/{{storeid}}/rescan', 'post'): {
+            'requestBody': agreed, 'responses': dict(_PLANNED_WRITE, **{'403': grow_403})},
+        (f'{BASE}/datastores/{{storeid}}/grow', 'post'): {
+            'requestBody': with_password, 'responses': dict(_PASSWORD_WRITE, **{'403': grow_403})},
+        (f'{BASE}/datastores/{{storeid}}/evacuate', 'post'): {
+            'requestBody': agreed, 'responses': dict(_PLANNED_WRITE, **{
+                '403': _SWITCH_403 + ', or vm.config is missing on a guest with a disk to move (code '
+                                     'guest_permission)'})},
+        (f'{BASE}/domain/nodes/{{node}}/rejoin', 'post'): {
+            'requestBody': agreed, 'responses': dict(_PLANNED_WRITE)},
+        ('/api/ocfs2/kernels', 'get'): {'responses': {
+            '200': kernel_list,
+            '403': kernel_403,
+            '500': 'The tested kernels could not be read',
+            '503': 'This is a standby instance: the active one keeps the tested kernels',
+        }},
+        ('/api/ocfs2/kernels', 'post'): {
+            'requestBody': _json({'kernel': {'type': 'string', 'description': 'a release as uname -r prints it, or '
+                                                                             'a series X.Y'},
+                                  'note': {'type': 'string', 'maxLength': 200},
+                                  'password': _PASSWORD}, required=('kernel', 'password')),
+            'responses': {
+                '200': 'Added: the list with success true',
+                '400': 'Bad request: no kernel release or series, or a note that is too long',
+                '401': _PASSWORD_401,
+                '403': kernel_403,
+                '409': 'The kernel is on the shipped list (kernel_shipped) or listed already (kernel_listed)',
+                '429': _TOO_MANY_429,
+                '503': 'This is a standby instance',
+            }},
+        ('/api/ocfs2/kernels/{kernel}', 'delete'): {
+            'requestBody': _json({'password': _PASSWORD}, required=('password',)),
+            'responses': {
+                '200': 'Removed: the list with success true',
+                '400': 'Bad request: no kernel release or series, or no JSON object',
+                '401': _PASSWORD_401,
+                '403': kernel_403,
+                '404': 'The kernel is not on the list',
+                '409': 'The kernel is on the shipped list and stays (kernel_shipped)',
+                '429': _TOO_MANY_429,
+                '503': 'This is a standby instance',
+            }},
+        (f'{nodes}/maintenance', 'put'): {
+            'requestBody': dict(_json({
+                'enable': {'type': 'boolean'},
+                'accept_small_domain': dict(typed_node, description='the node name: a node of an OCFS2 domain '
+                                                                     'below three nodes goes into maintenance '
+                                                                     'all the same')}), required=False),
+            'responses': {
+                '202': 'Leaving maintenance: the node mounts its OCFS2 datastores again first {message, job_id, code '
+                       'OCFS2_REJOIN_STARTED}; the job takes it out of maintenance once it is through',
+                '409': 'The OCFS2 domain of the node cannot spare it now (code OCFS2_MAINTENANCE_REFUSED, reason: the '
+                       'gate code; a domain below three nodes takes accept_small_domain with the node name), or its '
+                       'rejoin could not start (code OCFS2_REJOIN_FAILED)',
+            }},
+        (f'{nodes}/maintenance', 'delete'): {'responses': {
+            '202': 'The node mounts its OCFS2 datastores again first {message, job_id, code OCFS2_REJOIN_STARTED}; '
+                   'the job takes it out of maintenance once it is through',
+            '409': 'The OCFS2 rejoin of the node could not start, or OCFS2 changes are off and a datastore is not '
+                   'mounted there (code OCFS2_REJOIN_FAILED)',
+        }},
+        (f'{nodes}/action/{{action}}', 'post'): {'responses': {
+            '409': 'The OCFS2 domain of the node holds the reboot or shutdown (code OCFS2_REBOOT_HELD, reason: '
+                   'the gate code - another node out, the domain degraded, a kernel without OCFS2 or off the '
+                   'tested list, a region LUN missing, a busy mount)',
+        }},
+        ('/api/clusters/{cluster_id}/updates/rolling/resume', 'post'): {
+            # an empty body continues; each key accepts one kind of risk
+            'requestBody': dict(_json({
+                'accept_quorum_risk': {'type': 'boolean', 'description': 'a run paused for its quorum goes on'},
+                'accept_ocfs2_risk': {'type': 'boolean', 'description': 'a run its OCFS2 domain paused goes on past '
+                                                                         'ocfs2_busy or ocfs2_domain_small'},
+                'typed': dict(typed_node, description='the node name, for ocfs2_domain_small')}), required=False),
+            'responses': {'400': 'Bad request: not paused, nothing to accept for this pause, or the node name not typed '
+                                 'for ocfs2_domain_small (code typed)'},
+        },
+        ('/api/clusters/{cluster_id}/storage-balancing/migrate', 'post'): {'responses': {'409': fill_409}},
+        ('/api/clusters/{cluster_id}/templates/deploy', 'post'): {'responses': {'409': fill_409}},
+        ('/api/cross-cluster-migrate', 'post'): {
+            'responses': {'409': 'The migration preflight blocks it, the login of the target cluster may make no '
+                                 'migration token, or ' + fill_409[0].lower() + fill_409[1:]}},
+        ('/api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}/backups/restore', 'post'): {
+            'responses': {'409': 'Proxmox VE refused the restore over a guest the backup is not of (code '
+                                 'IDENTITY_MISMATCH), or ' + fill_409[0].lower() + fill_409[1:]
+                                 + ', or no target storage was named while one of them is'}},
+    }
+
+
+def _datapath():
+    from pegaprox.core import ocfs2_clone, ocfs2_datapath, ocfs2_state
+    storeid = _rx(ocfs2_state.STOREID_RE)
+    clone = '/api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}/clone'
+    guests = {'type': 'array', 'items': {'type': 'object', 'required': ['vmid'],
+                                         'properties': {'vmid': {'type': 'integer'},
+                                                        'drives': {'type': 'array', 'items': {'type': 'string'}}}},
+              'description': 'The guests and drives to change; left out or empty: every guest the status lists'}
+    return {
+        (f'{BASE}/datastores/{{storeid}}/options', 'put'): {
+            'requestBody': _json({
+                'fill_limit': {'type': 'integer', 'minimum': ocfs2_state.FILL_LIMIT_MIN,
+                               'maximum': ocfs2_state.FILL_LIMIT_MAX,
+                               'description': 'from this fill level PegaProx makes no new disks, clones or '
+                                              'snapshots there; taken while OCFS2 changes are off too'},
+                **_store_options(),
+            }),
+            'responses': {
+                '200': 'Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim}, '
+                       'affects ("new disks only" after a preallocation change)}',
+                '202': 'The daily trim changes through a job that writes the reclaim file on every node: '
+                       '{success, datastore, job_id, job}',
+                '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim and space_reclaim '
+                       'of the values listed, at least one of them',
+                '403': 'Insufficient permissions (cluster.admin and storage.config), the caller does not reach the '
+                       'whole cluster, or code switched_off for anything but fill_limit while OCFS2 changes are off',
+                '404': 'Cluster not found, or no OCFS2 datastore PegaProx manages under this id',
+                '409': 'Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad; the '
+                       'datastore is held offline or under fsck (datastore_offline, fsck_running, '
+                       'offline_state_unknown); another job works on the domain (domain_job_running, claim_held, '
+                       'jobs_unreadable); the datastore left the database meanwhile (datastore_gone)',
+                '500': 'The datastores could not be read, or the database did not keep the change (the storage '
+                       'is put back, or both values are named)',
+                '502': 'Proxmox VE did not read or did not take the preallocation of the storage',
+                '503': _WRITE_503,
+            },
+        },
+        (f'{BASE}/drive-fix', 'post'): {
+            'requestBody': _json({'guests': guests,
+                                  'what': {'type': 'array', 'items': {'type': 'string', 'enum': ['discard',
+                                                                                                 'error_policy']},
+                                           'description': 'discard=on, werror/rerror=stop; both when left out'}}),
+            'responses': {
+                '202': _STARTED_202,
+                '400': 'Bad request: guests is no list of {vmid, drives}, what names another change, or a VM or '
+                       'drive the status does not list for this fix',
+                '403': _SWITCH_403,
+                '404': 'Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster',
+                '409': 'No VM is listed with a drive this fix changes, or a drive fix runs in this cluster already',
+                '503': _WRITE_503,
+            },
+        },
+        (f'{BASE}/guests-recover', 'post'): {
+            'requestBody': _json({
+                'guests': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 1,
+                           'maxItems': ocfs2_datapath.RECOVER_MAX},
+                'target': {'type': 'string', 'description': 'the domain node the guests start on'},
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+            }, required=('guests', 'target', 'digest', 'password')),
+            'responses': {
+                **_PASSWORD_WRITE,
+                '403': _SWITCH_403 + ', or vm.migrate is missing on one of the guests',
+            },
+        },
+        (f'{BASE}/fast-clone', 'get'): {
+            'query': [
+                _q('node', 'The node of the VM', required=True),
+                _q('vmid', 'The VM', {'type': 'integer', 'minimum': 1}, required=True),
+                _q('target_storage', 'The storage the clone is asked for; a fast clone stays on the source one'),
+                _q('target_node', 'The node the clone is made on; the source node when left out'),
+            ],
+            'responses': {
+                '200': '{eligible, datastore, storage, refusals [{code, severity, message}], disks [{key, '
+                       'volume, size_bytes}], features_known}; refusals carry fast_clone_off while the switch is off',
+                '400': 'Bad request: node, vmid, target_storage or target_node is not one',
+                '403': 'Insufficient permissions (vm.clone on the VM), or the caller does not reach the whole '
+                       'cluster',
+                '404': _NOT_FOUND_404,
+                '500': 'Whether a fast clone is possible could not be told',
+                '503': _STANDBY_503,
+            },
+        },
+        (f'{BASE}/fast-clone/{{job_id}}', 'get'): {
+            'responses': {
+                '200': '{id, state, error, created_at, finished_at, newid, steps}',
+                '403': 'Insufficient permissions (vm.clone), or the caller does not reach the whole cluster',
+                '404': 'No fast clone job of this id that the caller started (a cluster.admin sees every one)',
+                '500': 'The job could not be read',
+                '503': 'This is a standby instance',
+            },
+        },
+        (clone, 'post'): {
+            'requestBody': {'required': False, 'content': {'application/json': {'schema': {'type': 'object',
+                'properties': {
+                    'newid': {'type': 'integer', 'description': 'the next free id when left out'},
+                    'name': {'type': 'string'},
+                    'description': {'type': 'string'},
+                    'full': {'type': 'boolean', 'description': 'a full clone (default) or a linked one'},
+                    'target_node': {'type': 'string'},
+                    'target_storage': {'type': 'string'},
+                    'method': {'type': 'string', 'enum': ['copy', 'reflink'],
+                               'description': 'reflink: a fast clone on the OCFS2 datastore of the VM, behind '
+                                              'ocfs2_fast_clone; never falls back to a copy'},
+                    **{k: {'type': 'string'} for k in ocfs2_clone.CI_KEYS},
+                }}}}},
+            'responses': {
+                '202': 'method reflink: the fast clone job started: {success, method, newid, job_id}; follow it '
+                       'with GET .../ocfs2/fast-clone/{job_id}',
+                '400': 'Bad request: method is neither copy nor reflink, an invalid target node or new id',
+                '403': 'Insufficient permissions, a VM id outside the tenant range, the tenant quota, or for '
+                       'reflink a caller confined to part of the cluster or a request relayed from another site '
+                       '(code relayed), or OCFS2 changes switched off (code switched_off)',
+                '404': 'Cluster not found',
+                '409': 'method reflink refused with the code of the first reason (fast_clone_off, vm_not_stopped, '
+                       'vm_has_snapshots, disk_elsewhere, linked_clone_source, datastore_full, domain_busy, '
+                       'newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally',
+                '500': 'The clone could not be started',
+                '503': 'For reflink: this is a standby instance',
+            },
+        },
+    }
+
+
+def _lock_waits():
+    return {
+        (f'{BASE}/datastores/{{storeid}}/locks', 'get'): {
+            'query': [_q('node', 'The node of the domain whose lock waiters to read', required=True)],
+            'responses': {
+                **_LIVE_READ,
+                '200': 'The oldest waiters on that node: {storeid, node, stats (false: the kernel keeps no lock '
+                       'times, null: unknown), lockres, waiting, waiters [{lock, type, inode, path, vmid, wait_ms, '
+                       'level, wants, master, master_number, holders [{node, level}] | null, waiting_on_master '
+                       '[{node, level, queue}] | null}], unread [the masters that gave no answer]}',
+                '400': 'Bad request: no datastore id, no node or one outside the domain, or not a Proxmox VE '
+                       'cluster',
+                '404': 'Cluster not found, or the datastore is none of an OCFS2 domain PegaProx manages here',
+                '500': 'The lock waits could not be read',
+                '502': 'The node gave no whole answer: no login, debugfs.ocfs2 missing, or the datastore is not '
+                       'mounted there',
+            },
+        },
+    }
+
+
+def _offline_work():
+    """The checks and slot changes of a datastore, and the support bundle of a domain."""
+    from pegaprox.core import ocfs2_bundle, ocfs2_files, ocfs2_state
+    bid = 'a support bundle of this cluster that this instance holds'
+    typed_sid = {'type': 'array', 'items': {'type': 'string'},
+                 'description': 'the storeid, whole: asked for a repair and for a slot change (confirm.type_text '
+                                'of the plan)'}
+    offline = {
+        **_PASSWORD_WRITE,
+        '400': _WRITE_400 + ', or typed is not what the plan asks to type (code typed)',
+        '403': _SWITCH_403 + '; it needs cluster.admin and storage.config',
+    }
+    gone = 'Cluster not found, or the bundle is gone (code bundle_gone): it expired, or PegaProx restarted or failed over'
+    bundle_read = {
+        '400': 'Bad request: not the id of a support bundle',
+        '403': _DENIED_403,
+        '404': gone,
+        '503': 'This is a standby instance: support bundles are kept on the active one',
+    }
+    return {
+        (f'{BASE}/datastores/{{storeid}}/fsck', 'post'): {
+            'requestBody': _json({
+                'mode': {'type': 'string', 'enum': list(ocfs2_files.FSCK_MODES),
+                         'description': 'check (fsck.ocfs2 -fn, changes nothing, the default) or repair (-fy)'},
+                'node': {'type': 'string', 'pattern': f'^{ocfs2_state.NODE_RE.pattern}$',
+                         'description': 'the node that runs fsck; left out, the fit node with the lowest o2cb number'},
+                'remount': {'type': 'boolean', 'description': 'mount it again once fsck ends clean (default true)'},
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+                'typed': typed_sid,
+            }, required=('digest', 'password')),
+            'responses': dict(offline),
+        },
+        (f'{BASE}/datastores/{{storeid}}/slots', 'post'): {
+            'requestBody': _json({
+                'slots': {'type': 'integer', 'minimum': 2, 'maximum': ocfs2_state.SLOTS_MAX,
+                          'description': 'the node slots it gets, more than it has'},
+                'stop_guests': {'type': 'boolean', 'description': 'shut the guests with a disk on it down through '
+                                                                  'Proxmox VE first and start them again at the end '
+                                                                  '(default false: running guests refuse)'},
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+                'typed': typed_sid,
+            }, required=('slots', 'digest', 'password', 'typed')),
+            'responses': dict(offline, **{'403': offline['403'] + ', and with stop_guests vm.stop and vm.start on '
+                                                                  'every guest it shuts down (code guest_permission)'}),
+        },
+        (f'{BASE}/support-bundles', 'post'): {
+            'requestBody': _json({'domain': {'type': 'string', 'pattern': f'^{ocfs2_bundle.NAME_RE.pattern}$',
+                                             'description': 'the OCFS2 domain, managed or discovered'}},
+                                 required=('domain',)),
+            'responses': {
+                '202': 'Collecting: {success, bundle_id, bundle}',
+                '400': 'Bad request: domain is not the name of a domain, or not a Proxmox VE cluster',
+                '403': _DENIED_403,
+                '404': 'Cluster not found, or PegaProx knows no OCFS2 domain of that name in this cluster',
+                '409': 'A bundle of this cluster is being collected (code bundle_running, with its bundle_id), or '
+                       'others are (code bundle_busy)',
+                '429': f'{ocfs2_bundle.PER_HOUR} bundles of this cluster in the last hour (code bundle_rate)',
+                '500': 'The support bundle could not be started',
+                '503': _STANDBY_503,
+            },
+        },
+        (f'{BASE}/support-bundles/{{bundle_id}}', 'get'): {
+            'description': f'The state of {bid}: {{id, domain, state (running, done, failed), nodes {{node: {{state, '
+                           f'bytes, cut, error}}}}, size_bytes, sha256, created_at, expires_at, error, filename}}',
+            'responses': dict(bundle_read),
+        },
+        (f'{BASE}/support-bundles/{{bundle_id}}/download', 'get'): {
+            'description': f'The file of {bid}, application/gzip, once it is done; X-Content-SHA256 carries its '
+                           f'sha256',
+            'responses': {
+                **bundle_read,
+                '200': 'The bundle, application/gzip, as an attachment',
+                '409': 'The bundle is still being collected (code bundle_running) or failed (code bundle_failed)',
+            },
+        },
     }
