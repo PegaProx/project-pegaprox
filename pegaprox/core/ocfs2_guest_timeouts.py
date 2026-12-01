@@ -18,7 +18,8 @@ without any). The guest tools of ESXi raise these timeouts as a margin (180 s on
                  below the value plus such disks there now, on Windows TimeOutValue, which the
                  disk driver reads when it starts. Read back afterwards; only what reads back
                  counts as done. No command goes into a guest once the call has given up on
-                 it; one that was sent and did not report back is said to be unconfirmed
+                 it; one that Proxmox VE took and that did not report back as set (no answer,
+                 an agent error, an answer that cannot be read) is said to be unconfirmed
   items()        the status (ocfs2_eval._ITEM_MODULES): an info item until a check ran for
                  the domain, then a warning naming the guests that read less than recommended
 
@@ -424,8 +425,9 @@ def _start_exec(mgr, path, argv, timeout, read):
     return mgr._api_post(_url(mgr, path), data={'command': list(argv)}, timeout=timeout)
 
 
-def _exec(mgr, base, argv, end, read):
-    """(exitcode, out, err) of a command the guest agent ran to its end. Raises _Skip."""
+def _exec(mgr, base, argv, end, read, sent=None):
+    """(exitcode, out, err) of a command the guest agent ran to its end. Raises _Skip. sent,
+    a list, gets True once Proxmox VE took the command: from then on the guest may run it."""
     try:
         resp = _start_exec(mgr, f'{base}/agent/exec', argv, _timeout(end), read)
     except _Skip:
@@ -434,6 +436,8 @@ def _exec(mgr, base, argv, end, read):
         raise _Skip('unreadable', f'Proxmox VE gave no answer ({type(e).__name__})')
     if resp.status_code != 200:
         raise _refusal(resp, 'the command in the guest')
+    if sent is not None:
+        sent.append(True)
     pid = (_data(resp) or {}).get('pid') if isinstance(_data(resp), dict) else None
     if type(pid) is not int:
         raise _Skip('agent_error', 'the guest agent started no command')
@@ -608,15 +612,15 @@ def _row(vmid, where, osname, disks, rec):
             'min_s': low}
 
 
-def _write(mgr, base, osname, rec, end):
+def _write(mgr, base, osname, rec, end, sent):
     if osname == 'windows':
         code, _out, _err = _exec(mgr, base, ['reg', 'add', DISK_SERVICE, '/v', 'TimeOutValue', '/t', 'REG_DWORD',
-                                             '/d', str(int(rec)), '/f'], end, False)
+                                             '/d', str(int(rec)), '/f'], end, False, sent)
         if code != 0:
             raise _Skip('write_failed', f'reg add ended with exit {code}')
         return
     code, out, _err = _exec(mgr, base, ['/bin/sh', '-c', WRITE_LINUX, 'pegaprox', str(int(rec)),
-                                        udev_below(int(rec))], end, False)
+                                        udev_below(int(rec))], end, False, sent)
     lines = [ln.strip() for ln in out.split('\n') if ln.strip()]
     bad = [ln for ln in lines if ln.startswith(('failed', 'refused'))]
     if code != 0 or bad or 'written' not in lines:
@@ -626,6 +630,7 @@ def _write(mgr, base, osname, rec, end):
 def _set_one(mgr, vmid, where, storages, rec, window=None):
     window = window or _Window(_mono() + CALL_BUDGET)
     end = _end_of(window)
+    sent = []
     try:
         base, _cfg, osname = _guest(mgr, vmid, where, storages, end)
         # a guest that waits long enough already keeps what it has: a longer timeout an admin
@@ -636,18 +641,22 @@ def _set_one(mgr, vmid, where, storages, rec, window=None):
         if not window.claim(vmid, end):
             raise _Skip('no_time', 'too little of the call was left to change it; nothing was sent')
         try:
-            _write(mgr, base, osname, rec, end)
+            _write(mgr, base, osname, rec, end, sent)
             disks = _read(mgr, base, osname, end)
         except _Skip as s:
-            # sent, and the guest may have run it: no answer is no "not set"
-            if s.code in ('no_time', 'unreadable'):
-                raise _Skip('unconfirmed', f'the change was sent and did not report back ({s.why}); check the '
-                                           f'guest again')
+            # Proxmox VE took the change, or gave no answer to it: the guest may have run it, so
+            # nothing that follows is a "not set"
+            if sent or s.code in ('no_time', 'unreadable'):
+                raise _Skip('unconfirmed', f'the change was sent and did not report back as set ({s.why}); '
+                                           f'check the guest again')
             raise
     except _Skip as s:
         return {'skip': (s.code, s.why)}
     except Exception as e:
         log.warning(f"[OCFS2] setting the disk timeouts of VM {vmid}: {type(e).__name__}: {e}")
+        if sent:
+            return {'skip': ('unconfirmed', f'the change was sent and the check broke off ({type(e).__name__}); '
+                                            f'check the guest again')}
         return {'skip': ('write_failed', f'the change broke off ({type(e).__name__})')}
     row = _row(vmid, where, osname, disks, rec)
     if not row['ok']:
@@ -730,8 +739,8 @@ def apply(mgr, cid, d, vmids, user='', ip=None):
     each audited. {'domain', 'recommended_s', 'done', 'failed' [{vmid, code, reason}],
     'restart_needed', 'unchanged'}: Windows reads TimeOutValue when its disk driver starts;
     unchanged are guests done that waited long enough before. A failed guest of code
-    unconfirmed got the change and did not report back; no guest gets one after this returns.
-    Raises CheckError."""
+    unconfirmed got the change and did not report back as set; no guest gets one after this
+    returns. Raises CheckError."""
     basis = basis_for(cid, d)
     rec = basis['recommended_s']
     found, storages = _domain_guests(mgr, d)

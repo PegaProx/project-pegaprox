@@ -78,6 +78,65 @@ def test_offline_the_dead_one_leaves_with_the_domain_down_and_the_domain_comes_b
         assert FR.node_regions(env.c, n) == [r['uuid'] for r in d['regions']], n
 
 
+def _offline_grows(env):
+    """Three regions, the domain running with both datastores mounted; offline to five."""
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    before = ocfs2_state.list_domains(CID)[0]
+    params = dict(APPLY, offline=True, region_target=5)
+    assert plan(env, 'regions-apply', params).ok
+    return before, params
+
+
+def _old_set_everywhere(env, before):
+    """Every node holds and runs the region set of `before` again, nothing else."""
+    from pegaprox.core import ocfs2_files as F
+    d = ocfs2_state.list_domains(CID)[0]
+    assert [r['uuid'] for r in d['regions']] == [r['uuid'] for r in before['regions']]
+    assert d['generation'] == before['generation'] and d['region_target'] == before['region_target']
+    for n, node in env.c.nodes.items():
+        assert F.sha256(node.files[F.CLUSTER_CONF]) == before['generation'], n
+        assert node.online and FR.node_regions(env.c, n) == [r['uuid'] for r in before['regions']], n
+        assert node.maint_marker is None and node.mounts == {'ocfsdata': N.DATA, 'ocfsfree': N.FREE}, n
+
+
+def test_offline_files_that_reached_some_nodes_go_back_on_every_node_before_o2cb_starts(env):
+    # node2 refuses the new files once; node1 and node3 have them already
+    before, params = _offline_grows(env)
+    env.c.fail[('node2', 'install')] = ['no space left']
+    row = run_job(env, 'regions-apply', params)
+    assert row['state'] == 'failed' and 'no space left' in row['error'] and 'rolled back' in row['error'], row
+    _old_set_everywhere(env, before)
+
+
+def test_offline_a_database_step_that_fails_keeps_none_of_it_and_the_old_files_go_back(env, monkeypatch):
+    # the policy part of the step fails after the regions: the rows stay as they were
+    before, params = _offline_grows(env)
+
+    def refuse(*a, **kw):
+        raise ocfs2_state.Ocfs2StateError('the database refused it')
+    monkeypatch.setattr(ocfs2_state, '_update_in', refuse)
+    row = run_job(env, 'regions-apply', params)
+    assert row['state'] == 'failed' and 'the database refused it' in row['error'] and 'rolled back' in row['error']
+    _old_set_everywhere(env, before)
+
+
+def test_offline_the_rewrite_is_one_transaction(env):
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    d = ocfs2_state.list_domains(CID)[0]
+    entry = {'wwid': N.DATA, 'uuid': N.DATA_UUID, 'role': 'datastore'}
+    from pegaprox.core import ocfs2_files as F, ocfs2_regions as RG
+    nxt = RG.with_regions(RG.without_regions(d, [N.REGIONS[1]]), [entry])
+    with pytest.raises(ocfs2_state.Ocfs2StateError):
+        # a generation the rows do not make: neither the drop nor the add stays
+        ocfs2_state.rewrite_regions(N.CLUSTER, CID, drop=[N.REGIONS[1]], add=[entry], expect_generation='0' * 64)
+    assert ocfs2_state.list_domains(CID)[0]['regions'] == d['regions']
+    gen = ocfs2_state.rewrite_regions(N.CLUSTER, CID, drop=[N.REGIONS[1]], add=[entry],
+                                      expect_generation=F.generation(nxt), region_target=4)
+    after = ocfs2_state.list_domains(CID)[0]
+    assert gen == after['generation'] == F.generation(nxt) and after['region_target'] == 4
+    assert [r['uuid'] for r in after['regions']] == [N.REGIONS[0], N.REGIONS[2], N.DATA_UUID]
+
+
 def test_offline_with_a_guest_running_on_the_datastores_is_refused(env):
     import _ocfs2_fake_offline as O
     FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))

@@ -1486,13 +1486,19 @@ def _job(run, plan, action, what, body):
         nodejobs.close_all(shells)
 
 
-def _save_policy(run, d, plan):
+def _policy(plan):
+    """The policy fields of set_region_policy a job keeps; None leaves one as it is."""
     pol = plan.ctx.get('policy') or {}
     rp = plan.ctx.get('region_plan') or {}
     ack = rp.get('ack_key') if plan.params.get('placement_ack') and rp.get('verdict') == 'half_on' else None
-    if pol.get('region_target') or pol.get('primary_array') is not None or ack:
-        ocfs2_state.set_region_policy(d['name'], run.cluster_id, region_target=pol.get('region_target'),
-                                      primary_array=pol.get('primary_array'), placement_ack=ack)
+    return {'region_target': pol.get('region_target') or None, 'primary_array': pol.get('primary_array'),
+            'placement_ack': ack or None}
+
+
+def _save_policy(run, d, plan):
+    fields = _policy(plan)
+    if any(v is not None for v in fields.values()):
+        ocfs2_state.set_region_policy(d['name'], run.cluster_id, **fields)
 
 
 def run_heartbeat_add(run, plan):
@@ -1588,28 +1594,30 @@ def _run_offline(run, plan, shells, d, step, trail):
     up = sorted(n for n, r in res.items() if not r.get('ok') or r.get('online'))
     if up:
         raise nodejobs.StepFailed(step[0], f"o2cb runs or cannot be read on {', '.join(up)}: nothing was written")
+    pair = (ocfs2_files.CLUSTER_CONF, ocfs2_files.DOMAIN_CONF)
     files = ocfs2_files.domain_files(nxt, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                      held=d.get('held') or [], fmt=2)
-    got = FL._install(shells, off['nodes'], files={k: files[k] for k in (ocfs2_files.CLUSTER_CONF,
-                                                                          ocfs2_files.DOMAIN_CONF)})
+    old = ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
+                                   held=d.get('held') or [], fmt=2)
+    # on every node, one whose answer got lost too: the window's o2cb start comes after this
+    # undo, and o2hb fences on nodes that start with different region sets
+    trail.add('cluster.conf and domain.conf of the old regions back on every node',
+              FL._undo_install(shells, off['nodes'], 'old regions', files={k: old[k] for k in pair}))
+    got = FL._install(shells, off['nodes'], files={k: files[k] for k in pair})
     FL._require(run, step[0], got, 'cluster.conf and domain.conf of the new regions')
     step[0] = 'database'
     run.check(step[0])
-    mid = without_regions(d, off['drop'])
-    if off['drop']:
-        ocfs2_state.drop_regions(d['name'], run.cluster_id, off['drop'], expect_generation=ocfs2_files.generation(mid))
-    if off['add']:
-        ocfs2_state.add_regions(d['name'], run.cluster_id, off['add'], expect_generation=ocfs2_files.generation(nxt))
-    ocfs2_state.clear_pending(d['name'], run.cluster_id)
-    _save_policy(run, d, plan)
+    ocfs2_state.rewrite_regions(d['name'], run.cluster_id, drop=off['drop'], add=off['add'],
+                                expect_generation=ocfs2_files.generation(nxt), **_policy(plan))
+    # kept: the nodes keep the new regions, nothing is taken back
+    trail.undo = []
     done = f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
     if not w:
+        trail.settled = 'the regions are changed'
         return done
-    # kept: the domain comes up with the new regions, nothing is taken back
-    trail.undo = []
     trail.settled = 'the regions are changed; the domain may not be back on every node'
     step[0] = 'up'
-    left = W.up(run, shells, ocfs2_state.get_domain(d['name'], run.cluster_id), w, stopped)
+    left = W.up(run, shells, nxt, w, stopped)
     return done + ', the domain up again', '; '.join(left) or None
 
 

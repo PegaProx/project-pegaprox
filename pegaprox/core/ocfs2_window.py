@@ -6,11 +6,12 @@ handshake and the kernel takes only while no region heartbeats, and a region who
 for good at three regions, which o2cb lets go only while nothing is mounted. A job that needs
 that takes the domain down itself and brings it back at its end:
 
-  plan()   every node readable and none out for maintenance, no filesystem check running,
-           every guest with a volume on the domain's datastores stopped and none whose HA
-           resource wants it started, no PVE storage there without is_mountpoint (with the
-           datastore unmounted Proxmox VE would write into the empty directory). A backup
-           job that would take such a guest meanwhile is a warning
+  plan()   every node readable and none out for maintenance, no OCFS2 mounted on a node
+           that is none of the domain's datastores (o2cb would not stop), no filesystem
+           check running, every guest with a volume on the domain's datastores stopped and
+           none whose HA resource wants it started, no PVE storage there without
+           is_mountpoint (with the datastore unmounted Proxmox VE would write into the empty
+           directory). A backup job that would take such a guest meanwhile is a warning
   down()   the maintenance marker on every node (the retry timer starts nothing, the mount
            units refuse, the gate leaves HA alone), every datastore unmounted through its unit
            where it is mounted, then o2cb stopped where it runs
@@ -19,10 +20,11 @@ that takes the domain down itself and brings it back at its end:
            were and probed
 
 down() leaves what takes it back on the job's trail: o2cb started again, the marker lifted,
-the datastores mounted. Once the job kept its change it empties the trail and up() goes
-forward: it says what did not come back and lifts the marker wherever it can, so the retry
-timer finishes the rest. A node whose marker stays shows as maint_marker_stale; a rejoin
-brings it back.
+the datastores mounted, each on every node the step went to (one whose answer got lost may
+have done it). Once the job kept its change it empties the trail and up() goes forward, also
+when the job may not write any more: it says what did not come back and lifts the marker
+wherever it can, so the retry timer finishes the rest. A node whose marker stays shows as
+maint_marker_stale; a rejoin brings it back.
 
 A node that reboots meanwhile drops the marker (it lives in /run) and starts o2cb with the
 files it has: the jobs read what each node runs before they keep anything.
@@ -53,6 +55,16 @@ def _mounted(d, probe):
     return sorted(s['storeid'] for s in d['datastores'] if ocfs2_files.mountpoint(s['storeid']) in mps)
 
 
+def _foreign(d, probe):
+    """The OCFS2 mounts of a node that are none of the domain's datastores at their mount
+    point; None when the probe cut its list short."""
+    mounts = probe['mounts']
+    if mounts.get('more'):
+        return None
+    ours = {ocfs2_files.mountpoint(s['storeid']) for s in d['datastores']}
+    return sorted(m['target'] for m in mounts.get('mounts') or () if m.get('target') not in ours)
+
+
 def _nodes(p, d, nodes, probes, what):
     """({node: [storeid mounted]}, [nodes o2cb runs on]), refusals for a node that does not tell."""
     mounted, running = {}, []
@@ -77,6 +89,15 @@ def _nodes(p, d, nodes, probes, what):
         elif state not in _STOPPED:
             p.add(_item('window_o2cb_unsettled', 'refusal',
                         f"o2cb.service on {n} is {state or 'not known'}: wait until it has settled.", n))
+        # o2cb-stop refuses while any OCFS2 is mounted: found after the unmounts it would end
+        # the job with every guest stopped for nothing
+        other = _foreign(d, pr)
+        if other is None:
+            p.add(_item('node_unreadable', 'refusal', f'{n} mounts more OCFS2 filesystems than the probe lists.', n))
+        elif other:
+            p.add(_item('window_foreign_mount', 'refusal',
+                        f"{n} has an OCFS2 mounted that is no datastore of this domain ({', '.join(other[:4])}): "
+                        f"o2cb stops only with nothing mounted, unmount it first.", n))
         mounted[n] = _mounted(d, pr)
     return mounted, running
 
@@ -221,7 +242,9 @@ def _undo_start(shells, stopped, name):
 
 def down(run, trail, shells, d, w):
     """The domain down on every node of `shells`; the nodes down() stopped o2cb on ([node]).
-    Raises StepFailed; the trail takes back what it did."""
+    Raises StepFailed; the trail takes back what it did. A step whose answer got lost may
+    have acted: each undo covers every node the step went to, and leaves a node as it is
+    that needs nothing."""
     nodes = sorted(shells)
     done, stopped = {}, []
     # taken back last to first: o2cb up, then the marker gone, then the mounts (a mount unit
@@ -229,9 +252,8 @@ def down(run, trail, shells, d, w):
     trail.add('datastores mounted again where the job unmounted them', _remount(shells, done))
     step = 'hold'
     run.check(step)
+    trail.add('maintenance marker removed', FL._undo_units(shells, nodes, ['leave-release'], 'marker'))
     res = FL._on(shells, nodes, ocfs2_steps.units(['leave-hold']))
-    held = FL._good(res)
-    trail.add('maintenance marker removed', FL._undo_units(shells, held, ['leave-release'], 'marker'))
     FL._require(run, step, res, 'Maintenance marker written')
     step = 'unmount'
     for sid in sorted({s for v in w['mounted'].values() for s in v}):
@@ -239,7 +261,8 @@ def down(run, trail, shells, d, w):
         run.check(step)
         res = FL._on(shells, on, ocfs2_steps.unmount(sid))
         for n, r in res.items():
-            if r.get('ok') and not r.get('already'):
+            # only a node that said it had nothing mounted is left as it is
+            if not (r.get('ok') and r.get('already')):
                 done.setdefault(n, []).append(sid)
         bad = [f"{n}: {r.get('error') or 'did not unmount'}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
@@ -248,29 +271,64 @@ def down(run, trail, shells, d, w):
     if w['running']:
         step = 'o2cb-stop'
         run.check(step)
+        # _start leaves a node alone that still runs o2cb (its drop-in is back already)
+        trail.add('o2cb started again where the job stopped it', _undo_start(shells, list(w['running']), d['name']))
         res = FL._on(shells, w['running'], ocfs2_steps.units(['o2cb-stop']))
-        # a node whose o2cb did not stop has its drop-in back already; it needs no start
-        stopped += FL._good(res)
-        trail.add('o2cb started again where the job stopped it', _undo_start(shells, stopped, d['name']))
         FL._require(run, step, res, 'o2cb stopped')
+        stopped = FL._good(res)
     return stopped
 
 
+def take_down(shells, d, nodes):
+    """The domain down again on `nodes` that came up meanwhile, for a rollback: the marker,
+    the domain's datastores unmounted, o2cb stopped. {node: why} where it did not get that
+    far."""
+    bad = {}
+    res = FL._on(shells, nodes, ocfs2_steps.units(['leave-hold']))
+    bad.update({n: f"marker: {r.get('error')}" for n, r in res.items() if not r.get('ok')})
+    for sid in sorted(s['storeid'] for s in d['datastores']):
+        res = FL._on(shells, [n for n in nodes if n not in bad], ocfs2_steps.unmount(sid))
+        bad.update({n: f"{sid}: {r.get('error') or 'did not unmount'}" for n, r in res.items() if not r.get('ok')})
+    res = FL._on(shells, [n for n in nodes if n not in bad], ocfs2_steps.units(['o2cb-stop']))
+    bad.update({n: f"o2cb-stop: {r.get('error')}" for n, r in res.items() if not r.get('ok')})
+    return bad
+
+
+def _failed(res, what, after=''):
+    """One line per answer the nodes of `res` failed with, '<what> on a, b: why': a reason
+    every node gives (a lost lease) is said once."""
+    by = {}
+    for n, r in sorted(res.items()):
+        if not r.get('ok'):
+            by.setdefault(r.get('error') or 'no answer', []).append(n)
+    return [f"{what} on {', '.join(ns)}: {why}{after}" for why, ns in by.items()]
+
+
+def _go_on(run, step, said):
+    """run.check for a step of up(), which never stops at it: the change is kept, so it goes
+    on and only says why once. A command still goes out only under the job's lease."""
+    try:
+        run.check(step)
+    except nodejobs.StepFailed as e:
+        if not said:
+            said.append(e.message)
+            run.log(step, 'failed', f'{e.message}; the job goes on bringing the domain back')
+
+
 def up(run, shells, d, w, stopped):
-    """The domain up again with the files of row `d` where down() took it down. Goes past a
-    node that fails; [what did not come back]."""
+    """The domain up again with the files of row `d` where down() took it down. The change
+    is kept by then: up() goes past a node that fails and past a job that may not write any
+    more, and lifts the marker wherever it can; [what did not come back]."""
     nodes = sorted(shells)
-    left = []
+    left, said = [], []
     gen, _o2, cfs = FL._expected(d)
     bad_nodes = set()
     if stopped:
         step = 'o2cb-start'
-        run.check(step)
+        _go_on(run, step, said)
         res = _start(shells, stopped, d['name'])
-        for n, r in sorted(res.items()):
-            if not r.get('ok'):
-                bad_nodes.add(n)
-                left.append(f"o2cb did not start on {n}: {r.get('error')}")
+        bad_nodes.update(n for n, r in res.items() if not r.get('ok'))
+        left += _failed(res, 'o2cb did not start')
         up_now = [n for n in stopped if n not in bad_nodes]
         got = FL._on(shells, up_now, ocfs2_steps.verify(d['name']))
         for n, r in sorted(got.items()):
@@ -282,12 +340,10 @@ def up(run, shells, d, w, stopped):
         if fine:
             run.log(step, 'ok', f"o2cb runs the domain on {', '.join(fine)}")
     step = 'release'
-    run.check(step)
+    _go_on(run, step, said)
     res = FL._on(shells, nodes, ocfs2_steps.units(['leave-release']))
-    for n, r in sorted(res.items()):
-        if not r.get('ok'):
-            bad_nodes.add(n)
-            left.append(f"the maintenance marker stays on {n}: {r.get('error')}; rejoin it")
+    bad_nodes.update(n for n, r in res.items() if not r.get('ok'))
+    left += _failed(res, 'the maintenance marker stays', '; rejoin it')
     released = [n for n in nodes if n not in bad_nodes]
     if released:
         run.log(step, 'ok', f"Maintenance marker removed on {', '.join(released)}")
@@ -296,15 +352,14 @@ def up(run, shells, d, w, stopped):
         if not on:
             continue
         step = 'mount'
-        run.check(step)
+        _go_on(run, step, said)
         res = FL._on(shells, on, ocfs2_steps.mount(sid))
         ok = FL._good(res)
-        left += [f"{sid} did not mount on {n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
+        left += _failed(res, f'{sid} did not mount')
         if ok:
             run.log(step, 'ok', f"{sid} mounted on {', '.join(ok)}")
             probed = FL._on(shells, ok, ocfs2_steps.probe(sid, io_uring=False))
-            left += [f"the O_DIRECT probe of {sid} failed on {n}: {r.get('error')}"
-                     for n, r in sorted(probed.items()) if not r.get('ok')]
+            left += _failed(probed, f'the O_DIRECT probe of {sid} failed')
     if left:
         run.log('up', 'failed', '; '.join(left) + '. The retry timer mounts what is left once o2cb runs')
     return left

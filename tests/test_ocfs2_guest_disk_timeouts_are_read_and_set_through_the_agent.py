@@ -328,6 +328,61 @@ def test_a_change_sent_without_an_answer_is_unconfirmed_never_not_set(world, mon
     assert 'sent, not confirmed' in world.audit[0][2] and 'not set' not in world.audit[0][2]
 
 
+def _after_write(world, what):
+    """What goes wrong once Proxmox VE took the change for VM 101: the agent goes silent, the
+    read back names a disk PegaProx does not read, or the agent cuts the answers short."""
+    g = world.pve.guests[101]
+
+    def hold(vmid, argv):
+        if vmid != 101 or argv[2:3] != [G.WRITE_LINUX]:
+            return
+        if what == 'silent':
+            g['agent_state'] = 'silent'
+        elif what == 'odd_line':
+            g['disks'].append(['sd!', 30, QEMU])
+        elif what == 'cut_short':
+            g['truncated'] = True
+    world.pve.hold = hold
+
+
+@pytest.mark.parametrize('what', ['silent', 'odd_line', 'cut_short'])
+def test_whatever_fails_after_proxmox_took_the_change_is_unconfirmed(world, what):
+    _after_write(world, what)
+    got = G.apply(world.mgr, CID, world.d, [101])
+    assert [(f['vmid'], f['code']) for f in got['failed']] == [(101, 'unconfirmed')], got
+    # the guest did get it
+    assert world.pve.rule == {101: 300}
+    assert 'sent, not confirmed' in world.audit[0][2] and 'not set' not in world.audit[0][2]
+
+
+def test_a_change_proxmox_took_without_naming_a_command_is_unconfirmed(world):
+    real = world.pve.post
+
+    def post(path, data, params):
+        got = real(path, data, params)
+        if list(data.get('command') or [])[2:3] == [G.WRITE_LINUX]:
+            # the agent ran it, the answer named no pid
+            return type(got)(status_code=200, json=lambda: {'data': None}, text='{"data": null}')
+        return got
+    world.pve.post = post
+    got = G.apply(world.mgr, CID, world.d, [101])
+    assert [(f['vmid'], f['code']) for f in got['failed']] == [(101, 'unconfirmed')], got
+    assert 'started no command' in got['failed'][0]['reason']
+
+
+def test_a_change_proxmox_refused_is_not_set(world):
+    # refused before the guest got it: that is a plain "not set"
+    g = world.pve.guests[101]
+
+    def hold(vmid, argv):
+        if argv[2:3] == [G.READ_LINUX]:
+            g['agent_state'] = 'blocked'
+    world.pve.hold = hold
+    got = G.apply(world.mgr, CID, world.d, [101])
+    assert [(f['vmid'], f['code']) for f in got['failed']] == [(101, 'exec_blocked')]
+    assert 101 not in world.pve.rule and 'not set' in world.audit[0][2]
+
+
 def test_a_guest_the_call_gave_up_on_gets_no_change_afterwards(world, monkeypatch):
     from pegaprox.utils import concurrent
     late = {}

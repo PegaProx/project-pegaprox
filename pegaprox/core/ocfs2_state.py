@@ -1074,19 +1074,21 @@ _UPDATABLE = ('display_name', 'aio_autofix', 'ha_maintenance', 'targets', 'held'
               'plan_nodes')
 
 
+def _update_in(conn, name, cluster_id, fields):
+    cur = _domains('WHERE name = ? AND cluster_id = ?', (name, cluster_id), conn)
+    if not cur:
+        return False
+    row = {k: cur[0][k] for k in _DOMAIN_COLS}
+    row.update(fields, updated_at=_now())
+    packed = _domain_row(_check_domain(row))
+    sets = {k: packed[k] for k in list(fields) + ['updated_at']}
+    cols = ', '.join(f'{k} = ?' for k in sets)
+    return conn.execute(f'UPDATE ocfs2_domains SET {cols} WHERE name = ? AND cluster_id = ?',
+                        tuple(sets.values()) + (name, cluster_id)).rowcount == 1
+
+
 def _update_domain(name, cluster_id, fields):
-    def work(conn):
-        cur = _domains('WHERE name = ? AND cluster_id = ?', (name, cluster_id), conn)
-        if not cur:
-            return False
-        row = {k: cur[0][k] for k in _DOMAIN_COLS}
-        row.update(fields, updated_at=_now())
-        packed = _domain_row(_check_domain(row))
-        sets = {k: packed[k] for k in list(fields) + ['updated_at']}
-        cols = ', '.join(f'{k} = ?' for k in sets)
-        return conn.execute(f'UPDATE ocfs2_domains SET {cols} WHERE name = ? AND cluster_id = ?',
-                            tuple(sets.values()) + (name, cluster_id)).rowcount == 1
-    return _write(work)
+    return _write(lambda conn: _update_in(conn, name, cluster_id, fields))
 
 
 def update_domain(name, cluster_id, **fields):
@@ -1128,13 +1130,16 @@ def set_dead_time(name, cluster_id, *, threshold, mode, expect_threshold, basis=
     return _write(work)
 
 
+def _policy_fields(region_target, primary_array, placement_ack):
+    return {k: v for k, v in (('region_target', region_target), ('primary_array', primary_array),
+                              ('placement_ack', placement_ack)) if v is not None}
+
+
 def set_region_policy(domain, cluster_id, *, region_target=None, primary_array=None, placement_ack=None):
     """How many regions the domain aims for, the array whose loss it accepts to fence on,
     and the placement verdict an admin acknowledged; None keeps one as it is. False when
     there is no such domain."""
-    fields = {k: v for k, v in (('region_target', region_target), ('primary_array', primary_array),
-                                ('placement_ack', placement_ack)) if v is not None}
-    return _update_domain(domain, cluster_id, fields)
+    return _update_domain(domain, cluster_id, _policy_fields(region_target, primary_array, placement_ack))
 
 
 def delete_domain(name, cluster_id):
@@ -1337,70 +1342,115 @@ def add_regions(domain, cluster_id, entries, *, expect_generation=None):
     probe's array goes along unless an admin named one), role heartbeat brings a new LUN
     as {'wwid', 'uuid', 'origin', 'array_key', 'array_source', 'region_pref'}.
     expect_generation: the cluster.conf the nodes carry after the change."""
-    if not isinstance(entries, (list, tuple)) or not entries:
-        raise Ocfs2StateError('entries is a list of regions', 'entries')
+    _entries(entries)
     now = _now()
 
     def work(conn):
-        _domain_there(conn, domain, cluster_id)
-        top = conn.execute('SELECT MAX(region_position) FROM ocfs2_luns WHERE domain = ? AND cluster_id = ?',
-                           (domain, cluster_id)).fetchone()[0] or 0
-        placed = []
-        for e in entries:
-            if not isinstance(e, dict):
-                raise Ocfs2StateError('a region is an object', 'entries')
-            position = top + len(placed) + 1
-            if position > POSITION_MAX:
-                raise Ocfs2StateError('the places of this domain ran out; take the nodes\' state again', 'position')
-            if e.get('role') != 'datastore':
-                row = _heartbeat_row(e, position, now)
-                _free(conn, [row])
-                _insert(conn, 'ocfs2_luns', _lun_row(row, domain, cluster_id))
-                placed.append(position)
-                continue
-            r = conn.execute('SELECT * FROM ocfs2_luns WHERE wwid = ?', (e.get('wwid'),)).fetchone()
-            if r is None or r['domain'] != domain or r['cluster_id'] != cluster_id or r['role'] != 'datastore':
-                raise Ocfs2StateError(f"LUN {str(e.get('wwid'))[:60]} is no datastore LUN of domain {domain}", 'wwid')
-            if r['uuid'] != canonical_uuid(e.get('uuid')):
-                raise Ocfs2StateError(f"LUN {r['wwid']} carries the volume {r['uuid']}", 'uuid')
-            if r['region_position'] is not None:
-                raise Ocfs2StateError(f"LUN {r['wwid']} is a region already", 'wwid')
-            sets = {'region_position': position, 'updated_at': now}
-            if 'array_source' in e and r['array_source'] != 'admin':
-                if e['array_source'] not in ARRAY_SOURCES:
-                    raise Ocfs2StateError('array_source is one of ' + ', '.join(ARRAY_SOURCES), 'array_source')
-                sets.update(array_key=_array_key(e.get('array_key', '')), array_source=e['array_source'])
-            cols = ', '.join(f'{k} = ?' for k in sets)
-            conn.execute(f'UPDATE ocfs2_luns SET {cols} WHERE wwid = ?', tuple(sets.values()) + (r['wwid'],))
-            placed.append(position)
-        conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
-                     (now, domain, cluster_id))
+        placed = _add_in(conn, domain, cluster_id, entries, now)
         _settle(conn, domain, cluster_id, expect_generation)
         return placed
     return _write(work)
 
 
-def drop_regions(domain, cluster_id, uuids, *, expect_generation=None):
-    """The regions `uuids` leave, each where it is: a datastore LUN loses its place, a
-    heartbeat LUN goes. Refused when no region would be left. Returns the generation."""
+def _entries(entries):
+    if not isinstance(entries, (list, tuple)) or not entries:
+        raise Ocfs2StateError('entries is a list of regions', 'entries')
+
+
+def _add_in(conn, domain, cluster_id, entries, now):
+    _domain_there(conn, domain, cluster_id)
+    top = conn.execute('SELECT MAX(region_position) FROM ocfs2_luns WHERE domain = ? AND cluster_id = ?',
+                       (domain, cluster_id)).fetchone()[0] or 0
+    placed = []
+    for e in entries:
+        if not isinstance(e, dict):
+            raise Ocfs2StateError('a region is an object', 'entries')
+        position = top + len(placed) + 1
+        if position > POSITION_MAX:
+            raise Ocfs2StateError('the places of this domain ran out; take the nodes\' state again', 'position')
+        if e.get('role') != 'datastore':
+            row = _heartbeat_row(e, position, now)
+            _free(conn, [row])
+            _insert(conn, 'ocfs2_luns', _lun_row(row, domain, cluster_id))
+            placed.append(position)
+            continue
+        r = conn.execute('SELECT * FROM ocfs2_luns WHERE wwid = ?', (e.get('wwid'),)).fetchone()
+        if r is None or r['domain'] != domain or r['cluster_id'] != cluster_id or r['role'] != 'datastore':
+            raise Ocfs2StateError(f"LUN {str(e.get('wwid'))[:60]} is no datastore LUN of domain {domain}", 'wwid')
+        if r['uuid'] != canonical_uuid(e.get('uuid')):
+            raise Ocfs2StateError(f"LUN {r['wwid']} carries the volume {r['uuid']}", 'uuid')
+        if r['region_position'] is not None:
+            raise Ocfs2StateError(f"LUN {r['wwid']} is a region already", 'wwid')
+        sets = {'region_position': position, 'updated_at': now}
+        if 'array_source' in e and r['array_source'] != 'admin':
+            if e['array_source'] not in ARRAY_SOURCES:
+                raise Ocfs2StateError('array_source is one of ' + ', '.join(ARRAY_SOURCES), 'array_source')
+            sets.update(array_key=_array_key(e.get('array_key', '')), array_source=e['array_source'])
+        cols = ', '.join(f'{k} = ?' for k in sets)
+        conn.execute(f'UPDATE ocfs2_luns SET {cols} WHERE wwid = ?', tuple(sets.values()) + (r['wwid'],))
+        placed.append(position)
+    conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
+                 (now, domain, cluster_id))
+    return placed
+
+
+def _region_uuids(uuids):
     want = [canonical_uuid(u) for u in uuids] if isinstance(uuids, (list, tuple)) else []
     if not want or None in want or len(set(want)) != len(want):
         raise Ocfs2StateError('uuids is a list of region UUIDs, each once', 'uuids')
+    return want
+
+
+def _drop_in(conn, domain, cluster_id, want, now):
+    _domain_there(conn, domain, cluster_id)
+    for u in want:
+        r = conn.execute('SELECT * FROM ocfs2_luns WHERE uuid = ?', (u,)).fetchone()
+        if r is None or r['domain'] != domain or r['cluster_id'] != cluster_id or r['region_position'] is None:
+            raise Ocfs2StateError(f'{u} is no region of domain {domain}', 'uuids')
+        if r['role'] == 'datastore':
+            conn.execute('UPDATE ocfs2_luns SET region_position = NULL, updated_at = ? WHERE wwid = ?',
+                         (now, r['wwid']))
+        else:
+            conn.execute('DELETE FROM ocfs2_luns WHERE wwid = ?', (r['wwid'],))
+    conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
+                 (now, domain, cluster_id))
+
+
+def drop_regions(domain, cluster_id, uuids, *, expect_generation=None):
+    """The regions `uuids` leave, each where it is: a datastore LUN loses its place, a
+    heartbeat LUN goes. Refused when no region would be left. Returns the generation."""
+    want = _region_uuids(uuids)
+    now = _now()
+
+    def work(conn):
+        _drop_in(conn, domain, cluster_id, want, now)
+        return _settle(conn, domain, cluster_id, expect_generation)
+    return _write(work)
+
+
+def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, region_target=None,
+                    primary_array=None, placement_ack=None):
+    """The database step of a region set written to every node while o2cb runs on none, in
+    one transaction: the regions `drop` leave as drop_regions has them, the entries `add`
+    come after the last place as add_regions has them, a pending change goes, and the policy
+    fields set_region_policy takes are set (None keeps one). All of it or nothing, so a job
+    that puts the old files back on the nodes finds the old rows. Returns the generation."""
+    want = _region_uuids(drop) if drop else []
+    if add:
+        _entries(add)
+    fields = _policy_fields(region_target, primary_array, placement_ack)
     now = _now()
 
     def work(conn):
         _domain_there(conn, domain, cluster_id)
-        for u in want:
-            r = conn.execute('SELECT * FROM ocfs2_luns WHERE uuid = ?', (u,)).fetchone()
-            if r is None or r['domain'] != domain or r['cluster_id'] != cluster_id or r['region_position'] is None:
-                raise Ocfs2StateError(f'{u} is no region of domain {domain}', 'uuids')
-            if r['role'] == 'datastore':
-                conn.execute('UPDATE ocfs2_luns SET region_position = NULL, updated_at = ? WHERE wwid = ?',
-                             (now, r['wwid']))
-            else:
-                conn.execute('DELETE FROM ocfs2_luns WHERE wwid = ?', (r['wwid'],))
-        conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
+        if want:
+            _drop_in(conn, domain, cluster_id, want, now)
+        if add:
+            _add_in(conn, domain, cluster_id, add, now)
+        conn.execute("UPDATE ocfs2_domains SET pending = '', updated_at = ? WHERE name = ? AND cluster_id = ?",
                      (now, domain, cluster_id))
+        if fields:
+            _update_in(conn, domain, cluster_id, fields)
         return _settle(conn, domain, cluster_id, expect_generation)
     return _write(work)
 

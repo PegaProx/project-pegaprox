@@ -21,7 +21,8 @@ domain down on every node: the job takes it down itself (ocfs2_window: every gue
 datastores stopped first), rewrites /etc/default/o2cb and domain.conf on every node, reads
 back what each node runs, keeps the row and brings the domain up with the new threshold
 where it ran before. A node that came up meanwhile with the old files puts the old files
-back everywhere; one that came up with the new ones is fine.
+back everywhere; one that came up with the new ones is fine, and goes down again and comes
+back with the old ones when the job fails after all.
 
   op        dead-time (Admin role, password, the typed acknowledgement where fast asks it)
   status    the domain's dead time against what its regions and paths allow now; an info
@@ -141,6 +142,26 @@ def _files(d, fmt):
             **FL._domain_conf_files(d, d.get('targets') or [], fmt)}
 
 
+def _runs_new(r, gen, cfs_new):
+    return bool(r.get('ok') and r.get('online') and r.get('configfs') == cfs_new and r.get('cluster_conf') == gen)
+
+
+def _undo_came(shells, d, came, fmt):
+    """A node that came up meanwhile with the new threshold, taken back for a rollback: down
+    again, the old files, up again. Left running, it would keep the new threshold while the
+    others start with the old one, and o2net drops a node whose timeout differs."""
+    def fn():
+        bad = W.take_down(shells, d, came)
+        res = FL._install(shells, [n for n in came if n not in bad], files=_files(d, fmt))
+        bad.update({n: r.get('error') for n, r in res.items() if not r.get('ok')})
+        res = W._start(shells, [n for n in came if n not in bad], d['name'])
+        bad.update({n: r.get('error') for n, r in res.items() if not r.get('ok')})
+        if bad:
+            raise nodejobs.StepFailed('rollback', 'still on the new threshold: '
+                                      + '; '.join(f'{n}: {w}' for n, w in sorted(bad.items())))
+    return fn
+
+
 def _check(res, gen, want, cfs_old, cfs_new):
     """{node: why} of the nodes that do not hold the new files, or that run the domain with
     anything but the new threshold. A node that came up meanwhile (a reboot drops the marker)
@@ -148,7 +169,7 @@ def _check(res, gen, want, cfs_old, cfs_new):
     bad = {}
     for n, r in res.items():
         if r.get('ok') and r.get('online'):
-            if r.get('configfs') == cfs_new and r.get('cluster_conf') == gen:
+            if _runs_new(r, gen, cfs_new):
                 continue
             bad[n] = ('came up meanwhile with the old threshold' if r.get('configfs') == cfs_old else
                       'runs the domain otherwise than PegaProx has it')
@@ -188,17 +209,23 @@ def run_dead_time(run, plan):
 
         step = 'files'
         run.check(step)
-        res = FL._install(shells, nodes, files=_files(new, fmt))
+        # every node: one whose answer got lost may hold the new files, and o2net drops a node
+        # whose threshold differs
         trail.add('/etc/default/o2cb and domain.conf back as they were',
-                  FL._undo_install(shells, FL._good(res), 'o2cb defaults', files=_files(d, fmt)))
+                  FL._undo_install(shells, nodes, 'o2cb defaults', files=_files(d, fmt)))
+        res = FL._install(shells, nodes, files=_files(new, fmt))
         FL._require(run, step, res, f'/etc/default/o2cb and domain.conf with threshold {threshold} written')
 
         step = 'check'
+        run.check(step)
         res = FL._on(shells, nodes, ocfs2_steps.verify(d['name']))
+        came = sorted(n for n, r in res.items() if _runs_new(r, gen, cfs_new))
+        if came:
+            # taken back first: down again before the old files go back
+            trail.add(f"{', '.join(came)} down again and up with the old threshold", _undo_came(shells, d, came, fmt))
         bad = _check(res, gen, want, cfs_old, cfs_new)
         if bad:
             raise nodejobs.StepFailed(step, '; '.join(f'{n}: {w}' for n, w in sorted(bad.items())))
-        came = sorted(n for n, r in res.items() if r.get('online'))
         run.log(step, 'ok', 'Every node holds the new files' + (f"; {', '.join(came)} came up meanwhile with the "
                                                                f"new threshold" if came else ''))
 

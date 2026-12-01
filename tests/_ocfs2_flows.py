@@ -12,6 +12,9 @@ only), key as calls lists it:
   install, mkfs, superblock, region, units:<action>, mount:<storeid>, unmount:<storeid>,
   probe, verify, apt:<action>, login
 
+answer_lost holds (node, key) of a call the node carries out and whose answer gets lost on the
+way back (exit 124, nothing read), once each.
+
 With retry_fires the retry timer of a node runs right after every unmount, as it may on a
 real one, and mounts again unless the node holds the maintenance marker. FakePve is the PVE API of the cluster with the storage list and the firewall
 IPSets and rules as state; fail_writes holds (method, path) that answer 500, a rule delete
@@ -319,6 +322,7 @@ class Cluster:
         self.nodes = {n: Node(n, self) for n in NODES}
         self.formatted = {}            # wwid -> {'uuid', 'label', 'cluster', 'kind', 'slots'}
         self.fail = {}
+        self.answer_lost = set()       # (node, key): carried out, the answer lost, once each
         self.calls = []
         self.missing = dict(missing or {})
         self.pve = dict(pve or {})
@@ -422,6 +426,16 @@ class FakeShell:
         return why
 
     def run(self, script, data=None, timeout=None, limit=None):
+        before = len(self.c.calls)
+        got = self._answer(script, data)
+        lost = getattr(self.c, 'answer_lost', None)
+        hit = {(self.node, c[1]) for c in self.c.calls[before:] if c[0] == self.node} & lost if lost else None
+        if hit:
+            lost -= hit
+            return 124, '', ''
+        return got
+
+    def _answer(self, script, data):
         if self.c.on_call:
             self.c.on_call(self.node, script)
         if script in (ocfs2_probe.HEALTH_SCRIPT, ocfs2_probe.FULL_SCRIPT):

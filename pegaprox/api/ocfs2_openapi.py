@@ -935,8 +935,9 @@ def _guest_timeouts():
                        'now; Windows gets TimeOutValue, which it reads when it starts next. A guest that waits at '
                        'least as long already is done and unchanged, and a longer timeout is never lowered; only a '
                        'value that reads back counts as done. failed codes are those of GET plus write_failed, '
-                       'not_taken and unconfirmed (the change was sent and did not report back before the call ended; '
-                       'no guest gets a change after the answer)',
+                       'not_taken and unconfirmed (the change was sent and did not report back as set: no answer '
+                       'before the call ended, or an agent error or an answer that cannot be read once Proxmox VE '
+                       'took it; no guest gets a change after the answer)',
                 '400': 'Bad request: domain or guests is not one',
                 '401': _PASSWORD_401,
                 '403': _SWITCH_403 + ', or vm.config or vm.console is missing on one of the guests',

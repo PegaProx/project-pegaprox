@@ -278,6 +278,126 @@ def test_a_node_that_is_not_plainly_down_stops_the_job_before_it_writes(env, edi
     assert not [c for c in env.c.calls if c[1] == 'install']
 
 
+def _back_as_it_was(env, threshold=61):
+    """Every node runs the domain with `threshold` again, its datastore mounted, no marker."""
+    for n, node in env.c.nodes.items():
+        assert node.online and (node.kernel_threshold or node.threshold()) == threshold, n
+        assert node.mounts == {'ocfsdata': N.DATA} and node.maint_marker is None, n
+
+
+@pytest.mark.parametrize('key', ['units:leave-hold', 'unmount:ocfsdata', 'units:o2cb-stop'])
+def test_a_window_step_whose_answer_got_lost_is_taken_back_on_that_node_too(env, key):
+    # node2 did the step, its answer never came: the rollback goes there as well
+    env.c.answer_lost.add(('node2', key))
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    assert row['state'] == 'failed' and 'rolled back' in row['error'], row
+    assert ocfs2_state.list_domains(CID)[0]['threshold'] == 61
+    _back_as_it_was(env)
+
+
+def test_files_an_install_wrote_without_an_answer_go_back_on_that_node_too(env):
+    before = {n: node.files[F.O2CB_DEFAULTS] for n, node in env.c.nodes.items()}
+    env.c.answer_lost.add(('node2', 'install'))
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    assert row['state'] == 'failed' and 'rolled back' in row['error'], row
+    for n, node in env.c.nodes.items():
+        assert node.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=false', 'O2CB_ENABLED=true') == before[n], n
+    _back_as_it_was(env)
+
+
+def test_a_node_up_with_the_new_threshold_goes_down_again_when_another_fails_the_check(env):
+    # node2 reboots once the new files are there and comes up with them; node3 does not answer the check
+    seen = []
+
+    def hook(node, script):
+        if script == F.installer_script() and node == 'node3' and not seen:
+            seen.append('installed')
+            env.c.fail[('node3', 'verify')] = ['no answer']
+        elif node == 'node2' and seen == ['installed']:
+            n = env.c.nodes['node2']
+            n.online, n.maint_marker, n.kernel_threshold = True, None, 31
+            seen.append('up')
+    env.c.on_call = hook
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    assert seen == ['installed', 'up']
+    assert row['state'] == 'failed' and 'node3: no answer' in row['error'] and 'rolled back' in row['error'], row
+    # one threshold on every node, the old one: o2net drops a node whose timeout differs
+    _back_as_it_was(env)
+    assert len({F.sha256(node.configfs_text()) for node in env.c.nodes.values()}) == 1
+
+
+def test_the_check_reads_no_node_once_the_job_may_not_write(env, monkeypatch):
+    from pegaprox.core import ocfs2_jobs as J
+    off, real = [], J.write_refusal
+    monkeypatch.setattr(J, 'write_refusal', lambda: J.Refused(J.SWITCHED_OFF, 403, 'switched_off') if off else real())
+
+    def hook(node, script):
+        if script == F.installer_script():
+            off.append(node)
+    env.c.on_call = hook
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    assert row['state'] == 'failed' and 'rolled back' in row['error'], row
+    assert [s['step'] for s in row['steps'] if s['state'] == 'failed'][0] == 'check'
+    # between the new files and the old ones going back, no node was read
+    installs = [k for k, c in enumerate(env.c.calls) if c[1] == 'install']
+    assert len(installs) == 6
+    assert [c for c in env.c.calls[installs[0]:installs[3]] if c[1] == 'verify'] == []
+
+
+def test_once_the_row_is_kept_the_domain_comes_back_although_the_job_may_not_write(env, monkeypatch):
+    # the switch goes off right after the database step: the domain is not left down with
+    # every marker held, the job brings it back and says why it went on
+    from pegaprox.core import ocfs2_jobs as J
+    off, real, keep = [], J.write_refusal, ocfs2_state.set_dead_time
+    monkeypatch.setattr(J, 'write_refusal', lambda: J.Refused(J.SWITCHED_OFF, 403, 'switched_off') if off else real())
+
+    def kept(*a, **kw):
+        got = keep(*a, **kw)
+        off.append(True)
+        return got
+    monkeypatch.setattr(ocfs2_state, 'set_dead_time', kept)
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    assert row['state'] == 'done', row
+    _back_as_it_was(env, 31)
+    said = [s for s in row['steps'] if s['state'] == 'failed']
+    assert len(said) == 1 and said[0]['step'] == 'o2cb-start' and 'goes on' in said[0]['message']
+
+
+def test_once_the_row_is_kept_a_lost_lease_ends_the_job_partial_naming_what_is_down(env, monkeypatch):
+    from pegaprox.core import ocfs2_jobs as J
+    keep = ocfs2_state.set_dead_time
+    runs = []
+    real_start = J.Run.start
+
+    def start(self):
+        runs.append(self)
+        return real_start(self)
+    monkeypatch.setattr(J.Run, 'start', start)
+
+    def kept(*a, **kw):
+        got = keep(*a, **kw)
+        runs[0].lost = True
+        return got
+    monkeypatch.setattr(ocfs2_state, 'set_dead_time', kept)
+    row = run_job(env, 'dead-time', {'dead_time': 'standard'})
+    # no command leaves without the lease: the job says what is still down instead of failing
+    assert row['state'] == 'partial', row
+    assert ocfs2_state.list_domains(CID)[0]['threshold'] == 31
+    assert 'o2cb did not start on node1, node2, node3: ' in row['error']
+    assert 'the maintenance marker stays on node1, node2, node3: ' in row['error']
+
+
+def test_an_ocfs2_mounted_that_is_none_of_the_domains_datastores_refuses_the_window(env):
+    # o2cb would not stop with it mounted, after every datastore went down for nothing
+    env.c.formatted[N.FREE] = {'uuid': 'F' * 32, 'label': 'own', 'cluster': N.CLUSTER, 'kind': 'data', 'slots': 8}
+    env.c.nodes['node2'].mounts['scratch'] = N.FREE
+    p = plan(env, 'dead-time', {'dead_time': 'standard'})
+    item = next(i for i in p.refusals if i['code'] == 'window_foreign_mount')
+    assert item['node'] == 'node2' and '/mnt/pve/scratch' in item['message']
+    del env.c.nodes['node2'].mounts['scratch']
+    assert plan(env, 'dead-time', {'dead_time': 'standard'}).ok
+
+
 def test_the_row_moves_only_from_the_threshold_the_job_read(env):
     with pytest.raises(ocfs2_state.Ocfs2StateError):
         ocfs2_state.set_dead_time(N.CLUSTER, CID, threshold=21, mode='fast', expect_threshold=31)

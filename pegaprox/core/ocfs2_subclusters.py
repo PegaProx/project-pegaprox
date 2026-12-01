@@ -24,7 +24,11 @@ drive, and the result says so: report() {'made': [{drive, volume, verified}], 'f
 [{drive, code, why}]}. A volume PegaProx made is deleted again only when the VM's config does
 not name it; one that cannot be told stays, and the report says that too. A call to Proxmox VE
 that gets no answer at all may still be carried out there, so nothing is deleted after it: the
-answer is a 504 of its own that carries the report.
+answer is a 504 of its own that carries the report. Nothing is deleted either after an answer
+that does not say how the call ended (595, 596 or 599 of pveproxy when forwarding to the node
+timed out, 502 to 504 of a proxy in front): only a 4xx or a 500 of Proxmox VE itself is a
+refusal that leads to the fall-back. A second call with the config as it came that gets no
+answer is a 504 too.
 """
 
 import logging
@@ -402,14 +406,38 @@ def _fall_back(place, why, again):
         return None
     for d in drives:
         place.back(d, 'attach_refused', f'{why}; Proxmox VE allocates the disk instead')
-    return again()
+    try:
+        return again()
+    except Exception as e:
+        # the repeat may still be carried out: the first answer is not the one that counts
+        place.notes.append(f'calling Proxmox VE again with the config as it came got no answer '
+                           f'({type(e).__name__}); it may still carry it out, check VM {place.vmid}')
+        log.warning(f"[OCFS2] subcluster disks of VM {place.vmid}: the repeat call got no answer: {e}")
+        return NoAnswer(str(e) or type(e).__name__)
 
 
-def _unanswered(place, e):
-    """The call that should take the images raised (no answer in time, the connection lost).
-    Proxmox VE may still carry it out, so no image is deleted; the report names each one, and
-    whether the VM names it already. A NoAnswer for the caller."""
-    why = f'Proxmox VE gave no answer ({type(e).__name__})'
+def _refused(resp):
+    """True when Proxmox VE turned the call down itself: a 4xx, or a 500 in its own JSON (the
+    handler ended with an error). Anything else may come from a proxy that lost the node
+    behind it (pveproxy answers 595, 596 or 599 when forwarding times out, one in front 502 to
+    504), and that node may still carry the call out."""
+    st = resp.status_code
+    if 400 <= st < 500:
+        return True
+    if st != 500:
+        return False
+    try:
+        body = resp.json()
+    except Exception:
+        return False
+    return isinstance(body, dict) and 'data' in body
+
+
+def _unanswered(place, why):
+    """The call that should take the images got no answer that says how it ended (none in
+    time, the connection lost, a proxy that lost the node behind it). Proxmox VE may still
+    carry it out, so no image is deleted; the report names each one, and whether the VM names
+    it already."""
     try:
         keep = _referenced(place)
     except Exception:
@@ -425,7 +453,19 @@ def _unanswered(place, e):
             place.notes.append(f"{why}; {', '.join(left)} stay on the datastore, as Proxmox VE may still take "
                                f"them: if VM {place.vmid} does not name them, delete them in its storage")
     log.warning(f"[OCFS2] subcluster disks of VM {place.vmid}: {why}, images kept: {', '.join(vols)}")
+
+
+def _raised(place, e):
+    _unanswered(place, f'Proxmox VE gave no answer ({type(e).__name__})')
     return NoAnswer(str(e) or type(e).__name__)
+
+
+def _unclear(place, resp):
+    said = _said(resp)
+    said = '' if said == f'HTTP {resp.status_code}' else f' ({said})'
+    _unanswered(place, f'Proxmox VE answered {resp.status_code}{said}, which does not say whether the call was '
+                       f'carried out')
+    return resp
 
 
 def put(mgr, cid, node, vmid, url, config):
@@ -437,13 +477,15 @@ def put(mgr, cid, node, vmid, url, config):
     except Exception as e:
         if place is None or not place.made:
             raise
-        return _unanswered(place, e), place.report()
+        return _raised(place, e), place.report()
     if place is None or not place.made:
         return resp, place.report() if place else None
     try:
         if resp.status_code == 200:
             verify(place)
             return resp, place.report()
+        if not _refused(resp):
+            return _unclear(place, resp), place.report()
         again = _fall_back(place, f'Proxmox VE did not take the new images ({_said(resp)})',
                            lambda: mgr._api_put(url, data=place.original))
         return (again if again is not None else resp), place.report()
@@ -462,10 +504,12 @@ def create(mgr, cid, node, vmid, url, config):
     except Exception as e:
         if place is None or not place.made:
             raise
-        return _unanswered(place, e), place.report()
+        return _raised(place, e), place.report()
     if place is None or not place.made:
         return resp, place.report() if place else None
     try:
+        if resp.status_code != 200 and not _refused(resp):
+            return _unclear(place, resp), place.report()
         if resp.status_code != 200:
             again = _fall_back(place, f'Proxmox VE did not create the VM with the new images ({_said(resp)})',
                                lambda: mgr._api_post(url, data=place.original))

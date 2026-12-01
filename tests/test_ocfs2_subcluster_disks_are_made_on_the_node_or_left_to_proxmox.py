@@ -242,6 +242,76 @@ def test_a_call_that_gets_no_answer_deletes_nothing_and_says_which_images_stay(r
                             'ocfsdata:101/vm-101-disk-2.qcow2 already']
 
 
+def _proxied(real, status, text='', apply=False):
+    """A transport whose call naming a volume PegaProx made gets `status` from a proxy that lost
+    the node behind it; with apply that node carries the call out all the same."""
+    import json
+    import types
+
+    def call(url, **kw):
+        if '/vm-' in str((kw.get('data') or {}).values()):
+            if apply:
+                real(url, **kw)
+            return types.SimpleNamespace(status_code=status, text=text, json=lambda: json.loads(text))
+        return real(url, **kw)
+    return call
+
+
+@pytest.mark.parametrize('status,text', [(596, ''), (595, ''), (599, ''), (502, '<html>Bad Gateway</html>'),
+                                         (503, '{"data": null}'), (504, '<html>Gateway Time-out</html>'),
+                                         (500, '<html>Internal Server Error</html>'),
+                                         (500, '{"error": "upstream timed out"}')])
+def test_an_answer_that_does_not_say_how_the_call_ended_deletes_nothing(rig, status, text):
+    # pveproxy gave up forwarding to the node, which took the call afterwards
+    real = rig.mgr._api_put.side_effect
+    rig.mgr._api_put.side_effect = _proxied(real, status, text)
+    resp, rep = S.put(rig.mgr, CID, 'node1', 101, URL, {'scsi1': 'ocfsdata:4,aio=native'})
+    assert resp.status_code == status
+    assert made(rig) == ['101/vm-101-disk-1.qcow2'] and len(puts(rig)) == 1
+    assert not any(m == 'DELETE' for m, _p in rig.pve.calls) and rep['fallback'] == []
+    assert f'Proxmox VE answered {status}' in rep['notes'][0] and 'stay on the datastore' in rep['notes'][0]
+    # the same for a create
+    rig.mgr._api_post.side_effect = _proxied(rig.mgr._api_post.side_effect, status, text)
+    url = 'https://192.0.2.200:8006/api2/json/nodes/node1/qemu'
+    resp, rep = S.create(rig.mgr, CID, 'node1', 140, url, {'vmid': 140, 'scsi0': 'ocfsdata:16'})
+    assert resp.status_code == status and rig.mgr._api_post.call_count == 1
+    assert made(rig) == ['101/vm-101-disk-1.qcow2', '140/vm-140-disk-0.qcow2']
+    assert not any(m == 'DELETE' for m, _p in rig.pve.calls)
+
+
+def test_a_call_proxmox_refused_itself_still_falls_back(rig):
+    import json
+    import types
+    real = rig.mgr._api_put.side_effect
+    body = {'data': None, 'errors': {'scsi1': 'invalid format'}}
+
+    def refused(url, **kw):
+        if '/vm-' in str((kw.get('data') or {}).values()):
+            return types.SimpleNamespace(status_code=400, text=json.dumps(body), json=lambda: body)
+        return real(url, **kw)
+    rig.mgr._api_put.side_effect = refused
+    resp, rep = S.put(rig.mgr, CID, 'node1', 101, URL, {'scsi1': 'ocfsdata:4'})
+    assert resp.status_code == 200 and rep['fallback'][0]['code'] == 'attach_refused' and made(rig) == []
+
+
+def test_a_second_call_that_gets_no_answer_is_no_answer_too(rig):
+    # the first call is refused, the one with the config as it came times out: it may still be done
+    import requests
+    rig.pve.put_refuses = lambda vmid, data: 'storage busy' if '/vm-' in str(data.get('scsi1')) else None
+    real = rig.mgr._api_put.side_effect
+
+    def second(url, **kw):
+        if '/vm-' not in str((kw.get('data') or {}).values()):
+            real(url, **kw)
+            raise requests.exceptions.ReadTimeout('Read timed out. (read timeout=15)')
+        return real(url, **kw)
+    rig.mgr._api_put.side_effect = second
+    resp, rep = S.put(rig.mgr, CID, 'node1', 101, URL, {'scsi1': 'ocfsdata:4'})
+    assert resp.status_code == 504 and 'Read timed out' in resp.text
+    assert len(puts(rig)) == 2 and rep['fallback'][0]['code'] == 'attach_refused'
+    assert any('calling Proxmox VE again' in n and 'ReadTimeout' in n for n in rep['notes'])
+
+
 def test_a_create_that_gets_no_answer_keeps_its_image_and_the_manager_says_so(rig):
     import requests
     real = rig.mgr._api_post.side_effect
