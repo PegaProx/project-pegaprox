@@ -216,6 +216,7 @@
     "pegaprox/core/ocfs2_guest_timeouts.py",
     "pegaprox/core/ocfs2_jobs.py",
     "pegaprox/core/ocfs2_kernels.py",
+    "pegaprox/core/ocfs2_kq.py",
     "pegaprox/core/ocfs2_maint.py",
     "pegaprox/core/ocfs2_members.py",
     "pegaprox/core/ocfs2_offline.py",

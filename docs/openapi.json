@@ -55114,7 +55114,9 @@
                 "guests-recover",
                 "datastore-fsck",
                 "datastore-slots",
-                "dead-time"
+                "dead-time",
+                "kernel-qualify",
+                "kernel-guard"
               ]
             },
             "description": "The change to plan"
@@ -55455,7 +55457,80 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
             },
-            "description": "node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the job install what the node lacks); maint-leave, maint-rejoin, maint-packages: the node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one"
+            "description": "node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the job install what the node lacks); maint-leave, maint-rejoin, maint-packages, kernel-qualify, kernel-guard: the node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one"
+          },
+          {
+            "name": "kernel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}-[0-9]{1,6}-pve$"
+            },
+            "description": "kernel-qualify: the kernel to check, as uname -r prints it (default: what the node boots next; the running kernel checks a plain reboot into it); kernel-guard: the kernel the guard pins or lets go of"
+          },
+          {
+            "name": "soak_minutes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 15,
+              "maximum": 1440
+            },
+            "description": "kernel-qualify: how long the node stays under watch after the checks (default 60)"
+          },
+          {
+            "name": "return_guests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "kernel-qualify: 1 moves the guests back once the check passed (default 1)"
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pin",
+                "lift"
+              ]
+            },
+            "description": "kernel-guard: pin or lift"
+          },
+          {
+            "name": "kernel_check",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "after",
+                "later"
+              ]
+            },
+            "description": "domain-create: after checks the running kernel of the node the plan names once the domain is up, later (default) leaves it to the panel"
+          },
+          {
+            "name": "kernel_pin_guard",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "domain-create: the kernel pin guard of the domain (default 1)"
           },
           {
             "name": "mode",
@@ -55708,6 +55783,18 @@
                       "fast"
                     ],
                     "description": "standard: never below threshold 31 (60 s); fast: down to what the paths need, never below 11 (20 s), only where no single array can fence a node or with the typed acknowledgement of the measured path timeouts (default standard)"
+                  },
+                  "kernel_check": {
+                    "type": "string",
+                    "enum": [
+                      "after",
+                      "later"
+                    ],
+                    "description": "after: PegaProx checks the running kernel of the node the plan names once the domain is up, within 2 hours of the setup; later (default): the status keeps saying it is untested"
+                  },
+                  "kernel_pin_guard": {
+                    "type": "boolean",
+                    "description": "the kernel pin guard (default true)"
                   },
                   "digest": {
                     "type": "string",
@@ -57800,7 +57887,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The list: {kernels [{kernel, kind, source (shipped or admin), result, note, added_by, added_at}], shipped [release], list_version}"
+            "description": "The list: {kernels [{kernel, kind, source (shipped, admin or cluster), result, note, checked, checks, added_by, added_at, cluster_id, node, soak_minutes}], shipped [release], list_version}; a cluster entry rates its kernel for that cluster only and never names crash, path_loss or fence"
           },
           "400": {
             "description": "Bad request"
@@ -57818,7 +57905,7 @@
             "description": "This is a standby instance: the active one keeps the tested kernels"
           }
         },
-        "summary": "The kernels OCFS2 ran on: those PegaProx ships, known bad ones, and what administrators added",
+        "summary": "The kernels OCFS2 ran on: those PegaProx ships, known bad ones, what administrators added, and what kernel checks rated on each cluster",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -57914,7 +58001,7 @@
             "description": "Removed: the list with success true"
           },
           "400": {
-            "description": "Bad request: no kernel release or series, or no JSON object"
+            "description": "Bad request: no kernel release or series, a cluster= that is no cluster id, or no JSON object"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
@@ -57923,7 +58010,7 @@
             "description": "Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)"
           },
           "404": {
-            "description": "The kernel is not on the list"
+            "description": "The kernel is not on the list, or no check entry of it is kept for that cluster"
           },
           "409": {
             "description": "The kernel is on the shipped list and stays (kernel_shipped)"
@@ -57935,7 +58022,7 @@
             "description": "This is a standby instance"
           }
         },
-        "summary": "Take a kernel an administrator added off the tested list; the shipped ones stay",
+        "summary": "Take a kernel an administrator added off the tested list, or with ?cluster= what a kernel check rated for that cluster; the shipped ones stay",
         "parameters": [
           {
             "name": "kernel",
@@ -57944,6 +58031,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cluster",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "the cluster whose kernel check entry goes, tested or bad; without it the entry an administrator added"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -59056,6 +59152,197 @@
                       "type": "string"
                     },
                     "description": "what the plan asks to type (confirm.type_text): the acknowledgement of the fast dead time where only the measured path timeouts allow it"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/kernel-qualify": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_kernel_qualify_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}; the job view (jobs routes) carries kq {node, kernel, variant, step, soak_until, checks [{name, ok, detail}], result, pinned}"
+          },
+          "400": {
+            "description": "Bad request: no node name, a kernel that is no release, soak_minutes out of range, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "The caller has not the Admin role or does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Check a kernel on one node of the domain: maintenance, a reboot into it, the OCFS2 checks and the soak; it is rated tested or bad for this cluster",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+                  },
+                  "kernel": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}-[0-9]{1,6}-pve$",
+                    "description": "the kernel to check; left out, what the node boots next"
+                  },
+                  "soak_minutes": {
+                    "type": "integer",
+                    "minimum": 15,
+                    "maximum": 1440,
+                    "description": "default 60"
+                  },
+                  "return_guests": {
+                    "type": "boolean",
+                    "description": "default true"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/kernel-pin-guard": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_kernel_pin_guard_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Kept: {success, kernel_pin_guard}"
+          },
+          "400": {
+            "description": "Bad request: enabled is not true or false"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "The caller has not the Admin role or does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or PegaProx manages no OCFS2 domain in it"
+          },
+          "409": {
+            "description": "The cluster has more than one OCFS2 domain in the database"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "Switch the kernel pin guard of the domain: PegaProx pins a member's tested kernel while its next boot is not",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled",
+                  "password"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
                   }
                 }
               }

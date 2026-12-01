@@ -50,6 +50,7 @@ and PegaProx has a planned way for all of them:
 - [How it works](#how-it-works)
 - [Heartbeat regions](#heartbeat-regions)
 - [The dead time](#the-dead-time)
+- [Kernel checks](#kernel-checks)
 - [Switch it on](#switch-it-on)
 - [Install and update](#install-and-update)
 - [Set up a domain](#set-up-a-domain)
@@ -166,7 +167,8 @@ measured; speed figures only as ratios between two setups on the same lab.
 <!-- /tested-matrix -->
 
 PegaProx keeps a list of kernels OCFS2 ran on, which an administrator extends
-([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)).
+([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)),
+and a kernel check rates a kernel for your own cluster ([Kernel checks](#kernel-checks)).
 The kernels above ran in the lab by hand, so they are not on the list PegaProx ships.
 
 ## What the lab covered
@@ -186,14 +188,15 @@ covered by tests with simulated nodes only.
 | Space allocation modes, the cost of writing new space, reflink, discard and fstrim | by hand |
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
 | io_uring failing on OCFS2 over multipath | with QEMU |
+| Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
 heartbeat sits on the data LUNs, the region jobs, adding and removing nodes, grow and
 rescan, evacuate, the filesystem check and slot jobs, maintenance with leave and rejoin,
 the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
 the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
-trim unit, the heartbeat watch, the lock explanation and the support bundle. The sections
-on them say so again.
+trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
+and the kernel pin guard. The sections on them say so again.
 
 ## How it works
 
@@ -275,8 +278,13 @@ At boot, in this order:
    again, which then lifts its HA maintenance.
 
 `o2cb.service` refuses a manual stop, and `ocfs2.service` is masked, because its stop runs
-`umount -a` and `fuser -km`. At shutdown systemd stops the guests first, then the mounts,
-then o2cb, then the SAN.
+`umount -a` and `fuser -km`. Where a job has to stop o2cb itself (a kernel check, taking the
+domain down, removing a node or the domain, taking back a node add or a domain create), it
+does so only with nothing OCFS2 mounted, through a second drop-in in `/run` that lifts the
+refusal for that one stop and goes again right after it. The drop-in in `/etc` stays where
+it is, so a node that reboots before o2cb starts again still has the SAN order and the
+region check. At shutdown systemd stops the guests first, then the mounts, then o2cb, then
+the SAN.
 
 Measured on a lab node with the shipped units, in seconds after boot: multipathd 32,
 open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate 72.6, the HA
@@ -302,6 +310,7 @@ units carry the line `PegaProx OCFS2 node bundle 2`. A file that existed before 
 | `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
 | `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, check and trim units |
 | `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, checks its regions |
+| `/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf` | only while a job stops o2cb: lifts the refusal, removed right after the stop |
 | `/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf` | an empty stop, in case ocfs2.service is unmasked |
 | `/etc/sysctl.d/90-pegaprox-ocfs2.conf` | `kernel.panic_on_oops = 1`, `kernel.panic = 30` |
 | `/etc/apt/apt.conf.d/90-pegaprox-ocfs2` | the apt hook: no dpkg on the OCFS2 packages while anything is mounted |
@@ -320,6 +329,12 @@ timer off the volume ([Discard and the daily trim](#discard-and-the-daily-trim))
 On top of the files: `ocfs2.service` masked, `o2cb.service` enabled, ocfs2-tools held with
 apt, and the units enabled. PegaProx notes what was enabled and masked before the first
 domain, so a teardown sets it back.
+
+A kernel check and the kernel pin guard change the boot configuration through
+`proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
+`/etc/kernel/next-boot-pin` and, on plain GRUB,
+`/etc/default/grub.d/proxmox-kernel-pin.cfg` ([Kernel checks](#kernel-checks)). A check
+writes its scratch files under `/mnt/pve/<storeid>/.pegaprox/` and removes them again.
 
 ## Heartbeat regions
 
@@ -556,6 +571,248 @@ The status shows `guest_timeouts_unchecked` until this PegaProx checked the doma
 result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
 guests below the recommendation. Check and set have not run in the lab yet.
 
+## Kernel checks
+
+OCFS2 is part of the mainline Linux kernel and gets fixes, but no new features. Proxmox does
+not support it. PegaProx lets a node boot a new kernel only after checking OCFS2 on it.
+
+That holds for the reboots PegaProx makes: the reboot gate holds a domain node whose next
+kernel is neither rated tested nor a release of a listed series, which passes as a canary
+([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)).
+PegaProx ships no tested kernel in this version, so a kernel is checked on your own
+cluster. One node goes through maintenance, boots the kernel once, runs the checks below
+and stays under watch. A kernel that passes is rated tested for this cluster, one that
+fails is rated bad for it.
+
+**Not run in the lab yet:** the kernel check, the check after setup and the kernel pin
+guard. The pin sequence they rest on ran by hand on one node with plain GRUB: the running
+kernel pinned, an older one pinned for the next boot, a reboot into that one (up after
+about 2 minutes), `proxmox-boot-cleanup.service` dropping the one-time pin about 20 s after
+boot, a second reboot back into the pinned kernel without anything done, and
+`proxmox-boot-tool kernel unpin` leaving the newest kernel as the default. A node that
+boots through `/etc/kernel/proxmox-boot-uuids` and a kernel that never reaches userspace
+were not tried.
+
+Start a check with **Check this kernel** in the **Kernel** section of the OCFS2 panel. It is
+offered for the kernel a node runs and the one it boots next, while that kernel is
+untested or a release of a listed series. Through the API, plan it with
+`GET .../ocfs2/plan?op=kernel-qualify&node=<node>` and start it with
+`POST .../ocfs2/kernel-qualify` (the Admin role, the switch, the digest and your password).
+`kernel=` names the kernel to check, by default the one the node boots next;
+`soak_minutes=` sets the soak, 60 minutes by default, 15 to 1440; `return_guests=0` leaves
+the guests where the maintenance moved them. The job view (`GET .../ocfs2/jobs/<id>`)
+carries `kq`: the node, the kernel, the step it is at, when the soak ends, each check with
+its result, and the pin a failed check kept.
+
+### What a check does
+
+1. **Maintenance.** The node goes into maintenance the usual way and its guests move to the
+   other nodes; the job waits up to 4 hours until none runs there. The other members carry
+   the domain meanwhile, so the check needs 2 other healthy members.
+2. **Leave.** The maintenance marker goes on, every datastore is unmounted on the node and
+   o2cb stops there, so the others do not wait out the dead time for it.
+3. **Pin.** The pins of the node are read first, and the pin about to be set is noted as
+   PegaProx's before it is written, so the way back is known even when the answer of the
+   pin goes missing. The kernel the node runs is pinned for good
+   (`proxmox-boot-tool kernel pin`), then the kernel to check for the next boot only
+   (`--next-boot`), with `proxmox-boot-tool refresh` where
+   `/etc/kernel/proxmox-boot-uuids` exists. Before anything reboots, the pin files are read
+   back, and on plain GRUB the default entry the pin sets. When they do not read as asked,
+   or the answer never came, the pins go back as they were, and the node rejoins and leaves
+   maintenance. Where the pins do not go back, it stays in maintenance.
+4. **Reboot.** PegaProx reboots the node the way a node update does, waits up to 20 minutes
+   for it and reads the kernel it runs. A reboot that did not go out is taken back like a
+   pin that did not read back. Once it went out, nothing is taken back any more: a node
+   that cannot be logged in to afterwards stays in maintenance with the pins the check
+   set, and the status says so (`kq_interrupted`). Back on another kernel than the one to
+   check, the check ends without an entry (`did_not_boot`): the pins go back as they were,
+   the node rejoins and leaves maintenance. Not back in time:
+   [A node that does not come back](#a-node-that-does-not-come-back).
+5. **Checks.** The marker lives in `/run` and went with the reboot, so the node's own units
+   bring it back into the domain; the job waits up to 10 minutes for o2cb and every
+   datastore. Then, in this order:
+   - `modules`: the OCFS2 modules are loaded;
+   - `o2cb`: o2cb runs the domain with the cluster.conf and configfs PegaProx has;
+   - `regions`: every region of cluster.conf is live and none failed;
+   - `mount`: every datastore mounts;
+   - `mixed_kernels`: those mounts joined the DLM next to the kernels the other members
+     run, which the check names;
+   - `odirect`: the O_DIRECT probe on every datastore;
+   - `cross_io`: 8 MiB written on the node and read back by checksum on another member, and
+     the same from that member to the node;
+   - `lock_pingpong`: 8 turns of 32 creates and renames from each side in one directory;
+   - `reflink`: `cp --reflink=always` of the node's file, the clone read back on the other
+     member;
+   - `punch_hole`: a hole of 16 MiB punched into a file of 64 MiB has to free blocks (the
+     discard path);
+   - `kmsg`: no ERROR line of o2hb, o2net, o2cb, the DLM or OCFS2 in the kernel log since
+     boot;
+   - `remount`: every datastore unmounted, mounted again and probed.
+
+   The I/O checks run on the datastore whose id sorts first, with the first other healthy
+   member by name. Their files live in `/mnt/pve/<storeid>/.pegaprox/kq-<job>/` and are
+   removed once these checks are through, also when one fails.
+6. **Soak.** The node stays a member without guests for the soak time. Every 2 minutes
+   PegaProx reads the domain, and the soak fails on a critical `heartbeat_write_hung`,
+   `heartbeat_fence_risk`, `heartbeat_region_failed`, `o2cb_not_running`,
+   `kmsg_hb_write_hung`, `kmsg_hb_all_hung`, `kmsg_hb_write_timeout`, `kmsg_hb_io_error`,
+   `kmsg_o2net_idle` or `kmsg_o2net_no_conn` of that node, or when the node cannot be read
+   3 times in a row. It fails as well when a look finds the node on another kernel or in
+   another boot than the checks ran in: a node that crashed and came back runs the pinned
+   kernel, or its boot id changed. The soak ends only with a look that read the node, and
+   right before the entry is written PegaProx reads the kernel the node runs once more.
+7. **Passed.** The kernel is rated tested for this cluster, with the checks it passed, the
+   node, the soak and who started it. The pins go back as they were (none at all on a node
+   that had none, so it boots the newest kernel again), the node leaves maintenance, and
+   its guests move back where asked. A pin that does not go back keeps the check in the
+   status (`kq_interrupted`) until it is gone; with the kernel pin guard on, the guard lifts
+   it, since the kernel the node would boot without it is tested now.
+8. **Failed after it booted.** The kernel is rated bad for this cluster, with the check that
+   failed. The node leaves the domain again and reboots: the one-time pin went with the
+   boot, so it starts the pinned kernel. The reboot goes ahead when the kernel that failed
+   does not let go of the domain (a datastore that does not unmount, an o2cb that does not
+   stop): the node then leaves the domain with the reboot, and the other members may wait
+   out the dead time for it. Back on the pinned kernel, it rejoins, leaves maintenance and
+   keeps the pin, or an unplanned reboot would start the kernel that failed. The panel says
+   "Pinned to X because Y failed", the status `kernel_pin_failed`. Scratch files the kernel
+   that failed did not let go are removed once the node is back; files that stay even then
+   are named in the job's message. The guests stay where the maintenance moved them.
+
+Checking the kernel a node runs is the same, with a plain reboot into it: only that kernel
+is pinned. When it fails, there is no kernel to go back to. The node rejoins on it, its pins
+go back as they were, it leaves maintenance, and the status calls it critical
+(`kernel_known_bad`) until it runs another kernel or the entry is cleared.
+
+**How long it takes.** The evacuation, one reboot, the wait for the domain, the checks and
+the soak: with the default soak, more than an hour per node. A failed check adds a second
+reboot. The check holds the domain the whole time: no other OCFS2 job starts, and the
+maintenance and reboot gates hold every other node of the domain while this one is out.
+
+### What a check does not cover
+
+A check never crashes a node, takes its paths away or fences it: on a cluster that carries
+guests those stay with lab runs, and an entry of a check on your cluster never claims them.
+The panel says so wherever a check on this cluster rates a kernel. A check rates its exact
+release for this cluster only; another release of the same series is not rated by it, and
+neither is the same release on another cluster.
+
+### The plan refuses
+
+<!-- kq-refusals -->
+| Code | Why | What to do |
+|---|---|---|
+| `not_a_member` | The node is no member of the domain. | Pick a node of the domain. |
+| `node_unreadable` | The node is not online, cannot be logged in to or read, or its kernels cannot be listed. | Bring it up, then plan again. |
+| `kq_node_not_healthy` | The node is not a healthy member: a check starts from one. | [A node does not mount](#a-node-does-not-mount) |
+| `kq_too_few_members` | The domain has fewer than 2 other healthy members to carry it while the node is away. | Bring the others back first. A domain of 3 nodes needs all three. |
+| `kq_node_in_maintenance` | The node is in maintenance already. | Take it out; the check goes in and out itself. |
+| `kq_job_running` | Another job works on the domain. | Wait until it is done. |
+| `jobs_unreadable` | The running OCFS2 jobs could not be read. | Plan again. |
+| `ocfs2_region_lun_missing` | A region LUN of the node has no map or fewer than 2 active paths: o2cb would not come up after the reboot. | [One path lost](#one-path-lost) |
+| `kernels_unreadable` | The list of tested kernels could not be read. | Plan again. |
+| `kq_kernel_unknown` | What the node boots next cannot be told. | Name the kernel with `kernel=`. |
+| `kq_kernel_not_installed` | `proxmox-boot-tool kernel list` on the node does not list the kernel. | Install it first. |
+| `kq_kernel_not_ready` | The kernel lacks its initrd or an OCFS2 module. | Install what is missing. |
+| `kq_kernel_bad` | The kernel is rated bad. | Clear its entry first if it should be checked again. |
+| `kq_kernel_tested` | The kernel is rated tested already: nothing to check. | Nothing. |
+| `kq_next_boot_pinned` | The node has a one-time pin for its next boot. | `proxmox-boot-tool kernel unpin --next-boot` |
+| `kq_pin_unreadable` | `/etc/kernel/proxmox-boot-pin` names no kernel release. | Pin a release with `proxmox-boot-tool kernel pin`, or unpin. |
+| `kernel_pin_admin` | The node carries a permanent pin PegaProx did not set. A check pins on its own and keeps a pin when the kernel fails; yours would then look like PegaProx's. | Remove it with `proxmox-boot-tool kernel unpin`, or check the kernel on another node. |
+| `refs_unreadable` | The guests of the cluster could not be listed. | Plan again. |
+| `kq_no_target` | No other node can take the guests of the node: the others are offline, in maintenance or kept out of balancing. | Bring a node back or take it into balancing again. |
+| `kq_capacity` | A warning only: moving the guests takes other nodes past the memory threshold of maintenance. | Make room first, or go on. |
+<!-- /kq-refusals -->
+
+The plan also refuses what every change of the domain refuses: node scripts other than
+this PegaProx ships (`scripts_outdated`), a domain blocker in the status, an unfinished
+change (`domain_change_pending`), and what the maintenance gate refuses: another node of the
+domain out (`ocfs2_second_node`), a filesystem check (`ocfs2_fsck_running`), a member that
+cannot be read (`ocfs2_unreadable`).
+
+### Entries, pins and clearing
+
+The entries are in **Tested kernels** in the panel and in `GET /api/ocfs2/kernels`: source
+`cluster`, with `cluster_id`, `node`, `soak_minutes`, the checks it passed and, for a bad
+one, why. A later check of the same release on the same cluster replaces its entry. A bad
+entry stays until an administrator clears it: **Clear** in the list, or
+`DELETE /api/ocfs2/kernels/<kernel>?cluster=<cluster id>` with the password.
+
+Clearing does not lift the pin a failed check kept. That pin goes once the kernel the node
+would boot without it is tested on this cluster, and only with the kernel pin guard on: check
+that kernel again (name it with `kernel=`, since with the pin the node's next boot is the
+kernel it runs), or install a newer one and check that. With the guard off, lift the pin by
+hand with `proxmox-boot-tool kernel unpin`.
+
+### A node that does not come back
+
+A kernel that never reaches userspace (an early panic, a hang) stays the boot default:
+only `proxmox-boot-cleanup.service` drops the one-time pin, and it runs once a kernel
+reached userspace. So the node stays down or loops. After 20 minutes the job ends failed,
+and the status raises `kq_not_back` (critical) while the node cannot be read. PegaProx
+touches nothing else, and the rest of the domain runs on, since the node left it cleanly.
+
+Before it gives up, PegaProx reads the node once more. One that answers from the boot it
+had when the reboot was sent never rebooted (a `sudo` that asked for a password, say): its
+pins go back as they were, it rejoins and leaves maintenance, and no entry is written. After
+a failed check it stays out of the domain and in maintenance, pinned to the kernel it ran
+before: reboot it, then rejoin it from the OCFS2 panel.
+The way out is on the console of the node: pick the previous kernel in its boot menu, under
+"Advanced options" with GRUB
+([A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check)).
+No entry is written: the kernel stays untested, and the reboot gate keeps holding reboots
+into it.
+
+**PegaProx restarts during a check**, or another instance takes over. The job is marked
+interrupted once its lease runs out, and nothing picks it up again. `kq_interrupted` names the step it stopped at, whether
+the node is in maintenance and in the domain, and the pins it carries. Rejoin the node from
+the OCFS2 panel if it is out of the domain, take it out of maintenance, and lift a pin the
+check set with `proxmox-boot-tool kernel unpin` (`kernel unpin --next-boot` for a one-time
+pin); then the check can run again.
+
+### Setup and the kernel pin guard
+
+The wizard's **Kernel** step shows each node's running kernel and the one it boots next,
+each rated for OCFS2 with where the rating comes from, under the notice at the top of this
+section. Where a node runs a kernel that is not tested on this cluster it asks:
+
+- **Check after setup** (the default in the wizard): once the domain is set up, the status
+  loop starts a check of the running kernel on the node the plan named, one whose kernel is
+  not tested here, at its next look, in the name of whoever created the domain. It needs
+  three nodes. It starts on its own only within 2 hours of the setup, only on that node
+  with that kernel, and only while whoever created the domain is still an enabled
+  administrator who reaches the cluster. A check that cannot start says why
+  (`kernel_check_pending`, with the refusal) and is not tried again on its own: start it
+  from the panel. Where no node can take it, the domain is set up without one, and going on
+  needs the acknowledgement box as for later.
+- **Later**: the status keeps calling the kernel untested until a check ran. Going on needs
+  the acknowledgement box.
+
+Through the API this is `kernel_check` (`after` or `later`) on the domain create, and
+`kernel_pin_guard` for the guard. A create that does not say `kernel_check=after` sets up
+no check: a node reboots only where it was asked for.
+
+The gate covers the reboots PegaProx makes; a crash or a power cut boots the newest kernel
+anyway. The **kernel pin guard** covers those. It is on by default for a new domain, chosen
+in the wizard and switched in the panel or with `POST .../ocfs2/domain/kernel-pin-guard`
+(`enabled`, the Admin role and your password, audited). A domain set up before this
+version, or restored from a backup that does not know the guard, has it off until an
+administrator switches it on. While a member would boot an untested, unknown, bad
+or not ready kernel next, the guard pins the tested kernel the member runs
+(`proxmox-boot-tool kernel pin`), and lifts that pin once the kernel the member would boot
+without it is tested on this cluster. So **it changes the boot configuration of every
+member**: one member per status look, only while OCFS2 changes are switched on, never a
+member in maintenance or under a check. It never touches a pin it did not set: an
+administrator's pin is reported (`kernel_pin_admin`) and left as it is, and so is a one-time
+pin. It notes its pin as its own before it writes it; a note whose pin someone lifted by
+hand goes at the next look, so a later pin of the same kernel stays the administrator's. Where a node's own boot default does not start the newest kernel, PegaProx keeps its pin
+until you lift it by hand (`kernel_pin_guard_pinned` says so). Switching the guard off
+leaves the pins it set.
+
+A member whose running kernel is not tested either has nothing to pin
+(`kernel_pin_guard_nothing`). Right after setup, before any check ran and with no kernel
+marked as tested, that is every member: the guard starts to work once a check rated the
+kernel the members run.
+
 ## Switch it on
 
 An administrator whom no tenant and no cluster list limit turns it on in **Settings >
@@ -627,7 +884,7 @@ while a node runs other scripts.
 
 ### The wizard
 
-**Set up an OCFS2 domain** has six steps:
+**Set up an OCFS2 domain** has seven steps:
 
 1. **Prerequisites**: the nodes, read live (`/preflight`): versions, modules, packages
    (with your consent to install missing ones), multipath, iSCSI, network, firewall, and
@@ -640,9 +897,12 @@ while a node runs other scripts.
 4. **Domain**: the display name, up to 5 heartbeat LUNs (the two smallest free ones of up
    to 16 GiB ticked), the region target, the primary array where one carries half, the
    single region acknowledgement where it applies, and the dead time.
-5. **Plan**: every refusal, warning and step, the regions before and after, the threshold
+5. **Kernel**: the kernel each node runs and boots next with its rating, the note that
+   Proxmox does not support OCFS2, the kernel check after setup or later, and the kernel
+   pin guard ([Setup and the kernel pin guard](#setup-and-the-kernel-pin-guard)).
+6. **Plan**: every refusal, warning and step, the regions before and after, the threshold
    and dead time, the slots and sizes.
-6. **Job**: its steps as they run.
+7. **Job**: its steps as they run.
 
 To start it you type the last 8 characters of each LUN it formats, in the order of the
 plan, plus the dead time acknowledgement when a fast one asks for it, and your password.
@@ -952,7 +1212,7 @@ digest is the one you agreed to.
 | `POST /api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}/rejoin` | cluster.admin | no | Switch |
 | `GET /api/ocfs2/kernels` | Admin role | no | No tenant and no cluster limit |
 | `POST /api/ocfs2/kernels` | Admin role | yes | No tenant and no cluster limit |
-| `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit |
+| `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit; `?cluster=` removes the check entry of that cluster |
 | `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` alone |
 | `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
 | `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate` on every guest |
@@ -965,6 +1225,8 @@ digest is the one you agreed to.
 | `GET /api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}` | cluster.admin | no |  |
 | `GET /api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}/download` | cluster.admin | no |  |
 | `POST /api/clusters/{cluster_id}/ocfs2/domain/dead-time` | Admin role | yes | Switch; typed: the dead time for a fast one where asked |
+| `POST /api/clusters/{cluster_id}/ocfs2/kernel-qualify` | Admin role | yes | Switch; the plan of `op=kernel-qualify` |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/kernel-pin-guard` | Admin role | yes | Database only; the guard pins only with the switch on; audited |
 | `GET /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config | no | `vm.config` on every guest it reads |
 | `POST /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config, vm.console | yes | Switch; `vm.config` and `vm.console` on every guest |
 | `POST /api/settings/server` with an `ocfs2_*` key | Admin role, no tenant and no cluster limit | no | The four switches; refused with 403 `OCFS2_ADMIN_ONLY` otherwise |
@@ -1058,11 +1320,18 @@ critical links to its runbook.
 | `heartbeat_write_hung` | critical | Heartbeat writes of a region stay pending for half the dead time or more. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
 | `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
-| `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
-| `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
-| `kernel_next_untested` | info | The next boot of a node starts a kernel that is not on the tested list. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
-| `kernel_patch_untested` | info | A node runs a release of a listed series that is not listed itself. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
-| `kernel_untested` | warning or info | A node runs a kernel series that is not on the tested list. Info while PegaProx ships no tested kernel. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One that could not start is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
+| `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
+| `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `kernel_next_untested` | info | The next boot of a node starts a kernel that is neither on the tested list nor checked on this cluster. | Check it before the node reboots: [Kernel checks](#kernel-checks) |
+| `kernel_patch_untested` | info | A node runs a release of a listed series that is not listed itself. | Check that release on this cluster: [Kernel checks](#kernel-checks) |
+| `kernel_pin_admin` | info | A node carries a kernel pin PegaProx did not note as its own; the guard leaves it as it is. | Nothing, or remove it with `proxmox-boot-tool kernel unpin` when it is not wanted. |
+| `kernel_pin_failed` | warning | A node is pinned to its old kernel because the kernel it would boot failed its check. | Leave the pin. It goes once the kernel the node would boot without it is tested on this cluster, with the kernel pin guard on. [Entries, pins and clearing](#entries-pins-and-clearing) |
+| `kernel_pin_guard_due` | warning | A node would boot an untested, unknown, bad or not ready kernel after an unplanned reboot; the guard pins its tested kernel at its next turn. | Nothing while OCFS2 changes are on; check the new kernel. [Kernel checks](#kernel-checks) |
+| `kernel_pin_guard_nothing` | info | A node would boot an untested, unknown, bad or not ready kernel, and the kernel it runs is not tested either: there is nothing to pin. | Check a kernel on it. [Kernel checks](#kernel-checks) |
+| `kernel_pin_guard_off` | info | A node would boot an untested, unknown, bad or not ready kernel after an unplanned reboot, and the kernel pin guard is off. | Check the kernel, pin one by hand, or switch the guard on. |
+| `kernel_pin_guard_pinned` | info | PegaProx pinned the tested kernel of a node while the one it would boot is not tested. | Nothing; the pin goes once that kernel is tested on this cluster. Where the node's own boot default holds it, the message says so: lift it by hand. |
+| `kernel_untested` | warning or info | A node runs a kernel series that is not on the tested list, in a release no check on this cluster rated. Info while PegaProx ships no tested kernel. | Check it on this cluster: [Kernel checks](#kernel-checks) |
 | `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
@@ -1077,6 +1346,9 @@ critical links to its runbook.
 | `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
 | `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
 | `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
+| `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
+| `kq_not_back` | critical | A node did not come back after the reboot of its kernel check. | [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
+| `kq_running` | info | A kernel check runs on a node. | Nothing. |
 | `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended. | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
 | `localalloc_throttled` | warning | The local alloc window of a datastore is throttled or off: the volume runs low on contiguous free space. | Free space on the datastore. |
 | `localalloc_window_moves` | warning | The local alloc window keeps moving: it is too small for this load. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
@@ -1522,14 +1794,17 @@ HA maintenance lifted.
 **Reboots** through PegaProx pass the same gate plus a look at what the node boots next,
 its region LUNs (each with 2 active paths) and any unfinished change; a held reboot
 answers 409 `OCFS2_REBOOT_HELD` with the reason. **The kernel list:** the next kernel must
-be one OCFS2 ran on. PegaProx ships no tested kernel in this version, so an administrator
-marks kernels as tested (**Tested kernels** in the panel, `POST /api/ocfs2/kernels`: an
-exact release such as `7.0.14-26-pve`, or a series such as `7.0`). Another release of a
-listed series passes as a canary: the first domain node on a new kernel goes, every
-further node waits until each node already running it is healthy and passes an O_DIRECT
-probe. A kernel without its OCFS2 modules or its initrd is held
+be one OCFS2 ran on. PegaProx ships no tested kernel in this version, so a kernel is
+checked on the cluster ([Kernel checks](#kernel-checks)), or an administrator marks it as
+tested (**Tested kernels** in the panel, `POST /api/ocfs2/kernels`: an exact release such
+as `7.0.14-26-pve`, or a series such as `7.0`). A kernel checked on this cluster counts as
+tested here, and one that failed its check as bad; a check rates its exact release only.
+Another release of a listed series passes as a canary: the first domain node on a new
+kernel goes, every further node waits until each node already running it is healthy and
+passes an O_DIRECT probe. A kernel without its OCFS2 modules or its initrd is held
 (`ocfs2_kernel_not_ready`). Pin another kernel with `proxmox-boot-tool kernel pin` when
-the next one is not wanted.
+the next one is not wanted. The kernel check's own reboot does not go through this gate:
+its plan checks the node instead.
 
 **Rolling updates** take the domain nodes one at a time through the same gates and pause
 with reason `ocfs2` when a gate holds. `ocfs2_busy` (a busy mount) and
@@ -1541,6 +1816,31 @@ every node back in, `mixed_kernel_series` gone. Maintenance, the gates and rolli
 with a domain have not run in the lab yet; a planned reboot with the shipped units has:
 the HA guest was stopped and frozen, the node left the domain cleanly with no recovery on
 the others, and the guest was back after 2:23.
+
+### A node does not come back from its kernel check
+
+**Shows as:** `kq_not_back` (critical) while the node cannot be read, the job failed with
+"did not come back within 20 minutes". Once the node answers again, `kq_interrupted` takes
+over.
+
+**Happens by itself:** nothing. The node left the domain cleanly before the reboot, so the
+other nodes run on without waiting for it. PegaProx touches nothing else and writes no
+entry: the kernel stays untested.
+
+**Do:** on the console of the node (the remote console of its BMC, or a screen and
+keyboard), pick the previous kernel in the boot menu, under "Advanced options" with GRUB.
+Once that kernel reached userspace, `proxmox-boot-cleanup.service` drops the one-time pin;
+if `/etc/kernel/next-boot-pin` is still there, remove it with
+`proxmox-boot-tool kernel unpin --next-boot`. Leave the permanent pin the check set on the
+old kernel (`/etc/kernel/proxmox-boot-pin`): without it the node boots the kernel that did
+not start. Rejoin the node from the OCFS2 panel if it is out of the domain, and take it out
+of maintenance. Remove the kernel that did not start with apt, or wait for a newer one, and
+only then lift the pin with `proxmox-boot-tool kernel unpin`.
+
+**This has not run in the lab:** it needs a kernel that never reaches userspace.
+
+**Check:** the node back in the domain and out of maintenance, every datastore mounted,
+`kq_not_back` gone. `kq_interrupted` stays as long as the pin the check set is there.
 
 ### Guest disks with the wrong aio
 
@@ -1633,6 +1933,9 @@ yet.
 - Live migration and HA within a domain only.
 - With 3 regions or fewer and anything mounted, o2cb keeps every region (the kernel pins
   them).
+- A kernel check needs a domain of 3 nodes or more, takes one node at a time and rates one
+  exact kernel release for one cluster. It never tests a crash, the loss of every path or
+  a fence.
 
 ## Compared with VMFS
 
@@ -1736,7 +2039,8 @@ under `GET .../ocfs2/jobs` and `GET .../ocfs2/jobs/<id>`. The ops:
 `datastore-delete`, `datastore-mount`, `scripts-update`, `heartbeat-add`,
 `heartbeat-release`, `regions-apply`, `node-add`, `node-remove`, `node-dead`,
 `datastore-rescan`, `datastore-grow`, `datastore-evacuate`, `maint-leave`, `maint-rejoin`,
-`maint-packages`, `guests-recover`, `datastore-fsck`, `datastore-slots`, `dead-time`
+`maint-packages`, `guests-recover`, `datastore-fsck`, `datastore-slots`, `dead-time`,
+`kernel-qualify`, `kernel-guard` (started by PegaProx itself)
 <!-- /ops -->
 
 The query and body of each route, and every answer it gives, are in the API reference
