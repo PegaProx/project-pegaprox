@@ -1,17 +1,17 @@
         // ═══════════════════════════════════════════════════════════
         // Corporate Redesigned: the sections of an OCFS2 domain - LW Dec 2026
         // What CrOcDomain (cr_ocfs2.js) mounts for a domain PegaProx manages: the heartbeat regions,
-        // the nodes, the heartbeat timing, the cluster network, the kernels and the guest disk
-        // hints, each taking {clusterId, d, gate, full, onChanged}. Plus the dialogs a datastore row
-        // and the domain header open (grow, rescan, slots, fsck, lock waits, support bundle, add
-        // node), which CrOcOpsDialog hands out by kind.
+        // the nodes, the heartbeat timing, the cluster network, the kernels, the guest disk hints
+        // and the guest disk timeouts, each taking {clusterId, d, gate, full, onChanged}. Plus the
+        // dialogs a datastore row and the domain header open (grow, rescan, slots, fsck, lock waits,
+        // support bundle, add node), which CrOcOpsDialog hands out by kind.
         // What a section shows is the status the panel read (d); nothing here reads on a timer but
         // a support bundle while it is collected. The lock waits are read live on Explain only, the
         // LUNs, the cluster nodes, the guests and the kernel list when their dialog or section
-        // opens. Every change of the nodes goes through CrOcFlow: planned first, then started with
-        // the digest of the plan on screen. The array of a LUN is a field of the database and the
-        // tested kernels a list of the server: both are written directly, the kernels with the
-        // password again.
+        // opens, the disk timeouts inside the guests on a click. Every change of the nodes goes
+        // through CrOcFlow: planned first, then started with the digest of the plan on screen. The
+        // array of a LUN is a field of the database and the tested kernels a list of the server:
+        // both are written directly, the kernels and the guest timeouts with the password again.
         // ═══════════════════════════════════════════════════════════
 
         const CR_OCS_TARGETS = [3, 4, 5];
@@ -40,6 +40,17 @@
                                    'read/write': 'ocfs2LockTypeRw', O: 'ocfs2LockTypeOpen', open: 'ocfs2LockTypeOpen' };
         // guests-recover takes at most this many VMs in one run (ocfs2_datapath.RECOVER_MAX)
         const CR_OCS_RECOVER_MAX = 20;
+        // the guest disk timeouts: the guests one check reads through their agent, and one fix sets
+        const CR_OCS_TIMEOUT_MAX = 50;
+        const CR_OCS_OS_WORD = { linux: 'ocfs2GuestOsLinux', windows: 'ocfs2GuestOsWindows' };
+        // why a guest was not read or not set, in the UI's words; the server's sentence follows
+        const CR_OCS_GUEST_CODES = {
+            not_on_datastore: 'ocfs2GuestCodeNotOnDatastore', not_running: 'ocfs2GuestCodeNotRunning',
+            over_limit: 'ocfs2GuestCodeOverLimit', no_time: 'ocfs2GuestCodeNoTime', unreadable: 'ocfs2GuestCodeUnreadable',
+            agent_off: 'ocfs2GuestCodeAgentOff', agent_silent: 'ocfs2GuestCodeAgentSilent', agent_error: 'ocfs2GuestCodeAgentError',
+            exec_blocked: 'ocfs2GuestCodeExecBlocked', no_disks: 'ocfs2GuestCodeNoDisks', os_unknown: 'ocfs2GuestCodeOsUnknown',
+            write_failed: 'ocfs2GuestCodeWriteFailed', not_taken: 'ocfs2GuestCodeNotTaken', unconfirmed: 'ocfs2GuestCodeUnconfirmed',
+        };
         // the guest disk hints of the look: one item per datastore and code, cache=unsafe once per disk
         const CR_OCS_HINTS = ['disk_cache_unsafe', 'disk_error_policy', 'datastore_disks_without_discard', 'disk_cache_buffered',
                               'disk_controller_shared', 'disk_no_iothread', 'disk_emulated_bus'];
@@ -57,7 +68,7 @@
         const CR_OCS_FORMS = {
             'heartbeat-add': ['wwid', 'array', 'placement_ack'],
             'heartbeat-release': ['wwids', 'placement_ack'],
-            'regions-apply': ['region_target', 'primary_array', 'placement_ack', 'adopt', 'absent_ok'],
+            'regions-apply': ['region_target', 'primary_array', 'placement_ack', 'adopt', 'absent_ok', 'offline'],
             'node-add': ['node', 'packages'],
             'datastore-rescan': ['storeid'],
             'datastore-grow': ['storeid'],
@@ -93,6 +104,10 @@
                 recover: g.write === true && has('vm.migrate'),
                 kernels: role && g.admin === true && g.live === true,
                 live: g.admin === true && g.live === true,
+                // the guest agent takes vm.config, as its own routes do; setting a timeout writes
+                // inside the guests as root, a console's worth, and not while the switch is off
+                timeouts: g.admin === true && g.live === true && has('vm.config'),
+                timeoutsFix: g.write === true && has('vm.config') && has('vm.console'),
             };
         }
 
@@ -430,6 +445,78 @@
             };
         }
 
+        // the OS family of a checked guest, as the agent named it or as Proxmox VE's ostype says
+        function crOcsOs(v) {
+            const s = crOcsStr(v).trim().toLowerCase();
+            if (s === 'linux' || /^l2[0-9]$/.test(s)) return 'linux';
+            if (s === 'windows' || /^(win[0-9]*|w2k[0-9]*|wxp|wvista)$/.test(s)) return 'windows';
+            return '';
+        }
+
+        // a VM id as a number or as its digits; true, '' or 0 are none
+        const crOcsVmid = (v) => {
+            const n = typeof v === 'number' ? v : typeof v === 'string' && /^[0-9]{1,9}$/.test(v) ? Number(v) : NaN;
+            return Number.isInteger(n) && n > 0 ? n : null;
+        };
+
+        // the answer of GET .../guest-timeouts: the timeout the domain wants and what it stands on,
+        // each guest read with its disks (seconds null where a disk has no SCSI timeout), and each
+        // guest that could not be read with why. Anything short of that is no answer: a guest left
+        // out never counts as one whose timeout is fine
+        function crOcsTimeouts(body) {
+            const b = crOcsObj(body);
+            if (!b || !Number.isInteger(b.recommended_s) || b.recommended_s <= 0 || !Array.isArray(b.checked) || !Array.isArray(b.unchecked)) return null;
+            const basis = crOcsObj(b.basis) || {};
+            const checked = crOcList(b.checked).filter(g => crOcsVmid(g.vmid) !== null).map(g => ({
+                vmid: crOcsVmid(g.vmid), node: crOcsStr(g.node), name: crOcsStr(g.name), os: crOcsOs(g.os), osText: crOcsStr(g.os),
+                disks: crOcList(g.disks).filter(x => crOcsStr(x.dev)).map(x => ({
+                    dev: x.dev, seconds: Number.isInteger(x.seconds) && x.seconds >= 0 ? x.seconds : null })),
+                ok: g.ok === true, reason: crOcsStr(g.reason),
+            })).sort((a, z) => a.vmid - z.vmid);
+            const unchecked = crOcList(b.unchecked).filter(g => crOcsVmid(g.vmid) !== null)
+                .map(g => ({ vmid: crOcsVmid(g.vmid), code: crOcsStr(g.code), reason: crOcsStr(g.reason) })).sort((a, z) => a.vmid - z.vmid);
+            return { recommended: b.recommended_s, checked, unchecked, more: Number.isInteger(b.unchecked_more) && b.unchecked_more > 0 ? b.unchecked_more : 0,
+                     stall: crOcsNum(basis.stall_s), dead: crOcsNum(basis.dead_time_s), budget: crOcsNum(basis.budget_s) };
+        }
+
+        // the guests a check left for another call, which the next check names
+        const crOcsTimeoutRest = (v) => (v ? v.unchecked.filter(g => g.code === 'over_limit').map(g => g.vmid).slice(0, CR_OCS_TIMEOUT_MAX) : []);
+
+        // a guest the fix can take: read, found short, and a Linux or Windows the agent can set
+        const crOcsTimeoutFixable = (g) => !!g && g.ok !== true && (g.os === 'linux' || g.os === 'windows');
+
+        // the body of the fix: the domain, the guests picked among those the check found short (at
+        // most CR_OCS_TIMEOUT_MAX) and the password. null while nothing is picked or no password typed
+        function crOcsTimeoutBody(domain, picked, fixable, password) {
+            const allowed = crOcList(fixable).filter(crOcsTimeoutFixable).map(g => g.vmid);
+            const guests = [...new Set((Array.isArray(picked) ? picked : []).filter(v => allowed.includes(v)))]
+                .sort((a, z) => a - z).slice(0, CR_OCS_TIMEOUT_MAX);
+            if (!guests.length || typeof domain !== 'string' || !domain || typeof password !== 'string' || !password) return null;
+            return { domain, guests, password };
+        }
+
+        // what the fix answers: the guests set (Windows ones that take it at their next start
+        // among them, and those that waited long enough already) and the ones that failed with
+        // why, or the job it runs as. A guest the answer leaves out is neither
+        function crOcsTimeoutResult(body) {
+            const b = crOcsObj(body);
+            if (!b) return null;
+            const job = String(b.job_id || '');
+            if (CR_OC_JOB_RE.test(job)) return { job, done: [], failed: [], restart: [], unchanged: [] };
+            if (!Array.isArray(b.done) || !Array.isArray(b.failed)) return null;
+            const ids = (v) => (Array.isArray(v) ? v : []).map(crOcsVmid).filter(x => x !== null).sort((a, z) => a - z);
+            return { job: '', done: ids(b.done), restart: ids(b.restart_needed), unchanged: ids(b.unchanged),
+                     failed: crOcList(b.failed).filter(f => crOcsVmid(f.vmid) !== null)
+                         .map(f => ({ vmid: crOcsVmid(f.vmid), code: crOcsStr(f.code), reason: crOcsStr(f.reason) })).sort((a, z) => a.vmid - z.vmid) };
+        }
+
+        // a guest code with its sentence: the UI's words for the code, then what the server said
+        function crOcsGuestWhy(t, code, reason) {
+            const key = typeof code === 'string' && Object.prototype.hasOwnProperty.call(CR_OCS_GUEST_CODES, code) ? CR_OCS_GUEST_CODES[code] : '';
+            if (!key) return reason || t('ocfs2GuestTimeoutNoReason');
+            return reason ? `${t(key)}: ${reason}` : t(key);
+        }
+
         // --- the parts ----------------------------------------------------------------------------
 
         // a planned write in its own dialog. With options the dialog shows them first and plans on
@@ -626,7 +713,8 @@
         }
 
         // Rebalance (the set PegaProx picks, adds first) and Repair (the same op, plus taking the set
-        // the nodes run into the database, or going on without nodes that are off)
+        // the nodes run into the database, going on without nodes that are off, or taking the domain
+        // down for it when a dead region is pinned at three)
         function CrOcRegionsDialog({ clusterId, d, repair, onClose, onChanged }) {
             const { t } = useTranslation();
             const r = crOcsRegions(d);
@@ -637,6 +725,7 @@
             const [ack, setAck] = useState(false);
             const [adopt, setAdopt] = useState(false);
             const [absentOk, setAbsentOk] = useState(false);
+            const [offline, setOffline] = useState(false);
             const arrays = r ? r.arrays : [];
             const ready = CR_OCS_TARGETS.includes(target) && (primary === '' || arrays.includes(primary));
             return (
@@ -644,7 +733,7 @@
                     title={crFill(t(repair ? 'ocfs2RegionsRepairTitle' : 'ocfs2RegionsApplyTitle'), { name: crOcsName(d) })}
                     intro={<p className="cr-muted">{t(repair ? 'ocfs2RegionsRepairIntro' : 'ocfs2RegionsApplyIntro')}</p>} ready={ready}
                     form={{ region_target: adopt ? undefined : target, primary_array: adopt ? undefined : primary, placement_ack: adopt ? undefined : ack,
-                            adopt: repair && adopt, absent_ok: repair && absentOk }}
+                            adopt: repair && adopt, absent_ok: repair && absentOk, offline: repair && !adopt && offline }}
                     onClose={onClose} onChanged={onChanged}>
                     {repair && trouble.differs && (
                         <CrOcsCheck id="adopt" checked={adopt} onChange={setAdopt} word={t('ocfs2RegionsAdopt')} hint={t('ocfs2RegionsAdoptHint')} />
@@ -674,6 +763,10 @@
                     {repair && absent.length > 0 && (
                         <CrOcsCheck id="absent_ok" checked={absentOk} onChange={setAbsentOk} word={t('ocfs2RegionsAbsentOk')}
                             hint={crFill(t('ocfs2RegionsAbsentNodes'), { nodes: absent.join(', ') })} />
+                    )}
+                    {repair && !adopt && (
+                        <CrOcsCheck id="offline" checked={offline} onChange={setOffline} word={t('ocfs2RegionsOffline')}
+                            hint={t('ocfs2RegionsOfflineHint')} />
                     )}
                 </CrOcsPlanned>
             );
@@ -1356,6 +1449,186 @@
                     ))}
                     {dlg && <CrOcDriveFixDialog clusterId={clusterId} fix={dlg.fix} vmids={dlg.vmids} onClose={() => setDlg(null)}
                         onChanged={(j) => { if (onChanged) onChanged(j); }} />}
+                </div>
+            );
+        }
+
+        // --- guest disk timeouts ------------------------------------------------------------------
+
+        // after a node crash the guests on the other nodes can wait the dead time plus the path
+        // budget for their disks, longer than a guest's own SCSI timeout (30 s on Linux, 60 s on
+        // Windows). The check reads the timeouts through the guest agent of up to
+        // CR_OCS_TIMEOUT_MAX running guests on a click, never on its own; the fix sets the
+        // recommended value in the guests picked, with the password
+        function CrOcGuestTimeouts({ clusterId, d, gate, full, onChanged }) {
+            const { t } = useTranslation();
+            const { user, getAuthHeaders } = useAuth();
+            const can = crOcsCan(gate, user);
+            const [check, setCheck] = useState({ state: 'idle', body: null, why: '' });
+            const [sel, setSel] = useState([]);
+            const [password, setPassword] = useState('');
+            const [busy, setBusy] = useState(false);
+            const [why, setWhy] = useState('');
+            const [result, setResult] = useState(null);
+            const seq = useRef(0);
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const v = check.state === 'ok' ? check.body : null;
+            const fixable = v ? v.checked.filter(crOcsTimeoutFixable) : [];
+            const body = crOcsTimeoutBody(d.domain, sel, fixable, password);
+            // rest: the guests a check left for another call, read on their own
+            const read = async (rest) => {
+                if (busy) return;
+                const my = ++seq.current;
+                const only = Array.isArray(rest) && rest.length ? `&guests=${rest.slice(0, CR_OCS_TIMEOUT_MAX).join(',')}` : '';
+                setCheck({ state: 'loading', body: null, why: '' });
+                setResult(null);
+                setWhy('');
+                const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(clusterId)}/guest-timeouts?domain=${encodeURIComponent(d.domain)}${only}`,
+                                         undefined, CR_OC_LIVE_MS);
+                if (!alive.current || my !== seq.current) return;
+                const got = r.ok ? crOcsTimeouts(r.data) : null;
+                if (!got) {
+                    setCheck({ state: 'error', body: null, why: r.ok ? t('ocfs2AnswerIncomplete') : crOcWhy(t, r) });
+                    return;
+                }
+                setCheck({ state: 'ok', body: got, why: '' });
+                setSel(got.checked.filter(crOcsTimeoutFixable).map(g => g.vmid).slice(0, CR_OCS_TIMEOUT_MAX));
+            };
+            const fix = async () => {
+                if (busy || !body || !can.timeoutsFix || check.state !== 'ok') return;
+                setBusy(true);
+                setWhy('');
+                const r = await crOcCall(getAuthHeaders, 'POST', `${crOcBase(clusterId)}/guest-timeouts`, body, CR_OC_LIVE_MS);
+                if (!alive.current) return;
+                setBusy(false);
+                setPassword('');
+                const got = r.ok ? crOcsTimeoutResult(r.data) : null;
+                if (!got) {
+                    setWhy(r.ok ? t('ocfs2AnswerIncomplete') : crOcWhy(t, r));
+                    return;
+                }
+                setResult(got);
+                // the look's hint about short timeouts changes with it
+                if (!got.job && onChanged) onChanged();
+            };
+            const flip = (vmid, on) => setSel(list => (on ? (list.length < CR_OCS_TIMEOUT_MAX && !list.includes(vmid) ? [...list, vmid] : list)
+                : list.filter(x => x !== vmid)));
+            if (d.managed !== true || !full || !can.timeouts) return null;
+            const secs = (n) => (n != null ? crFill(t('ocfs2Seconds'), { n }) : t('ocfs2GuestTimeoutNa'));
+            const rest = crOcsTimeoutRest(v);
+            return (
+                <div className="cr-oc-stack" data-cr-oc-timeouts={d.domain}>
+                    <h4 className="cr-nn-sub">{t('ocfs2GuestTimeouts')}</h4>
+                    <p className="cr-muted">{crFill(t('ocfs2GuestTimeoutsIntro'), { max: CR_OCS_TIMEOUT_MAX })}</p>
+                    <div className="cr-oc-row">
+                        <CrButton icon={<Icons.Search />} onClick={() => read()} disabled={busy || check.state === 'loading'} data-cr-oc-timeouts-check={d.domain}>
+                            {t(check.state === 'idle' ? 'ocfs2GuestTimeoutsCheck' : 'ocfs2GuestTimeoutsAgain')}
+                        </CrButton>
+                        {rest.length > 0 && (
+                            <CrButton icon={<Icons.Search />} onClick={() => read(rest)} disabled={busy} data-cr-oc-timeouts-rest={rest.length}>
+                                {crFill(t('ocfs2GuestTimeoutsRest'), { n: rest.length })}
+                            </CrButton>
+                        )}
+                    </div>
+                    {check.state === 'loading' && <CrNcState id={`oc-timeouts-${d.domain}`} kind="loading">{t('ocfs2GuestTimeoutsReading')}</CrNcState>}
+                    {check.state === 'error' && <CrNcState id={`oc-timeouts-${d.domain}`} kind="error" onRetry={() => read()}>{check.why}</CrNcState>}
+                    {v && (
+                        <div className="cr-oc-stack" data-cr-oc-timeouts-read={v.recommended}>
+                            <p>
+                                {crFill(t('ocfs2GuestTimeoutsRecommended'), { n: v.recommended })}
+                                {v.stall != null && <span className="cr-muted">{` ${crFill(t('ocfs2GuestTimeoutsStall'), { seconds: v.stall })}`}</span>}
+                            </p>
+                            {!v.checked.length && !v.unchecked.length && <p className="cr-muted">{t('ocfs2GuestTimeoutsNone')}</p>}
+                            {v.checked.length > 0 && (
+                                <div className="cr-table-scroll">
+                                    <table className="corp-datagrid cr-table cr-nn-table" aria-label={t('ocfs2GuestTimeouts')}>
+                                        <thead>
+                                            <tr><th style={{ width: 36 }} /><th>{t('ocfs2GuestCol')}</th><th>{t('ocfs2GuestOs')}</th>
+                                                <th>{t('ocfs2GuestDisks')}</th><th>{t('status')}</th></tr>
+                                        </thead>
+                                        <tbody>
+                                            {v.checked.map(g => {
+                                                const pickable = crOcsTimeoutFixable(g);
+                                                return (
+                                                    <tr key={g.vmid} data-cr-oc-timeout={g.vmid} data-cr-oc-timeout-ok={g.ok ? '1' : '0'}>
+                                                        <td>{pickable && (
+                                                            <input type="checkbox" aria-label={String(g.vmid)} checked={sel.includes(g.vmid)}
+                                                                disabled={busy || !can.timeoutsFix} onChange={e => flip(g.vmid, e.target.checked)}
+                                                                data-cr-oc-timeout-pick={g.vmid} />
+                                                        )}</td>
+                                                        <td>
+                                                            <span className="cr-strong">{`${g.vmid}${g.name ? ` ${g.name}` : ''}`}</span>
+                                                            {g.node && <span className="cr-muted">{` @ ${g.node}`}</span>}
+                                                        </td>
+                                                        <td>{g.os ? t(CR_OCS_OS_WORD[g.os]) : g.osText || <CrNcMissing />}</td>
+                                                        <td><span className="cr-mono">{g.disks.map(x => `${x.dev} ${secs(x.seconds)}`).join(', ') || '-'}</span></td>
+                                                        <td>
+                                                            <CrBadge tone={g.ok ? 'success' : 'warning'}>{t(g.ok ? 'ocfs2GuestTimeoutOk' : 'ocfs2GuestTimeoutShort')}</CrBadge>
+                                                            {g.reason && <span className="cr-muted">{` ${g.reason}`}</span>}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                            {v.unchecked.length > 0 && (
+                                <ul className="cr-oc-items" data-cr-oc-timeouts-unchecked="">
+                                    {v.unchecked.map(g => (
+                                        <li key={g.vmid} data-cr-oc-timeout-unchecked={g.vmid} data-cr-oc-timeout-code={g.code}>
+                                            <CrBadge tone="neutral">{t('ocfs2NotRead')}</CrBadge>
+                                            <span className="cr-strong">{g.vmid}</span>
+                                            <span>{crOcsGuestWhy(t, g.code, g.reason)}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                            {v.more > 0 && <p className="cr-muted">{crFill(t('ocfs2GuestTimeoutsMore'), { n: v.more })}</p>}
+                            {fixable.length > 0 && can.timeoutsFix && !result && (
+                                <div className="cr-oc-stack" data-cr-oc-timeouts-fix="">
+                                    <p className="cr-muted">{crFill(t('ocfs2GuestTimeoutsFixIntro'), { n: v.recommended })}</p>
+                                    <label className="cr-nn-typename">
+                                        <span>{t('ocfs2PasswordAgain')}</span>
+                                        <input type="password" className="cr-input" value={password} disabled={busy} autoComplete="current-password"
+                                            aria-label={t('ocfs2PasswordAgain')} onChange={e => setPassword(e.target.value)} data-cr-oc-timeouts-password="" />
+                                    </label>
+                                    <div className="cr-oc-actions">
+                                        <CrButton variant="primary" icon={<Icons.Wrench />} onClick={fix} disabled={busy || !body} data-cr-oc-timeouts-go="">
+                                            {crFill(t('ocfs2GuestTimeoutsFix'), { n: fixable.filter(g => sel.includes(g.vmid)).length })}
+                                        </CrButton>
+                                    </div>
+                                </div>
+                            )}
+                            {fixable.length > 0 && !can.timeoutsFix && <p className="cr-muted" data-cr-oc-timeouts-no-fix="">{t('ocfs2GuestTimeoutsFixNo')}</p>}
+                        </div>
+                    )}
+                    {result && result.job && <CrOcJob clusterId={clusterId} jobId={result.job} onEnd={(j) => { if (onChanged) onChanged(j); }} />}
+                    {result && !result.job && (
+                        <div className="cr-oc-stack" data-cr-oc-timeouts-result="">
+                            {result.done.length > 0 && (
+                                <CrNcState id={`oc-timeouts-done-${d.domain}`} kind="info">
+                                    <p>{crFill(t('ocfs2GuestTimeoutsDone'), { list: result.done.join(', ') })}</p>
+                                    {result.restart.length > 0 && <p data-cr-oc-timeouts-restart="">{crFill(t('ocfs2GuestTimeoutsRestart'), { list: result.restart.join(', ') })}</p>}
+                                    {result.unchanged.length > 0 && <p className="cr-muted">{crFill(t('ocfs2GuestTimeoutsUnchanged'), { list: result.unchanged.join(', ') })}</p>}
+                                </CrNcState>
+                            )}
+                            {result.failed.length > 0 && (
+                                <ul className="cr-oc-items" data-cr-oc-timeouts-failed="">
+                                    {result.failed.map(f => (
+                                        <li key={f.vmid} data-cr-oc-timeout-failed={f.vmid}>
+                                            <CrBadge tone="error">{t('ocfs2GuestTimeoutFailed')}</CrBadge>
+                                            <span className="cr-strong">{f.vmid}</span>
+                                            <span>{crOcsGuestWhy(t, f.code, f.reason)}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                            {!result.done.length && !result.failed.length && <p className="cr-muted">{t('ocfs2GuestTimeoutsNothing')}</p>}
+                        </div>
+                    )}
+                    {why && <CrNcState id={`oc-timeouts-send-${d.domain}`} kind="error">{why}</CrNcState>}
                 </div>
             );
         }

@@ -35,7 +35,7 @@ def mod():
 GIB = 1024 ** 3
 OPS_PARTS = ('CrOcRegions', 'CrOcNodes', 'CrOcHeartbeat', 'CrOcNetwork', 'CrOcKernels', 'CrOcHints', 'CrOcLockCell',
              'CrOcNodeAddDialog', 'CrOcHbAddDialog', 'CrOcBundleDialog', 'CrOcRescanDialog', 'CrOcGrowDialog', 'CrOcSlotsDialog',
-             'CrOcFsckDialog', 'CrOcLocksDialog')
+             'CrOcFsckDialog', 'CrOcLocksDialog', 'CrOcGuestTimeouts')
 
 
 # --- the gates ---------------------------------------------------------------------------------
@@ -77,7 +77,8 @@ def test_the_defaults_of_the_status_are_taken_only_in_shapes_the_forms_know(mod)
         space_reclaim: 'off', fill_limit: 99, region_target: 5, region_targets: [3, 4, 5] }),
         crOcDefaults({ region_targets: [3, 5], region_target: 4 }), crOcDefaults({ region_targets: [0, 'x'] })]''')
     assert got[0] == {'snapshot_mode': 'internal', 'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
-                      'fill_limit': 90, 'region_targets': [3, 4, 5], 'region_target': 4, 'aio_autofix': True, 'ha_maintenance': True}
+                      'fill_limit': 90, 'region_targets': [3, 4, 5], 'region_target': 4, 'aio_autofix': True, 'ha_maintenance': True,
+                      'dead_time': 'standard'}
     # metadata is no choice of a new datastore, 99 is past the fill limit's range
     assert (got[1]['snapshot_mode'], got[1]['preallocation'], got[1]['guest_trim'], got[1]['space_reclaim'], got[1]['fill_limit'],
             got[1]['region_target']) == ('volume-chain', 'off', False, 'off', 90, 5)
@@ -87,7 +88,7 @@ def test_the_defaults_of_the_status_are_taken_only_in_shapes_the_forms_know(mod)
 
 # --- the datastore forms -----------------------------------------------------------------------
 
-STORE = {'storeid': 'san-ds1', 'slots': '6', 'snapshot_mode': 'internal', 'preallocation': 'full', 'guest_trim': False,
+STORE = {'storeid': 'san-ds1', 'slots': '11', 'plan_nodes': '3', 'snapshot_mode': 'internal', 'preallocation': 'full', 'guest_trim': False,
          'space_reclaim': 'daily'}
 
 
@@ -105,7 +106,7 @@ def test_a_volume_chain_takes_no_preallocated_disks(mod):
                       crOcStoreOk({ ...s, preallocation: 'metadata' }, 3, true),
                       crOcStoreOk({ ...s, preallocation: '' }, 3, true), crOcStoreOk({ ...s, preallocation: '' }, 3, false, true),
                       crOcStoreOk({ ...s, guest_trim: 'on' }, 3, true), crOcStoreOk({ ...s, space_reclaim: 'weekly' }, 3, true),
-                      crOcStoreOk({ ...s, slots: '5' }, 3, true)] };
+                      crOcStoreOk({ ...s, slots: '10' }, 3, true)] };
     })()''' % (_store_ok(mod), json.dumps(STORE)))
     assert (got['chain'], got['thin'], got['back']) == ('off', 'off', 'off')
     # falloc and full only without a chain; metadata is not offered; keep only on an import
@@ -113,10 +114,12 @@ def test_a_volume_chain_takes_no_preallocated_disks(mod):
 
 
 def test_the_options_of_a_datastore_send_only_what_was_changed(mod):
-    stored = {'fill_limit': 90, 'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily'}
+    stored = {'fill_limit': 90, 'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False}
     got = _js(mod, '''[{}, { fill_limit: 85 }, { fill_limit: 90 }, { fill_limit: '85' }, { preallocation: 'falloc', guest_trim: true },
-        { preallocation: '' }, { guest_trim: 'yes' }, { space_reclaim: 'off', other: 1 }].map(e => crOcStoreOptionsBody(e, %s))''' % json.dumps(stored))
-    assert got == [{}, {'fill_limit': 85}, {}, {}, {'preallocation': 'falloc', 'guest_trim': True}, {}, {}, {'space_reclaim': 'off'}]
+        { preallocation: '' }, { guest_trim: 'yes' }, { space_reclaim: 'off', other: 1 }, { subclusters: true }, { subclusters: 'on' },
+        { subclusters: false }].map(e => crOcStoreOptionsBody(e, %s))''' % json.dumps(stored))
+    assert got == [{}, {'fill_limit': 85}, {}, {}, {'preallocation': 'falloc', 'guest_trim': True}, {}, {}, {'space_reclaim': 'off'},
+                   {'subclusters': True}, {}, {}]
 
 
 def test_a_datastore_row_reads_its_own_fields_over_what_a_module_keeps_for_it(mod):
@@ -131,11 +134,11 @@ def test_a_datastore_row_reads_its_own_fields_over_what_a_module_keeps_for_it(mo
         bare: crOcStoredOptions({ storeid: 'x' }) }; })()''' % (json.dumps(d), json.dumps(ds)))
     # the row's own size wins over the module's
     assert got['s']['size_bytes'] == 100 * GIB and got['s']['region'] == 2 and got['s']['region_pref'] == 'prefer'
-    assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off'}
+    assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off', 'subclusters': False}
     assert got['fill'] == {'pct': 96.5, 'effective': True, 'locked': True, 'limit': 92, 'reserve': 3 * GIB}
     # without the lock's own figure the meter shows df, and locked is only what the status says
     assert got['plain'] == {'pct': 25, 'effective': False, 'locked': False, 'limit': None, 'reserve': None}
-    assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily'}
+    assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False}
 
 
 # --- the wizard's picks ------------------------------------------------------------------------
@@ -310,7 +313,7 @@ def test_the_sections_and_dialogs_of_the_other_file_are_reached_only_through_cro
     # a section gets the props every section of the other file takes
     dom = _fn(mod, 'CrOcDomain')
     assert 'const part = { clusterId, d, gate, full, onChanged };' in dom
-    for name in ('Regions', 'Heartbeat', 'Kernels', 'Hints', 'Network', 'Nodes'):
+    for name in ('Regions', 'Heartbeat', 'Kernels', 'Hints', 'Network', 'Nodes', 'Timeouts'):
         assert f'{{{name} && <{name} {{...part}} />}}' in dom, name
     # the nodes table replaces the chips only where it is there, and brings its own Rejoin
     assert '!Nodes && { k: \'nodes\'' in dom

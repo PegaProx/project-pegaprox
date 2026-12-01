@@ -84,9 +84,9 @@ DOMAIN_FORM = {'nodes': ['node1', 'node2', 'node3'], 'name': 'SAN one ', 'wwid':
                'slots': 8, 'snapshot_mode': 'internal', 'preallocation': 'full', 'guest_trim': False, 'space_reclaim': 'daily',
                'hb': [{'wwid': HB[0], 'array': 'array-a '}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}],
                'region_target': 4, 'primary_array': '', 'placement_ack': False, 'single_region_ack': False,
-               'packages': True, 'aio_autofix': True, 'ha_maintenance': False}
+               'packages': True, 'aio_autofix': True, 'ha_maintenance': False, 'plan_nodes': 3, 'dead_time': 'standard'}
 STORE_FORM = {'wwid': DATA, 'storeid': 'san-ds1', 'slots': 8, 'snapshot_mode': 'volume-chain', 'preallocation': 'off', 'guest_trim': True,
-              'space_reclaim': 'off', 'array': '', 'region_pref': 'prefer', 'placement_ack': False}
+              'space_reclaim': 'off', 'array': '', 'region_pref': 'prefer', 'placement_ack': False, 'plan_nodes': 5}
 FORMS = {
     'domain-create': DOMAIN_FORM,
     'domain-delete': {},
@@ -110,15 +110,16 @@ FORMS = {
     'datastore-fsck': {'storeid': 'san-ds1', 'mode': 'repair', 'node': '', 'remount': True},
     'datastore-evacuate': {'storeid': 'san-ds1'},
     'guests-recover': {'guests': [101, 102], 'target': 'node3'},
+    'dead-time': {'dead_time': 'fast'},
 }
-STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'region_pref'}
+STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'region_pref', 'plan_nodes'}
 
 # the write each planned op sends: method, route and the exact fields of its body; an optional
 # field left empty on screen stays out, so the server takes its default for plan and write alike
 WRITES = {
     'domain-create': ('POST', '/domain', {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots',
                                           'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'region_target',
-                                          'digest', 'password', 'typed'}),
+                                          'plan_nodes', 'dead_time', 'digest', 'password', 'typed'}),
     'domain-delete': ('DELETE', '/domain', {'digest', 'password'}),
     'datastore-create': ('POST', '/datastores', STORE_BODY | {'slots', 'digest', 'password', 'typed'}),
     'datastore-import': ('POST', '/datastores/import', STORE_BODY - {'preallocation'} | {'digest', 'password'}),
@@ -139,10 +140,12 @@ WRITES = {
     # moving the disks off takes no password (NO_PASSWORD of ocfs2_grow)
     'datastore-evacuate': ('POST', '/datastores/san-ds1/evacuate', {'digest'}),
     'guests-recover': ('POST', '/guests-recover', {'guests', 'target', 'digest', 'password'}),
+    # the fast one may want its word typed: the list goes along, empty where nothing was asked
+    'dead-time': ('POST', '/domain/dead-time', {'dead_time', 'digest', 'password', 'typed'}),
 }
 PLAN_PARAMS = {
     'domain-create': {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots', 'snapshot_mode',
-                      'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'arrays', 'region_target'},
+                      'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'arrays', 'region_target', 'plan_nodes', 'dead_time'},
     'domain-delete': set(),
     'datastore-create': STORE_BODY | {'slots'},
     'datastore-import': STORE_BODY - {'preallocation'},
@@ -163,6 +166,7 @@ PLAN_PARAMS = {
     'datastore-fsck': {'storeid', 'mode', 'remount'},
     'datastore-evacuate': {'storeid'},
     'guests-recover': {'guests', 'target'},
+    'dead-time': {'dead_time'},
 }
 # the optional fields once they say something
 OPTIONAL = {
@@ -170,7 +174,8 @@ OPTIONAL = {
     'datastore-create': dict(STORE_FORM, array=' array-b ', placement_ack=True),
     'datastore-delete': {'storeid': 'san-ds1', 'keep_as_heartbeat': True, 'placement_ack': True},
     'datastore-mount': {'storeid': 'san-ds1', 'release': True},
-    'regions-apply': {'region_target': 5, 'primary_array': 'array-a', 'placement_ack': True, 'adopt': True, 'absent_ok': True},
+    'regions-apply': {'region_target': 5, 'primary_array': 'array-a', 'placement_ack': True, 'adopt': True, 'absent_ok': True,
+                      'offline': True},
     'datastore-fsck': {'storeid': 'san-ds1', 'mode': 'check', 'node': 'node2', 'remount': False},
     # the node the guests are stuck on is the dialog's title, never a field of the route
     'guests-recover': {'guests': [101], 'node': 'node1', 'target': 'node3'},
@@ -207,7 +212,10 @@ def test_every_write_sends_exactly_the_fields_of_its_route(mod):
     assert dom['name'] == 'SAN one' and dom['nodes'] == ['node1', 'node2', 'node3'] and dom['array'] == 'array-c'
     assert (dom['packages'], dom['aio_autofix'], dom['ha_maintenance'], dom['guest_trim']) == (True, True, False, False)
     assert (dom['wwid'], dom['storeid'], dom['slots'], dom['preallocation'], dom['region_target']) == (DATA, 'san-ds1', 8, 'full', 4)
+    # the nodes the domain grows to and its dead time always go along: left out, the server takes its own
+    assert (dom['plan_nodes'], dom['dead_time']) == (3, 'standard')
     assert got['datastore-create']['body']['slots'] == 8 and got['datastore-create']['body']['guest_trim'] is True
+    assert got['datastore-create']['body']['plan_nodes'] == 5 and got['datastore-import']['body']['plan_nodes'] == 5
     assert got['datastore-slots']['body']['stop_guests'] is True and got['datastore-fsck']['body']['remount'] is True
     # a path names its datastore or node encoded
     odd = _writes(mod, {'node-remove': {'node': 'a b'}, 'datastore-grow': {'storeid': 'x/y'}})
@@ -225,7 +233,7 @@ def test_the_optional_fields_go_out_once_they_say_something(mod):
     # a release of a datastore whose last check was not clean takes the password; a plain mount does not
     assert got['datastore-mount']['body'] == {'digest': DIGEST, 'release': True, 'password': 'pw'}
     assert got['regions-apply']['body'] == {'digest': DIGEST, 'password': 'pw', 'region_target': 5, 'primary_array': 'array-a',
-                                            'placement_ack': True, 'adopt': True, 'absent_ok': True}
+                                            'placement_ack': True, 'adopt': True, 'absent_ok': True, 'offline': True}
     assert got['datastore-fsck']['body'] == {'mode': 'check', 'remount': False, 'digest': DIGEST, 'password': 'pw', 'typed': ['x'],
                                              'node': 'node2'}
     q = _queries(mod, OPTIONAL)
@@ -234,7 +242,8 @@ def test_the_optional_fields_go_out_once_they_say_something(mod):
         ('1', '1', 'array-a')
     assert q['datastore-delete'] == {'storeid': 'san-ds1', 'keep_as_heartbeat': '1', 'placement_ack': '1'}
     assert q['datastore-mount'] == {'storeid': 'san-ds1', 'release': '1'}
-    assert q['regions-apply'] == {'region_target': '5', 'primary_array': 'array-a', 'placement_ack': '1', 'adopt': '1', 'absent_ok': '1'}
+    assert q['regions-apply'] == {'region_target': '5', 'primary_array': 'array-a', 'placement_ack': '1', 'adopt': '1', 'absent_ok': '1',
+                                  'offline': '1'}
     assert q['datastore-fsck'] == {'storeid': 'san-ds1', 'mode': 'check', 'remount': '0', 'node': 'node2'}
     assert q['guests-recover'] == {'guests': '101', 'target': 'node3'}
     assert got['guests-recover']['body'] == {'guests': [101], 'target': 'node3', 'digest': DIGEST, 'password': 'pw'}
@@ -251,8 +260,10 @@ def test_every_plan_is_asked_with_the_params_of_its_op(mod):
     assert q['arrays'] == 'array-a,array-b,array-a' and q['name'] == 'SAN%20one' and q['array'] == 'array-c'
     assert (q['packages'], q['aio_autofix'], q['ha_maintenance'], q['guest_trim']) == ('1', '1', '0', '0')
     assert (q['wwid'], q['storeid'], q['slots'], q['preallocation'], q['region_target']) == (DATA, 'san-ds1', '8', 'full', '4')
+    assert (q['plan_nodes'], q['dead_time']) == ('3', 'standard')
     assert got['datastore-create'] == {'wwid': DATA, 'storeid': 'san-ds1', 'slots': '8', 'snapshot_mode': 'volume-chain',
-                                       'preallocation': 'off', 'guest_trim': '1', 'space_reclaim': 'off', 'region_pref': 'prefer'}
+                                       'preallocation': 'off', 'guest_trim': '1', 'space_reclaim': 'off', 'region_pref': 'prefer',
+                                       'plan_nodes': '5'}
     assert got['heartbeat-release'] == {'wwids': ','.join(HB[:2])} and got['guests-recover'] == {'guests': '101,102', 'target': 'node3'}
     assert got['datastore-slots'] == {'storeid': 'san-ds1', 'slots': '12', 'stop_guests': '1'}
 
@@ -364,7 +375,9 @@ def test_the_typed_texts_come_from_the_plan_and_say_what_they_stand_for(mod):
     # an answer without the list asks for nothing it could be armed with; the route still wants the password
     assert (got[3]['same'], got[3]['asked'], got[3]['password']) == (False, [], True)
     flow = _fn(mod, 'CrOcFlow')
-    assert "if (c.lun) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });" in flow
+    assert "if (c.lun && i < c.of.length) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });" in flow
+    # a text past the LUNs is the word for the fast dead time
+    assert "if (c.lun) return crFill(t('ocfs2DeadFastTyped'), { text: c.asked[i] });" in flow
     assert "const w = CR_OC_TYPE_WORD[op];" in flow
     # the plan's list is read in one place; anywhere else the module only speaks of it
     typed = _fn(mod, 'crOcTyped')
@@ -1093,7 +1106,9 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     assert set(body) == WRITES['domain-create'][2]
     assert body['typed'] == DOM_TYPED and body['password'] == 'secret' and body['digest'] == DIGEST
     assert body['hb'] == [{'wwid': HB[0], 'array': 'array-a'}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}]
-    assert (body['wwid'], body['array'], body['storeid'], body['slots'], body['preallocation']) == (DATA, 'array-c', 'san-ds1', 6, 'full')
+    # three nodes, planned for no more: the slots are those nodes plus 8 spare
+    assert (body['wwid'], body['array'], body['storeid'], body['slots'], body['preallocation']) == (DATA, 'array-c', 'san-ds1', 11, 'full')
+    assert (body['plan_nodes'], body['dead_time']) == (3, 'standard')
     assert (body['packages'], body['aio_autofix'], body['ha_maintenance']) == (True, True, True)
     # read while it runs, not once after it ended
     page.wait_for_timeout(4500)

@@ -17,7 +17,8 @@
         // datastore plus up to five small heartbeat LUNs, in one plan and one job. The sections of
         // the regions, the nodes, the heartbeat watch and the kernels, and the dialogs of grow,
         // slots, fsck and the support bundle live in cr_ocfs2_ops.js; each gets
-        // {clusterId, d, gate, full, onChanged}.
+        // {clusterId, d, gate, full, onChanged}. A new domain picks its dead time and the nodes it
+        // may grow to, which sets the slots of every datastore it formats.
         // ═══════════════════════════════════════════════════════════
 
         const CR_OC_POLL = 2000;
@@ -34,6 +35,15 @@
         const CR_OC_HB_SMALL = 16 * 1024 ** 3;
         const CR_OC_REGIONS_MIN = 3;
         const CR_OC_SLOTS_MAX = 255;
+        // a datastore is formatted for the nodes its domain may grow to: twice the nodes it has, or
+        // the planned ones plus 8, whichever is more (ocfs2_flows). Every slot keeps a journal of up
+        // to 128 MiB, and the journals may take 5 % of the LUN, with 1 GiB for the allocator on top
+        const CR_OC_PLAN_MAX = 32;
+        const CR_OC_SLOTS_SPARE = 8;
+        const CR_OC_JOURNAL = 128 * 1024 ** 2;
+        const CR_OC_JOURNAL_SHARE = 20;
+        const CR_OC_ALLOC_RESERVE = 1024 ** 3;
+        const CR_OC_DEAD_TIMES = ['standard', 'fast'];
         const CR_OC_TEXT_MAX = 64;
         const CR_OC_FILL = [80, 95];
         // what a new datastore may get for space allocation; metadata only shows where a storage has it
@@ -42,7 +52,8 @@
         const CR_OC_GUIDE = 'https://github.com/PegaProx/project-pegaprox/blob/main/docs/ocfs2.md';
         // what the defaults of the status stand for when it sends none
         const CR_OC_DEFAULTS = { snapshot_mode: 'internal', preallocation: 'off', guest_trim: false, space_reclaim: 'daily',
-                                 fill_limit: 90, region_target: 4, region_targets: [3, 4, 5], aio_autofix: true, ha_maintenance: true };
+                                 fill_limit: 90, region_target: 4, region_targets: [3, 4, 5], aio_autofix: true, ha_maintenance: true,
+                                 dead_time: 'standard' };
         // the allowlists of ocfs2_state; the server checks whatever is sent again
         const CR_OC_JOB_RE = /^[0-9a-f]{16}$/;
         const CR_OC_DIGEST_RE = /^[0-9a-f]{64}$/;
@@ -66,9 +77,32 @@
                                       full: ['ocfs2PreallocFull', 'ocfs2PreallocFullHint'],
                                       metadata: ['ocfs2PreallocMetadata', 'ocfs2PreallocMetadataHint'], '': ['ocfs2PreallocKeep', 'ocfs2PreallocKeepHint'] };
         const CR_OC_PREF_WORD = { auto: 'ocfs2RegionPrefAuto', prefer: 'ocfs2RegionPrefPrefer', exclude: 'ocfs2RegionPrefExclude' };
+        const CR_OC_DEAD_WORD = { standard: ['ocfs2DeadStandard', 'ocfs2DeadStandardHint'], fast: ['ocfs2DeadFast', 'ocfs2DeadFastHint'] };
+        // the codes of plans, looks and refusals that get a headline in the UI's language. The
+        // server's own sentence follows it: it names the guest, node or job the headline cannot
+        const CR_OC_CODES = {
+            guest_permission: 'ocfs2CodeGuestPermission',
+            regions_pending_taken: 'ocfs2CodeRegionsPendingTaken',
+            region_files_rewritten: 'ocfs2CodeRegionFilesRewritten',
+            dead_time_fast_refused: 'ocfs2CodeDeadFastRefused',
+            dead_time_fast_possible: 'ocfs2CodeDeadFastPossible',
+            dead_time_fast_unbacked: 'ocfs2CodeDeadFastUnbacked',
+            window_guests_running: 'ocfs2CodeWindowGuests',
+            dead_time_unchanged: 'ocfs2CodeDeadTimeUnchanged',
+            plan_nodes_below_nodes: 'ocfs2CodePlanNodesBelow',
+            slots_planned: 'ocfs2CodeSlotsPlanned',
+            slots_short_of_plan: 'ocfs2CodeSlotsShort',
+            guest_timeouts_unchecked: 'ocfs2CodeGuestTimeoutsUnchecked',
+            guest_timeouts_short: 'ocfs2CodeGuestTimeoutsShort',
+            OCFS2_READ_BUSY: 'ocfs2CodeReadBusy',
+        };
+        // why a fast dead time is possible or not, as the status and the plans name it
+        const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
+                                 no_gain: 'ocfs2FastWhyNoGain', budget_unknown: 'ocfs2FastWhyBudgetUnknown',
+                                 budget_exceeded: 'ocfs2FastWhyBudgetExceeded' };
         // what a typed text that is no WWID stands for, per op; the text itself is the plan's
         const CR_OC_TYPE_WORD = { 'node-dead': ['ocfs2TypeNodeName', 'node'], 'datastore-slots': ['ocfs2TypeStore', 'storeid'],
-                                  'datastore-fsck': ['ocfs2TypeStore', 'storeid'] };
+                                  'datastore-fsck': ['ocfs2TypeStore', 'storeid'], 'dead-time': ['ocfs2DeadFastTyped', 'text'] };
 
         const crOcBase = (cid) => `/clusters/${encodeURIComponent(cid)}/ocfs2`;
         const crOcLast8 = (wwid) => String(wwid || '').slice(-8);
@@ -86,6 +120,61 @@
         // WWIDs out of a list the server sends as strings or as { wwid }
         const crOcWwids = (v) => (Array.isArray(v) ? v : []).map(x => (typeof x === 'string' ? x : x && typeof x.wwid === 'string' ? x.wwid : ''))
             .filter(w => CR_OC_WWID_RE.test(w));
+        // own keys only: a code called constructor is none of ours
+        const crOcCodeKey = (code) => (typeof code === 'string' && Object.prototype.hasOwnProperty.call(CR_OC_CODES, code) ? CR_OC_CODES[code] : '');
+
+        // the nodes a domain is planned to grow to, as typed: a whole number from the nodes it has
+        // now up to CR_OC_PLAN_MAX, else null
+        function crOcPlanOf(v, nodes) {
+            const text = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+            const n = /^[0-9]{1,3}$/.test(text) ? parseInt(text, 10) : NaN;
+            return Number.isInteger(n) && n >= Math.max(1, nodes) && n <= CR_OC_PLAN_MAX ? n : null;
+        }
+
+        // the slots mkfs gets for a plan, the floor of the slots field
+        const crOcSlotsFor = (nodes, plan) => Math.min(CR_OC_SLOTS_MAX, Math.max(2 * nodes, (plan == null ? nodes : plan) + CR_OC_SLOTS_SPARE));
+
+        // what the journals of a slot count take, and the smallest LUN they fit on
+        const crOcJournal = (slots) => ({ journal: slots * CR_OC_JOURNAL, min: slots * CR_OC_JOURNAL * CR_OC_JOURNAL_SHARE + CR_OC_ALLOC_RESERVE });
+
+        // the dead time of a domain or of a plan: { mode, threshold, seconds, fast_allowed,
+        // fast_why, budget_s } and fast_seconds, what the fast one would give. A mode it does not
+        // know is none; fast is true or false only where the server said so
+        function crOcDeadTime(raw) {
+            const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+            if (!v || !CR_OC_DEAD_TIMES.includes(v.mode)) return null;
+            const secs = (x) => (Number.isFinite(x) && x >= 0 ? x : null);
+            return { mode: v.mode, threshold: Number.isInteger(v.threshold) ? v.threshold : null, seconds: secs(v.seconds),
+                     fast: typeof v.fast_allowed === 'boolean' ? v.fast_allowed : null,
+                     why: typeof v.fast_why === 'string' ? v.fast_why.trim() : '', budget: secs(v.budget_s),
+                     fastSeconds: secs(v.fast_seconds) };
+        }
+
+        // why a fast dead time is possible or not, in the UI's words; a reason it does not know as given
+        function crOcFastWhy(t, why) {
+            const key = typeof why === 'string' && Object.prototype.hasOwnProperty.call(CR_OC_FAST_WHY, why) ? CR_OC_FAST_WHY[why] : '';
+            return key ? t(key) : why || '?';
+        }
+
+        // the line that says it: possible with how many seconds, or not, and why
+        const crOcFastLine = (t, dt) => crFill(t(dt.fast ? 'ocfs2DeadFastAllowed' : 'ocfs2DeadFastNot'),
+                                               { why: crOcFastWhy(t, dt.why), seconds: dt.fastSeconds != null ? dt.fastSeconds : '?' });
+
+        // the status keeps it at the top of the domain, or an item module keeps it in its view
+        function crOcDeadTimeOf(d) {
+            const top = crOcDeadTime(d && d.dead_time);
+            if (top) return top;
+            const views = d && d.views && typeof d.views === 'object' ? d.views : {};
+            const k = Object.keys(views).sort().find(m => views[m] && typeof views[m] === 'object' && crOcDeadTime(views[m].dead_time));
+            return k ? crOcDeadTime(views[k].dead_time) : null;
+        }
+
+        // the nodes a domain was planned for, where the status says it; never below the nodes it has
+        function crOcPlanStored(d, nodes) {
+            const o = d && d.options && typeof d.options === 'object' ? d.options : {};
+            const v = [d && d.plan_nodes, o.plan_nodes].find(x => Number.isInteger(x));
+            return Number.isInteger(v) ? Math.min(CR_OC_PLAN_MAX, Math.max(v, nodes)) : nodes;
+        }
 
         // one request: { ok, status, data, error, code, timedOut, away }, error being the server's own
         // sentence. ok needs a JSON object without an error in it: an empty body is never an answer
@@ -119,6 +208,8 @@
             if (r.away) return t('ocfs2LeaderAway');
             if (r.code === 'switched_off') return r.error || t('ocfs2SwitchedOffShort');
             if (r.timedOut) return t('ocfs2TimedOut');
+            const key = crOcCodeKey(r.code);
+            if (key) return r.error ? `${t(key)}: ${r.error}` : t(key);
             return r.error || (r.status ? `HTTP ${r.status}` : t('ocfs2NoAnswer'));
         }
 
@@ -171,6 +262,7 @@
                     : targets.includes(CR_OC_DEFAULTS.region_target) ? CR_OC_DEFAULTS.region_target : targets[0],
                 aio_autofix: one('aio_autofix', v => typeof v === 'boolean'),
                 ha_maintenance: one('ha_maintenance', v => typeof v === 'boolean'),
+                dead_time: one('dead_time', v => CR_OC_DEAD_TIMES.includes(v)),
             };
         }
 
@@ -201,10 +293,11 @@
         }
 
         // the datastore part of create, import and a new domain. flag makes a checkbox what the
-        // request takes: 0 or 1 in the query of a plan, true or false in a body
+        // request takes: 0 or 1 in the query of a plan, true or false in a body. The planned nodes
+        // always go along: left out, the server would take the nodes of today
         function crOcStoreFields(f, flag, withSlots) {
             const out = { wwid: f.wwid, storeid: f.storeid, snapshot_mode: f.snapshot_mode, guest_trim: flag(f.guest_trim),
-                          space_reclaim: f.space_reclaim };
+                          space_reclaim: f.space_reclaim, plan_nodes: f.plan_nodes };
             if (withSlots) out.slots = f.slots;
             return crOcWith(out, { preallocation: f.preallocation, array: typeof f.array === 'string' ? f.array.trim() : '' });
         }
@@ -214,6 +307,7 @@
             'domain-create': (f) => crOcWith({
                 nodes: f.nodes, name: f.name.trim(), packages: crOcFlag(f.packages), aio_autofix: crOcFlag(f.aio_autofix),
                 ha_maintenance: crOcFlag(f.ha_maintenance), ...crOcStoreFields(f, crOcFlag, true), region_target: f.region_target,
+                dead_time: f.dead_time,
             }, { hb: f.hb.map(h => h.wwid), arrays: f.hb.map(h => h.array.trim()), primary_array: f.primary_array,
                  placement_ack: crOcFlag(f.placement_ack), single_region_ack: crOcFlag(f.single_region_ack) }),
             'domain-delete': () => ({}),
@@ -230,7 +324,7 @@
             'heartbeat-release': (f) => crOcWith({ wwids: f.wwids }, { placement_ack: crOcFlag(f.placement_ack) }),
             'regions-apply': (f) => crOcWith({}, { region_target: f.region_target, primary_array: f.primary_array,
                                                    placement_ack: crOcFlag(f.placement_ack), adopt: crOcFlag(f.adopt),
-                                                   absent_ok: crOcFlag(f.absent_ok) }),
+                                                   absent_ok: crOcFlag(f.absent_ok), offline: crOcFlag(f.offline) }),
             'node-add': (f) => ({ node: f.node, packages: crOcFlag(f.packages) }),
             'node-remove': (f) => ({ node: f.node }),
             'node-dead': (f) => ({ node: f.node }),
@@ -244,6 +338,7 @@
             'datastore-evacuate': (f) => ({ storeid: f.storeid }),
             // the guests and the node they start on: the route takes both, and nothing else
             'guests-recover': (f) => ({ guests: f.guests, target: f.target }),
+            'dead-time': (f) => ({ dead_time: f.dead_time }),
         };
 
         function crOcPlanParams(op, f) {
@@ -259,7 +354,7 @@
             'domain-create': (f, a) => ({ method: 'POST', path: '/domain', body: crOcWith({
                 nodes: f.nodes, name: f.name.trim(), packages: !!f.packages, aio_autofix: !!f.aio_autofix,
                 ha_maintenance: !!f.ha_maintenance, ...crOcStoreFields(f, crOcBool, true), region_target: f.region_target,
-                digest: a.digest, password: a.password, typed: a.typed,
+                dead_time: f.dead_time, digest: a.digest, password: a.password, typed: a.typed,
             }, { hb: f.hb.map(h => ({ wwid: h.wwid, array: h.array.trim() })), primary_array: f.primary_array,
                  placement_ack: !!f.placement_ack, single_region_ack: !!f.single_region_ack }) }),
             'domain-delete': (f, a) => ({ method: 'DELETE', path: '/domain', body: { digest: a.digest, password: a.password } }),
@@ -282,7 +377,7 @@
                 { wwids: f.wwids, digest: a.digest, password: a.password }, { placement_ack: !!f.placement_ack }) }),
             'regions-apply': (f, a) => ({ method: 'POST', path: '/regions', body: crOcWith({ digest: a.digest, password: a.password }, {
                 region_target: f.region_target, primary_array: f.primary_array, placement_ack: !!f.placement_ack,
-                adopt: !!f.adopt, absent_ok: !!f.absent_ok }) }),
+                adopt: !!f.adopt, absent_ok: !!f.absent_ok, offline: !!f.offline }) }),
             'node-add': (f, a) => ({ method: 'POST', path: '/domain/nodes',
                                      body: { node: f.node, packages: !!f.packages, digest: a.digest, password: a.password } }),
             'node-remove': (f, a) => ({ method: 'DELETE', path: crOcNodeAt(f.node), body: { digest: a.digest, password: a.password } }),
@@ -299,11 +394,13 @@
             'datastore-evacuate': (f, a) => ({ method: 'POST', path: `${crOcAt(f.storeid)}/evacuate`, body: { digest: a.digest } }),
             'guests-recover': (f, a) => ({ method: 'POST', path: '/guests-recover',
                                            body: { guests: f.guests, target: f.target, digest: a.digest, password: a.password } }),
+            'dead-time': (f, a) => ({ method: 'POST', path: '/domain/dead-time',
+                                      body: { dead_time: f.dead_time, digest: a.digest, password: a.password, typed: a.typed } }),
         };
         // the routes that always want the password again; the plan's confirm.password adds the rest
         const CR_OC_PASSWORD = ['domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete',
                                 'heartbeat-add', 'heartbeat-release', 'regions-apply', 'node-add', 'node-remove', 'node-dead',
-                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover'];
+                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover', 'dead-time'];
 
         // the LUNs a write formats, in the order their WWIDs are typed: the datastore LUN and the
         // heartbeat LUNs of a new domain, the LUN of a new datastore or heartbeat LUN. null for
@@ -324,13 +421,17 @@
         // what the plan asks to be typed, whether it fits the write on screen, and whether the
         // password goes along. A plan that formats other LUNs than the ones picked here, or none
         // while one is formatted, is not the write this dialog shows. lun: the texts are the last
-        // characters of the LUNs in of; otherwise of holds the texts themselves
+        // characters of the LUNs in of; otherwise of holds the texts themselves. A new domain with
+        // the fast dead time may ask for one text more after its LUNs, the admin's word that the
+        // measured path budget holds
         function crOcConfirm(op, f, plan) {
             const c = plan && plan.confirm && typeof plan.confirm === 'object' ? plan.confirm : {};
             const asked = crOcTyped(plan);
             const luns = crOcFormats(op, f);
             const want = luns ? luns.map(crOcLast8) : null;
-            const same = !!asked && (!want || (asked.length === want.length && asked.every((x, i) => x === want[i])));
+            const more = op === 'domain-create' && f.dead_time === 'fast' ? 1 : 0;
+            const same = !!asked && (!want || (asked.length >= want.length && asked.length <= want.length + more
+                                               && want.every((x, i) => asked[i] === x)));
             return { asked: asked || [], same, lun: !!luns, of: luns || asked || [],
                      password: CR_OC_PASSWORD.includes(op) || c.password === true };
         }
@@ -407,14 +508,16 @@
             return out;
         }
 
-        // the same for the options of a datastore: the fill limit a whole number, guest TRIM a
-        // flag, allocation and reclamation a word
-        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim'];
+        // the same for the options of a datastore: the fill limit a whole number, guest TRIM and
+        // subclusters a flag, allocation and reclamation a word
+        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters'];
+        const CR_OC_STORE_FLAGS = ['guest_trim', 'subclusters'];
         function crOcStoreOptionsBody(edits, stored) {
             const out = {};
             CR_OC_STORE_FIELDS.forEach(k => {
                 const v = edits[k];
-                const ok = k === 'fill_limit' ? Number.isInteger(v) : k === 'guest_trim' ? typeof v === 'boolean' : typeof v === 'string' && v !== '';
+                const ok = k === 'fill_limit' ? Number.isInteger(v) : CR_OC_STORE_FLAGS.includes(k) ? typeof v === 'boolean'
+                    : typeof v === 'string' && v !== '';
                 if (ok && v !== stored[k]) out[k] = v;
             });
             return out;
@@ -447,7 +550,8 @@
             const pick = (k) => (o[k] !== undefined && o[k] !== null ? o[k] : s ? s[k] : undefined);
             const fill = Number.isInteger(pick('fill_limit')) ? pick('fill_limit') : Number.isInteger(s && s.fill_limit_pct) ? s.fill_limit_pct : null;
             return { fill_limit: fill, preallocation: typeof pick('preallocation') === 'string' ? pick('preallocation') : '',
-                     guest_trim: pick('guest_trim') === true, space_reclaim: pick('space_reclaim') === 'off' ? 'off' : 'daily' };
+                     guest_trim: pick('guest_trim') === true, space_reclaim: pick('space_reclaim') === 'off' ? 'off' : 'daily',
+                     subclusters: pick('subclusters') === true };
         }
 
         // the fill level the lock goes by: used plus the local alloc windows held for the nodes
@@ -529,6 +633,7 @@
                 CrOcSlotsDialog: typeof CrOcSlotsDialog === 'function' && CrOcSlotsDialog,
                 CrOcFsckDialog: typeof CrOcFsckDialog === 'function' && CrOcFsckDialog,
                 CrOcLocksDialog: typeof CrOcLocksDialog === 'function' && CrOcLocksDialog,
+                CrOcGuestTimeouts: typeof CrOcGuestTimeouts === 'function' && CrOcGuestTimeouts,
             };
             return parts[name] || null;
         }
@@ -547,6 +652,7 @@
                             <li key={`${i.code}-${n}`} data-cr-oc-item={i.code || ''} data-cr-oc-sev={i.severity || ''}>
                                 <CrBadge tone={sev[0]}>{t(sev[1])}</CrBadge>
                                 {i.node && <span className="cr-mono">{String(i.node)}</span>}
+                                {crOcCodeKey(i.code) && <span className="cr-strong" data-cr-oc-item-head="">{t(crOcCodeKey(i.code))}</span>}
                                 <span>{String(i.message || i.code || '')}</span>
                             </li>
                         );
@@ -573,6 +679,7 @@
                 return [
                     { k: 'size', label: t('size'), value: bytes(s.size_bytes) },
                     { k: 'min', label: t('ocfs2MinSize'), value: bytes(s.min_size_bytes) },
+                    { k: 'plan', label: t('ocfs2PlanNodes'), value: num(s.plan_nodes), opt: true },
                     { k: 'slots', label: t('ocfs2Slots'), value: num(s.slots) },
                     { k: 'journal', label: t('ocfs2Journals'), value: bytes(s.journal_bytes) },
                     { k: 'localalloc', label: t('ocfs2LocalAlloc'), wide: true, value: la == null ? null
@@ -592,15 +699,20 @@
             ];
             let rows = [];
             if (op === 'domain-create') {
+                // the dead time the plan picked; the flat numbers beside it go first where both are there
+                const dt = crOcDeadTime(f.dead_time);
+                const first = (a, b) => (a != null ? a : b);
                 rows = [
                     { k: 'cluster', label: t('ocfs2ClusterName'), value: f.cluster_name, mono: true },
-                    { k: 'threshold', label: t('ocfs2Threshold'), value: num(f.threshold) },
-                    { k: 'dead', label: t('ocfs2DeadTime'), value: secs(f.dead_time_s) },
-                    { k: 'budget', label: t('ocfs2PathBudget'), value: secs(f.budget_s) },
+                    { k: 'deadmode', label: t('ocfs2DeadTimeMode'), value: dt ? t(CR_OC_DEAD_WORD[dt.mode][0]) : null, opt: true },
+                    { k: 'threshold', label: t('ocfs2Threshold'), value: first(num(f.threshold), dt && dt.threshold) },
+                    { k: 'dead', label: t('ocfs2DeadTime'), value: secs(first(num(f.dead_time_s), dt && dt.seconds)) },
+                    { k: 'budget', label: t('ocfs2PathBudget'), value: secs(first(num(f.budget_s), dt && dt.budget)) },
+                    { k: 'fast', label: t('ocfs2DeadFastShort'), wide: true, opt: true, value: dt && dt.fast !== null ? crOcFastLine(t, dt) : null },
                     { k: 'numbers', label: t('ocfs2NodeNumbers'), value: pairs(f.numbers), wide: true },
                     { k: 'placement', label: t('ocfs2Placement'), value: pairs(f.placement), wide: true, opt: true },
                     // the first datastore: its facts beside the domain's, or of their own
-                    ...store(f.datastore && typeof f.datastore === 'object' ? f.datastore : f, true),
+                    ...store(f.datastore && typeof f.datastore === 'object' ? { plan_nodes: f.plan_nodes, ...f.datastore } : f, true),
                 ];
             } else if (op === 'datastore-create' || op === 'datastore-import') {
                 rows = store(f, op === 'datastore-import');
@@ -653,6 +765,14 @@
             } else if (op === 'heartbeat-add') {
                 rows = [{ k: 'size', label: t('size'), value: bytes(f.size_bytes) },
                         { k: 'label', label: t('ocfs2FactHbLabel'), value: words(f.label), mono: true }];
+            } else if (op === 'dead-time') {
+                // the dead time the domain has, and the one the change gives it
+                const dt = crOcDeadTime(f.dead_time);
+                const said = (mode, seconds, threshold) => (CR_OC_DEAD_TIMES.includes(mode) ? `${t(CR_OC_DEAD_WORD[mode][0])}, ${crFill(t('ocfs2DeadTimeValue'),
+                    { seconds: Number.isFinite(seconds) ? seconds : '?', threshold: Number.isInteger(threshold) ? threshold : '?' })}` : null);
+                rows = [{ k: 'before', label: t('ocfs2DeadTimeBefore'), value: said(f.mode_before, f.dead_time_s_before, f.threshold_before) },
+                        { k: 'after', label: t('ocfs2DeadTimeAfter'), value: dt ? said(dt.mode, dt.seconds, dt.threshold) : null },
+                        { k: 'fast', label: t('ocfs2DeadFastShort'), wide: true, value: dt && dt.fast !== null ? crOcFastLine(t, dt) : null }];
             } else if (op === 'heartbeat-release') {
                 // the release says it with the regions it moves
                 const reg = f.regions && typeof f.regions === 'object' ? f.regions : {};
@@ -920,7 +1040,8 @@
             if (jobId) return <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={onEnd} />;
             // a LUN that gets formatted, a node or a datastore by its whole name, else the text itself
             const label = (i) => {
-                if (c.lun) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });
+                if (c.lun && i < c.of.length) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });
+                if (c.lun) return crFill(t('ocfs2DeadFastTyped'), { text: c.asked[i] });
                 const w = CR_OC_TYPE_WORD[op];
                 return w ? crFill(t(w[0]), { [w[1]]: c.asked[i] }) : crFill(t('ocfs2TypeText'), { text: c.asked[i] });
             };
@@ -1078,16 +1199,26 @@
             );
         }
 
-        // the options of a datastore: its storage id, the slots of a new one, the snapshot mode,
-        // how its disks take space and whether freed space goes back to the array. keep: an import,
-        // which may leave the allocation as the storage it takes over has it
-        function CrOcStoreOptions({ opt, set, nodes, withSlots, keep }) {
+        // the options of a datastore: its storage id, the nodes its domain may grow to and the slots
+        // that makes, the snapshot mode, how its disks take space and whether freed space goes back
+        // to the array. keep: an import, which may leave the allocation as the storage it takes
+        // over has it and formats nothing. lunSize: the LUN picked, which the journals have to fit
+        function CrOcStoreOptions({ opt, set, nodes, withSlots, keep, lunSize }) {
             const { t } = useTranslation();
-            const min = Math.min(CR_OC_SLOTS_MAX, 2 * nodes);
+            const plan = crOcPlanOf(opt.plan_nodes, nodes);
+            const min = crOcSlotsFor(nodes, plan);
             const slots = parseInt(opt.slots, 10);
             const sidBad = opt.storeid !== '' && !CR_OC_STOREID_RE.test(opt.storeid);
             const slotsBad = withSlots && !(String(slots) === String(opt.slots).trim() && slots >= min && slots <= CR_OC_SLOTS_MAX);
+            const cost = withSlots && !slotsBad ? crOcJournal(slots) : null;
+            const small = !!cost && Number.isFinite(lunSize) && lunSize < cost.min;
             const chain = opt.snapshot_mode === 'volume-chain';
+            // a new plan takes the slots it needs: raised by hand again afterwards if wanted
+            const planTo = (v) => {
+                set('plan_nodes', v);
+                const p = crOcPlanOf(v, nodes);
+                if (withSlots && p !== null) set('slots', String(crOcSlotsFor(nodes, p)));
+            };
             const mode = (m, word, hint) => (
                 <label className="cr-nn-ack" data-cr-oc-snap={m}>
                     <input type="radio" name="cr-oc-snap" checked={opt.snapshot_mode === m} onChange={() => set('snapshot_mode', m)} />
@@ -1112,6 +1243,12 @@
                             <input id="cr-nc-oc-storeid" type="text" className="cr-input cr-nc-mono-input" value={opt.storeid} autoComplete="off"
                                 spellCheck={false} onChange={e => set('storeid', e.target.value.trim())} data-cr-oc-field="storeid" />
                         </CrNcField>
+                        <CrNcField id="oc-plan-nodes" label={t('ocfs2PlanNodes')} hintTone={plan === null ? 'error' : undefined}
+                            hint={plan === null ? crFill(t('ocfs2PlanNodesBad'), { min: nodes, max: CR_OC_PLAN_MAX })
+                                : t(withSlots ? 'ocfs2PlanNodesHint' : 'ocfs2PlanNodesImportHint')}>
+                            <input id="cr-nc-oc-plan-nodes" type="number" min={nodes} max={CR_OC_PLAN_MAX} className="cr-input" value={opt.plan_nodes}
+                                onChange={e => planTo(e.target.value)} data-cr-oc-field="plan_nodes" />
+                        </CrNcField>
                         {withSlots && (
                             <CrNcField id="oc-slots" label={t('ocfs2Slots')} hintTone={slotsBad ? 'error' : undefined}
                                 hint={crFill(t(slotsBad ? 'ocfs2SlotsBad' : 'ocfs2SlotsHint'), { min, max: CR_OC_SLOTS_MAX })}>
@@ -1120,6 +1257,12 @@
                             </CrNcField>
                         )}
                     </div>
+                    {cost && (
+                        <p className={small ? 'cr-nc-hint cr-nc-hint-warning' : 'cr-muted'} data-cr-oc-journal={small ? 'small' : 'fits'}>
+                            {crFill(t(small ? 'ocfs2JournalTooSmall' : 'ocfs2JournalCost'),
+                                    { slots, journal: crBytes(cost.journal), min: crBytes(cost.min), size: small ? crBytes(lunSize) : '' })}
+                        </p>
+                    )}
                     <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2Snapshots')} data-cr-oc-field="snapshot_mode">
                         <h4 className="cr-nn-sub">{t('ocfs2Snapshots')}</h4>
                         {mode('internal', 'ocfs2SnapInternal', 'ocfs2SnapInternalHint')}
@@ -1130,6 +1273,13 @@
                         <h4 className="cr-nn-sub">{t('ocfs2Prealloc')}</h4>
                         {(keep ? ['', ...CR_OC_PREALLOC] : CR_OC_PREALLOC).map(alloc)}
                     </div>
+                    {/* what limits the stall after a node crash, said where the datastore is laid out */}
+                    {!keep && (
+                        <CrNcState id="oc-stall" kind="info" data-cr-oc-stall="">
+                            <p>{t('ocfs2StallSmaller')}</p>
+                            <p>{t('ocfs2StallThick')}</p>
+                        </CrNcState>
+                    )}
                     <div className="cr-oc-stack">
                         <h4 className="cr-nn-sub">{t('ocfs2SpaceBack')}</h4>
                         <label className="cr-nn-ack" data-cr-oc-field="guest_trim">
@@ -1151,9 +1301,11 @@
             const pre = opt.preallocation;
             // falloc and full reserve the whole size, which a volume chain would do again per snapshot
             const preOk = (keep && pre === '') || (CR_OC_PREALLOC.includes(pre) && !(opt.snapshot_mode === 'volume-chain' && pre !== 'off'));
+            // fewer slots than the planned nodes need would only be raised by the server again
+            const plan = crOcPlanOf(opt.plan_nodes, nodes);
             return CR_OC_STOREID_RE.test(opt.storeid) && (opt.snapshot_mode === 'internal' || opt.snapshot_mode === 'volume-chain')
-                && preOk && typeof opt.guest_trim === 'boolean' && (opt.space_reclaim === 'daily' || opt.space_reclaim === 'off')
-                && (!withSlots || (String(slots) === String(opt.slots).trim() && slots >= Math.min(CR_OC_SLOTS_MAX, 2 * nodes) && slots <= CR_OC_SLOTS_MAX));
+                && preOk && typeof opt.guest_trim === 'boolean' && (opt.space_reclaim === 'daily' || opt.space_reclaim === 'off') && plan !== null
+                && (!withSlots || (String(slots) === String(opt.slots).trim() && slots >= crOcSlotsFor(nodes, plan) && slots <= CR_OC_SLOTS_MAX));
         };
 
         // said before the first datastore exists, and wherever a disk still runs io_uring
@@ -1181,8 +1333,8 @@
             const [packages, setPackages] = useState(false);
             const [lun, setLun] = useState('');
             const [lunArray, setLunArray] = useState('');
-            const [opt, setOpt] = useState({ storeid: '', slots: '', snapshot_mode: dflt.snapshot_mode, preallocation: dflt.preallocation,
-                                             guest_trim: dflt.guest_trim, space_reclaim: dflt.space_reclaim,
+            const [opt, setOpt] = useState({ storeid: '', slots: '', plan_nodes: '', snapshot_mode: dflt.snapshot_mode,
+                                             preallocation: dflt.preallocation, guest_trim: dflt.guest_trim, space_reclaim: dflt.space_reclaim,
                                              aio_autofix: dflt.aio_autofix, ha_maintenance: dflt.ha_maintenance });
             const [name, setName] = useState('');
             const [hb, setHb] = useState([]);
@@ -1192,6 +1344,7 @@
             const [primary, setPrimary] = useState('');
             const [ack, setAck] = useState(false);
             const [single, setSingle] = useState(false);
+            const [dead, setDead] = useState(dflt.dead_time);
             const [check, setCheck] = useState({ state: 'idle', body: null, why: '', key: '' });
             const [busy, setBusy] = useState(false);
             const alive = useRef(true);
@@ -1238,6 +1391,7 @@
             const domainForm = { nodes, name, packages: needPackages && packages, aio_autofix: opt.aio_autofix, ha_maintenance: opt.ha_maintenance,
                                  wwid: lun, array: lunArray, storeid: opt.storeid, slots: parseInt(opt.slots, 10), snapshot_mode: opt.snapshot_mode,
                                  preallocation: opt.preallocation, guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim,
+                                 plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), dead_time: dead,
                                  hb, region_target: target, primary_array: primary, placement_ack: ack, single_region_ack: few && single };
             // a check counts for exactly the params it was asked with
             const checkKey = JSON.stringify(crOcPlanParams('domain-create', domainForm));
@@ -1296,7 +1450,11 @@
                     setHbOwn(false);
                     readLuns();
                 }
-                if (to === 'options' && opt.slots === '') set('slots', String(Math.min(CR_OC_SLOTS_MAX, 2 * nodes.length)));
+                // the planned nodes start at the nodes picked, and never stay below them after Back
+                if (to === 'options' && crOcPlanOf(opt.plan_nodes, nodes.length) === null) {
+                    set('plan_nodes', String(nodes.length));
+                    set('slots', String(crOcSlotsFor(nodes.length, nodes.length)));
+                } else if (to === 'options' && opt.slots === '') set('slots', String(crOcSlotsFor(nodes.length, crOcPlanOf(opt.plan_nodes, nodes.length))));
                 if (to === 'domain' && !hbOwn) setHb(crOcHbPick(luns.rows, lun, CR_OC_HB_PICK));
                 setStep(to);
             };
@@ -1382,7 +1540,8 @@
                         {step === 'options' && (
                             <div className="cr-oc-stack" data-cr-oc-options="">
                                 <CrNcKv id="oc-first-lun" rows={[{ k: 'wwid', label: t('ocfs2FirstLun'), value: lun, mono: true }]} />
-                                <CrOcStoreOptions opt={opt} set={set} nodes={nodes.length} withSlots />
+                                <CrOcStoreOptions opt={opt} set={set} nodes={nodes.length} withSlots
+                                    lunSize={(luns.rows.find(l => l.wwid === lun) || {}).size_bytes} />
                                 <h4 className="cr-nn-sub">{t('ocfs2DomainOptions')}</h4>
                                 <label className="cr-nn-ack" data-cr-oc-opt="aio_autofix">
                                     <input type="checkbox" checked={opt.aio_autofix} onChange={e => set('aio_autofix', e.target.checked)} />
@@ -1464,6 +1623,17 @@
                                         <span>{crFill(t('ocfs2PlacementAck'), { array: arrayName(String((regions && (regions.half_on_array || regions.primary_array)) || primary || '?')) })}</span>
                                     </label>
                                 )}
+                                {/* the dead time is part of the o2net handshake: fixed while any node runs the domain */}
+                                <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2DeadTimeMode')} data-cr-oc-field="dead_time">
+                                    <h4 className="cr-nn-sub">{t('ocfs2DeadTimeMode')}</h4>
+                                    {CR_OC_DEAD_TIMES.map(m => (
+                                        <label key={m} className="cr-nn-ack" data-cr-oc-dead={m}>
+                                            <input type="radio" name="cr-oc-dead" checked={dead === m} onChange={() => setDead(m)} />
+                                            <span><span className="cr-strong">{t(CR_OC_DEAD_WORD[m][0])}</span>
+                                                <span className="cr-oc-explain">{t(CR_OC_DEAD_WORD[m][1])}</span></span>
+                                        </label>
+                                    ))}
+                                </div>
                                 {hb.length > 0 && !hbOk && <p className="cr-nc-hint cr-nc-hint-warning">{t('ocfs2HbNeed')}</p>}
                                 <div className="cr-oc-row">
                                     <CrButton icon={<Icons.Activity />} onClick={runCheck} disabled={!hbOk || (few && !single) || !crOcText(name) || check.state === 'loading'}
@@ -1498,9 +1668,13 @@
             const dflt = useMemo(() => crOcDefaults(defaults), []);
             const [step, setStep] = useState('lun');
             const [lun, setLun] = useState('');
-            const [opt, setOpt] = useState({ storeid: '', slots: String(Math.min(CR_OC_SLOTS_MAX, 2 * nodes.length)), snapshot_mode: dflt.snapshot_mode,
-                                             preallocation: keep ? '' : dflt.preallocation, guest_trim: dflt.guest_trim,
-                                             space_reclaim: dflt.space_reclaim, array: '', region_pref: 'auto', placement_ack: false });
+            // the nodes the domain was planned for, and the slots they need, as a start
+            const [opt, setOpt] = useState(() => {
+                const plan = crOcPlanStored(d, nodes.length);
+                return { storeid: '', plan_nodes: String(plan), slots: String(crOcSlotsFor(nodes.length, plan)), snapshot_mode: dflt.snapshot_mode,
+                         preallocation: keep ? '' : dflt.preallocation, guest_trim: dflt.guest_trim,
+                         space_reclaim: dflt.space_reclaim, array: '', region_pref: 'auto', placement_ack: false };
+            });
             const [busy, setBusy] = useState(false);
             const { luns, read } = useCrOcLuns(clusterId, nodes);
             const set = (k, v) => setOpt(o => crOcStoreSet(o, k, v));
@@ -1513,7 +1687,8 @@
             const pickLun = (l) => { setLun(l.wwid); set('array', crOcArrayOf(l).label); };
             const form = { wwid: lun, storeid: opt.storeid, snapshot_mode: opt.snapshot_mode, preallocation: opt.preallocation,
                            guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim, array: opt.array, region_pref: opt.region_pref,
-                           placement_ack: opt.placement_ack, ...(withSlots ? { slots: parseInt(opt.slots, 10) } : {}) };
+                           plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), placement_ack: opt.placement_ack,
+                           ...(withSlots ? { slots: parseInt(opt.slots, 10) } : {}) };
             // a pick counts while the last read offers it: a read again can take it away
             const lunOk = !!lun && luns.state === 'ok' && shown.some(l => l.wwid === lun && pickable(l));
             const picked = shown.find(l => l.wwid === lun) || { wwid: lun };
@@ -1559,7 +1734,8 @@
                             <>
                                 <CrNcKv id="oc-store-lun" rows={[{ k: 'wwid', label: t('ocfs2Wwid'), value: lun, mono: true }]} />
                                 <CrOcArrayField lun={picked} label={t('ocfs2LunArray')} value={opt.array} onChange={v => set('array', v)} />
-                                <CrOcStoreOptions opt={opt} set={set} nodes={nodes.length} withSlots={withSlots} keep={keep} />
+                                <CrOcStoreOptions opt={opt} set={set} nodes={nodes.length} withSlots={withSlots} keep={keep}
+                                    lunSize={Number.isFinite(picked.size_bytes) ? picked.size_bytes : undefined} />
                                 <div className="cr-nc-form">
                                     <CrNcField id="oc-region-pref" label={t('ocfs2RegionPref')} hint={t('ocfs2RegionPrefHint')}>
                                         <select id="cr-nc-oc-region-pref" className="cr-select" value={opt.region_pref} onChange={e => set('region_pref', e.target.value)}
@@ -1661,6 +1837,38 @@
                             </>
                         )}
                         onBusy={setBusy} onEnd={(j) => { if (onChanged) onChanged(j); }} />
+                </CrUpdDialog>
+            );
+        }
+
+        // another dead time for a domain. It is part of the handshake of the nodes, so the job takes
+        // the domain down on every node and back up; the plan refuses while a guest runs on it, and
+        // the fast one may want its word typed. A change of the pick plans again
+        function CrOcDeadTimeDialog({ clusterId, d, onClose, onChanged }) {
+            const { t } = useTranslation();
+            const now = crOcDeadTimeOf(d);
+            const [mode, setMode] = useState(now && now.mode === 'fast' ? 'standard' : 'fast');
+            const [busy, setBusy] = useState(false);
+            const [started, setStarted] = useState(false);
+            return (
+                <CrUpdDialog id="oc-dead-time" title={crFill(t('ocfs2DeadTimeChangeTitle'), { name: d.display_name || d.domain })} wide
+                    busy={busy} onCancel={onClose}
+                    footer={<CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close="dead-time">{t('close')}</CrButton>}>
+                    <div className="cr-oc-stack">
+                        <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2DeadTimeMode')} data-cr-oc-field="dead_time">
+                            {CR_OC_DEAD_TIMES.map(m => (
+                                <label key={m} className="cr-nn-ack" data-cr-oc-dead={m}>
+                                    <input type="radio" name="cr-oc-dead-change" checked={mode === m} disabled={busy || started}
+                                        onChange={() => setMode(m)} />
+                                    <span><span className="cr-strong">{t(CR_OC_DEAD_WORD[m][0])}</span>
+                                        <span className="cr-oc-explain">{t(CR_OC_DEAD_WORD[m][1])}</span></span>
+                                </label>
+                            ))}
+                        </div>
+                        <CrOcFlow key={mode} clusterId={clusterId} op="dead-time" form={{ dead_time: mode }}
+                            intro={<p className="cr-muted">{t('ocfs2DeadTimeChangeIntro')}</p>}
+                            onBusy={setBusy} onJob={() => setStarted(true)} onEnd={(j) => { if (onChanged) onChanged(j); }} />
+                    </div>
                 </CrUpdDialog>
             );
         }
@@ -1854,6 +2062,13 @@
                                 <h4 className="cr-nn-sub">{t('ocfs2Prealloc')}</h4>
                                 {modes.map(alloc)}
                                 <p className="cr-muted">{t('ocfs2PreallocNewOnly')}</p>
+                            </div>
+                            <div className="cr-oc-stack">
+                                <label className="cr-nn-ack" data-cr-oc-field="subclusters">
+                                    <input type="checkbox" checked={draft.subclusters === true} disabled={!gate.config || busy}
+                                        onChange={e => edit('subclusters', e.target.checked)} />
+                                    <span><span className="cr-strong">{t('ocfs2Subclusters')}</span><span className="cr-oc-explain">{t('ocfs2SubclustersHint')}</span></span>
+                                </label>
                             </div>
                             <div className="cr-oc-stack">
                                 <h4 className="cr-nn-sub">{t('ocfs2SpaceBack')}</h4>
@@ -2067,6 +2282,9 @@
                                 <span data-cr-oc-badge="prealloc"><CrBadge tone="neutral" dot={false}>{t(CR_OC_PREALLOC_WORD[opts.preallocation][0])}</CrBadge></span>
                             )}
                             {opts.guest_trim && <span data-cr-oc-badge="trim"><CrBadge tone="neutral" dot={false}>{t('ocfs2GuestTrimShort')}</CrBadge></span>}
+                            {opts.subclusters && (
+                                <span data-cr-oc-badge="subclusters"><CrBadge tone="neutral" dot={false} title={t('ocfs2SubclustersHint')}>{t('ocfs2SubclustersShort')}</CrBadge></span>
+                            )}
                         </span>
                         {off && off.running && off.node && (
                             <p className="cr-muted" data-cr-oc-fsck-runs="">{crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}</p>
@@ -2190,6 +2408,8 @@
             const Hints = crOcPart('CrOcHints');
             const Network = full ? crOcPart('CrOcNetwork') : null;
             const LockCell = full ? crOcPart('CrOcLockCell') : null;
+            const Timeouts = mine ? crOcPart('CrOcGuestTimeouts') : null;
+            const dead = crOcDeadTimeOf(d);
             const actions = mine ? (
                 <>
                     {gate.create && <CrButton icon={<Icons.Plus />} onClick={() => onOpen({ kind: 'store', mode: 'create', d })} data-cr-oc-add={d.domain}>{t('ocfs2AddDatastore')}</CrButton>}
@@ -2236,6 +2456,21 @@
                             ) : null },
                             { k: 'heartbeat', label: t('ocfs2Heartbeat'), value: (
                                 <span data-cr-oc-heartbeat={hb}><CrBadge tone={CR_OC_STATE[hb][0]}>{t(CR_OC_STATE[hb][1])}</CrBadge></span>
+                            ) },
+                            dead && { k: 'deadtime', label: t('ocfs2DeadTimeMode'), wide: true, value: (
+                                <span className="cr-oc-row" data-cr-oc-dead-time={dead.mode}>
+                                    <CrBadge tone="neutral" dot={false}>{t(CR_OC_DEAD_WORD[dead.mode][0])}</CrBadge>
+                                    <span>{crFill(t('ocfs2DeadTimeValue'), { seconds: dead.seconds != null ? dead.seconds : '?',
+                                                                           threshold: dead.threshold != null ? dead.threshold : '?' })}</span>
+                                    {dead.budget != null && <span className="cr-muted">{crFill(t('ocfs2DeadTimeBudget'), { seconds: dead.budget })}</span>}
+                                    {mine && gate.domain && (
+                                        <CrButton className="cr-btn-xs" icon={<Icons.Clock />} onClick={() => onOpen({ kind: 'dead-time', d })}
+                                            data-cr-oc-dead-change={d.domain}>{t('ocfs2DeadTimeChange')}</CrButton>
+                                    )}
+                                </span>
+                            ) },
+                            dead && dead.fast !== null && { k: 'fast', label: t('ocfs2DeadFastShort'), wide: true, value: (
+                                <span data-cr-oc-dead-fast={dead.fast ? '1' : '0'}>{crOcFastLine(t, dead)}</span>
                             ) },
                         ]} />
                         {Nodes && <Nodes {...part} />}
@@ -2298,6 +2533,7 @@
                             </p>
                         )}
                         {Hints && <Hints {...part} />}
+                        {Timeouts && <Timeouts {...part} />}
 
                         {mine && scripts && (
                             <div className="cr-oc-stack" data-cr-oc-scripts={drift.length ? 'drift' : 'same'}>
@@ -2544,6 +2780,7 @@
                             gate={gate} full={full} onClose={close} onChanged={ended} />
                     )}
                     {dlg && dlg.kind === 'aio' && <CrOcAioDialog clusterId={clusterId} pending={dlg.pending} onClose={close} onChanged={changed} />}
+                    {dlg && dlg.kind === 'dead-time' && <CrOcDeadTimeDialog clusterId={clusterId} d={dlg.d} onClose={close} onChanged={ended} />}
                     {dlg && dlg.kind === 'job' && <CrOcJobDialog clusterId={clusterId} jobId={dlg.id} onClose={close} onChanged={ended} />}
                 </CrPanel>
             );

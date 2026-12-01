@@ -94,7 +94,7 @@ def wwid(n):
 FORMS = {
     'heartbeat-add': {'wwid', 'array', 'placement_ack'},
     'heartbeat-release': {'wwids', 'placement_ack'},
-    'regions-apply': {'region_target', 'primary_array', 'placement_ack', 'adopt', 'absent_ok'},
+    'regions-apply': {'region_target', 'primary_array', 'placement_ack', 'adopt', 'absent_ok', 'offline'},
     'node-add': {'node', 'packages'},
     'datastore-rescan': {'storeid'},
     'datastore-grow': {'storeid'},
@@ -107,7 +107,7 @@ FORMS = {
 def test_every_change_hands_the_flow_exactly_the_fields_of_its_route(mod, core):
     got = _js(mod, core, '''Object.fromEntries(Object.keys(CR_OCS_FORMS).map(op => [op, crOcsForm(op, {
         wwid: 'w', array: 'a', placement_ack: true, wwids: ['w'], region_target: 4, primary_array: '', adopt: false,
-        absent_ok: false, node: 'node1', packages: true, storeid: 'san-ds1', slots: 12, stop_guests: false, mode: 'check',
+        absent_ok: false, offline: false, node: 'node1', packages: true, storeid: 'san-ds1', slots: 12, stop_guests: false, mode: 'check',
         remount: true, guests: [101], target: '', password: 'pw', digest: 'ab', typed: ['x'], extra: 1 })]))''')
     assert {op: set(v) for op, v in got.items()} == FORMS
     # an op this module does not plan gets nothing, and a field left undefined stays out
@@ -121,15 +121,18 @@ def test_every_change_hands_the_flow_exactly_the_fields_of_its_route(mod, core):
     assert 'CR_OC_WRITES' not in mod and 'crOcPlanParams' not in mod and '/plan' not in mod
     assert mod.count('<CrOcFlow ') == 1 and 'form={crOcsForm(op, form)}' in _fn(mod, 'CrOcsPlanned')
     # what the plan wants typed and the password are asked by the flow, never here
-    assert 'data-cr-oc-typed' not in mod and "type=\"password\"" not in mod.replace(_fn(mod, 'CrOcKernels'), '')
+    # the tested kernels and the guest timeouts are direct writes that take the password themselves
+    assert 'data-cr-oc-typed' not in mod
+    assert "type=\"password\"" not in mod.replace(_fn(mod, 'CrOcKernels'), '').replace(_fn(mod, 'CrOcGuestTimeouts'), '')
 
 
-def test_the_only_direct_writes_are_the_array_the_drive_fix_the_kernels_and_the_bundle(mod):
+def test_the_only_direct_writes_are_the_array_the_drive_fix_the_kernels_the_bundle_and_the_guest_timeouts(mod):
     writes = re.findall(r"crOcCall\(getAuthHeaders, (?:'(POST|PUT|DELETE)'|method), `?'?([^`',]+)", mod)
     assert sorted(writes) == sorted([
         ('PUT', '${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}'),
         ('POST', '${crOcBase(clusterId)}/drive-fix'),
         ('POST', '${base}/support-bundles'),
+        ('POST', '${crOcBase(clusterId)}/guest-timeouts'),
         ('', 'path'),
     ]), writes
     kernels = _fn(mod, 'CrOcKernels')
