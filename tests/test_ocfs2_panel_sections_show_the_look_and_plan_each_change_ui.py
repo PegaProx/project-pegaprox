@@ -101,6 +101,7 @@ FORMS = {
     'datastore-slots': {'storeid', 'slots', 'stop_guests'},
     'datastore-fsck': {'storeid', 'mode', 'node', 'remount'},
     'guests-recover': {'guests', 'target'},
+    'kernel-qualify': {'node', 'kernel', 'soak_minutes', 'return_guests'},
 }
 
 
@@ -108,7 +109,8 @@ def test_every_change_hands_the_flow_exactly_the_fields_of_its_route(mod, core):
     got = _js(mod, core, '''Object.fromEntries(Object.keys(CR_OCS_FORMS).map(op => [op, crOcsForm(op, {
         wwid: 'w', array: 'a', placement_ack: true, wwids: ['w'], region_target: 4, primary_array: '', adopt: false,
         absent_ok: false, offline: false, node: 'node1', packages: true, storeid: 'san-ds1', slots: 12, stop_guests: false, mode: 'check',
-        remount: true, guests: [101], target: '', password: 'pw', digest: 'ab', typed: ['x'], extra: 1 })]))''')
+        remount: true, guests: [101], target: '', kernel: '7.0.14-26-pve', soak_minutes: 60, return_guests: true, password: 'pw',
+        digest: 'ab', typed: ['x'], extra: 1 })]))''')
     assert {op: set(v) for op, v in got.items()} == FORMS
     # an op this module does not plan gets nothing, and a field left undefined stays out
     assert _js(mod, core, "[crOcsForm('domain-delete', { storeid: 'x' }), crOcsForm('datastore-grow', { storeid: undefined })]") == [{}, {}]
@@ -121,9 +123,10 @@ def test_every_change_hands_the_flow_exactly_the_fields_of_its_route(mod, core):
     assert 'CR_OC_WRITES' not in mod and 'crOcPlanParams' not in mod and '/plan' not in mod
     assert mod.count('<CrOcFlow ') == 1 and 'form={crOcsForm(op, form)}' in _fn(mod, 'CrOcsPlanned')
     # what the plan wants typed and the password are asked by the flow, never here
-    # the tested kernels and the guest timeouts are direct writes that take the password themselves
+    # the tested kernels, the pin guard and the guest timeouts are direct writes that take the password themselves
     assert 'data-cr-oc-typed' not in mod
-    assert "type=\"password\"" not in mod.replace(_fn(mod, 'CrOcKernels'), '').replace(_fn(mod, 'CrOcGuestTimeouts'), '')
+    assert "type=\"password\"" not in mod.replace(_fn(mod, 'CrOcKernels'), '').replace(_fn(mod, 'CrOcGuestTimeouts'), '') \
+        .replace(_fn(mod, 'CrOcKernelGuard'), '')
 
 
 def test_the_only_direct_writes_are_the_array_the_drive_fix_the_kernels_the_bundle_and_the_guest_timeouts(mod):
@@ -133,6 +136,7 @@ def test_the_only_direct_writes_are_the_array_the_drive_fix_the_kernels_the_bund
         ('POST', '${crOcBase(clusterId)}/drive-fix'),
         ('POST', '${base}/support-bundles'),
         ('POST', '${crOcBase(clusterId)}/guest-timeouts'),
+        ('POST', '${crOcBase(clusterId)}/domain/kernel-pin-guard'),
         ('', 'path'),
     ]), writes
     kernels = _fn(mod, 'CrOcKernels')

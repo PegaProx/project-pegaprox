@@ -310,7 +310,7 @@ def test_the_wizard_starts_with_two_small_heartbeat_luns_beside_the_datastore_lu
 """, [_lun(HB[2]), _big(OTHER), _big(DATA), _lun(HB[0]), _lun(HB[1])])
     assert not got['unnamed'] and got['named'] == 'options' and got['options'] == 'domain'
     assert got['ticked'] == HB[:2]
-    assert not got['before'] and got['checked'] == 'plan' and got['few'] is False
+    assert not got['before'] and got['checked'] == 'kernel' and got['few'] is False
 
 
 def test_one_region_needs_the_admins_word_and_a_new_check(mod):
@@ -348,8 +348,8 @@ def test_one_region_needs_the_admins_word_and_a_new_check(mod):
 """, [_big(OTHER), _big(DATA)])
     assert got['ticked'] == 0
     assert got['without'] == [True, False]
-    assert not got['stale'] and got['key']['single_region_ack'] == 1 and got['acked'] == 'plan'
-    assert got['two'] == [True, 'plan', 1]
+    assert not got['stale'] and got['key']['single_region_ack'] == 1 and got['acked'] == 'kernel'
+    assert got['two'] == [True, 'kernel', 1]
 
 
 def test_a_heartbeat_lun_picked_for_the_datastore_leaves_the_heartbeat_set(mod):
@@ -389,7 +389,7 @@ def test_a_heartbeat_lun_picked_for_the_datastore_leaves_the_heartbeat_set(mod):
 """, [_lun(HB[0]), _lun(HB[1]), _big(DATA), _big(HB[2])])
     assert got['ticked'] == HB[:2]
     assert got['after'] == [HB[0], [HB[1]]]
-    assert not got['stray'] and got['fixed'] == 'plan'
+    assert not got['stray'] and got['fixed'] == 'kernel'
 
 
 def test_a_lun_a_read_again_no_longer_offers_is_no_pick_in_the_wizard(mod):

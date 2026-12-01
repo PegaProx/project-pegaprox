@@ -71,7 +71,7 @@
         const CR_OC_JOB = { running: ['info', 'ocfs2JobRunning'], done: ['success', 'ocfs2JobDone'], failed: ['error', 'ocfs2JobFailed'],
                             partial: ['warning', 'ocfs2JobPartial'], interrupted: ['warning', 'ocfs2JobInterrupted'] };
         const CR_OC_STEP_WORD = { pre: 'ocfs2StepPre', domain: 'ocfs2StepDomain', lun: 'ocfs2StepLun', options: 'ocfs2StepOptions',
-                                  plan: 'ocfs2StepPlan', job: 'ocfs2StepJob' };
+                                  kernel: 'ocfs2StepKernel', plan: 'ocfs2StepPlan', job: 'ocfs2StepJob' };
         // '' is the import's "as the storage it takes over has it"
         const CR_OC_PREALLOC_WORD = { off: ['ocfs2PreallocOff', 'ocfs2PreallocOffHint'], falloc: ['ocfs2PreallocFalloc', 'ocfs2PreallocFallocHint'],
                                       full: ['ocfs2PreallocFull', 'ocfs2PreallocFullHint'],
@@ -95,6 +95,41 @@
             guest_timeouts_unchecked: 'ocfs2CodeGuestTimeoutsUnchecked',
             guest_timeouts_short: 'ocfs2CodeGuestTimeoutsShort',
             OCFS2_READ_BUSY: 'ocfs2CodeReadBusy',
+            // the kernel check of one node: what keeps it from starting, what a new domain does
+            // about its kernels, the pin guard, and how a run ends
+            kq_node_not_healthy: 'ocfs2CodeKqNodeNotHealthy',
+            kq_too_few_members: 'ocfs2CodeKqTooFew',
+            kq_node_in_maintenance: 'ocfs2CodeKqInMaintenance',
+            kq_job_running: 'ocfs2CodeKqJobRunning',
+            kq_kernel_unknown: 'ocfs2CodeKqKernelUnknown',
+            kq_kernel_not_installed: 'ocfs2CodeKqKernelMissing',
+            kq_kernel_not_ready: 'ocfs2CodeKqKernelNotReady',
+            kq_kernel_bad: 'ocfs2CodeKqKernelBad',
+            kq_kernel_tested: 'ocfs2CodeKqKernelTested',
+            kq_next_boot_pinned: 'ocfs2CodeKqNextBootPinned',
+            kq_pin_unreadable: 'ocfs2CodeKqPinUnreadable',
+            kq_capacity: 'ocfs2CodeKqCapacity',
+            kq_no_target: 'ocfs2CodeKqNoTarget',
+            kq_support_note: 'ocfs2CodeKqSupport',
+            kq_way_out: 'ocfs2CodeKqWayOut',
+            kq_after_setup: 'ocfs2CodeKqAfterSetup',
+            kq_later: 'ocfs2CodeKqLater',
+            kq_running: 'ocfs2CodeKqRunning',
+            kq_not_back: 'ocfs2CodeKqNotBack',
+            kq_interrupted: 'ocfs2CodeKqInterrupted',
+            kernel_check_pending: 'ocfs2CodeKqPending',
+            kernels_unreadable: 'ocfs2CodeKqKernelsUnreadable',
+            jobs_unreadable: 'ocfs2CodeKqJobsUnreadable',
+            kernel_pin_guard_on: 'ocfs2CodeKqGuardOn',
+            kernel_pin_guard_off: 'ocfs2CodeKqGuardOff',
+            kernel_pin_guard_due: 'ocfs2CodeKqGuardDue',
+            kernel_pin_guard_pinned: 'ocfs2CodeKqGuardPinned',
+            kernel_pin_guard_nothing: 'ocfs2CodeKqGuardNothing',
+            kernel_pin_failed: 'ocfs2CodeKqPinFailed',
+            kernel_pin_admin: 'ocfs2CodeKqPinAdmin',
+            guard_changed: 'ocfs2CodeKqGuardChanged',
+            did_not_boot: 'ocfs2CodeKqDidNotBoot',
+            not_back: 'ocfs2CodeKqNotBack',
         };
         // why a fast dead time is possible or not, as the status and the plans name it
         const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
@@ -103,6 +138,41 @@
         // what a typed text that is no WWID stands for, per op; the text itself is the plan's
         const CR_OC_TYPE_WORD = { 'node-dead': ['ocfs2TypeNodeName', 'node'], 'datastore-slots': ['ocfs2TypeStore', 'storeid'],
                                   'datastore-fsck': ['ocfs2TypeStore', 'storeid'], 'dead-time': ['ocfs2DeadFastTyped', 'text'] };
+
+        // the minutes a node stays under watch after the checks of its kernel
+        const CR_OC_SOAK = [15, 1440];
+        const CR_OC_SOAK_DEFAULT = 60;
+        // ocfs2_kernels.RELEASE_RE: only a whole release can be booted into and checked
+        const CR_OC_RELEASE_RE = /^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$/;
+        // ocfs2_kernels.STATES, and not_ready for a kernel without the initrd or modules OCFS2 needs
+        const CR_OC_KERNEL_WORD = { tested: 'ocfs2KernelTested', patch: 'ocfs2KernelPatch', untested: 'ocfs2KernelUntested',
+                                    bad: 'ocfs2KernelBad', not_ready: 'ocfs2KernelNotReady', unknown: 'ocfs2StateUnknown' };
+        const CR_OC_KERNEL_TONE = { tested: 'success', patch: 'info', untested: 'warning', bad: 'error', not_ready: 'error' };
+        // where a rating comes from (the shipped list, an admin, a check on this cluster, the bad
+        // list), and for the next boot where the boot tools take it from
+        const CR_OC_KERNEL_SOURCE = { shipped: 'ocfs2KernelSrcShipped', admin: 'ocfs2KernelSrcAdmin', cluster: 'ocfs2KernelSrcCluster',
+                                      bad: 'ocfs2KernelSrcBad', 'next-boot-pin': 'ocfs2KernelSrcNextPin', pin: 'ocfs2KernelSrcPin',
+                                      grub: 'ocfs2KernelSrcGrub', newest: 'ocfs2KernelSrcNewest' };
+        // the checks of a run in the order they go, and its steps. A check of the running kernel
+        // pins it as well, so the reboot comes back on it
+        const CR_OC_KQ_CHECK_WORD = { modules: 'ocfs2KqCheckModules', o2cb: 'ocfs2KqCheckO2cb', regions: 'ocfs2KqCheckRegions',
+                                      mount: 'ocfs2KqCheckMount', mixed_kernels: 'ocfs2KqCheckMixed', odirect: 'ocfs2KqCheckOdirect',
+                                      cross_io: 'ocfs2KqCheckCrossIo', lock_pingpong: 'ocfs2KqCheckLocks', reflink: 'ocfs2KqCheckReflink',
+                                      punch_hole: 'ocfs2KqCheckPunchHole', kmsg: 'ocfs2KqCheckKmsg', remount: 'ocfs2KqCheckRemount',
+                                      soak: 'ocfs2KqCheckSoak' };
+        const CR_OC_KQ_CHECKS = Object.keys(CR_OC_KQ_CHECK_WORD);
+        const CR_OC_KQ_STEPS = ['maintenance', 'leave', 'pin', 'reboot', 'checks', 'soak', 'finish'];
+        // plan: the job reads its plan again before the first step; failed: a check failed and the
+        // node goes back to the kernel it ran; stopped: it ended short of that. done ends both
+        // ways; did_not_boot and not_back are codes of their own
+        const CR_OC_KQ_STEP_WORD = { plan: 'ocfs2StepPlan', maintenance: 'ocfs2KqStepMaintenance', leave: 'ocfs2KqStepLeave', pin: 'ocfs2KqStepPin',
+                                     reboot: 'ocfs2KqStepReboot', checks: 'ocfs2KqStepChecks', soak: 'ocfs2KqStepSoak',
+                                     finish: 'ocfs2KqStepFinish', failed: 'ocfs2KqStepBack', stopped: 'ocfs2KqStepStopped' };
+        // why a pin holds a node on its kernel, where the status names it by its code: a failed
+        // check, or the pin guard while the next boot is not checked
+        const CR_OC_PIN_WHY = { failed: 'ocfs2KqPinFailed', guard: 'ocfs2KqPinGuard' };
+        // why a new domain has no node for a check right after setup (kernel_check_reason)
+        const CR_OC_CHECK_WHY = { kernel_tested: 'ocfs2KqWhyTested', domain_small: 'ocfs2KqWhySmall', no_node: 'ocfs2KqWhyNoNode' };
 
         const crOcBase = (cid) => `/clusters/${encodeURIComponent(cid)}/ocfs2`;
         const crOcLast8 = (wwid) => String(wwid || '').slice(-8);
@@ -302,12 +372,17 @@
             return crOcWith(out, { preallocation: f.preallocation, array: typeof f.array === 'string' ? f.array.trim() : '' });
         }
 
+        // what a new domain does about its kernels. Both always go along, so a plan and its write
+        // never differ: unsaid, the server sets up no check after setup and the pin guard on
+        const crOcKernelFields = (f, flag) => ({ kernel_check: f.kernel_check === 'later' ? 'later' : 'after',
+                                                 kernel_pin_guard: flag(f.kernel_pin_guard !== false) });
+
         // what a plan is asked for, per op, from the values on screen
         const CR_OC_PARAMS = {
             'domain-create': (f) => crOcWith({
                 nodes: f.nodes, name: f.name.trim(), packages: crOcFlag(f.packages), aio_autofix: crOcFlag(f.aio_autofix),
                 ha_maintenance: crOcFlag(f.ha_maintenance), ...crOcStoreFields(f, crOcFlag, true), region_target: f.region_target,
-                dead_time: f.dead_time,
+                dead_time: f.dead_time, ...crOcKernelFields(f, crOcFlag),
             }, { hb: f.hb.map(h => h.wwid), arrays: f.hb.map(h => h.array.trim()), primary_array: f.primary_array,
                  placement_ack: crOcFlag(f.placement_ack), single_region_ack: crOcFlag(f.single_region_ack) }),
             'domain-delete': () => ({}),
@@ -339,6 +414,8 @@
             // the guests and the node they start on: the route takes both, and nothing else
             'guests-recover': (f) => ({ guests: f.guests, target: f.target }),
             'dead-time': (f) => ({ dead_time: f.dead_time }),
+            // the guests come back unless told not to, as the route has it
+            'kernel-qualify': (f) => ({ node: f.node, kernel: f.kernel, soak_minutes: f.soak_minutes, return_guests: crOcFlag(f.return_guests !== false) }),
         };
 
         function crOcPlanParams(op, f) {
@@ -354,7 +431,7 @@
             'domain-create': (f, a) => ({ method: 'POST', path: '/domain', body: crOcWith({
                 nodes: f.nodes, name: f.name.trim(), packages: !!f.packages, aio_autofix: !!f.aio_autofix,
                 ha_maintenance: !!f.ha_maintenance, ...crOcStoreFields(f, crOcBool, true), region_target: f.region_target,
-                dead_time: f.dead_time, digest: a.digest, password: a.password, typed: a.typed,
+                dead_time: f.dead_time, ...crOcKernelFields(f, crOcBool), digest: a.digest, password: a.password, typed: a.typed,
             }, { hb: f.hb.map(h => ({ wwid: h.wwid, array: h.array.trim() })), primary_array: f.primary_array,
                  placement_ack: !!f.placement_ack, single_region_ack: !!f.single_region_ack }) }),
             'domain-delete': (f, a) => ({ method: 'DELETE', path: '/domain', body: { digest: a.digest, password: a.password } }),
@@ -396,11 +473,14 @@
                                            body: { guests: f.guests, target: f.target, digest: a.digest, password: a.password } }),
             'dead-time': (f, a) => ({ method: 'POST', path: '/domain/dead-time',
                                       body: { dead_time: f.dead_time, digest: a.digest, password: a.password, typed: a.typed } }),
+            'kernel-qualify': (f, a) => ({ method: 'POST', path: '/kernel-qualify', body: {
+                node: f.node, kernel: f.kernel, soak_minutes: f.soak_minutes, return_guests: f.return_guests !== false,
+                digest: a.digest, password: a.password } }),
         };
         // the routes that always want the password again; the plan's confirm.password adds the rest
         const CR_OC_PASSWORD = ['domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete',
                                 'heartbeat-add', 'heartbeat-release', 'regions-apply', 'node-add', 'node-remove', 'node-dead',
-                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover', 'dead-time'];
+                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover', 'dead-time', 'kernel-qualify'];
 
         // the LUNs a write formats, in the order their WWIDs are typed: the datastore LUN and the
         // heartbeat LUNs of a new domain, the LUN of a new datastore or heartbeat LUN. null for
@@ -612,6 +692,107 @@
             return out.sort();
         }
 
+        // --- the kernels --------------------------------------------------------------------------
+
+        // a state the UI has a word for; anything else is unknown, never one of the calm ones
+        const crOcKernelState = (s) => (typeof s === 'string' && Object.prototype.hasOwnProperty.call(CR_OC_KERNEL_WORD, s) ? s : 'unknown');
+        const crOcKernelSource = (s) => (typeof s === 'string' && Object.prototype.hasOwnProperty.call(CR_OC_KERNEL_SOURCE, s)
+            ? CR_OC_KERNEL_SOURCE[s] : '');
+        // a check of a run in the UI's words; one this panel does not know by its name
+        const crOcCheckWord = (t, name) => (Object.prototype.hasOwnProperty.call(CR_OC_KQ_CHECK_WORD, name) ? t(CR_OC_KQ_CHECK_WORD[name]) : String(name));
+
+        // the pins a node boots by: the kernel it is pinned to, the one it boots once at its next
+        // reboot, whether PegaProx or an administrator pinned it, and why. Neither is no pin
+        function crOcPin(v) {
+            const p = v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+            const str = (x) => (typeof x === 'string' ? x.trim() : '');
+            if (!p || (!str(p.kernel) && !str(p.next_boot_kernel))) return null;
+            return { kernel: str(p.kernel), once: str(p.next_boot_kernel), by: p.by === 'pegaprox' || p.by === 'admin' ? p.by : '',
+                     reason: str(p.reason) };
+        }
+
+        // the kernels of one node, each with its state and source. The status calls the next one
+        // next_boot, the watch's view next; a node whose next boot is not known has none
+        function crOcKernelOf(v) {
+            const e = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+            const str = (x) => (typeof x === 'string' ? x : '');
+            const next = str(e.next_boot) || str(e.next);
+            return { running: str(e.running), state: crOcKernelState(e.running_state), source: str(e.running_source),
+                     next, nextState: next ? crOcKernelState(e.next_state) : 'unknown', nextSource: str(e.next_source),
+                     pin: crOcPin(e.pin), note: str(e.note) };
+        }
+
+        // the pins of a node as one line. An administrator's pin is theirs, PegaProx never changes
+        // it; one PegaProx set says why (a check failed, or the pin guard holds the node while its
+        // next boot is not checked), by its code in the UI's words or in the server's sentence
+        function crOcPinLine(t, pin) {
+            if (!pin) return '';
+            const out = [];
+            if (pin.kernel) {
+                const code = Object.prototype.hasOwnProperty.call(CR_OC_PIN_WHY, pin.reason) ? CR_OC_PIN_WHY[pin.reason] : '';
+                const head = crFill(t(pin.by === 'admin' ? 'ocfs2KqPinAdmin' : code || (pin.by === 'pegaprox' ? 'ocfs2KqPinOurs' : 'ocfs2KqPinned')),
+                                    { kernel: pin.kernel });
+                out.push(pin.by === 'pegaprox' && pin.reason && !code ? `${head}: ${pin.reason}` : head);
+            }
+            if (pin.once) out.push(crFill(t('ocfs2KqPinOnce'), { kernel: pin.once }));
+            return out.join('; ');
+        }
+
+        // { node: kernels } as rows by node name. A node the look could not read (null) is a row
+        // too, with nothing known of it
+        function crOcKernelRows(map) {
+            const m = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+            return Object.keys(m).filter(n => CR_OC_NODE_RE.test(n) && (m[n] === null || (typeof m[n] === 'object' && !Array.isArray(m[n]))))
+                .sort().map(n => ({ node: n, ...crOcKernelOf(m[n]) }));
+        }
+
+        // a new domain on a kernel nobody checked OCFS2 with here. A plan without kernels said
+        // nothing about them, which is no check either
+        const crOcUnchecked = (rows) => !rows.length || rows.some(r => r.state !== 'tested');
+
+        // the node a check right after setup takes, or the code of why there is none
+        function crOcCheckNode(facts) {
+            const f = facts && typeof facts === 'object' ? facts : {};
+            const node = typeof f.kernel_check_node === 'string' && CR_OC_NODE_RE.test(f.kernel_check_node) ? f.kernel_check_node : '';
+            return { node, why: !node && typeof f.kernel_check_reason === 'string' ? f.kernel_check_reason.trim() : '' };
+        }
+
+        // why there is none in the UI's words; a code it does not know as the server named it
+        const crOcCheckWhy = (t, why) => (Object.prototype.hasOwnProperty.call(CR_OC_CHECK_WHY, why) ? t(CR_OC_CHECK_WHY[why]) : why);
+
+        // minutes for a check: a whole number from CR_OC_SOAK[0] to CR_OC_SOAK[1], else null
+        function crOcSoakOf(v) {
+            const text = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+            const n = /^[0-9]{1,4}$/.test(text) ? parseInt(text, 10) : NaN;
+            return n >= CR_OC_SOAK[0] && n <= CR_OC_SOAK[1] ? n : null;
+        }
+
+        // what a kernel-qualify job says of its run: the checks in the order they go (ok true,
+        // false, or null for not run), how it ended, the pin a failure left behind and when the
+        // soak ends (epoch seconds). A job without it is none
+        function crOcKq(job) {
+            const k = job && job.kq && typeof job.kq === 'object' && !Array.isArray(job.kq) ? job.kq : null;
+            if (!k) return null;
+            const str = (x) => (typeof x === 'string' ? x : '');
+            const at = (n) => { const i = CR_OC_KQ_CHECKS.indexOf(n); return i < 0 ? CR_OC_KQ_CHECKS.length : i; };
+            const checks = crOcList(k.checks).filter(c => typeof c.name === 'string' && c.name)
+                .map(c => ({ name: c.name, ok: c.ok === true ? true : c.ok === false ? false : null, detail: str(c.detail) }))
+                .sort((a, b) => at(a.name) - at(b.name));
+            const p = k.pinned && typeof k.pinned === 'object' && typeof k.pinned.kernel === 'string' && k.pinned.kernel ? k.pinned : null;
+            return { node: str(k.node), kernel: str(k.kernel), variant: k.variant === 'running' ? 'running' : 'candidate', step: str(k.step),
+                     soakUntil: Number.isFinite(k.soak_until) && k.soak_until > 0 ? k.soak_until : null, checks,
+                     result: k.result === 'tested' || k.result === 'bad' ? k.result : null,
+                     pinned: p ? { kernel: p.kernel, reason: str(p.reason).trim() } : null };
+        }
+
+        // seconds as h:mm:ss, m:ss below an hour
+        function crOcLeft(s) {
+            const n = Number.isFinite(s) ? Math.max(0, Math.floor(s)) : 0;
+            const two = (v) => String(v).padStart(2, '0');
+            const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60);
+            return h ? `${h}:${two(m)}:${two(n % 60)}` : `${m}:${two(n % 60)}`;
+        }
+
         // --- the parts ----------------------------------------------------------------------------
 
         // the sections and dialogs of cr_ocfs2_ops.js, looked up where they render: a bundle built
@@ -634,6 +815,7 @@
                 CrOcFsckDialog: typeof CrOcFsckDialog === 'function' && CrOcFsckDialog,
                 CrOcLocksDialog: typeof CrOcLocksDialog === 'function' && CrOcLocksDialog,
                 CrOcGuestTimeouts: typeof CrOcGuestTimeouts === 'function' && CrOcGuestTimeouts,
+                CrOcKqRun: typeof CrOcKqRun === 'function' && CrOcKqRun,
             };
             return parts[name] || null;
         }
@@ -713,6 +895,7 @@
                     { k: 'placement', label: t('ocfs2Placement'), value: pairs(f.placement), wide: true, opt: true },
                     // the first datastore: its facts beside the domain's, or of their own
                     ...store(f.datastore && typeof f.datastore === 'object' ? { plan_nodes: f.plan_nodes, ...f.datastore } : f, true),
+                    { k: 'kqnode', label: t('ocfs2KqAfterNode'), value: crOcCheckNode(f).node || null, mono: true, opt: true },
                 ];
             } else if (op === 'datastore-create' || op === 'datastore-import') {
                 rows = store(f, op === 'datastore-import');
@@ -777,6 +960,19 @@
                 // the release says it with the regions it moves
                 const reg = f.regions && typeof f.regions === 'object' ? f.regions : {};
                 rows = [{ k: 'releasable', label: t('ocfs2FactReleasable'), value: num(reg.releasable) }];
+            } else if (op === 'kernel-qualify') {
+                // others: the members that stay in the domain, by name or as a count
+                const checks = Array.isArray(f.checks) ? f.checks.filter(c => typeof c === 'string').map(c => crOcCheckWord(t, c)).join(', ') : '';
+                rows = [{ k: 'node', label: t('ocfs2Node'), value: words(f.node), mono: true },
+                        { k: 'kernel', label: t('ocfs2KqCandidate'), value: words(f.kernel), mono: true },
+                        { k: 'running', label: t('ocfs2KqRunning'), value: words(f.running), mono: true },
+                        { k: 'variant', label: t('ocfs2KqVariant'), wide: true, value: f.variant === 'running' ? t('ocfs2KqVariantRunning')
+                            : f.variant === 'candidate' ? t('ocfs2KqVariantCandidate') : null },
+                        { k: 'soak', label: t('ocfs2KqSoak'), value: num(f.soak_minutes) == null ? null : crFill(t('ocfs2KqMinutes'), { n: f.soak_minutes }) },
+                        { k: 'return', label: t('ocfs2KqReturnGuests'), value: yes(f.return_guests) },
+                        { k: 'guests', label: t('ocfs2KqGuests'), value: num(f.guests) },
+                        { k: 'others', label: t('ocfs2KqOthers'), value: num(f.others) != null ? f.others : words(f.others), wide: true },
+                        { k: 'checks', label: t('ocfs2KqChecks'), value: checks || null, wide: true }];
             }
             // a row of an op whose facts this panel only partly knows shows only where it says something
             const full = op === 'domain-create' || op === 'datastore-create';
@@ -917,7 +1113,10 @@
                 const poll = async () => {
                     const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(clusterId)}/jobs/${jobId}`, undefined, 15000);
                     if (gone) return;
-                    if (r.ok && r.data.id === jobId && typeof r.data.state === 'string') {
+                    // a job that failed names why in its error, which crOcCall takes for a refusal:
+                    // the view of this very job is the answer whatever it carries
+                    const told = r.status === 200 && !!r.data && typeof r.data === 'object' && r.data.id === jobId;
+                    if (told && typeof r.data.state === 'string') {
                         setView({ job: r.data, lost: false, stale: false });
                         if (r.data.state !== 'running') return;
                     } else if (r.status === 404) {
@@ -945,6 +1144,9 @@
             const box = useRef(null);
             const told = useRef(false);
             const steps = job ? crOcList(job.steps) : [];
+            // a kernel check shows its run above the log
+            const kq = crOcKq(job);
+            const KqRun = kq ? crOcPart('CrOcKqRun') : null;
             useEffect(() => { if (box.current) box.current.scrollTop = box.current.scrollHeight; }, [steps.length]);
             useEffect(() => {
                 if (!job || job.state === 'running' || told.current) return;
@@ -962,6 +1164,7 @@
                     </div>
                     {lost && <CrNcState id="oc-job-lost" kind="warning">{t('ocfs2JobLost')}</CrNcState>}
                     {stale && !lost && <p className="cr-nc-hint cr-nc-hint-warning" data-cr-oc-job-stale="">{t('ocfs2JobStale')}</p>}
+                    {KqRun && <KqRun kq={kq} state={job.state} />}
                     <ol ref={box} className="cr-oc-log" data-cr-oc-log="">
                         {steps.length === 0 && <li className="cr-muted">{t('ocfs2JobNoSteps')}</li>}
                         {steps.map((s, i) => (
@@ -1314,13 +1517,83 @@
             return <CrNcState id="oc-io-uring" kind="warning" data-cr-oc-io-uring="">{t('ocfs2IoUringNote')}</CrNcState>;
         }
 
+        // --- the kernels of the nodes ---------------------------------------------------------------
+
+        // each node with the kernel it runs and the one it boots next, their state and where that
+        // comes from, and a pin that holds it. extra(row, kernel) goes beside a kernel, action(row)
+        // at the end of its row
+        function CrOcKernelTable({ id, rows, extra, action }) {
+            const { t } = useTranslation();
+            const one = (r, release, state, source, note) => (release ? (
+                <span className="cr-oc-row">
+                    <span className="cr-mono">{release}</span>
+                    <CrBadge tone={CR_OC_KERNEL_TONE[state] || 'neutral'} title={note || undefined}>{t(CR_OC_KERNEL_WORD[state])}</CrBadge>
+                    {crOcKernelSource(source) && <span className="cr-muted">{t(crOcKernelSource(source))}</span>}
+                    {extra ? extra(r, release) : null}
+                </span>
+            ) : <CrNcMissing />);
+            return (
+                <div className="cr-table-scroll">
+                    <table className="corp-datagrid cr-table cr-nn-table" aria-label={t('ocfs2Kernel')} data-cr-oc-kernel-table={id}>
+                        <thead>
+                            <tr>
+                                <th>{t('ocfs2Node')}</th>
+                                <th>{t('ocfs2KqRunning')}</th>
+                                <th>{t('ocfs2KqNextBoot')}</th>
+                                <th>{t('ocfs2KqPin')}</th>
+                                {action && <th />}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {rows.map(r => (
+                                <tr key={r.node} data-cr-oc-kernel-node={r.node} data-cr-oc-kernel-state={r.state}>
+                                    <td><span className="cr-mono">{r.node}</span></td>
+                                    <td>{one(r, r.running, r.state, r.source, r.note)}</td>
+                                    {/* the same kernel again still says where the boot tools take it from */}
+                                    <td data-cr-oc-kernel-next={r.next}>
+                                        {r.next && r.next === r.running ? (
+                                            <span className="cr-oc-row">
+                                                <span className="cr-muted">{t('ocfs2KqSameKernel')}</span>
+                                                {crOcKernelSource(r.nextSource) && <span className="cr-muted">{t(crOcKernelSource(r.nextSource))}</span>}
+                                            </span>
+                                        ) : one(r, r.next, r.nextState, r.nextSource, '')}
+                                    </td>
+                                    <td data-cr-oc-kernel-pin={r.pin ? r.pin.by || 'set' : ''}>
+                                        {r.pin ? <span className={r.pin.by === 'admin' ? 'cr-muted' : ''}>{crOcPinLine(t, r.pin)}</span> : <span className="cr-muted">{t('none')}</span>}
+                                    </td>
+                                    {action && <td>{action(r)}</td>}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+
+        // what a kernel check does to the node, and the way out of a kernel that does not start
+        function CrOcKqHow() {
+            const { t } = useTranslation();
+            return (
+                <>
+                    <ol className="cr-oc-plan-steps" data-cr-oc-kq-how="">
+                        <li>{t('ocfs2KqHowMaint')}</li>
+                        <li>{t('ocfs2KqHowReboot')}</li>
+                        <li>{t('ocfs2KqHowSoak')}</li>
+                    </ol>
+                    <p data-cr-oc-kq-way-out="">{t('ocfs2KqWayOut')}</p>
+                </>
+            );
+        }
+
         // --- the wizard -----------------------------------------------------------------------------
 
-        const CR_OC_WIZARD = ['pre', 'lun', 'options', 'domain', 'plan', 'job'];
+        const CR_OC_WIZARD = ['pre', 'lun', 'options', 'domain', 'kernel', 'plan', 'job'];
 
         // a new domain on nodes of this cluster with its first datastore: one plan and one job
         // format the datastore LUN and the extra heartbeat LUNs and bring o2cb up on every node.
-        // The domain step asks for the full plan, so the regions it would pick show before Next
+        // The domain step asks for the full plan, so the regions it would pick show before Next.
+        // The kernel step shows the kernels that plan read on the nodes: one nobody checked OCFS2
+        // with here gets checked right after setup, or later with the admin's word that it waits
         function CrOcWizard({ clusterId, defaults, onClose, onChanged }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
@@ -1345,6 +1618,9 @@
             const [ack, setAck] = useState(false);
             const [single, setSingle] = useState(false);
             const [dead, setDead] = useState(dflt.dead_time);
+            const [kcheck, setKcheck] = useState('after');
+            const [kAck, setKAck] = useState(false);
+            const [guard, setGuard] = useState(true);
             const [check, setCheck] = useState({ state: 'idle', body: null, why: '', key: '' });
             const [busy, setBusy] = useState(false);
             const alive = useRef(true);
@@ -1391,7 +1667,7 @@
             const domainForm = { nodes, name, packages: needPackages && packages, aio_autofix: opt.aio_autofix, ha_maintenance: opt.ha_maintenance,
                                  wwid: lun, array: lunArray, storeid: opt.storeid, slots: parseInt(opt.slots, 10), snapshot_mode: opt.snapshot_mode,
                                  preallocation: opt.preallocation, guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim,
-                                 plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), dead_time: dead,
+                                 plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), dead_time: dead, kernel_check: kcheck, kernel_pin_guard: guard,
                                  hb, region_target: target, primary_array: primary, placement_ack: ack, single_region_ack: few && single };
             // a check counts for exactly the params it was asked with
             const checkKey = JSON.stringify(crOcPlanParams('domain-create', domainForm));
@@ -1422,6 +1698,15 @@
                 .slice(0, CR_OC_HB[1]) : [];
             const suggestNew = suggested.length > 0 && (suggested.length !== hb.length || suggested.some(w => !hb.some(h => h.wwid === w)));
             const domainOk = hbOk && (!few || single) && crOcText(name) && !!checkNow && checkNow.ok === true;
+            // the kernels as the last plan read them on the nodes. A kernel nobody checked here goes
+            // on only with a check right after setup on the node the plan named, or with the word
+            // that it waits: without such a node the domain is set up without a check
+            const kRows = crOcKernelRows(seen && seen.kernels);
+            const kNode = crOcCheckNode(seen);
+            const unchecked = crOcUnchecked(kRows);
+            const kAfter = kcheck === 'after' && !!kNode.node;
+            const kernelOk = !!seen && (!unchecked || kAfter || kAck);
+            const kWhy = kNode.why ? crOcCheckWhy(t, kNode.why) : '';
 
             const labelOf = (w) => { const l = luns.rows.find(x => x.wwid === w); return l ? crOcArrayOf(l).label : ''; };
             const toggleHb = (wwid, on) => {
@@ -1458,8 +1743,9 @@
                 if (to === 'domain' && !hbOwn) setHb(crOcHbPick(luns.rows, lun, CR_OC_HB_PICK));
                 setStep(to);
             };
-            const back = { lun: 'pre', options: 'lun', domain: 'options', plan: 'domain' }[step];
-            const next = { pre: preOk && 'lun', lun: lunOk && 'options', options: optOk && 'domain', domain: domainOk && 'plan' }[step];
+            const back = { lun: 'pre', options: 'lun', domain: 'options', kernel: 'domain', plan: 'kernel' }[step];
+            const next = { pre: preOk && 'lun', lun: lunOk && 'options', options: optOk && 'domain', domain: domainOk && 'kernel',
+                           kernel: kernelOk && 'plan' }[step];
             const started = step === 'job';
 
             return (
@@ -1468,7 +1754,7 @@
                         <>
                             <CrButton onClick={onClose} disabled={busy} data-cr-oc-wizard-close="">{t('close')}</CrButton>
                             {back && !started && !busy && <CrButton icon={<Icons.ArrowLeft />} onClick={() => setStep(back)} data-cr-oc-back="">{t('back')}</CrButton>}
-                            {['pre', 'lun', 'options', 'domain'].includes(step) && (
+                            {['pre', 'lun', 'options', 'domain', 'kernel'].includes(step) && (
                                 <CrButton variant="primary" onClick={() => next && go(next)} disabled={!next} data-cr-oc-next={step}>{t('next')}</CrButton>
                             )}
                         </>
@@ -1646,9 +1932,55 @@
                             </div>
                         )}
 
+                        {step === 'kernel' && (
+                            <div className="cr-oc-stack" data-cr-oc-kernel-step="">
+                                <CrNcState id="oc-kq-notice" kind="warning" data-cr-oc-kq-notice="">{t('ocfs2KqNotice')}</CrNcState>
+                                {kRows.length > 0 ? <CrOcKernelTable id="wizard" rows={kRows} />
+                                    : <p className="cr-muted" data-cr-oc-kq-unread="">{t('ocfs2KqNotRead')}</p>}
+                                {unchecked ? (
+                                    <div className="cr-oc-stack" data-cr-oc-kq-unchecked="">
+                                        <CrNcState id="oc-kq-unchecked" kind="warning">
+                                            <p>{t('ocfs2KqUnchecked')}</p>
+                                            <CrOcKqHow />
+                                        </CrNcState>
+                                        <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2KqWhen')} data-cr-oc-field="kernel_check">
+                                            <label className="cr-nn-ack" data-cr-oc-kq-when="after">
+                                                <input type="radio" name="cr-oc-kq-when" checked={kcheck === 'after'} onChange={() => setKcheck('after')} />
+                                                <span><span className="cr-strong">{t('ocfs2KqAfter')}</span>
+                                                    <span className="cr-oc-explain">{kNode.node ? crFill(t('ocfs2KqAfterOn'), { node: kNode.node })
+                                                        : kWhy ? crFill(t('ocfs2KqAfterNone'), { why: kWhy }) : t('ocfs2KqAfterHint')}</span></span>
+                                            </label>
+                                            <label className="cr-nn-ack" data-cr-oc-kq-when="later">
+                                                <input type="radio" name="cr-oc-kq-when" checked={kcheck === 'later'} onChange={() => setKcheck('later')} />
+                                                <span><span className="cr-strong">{t('ocfs2KqLater')}</span>
+                                                    <span className="cr-oc-explain">{t('ocfs2KqLaterHint')}</span></span>
+                                            </label>
+                                        </div>
+                                        {!kAfter && (
+                                            <label className="cr-nn-ack cr-oc-ack" data-cr-oc-kq-ack="">
+                                                <input type="checkbox" checked={kAck} onChange={e => setKAck(e.target.checked)} />
+                                                <span>{t('ocfs2KqLaterAck')}</span>
+                                            </label>
+                                        )}
+                                    </div>
+                                ) : <p className="cr-muted" data-cr-oc-kq-checked="">{t('ocfs2KqAllChecked')}</p>}
+                                <label className="cr-nn-ack" data-cr-oc-field="kernel_pin_guard">
+                                    <input type="checkbox" checked={guard} onChange={e => setGuard(e.target.checked)} />
+                                    <span><span className="cr-strong">{t('ocfs2KqGuard')}</span><span className="cr-oc-explain">{t('ocfs2KqGuardHint')}</span></span>
+                                </label>
+                            </div>
+                        )}
+
                         {(step === 'plan' || step === 'job') && (
                             <CrOcFlow key="domain" clusterId={clusterId} op="domain-create" form={domainForm}
-                                intro={<p className="cr-muted">{t('ocfs2DomainPlanIntro')}</p>}
+                                intro={(
+                                    <>
+                                        <p className="cr-muted">{t('ocfs2DomainPlanIntro')}</p>
+                                        {unchecked && kAfter && (
+                                            <p className="cr-muted" data-cr-oc-kq-after="">{crFill(t('ocfs2KqAfterStarts'), { node: kNode.node })}</p>
+                                        )}
+                                    </>
+                                )}
                                 onBusy={setBusy} onJob={() => setStep('job')} onEnd={(j) => { if (onChanged) onChanged(j); }} />
                         )}
                     </div>

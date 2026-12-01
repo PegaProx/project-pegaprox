@@ -348,7 +348,7 @@ def test_the_guide_and_what_support_covers_are_said(mod):
     wizard = _fn(mod, 'CrOcWizard')
     pre = _between(wizard, "{step === 'pre' && (", "{step === 'lun' && (")
     assert pre.index("t('ocfs2PreIntro')") < pre.index('<CrNcState id="oc-support" kind="info" data-cr-oc-support="">{t(\'ocfs2SupportNote\')}</CrNcState>')
-    assert "const CR_OC_WIZARD = ['pre', 'lun', 'options', 'domain', 'plan', 'job'];" in mod
+    assert "const CR_OC_WIZARD = ['pre', 'lun', 'options', 'domain', 'kernel', 'plan', 'job'];" in mod
 
 
 # --- runtime -----------------------------------------------------------------------------------

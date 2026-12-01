@@ -668,6 +668,7 @@ def test_runtime_the_wizard_plans_the_growth_and_the_fast_dead_time(open_app):
     facts.wait_for(timeout=8000)
     assert 'every node told the timeout of every path' in facts.inner_text()
     wiz.locator('[data-cr-oc-next="domain"]').click()
+    wiz.locator('[data-cr-oc-next="kernel"]').click()
     start = wiz.locator('[data-cr-oc-start="domain-create"]')
     start.wait_for(timeout=8000)
     plan_url = [u for u in app.server.urls if '/plan' in u][-1]

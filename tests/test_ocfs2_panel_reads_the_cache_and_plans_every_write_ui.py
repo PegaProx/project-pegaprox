@@ -84,7 +84,8 @@ DOMAIN_FORM = {'nodes': ['node1', 'node2', 'node3'], 'name': 'SAN one ', 'wwid':
                'slots': 8, 'snapshot_mode': 'internal', 'preallocation': 'full', 'guest_trim': False, 'space_reclaim': 'daily',
                'hb': [{'wwid': HB[0], 'array': 'array-a '}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}],
                'region_target': 4, 'primary_array': '', 'placement_ack': False, 'single_region_ack': False,
-               'packages': True, 'aio_autofix': True, 'ha_maintenance': False, 'plan_nodes': 3, 'dead_time': 'standard'}
+               'packages': True, 'aio_autofix': True, 'ha_maintenance': False, 'plan_nodes': 3, 'dead_time': 'standard',
+               'kernel_check': 'later', 'kernel_pin_guard': False}
 STORE_FORM = {'wwid': DATA, 'storeid': 'san-ds1', 'slots': 8, 'snapshot_mode': 'volume-chain', 'preallocation': 'off', 'guest_trim': True,
               'space_reclaim': 'off', 'array': '', 'region_pref': 'prefer', 'placement_ack': False, 'plan_nodes': 5}
 FORMS = {
@@ -111,6 +112,7 @@ FORMS = {
     'datastore-evacuate': {'storeid': 'san-ds1'},
     'guests-recover': {'guests': [101, 102], 'target': 'node3'},
     'dead-time': {'dead_time': 'fast'},
+    'kernel-qualify': {'node': 'node2', 'kernel': '7.0.14-26-pve', 'soak_minutes': 90, 'return_guests': False},
 }
 STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'region_pref', 'plan_nodes'}
 
@@ -119,7 +121,7 @@ STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim',
 WRITES = {
     'domain-create': ('POST', '/domain', {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots',
                                           'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'region_target',
-                                          'plan_nodes', 'dead_time', 'digest', 'password', 'typed'}),
+                                          'plan_nodes', 'dead_time', 'kernel_check', 'kernel_pin_guard', 'digest', 'password', 'typed'}),
     'domain-delete': ('DELETE', '/domain', {'digest', 'password'}),
     'datastore-create': ('POST', '/datastores', STORE_BODY | {'slots', 'digest', 'password', 'typed'}),
     'datastore-import': ('POST', '/datastores/import', STORE_BODY - {'preallocation'} | {'digest', 'password'}),
@@ -142,10 +144,12 @@ WRITES = {
     'guests-recover': ('POST', '/guests-recover', {'guests', 'target', 'digest', 'password'}),
     # the fast one may want its word typed: the list goes along, empty where nothing was asked
     'dead-time': ('POST', '/domain/dead-time', {'dead_time', 'digest', 'password', 'typed'}),
+    'kernel-qualify': ('POST', '/kernel-qualify', {'node', 'kernel', 'soak_minutes', 'return_guests', 'digest', 'password'}),
 }
 PLAN_PARAMS = {
     'domain-create': {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots', 'snapshot_mode',
-                      'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'arrays', 'region_target', 'plan_nodes', 'dead_time'},
+                      'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'arrays', 'region_target', 'plan_nodes', 'dead_time',
+                      'kernel_check', 'kernel_pin_guard'},
     'domain-delete': set(),
     'datastore-create': STORE_BODY | {'slots'},
     'datastore-import': STORE_BODY - {'preallocation'},
@@ -167,6 +171,7 @@ PLAN_PARAMS = {
     'datastore-evacuate': {'storeid'},
     'guests-recover': {'guests', 'target'},
     'dead-time': {'dead_time'},
+    'kernel-qualify': {'node', 'kernel', 'soak_minutes', 'return_guests'},
 }
 # the optional fields once they say something
 OPTIONAL = {
@@ -1084,6 +1089,9 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
     assert '31' in wiz.locator('[data-cr-nc-kv="oc-facts-domain-create"]').inner_text()
     wiz.locator('[data-cr-oc-next="domain"]').click()
+    # the plan named no kernels: none counts as checked, the check after setup stays picked
+    wiz.locator('[data-cr-oc-kq-unchecked]').wait_for(timeout=8000)
+    wiz.locator('[data-cr-oc-next="kernel"]').click()
     start = wiz.locator('[data-cr-oc-start="domain-create"]')
     start.wait_for(timeout=8000)
     plan_url = [u for u in app.server.urls if '/plan' in u][-1]
@@ -1110,6 +1118,7 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     assert (body['wwid'], body['array'], body['storeid'], body['slots'], body['preallocation']) == (DATA, 'array-c', 'san-ds1', 11, 'full')
     assert (body['plan_nodes'], body['dead_time']) == (3, 'standard')
     assert (body['packages'], body['aio_autofix'], body['ha_maintenance']) == (True, True, True)
+    assert (body['kernel_check'], body['kernel_pin_guard']) == ('after', True)
     # read while it runs, not once after it ended
     page.wait_for_timeout(4500)
     assert len(_gets(app, f'/jobs/{JOB_ID}')) >= 2
