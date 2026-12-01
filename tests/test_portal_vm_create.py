@@ -6,10 +6,13 @@ check that:
   - the caller needs vm.clone (a viewer does not hold it) and the hoster's cluster in its tenant,
     and the form is offered only then,
   - only a whitelisted ID that is a real template on that node gets cloned, and the template's
-    config decides the boot disk, the vCPUs (cores x sockets) and the disk the quota counts,
+    config decides the boot disk, the vCPUs (cores x sockets) and the disk the quota counts; a
+    template with its own Cloud-Init user data is refused, and the VM keeps neither the template's
+    vcpus nor its SSH keys,
   - the VMID comes from the tenant's range, and two creates at once never get the same one,
   - the quota check happens under the portal's lock and the quota lock
-    (rbac.quota_tenant_lock), and the clone after both are released,
+    (rbac.quota_tenant_lock), and the clone after both are released; the holds give way to a
+    grow hold only once it is taken,
   - a quota that cannot be checked (the check failed open, in any mode, or could not read the
     tenant table; a cluster it counts did not answer, in block mode) or held is a 503, and leaves
     no hold and no VMID behind,
@@ -603,6 +606,30 @@ def test_a_hold_that_fails_is_a_503_and_leaves_nothing(api, estate, monkeypatch,
     assert _holds() == [] and portal._vm_ids_in_flight == set()
 
 
+def test_a_grow_hold_that_fails_keeps_the_two_holds(api, estate, monkeypatch, quota):
+    """The grow hold is taken before the two holds go, under the quota lock, so a grow hold that
+    fails leaves the VM counted until the create ends."""
+    real, grow_locked = rbac.quota_hold, []
+
+    def hold(*a, **kw):
+        if kw.get('grow'):
+            grow_locked.append(rbac.quota_tenant_lock('t_cust')._is_owned())
+            raise RuntimeError('hold failed')
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'quota_hold', hold)
+    while_configuring = []
+    estate['cluster_a'].update_vm_config.side_effect = lambda *a, **kw: (
+        while_configuring.append(len(_holds())), {'success': True})[1]
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert grow_locked == [True], grow_locked
+    assert while_configuring == [2], while_configuring
+    assert _holds() == [] and portal._vm_ids_in_flight == set()
+
+
 # the real check_tenant_quota from here on
 
 UNVERIFIED = ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
@@ -769,8 +796,27 @@ def test_a_template_without_a_cloudinit_drive_is_refused(api, estate, monkeypatc
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
+@pytest.mark.parametrize('cicustom,refused', [
+    ('user=local:snippets/user.yaml', True), ('vendor=local:snippets/v.yaml,user=local:snippets/u.yaml', True),
+    ('network=local:snippets/net.yaml', False), ('meta=local:snippets/user=x.yaml', False)],
+    ids=['user', 'user_after_vendor', 'network_only', 'user_only_in_a_file_name'])
+def test_a_template_with_its_own_user_data_is_refused(api, estate, monkeypatch, cicustom, refused):
+    """PVE writes a cicustom user file as the user data instead of the login asked for."""
+    _template_config(estate['cluster_a'], dict(TEMPLATE_RAW, cicustom=cicustom))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    if refused:
+        assert isinstance(res, tuple) and res[1] == 400 and 'own Cloud-Init user data' in res[0]['error'], res
+        estate['cluster_a'].clone_vm.assert_not_called()
+    else:
+        assert not isinstance(res, tuple) and res['success'] is True, res
+
+
 def test_the_template_sockets_count_as_vcpus(api, estate, monkeypatch, quota):
-    """The clone keeps the template's sockets, so the guest gets cores x sockets vCPUs."""
+    """The clone keeps the template's sockets, so the guest gets cores x sockets vCPUs. The VM is
+    set to the sockets that were checked, which the template may have changed since."""
     _template_config(estate['cluster_a'], dict(TEMPLATE_RAW, sockets=2))
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', dict(VM_FORM, cores=2)):
@@ -781,6 +827,7 @@ def test_the_template_sockets_count_as_vcpus(api, estate, monkeypatch, quota):
     assert isinstance(refused, tuple) and refused[1] == 400 and '2 CPU sockets' in refused[0]['error'], refused
     assert not isinstance(res, tuple), res
     assert quota[-1]['add_cores'] == 2, quota
+    assert estate['cluster_a'].update_vm_config.call_args.args[3]['sockets'] == 2
 
 
 def test_every_disk_of_the_template_counts(api, estate, monkeypatch, quota):
@@ -823,10 +870,11 @@ def test_a_boot_disk_line_without_a_size_is_refused(api, estate, monkeypatch):
 def test_the_form_offers_templates_with_their_minimums(api, estate, monkeypatch):
     """A 3.5 GiB boot disk needs 4 GB, since the create refuses less, and one of max_disk_gb fits.
     A template whose sockets alone exceed the vCPU cap, whose disk is bigger than max_disk_gb,
-    with no Cloud-Init drive, with no size= on its boot disk or whose config is no longer marked
-    template is not offered: the create refuses every form for it."""
+    with no Cloud-Init drive, with no size= on its boot disk, whose config is no longer marked
+    template or that brings its own Cloud-Init user data is not offered: the create refuses every
+    form for it."""
     m = estate['cluster_a']
-    ids = (9000, 9001, 9002, 9003, 9004, 9005, 9006)
+    ids = (9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007)
     m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, vmid=v, name=f'tpl-{v}') for v in ids]
     configs = {9000: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9000-disk-0,size=3584M'),
                9001: dict(TEMPLATE_RAW, sockets=4),
@@ -834,7 +882,8 @@ def test_the_form_offers_templates_with_their_minimums(api, estate, monkeypatch)
                9003: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9003-disk-0,size=40G'),
                9004: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9004-disk-0'),
                9005: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9005-disk-0,size=32G'),
-               9006: {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}}
+               9006: {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'},
+               9007: dict(TEMPLATE_RAW, cicustom='user=local:snippets/user.yaml')}
     m._api_get.side_effect = lambda url, **kw: _ok(data=next(
         (raw for v, raw in configs.items() if url.endswith(f'/qemu/{v}/config')), None))
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a', templates=ids))
@@ -954,3 +1003,32 @@ def test_the_template_vcpus_is_dropped(api, estate, monkeypatch):
 
     assert not isinstance(res, tuple), res
     assert m.update_vm_config.call_args.args[3]['delete'] == 'vcpus'
+
+
+TEMPLATE_KEY = quote('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHosterMaintenanceKeyOnlyForTheTestsXyZ hoster', safe='')
+
+
+@pytest.mark.parametrize('template_key,customer_key,vcpus,delete', [
+    (True, False, False, 'sshkeys'), (True, True, False, None),
+    (False, False, False, None), (True, False, True, 'sshkeys,vcpus')],
+    ids=['template_key_dropped', 'customer_key_replaces', 'no_keys', 'with_vcpus'])
+def test_the_template_ssh_keys_do_not_stay_on_the_vm(api, estate, monkeypatch, template_key, customer_key,
+                                                      vcpus, delete):
+    """The clone keeps the template's sshkeys, which Cloud-Init would authorize next to the
+    customer's login: the customer's key replaces them, and without one they are dropped."""
+    raw = dict(TEMPLATE_RAW)
+    if template_key:
+        raw['sshkeys'] = TEMPLATE_KEY
+    if vcpus:
+        raw.update(cores=2, vcpus=2)
+    m = estate['cluster_a']
+    _template_config(m, raw)
+    form = VM_FORM if customer_key else {k: v for k, v in VM_FORM.items() if k != 'ssh_key'}
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', form):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple), res
+    sent = m.update_vm_config.call_args.args[3]
+    assert sent.get('delete') == delete, sent
+    assert sent.get('sshkeys') == (quote(KEY, safe='') if customer_key else None), sent
