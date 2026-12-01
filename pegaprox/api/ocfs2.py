@@ -17,9 +17,12 @@ under its claim has the digest the admin agreed to:
   POST/DELETE .../ocfs2/domain                  prepare or tear down the domain (Admin)
   POST .../ocfs2/datastores, .../import         a datastore from an empty LUN, or one there is
   DELETE .../ocfs2/datastores/<storeid>         remove one (the LUN keeps its filesystem)
-  POST .../ocfs2/datastores/<storeid>/mount     mount it where it is missing
+  POST .../ocfs2/datastores/<storeid>/mount     mount it where it is missing, or bring it back
+                                                from an offline hold (release: without a clean
+                                                fsck, with the password and storage.config)
   POST .../ocfs2/scripts                        the shipped node scripts on every node (Admin)
-  PUT .../ocfs2/domain/options                  aio auto-fix and HA maintenance of the domain
+  PUT .../ocfs2/domain/options                  aio auto-fix, HA maintenance, HA coverage and
+                                                pause on error of the domain
   POST .../ocfs2/aio-fix                        aio=native on the listed guests, as a job
 
 The status is storage.view on the whole cluster (require_unconfined: a pool or guest grant
@@ -28,8 +31,10 @@ cluster.admin; anybody else gets the codes, nodes, storages and fixed texts
 (ocfs2_health.public_view).
 
 Everything else is cluster.admin (the domain and the node scripts: the Admin role, as the
-QDevice setup) on the whole cluster. The reads that log in to the nodes do so one probe per
-node that only reads, never from a poll, one of them per cluster at a time. All of it is
+QDevice setup) on the whole cluster. The ops other modules bring (ocfs2_flows.ops()) plan
+through the same GET /plan, their query read by the module's PARAMS. The reads that log in
+to the nodes do so one probe per node that only reads, never from a poll, one of them per
+cluster at a time. All of it is
 the active's: a standby that forwards hands the reads on (ha.FORWARDED_READS; the status,
 the plans and the jobs are ha.LEADER_ONLY_READS), any other standby refuses them, and every
 write refuses on a standby. A write refuses too while ocfs2_enabled is off; the ones that
@@ -243,7 +248,7 @@ def ocfs2_status(cluster_id):
         return jsonify({'error': 'The OCFS2 domains could not be read'}), 500
     full = has_permission(user, 'cluster.admin')
     body = {'cluster_id': cluster_id, 'full': full, 'switches': ocfs2_state.switches(),
-            'interval_s': st['interval_s']}
+            'defaults': _defaults(), 'interval_s': st['interval_s']}
 
     def vmid_ok(vmid):
         try:
@@ -262,21 +267,45 @@ def ocfs2_status(cluster_id):
     return jsonify(body)
 
 
+def _defaults():
+    """What a new domain and datastore get when the admin picks nothing, and the choices."""
+    return {'snapshot_mode': ocfs2_flows.DEFAULT_SNAPSHOT_MODE, 'snapshot_modes': list(ocfs2_state.SNAPSHOT_MODES),
+            'preallocation': ocfs2_flows.DEFAULT_PREALLOCATION, 'preallocation_modes': list(ocfs2_state.PREALLOC_MODES),
+            'guest_trim': ocfs2_eval.GUEST_TRIM_DEFAULT, 'space_reclaim': ocfs2_flows.DEFAULT_RECLAIM,
+            'space_reclaim_modes': list(ocfs2_state.RECLAIM_MODES), 'fill_limit': ocfs2_state.FILL_LIMIT_DEFAULT,
+            'region_target': ocfs2_state.REGION_TARGET_DEFAULT, 'region_targets': list(ocfs2_state.REGION_TARGETS),
+            'aio_autofix': True, 'ha_maintenance': True, 'ha_expected': True, 'pause_on_error': False}
+
+
+def _options_of(d):
+    return {k: d.get(k, dflt) for k, dflt in (('aio_autofix', True), ('ha_maintenance', True),
+                                              ('ha_expected', True), ('pause_on_error', False))}
+
+
 def _status_more(cluster_id, views, vmid_ok):
     """What the status adds per domain from the database and this process: its options,
-    the snapshot mode of each datastore, the aio state, the node scripts and the running
-    job. Returns the id of a job that runs on the cluster before it has a domain."""
+    the snapshot mode and options of each datastore, the aio state, the node scripts, the
+    running job and an unfinished node or region change (cluster.admin only). Returns the id
+    of a job that runs on the cluster before it has a domain."""
     rows = {d['name']: d for d in ocfs2_state.list_domains(cluster_id)}
     ship = ocfs2_health.shipped()
-    running = {r['claim']: r['id'] for r in ocfs2_state.running_jobs(cluster_id)}
+    jobs = ocfs2_state.running_jobs(cluster_id)
+    running = {r['claim']: r['id'] for r in jobs}
+    ids = {r['id'] for r in jobs}
     for v in views:
         d = rows.get(v['domain'])
         v['managed'] = d is not None
-        v['options'] = {'aio_autofix': d['aio_autofix'], 'ha_maintenance': d['ha_maintenance']} if d else None
+        v['options'] = _options_of(d) if d else None
+        pend = (d or {}).get('pending')
+        if vmid_ok is None:
+            v['pending'] = {'kind': pend['kind'], 'node': pend.get('node'), 'job_id': pend['job_id'],
+                            'job_running': pend['job_id'] in ids} if pend else None
         kept = {s['storeid']: s for s in d['datastores']} if d else {}
         for ds in v.get('datastores') or []:
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
+            ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit')} \
+                if row else None
             ds.setdefault('mounted_on', None)
             ds.setdefault('mounts_unread', [])
             ds.setdefault('used_bytes', None)
@@ -526,7 +555,7 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint):
             not all(isinstance(n, str) and ocfs2_state.NODE_RE.fullmatch(n) for n in nodes) or \
             len(set(nodes)) != len(nodes):
         return None, 'nodes: the node names, each once'
-    if not isinstance(hb, list) or not 1 <= len(hb) <= ocfs2_state.HB_LUNS_MAX or \
+    if not isinstance(hb, list) or not 1 <= len(hb) <= ocfs2_state.REGIONS_MAX or \
             not all(isinstance(w, str) and ocfs2_state.WWID_RE.fullmatch(w) for w in hb) or len(set(hb)) != len(hb):
         return None, 'hb: the WWIDs of the heartbeat LUNs, each once'
     # no comma: the plan's query string lists the labels comma separated, the POST would
@@ -544,19 +573,40 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint):
             'name': name, 'packages': packages, 'aio_autofix': aio, 'ha_maintenance': ha_maint}, None
 
 
-def _store_params(wwid, storeid, slots, mode, with_slots=True):
+def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=None, guest_trim=None,
+                  space_reclaim=None, keep_unset=False):
+    """(params, error) of a new datastore, the same from the query and from the body; also the
+    datastore part of a domain plan. guest_trim True, False or None (the default). keep_unset:
+    a preallocation left out stays None, for an import that keeps the one of a storage it
+    takes over."""
     if _one(wwid, ocfs2_state.WWID_RE) is None:
         return None, 'wwid: not a WWID'
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
         return None, 'storeid: a storage id, a letter first, letters, digits, . _ - after it'
     if mode not in ocfs2_state.SNAPSHOT_MODES:
         return None, "snapshot_mode: 'internal' or 'volume-chain'"
-    out = {'wwid': wwid, 'storeid': storeid, 'snapshot_mode': mode}
+    if preallocation is not None and preallocation not in ocfs2_state.PREALLOC_MODES:
+        return None, f"preallocation: one of {', '.join(ocfs2_state.PREALLOC_MODES)}"
+    if guest_trim is not None and not isinstance(guest_trim, bool):
+        return None, 'guest_trim: true or false'
+    if space_reclaim is not None and space_reclaim not in ocfs2_state.RECLAIM_MODES:
+        return None, f"space_reclaim: one of {', '.join(ocfs2_state.RECLAIM_MODES)}"
+    out = {'wwid': wwid, 'storeid': storeid, 'snapshot_mode': mode,
+           'preallocation': preallocation if preallocation is not None or keep_unset
+           else ocfs2_flows.DEFAULT_PREALLOCATION,
+           'guest_trim': ocfs2_eval.GUEST_TRIM_DEFAULT if guest_trim is None else guest_trim,
+           'space_reclaim': space_reclaim or ocfs2_flows.DEFAULT_RECLAIM}
     if with_slots:
         if type(slots) is not int or not 0 <= slots <= ocfs2_state.SLOTS_MAX:
             return None, f'slots: a whole number up to {ocfs2_state.SLOTS_MAX}'
         out['slots'] = slots
     return out, None
+
+
+def _mount_params(storeid, release):
+    # release goes into the params only when asked for: the plan of a plain mount is the same
+    # from the query and the body
+    return {'storeid': storeid, 'release': True} if release else {'storeid': storeid}
 
 
 def _query_params(op):
@@ -578,11 +628,28 @@ def _query_params(op):
         raw = a.get('slots', '0')
         # ASCII digits only: str.isdigit() also takes a superscript two, which int() refuses
         slots = int(raw) if isinstance(raw, str) and _SLOTS.fullmatch(raw) else None
+        trim = a.get('guest_trim')
         return _store_params(a.get('wwid'), a.get('storeid'), slots, a.get('snapshot_mode', 'internal'),
-                             with_slots=op == 'datastore-create')
-    if op in ('datastore-delete', 'datastore-mount'):
+                             with_slots=op == 'datastore-create', preallocation=a.get('preallocation'),
+                             guest_trim=None if trim is None else _BOOL.get(trim, trim),
+                             space_reclaim=a.get('space_reclaim'), keep_unset=op == 'datastore-import')
+    if op == 'datastore-delete':
         sid = _one(a.get('storeid'), ocfs2_state.STOREID_RE)
         return ({'storeid': sid}, None) if sid else (None, 'storeid: a storage id')
+    if op == 'datastore-mount':
+        sid = _one(a.get('storeid'), ocfs2_state.STOREID_RE)
+        release = _flag(a.get('release'), False)
+        if sid is None:
+            return None, 'storeid: a storage id'
+        if release is None:
+            return None, 'release: 0 or 1'
+        return _mount_params(sid, release), None
+    fn = ocfs2_flows.params_of(op)
+    if fn is not None:
+        try:
+            return fn(a), None
+        except ocfs2_flows.ParamError as e:
+            return None, str(e)
     return {}, None
 
 
@@ -596,7 +663,7 @@ def _typed(data, hb):
 def _start(cluster_id, mgr, op, params, data):
     try:
         view = ocfs2_flows.start(op, cluster_id, mgr, params, data.get('digest'), _user(), get_client_ip(),
-                                 _reach(_caller()))
+                                 _reach(_caller()), typed=data.get('typed'))
     except ocfs2_jobs.Refused as e:
         return _refused(e)
     except Exception as e:
@@ -616,8 +683,9 @@ def _digest_given(data):
 def ocfs2_plan(cluster_id):
     """What an OCFS2 change (?op=) would do, with the digest its POST agrees to; reads only"""
     op = request.args.get('op')
-    if op not in ocfs2_flows.OPS:
-        return _bad(f"op: one of {', '.join(ocfs2_flows.OPS)}")
+    known = ocfs2_flows.ops()
+    if op not in known:
+        return _bad(f"op: one of {', '.join(known)}")
     params, why = _query_params(op)
     if why:
         return _bad(why)
@@ -690,7 +758,8 @@ def ocfs2_datastore_create(cluster_id):
     if data is None:
         return _bad('The request body must be a JSON object')
     params, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
-                                data.get('snapshot_mode', 'internal'))
+                                data.get('snapshot_mode', 'internal'), preallocation=data.get('preallocation'),
+                                guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'))
     if why:
         return _bad(why)
     mgr, err = _writable(cluster_id)
@@ -715,7 +784,9 @@ def ocfs2_datastore_import(cluster_id):
     if data is None:
         return _bad('The request body must be a JSON object')
     params, why = _store_params(data.get('wwid'), data.get('storeid'), None, data.get('snapshot_mode', 'internal'),
-                                with_slots=False)
+                                with_slots=False, preallocation=data.get('preallocation'),
+                                guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
+                                keep_unset=True)
     if why:
         return _bad(why)
     mgr, err = _writable(cluster_id)
@@ -748,19 +819,30 @@ def ocfs2_datastore_delete(cluster_id, storeid):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/mount', methods=['POST'])
 @require_auth(perms=['cluster.admin'])
 def ocfs2_datastore_mount(cluster_id, storeid):
-    """Mount a datastore on the nodes where it is missing; never formats, never writes the filesystem"""
+    """Mount a datastore where it is missing, or bring it back from an offline hold; never formats, never writes the filesystem"""
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
         return _bad('This is not a storage id')
     data = _body()
     if data is None:
         return _bad('The request body must be a JSON object')
+    release = data.get('release', False)
+    if not isinstance(release, bool):
+        return _bad('release: true or false')
     mgr, err = _writable(cluster_id)
     if err:
         return err
     bad = _digest_given(data)
     if bad:
         return bad
-    return _start(cluster_id, mgr, 'datastore-mount', {'storeid': storeid}, data)
+    if release:
+        # mounting a filesystem fsck did not pass is a storage decision, and a costly one
+        if not has_permission(_caller(), 'storage.config'):
+            return jsonify({'error': 'Releasing a datastore without a clean check needs storage.config',
+                            'code': 'storage_config_required'}), 403
+        bad = _password(data, f'releasing {storeid} without a clean check')
+        if bad:
+            return bad
+    return _start(cluster_id, mgr, 'datastore-mount', _mount_params(storeid, release), data)
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/scripts', methods=['POST'])
@@ -781,21 +863,26 @@ def ocfs2_scripts_update(cluster_id):
 
 def _domain_view(d):
     return {'name': d['name'], 'display_name': d['display_name'], 'cluster_id': d['cluster_id'],
-            'threshold': d['threshold'], 'managed': True,
-            'options': {'aio_autofix': d['aio_autofix'], 'ha_maintenance': d['ha_maintenance']},
+            'threshold': d['threshold'], 'managed': True, 'options': _options_of(d),
             'nodes': [{'node': n['node'], 'number': n['number']} for n in d['nodes']],
             'datastores': [{'storeid': s['storeid'], 'snapshot_mode': s['snapshot_mode'],
                             'size_bytes': s['size_bytes']} for s in d['datastores']]}
 
 
+# what the database alone keeps; HA maintenance goes into domain.conf through a job
+_DB_OPTIONS = ('aio_autofix', 'ha_expected', 'pause_on_error')
+_OPTION_TEXT = {'aio_autofix': 'aio auto-fix', 'ha_expected': 'HA expected for its guests',
+                'pause_on_error': 'pause new disks on an I/O error'}
+
+
 @bp.route('/api/clusters/<cluster_id>/ocfs2/domain/options', methods=['PUT'])
 @require_auth(perms=['cluster.admin'])
 def ocfs2_domain_options(cluster_id):
-    """The options of the domain: aio auto-fix (database), HA maintenance on a missing mount (domain.conf, a job)"""
+    """The options of the domain: aio auto-fix, HA coverage and pause on error (database), HA maintenance on a missing mount (domain.conf, a job)"""
     data = _body()
-    if data is None or not data or not set(data) <= {'aio_autofix', 'ha_maintenance'} or \
+    if data is None or not data or not set(data) <= set(_DB_OPTIONS) | {'ha_maintenance'} or \
             not all(isinstance(v, bool) for v in data.values()):
-        return _bad('aio_autofix and ha_maintenance: true or false, at least one of them')
+        return _bad('aio_autofix, ha_maintenance, ha_expected and pause_on_error: true or false, at least one of them')
     mgr, err = _writable(cluster_id)
     if err:
         return err
@@ -817,10 +904,12 @@ def ocfs2_domain_options(cluster_id):
             view = ocfs2_flows.start_options(cluster_id, d, data['ha_maintenance'], _user(), get_client_ip())
         except ocfs2_jobs.Refused as e:
             return _refused(e)
-    if 'aio_autofix' in data and data['aio_autofix'] != d['aio_autofix']:
-        ocfs2_state.update_domain(d['name'], cluster_id, aio_autofix=data['aio_autofix'])
+    changed = {k: data[k] for k in _DB_OPTIONS if k in data and data[k] != d.get(k)}
+    if changed:
+        ocfs2_state.update_domain(d['name'], cluster_id, **changed)
         log_audit(_user(), 'ocfs2.domain.options',
-                  f"OCFS2 domain {d['name']}: aio auto-fix {'on' if data['aio_autofix'] else 'off'}",
+                  f"OCFS2 domain {d['name']}: " + ', '.join(f"{_OPTION_TEXT[k]} {'on' if v else 'off'}"
+                                                            for k, v in sorted(changed.items())),
                   ip_address=get_client_ip(), cluster=label, cluster_id=cluster_id)
         d = ocfs2_state.get_domain(d['name'], cluster_id) or d
     if view:

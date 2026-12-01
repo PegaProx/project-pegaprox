@@ -31,7 +31,7 @@ CALLS = {
 GOOD = {
     'mkfs': ['dev dm-9 107374182400', 'mkfs start', 'mkfs rc 0', f'sb o2cb {CLUSTER} G {U} ocfsnew'],
     'superblock': ['dev dm-7 107374182400', f'sb o2cb {CLUSTER} G {U} ocfsdata', 'mountedon node1,node2',
-                   'geometry 4096 1048576 8', 'clusters 102400'],
+                   'geometry 4096 1048576 8', 'features refcount unwritten', 'clusters 102400'],
     'region': [f'region {HB[0]} A0000000000000000000000000000001 present',
                f'region {HB[1]} A0000000000000000000000000000002 added', 'mode global', f'conf {SHA}'],
     'units': ['done daemon-reload reloaded', 'done start:o2cb.service active'],
@@ -39,7 +39,7 @@ GOOD = {
     'probe': ['odirect ok', 'uring eio'],
     'verify': [f'file cluster.conf {SHA}', f'file o2cb {SHA}', f'configfs {SHA}', 'o2cb active',
                'hb livenodes 1 2 3', 'hb live_regions 0 1 2', 'hb quorum_regions 0 1 2', 'hb failed_regions ',
-               f'hbregion {U} 1 2 3'],
+               f'hbregion {U} 1 2 3', 'bundle -', 'mounts 1', 'net 2 3'],
     'apt': ['held ocfs2-tools'],
 }
 
@@ -144,11 +144,13 @@ def test_values_a_node_prints_stay_values():
     # a label that looks like the end line is a label, inside the sb line
     call = T.superblock(DATA)
     res = T.parse(call, 0, answer('superblock', ['dev dm-7 1073741824', f'sb o2cb {CLUSTER} G {U} ~~end x ok',
-                                                 'mountedon -', 'unknown geometry', 'unknown clusters']))
+                                                 'mountedon -', 'unknown geometry', 'unknown features',
+                                                 'unknown clusters']))
     assert res['ok'] and res['fs']['label'] == '~~end x ok' and res['mounted_on'] == [] and res['slots'] is None
     # a node name with a control character is no line the step prints
     res = T.parse(call, 0, answer('superblock', ['dev dm-7 1073741824', f'sb o2cb {CLUSTER} G {U} x',
-                                                 'mountedon node1\x1b[2J', 'unknown geometry', 'unknown clusters']))
+                                                 'mountedon node1\x1b[2J', 'unknown geometry', 'unknown features',
+                                                 'unknown clusters']))
     assert res['ok'] is False
 
 

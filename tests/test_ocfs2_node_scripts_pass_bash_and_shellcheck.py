@@ -7,9 +7,12 @@ is no shellcheck; CI has one), and the units are units systemd would take.
   * nothing is sourced or eval'd
   * the units order the boot as the domain needs it: the SAN unit before o2cb, the
     datastores after o2cb and before the guests and the gate, the gate before HA and the
-    guests without requiring anything; o2cb requires the SAN unit and refuses a manual stop
-  * a unit gives its script the time the script's own waits add up to, and a retry run has
-    time for every unit it waits on
+    guests without requiring anything; o2cb requires the SAN unit, refuses a manual stop and
+    is up only once its regions heartbeat (the SAN unit's live check after the start)
+  * the heartbeat watch runs after o2cb without needing it and keeps its directory, the fsck
+    unit needs o2cb and is never stopped by hand, the trim runs from a nightly timer
+  * a unit gives its script the time the script's own waits add up to, the slot guard of the
+    SAN unit stays within 30 s, and a retry run has time for every unit it waits on
 
 MK Nov 2026
 """
@@ -86,7 +89,8 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert san['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-san'] and san['Type'] == ['oneshot']
     o2cb = _unit('o2cb.service.d-50-pegaprox.conf')
     assert o2cb == {'Requires': ['pegaprox-ocfs2-san.service'], 'After': ['pegaprox-ocfs2-san.service'],
-                    'RefuseManualStop': ['yes']}
+                    'RefuseManualStop': ['yes'], 'ExecStartPost': ['/usr/lib/pegaprox/ocfs2-san live'],
+                    'TimeoutStartSec': ['300']}
     ds = _unit('pegaprox-ocfs2@.service')
     assert ds['Requires'] == ['o2cb.service'] and 'o2cb.service' in ds['After'][0].split()
     assert set(ds['Before'][0].split()) == {'pve-guests.service', 'pve-ha-lrm.service', 'pegaprox-ocfs2-gate.service'}
@@ -100,6 +104,32 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert timer['OnBootSec'] == ['3min'] and timer['OnUnitInactiveSec'] == ['2min']
     assert _unit('ocfs2.service.d-50-pegaprox.conf') == {'ExecStop': ['', '/bin/true']}
     assert _unit('sysctl-90-pegaprox-ocfs2.conf') == {'kernel.panic_on_oops ': [' 1'], 'kernel.panic ': [' 30']}
+
+
+def test_the_watch_the_check_and_the_trim_units_sit_where_they_belong():
+    hb = _unit('pegaprox-ocfs2-hbwatch.service')
+    assert hb['After'] == ['o2cb.service'] and not {'Requires', 'BindsTo', 'Requisite', 'PartOf'} & set(hb)
+    assert hb['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-hbwatch'] and hb['Restart'] == ['always']
+    # the units step keeps a held o2cb drop-in in the same directory: a stop must not take it
+    assert hb['RuntimeDirectory'] == ['pegaprox-ocfs2'] and hb['RuntimeDirectoryPreserve'] == ['yes']
+    for k, v in (('NoNewPrivileges', 'yes'), ('ProtectSystem', 'strict'), ('ProtectHome', 'yes'),
+                 ('PrivateTmp', 'yes'), ('MemoryMax', '64M'), ('TasksMax', '16')):
+        assert hb[k] == [v], k
+    assert 'ProtectKernelTunables' not in hb and hb['WantedBy'] == ['multi-user.target']
+    fsck = _unit('pegaprox-ocfs2-fsck@.service')
+    assert fsck['Requires'] == ['o2cb.service'] and fsck['After'] == ['o2cb.service']
+    assert fsck['RefuseManualStop'] == ['yes'] and fsck['Type'] == ['oneshot'] and 'Restart' not in fsck
+    assert fsck['TimeoutStartSec'] == ['infinity'] and fsck['TimeoutStopSec'] == ['1800']
+    # a stop TERMs the wrapper alone; fsck.ocfs2 would take it as an interrupt and exit 1
+    assert fsck['KillMode'] == ['mixed']
+    assert fsck['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-fsck %i'] and 'WantedBy' not in fsck
+    trim = _unit('pegaprox-ocfs2-trim.service')
+    assert trim['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-trim'] and trim['Type'] == ['oneshot']
+    assert trim['After'] == ['pegaprox-ocfs2-gate.service'] and trim['IOSchedulingClass'] == ['idle']
+    assert trim['ConditionPathExists'] == ['/etc/pegaprox/ocfs2/domain.conf'] and 'WantedBy' not in trim
+    timer = _unit('pegaprox-ocfs2-trim.timer')
+    assert timer['OnCalendar'] == ['*-*-* 02:00:00'] and timer['RandomizedDelaySec'] == ['4h']
+    assert timer['Persistent'] == ['false'] and timer['WantedBy'] == ['timers.target']
 
 
 def _seconds(unit, key):
@@ -119,10 +149,33 @@ def test_the_datastore_unit_gives_its_script_the_time_of_every_wait():
     assert _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec') >= wait + sum(bounded) + 15
 
 
+def _consts(name, *keys):
+    with open(os.path.join(PKG, name)) as fh:
+        text = fh.read()
+    return [int(re.search(rf'^{k}=([0-9]+)$', text, re.M).group(1)) for k in keys]
+
+
+def test_the_san_unit_gives_its_script_the_time_of_every_wait():
+    with open(os.path.join(PKG, 'ocfs2-san')) as fh:
+        text = fh.read()
+    wait, live, budget, luns, read, gap = _consts('ocfs2-san', 'WAIT', 'LIVE_WAIT', 'LOGIN_BUDGET', 'SLOT_LUNS',
+                                                  'SLOT_READ', 'SLOT_GAP')
+    bounded = [int(n) for n in re.findall(r'_bounded ([0-9]+) ', text)]
+    # the session list, the logins (the last one may start just before the budget ends), the
+    # region LUNs, the superblocks
+    assert sorted(bounded) == [15, 30, 60]
+    slots = luns * 2 * read + gap
+    assert slots <= 30
+    assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots
+    # o2cb.init with its regions, then the live check
+    assert _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec') >= live + 120
+
+
 def test_a_retry_run_has_time_for_every_unit_it_waits_on():
-    # the SAN unit and o2cb (systemd's default 90 s), then the datastore units side by side,
+    # the SAN unit once, o2cb with its live check, then the datastore units side by side,
     # then the gate
-    need = (_seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') + 90
+    need = (_seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec')
+            + _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec')
             + _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec')
             + _seconds('pegaprox-ocfs2-gate.service', 'TimeoutStartSec'))
     assert _seconds('pegaprox-ocfs2-retry.service', 'TimeoutStartSec') > need
@@ -133,12 +186,15 @@ def test_systemd_takes_the_units_where_it_is_there(tmp_path):
     if not analyze:
         pytest.skip('no systemd-analyze')
     names = ['pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.service',
-             'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2@.service']
+             'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.service',
+             'pegaprox-ocfs2-trim.timer']
     for n in names:
         shutil.copy(os.path.join(PKG, n), tmp_path / n)
-    shutil.copy(os.path.join(PKG, 'pegaprox-ocfs2@.service'), tmp_path / 'pegaprox-ocfs2@ocfsdata.service')
-    out = subprocess.run([analyze, 'verify', '--man=no'] + [str(tmp_path / n) for n in names[:4]]
-                         + [str(tmp_path / 'pegaprox-ocfs2@ocfsdata.service')],
+    for t in ('pegaprox-ocfs2@', 'pegaprox-ocfs2-fsck@'):
+        shutil.copy(os.path.join(PKG, f'{t}.service'), tmp_path / f'{t}ocfsdata.service')
+    out = subprocess.run([analyze, 'verify', '--man=no'] + [str(tmp_path / n) for n in names]
+                         + [str(tmp_path / 'pegaprox-ocfs2@ocfsdata.service'),
+                            str(tmp_path / 'pegaprox-ocfs2-fsck@ocfsdata.service')],
                          capture_output=True, text=True, timeout=60,
                          env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C', 'LC_ALL': 'C'})
     # the scripts and o2cb are not on this machine; what is said about the files themselves is

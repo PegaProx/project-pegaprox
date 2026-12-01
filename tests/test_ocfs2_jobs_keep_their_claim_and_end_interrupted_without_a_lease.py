@@ -183,15 +183,16 @@ def test_the_view_of_a_job_has_the_documented_keys(on):
 # --- the rows -------------------------------------------------------------------------------
 
 def _domain(name='ppaaaaaaaaaa', **kw):
-    S.insert_domain(CID, name, threshold=31, hb_luns=[{'wwid': '36001405' + '0' * 24 + 'e1', 'array': 'a',
-                                                        'region': 'A' * 32}],
+    S.insert_domain(CID, name, threshold=31, luns=[{'wwid': '36001405' + '0' * 24 + 'e1', 'uuid': 'A' * 32,
+                                                     'role': 'heartbeat', 'array_key': 'a', 'array_source': 'admin'}],
                     nodes=[{'node': 'node1', 'number': 1, 'ip': '192.0.2.11'},
                            {'node': 'node2', 'number': 2, 'ip': '192.0.2.12'}], **kw)
 
 
 def test_a_domain_comes_with_its_nodes_or_not_at_all(db):
     with pytest.raises(S.Ocfs2StateError):
-        S.insert_domain(CID, 'ppaaaaaaaaaa', threshold=31, hb_luns=[{'wwid': '3600140500', 'array': 'a'}],
+        S.insert_domain(CID, 'ppaaaaaaaaaa', threshold=31,
+                        luns=[{'wwid': '3600140500', 'uuid': 'A' * 32, 'role': 'heartbeat'}],
                         nodes=[{'node': 'node1', 'number': 1, 'ip': '192.0.2.11'},
                                {'node': 'node2', 'number': 1, 'ip': '192.0.2.12'}])
     assert S.list_domains(CID) == []
@@ -203,7 +204,8 @@ def test_a_domain_comes_with_its_nodes_or_not_at_all(db):
 
 @pytest.mark.parametrize('field,value', [('targets', ['iqn.2005-10.org.example:san@192.0.2.50']),
                                          ('targets', ['nope@192.0.2.50:3260']), ('held', ['Bad Name']),
-                                         ('ha_maintenance', 1), ('targets', ['x'] * 17)])
+                                         ('ha_maintenance', 1), ('targets', ['x'] * 17), ('ha_expected', 0),
+                                         ('pause_on_error', 'on')])
 def test_what_domain_conf_carries_is_checked_like_the_rest(db, field, value):
     _domain()
     with pytest.raises(S.Ocfs2StateError):
@@ -216,6 +218,12 @@ def test_a_domain_changes_only_what_a_job_or_an_option_may_and_goes_only_without
     assert S.update_domain('ppnone000000', CID, aio_autofix=False) is False
     with pytest.raises(S.Ocfs2StateError):
         S.update_domain('ppaaaaaaaaaa', CID, threshold=40)
+    # the generation follows the nodes and regions, nothing sets it on its own
+    with pytest.raises(S.Ocfs2StateError):
+        S.update_domain('ppaaaaaaaaaa', CID, generation='0' * 64)
+    assert S.update_domain('ppaaaaaaaaaa', CID, ha_expected=False, pause_on_error=True) is True
+    d = S.get_domain('ppaaaaaaaaaa', CID)
+    assert d['ha_expected'] is False and d['pause_on_error'] is True
     S.insert_datastore('ppaaaaaaaaaa', storeid='ds1', wwid='3600140500000000000000000000d0009', fs_uuid='B' * 32,
                        slots=4, cluster_size=1048576, size_bytes=10 ** 11, localalloc_mb=1024,
                        snapshot_mode='internal')
@@ -224,6 +232,7 @@ def test_a_domain_changes_only_what_a_job_or_an_option_may_and_goes_only_without
     assert S.delete_datastore(CID, 'ds1') is True and S.delete_datastore(CID, 'ds1') is False
     assert S.delete_domain('ppaaaaaaaaaa', CID) is True
     assert S.list_domains(CID) == [] and S.get_db().conn.execute('SELECT COUNT(*) FROM ocfs2_domain_nodes').fetchone()[0] == 0
+    assert S.get_db().conn.execute('SELECT COUNT(*) FROM ocfs2_luns').fetchone()[0] == 0
 
 
 def test_an_older_table_gets_the_new_columns(db):
@@ -244,3 +253,6 @@ def test_an_older_table_gets_the_new_columns(db):
     assert {'ha_maintenance', 'targets', 'held'} <= cols
     r = conn.execute("SELECT ha_maintenance, targets, held FROM ocfs2_domains WHERE name = 'ppold0000001'").fetchone()
     assert tuple(r) == (1, '[]', '[]')
+    r = conn.execute("SELECT region_target, primary_array, placement_ack, retired, pending, ha_expected, "
+                     "pause_on_error FROM ocfs2_domains WHERE name = 'ppold0000001'").fetchone()
+    assert tuple(r) == (4, '', '', '[]', '', 1, 0)

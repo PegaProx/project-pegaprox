@@ -103,7 +103,8 @@ def test_the_admin_and_a_cluster_admin_read_the_whole_status(world, kind):
     r = world.as_[kind].get(STATUS)
     assert r.status_code == 200, r.get_data(as_text=True)[:300]
     body = r.get_json()
-    assert body['full'] is True and body['switches'] == {'enabled': False, 'online_grow': False}
+    assert body['full'] is True and body['switches'] == {'enabled': False, 'online_grow': False,
+                                                         'online_regions': False, 'fast_clone': False}
     d = body['domains'][0]
     assert d['datastores'][0]['wwid'] == N.DATA and d['unknown'][0]['why'].startswith('stat hung')
     assert world.logins.count == {}
@@ -125,7 +126,9 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     # the size from the database row until a look read it with df
     assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata'], 'mounted_on': None,
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
-                                'snapshot_mode': 'internal'}]
+                                'snapshot_mode': 'internal', 'offline': None,
+                                'options': {'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
+                                            'fill_limit': 90}}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 

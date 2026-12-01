@@ -337,7 +337,8 @@ def test_the_domain_plan_reads_its_parameters_like_the_post(world):
 def test_the_aio_option_is_the_databases_and_answers_the_domain(world):
     r = world.as_['cluster_admin'].put(f'{BASE}/domain/options', json={'aio_autofix': False})
     assert r.status_code == 200, r.get_json()
-    assert r.get_json()['domain']['options'] == {'aio_autofix': False, 'ha_maintenance': True}
+    assert r.get_json()['domain']['options'] == {'aio_autofix': False, 'ha_maintenance': True, 'ha_expected': True,
+                                                 'pause_on_error': False}
     assert ocfs2_state.list_domains(CID)[0]['aio_autofix'] is False
     _nothing_reached_a_node(world)
 
@@ -391,7 +392,8 @@ def test_the_status_carries_options_datastores_scripts_aio_and_the_job(world):
     jid = ocfs2_state.start_job(CID, 'scripts-update', f'domain:{N.CLUSTER}', 'h:1', 600, domain=N.CLUSTER)
     body = world.as_['admin'].get(f'{BASE}/status').get_json()
     d = body['domains'][0]
-    assert d['managed'] is True and d['options'] == {'aio_autofix': True, 'ha_maintenance': True}
+    assert d['managed'] is True and d['options'] == {'aio_autofix': True, 'ha_maintenance': True,
+                                                     'ha_expected': True, 'pause_on_error': False}
     ds = d['datastores'][0]
     assert (ds['storeid'], ds['snapshot_mode'], ds['mounted_on'], ds['size_bytes'], ds['used_bytes']) == \
         ('ocfsdata', 'internal', ['node1', 'node2'], 107374182400, 14600372224)

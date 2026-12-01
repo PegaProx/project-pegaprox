@@ -65,6 +65,13 @@ PTTYPES = ('gpt', 'dos', 'PMBR', 'atari', 'bsd', 'mac', 'sun', 'sgi', 'solaris',
 # 'Direct IO failed' stays in dmesg until the node reboots: critical while the last one is
 # younger than this or a disk on the datastores still runs io_uring, a warning after that
 DIO_QUIET_S = 24 * 3600
+# HA restarts the guests of a dead node about HA_RECOVERY_S after it went; the other nodes
+# need about RECOVERY_MARGIN_S past the dead time to recover its locks and replay its journal
+HA_RECOVERY_S = 120
+RECOVERY_MARGIN_S = 30
+# guest discard stays off on a new datastore until it has been proven under load and through
+# a node crash
+GUEST_TRIM_DEFAULT = False
 # the time at the start of a `dmesg --time-format iso` line
 _KMSG_TIME = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})')
 
@@ -1330,6 +1337,222 @@ def discover(probes, *, managed=(), storages=()):
 
 
 # ---------------------------------------------------------------------------
+# rules the plans and the looks share
+# ---------------------------------------------------------------------------
+
+def tolerance(count):
+    """How many of `count` heartbeat regions a node may lose and keep running: o2hb fences a
+    node once half or more of its quorum regions failed, so ceil(R / 2) - 1. 1 and 2 regions
+    tolerate none, 3 and 4 one, 5 two; no region at all is -1."""
+    if type(count) is not int or count < 0:
+        raise ValueError('a region count is a whole number from 0')
+    return math.ceil(count / 2) - 1
+
+
+def _stamp_pair(stamp):
+    """(version, sha256) of a node scripts stamp: a (version, sha256) pair, a dict with
+    'version' and 'sha256', or the VERSION and SHA256 keys of bundle.conf. None for anything
+    that is none of them."""
+    if isinstance(stamp, (tuple, list)) and len(stamp) == 2:
+        v, sha = stamp
+    elif isinstance(stamp, dict):
+        v = stamp.get('version', stamp.get('VERSION'))
+        sha = stamp.get('sha256', stamp.get('SHA256'))
+    else:
+        return None
+    if isinstance(v, str) and v.isdigit() and len(v) <= 6:
+        v = int(v)
+    if type(v) is not int or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+        return None
+    return v, sha
+
+
+def stamp_current(stamp, shipped):
+    """Whether a node's stamp is exactly the shipped one; None when either cannot be read.
+    A higher version or another sha256 of the same version is not current either: a node
+    gets its features from what it runs, not from a number."""
+    want, have = _stamp_pair(shipped), _stamp_pair(stamp)
+    if want is None:
+        return None
+    if stamp is None:
+        return False
+    return None if have is None else have == want
+
+
+def scripts_current(probe, shipped):
+    """True when a node runs exactly the node scripts `shipped` (version and sha256 of the
+    bundle), False when it runs others or none, None when its probe did not tell. Every change
+    that needs the newer scripts on the node gates on this."""
+    if not probe or not probe.get('readable'):
+        return None
+    pp = probe.get('pp_conf') or {}
+    if pp.get('state') != 'ok':
+        return None
+    f = (pp.get('files') or {}).get('bundle.conf')
+    if not f:
+        return False if _stamp_pair(shipped) else None
+    return stamp_current(f, shipped)
+
+
+_HOLD_KEYS = ('OFFLINE', 'OFFLINE_ID', 'OFFLINE_SINCE', 'FSCK_MODE', 'FSCK_NODE', 'REMOUNT', 'REENABLE')
+_UNIT_BUSY = ('active', 'activating', 'deactivating', 'reloading')
+
+
+def _whole(value, high=10 ** 12):
+    return int(value) if isinstance(value, str) and value.isdigit() and len(value) <= 12 and int(value) < high \
+        else None
+
+
+def offline_of(ds, readable):
+    """What keeps a datastore offline, from the probes of the readable nodes: the hold its
+    <storeid>.conf carries, its fsck unit where that runs, and the result the fsck node keeps
+    of the last run. None while no node holds it, none runs fsck on it and every readable
+    node told both. Otherwise
+
+      {'held' bool, 'reason', 'id', 'since' int|None, 'mode', 'node', 'remount' bool|None,
+       'reenable' [storage], 'on' [nodes with the hold], 'without' [nodes without it],
+       'differs' bool, 'running' [nodes whose fsck unit runs], 'result' {KEY: value}|None (the
+       run of this hold only), 'clean' bool|None, 'rc' int|None, 'ended_at' int|None, 'log',
+       'unread' [nodes whose conf files or fsck units could not be read]}
+
+    clean: a check that found nothing (exit 0) or a repair that fixed what it found (0 or 1);
+    False for any other exit, for a run the node script refused and for one its unit was
+    stopped under (STATE=stopped: fsck.ocfs2 exits 1 when interrupted, too)."""
+    sid = ds.get('storeid')
+    holds, without, running, unread = {}, [], [], []
+    for n, p in sorted(readable.items()):
+        pp, units = p.get('pp_conf') or {}, p.get('units') or {}
+        if pp.get('state') != 'ok':
+            unread.append(n)
+        else:
+            conf = (pp.get('files') or {}).get(f'{sid}.conf') or {}
+            if conf.get('OFFLINE'):
+                holds[n] = tuple(conf.get(k) for k in _HOLD_KEYS)
+            else:
+                without.append(n)
+        if units.get('state') != 'ok' or not units.get('fsck_known'):
+            if n not in unread:
+                unread.append(n)
+        elif ((units.get('fsck_units') or {}).get(sid) or {}).get('active') in _UNIT_BUSY:
+            running.append(n)
+    if not holds and not running and not unread:
+        return None
+    reason, oid, since, mode, node, remount, reenable = holds[min(holds)] if holds else (None,) * len(_HOLD_KEYS)
+    out = {'held': bool(holds), 'reason': reason, 'id': oid, 'since': _whole(since), 'mode': mode, 'node': node,
+           'remount': {'1': True, '0': False}.get(remount),
+           'reenable': [s for s in (reenable or '').split(',') if s],
+           'on': sorted(holds), 'without': without,
+           'differs': len(set(holds.values())) > 1 or bool(holds and without),
+           'running': running, 'result': None, 'clean': None, 'rc': None, 'ended_at': None,
+           'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
+    at = readable.get(node) if node else None
+    if at is not None and (at.get('pp_conf') or {}).get('state') == 'ok':
+        res = (at['pp_conf'].get('results') or {}).get(sid)
+        # an older run's result says nothing about this hold
+        if res and oid and res.get('OFFLINE_ID') == oid:
+            out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')))
+            if res.get('STATE') in ('refused', 'stopped'):
+                out['clean'] = False
+            elif res.get('STATE') == 'done' and out['rc'] is not None:
+                out['clean'] = out['rc'] in ((0,) if res.get('MODE') == 'check' else (0, 1))
+    return out
+
+
+def offline_view(off):
+    """The status view of offline_of(), None for a datastore that is not offline."""
+    if off is None or not (off['held'] or off['running']):
+        return None
+    return {'reason': off['reason'], 'mode': off['mode'], 'node': off['node'], 'since': off['since'],
+            'running': bool(off['running']), 'rc': off['rc'], 'ended_at': off['ended_at'],
+            'remount': off['remount'], 'log': off['log'], 'clean': off['clean'], 'differs': off['differs'],
+            'id': off['id']}
+
+
+def datastore_held(d, readable, storeid):
+    """Refusals for a plan that touches the datastore `storeid` of the domain `d` while it is
+    held offline or fsck runs on it, from the probes of the readable nodes. A node that could
+    not tell refuses as well: an fsck it runs is not seen."""
+    ds = next((s for s in (d or {}).get('datastores') or () if s.get('storeid') == storeid), {'storeid': storeid})
+    off = offline_of(ds, readable)
+    if off is None:
+        return []
+    if off['running']:
+        return [item('fsck_running', 'refusal',
+                     f"fsck runs on {', '.join(off['running'])} for {storeid}; nothing else touches the datastore "
+                     f"until it has ended.", storage=storeid, nodes=off['running'])]
+    if off['held']:
+        return [item('datastore_offline', 'refusal',
+                     f"{storeid} is held offline for {off['reason']}: bring it back first (Mount, or Check "
+                     f"filesystem once more).", storage=storeid)]
+    return [item('offline_state_unknown', 'refusal',
+                 f"Whether {storeid} is held offline or checked by fsck cannot be told on {', '.join(off['unread'])}.",
+                 storage=storeid, nodes=off['unread'])]
+
+
+def node_busy(d, readable, node):
+    """Refusals for taking `node` away (maintenance, a reboot, its removal) while fsck runs
+    there: a shutdown stops fsck.ocfs2 -fy halfway. One whose units could not be read refuses
+    too."""
+    p = readable.get(node)
+    units = (p or {}).get('units') or {}
+    if p is None or units.get('state') != 'ok' or not units.get('fsck_known'):
+        return [item('offline_state_unknown', 'refusal', f'Whether fsck runs on {node} cannot be told.', node=node)]
+    busy = sorted(sid for sid, u in (units.get('fsck_units') or {}).items() if (u or {}).get('active') in _UNIT_BUSY)
+    if not busy:
+        return []
+    return [item('ocfs2_fsck_running', 'refusal',
+                 f"fsck runs on {node} for {', '.join(busy)}: {node} stays until it has ended.", node=node,
+                 storages=busy)]
+
+
+def _feature_names(features):
+    if features is None:
+        return None
+    if isinstance(features, str):
+        return set(features.split())
+    return {str(f) for f in features}
+
+
+def prealloc_refusals(mode, snapshot_mode, features):
+    """Refusals for preallocation `mode` on a datastore: a mode PegaProx does not know, falloc
+    or full with snapshots as volume chains (PVE makes each overlay with the storage's mode,
+    so every snapshot would reserve the whole virtual size again), and falloc on a filesystem
+    without unwritten extents, where fallocate and with it every disk create fails. features:
+    the superblock's feature names (a string or a set), None while they are not known."""
+    from pegaprox.core import ocfs2_state
+    if mode not in ocfs2_state.PREALLOC_MODES:
+        return [item('preallocation_bad', 'refusal',
+                     f"Preallocation is one of {', '.join(ocfs2_state.PREALLOC_MODES)}.")]
+    out = []
+    if mode in ('falloc', 'full') and snapshot_mode == 'volume-chain':
+        out.append(item('falloc_with_chain', 'refusal',
+                        f'Preallocation {mode} does not go with snapshots as volume chains: every snapshot would '
+                        f'reserve the whole size of the disk once more.'))
+    names = _feature_names(features)
+    if mode == 'falloc' and (names is None or 'unwritten' not in names):
+        out.append(item('falloc_needs_unwritten', 'refusal',
+                        'Preallocation falloc needs a filesystem with unwritten extents; '
+                        + ('which features this one has could not be read.' if names is None
+                           else 'this one was formatted without them.')))
+    return out
+
+
+def ha_timing_items(threshold):
+    """A warning when Proxmox VE HA could start a guest of a dead node elsewhere while the
+    other nodes still recover its locks: the dead time plus the DLM recovery reach the time HA
+    takes to restart it."""
+    if type(threshold) is not int:
+        return []
+    dead = dead_time(threshold)
+    if dead + RECOVERY_MARGIN_S < HA_RECOVERY_S:
+        return []
+    return [item('ha_timing_invariant', 'warning',
+                 f'A dead node is evicted after {dead} s and its locks recovered about {RECOVERY_MARGIN_S} s later; '
+                 f'HA restarts its guests after about {HA_RECOVERY_S} s, so a guest may start before its disk '
+                 f'is free.', dead_time_s=dead, threshold=threshold)]
+
+
+# ---------------------------------------------------------------------------
 # a running domain
 # ---------------------------------------------------------------------------
 
@@ -1337,30 +1560,159 @@ def _unknown(node, what, why=None):
     return {'node': node, 'what': what, 'why': why}
 
 
+# modules with items(look) -> (items, unknown, view, carry), TITLES, INFO_TITLES and
+# public(view); each adds its own line, the health check imports them when it runs
+_ITEM_MODULES = ()
+
+
+def item_modules():
+    """[(key, module)] of _ITEM_MODULES, imported now; the key is the last part of the name."""
+    import importlib
+    return [(name.rsplit('.', 1)[-1], importlib.import_module(name)) for name in _ITEM_MODULES]
+
+
+class Look:
+    """What one look at a domain hands each part of the health check.
+
+    domain, probes, storages, guests, cluster_nodes and versions as health() takes them;
+    readable {node: probe} and unknown (the list every part adds to); carry {module key:
+    what that module kept from the last look}; now and since (the time of this and of the last
+    look, None for a first one); managed (a domain of the database, not one a discovery found);
+    maintenance_nodes (the nodes PegaProx has in maintenance). cluster_list(path) reads a list
+    of the cluster API once for every domain of the cycle; kernels_tested(kver) rates a kernel
+    with the admin's list."""
+
+    def __init__(self, domain, probes, *, storages=None, guests=None, carry=None, cluster_nodes=None,
+                 versions=None, now=None, since=None, lists=None, maintenance=(), kernels=None):
+        self.domain, self.probes = domain, probes
+        self.readable, self.unknown = {}, []
+        for n in sorted(domain.get('nodes') or {}):
+            p = probes.get(n)
+            if not p or not p.get('readable'):
+                self.unknown.append(_unknown(n, 'probe', (p or {}).get('error') or 'no answer'))
+            else:
+                self.readable[n] = p
+        self.storages, self.guests = storages, guests
+        self.carry = dict(carry or {})
+        self.cluster_nodes, self.versions = cluster_nodes, versions
+        self.now = time.time() if now is None else now
+        self.since = since
+        self.managed = domain.get('managed') is True
+        self.maintenance_nodes = frozenset(maintenance or ())
+        self._lists, self._read = lists, {}
+        self._kernels = kernels
+        # filled by health() for the parts after it: the storages on the datastores' mounts,
+        # the disk items (None without guests or storages), the Proxmox VE version of each node
+        self.on_mounts, self.disks, self.vers = {}, None, {}
+
+    def cluster_list(self, path):
+        """The list a GET of the cluster API answers, once per cycle; None when it was not read."""
+        if path not in self._read:
+            got = None
+            if self._lists is not None:
+                try:
+                    got = self._lists(path)
+                except Exception:
+                    got = None
+            self._read[path] = got
+        return self._read[path]
+
+    def kernels_tested(self, kver):
+        """ocfs2_kernels.status() of a kernel release with the admin's entries. Without them a
+        kernel the shipped list does not rate tested or bad is unknown, never untested."""
+        from pegaprox.core import ocfs2_kernels
+        got = ocfs2_kernels.status(kver, self._kernels or ())
+        if self._kernels is None and got['state'] in ('untested', 'patch'):
+            got = dict(got, state='unknown')
+        return got
+
+
 def health(domain, probes, *, storages=None, guests=None, previous=None, cluster_nodes=None, versions=None,
-           now=None):
+           now=None, carry=None, since=None, lists=None, maintenance=(), kernels=None):
     """The state of a managed (or discovered) domain from one probe per node.
 
     domain: {'cluster_name', 'threshold' int|None, 'generation' (sha256 of the expected
-    cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid],
+    cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid] (the region
+    LUNs in o2cb's order, datastore LUNs that are regions among them), 'regions' and 'luns' as
+    the database keeps them (managed domains), 'managed' bool, 'pending' (an unfinished node or
+    region change with 'job_running', 'old_set', 'new_set') | None,
     'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
     'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}. now: the Unix time the age
     of a kernel message is told by, this host's clock by default (the nodes keep NTP time).
+    carry, since, lists, maintenance and kernels: see Look.
 
     Returns {'state': 'critical' | 'unknown' | 'warning' | 'ok', 'items' [...],
-    'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run}.
-    A node that could not be read, or a part of it, is unknown - never ok."""
-    name = domain['cluster_name']
-    nodes = sorted(domain.get('nodes') or {})
-    items, unknown = [], []
-    readable = {}
-    for n in nodes:
-        p = probes.get(n)
-        if not p or not p.get('readable'):
-            unknown.append(_unknown(n, 'probe', (p or {}).get('error') or 'no answer'))
-        else:
-            readable[n] = p
+    'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run,
+    'offline' {storeid: offline_view()}, 'views' and 'carry' {module key: what the module of
+    _ITEM_MODULES returned}}. A node that could not be read, or a part of it, is unknown -
+    never ok."""
+    look = Look(domain, probes, storages=storages, guests=guests, carry=carry, cluster_nodes=cluster_nodes,
+                versions=versions, now=now, since=since, lists=lists, maintenance=maintenance, kernels=kernels)
+    items = _conf_items(look)
+    items.extend(heartbeat_set_items(look))
+    items.extend(_datastore_health(look))
+    items.extend(_path_health(look))
 
+    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
+    look.on_mounts = storages_on_mounts(storages, mps) if storages is not None else {}
+    look.disks = disk_scan(guests, look.on_mounts) if guests is not None else None
+    items.extend(kmsg_items(look))
+    items.extend(_unit_items(look))
+    items.extend(module_items(look))
+    items.extend(_version_items(look))
+    if look.readable:
+        items.extend(budget_health_items(look))
+        items.extend(firewall_items(domain['cluster_name'], look.readable,
+                                    {n: v.get('ip') for n, v in domain['nodes'].items()}))
+    if storages is not None:
+        items.extend(storage_items(look.on_mounts, look.vers, domain_nodes=sorted(domain.get('nodes') or {}),
+                                   cluster_node_names=[(e.get('node') or e.get('name'))
+                                                       for e in cluster_nodes or []] or None))
+    if look.disks is not None:
+        items.extend(look.disks)
+    la, moves = localalloc_items(domain.get('datastores') or [], look.readable, sorted(domain.get('nodes') or {}),
+                                 previous)
+    items.extend(la)
+    # managed domains trim with PegaProx's own timer, which their fstab lines leave fstrim.timer out of
+    if not look.managed:
+        items.extend(trim_items(look.readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
+    views, kept = {}, {}
+    for key, mod in item_modules():
+        got = _module_look(key, mod, look)
+        if got is None:
+            continue
+        its, unk, view, carry_out = got
+        items.extend(its)
+        look.unknown.extend(unk)
+        views[key], kept[key] = view, carry_out
+    items.extend(pending_items(look))
+    items = _not_explained(look, items)
+    offline = {d.get('storeid'): offline_view(offline_of(d, look.readable)) for d in domain.get('datastores') or []}
+    return {'state': summarize(items, look.unknown), 'items': items, 'unknown': look.unknown, 'lawinmoves': moves,
+            'offline': offline, 'views': views, 'carry': kept}
+
+
+def _module_look(key, mod, look):
+    """(items, unknown, view, carry) of one item module; a module that breaks or answers in
+    another shape makes its part unknown and takes nothing else down with it."""
+    try:
+        got = mod.items(look)
+        its, unk, view, carry = got
+        if not isinstance(its, list) or not isinstance(unk, list) or \
+                not all(isinstance(i, dict) and i.get('severity') in SEVERITIES for i in its):
+            raise ValueError('items and unknown are lists of dicts')
+    except Exception as e:
+        look.unknown.append(_unknown(None, key, f'that part of the check failed ({type(e).__name__})'))
+        return None
+    return its, unk, view, carry
+
+
+def _conf_items(look):
+    """cluster.conf on every node against the others and the generation, and the cluster
+    each node runs in configfs against the domain."""
+    domain, readable, unknown = look.domain, look.readable, look.unknown
+    name = domain['cluster_name']
+    items = []
     hashes = {}
     for n, p in readable.items():
         cc = p['cluster_conf']
@@ -1402,7 +1754,7 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             continue
         if units['state'] == 'ok' and not active:
             items.append(item('o2cb_not_running', 'critical', f'o2cb.service is not active on {n}.', node=n))
-        member_sets[n] = tuple(sorted((k, v['num'], v['ip']) for k, v in c['nodes'].items()))
+        member_sets[n] = _member_set(c)
         thresholds[n] = c['dead_threshold']
         if c['hb_mode'] != 'global':
             items.append(item('heartbeat_mode', 'critical',
@@ -1423,13 +1775,24 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
         items.append(item('threshold_drift', 'warning',
                           'The heartbeat threshold differs: ' + ', '.join(f'{n} {t}' for n, t in sorted(thresholds.items()))
                           + (f' (PegaProx set {configured})' if configured else '') + '.'))
+    return items
 
+
+def _member_set(c):
+    """The o2cb node list a node runs, as a set to compare: (name, number, address) sorted."""
+    return tuple(sorted((k, v['num'], v['ip']) for k, v in c['nodes'].items()))
+
+
+def heartbeat_set_items(look):
+    """The heartbeat of every node: failed and missing regions, regions in quorum, and the
+    nodes it sees heartbeat."""
+    domain, name, items = look.domain, look.domain['cluster_name'], []
     numbers = {v.get('number') for v in domain['nodes'].values() if v.get('number') is not None}
-    for n, p in readable.items():
+    for n, p in look.readable.items():
         hb = p['o2hb']
         if hb['state'] != 'ok' or not hb['available']:
             if p['configfs']['state'] == 'ok' and name in p['configfs']['clusters']:
-                unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
+                look.unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
             continue
         regions = (p['configfs']['clusters'].get(name) or {}).get('regions', {}) if p['configfs']['state'] == 'ok' else {}
         if hb['failed_regions']:
@@ -1449,27 +1812,26 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
                 items.append(item('heartbeat_node_missing', 'warning',
                                   f"{n} does not see o2cb node(s) {', '.join(map(str, gone))} heartbeat.", node=n,
                                   numbers=gone))
+    return items
 
-    items.extend(_datastore_health(domain, readable, unknown))
-    items.extend(_path_health(domain, readable, unknown))
 
-    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
-    on = storages_on_mounts(storages, mps) if storages is not None else {}
-    disks = disk_scan(guests, on) if guests is not None else None
+def kmsg_items(look):
+    """What the kernel logged on each node, with the age of 'Direct IO failed' told against
+    whether a disk on the datastores still runs io_uring."""
+    items = []
     # whether no disk on the datastores runs io_uring now; not known without the guests and storages
-    uring_gone = disks is not None and storages is not None and not any(i['code'] == 'disk_io_uring' for i in disks)
-    now = time.time() if now is None else now
-
-    for n, p in readable.items():
+    uring_gone = look.disks is not None and look.storages is not None and \
+        not any(i['code'] == 'disk_io_uring' for i in look.disks)
+    for n, p in look.readable.items():
         k = p['kmsg']
         if k['state'] != 'ok':
-            unknown.append(_unknown(n, 'kernel messages', k['error']))
+            look.unknown.append(_unknown(n, 'kernel messages', k['error']))
             continue
         c = k['counts']
         if c['direct_io_failed']:
             last = k['last']['direct_io_failed']
             at = kmsg_time(last)
-            if uring_gone and at is not None and now - at >= DIO_QUIET_S:
+            if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
                 items.append(item('kmsg_direct_io_failed', 'warning',
                                   f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s) since its last boot, "
                                   f"none in the last {DIO_QUIET_S // 3600} h, and no guest disk on these datastores "
@@ -1485,11 +1847,15 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             if c[kind]:
                 items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {k["last"][kind][:160]}',
                                   node=n, count=c[kind]))
+    return items
 
-    for n, p in readable.items():
+
+def _unit_items(look):
+    items = []
+    for n, p in look.readable.items():
         u = p['units']
         if u['state'] != 'ok':
-            unknown.append(_unknown(n, 'units', u['error']))
+            look.unknown.append(_unknown(n, 'units', u['error']))
             continue
         if u['units']['ocfs2.service']['enabled'] != 'masked':
             items.append(item('ocfs2_service_not_masked', 'warning',
@@ -1503,66 +1869,175 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             items.append(item('panic_sysctl', 'warning',
                               f"{n} has kernel.panic_on_oops={u['sysctl'].get('panic_on_oops')} and "
                               f"kernel.panic={u['sysctl'].get('panic')}; o2cb fencing needs 1 and a reboot delay.", node=n))
+    return items
 
-    for n, p in readable.items():
+
+def module_items(look):
+    """The OCFS2 modules of the newest installed kernel on each node."""
+    items = []
+    for n, p in look.readable.items():
         m = p['modules']
         if m['state'] != 'ok':
-            unknown.append(_unknown(n, 'kernel modules', m['error']))
+            look.unknown.append(_unknown(n, 'kernel modules', m['error']))
         elif m['newest'] and m['newest_ok'] is False:
             items.append(item('newest_kernel_module_missing', 'warning',
                               f"The newest installed kernel {m['newest']} of {n} has no OCFS2 modules.", node=n))
+    return items
 
-    vers = pve_versions(readable, versions)
-    for n in sorted(readable):
+
+def _version_items(look):
+    look.vers = vers = pve_versions(look.readable, look.versions)
+    for n in sorted(look.readable):
         if vers.get(n) is None:
             # a node left out would make one version look like all of them
-            unknown.append(_unknown(n, 'Proxmox VE version', readable[n]['packages'].get('error')))
+            look.unknown.append(_unknown(n, 'Proxmox VE version', look.readable[n]['packages'].get('error')))
     known = {n: v for n, v in vers.items() if v}
     if len(set(known.values())) > 1:
-        items.append(item('mixed_pve_versions', 'warning',
-                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                          + '): live migration to the older ones is refused and HA can loop.'))
+        return [item('mixed_pve_versions', 'warning',
+                     'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+                     + '): live migration to the older ones is refused and HA can loop.')]
+    return []
 
-    if readable:
-        budget = effective_budget(readable, set(domain.get('hb_wwids') or [])
-                                  | {d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')} or None)
-        gaps = set()
-        for u in budget['unread']:
-            gaps.add(u['text'])
-            unknown.append(_unknown(u['node'], 'path timeouts', u['text']))
-        if budget['known']:
-            items.extend(budget_items(budget, preflight=False, configured=configured))
-        else:
-            # what the nodes do run can keep the threshold from being worked out as well: a map
-            # that queues forever, one without paths, a node without multipathd
-            real = [t for t in budget['problems'] if t not in gaps]
-            if real:
-                items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
-        items.extend(firewall_items(name, readable, {n: v.get('ip') for n, v in domain['nodes'].items()}))
 
-    if storages is not None:
-        items.extend(storage_items(on, vers, domain_nodes=nodes,
-                                   cluster_node_names=[(e.get('node') or e.get('name'))
-                                                       for e in cluster_nodes or []] or None))
-    if disks is not None:
-        items.extend(disks)
-    la, moves = localalloc_items(domain.get('datastores') or [], readable, nodes, previous)
-    items.extend(la)
-    items.extend(trim_items(readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
-    return {'state': summarize(items, unknown), 'items': items, 'unknown': unknown, 'lawinmoves': moves}
+def budget_health_items(look):
+    """The path timeouts the nodes run now against the threshold of the domain."""
+    domain, configured, items = look.domain, look.domain.get('threshold'), []
+    budget = effective_budget(look.readable, set(domain.get('hb_wwids') or [])
+                              | {d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')} or None)
+    gaps = set()
+    for u in budget['unread']:
+        gaps.add(u['text'])
+        look.unknown.append(_unknown(u['node'], 'path timeouts', u['text']))
+    if budget['known']:
+        items.extend(budget_items(budget, preflight=False, configured=configured))
+    else:
+        # what the nodes do run can keep the threshold from being worked out as well: a map
+        # that queues forever, one without paths, a node without multipathd
+        real = [t for t in budget['problems'] if t not in gaps]
+        if real:
+            items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
+    return items
+
+
+# what an unfinished change explains while the nodes stand between its two states
+PENDING_EXPLAINS = frozenset(('cluster_conf_differs', 'cluster_conf_drift', 'configfs_nodes_differ'))
+PENDING_WHAT = {'add': 'Adding {node} to the domain', 'remove': 'Removing {node} from the domain',
+                 'dead': 'Removing the dead node {node}', 'regions': 'The change of the heartbeat regions'}
+
+
+def pending_items(look):
+    """One item for a node or region change the database holds as not finished: info while
+    the job named in it still holds its lease, critical once that job has ended without
+    finishing (the nodes may stand half way). Whether the job runs comes with the domain."""
+    pend = look.domain.get('pending')
+    if not pend:
+        return []
+    kind, job = pend.get('kind'), pend.get('job_id') or '?'
+    what = PENDING_WHAT.get(kind, 'A change of the domain').format(node=pend.get('node') or '?')
+    running = pend.get('job_running')
+    if running:
+        return [item('domain_change_pending', 'info', f'{what} is under way (job {job}).', kind=kind, job_id=job)]
+    again = ' Run the same change again to finish it' + (', or remove the node to take the add back.'
+                                                          if kind == 'add' else '.')
+    if running is None:
+        said = f'{what} was started by job {job}; whether that job still runs cannot be read.{again}'
+    else:
+        said = f'{what} did not finish: job {job} ended and left the nodes between the old and the new state.{again}'
+    return [item('domain_change_pending', 'critical', said, kind=kind, job_id=job)]
+
+
+def _not_explained(look, items):
+    """items without those an unfinished change explains: the nodes hold cluster.conf of the
+    old or the new state, and run the old or the new node list. Anything outside both stays."""
+    pend = look.domain.get('pending')
+    if not pend:
+        return items
+    gens = {g for g in (pend.get('old_generation'), pend.get('new_generation')) if g}
+    sets = {tuple(map(tuple, s)) for s in (pend.get('old_set'), pend.get('new_set')) if s is not None}
+    name = look.domain['cluster_name']
+    hashes_inside, sets_inside = True, True
+    for p in look.readable.values():
+        cc, cf = p['cluster_conf'], p['configfs']
+        if cc['state'] == 'ok' and cc['present'] and cc['sha256'] not in gens:
+            hashes_inside = False
+        c = cf['clusters'].get(name) if cf['state'] == 'ok' else None
+        if c is not None and (not sets or _member_set(c) not in sets):
+            sets_inside = False
+    drop = set()
+    if hashes_inside and gens:
+        drop |= {'cluster_conf_differs', 'cluster_conf_drift'}
+    if sets_inside and sets:
+        drop.add('configfs_nodes_differ')
+    return [i for i in items if not (i['code'] in drop and i['code'] in PENDING_EXPLAINS)]
 
 
 def _mountpoint(ds):
     return ds.get('mountpoint') or f"/mnt/pve/{ds.get('storeid')}"
 
 
-def _datastore_health(domain, readable, unknown):
-    out = []
-    for ds in domain.get('datastores') or []:
+def _when(epoch):
+    return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(epoch)) if isinstance(epoch, int) else 'an unknown time'
+
+
+def _offline_items(sid, off):
+    """The one item of a datastore that is held offline or under fsck."""
+    if off is None or not (off['held'] or off['running']):
+        return []
+    where = {'storage': sid}
+    if off['running']:
+        how = f" ({off['mode']})" if off['mode'] else ''
+        return [item('fsck_running', 'info', f"fsck{how} runs on {', '.join(off['running'])} for {sid}; the "
+                                             f"datastore stays offline until it ends.", nodes=off['running'], **where)]
+    if off['differs']:
+        said = (f"{', '.join(off['on'])} hold it, {', '.join(off['without'])} do not" if off['without']
+                else f"{', '.join(off['on'])} hold it with different holds")
+        return [item('datastore_offline', 'warning', f'The nodes do not agree that {sid} is offline: {said}.',
+                     **where)]
+    since, node = _when(off['since']), off['node'] or 'the fsck node'
+    res = off['result'] or {}
+    if res.get('STATE') == 'refused':
+        return [item('datastore_offline', 'warning',
+                     f"{sid} is offline for {off['reason']} since {since}, and fsck refused to run on {node}: "
+                     f"{str(res.get('REASON') or 'see its log')[:160]}", **where)]
+    if res.get('STATE') == 'stopped':
+        if off['mode'] == 'check':
+            return [item('datastore_offline', 'warning',
+                         f"The check of {sid} on {node} was stopped before it ended (exit {off['rc']}): run it "
+                         f"again.", rc=off['rc'], **where)]
+        return [item('fsck_errors_left', 'critical',
+                     f"The repair of {sid} on {node} was stopped before it ended (exit {off['rc']}), a shutdown "
+                     f"or a stop of its unit: the filesystem may be half repaired. The datastore stays offline; "
+                     f"run the repair again.", rc=off['rc'], **where)]
+    if off['clean'] is False:
+        return [item('fsck_errors_left', 'critical',
+                     f"fsck {off['mode'] or ''} of {sid} on {node} ended with exit {off['rc']}: errors are left. The "
+                     f"datastore stays offline; " + ('run a repair.' if off['mode'] == 'check' else
+                                                     f"its log is {off['log']} on {node}; open a support bundle."),
+                     rc=off['rc'], **where)]
+    if off['clean'] and not off['remount']:
+        return [item('datastore_offline', 'warning',
+                     f'{sid} is offline on purpose since {since} and fsck ended clean; mount it again when done.',
+                     **where)]
+    if off['clean']:
+        return [item('datastore_offline', 'info', f'{sid} is offline since {since}; fsck ended clean and PegaProx '
+                                                  f'mounts it again.', **where)]
+    return [item('datastore_offline', 'warning',
+                 f"{sid} is held offline for {off['reason']} since {since}, and fsck did not end: check "
+                 f"{off['log']} on {node}.", **where)]
+
+
+def _datastore_health(look):
+    """Each datastore on each node: mounted, the filesystem it should be, writable, answering,
+    its fill level and a recovery under way; and a datastore held offline on purpose, whose
+    missing mounts are no fault."""
+    out, readable, unknown = [], look.readable, look.unknown
+    for ds in look.domain.get('datastores') or []:
         mp = _mountpoint(ds)
         sid = ds.get('storeid')
         uuid = str(ds.get('uuid') or '').replace('-', '').upper()
         limit = ds.get('fill_limit_pct') or FILL_LIMIT_DEFAULT
+        off = offline_of(ds, readable)
+        held = set(off['on']) if off and off['held'] else set()
         filled = False
         for n, p in sorted(readable.items()):
             mt = p['mounts']
@@ -1571,6 +2046,8 @@ def _datastore_health(domain, readable, unknown):
                 continue
             m = next((x for x in mt['mounts'] if x['target'] == mp), None)
             if m is None:
+                if n in held:
+                    continue
                 if mt['more']:
                     unknown.append(_unknown(n, f'mount of {sid}', 'too many mounts to list'))
                 else:
@@ -1624,16 +2101,20 @@ def _datastore_health(domain, readable, unknown):
                 out.append(item('recovery_running', 'warning',
                                 f"{sid} on {n} is recovering node(s) {', '.join(map(str, vol['recovery_nodes']))}.",
                                 node=n, storage=sid))
+        out.extend(_offline_items(sid, off))
     return out
 
 
-def _path_health(domain, readable, unknown):
+def _path_health(look):
     out = []
-    wwids = list(domain.get('hb_wwids') or []) + [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]
-    for n, p in sorted(readable.items()):
+    domain = look.domain
+    # a datastore that carries a region is in both lists, and its paths count once
+    wwids = list(dict.fromkeys(list(domain.get('hb_wwids') or [])
+                               + [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
+    for n, p in sorted(look.readable.items()):
         mp = p['multipath']
         if mp['state'] != 'ok':
-            unknown.append(_unknown(n, 'multipath', mp['error']))
+            look.unknown.append(_unknown(n, 'multipath', mp['error']))
             continue
         devs = {d['wwid']: d for d in mp['devices']}
         for w in wwids:

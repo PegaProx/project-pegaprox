@@ -27,12 +27,14 @@ after "log "):
               (wipefs -n, blkid -p) and once more the map and its size; any hit refuses.
               mkfs.ocfs2 never gets --force and always reads /dev/null, so its own
               question about an OCFS2 it finds aborts
-  superblock  what is on one LUN (mounted.ocfs2 -d and -f, debugfs.ocfs2): for an import
-              and to check a fresh mkfs from every node
+  superblock  what is on one LUN (mounted.ocfs2 -d and -f, debugfs.ocfs2) and the features
+              it was formatted with: for an import and to check a fresh mkfs from every node
   region      o2cb add-heartbeat for each heartbeat LUN, o2cb heartbeat-mode global
   units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside;
               the panic settings and the unit states of o2cb and ocfs2.service noted
-              before the first domain and set back by a teardown
+              before the first domain and set back by a teardown; the marker that holds a
+              node out of its domain for maintenance, and lifting the HA maintenance the
+              gate asked for. The SAN unit is never stopped under a running o2cb
   mount       one datastore's unit started or stopped; never umount -l or -f, never a kill:
               a busy mount aborts with the processes that use it. Only the filesystem on
               the map of the LUN the datastore's conf names counts as the datastore; another
@@ -40,7 +42,10 @@ after "log "):
   probe       O_DIRECT write and read on a datastore, and the io_uring growth test, which
               reports and never fails the step
   verify      the sha256 of cluster.conf and /etc/default/o2cb, the cluster in configfs as
-              canonical text (ocfs2_files.configfs_text), the heartbeat in debugfs
+              canonical text (ocfs2_files.configfs_text), the heartbeat in debugfs with each
+              region's number, pin and age, the device and process of each region in
+              configfs, the regions cluster.conf names in its order, the stamp of the node
+              scripts, the OCFS2 mounts and the o2net peers
   apt         apt-get -s, install (which simulates again and refuses removals and upgrades
               of other packages), apt-mark hold and unhold, apt-cache depends
 
@@ -72,10 +77,11 @@ Call = collections.namedtuple('Call', 'step data timeout limit values')
 STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
-         'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service')
+         'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
+         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop',
-                 'o2cb-dropin-restore', 'o2cb-dropin-discard')
+                 'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
 # o2cb-stop waits for a reload, the stop and, when o2cb stays up, a second reload
 O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
@@ -83,6 +89,13 @@ O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
 UNITS_RESTORE_BUDGET = 60 + 60 + 20
 # where units-keep notes o2cb.service and ocfs2.service as they were before the first domain
 UNITS_KEPT = '/var/lib/pegaprox/ocfs2-units-before'
+# leave-hold writes it and the node scripts start and mount nothing while it is there; in
+# /run, so a reboot clears it
+MAINT_MARKER = '/run/pegaprox/ocfs2-maint'
+# the gate's note that it asked HA for maintenance; ha-maint-release lifts that maintenance
+HA_MARKER = '/var/lib/pegaprox/ocfs2-ha-maint'
+# ha-manager gets 30 s, the marker and the answer the rest
+HA_RELEASE_BUDGET = 50
 APT_ACTIONS = ('simulate', 'install', 'hold', 'unhold', 'depends')
 
 
@@ -437,6 +450,22 @@ if [ "$RC" = 0 ] && [ -n "$bs" ] && [ -n "$sl" ]; then
 else
   printf 'unknown geometry\n'
 fi
+# what preallocation and fast clones need: the names after the numbers of the incompat and
+# ro-compat feature lines (unwritten, refcount)
+ft=
+if [ "$RC" = 0 ]; then
+  for k in 'Feature Incompat' 'Feature RO compat'; do
+    v=$(printf '%s' "$OUT" | sed -n "s/^[[:space:]]*$k: [0-9]\{1,12\}[[:space:]]*\(.*\)\$/\1/p" | head -n 1)
+    ft="$ft $v"
+  done
+  ft=$(printf '%s' "$ft" | tr -s ' \t' '  ')
+  ft=${ft# }; ft=${ft% }
+fi
+if [[ $ft =~ ^[a-z0-9-]{1,40}( [a-z0-9-]{1,40}){0,63}$ ]] && [ "${#ft}" -le 512 ]; then
+  printf 'features %s\n' "$ft"
+else
+  printf 'unknown features\n'
+fi
 _bounded 30 debugfs.ocfs2 -R 'stat //global_bitmap' "$DEV"
 cl=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Bitmap Total: \([0-9]\{1,12\}\)[[:space:]].*/\1/p' | head -n 1)
 if [ "$RC" = 0 ] && [ -n "$cl" ]; then printf 'clusters %s\n' "$cl"; else printf 'unknown clusters\n'; fi
@@ -492,7 +521,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|(enable|enable-now|disable|start|stop|restart|mask|unmask):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -500,6 +529,7 @@ _unit() {
   local id
   case $1 in
     o2cb.service|ocfs2.service|pegaprox-ocfs2-san.service|pegaprox-ocfs2-gate.service|pegaprox-ocfs2-retry.timer|pegaprox-ocfs2-retry.service) return 0 ;;
+    pegaprox-ocfs2-hbwatch.service|pegaprox-ocfs2-trim.timer|pegaprox-ocfs2-trim.service) return 0 ;;
     pegaprox-ocfs2@*.service)
       id=${1#pegaprox-ocfs2@}; id=${id%.service}
       [[ $id =~ $RX_STOREID ]] || return 1
@@ -515,6 +545,10 @@ HELD=$ROOT/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf
 KEPT=$ROOT/var/lib/pegaprox/ocfs2-sysctl-before
 # the same for o2cb.service's unit file state and whether ocfs2.service was masked
 UNITS_KEPT=$ROOT/var/lib/pegaprox/ocfs2-units-before
+# while it is there the node left its domain: retry, gate and the mount units hold back
+MAINT=$ROOT/run/pegaprox/ocfs2-maint
+# the gate notes here that it asked HA for maintenance of this node
+HA_MARK=$ROOT/var/lib/pegaprox/ocfs2-ha-maint
 _doc
 _need ACTIONS
 IFS=, read -r -a acts <<< "${DOC[ACTIONS]}"
@@ -726,8 +760,41 @@ _act() {
     o2cb-dropin-discard)
       rm -f -- "$HELD"
       _ok discarded ;;
+    leave-hold)
+      local at tmp
+      [ ! -L "$MAINT" ] || { WHY="${MAINT#"$ROOT"} is a symbolic link"; return 1; }
+      mkdir -p -- "${MAINT%/*}" || { WHY="${MAINT%/*} could not be made"; return 1; }
+      tmp=$(mktemp "${MAINT%/*}/.ocfs2-maint-XXXXXX") || { WHY="no temporary file next to ${MAINT#"$ROOT"}"; return 1; }
+      at=$(date +%s)
+      if ! [[ $at =~ ^[0-9]{1,12}$ ]] || ! printf '%s\n' "$at" > "$tmp" || ! mv -f -T -- "$tmp" "$MAINT"; then
+        rm -f -- "$tmp"
+        WHY="${MAINT#"$ROOT"} could not be written"
+        return 1
+      fi
+      _ok "$at" ;;
+    leave-release)
+      rm -f -- "$MAINT" || { WHY="${MAINT#"$ROOT"} could not be removed"; return 1; }
+      _ok released ;;
+    ha-maint-release)
+      local node
+      if [ ! -e "$HA_MARK" ] && [ ! -L "$HA_MARK" ]; then _ok "no marker"; return 0; fi
+      node=$(hostname -s 2>/dev/null || true)
+      [[ $node =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || { WHY="the short host name of this node is not one Proxmox VE takes"; return 1; }
+      _bounded 30 ha-manager crm-command node-maintenance disable "$node"
+      if [ "$RC" != 0 ]; then
+        printf '%s' "$OUT" | _log
+        WHY="ha-manager node-maintenance disable ended with exit $RC; the marker stays"
+        return 1
+      fi
+      rm -f -- "$HA_MARK" || { WHY="HA maintenance is lifted, but ${HA_MARK#"$ROOT"} could not be removed"; return 1; }
+      _ok lifted ;;
     *:*)
       v=${A%%:*}; u=${A#*:}
+      if [ "$u" = pegaprox-ocfs2-san.service ] && { [ "$v" = stop ] || [ "$v" = restart ]; }; then
+        # o2cb requires the SAN unit: a stop of it takes the heartbeat and every mount down too
+        s=$(_state is-active o2cb.service)
+        _stopped "$s" || { WHY="o2cb is $(_safe "${s:-unknown}"): a $v of the SAN unit would take o2cb down with it"; return 1; }
+      fi
       case $v in
         enable) _bounded 60 _sc enable -- "$u" ;;
         enable-now) _bounded 300 _sc enable --now -- "$u" ;;
@@ -1009,9 +1076,68 @@ if [ -d "$D" ]; then
     v=${v# }; v=${v% }
     [[ -z $v || $v =~ $RX_NUMS ]] || _fail "debugfs livenodes of $u holds something else than numbers"
     printf 'hbregion %s %s\n' "$u" "$v"
+    i=()
+    for a in num pinned elapsed_time_in_ms; do
+      v=-
+      if _read1 "${r}$a" && [[ $R =~ ^[0-9]{1,12}$ ]]; then v=$R; fi
+      i+=("$v")
+    done
+    printf 'hbinfo %s %s %s %s\n' "$u" "${i[@]}"
   done
 else
   printf 'hb unknown\n'
+fi
+# each region o2cb runs: the device and the process that write it, '-' where configfs has none yet
+C=$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat
+if [ -d "$C" ]; then
+  for r in "$C"/*/; do
+    [ -d "$r" ] || continue
+    u=${r%/}; u=${u##*/}
+    [[ $u =~ ^[0-9A-F]{32}$ ]] || continue
+    d=-; p=-
+    if _read1 "${r}dev" && [[ $R =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then d=$R; fi
+    if _read1 "${r}pid" && [[ $R =~ ^[0-9]{1,10}$ ]]; then p=$R; fi
+    printf 'cfg %s %s %s\n' "$u" "$d" "$p"
+  done
+fi
+# the regions the next o2cb start brings up, in the order cluster.conf names them
+CONF=$ROOT/etc/ocfs2/cluster.conf
+if [[ -f $CONF && ! -L $CONF ]]; then
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*region[[:space:]]*= ]] || continue
+    [[ $line =~ ^[[:space:]]*region[[:space:]]*=[[:space:]]*([0-9A-F]{32})[[:space:]]*$ ]] || _fail "cluster.conf names a region that is no UUID"
+    n=$((n + 1))
+    [ "$n" -le 32 ] || _fail "cluster.conf names more regions than o2cb takes"
+    printf 'confregion %s\n' "${BASH_REMATCH[1]}"
+  done < "$CONF"
+fi
+B=$ROOT/etc/pegaprox/ocfs2/bundle.conf
+bv=; bs=
+if [[ -f $B && ! -L $B ]]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in VERSION=*) bv=${line#VERSION=} ;; SHA256=*) bs=${line#SHA256=} ;; esac
+  done < <(head -n 64 -- "$B")
+fi
+if [[ $bv =~ ^[0-9]{1,6}$ && $bs =~ ^[0-9a-f]{64}$ ]]; then printf 'bundle %s %s\n' "$bv" "$bs"; else printf 'bundle -\n'; fi
+if [ -r "$ROOT/proc/self/mountinfo" ]; then
+  m=0
+  while IFS= read -r line; do
+    rest=${line#* - }
+    if [ "$rest" != "$line" ] && [ "${rest%% *}" = ocfs2 ]; then m=$((m + 1)); fi
+  done < "$ROOT/proc/self/mountinfo"
+  printf 'mounts %s\n' "$m"
+else
+  printf 'mounts unknown\n'
+fi
+NC=$ROOT/sys/kernel/debug/o2net/connected_nodes
+if [ -r "$NC" ]; then
+  v=$(head -c 4096 "$NC" | tr -s '\n\t ' '   ')
+  v=${v# }; v=${v% }
+  [[ -z $v || $v =~ $RX_NUMS ]] || _fail "debugfs connected_nodes holds something else than numbers"
+  printf 'net %s\n' "$v"
+else
+  printf 'net unknown\n'
 fi
 _end ok 0
 '''
@@ -1222,8 +1348,8 @@ def mkfs_heartbeat(wwid, cluster, index, size_bytes):
     """Format heartbeat LUN number `index` (1-32) of the domain `cluster`, labelled
     <cluster>-hb<index>, if the node still sees it empty and `size_bytes` large."""
     wwid, cluster = _checked(F.check_wwid, wwid), _checked(F.check_name, cluster)
-    if type(index) is not int or not 1 <= index <= S.HB_LUNS_MAX:
-        _err(f'a heartbeat LUN is number 1 to {S.HB_LUNS_MAX}')
+    if type(index) is not int or not 1 <= index <= S.REGIONS_MAX:
+        _err(f'a heartbeat LUN is number 1 to {S.REGIONS_MAX}')
     size = _checked(F.check_size, size_bytes)
     label = f'{cluster}-hb{index}'
     return _call('mkfs', [('KIND', 'heartbeat'), ('WWID', wwid), ('CLUSTER', cluster), ('LABEL', label),
@@ -1254,8 +1380,8 @@ def regions(cluster, wwids):
     this order, then o2cb heartbeat-mode global."""
     cluster = _checked(F.check_name, cluster)
     ws = [_checked(F.check_wwid, w) for w in wwids or ()]
-    if not 1 <= len(ws) <= S.HB_LUNS_MAX or len(set(ws)) != len(ws):
-        _err(f'1 to {S.HB_LUNS_MAX} heartbeat LUNs, each once')
+    if not 1 <= len(ws) <= S.REGIONS_MAX or len(set(ws)) != len(ws):
+        _err(f'1 to {S.REGIONS_MAX} heartbeat LUNs, each once')
     # per LUN the superblock read (20 s) and add-heartbeat (60 s), then heartbeat-mode (60 s)
     return _call('region', [('CLUSTER', cluster), ('WWIDS', ','.join(ws))], 90 + 80 * len(ws),
                  {'cluster': cluster, 'wwids': ws})
@@ -1285,6 +1411,8 @@ def _action(a):
 def _budget(a):
     if a == 'o2cb-stop':
         return O2CB_STOP_BUDGET
+    if a == 'ha-maint-release':
+        return HA_RELEASE_BUDGET
     if a == 'units-restore':
         return UNITS_RESTORE_BUDGET
     return 310 if a.split(':')[0] in SLOW_ACTIONS else 70
@@ -1300,9 +1428,12 @@ def units(actions):
     and unmasks it elsewhere, then drops the note; it never starts or stops a unit, and with
     nothing noted it only unmasks ocfs2.service and answers "nothing kept"), 'o2cb-stop'
     (refused while any OCFS2 is mounted; takes the drop-in aside, reloads, stops, puts it
-    back if o2cb does not stop), 'o2cb-dropin-restore', 'o2cb-dropin-discard', or
-    '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
-    pegaprox-ocfs2@<storeid>.service."""
+    back if o2cb does not stop), 'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold'
+    (writes MAINT_MARKER with the time: the node left its domain), 'leave-release' (removes
+    it), 'ha-maint-release' (lifts the HA maintenance the gate asked for, when HA_MARKER says
+    it did), or '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
+    pegaprox-ocfs2@<storeid>.service. A stop or restart of the SAN unit is refused on the node
+    while o2cb runs."""
     acts = [_action(a) for a in actions or ()]
     if not 1 <= len(acts) <= 32:
         _err('1 to 32 unit actions')
@@ -1374,8 +1505,9 @@ _LINES = {
         'sb': re.compile(rf'^sb {_SB}$'),
         'mountedon': re.compile(rf'^mountedon (-|{_SAFE}{{1,300}})$'),
         'geometry': re.compile(r'^geometry ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,3})$'),
+        'features': re.compile(r'^features ([a-z0-9-]{1,40}(?: [a-z0-9-]{1,40}){0,63})$'),
         'clusters': re.compile(r'^clusters ([0-9]{1,12})$'),
-        'unknown': re.compile(r'^unknown (mountedon|geometry|clusters)$'),
+        'unknown': re.compile(r'^unknown (mountedon|geometry|features|clusters)$'),
     },
     'region': {
         'region': re.compile(rf'^region ({_W}) ({_U}) (added|present)$'),
@@ -1403,6 +1535,12 @@ _LINES = {
         'o2cb': re.compile(r'^o2cb ([a-z-]{1,20})$'),
         'hb': re.compile(r'^hb (?:(livenodes|live_regions|quorum_regions|failed_regions) ?([0-9 ]{0,1100})|unknown)$'),
         'hbregion': re.compile(rf'^hbregion ({_U}) ?([0-9 ]{{0,1100}})$'),
+        'hbinfo': re.compile(rf'^hbinfo ({_U}) ([0-9]{{1,12}}|-) ([0-9]{{1,12}}|-) ([0-9]{{1,12}}|-)$'),
+        'cfg': re.compile(rf'^cfg ({_U}) ([A-Za-z0-9._-]{{1,32}}|-) ([0-9]{{1,10}}|-)$'),
+        'confregion': re.compile(rf'^confregion ({_U})$'),
+        'bundle': re.compile(rf'^bundle (?:([0-9]{{1,6}}) ({_SHA})|-)$'),
+        'mounts': re.compile(r'^mounts ([0-9]{1,6}|unknown)$'),
+        'net': re.compile(r'^net (?:(unknown)|([0-9 ]{0,1100}))$'),
     },
     'apt': {
         'inst': re.compile(r'^inst (\S{1,81}) (\S{1,64})$'),
@@ -1538,7 +1676,7 @@ def _p_mkfs(call, res, got):
 
 def _p_superblock(call, res, got):
     res.update(present=None, device=None, size_bytes=None, fs=None, mounted_on=None, block_size=None,
-               cluster_size=None, slots=None, clusters=None, fs_size_bytes=None)
+               cluster_size=None, slots=None, clusters=None, fs_size_bytes=None, features=None)
     seen = [v for v, _m in got]
     for v, m in got:
         if v == 'nodev':
@@ -1555,6 +1693,10 @@ def _p_superblock(call, res, got):
             res['block_size'], res['cluster_size'], res['slots'] = (int(m.group(i)) for i in (1, 2, 3))
         elif v == 'clusters':
             res['clusters'] = int(m.group(1))
+        elif v == 'features':
+            if len(m.group(1)) > 512:
+                raise _Odd('the feature list is longer than a superblock holds')
+            res['features'] = m.group(1)
     if res['clusters'] is not None and res['cluster_size']:
         res['fs_size_bytes'] = res['clusters'] * res['cluster_size']
     if res['fs'] is False:
@@ -1565,7 +1707,7 @@ def _p_superblock(call, res, got):
     else:
         # each fact once, in the order the script tells them; "unknown <fact>" stands for its own
         facts = [m.group(1) if v == 'unknown' else v for v, m in got]
-        res['_complete'] = facts == ['dev', 'sb', 'mountedon', 'geometry', 'clusters']
+        res['_complete'] = facts == ['dev', 'sb', 'mountedon', 'geometry', 'features', 'clusters']
     res['_why'] = 'the answer lacks a part of what is on the LUN'
 
 
@@ -1629,15 +1771,19 @@ def _p_probe(call, res, got):
     res['_complete'] = res['status'] == 'ok'
 
 
+def _opt(text):
+    return None if text in (None, '-') else int(text)
+
+
 def _p_verify(call, res, got):
     res.update(cluster_conf=None, o2cb_defaults=None, configfs=None, online=None, o2cb=None, heartbeat=None,
-               hbregions={})
+               hbregions={}, hbinfo={}, cfg={}, hbdevs={}, confregions=[], bundle=None, mounts=None, connected=None)
     files = {}
     hb = {}
     told = collections.Counter()
     for v, m in got:
         # every fact once: a second one would overwrite the first unseen
-        key = (v, m.group(1)) if v in ('file', 'hb', 'hbregion') else (v,)
+        key = (v, m.group(1)) if v in ('file', 'hb', 'hbregion', 'hbinfo', 'cfg', 'confregion') else (v,)
         told[key] += 1
         if told[key] > 1:
             raise _Odd(f'{" ".join(k for k in key if k)} is there twice')
@@ -1652,18 +1798,38 @@ def _p_verify(call, res, got):
             hb[m.group(1)] = _ints(m.group(2))
         elif v == 'hbregion':
             res['hbregions'][m.group(1)] = _ints(m.group(2))
+        elif v == 'hbinfo':
+            res['hbinfo'][m.group(1)] = {'num': _opt(m.group(2)), 'pinned': _opt(m.group(3)),
+                                         'elapsed_ms': _opt(m.group(4))}
+        elif v == 'cfg':
+            dev = None if m.group(2) == '-' else m.group(2)
+            res['cfg'][m.group(1)] = {'dev': dev, 'pid': _opt(m.group(3))}
+            res['hbdevs'][m.group(1)] = dev
+        elif v == 'confregion':
+            if len(res['confregions']) >= S.REGIONS_MAX:
+                raise _Odd('cluster.conf names more regions than o2cb takes')
+            res['confregions'].append(m.group(1))
+        elif v == 'bundle':
+            res['bundle'] = {'version': int(m.group(1)), 'sha256': m.group(2)} if m.group(1) else None
+        elif v == 'mounts':
+            res['mounts'] = None if m.group(1) == 'unknown' else int(m.group(1))
+        elif v == 'net':
+            res['connected'] = None if m.group(1) else _ints(m.group(2))
     for key, name in (('cluster_conf', 'cluster.conf'), ('o2cb_defaults', 'o2cb')):
         val = files.get(name)
         res[key] = val if val and len(val) == 64 else None
     # the heartbeat is either "hb unknown" alone or all four of its facts
     unknown = told[('hb', None)] == 1
-    if unknown and (hb or res['hbregions']):
+    if unknown and (hb or res['hbregions'] or res['hbinfo']):
         raise _Odd('the heartbeat is unknown and told at once')
+    if set(res['hbinfo']) - set(res['hbregions']):
+        raise _Odd('a region of the heartbeat is told only in part')
     if hb and set(hb) != {'livenodes', 'live_regions', 'quorum_regions', 'failed_regions'}:
         raise _Odd('the heartbeat is only partly there')
     res['heartbeat'] = hb if hb else None
     res['_complete'] = set(files) == {'cluster.conf', 'o2cb'} and res['online'] is not None \
-        and res['o2cb'] is not None and (unknown or bool(hb))
+        and res['o2cb'] is not None and (unknown or bool(hb)) \
+        and all(told[(k,)] == 1 for k in ('bundle', 'mounts', 'net'))
     res['_why'] = 'the answer lacks a part of the domain state'
 
 

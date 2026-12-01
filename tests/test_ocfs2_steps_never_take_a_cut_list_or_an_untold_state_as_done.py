@@ -153,7 +153,7 @@ def test_the_region_step_waits_longer_than_its_commands_may_take():
     sb, = _waits(text.split('_sb() {', 1)[1].split('\n}\n', 1)[0])
     add, = _waits(text.split('o2cb add-heartbeat', 1)[0].rsplit('\n', 1)[1] + ' ')
     mode, = _waits(text.split('o2cb heartbeat-mode', 1)[0].rsplit('\n', 1)[1] + ' ')
-    for n in range(1, S.HB_LUNS_MAX + 1):
+    for n in range(1, S.REGIONS_MAX + 1):
         wwids = [f'36001405000000000000000000000{i:04d}' for i in range(n)]
         assert T.regions(CLUSTER, wwids).timeout > n * (sb + add) + mode, n
 

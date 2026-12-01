@@ -128,7 +128,8 @@ def test_the_domain_options_job_writes_domain_conf_under_a_lease_that_outlasts_i
     run.start()
     FL.run_domain_options(run, d, False)
     assert run.row()['state'] == 'done'
-    assert len(seen) == 3 and all(left >= t for _n, t, left in seen), seen
+    # the verify of every node first, then domain.conf
+    assert len(seen) == 6 and all(left >= t for _n, t, left in seen), seen
 
 
 # --- a sweep while a command runs ----------------------------------------------------------

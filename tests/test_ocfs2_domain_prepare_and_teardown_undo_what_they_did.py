@@ -56,7 +56,10 @@ def test_a_prepared_domain_is_on_every_node_and_in_the_database_last(env):
     name = d['name']
     assert re.fullmatch(r'pp[a-z0-9]{10}', name) and d['display_name'] == 'san one'
     assert d['threshold'] == 31 and [n['number'] for n in d['nodes']] == [1, 2, 3]
-    assert [lun['wwid'] for lun in d['hb_luns']] == N.HB and all(lun['region'] for lun in d['hb_luns'])
+    assert [(r['wwid'], r['role'], r['position']) for r in d['regions']] == \
+        [(w, 'heartbeat', i) for i, w in enumerate(N.HB, 1)] and all(r['uuid'] for r in d['regions'])
+    assert [(r['array_key'], r['array_source']) for r in d['regions']] == \
+        [('array-a', 'admin'), ('array-b', 'admin'), ('array-c', 'admin')]
     assert d['targets'] == [f'{N.TARGET}@{N.PORTALS[0]}:3260', f'{N.TARGET}@{N.PORTALS[1]}:3260']
     assert d['held'] == ['ocfs2-tools'] and d['ha_maintenance'] is True and d['aio_autofix'] is True
     shipped = set(F.bundle_files())

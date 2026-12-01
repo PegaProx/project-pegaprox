@@ -197,6 +197,19 @@ def test_o2hb_a_file_that_could_not_be_read_is_none_not_empty():
     assert r['state'] == 'ok' and r['available'] is False and r['failed_regions'] is None
 
 
+def test_o2hb_tells_the_o2net_peers_a_node_is_connected_to():
+    assert P.parse_o2hb(sec(body('o2hb')))['connected'] == [2, 3]
+    assert P.parse_o2hb(sec(body('o2hb', i=2)))['connected'] == [1, 3]
+    assert P.parse_o2hb(sec(body('o2hb', connected='3')))['connected'] == [3]
+    assert P.parse_o2hb(sec(body('o2hb', connected='')))['connected'] == []
+    # not readable, or a kernel without the file: unknown, not "connected to nobody"
+    assert P.parse_o2hb(sec(body('o2hb', connected='?')))['connected'] is None
+    r = P.parse_o2hb(sec([ln for ln in body('o2hb') if not ln.startswith('connected')]))
+    assert r['state'] == 'ok' and r['connected'] is None
+    assert P.parse_o2hb(sec(body('o2hb') + ['connected = 2']))['state'] == 'unknown'
+    assert P.parse_o2hb(sec(body('o2hb', connected='2 300')))['state'] == 'unknown'
+
+
 def test_o2hb_with_a_number_out_of_range_is_unknown():
     assert P.parse_o2hb(sec(body('o2hb', failed='99')))['state'] == 'unknown'
     assert P.parse_o2hb(sec(body('o2hb', livenodes='1 two')))['state'] == 'unknown'
@@ -301,6 +314,19 @@ def test_fs_state_local_alloc_and_recovery():
     assert P.parse_fs_state(sec(['debugfs 1', 'ocfs2 1', '= Device => Id: 252,10']))['state'] == 'unknown'
 
 
+def test_fs_state_features_tell_refcount_and_unwritten():
+    v = P.parse_fs_state(sec(body('fs_state')))['volumes'][DATA_UUID]
+    assert v['features'] == {'compat': 0x3, 'incompat': 0xF750, 'ro_compat': 0x1, 'refcount': True, 'unwritten': True}
+    v = P.parse_fs_state(sec(body('fs_state', incompat='0xE750', rocompat='0x0')))['volumes'][DATA_UUID]
+    assert v['features']['refcount'] is False and v['features']['unwritten'] is False
+    # no hex number, no answer: unknown, never "the feature is off"
+    for inc in ('F750', '0x', '0x1F7500000', '0xF75G'):
+        f = P.parse_fs_state(sec(body('fs_state', incompat=inc)))['volumes'][DATA_UUID]['features']
+        assert f['incompat'] is None and f['refcount'] is None and f['unwritten'] is True
+    lines = [ln for ln in body('fs_state') if not ln.startswith('= Features')]
+    assert P.parse_fs_state(sec(lines))['volumes'][DATA_UUID]['features'] is None
+
+
 # --- iSCSI, FC, multipath ------------------------------------------------------------------
 
 def test_iscsi_sessions_per_target_portal_and_iface():
@@ -324,12 +350,25 @@ def test_iscsi_sysfs_sessions_devices_and_iface_records():
 
 
 def test_fc_remote_ports():
-    r = P.parse_fc(sec(['fc 1', 'rport rport-0:0-1 Online 5 30', 'dev rport-0:0-1 sdb', 'rport rport-0:0-2 Not?Present off 2147483647']))
+    r = P.parse_fc(sec(['fc 1', 'rport rport-0:0-1 Online 5 30 0x500a0981891b8dc5 0x500a0980891b8dc5',
+                        'dev rport-0:0-1 sdb', 'rport rport-0:0-2 Not?Present off 2147483647 - -']))
     assert r['rports']['rport-0:0-1'] == {'port_state': 'Online', 'fast_io_fail_tmo': 5, 'dev_loss_tmo': 30,
+                                          'port_name': '0x500a0981891b8dc5', 'node_name': '0x500a0980891b8dc5',
                                           'devices': ['sdb']}
     assert r['rports']['rport-0:0-2']['fast_io_fail_tmo'] is None and r['rports']['rport-0:0-2']['port_state'] == 'Not Present'
+    assert r['rports']['rport-0:0-2']['node_name'] is None
     assert P.parse_fc(sec(['fc 0']))['rports'] == {}
-    assert P.parse_fc(sec(['fc 1', 'rport rport-x Online 5 30']))['state'] == 'unknown'
+    assert P.parse_fc(sec(['fc 1', 'rport rport-x Online 5 30 - -']))['state'] == 'unknown'
+    # the names of the line before them: a line without them is no line of this probe
+    assert P.parse_fc(sec(['fc 1', 'rport rport-0:0-1 Online 5 30']))['state'] == 'unknown'
+
+
+@pytest.mark.parametrize('name', ['0x500A0981891B8DC5', '500a0981891b8dc5', '0x500a0981891b8dc', '0x500a0981891b8dc5;',
+                                  'naa.500a0981891b8dc5'])
+def test_an_fc_name_that_is_not_one_is_left_out(name):
+    r = P.parse_fc(sec(['fc 1', f'rport rport-0:0-1 Online 5 30 {name} {name}']))
+    assert r['state'] == 'ok' and r['rports']['rport-0:0-1']['port_name'] is None
+    assert r['rports']['rport-0:0-1']['node_name'] is None
 
 
 def test_multipath_through_the_same_reading_as_the_status():
@@ -376,6 +415,29 @@ def test_blockdev_maps_paths_and_identity():
     assert f"252:{dm_of(1, DATA).split('-')[1]}" in r['mounted'] and r['swaps'] == ['/dev/dm-1']
 
 
+def test_blockdev_alua_state_of_each_path():
+    r = P.parse_blockdev(sec(body('blockdev', alua={'sdm': ('alua', 'active/non-optimized', '1'),
+                                                     'sdd': ('-', '-', '-')})))
+    sl = {s['name']: s for m in r['maps'].values() for s in m['slaves']}
+    assert (sl['sdc']['dev_t'], sl['sdc']['dh_state'], sl['sdc']['access_state'], sl['sdc']['preferred']) == \
+        ('8:32', 'alua', 'active/optimized', 0)
+    assert sl['sdm']['access_state'] == 'active/non-optimized' and sl['sdm']['preferred'] == 1
+    assert (sl['sdd']['dh_state'], sl['sdd']['access_state'], sl['sdd']['preferred']) == (None, None, None)
+
+
+@pytest.mark.parametrize('line', [
+    'alua {dm} sdc 8:32 alua active/optimized',                 # a field missing
+    'alua {dm} sdc 8:32 alua active/optimized 0 extra',
+    'alua {dm} sdz 8:250 alua active/optimized 0',              # no such path of the map
+    'alua {dm} sdc 8:32 alua Active/Optimized 0',
+    'alua {dm} sdc eight alua active/optimized 0',
+    'alua {dm} sdc 8:32 alua active/optimized 2',
+])
+def test_an_alua_line_that_is_not_the_scripts_makes_blockdev_unknown(line):
+    r = P.parse_blockdev(sec(body('blockdev')[:-1] + [line.format(dm=dm_of(1, DATA)), 'done']))
+    assert r['state'] == 'unknown' and r['maps'] == {}
+
+
 @pytest.mark.parametrize('mutate', [
     lambda ls: [ln for ln in ls if ln != 'done'],
     lambda ls: ls[:1] + ['slave dm-999 sdz running unmap'] + ls[1:],
@@ -408,6 +470,48 @@ def test_kernel_messages_counted_by_kind():
     assert P.parse_kmsg(sec(body('kmsg')[:-1]))['state'] == 'unknown'
     assert P.parse_kmsg(sec(body('kmsg')[:-1] + ['~~klog 1']))['state'] == 'unknown'
     assert P.parse_kmsg(sec(['~~klog 0']))['counts']['direct_io_failed'] == 0
+
+
+def test_kernel_lines_of_heartbeat_o2net_and_the_array_have_kinds_of_their_own():
+    extra = [
+        '2026-11-30T23:44:02,118020+01:00 (o2hb-A0000000,2213,0):o2hb_bio_end_io:276 ERROR: IO Error 10',
+        '2026-11-30T23:44:02,118100+01:00 (o2hb-A0000000,2213,0):o2hb_do_disk_heartbeat:1186 ERROR: status = -5',
+        '2026-11-30T23:44:04,000000+01:00 o2hb_bio_end_io: ERROR: IO Error 10',
+        '2026-11-30T21:10:00,000000+01:00 (o2hb-A0000000,2213,1):o2hb_check_own_slot:590 ERROR: Another node is '
+        'heartbeating on device (dm-7): expected(1:0x5f3a, 0x2c1b), ondisk(2:0x5f3b, 0x2c1b)',
+        '2026-11-30T21:10:02,000000+01:00 (o2hb-A0000000,2213,1):o2hb_check_own_slot:590 ERROR: Heartbeat sequence '
+        'mismatch on device (dm-7): expected(1:0x5f3a, 0x2c1b), ondisk(1:0x5f3a, 0x2c1c)',
+        '2026-11-30T21:11:00,000000+01:00 o2hb: node 2 hb write hung for 60s on region A0000000000000000000000000000002 '
+        '(dm-9).',
+        '2026-11-30T21:11:30,000000+01:00 o2hb: all nodes hb write hung, maybe region A0000000000000000000000000000002 '
+        '(dm-9) is down.',
+        '2026-11-30T21:12:00,000000+01:00 (kworker/1:1,88,1):o2hb_write_timeout:270 ERROR: Heartbeat write timeout to '
+        'device dm-9 after 120000 milliseconds',
+        '2026-11-28T21:41:30,000000+01:00 o2net: Connection to node node2 (num 2) at 192.0.2.12:7777 has been idle '
+        'for 60.736 secs.',
+        '2026-11-28T21:42:30,000000+01:00 o2net: No connection established with node 2 after 60.0 seconds, check '
+        'network and cluster configuration.',
+        '2026-11-30T21:20:00,000000+01:00 sd 7:0:0:1: Warning! Received an indication that the LUN reached a thin '
+        'provisioning soft threshold.',
+        '2026-11-30T21:30:00,000000+01:00 sd 7:0:0:1: [sdc] tag#12 ASC=0x27 ASCQ=0x7',
+        '2026-11-30T21:40:00,000000+01:00 sd 7:0:0:1: [sdm] tag#3 Add. Sense: Logical unit not supported',
+    ]
+    c = P.parse_kmsg(sec(body('kmsg', kmsg_extra=extra)))['counts']
+    assert (c['hb_io_error'], c['hb_other_node'], c['hb_write_hung'], c['hb_all_hung'], c['hb_write_timeout']) == \
+        (3, 2, 1, 1, 1)
+    assert (c['o2net_idle'], c['o2net_no_conn'], c['thin_soft_threshold'], c['thin_space_exhausted'],
+            c['lun_lost_permanently']) == (1, 1, 1, 1, 1)
+    # what the kinds above took is not counted again as plain o2hb or o2net
+    assert c['o2hb'] == 2 and c['o2net'] == 1 and c['ocfs2_error'] == 0
+    assert P.kmsg_device(extra[-1]) == 'sdm' and P.kmsg_device(extra[3]) == 'dm-7'
+    assert P.kmsg_device('critical space allocation error, dev dm-12, sector 8') == 'dm-12'
+    assert P.kmsg_device('o2net: Connection to node node2') is None and P.kmsg_device(None) is None
+
+
+def test_a_heartbeat_line_of_its_own_node_is_no_collision():
+    ok = '2026-11-30T21:10:00,000000+01:00 o2hb: Heartbeat started on region A0000000000000000000000000000001 (dm-7)'
+    c = P.parse_kmsg(sec(body('kmsg', kmsg_extra=[ok])))['counts']
+    assert c['hb_other_node'] == 0 and c['hb_io_error'] == 0 and c['o2hb'] == 3
 
 
 def test_firewall_status_among_plugin_noise():
@@ -446,6 +550,27 @@ def test_pegaprox_files_on_the_node():
     r = P.parse_pp_conf(sec(body('pp_conf')))
     assert r['files']['domain.conf']['CLUSTER'] == CLUSTER and r['files']['ocfsdata.conf']['WWID'] == DATA
     assert P.parse_pp_conf(sec(['dir 0']))['files'] == {}
+    assert r['results'] == {} and P.parse_pp_conf(sec(['dir 0']))['results'] == {}
+
+
+def test_a_long_region_list_is_read_whole_and_a_longer_value_is_unknown():
+    uuids = ','.join(f'{k:032X}' for k in range(32))
+    wwids = ','.join(f'36001405{k:025x}' for k in range(32))
+    hashes = ','.join(['a' * 64, 'b' * 64])
+    r = P.parse_pp_conf(sec(body('pp_conf', conf_extra={'domain.conf': {
+        'REGION_UUIDS': uuids, 'HB_WWIDS': wwids, 'CONF_SHA256': hashes, 'TARGETS': 'x' * P.PP_VALUE_MAX}})))
+    d = r['files']['domain.conf']
+    assert d['REGION_UUIDS'] == uuids and d['HB_WWIDS'] == wwids and d['CONF_SHA256'] == hashes
+    assert len(d['TARGETS']) == P.PP_VALUE_MAX
+    # one character more is not a value PegaProx wrote: unknown, never the first 4096 of it
+    r = P.parse_pp_conf(sec(body('pp_conf', conf_extra={'domain.conf': {'HB_WWIDS': wwids + ',' + 'y' * 4000}})))
+    assert r['state'] == 'ok' and r['files']['domain.conf']['HB_WWIDS'] is None
+
+
+def test_node_files_the_probe_had_to_cut_make_the_part_unknown():
+    assert P.parse_pp_conf(sec(body('pp_conf') + ['cut']))['state'] == 'unknown'
+    assert P.parse_pp_conf(sec(['dir 1', 'kv CLUSTER=x']))['state'] == 'unknown'
+    assert P.parse_pp_conf(sec(['dir 1', 'file a.conf', 'kv CLUSTER=x', 'stray']))['state'] == 'unknown'
 
 
 # --- what only the full probe reads ------------------------------------------------------------

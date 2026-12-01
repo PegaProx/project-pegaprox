@@ -29,7 +29,9 @@ pytestmark = pytest.mark.skipif(not os.path.exists('/bin/bash') and not os.path.
 
 @pytest.fixture
 def node(tmp_path):
-    return NodeRoot(tmp_path)
+    n = NodeRoot(tmp_path)
+    n.probe_parts()
+    return n
 
 
 def _snapshot(root):

@@ -1697,7 +1697,9 @@ def _refuse_confined_lock():
 
 
 _OCFS2_SWITCH_LABELS = {ocfs2_state.SWITCH_ENABLED: 'OCFS2 datastores',
-                        ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow'}
+                        ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow',
+                        ocfs2_state.SWITCH_ONLINE_REGIONS: 'OCFS2 online region changes',
+                        ocfs2_state.SWITCH_FAST_CLONE: 'OCFS2 fast clone'}
 
 
 def _ocfs2_switch_changes(data, settings):
@@ -3872,8 +3874,8 @@ def restore_config():
                 results['errors'].append('Hardening profiles: could not be restored')
         
         # MK Nov 2026 - OCFS2 domains of the clusters this instance has (a dry run counts those
-        # the backup brings as well), each whole or not at all. The two switches are not
-        # restored, they stay as they are here
+        # the backup brings as well), each whole or not at all, and the kernels marked as
+        # tested. The switches are not restored, they stay as they are here
         if 'ocfs2' in data:
             try:
                 _brought = data.get('clusters')
@@ -3883,15 +3885,20 @@ def restore_config():
                     _brought = {c.get('id') for c in _brought if isinstance(c, dict)}
                 else:
                     _brought = set()
-                counts, kept, why = ocfs2_state.restore_rows(
+                counts, kept, why, warns = ocfs2_state.restore_rows(
                     data['ocfs2'],
                     lambda cid: bool(database.get_cluster(cid)) or (dry_run and cid in _brought),
                     mode=mode, dry_run=dry_run)
                 results['restored']['ocfs2_domains'] = counts['domains']
                 results['restored']['ocfs2_jobs'] = counts['jobs']
+                results['restored']['ocfs2_kernels'] = counts['kernels']
                 if kept:
                     results['skipped']['ocfs2_domains'] = 'kept as they are here: ' + ', '.join(kept)
                 results['errors'].extend(why)
+                # a restored domain holds what PegaProx expected back then; the nodes may have
+                # moved on since (a node added, a region moved), so the admin is told to look
+                if warns:
+                    results.setdefault('warnings', []).extend(warns)
             except Exception as e:
                 logging.warning(f"[Restore] OCFS2 domains not restored: {e}")
                 results['errors'].append('OCFS2 domains: could not be restored')

@@ -113,7 +113,9 @@ def test_stop_and_disable_pass_where_the_unit_file_is_gone_and_nothing_else_does
     # a start of it still fails
     res = _run(node, T.units([('start', 'pegaprox-ocfs2-retry.timer')]))
     assert not res['ok'] and 'ended with exit 5' in res['error'], res
-    # and a stop that fails stays a failure where the unit has its file, or still runs without it
+    # and a stop that fails stays a failure where the unit has its file, or still runs without it;
+    # o2cb is down here, or the SAN unit would not be stopped at all
+    node.set_unit('o2cb.service', 'enabled', 'inactive')
     node.set_unit('pegaprox-ocfs2-san.service', 'enabled', 'inactive')
     node.set_unit('pegaprox-ocfs2-retry.timer', 'disabled', 'active')
     for u in ('pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-retry.timer'):
