@@ -3,16 +3,23 @@
 The hoster's vm_create config fixes the cluster, node and storage. The customer only picks a
 whitelisted template, the hostname, cores, memory, disk and the Cloud-Init login. These tests
 check that:
+  - the caller needs vm.clone (a viewer does not hold it) and the hoster's cluster in its tenant,
+    and the form is offered only then,
   - only a whitelisted ID that is a real template on that node gets cloned, and the template's
     config decides the boot disk, the vCPUs (cores x sockets) and the disk the quota counts,
   - the VMID comes from the tenant's range, and two creates at once never get the same one,
   - the quota check happens under the portal's lock and the quota lock
     (rbac.quota_tenant_lock), and the clone after both are released,
+  - a quota that cannot be checked (the check failed open, in any mode, or could not read the
+    tenant table; a cluster it counts did not answer, in block mode) or held is a 503, and leaves
+    no hold and no VMID behind,
   - bad input is refused as in _create_ct (a body that is not a JSON object, a password that is
-    not a string or contains a NUL),
-  - a VM whose config or resize fails is deleted and gets no ACL; one whose clone fails is not
-    deleted (PVE removes it, it may still finish, or the VMID is another create's), and every
-    leftover is audited.
+    not a string or contains a NUL, a hostname, user name or SSH key that is not a string),
+  - the VM is granted to its creator in one ACL row, not by saving back the whole table, and a
+    grant that failed leaves no row behind,
+  - a VM whose config, resize or grant fails is deleted; one whose clone fails is not deleted (PVE
+    removes it, it may still finish, or the VMID is another create's), and every leftover is
+    audited.
 
 test_pve_gets_the_login_and_the_log_does_not runs the real update_vm_config and _api_put and
 fakes only the HTTP transport: PVE must get the password as typed and the SSH key URL-encoded,
@@ -33,6 +40,7 @@ from requests.models import Response
 
 import plugins.client_portal as portal
 from pegaprox.core.manager import PegaProxManager, UnreadList
+from pegaprox.globals import cluster_managers
 from pegaprox.utils import rbac
 
 
@@ -59,10 +67,10 @@ def _cfg(target_cluster, templates=(9000,)):
 
 
 @contextlib.contextmanager
-def _as(api, username, body):
+def _as(api, username, body, **session):
     from flask import request as _rq
     with api.app.test_request_context('/', base_url='http://localhost', json=body):
-        _rq.session = {'user': username, 'role': 'user'}
+        _rq.session = dict({'user': username, 'role': 'user'}, **session)
         yield
 
 
@@ -153,6 +161,90 @@ def test_a_target_outside_the_tenant_is_refused(api, estate, monkeypatch):
     estate['cluster_b'].clone_vm.assert_not_called()
 
 
+def test_a_pool_cluster_outside_the_tenant_is_refused(api, estate, seed, monkeypatch):
+    """The caller's clusters hold its pool clusters too, but the tenant's quota does not count
+    their guests."""
+    seed.pool('cluster_b', 'pool1', 'cust', ['vm.view'])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'VM creation is not configured for your account'}, 403), res
+    estate['cluster_b'].clone_vm.assert_not_called()
+
+
+def test_the_form_is_not_offered_for_a_cluster_outside_the_tenant(api, estate, monkeypatch):
+    """The create refuses it, so the form would list templates no create can clone."""
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'cust', None):
+        out = portal._vm_create_options()
+
+    assert out['enabled'] is False and out['templates'] == [], out
+
+
+@pytest.mark.parametrize('who', ['viewer', 'admin_token_as_viewer'])
+def test_a_viewer_may_not_create_a_vm(api, estate, seed, monkeypatch, who):
+    """The dashboard's clone asks for vm.clone, and a viewer does not hold it. Nor does an
+    admin's API token scoped to viewer: its owner's role does not count."""
+    if who == 'viewer':
+        seed.user('view', role='viewer', tenant_id='t_cust')
+        name, session = 'view', {'role': 'viewer'}
+    else:
+        seed.user('adm', role='admin')
+        name, session = 'adm', {'role': 'viewer', 'api_token': True}
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, name, VM_FORM, **session):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['enabled'] is False and out['templates'] == [], out
+    assert res == ({'error': 'Permission denied'}, 403), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+def test_a_cluster_the_caller_cannot_reach_is_refused(api, estate, seed, monkeypatch):
+    """The default tenant counts every cluster, but a default-tenant account under a tenant's
+    custom role acts on that tenant's clusters only."""
+    rbac.save_custom_roles({'global': {}, 'tenants': {'t_cust': {
+        'cloner': {'name': 'cloner', 'permissions': ['vm.view', 'vm.clone']}}}})
+    rbac.invalidate_roles_cache()
+    seed.user('dc', role='cloner', tenant_id='default')
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'dc', VM_FORM, role='cloner'):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['enabled'] is False and out['templates'] == [], out
+    assert res == ({'error': 'VM creation is not configured for your account'}, 403), res
+    estate['cluster_b'].clone_vm.assert_not_called()
+
+
+def test_a_tenant_table_that_cannot_be_read_hides_the_form_and_is_a_503(api, estate, monkeypatch):
+    """rbac answers it as no clusters, which is not "outside the tenant"."""
+    from pegaprox.core.db import get_db
+
+    def boom():
+        raise RuntimeError('database disk image is malformed')
+    monkeypatch.setattr(get_db(), 'get_all_tenants', boom)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['enabled'] is False and out['templates'] == [], out
+    assert res == UNVERIFIED, res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+def test_a_user_of_the_default_tenant_creates_on_any_cluster(api, estate, seed, monkeypatch):
+    seed.user('dflt', role='user')
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'dflt', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+
+
 def test_only_a_whitelisted_template_is_cloned(api, estate, monkeypatch):
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a', templates=(9001,)))
     with _as(api, 'cust', VM_FORM):
@@ -171,6 +263,25 @@ def test_a_whitelisted_id_that_is_no_template_is_refused(api, estate, monkeypatc
 
     assert isinstance(res, tuple) and res[1] == 400, res
     estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('flag,cloned', [('1', True), ('0', False), ('missing', False)],
+                         ids=['str_1', 'str_0', 'missing'])
+def test_only_a_live_config_marked_template_is_cloned(api, estate, monkeypatch, flag, cloned):
+    """The guest list can be 30 s old; the config read right before the clone has the last word."""
+    raw = {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}
+    if flag != 'missing':
+        raw['template'] = flag
+    _template_config(estate['cluster_a'], raw)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    if cloned:
+        assert not isinstance(res, tuple) and res['success'] is True, res
+    else:
+        assert res == ({'error': 'Selected template is not allowed'}, 400), res
+        estate['cluster_a'].clone_vm.assert_not_called()
 
 
 def test_a_disk_smaller_than_the_template_is_refused(api, estate, monkeypatch):
@@ -221,10 +332,36 @@ def test_a_password_with_a_nul_is_refused(api, estate, monkeypatch, password):
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
+@pytest.mark.parametrize('field,value,label', [
+    ('hostname', ['web01'], 'Hostname'), ('hostname', {}, 'Hostname'),
+    ('username', 1, 'User name'), ('ssh_key', False, 'SSH key')])
+def test_a_text_field_that_is_no_string_is_refused(api, estate, monkeypatch, field, value, label):
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, **{field: value})):
+        res = portal._create_vm()
+
+    assert res == ({'error': f'{label} must be a string'}, 400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('blank', ['missing', None, ''], ids=['missing', 'null', 'empty'])
+def test_no_ssh_key_is_fine(api, estate, monkeypatch, blank):
+    form = {k: v for k, v in VM_FORM.items() if k != 'ssh_key'}
+    if blank != 'missing':
+        form['ssh_key'] = blank
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', form):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert 'sshkeys' not in estate['cluster_a'].update_vm_config.call_args.args[3]
+
+
 # --- the clone ---------------------------------------------------------------------------------
 
 def test_the_vm_is_cloned_configured_and_granted(api, estate, monkeypatch):
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    rbac.get_vm_acls()   # cached: the grant has to clear it
     with _as(api, 'cust', VM_FORM):
         res = portal._create_vm()
 
@@ -246,10 +383,7 @@ def test_the_vm_is_cloned_configured_and_granted(api, estate, monkeypatch):
     resizes = [c for c in m._api_put.call_args_list if c.args[0].endswith('/qemu/105/resize')]
     assert resizes and resizes[0].kwargs['data'] == {'disk': 'scsi0', 'size': '8G'}
     m.delete_vm.assert_not_called()
-
-    from pegaprox.utils.rbac import load_vm_acls, invalidate_vm_acls_cache
-    invalidate_vm_acls_cache()
-    assert 'cust' in (load_vm_acls().get('cluster_a', {}).get('105') or {}).get('users', [])
+    assert 'cust' in (rbac.get_vm_acls().get('cluster_a', {}).get('105') or {}).get('users', [])
 
 
 def test_pve_gets_the_login_and_the_log_does_not(api, estate, monkeypatch, caplog):
@@ -315,17 +449,24 @@ def test_a_resize_that_times_out_still_removes_the_clone(api, estate, monkeypatc
 
 # --- the locks, the holds and the VMID ---------------------------------------------------------
 
+def _count_all(tenant_id, counted):
+    """Fill counted as the real check_tenant_quota does when every cluster answered."""
+    if counted is not None:
+        counted.update({cid: {} for cid in cluster_managers if rbac.tenant_counts_cluster(tenant_id, cid)})
+
+
 @pytest.fixture
 def quota(monkeypatch):
     """A tenant with a quota whose check lets the create through; records each check."""
     seen = []
 
-    def check(tenant_id, **adds):
+    def check(tenant_id, counted=None, **adds):
         seen.append(dict(adds, portal_lock=portal._tenant_create_lock(tenant_id).locked(),
                          quota_lock=rbac.quota_tenant_lock(tenant_id)._is_owned()))
-        return {'ok': True, 'enforce': 'block', 'violations': [], 'usage': {}, 'quota': {}}
+        _count_all(tenant_id, counted)
+        return {'ok': True, 'enforce': 'block', 'violations': [], 'usage': {},
+                'quota': {'vms': 10, 'cores': 0, 'memory_gb': 0, 'disk_gb': 0}}
     monkeypatch.setattr(rbac, 'check_tenant_quota', check)
-    monkeypatch.setattr(rbac, 'tenant_has_quota', lambda tenant_id: True)
     monkeypatch.setattr(rbac, '_quota_holds', {})
     return seen
 
@@ -416,9 +557,9 @@ def test_every_failure_drops_the_clone_holds_and_the_vmid(api, estate, monkeypat
 
 
 def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
-    monkeypatch.setattr(rbac, 'check_tenant_quota', lambda tenant_id, **kw: {
-        'ok': False, 'enforce': 'block', 'violations': ['vms'], 'usage': {'vms': 3}, 'quota': {'vms': 3}})
-    monkeypatch.setattr(rbac, 'tenant_has_quota', lambda tenant_id: True)
+    monkeypatch.setattr(rbac, 'check_tenant_quota', lambda tenant_id, counted=None, **kw: (
+        _count_all(tenant_id, counted),
+        {'ok': False, 'enforce': 'block', 'violations': ['vms'], 'usage': {'vms': 3}, 'quota': {'vms': 3}})[1])
     monkeypatch.setattr(rbac, '_quota_holds', {})
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', VM_FORM):
@@ -430,14 +571,144 @@ def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
 
 
 def test_a_quota_in_warn_mode_lets_the_vm_through_and_says_so(api, estate, monkeypatch, audits):
-    monkeypatch.setattr(rbac, 'check_tenant_quota', lambda tenant_id, **kw: {
-        'ok': True, 'enforce': 'warn', 'violations': ['cores'], 'usage': {'cores': 5}, 'quota': {'cores': 4}})
+    monkeypatch.setattr(rbac, '_quota_holds', {})
+    monkeypatch.setattr(rbac, 'check_tenant_quota', lambda tenant_id, counted=None, **kw: (
+        _count_all(tenant_id, counted),
+        {'ok': True, 'enforce': 'warn', 'violations': ['cores'], 'usage': {'cores': 5}, 'quota': {'cores': 4}})[1])
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', VM_FORM):
         res = portal._create_vm()
 
     assert not isinstance(res, tuple) and res['quota_warning']['violations'] == ['cores'], res
     assert [a for a, _ in audits if a == 'tenant.quota_warning'], audits
+
+
+@pytest.mark.parametrize('failing', [1, 2], ids=['vm_hold', 'size_hold'])
+def test_a_hold_that_fails_is_a_503_and_leaves_nothing(api, estate, monkeypatch, quota, failing):
+    """Without its holds a second create could pass the quota while this one clones."""
+    real, calls = rbac.quota_hold, []
+
+    def hold(*a, **kw):
+        calls.append(1)
+        if len(calls) == failing:
+            raise RuntimeError('hold failed')
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'quota_hold', hold)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == UNVERIFIED, res
+    estate['cluster_a'].clone_vm.assert_not_called()
+    assert _holds() == [] and portal._vm_ids_in_flight == set()
+
+
+# the real check_tenant_quota from here on
+
+UNVERIFIED = ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+OTHER_VM = {'vmid': 200, 'type': 'qemu', 'node': 'pve1', 'name': 'cust-old', 'maxcpu': 1,
+            'maxmem': 1024 ** 3, 'maxdisk': 8 * 1024 ** 3}
+
+
+def _quota_tenant(seed, monkeypatch, clusters=('cluster_a', 'cluster_b'), **quota):
+    seed.db.save_tenant('t_cust', dict({'name': 't_cust', 'clusters': list(clusters)}, **quota))
+    monkeypatch.setattr(rbac, '_quota_holds', {})
+
+
+@pytest.mark.parametrize('enforce,max_vms,refused', [('block', 5, True), ('warn', 5, False), ('block', 0, False)],
+                         ids=['block', 'warn', 'no_quota'])
+def test_a_cluster_the_quota_counts_that_did_not_answer(api, estate, seed, monkeypatch, caplog,
+                                                        enforce, max_vms, refused):
+    """check_tenant_quota counts no guests on a cluster whose guest list did not answer, so a
+    blocking quota cannot be checked. A warning quota and no quota let the create through."""
+    _quota_tenant(seed, monkeypatch, quota_max_vms=max_vms, quota_enforcement=enforce)
+    estate['cluster_b'].get_vm_resources.return_value = UnreadList('timeout')
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    if refused:
+        assert res == UNVERIFIED, res
+        estate['cluster_a'].clone_vm.assert_not_called()
+        assert _holds() == [] and portal._vm_ids_in_flight == set()
+        assert any('cluster_b' in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+    else:
+        assert not isinstance(res, tuple) and res['success'] is True, res
+
+
+def test_a_cluster_the_quota_does_not_count_may_be_unread(api, estate, seed, monkeypatch):
+    _quota_tenant(seed, monkeypatch, clusters=('cluster_a',), quota_max_vms=5, quota_enforcement='block')
+    estate['cluster_b'].get_vm_resources.return_value = UnreadList('timeout')
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+
+
+def test_a_quota_already_exceeded_is_a_403_even_with_a_cluster_unread(api, estate, seed, monkeypatch):
+    """Over the quota with what could be read is over it, whatever the unread cluster holds."""
+    _quota_tenant(seed, monkeypatch, quota_max_vms=1, quota_enforcement='block')
+    estate['cluster_a'].get_vm_resources.return_value = [TEMPLATE_ROW, OTHER_VM]
+    estate['cluster_b'].get_vm_resources.return_value = UnreadList('timeout')
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert isinstance(res, tuple) and res[1] == 403 and 'vms' in res[0]['error'], res
+
+
+@pytest.mark.parametrize('key', ['quota_max_vms', 'quota_max_cores', 'quota_max_memory_gb', 'quota_max_disk_gb'])
+def test_a_quota_check_that_failed_open_is_a_503(api, estate, seed, monkeypatch, caplog, key):
+    """check_tenant_quota answers an internal error like a tenant without a quota, in warn mode
+    whatever the tenant's: what the quota would allow cannot be known. Any one of the four
+    quotas makes it a tenant with a quota."""
+    _quota_tenant(seed, monkeypatch, quota_enforcement='block', **{key: 5})
+
+    def boom(*a, **kw):
+        raise RuntimeError('internal')
+    monkeypatch.setattr(rbac, '_pending_usage', boom)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == UNVERIFIED, res
+    assert 'check_tenant_quota failed open' in caplog.text
+    estate['cluster_a'].clone_vm.assert_not_called()
+    assert _holds() == [] and portal._vm_ids_in_flight == set()
+
+
+def test_a_tenant_table_the_quota_check_cannot_read_is_a_503(api, estate, seed, monkeypatch, caplog):
+    """check_tenant_quota answers it like a tenant without a quota. It is read once more for the
+    quota check, so it can fail there after the caller's clusters were resolved."""
+    _quota_tenant(seed, monkeypatch, quota_max_vms=5, quota_enforcement='block')
+    real = rbac.check_tenant_quota
+
+    def check(*a, **kw):
+        monkeypatch.setattr(rbac, 'load_tenants', lambda: rbac._Snapshot(unavailable=True))
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'check_tenant_quota', check)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == UNVERIFIED, res
+    assert 'the tenant table could not be read' in caplog.text
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+def test_a_create_within_the_quota_clones_with_both_holds(api, estate, seed, monkeypatch):
+    _quota_tenant(seed, monkeypatch, quota_max_vms=5, quota_enforcement='block')
+    estate['cluster_b'].get_vm_resources.return_value = [OTHER_VM]
+    while_cloning = []
+    estate['cluster_a'].clone_vm.side_effect = lambda *a, **kw: (
+        while_cloning.append(len(_holds())), {'success': True, 'data': 'UPID:pve1:clone'})[1]
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert while_cloning == [2], while_cloning
 
 
 @pytest.mark.parametrize('ranged', [False, True], ids=['pve_next_id', 'tenant_range'])
@@ -550,25 +821,28 @@ def test_a_boot_disk_line_without_a_size_is_refused(api, estate, monkeypatch):
 
 
 def test_the_form_offers_templates_with_their_minimums(api, estate, monkeypatch):
-    """A 3.5 GiB boot disk needs 4 GB, since the create refuses less. A template whose sockets
-    alone exceed the vCPU cap, with no Cloud-Init drive or with no size= on its boot disk is not
-    offered; one whose disk is bigger than max_disk_gb still is, though the create then refuses
-    every size for it."""
+    """A 3.5 GiB boot disk needs 4 GB, since the create refuses less, and one of max_disk_gb fits.
+    A template whose sockets alone exceed the vCPU cap, whose disk is bigger than max_disk_gb,
+    with no Cloud-Init drive, with no size= on its boot disk or whose config is no longer marked
+    template is not offered: the create refuses every form for it."""
     m = estate['cluster_a']
-    m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, vmid=v, name=f'tpl-{v}') for v in (9000, 9001, 9002, 9003, 9004)]
+    ids = (9000, 9001, 9002, 9003, 9004, 9005, 9006)
+    m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, vmid=v, name=f'tpl-{v}') for v in ids]
     configs = {9000: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9000-disk-0,size=3584M'),
                9001: dict(TEMPLATE_RAW, sockets=4),
                9002: {k: v for k, v in TEMPLATE_RAW.items() if k != 'ide2'},
                9003: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9003-disk-0,size=40G'),
-               9004: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9004-disk-0')}
+               9004: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9004-disk-0'),
+               9005: dict(TEMPLATE_RAW, scsi0='local-lvm:base-9005-disk-0,size=32G'),
+               9006: {k: v for k, v in TEMPLATE_RAW.items() if k != 'template'}}
     m._api_get.side_effect = lambda url, **kw: _ok(data=next(
         (raw for v, raw in configs.items() if url.endswith(f'/qemu/{v}/config')), None))
-    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a', templates=(9000, 9001, 9002, 9003, 9004)))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a', templates=ids))
     with _as(api, 'cust', None):
         out = portal._vm_create_options()
 
     assert out['templates'] == [{'vmid': 9000, 'name': 'tpl-9000', 'disk_gb': 4, 'sockets': 1},
-                                {'vmid': 9003, 'name': 'tpl-9003', 'disk_gb': 40, 'sockets': 1}], out
+                                {'vmid': 9005, 'name': 'tpl-9005', 'disk_gb': 32, 'sockets': 1}], out
     assert out['max_disk_gb'] == 32
 
 
@@ -601,16 +875,47 @@ def test_a_cleanup_that_fails_is_audited(api, estate, monkeypatch, audits):
     assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'locked (backup)' in d], audits
 
 
-def test_an_acl_grant_that_fails_is_a_500_and_audited(api, estate, monkeypatch, audits):
-    """save_vm_acls returns False instead of raising; the customer would never see the VM."""
-    monkeypatch.setattr(rbac, 'save_vm_acls', lambda acls: False)
+def test_the_grant_writes_only_its_own_row(api, estate, seed, monkeypatch):
+    """Saving back a whole ACL snapshot would bring back a grant an admin revoked since it was
+    read."""
+    from pegaprox.core.db import get_db
+    db = get_db()
+    seed.vm_acl('cluster_a', 200, ['bob'])
+    stale = db.get_all_vm_acls()
+    db.delete_vm_acl('cluster_a', 200)
+    # every ACL read answers what was there before the revoke
+    monkeypatch.setattr(db, 'get_all_vm_acls', lambda: stale)
+    rbac.invalidate_vm_acls_cache()
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', VM_FORM):
         res = portal._create_vm()
 
-    assert isinstance(res, tuple) and res[1] == 500 and res[0]['vmid'] == 105, res
-    estate['cluster_a'].delete_vm.assert_not_called()
-    assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'could not be granted' in d], audits
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    rows = type(db).get_all_vm_acls(db).get('cluster_a', {})
+    assert rows['105']['users'] == ['cust'] and '200' not in rows, rows
+
+
+def test_a_failed_grant_removes_the_vm_and_leaves_no_row(api, estate, monkeypatch, audits):
+    """The customer would never see the VM, and it would count against the tenant's quota. A
+    failed commit leaves the row pending, and the next write on that connection must not commit
+    the grant of the removed VM."""
+    from pegaprox.core.db import get_db
+    db = get_db()
+
+    def commit_fails(cluster_id, vmid, data):
+        db.conn.execute('INSERT OR REPLACE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role) '
+                        'VALUES (?, ?, ?, ?, 1)', (cluster_id, vmid, json.dumps(data['users']), '[]'))
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(db, 'save_vm_acl', commit_fails)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'VM creation failed (granting access to the VM failed) - try again shortly'}, 500), res
+    assert estate['cluster_a'].delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
+    assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'so it was removed' in d], audits
+    db.conn.commit()
+    assert '105' not in db.get_all_vm_acls().get('cluster_a', {})
 
 
 # --- found in the lab --------------------------------------------------------------------------

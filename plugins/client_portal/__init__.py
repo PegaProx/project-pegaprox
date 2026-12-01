@@ -17,7 +17,7 @@ from flask import request, jsonify, send_file
 from pegaprox.api.plugins import register_plugin_route
 from pegaprox.globals import cluster_managers
 from pegaprox.utils.rbac import (load_vm_acls, user_can_access_vm, get_user_permissions,
-                                 get_user_pool_vmids, acl_grants_user)
+                                 get_user_pool_vmids, acl_grants_user, has_permission)
 from pegaprox.utils.auth import load_users
 
 
@@ -954,15 +954,36 @@ def _vm_templates(mgr, vc):
 
 def _template_facts(mgr, node, vmid):
     """A template's boot disk and its size, the size of all its disks, its sockets, its vcpus and
-    whether it has a Cloud-Init drive (blueprints.template_facts), from one GET of its config.
-    None when the config cannot be read."""
+    whether it has a Cloud-Init drive (blueprints.template_facts), and whether it still is a
+    template (_template), from one GET of its config. None when the config cannot be read."""
     from pegaprox.api.blueprints import _read_config, template_facts
     raw = _read_config(mgr, node, vmid)
     if not raw:
         return None
     facts = template_facts(raw, set())
     facts['_vcpus'] = raw.get('vcpus')
+    facts['_template'] = raw.get('template') in (1, '1')
     return facts
+
+
+def _vm_target_in_tenant(user, cluster_id):
+    """Whether the caller may create on the hoster's VM-create cluster: its tenant's quota counts
+    that cluster (see _create_ct) and the caller can reach it. get_user_clusters alone is not
+    enough: it also answers the caller's pool clusters, whose guests the quota does not count.
+    Raises when the tenant table cannot be read, which rbac answers as no clusters."""
+    from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, get_user_clusters, load_tenants,
+                                     store_unavailable, tenant_counts_cluster)
+    if store_unavailable(load_tenants()):
+        raise RuntimeError('the tenant table could not be read')
+    tenant_id = user.get('tenant_id') or DEFAULT_TENANT_ID
+    allowed = get_user_clusters(dict(user, tenant_id=tenant_id))
+    return tenant_counts_cluster(tenant_id, cluster_id) and (allowed is None or cluster_id in allowed)
+
+
+def _vm_caps(vc):
+    """The hoster's caps on a portal VM: (cores, memory MB, disk GB)."""
+    return (int(vc.get('max_cores', 2) or 2), int(vc.get('max_memory_mb', 2048) or 2048),
+            int(vc.get('max_disk_gb', 32) or 32))
 
 
 def _vm_create_options():
@@ -976,42 +997,47 @@ def _vm_create_options():
     if user.get('effective_role', user.get('role')) == ROLE_ADMIN:
         return {'redirect': '/', 'reason': 'admin'}
     cfg = _load_config(); vc = cfg.get('vm_create') or {}
+    # no form for a caller the create refuses: no vm.clone, or a cluster outside its tenant
     enabled = bool(cfg.get('allow_vm_create')) and bool(vc.get('cluster_id')) and bool(vc.get('node'))
+    try:
+        enabled = enabled and has_permission(user, 'vm.clone') and _vm_target_in_tenant(user, vc['cluster_id'])
+    except Exception:
+        logging.exception('[client_portal] could not resolve the caller\'s permissions or clusters')
+        enabled = False
+    max_cores, max_mem, max_disk = _vm_caps(vc)
     templates = []
     mgr = cluster_managers.get(vc.get('cluster_id')) if enabled else None
     if mgr and mgr.is_connected:
         try:
-            max_cores = int(vc.get('max_cores', 2) or 2)
             for vmid, r in sorted(_vm_templates(mgr, vc).items()):
-                # left out without a boot disk, its size= or a Cloud-Init drive, which the create
-                # refuses; listed as is when its config cannot be read now (the create answers 503)
+                # left out without a boot disk, its size= or a Cloud-Init drive, or no longer a
+                # template, which the create refuses; listed as is when its config cannot be read
+                # now (the create answers 503)
                 facts = _template_facts(mgr, vc['node'], vmid) or {}
-                if facts and not (facts.get('boot_disk') and facts.get('_boot_gb') and facts.get('cloudinit')):
+                if facts and not (facts.get('_template') and facts.get('boot_disk') and facts.get('_boot_gb')
+                                  and facts.get('cloudinit')):
                     continue
                 if (facts.get('_sockets') or 1) > max_cores:
                     continue   # even one core would be more vCPUs than the hoster allows
+                # rounded up, as the create refuses less than the template's disk (3.5 GB needs 4);
                 # the row's maxdisk, which PVE takes from the boot disk's size=, when the config
                 # cannot be read
-                boot_gb = facts.get('_boot_gb') or (r.get('maxdisk') or 0) / 1024 ** 3
+                disk_gb = math.ceil(facts.get('_boot_gb') or (r.get('maxdisk') or 0) / 1024 ** 3)
+                if disk_gb > max_disk:
+                    continue   # every disk the hoster allows would be smaller than the template's
                 templates.append({'vmid': vmid, 'name': r.get('name') or f'Template {vmid}',
-                                  # rounded up: the create refuses less than the template's
-                                  # disk, so 3.5 GB needs 4
-                                  'disk_gb': math.ceil(boot_gb),
-                                  'sockets': facts.get('_sockets') or 1})
+                                  'disk_gb': disk_gb, 'sockets': facts.get('_sockets') or 1})
         except Exception:
             logging.exception('[client_portal] could not list the VM templates')
-    out = {
-        'enabled': enabled,
-        'templates': templates,
-        'max_cores': int(vc.get('max_cores', 2) or 2),
-        'max_memory_mb': int(vc.get('max_memory_mb', 2048) or 2048),
-        'max_disk_gb': int(vc.get('max_disk_gb', 32) or 32),
-    }
+    out = {'enabled': enabled, 'templates': templates,
+           'max_cores': max_cores, 'max_memory_mb': max_mem, 'max_disk_gb': max_disk}
+    # only the form shows them, and only where the tenant has a quota: no walk of the tenant's
+    # clusters for a caller without the form, or for a tenant without a quota
     tenant_id = user.get('tenant_id')
-    if tenant_id:
+    if enabled and tenant_id:
         try:
             from pegaprox.utils.rbac import check_tenant_quota
-            q = check_tenant_quota(tenant_id, add_vms=0, force=True)
+            q = check_tenant_quota(tenant_id, add_vms=0)
             out['quota'] = q.get('quota', {}); out['usage'] = q.get('usage', {})
         except Exception:
             pass
@@ -1050,8 +1076,8 @@ def _create_vm():
     tenant quota and the hoster's caps. The hoster fixes cluster, node and storage (used by a
     full clone), and the NIC comes with the template; the customer picks the template, the
     hostname, cores, memory, disk and the Cloud-Init login. All of it finishes before the
-    answer: a VM whose config or resize fails is removed again, a failed clone is left to PVE
-    (see below)."""
+    answer: a VM whose config, resize or grant fails is removed again, a failed clone is left to
+    PVE (see below)."""
     username = request.session.get('user', '')
     if not username:
         return {'error': 'Not authenticated', 'code': 'AUTH_REQUIRED'}, 401
@@ -1063,6 +1089,8 @@ def _create_vm():
     cfg = _load_config(); vc = cfg.get('vm_create') or {}
     if not cfg.get('allow_vm_create') or not vc.get('cluster_id') or not vc.get('node'):
         return {'error': 'VM creation is not enabled'}, 403
+    if not has_permission(user, 'vm.clone'):
+        return {'error': 'Permission denied'}, 403
 
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
@@ -1072,12 +1100,13 @@ def _create_vm():
         cores = int(data.get('cores', 1)); memory = int(data.get('memory', 1024)); disk = int(data.get('disk_gb', 8))
     except (ValueError, TypeError):
         return {'error': 'Template / cores / memory / disk must be numbers'}, 400
-    max_cores = int(vc.get('max_cores', 2) or 2)
-    max_mem = int(vc.get('max_memory_mb', 2048) or 2048)
-    max_disk = int(vc.get('max_disk_gb', 32) or 32)
+    max_cores, max_mem, max_disk = _vm_caps(vc)
     if not (1 <= cores <= max_cores):   return {'error': f'Cores must be between 1 and {max_cores}'}, 400
     if not (512 <= memory <= max_mem):  return {'error': f'Memory must be between 512 and {max_mem} MB'}, 400
     if not (1 <= disk <= max_disk):     return {'error': f'Disk must be between 1 and {max_disk} GB'}, 400
+    for field, label in (('hostname', 'Hostname'), ('username', 'User name'), ('ssh_key', 'SSH key')):
+        if data.get(field) is not None and not isinstance(data[field], str):
+            return {'error': f'{label} must be a string'}, 400
     hostname = (data.get('hostname') or '').strip()
     if not re.fullmatch(r'[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', hostname):
         return {'error': 'Invalid hostname - letters/digits/hyphens only, must start and end alphanumeric'}, 400
@@ -1098,16 +1127,15 @@ def _create_vm():
                    not re.fullmatch(r'(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-\S+) [A-Za-z0-9+/=]+( [^\r\n]*)?', sshkey)):
         return {'error': 'Invalid SSH public key'}, 400
 
-    from pegaprox.utils.rbac import DEFAULT_TENANT_ID as _DT, get_user_clusters as _get_user_clusters
-    tenant_id = user.get('tenant_id') or _DT
+    from pegaprox.utils import rbac
+    tenant_id = rbac.quota_tenant(user)
     cluster_id = vc['cluster_id']; node = vc['node']
-    # the quota counts the tenant's clusters, so the target has to be one of them (see _create_ct)
     try:
-        _allowed = _get_user_clusters(dict(user, tenant_id=tenant_id))
+        in_tenant = _vm_target_in_tenant(user, cluster_id)
     except Exception:
         logging.exception('[client_portal] could not resolve the caller\'s clusters')
         return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
-    if _allowed is not None and cluster_id not in _allowed:
+    if not in_tenant:
         logging.error(f"[client_portal] vm_create targets {cluster_id!r}, which is outside "
                       f"tenant {tenant_id!r} - refusing")
         return {'error': 'VM creation is not configured for your account'}, 403
@@ -1116,15 +1144,18 @@ def _create_vm():
     if not mgr or not mgr.is_connected:
         return {'error': 'Target cluster is currently unavailable - try again shortly'}, 503
     try:
-        tpl = _vm_templates(mgr, vc).get(template)
+        allowed = _vm_templates(mgr, vc)
     except Exception:
         logging.exception('[client_portal] could not list the VM templates')
         return {'error': 'Cannot read the templates right now - try again shortly'}, 503
-    if not tpl:
+    if template not in allowed:
         return {'error': 'Selected template is not allowed'}, 400
     facts = _template_facts(mgr, node, template)
     if facts is None:
         return {'error': 'Cannot read the template right now - try again shortly'}, 503
+    if not facts.get('_template'):
+        # the row above can be 30 s old: the template may have been deleted and its VMID reused
+        return {'error': 'Selected template is not allowed'}, 400
     boot = facts.get('boot_disk')
     if not boot or not facts.get('cloudinit'):
         return {'error': 'This template has no boot disk or no Cloud-Init drive - contact your administrator'}, 400
@@ -1147,19 +1178,38 @@ def _create_vm():
             'disk_gb': max(0.0, (facts.get('_disk_gb') or 0) - boot_gb) + disk}
 
     # The quota check, the VMID pick and the quota holds run under the portal's lock (a tenant's
-    # portal VM and CT creates one at a time) and rbac.quota_tenant_lock (also taken by the
-    # dashboard clone and the blueprint deploy), taken in that order. The clone runs after both
-    # are released; the holds count the new VM until the cluster shows it at its full size.
-    from pegaprox.utils import rbac
+    # portal VM and CT creates one at a time) and rbac.quota_tenant_lock, taken in that order. The
+    # clone runs after both are released; the holds count the new VM until the cluster shows it at
+    # its full size.
+    # A quota that cannot be checked or held answers 503, in warn mode too: check_tenant_quota
+    # fails open, also on a tenant table it cannot read. In block mode so does a counted cluster
+    # whose guest list did not answer, as the check counts none of its guests. That needs the
+    # UnreadList a PVE cluster answers with; a manager that answers [] on an error looks empty.
     from pegaprox.utils.audit import log_audit
     what = f'portal VM create from template {template}'
     cluster_name = mgr.config.name
     holds = []
     quota_warning = None
     with _tenant_create_lock(tenant_id), rbac.quota_tenant_lock(tenant_id):
+        counted = {}
         try:
             q = rbac.check_tenant_quota(tenant_id, add_cores=adds['cores'], add_mem_gb=adds['memory_gb'],
-                                        add_vms=1, add_disk_gb=adds['disk_gb'])
+                                        add_vms=1, add_disk_gb=adds['disk_gb'], counted=counted)
+            # only a tenant with a quota gets it back: none is no quota or a check that failed open
+            has_quota = bool(q.get('quota'))
+            if not has_quota:
+                # the tenant table tells which; one that cannot be read is no answer either
+                tenants = rbac.load_tenants()
+                if rbac.store_unavailable(tenants):
+                    raise RuntimeError('the tenant table could not be read')
+                t = tenants.get(tenant_id) or {}
+                if any(int(t.get(k, 0) or 0) > 0 for k in
+                       ('quota_max_vms', 'quota_max_cores', 'quota_max_memory_gb', 'quota_max_disk_gb')):
+                    raise RuntimeError('check_tenant_quota failed open')
+            unread = []
+            if has_quota and q.get('enforce') == 'block':
+                unread = [cid for cid in list(cluster_managers)
+                          if cid not in counted and rbac.tenant_counts_cluster(tenant_id, cid)]
         except Exception:
             logging.exception('[client_portal] quota check failed')
             return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
@@ -1173,6 +1223,10 @@ def _create_vm():
                    f"vs quota {q.get('quota')}")
             quota_warning = {'violations': q['violations'], 'usage': q.get('usage'),
                              'quota': q.get('quota'), 'message': msg}
+        if unread:
+            logging.error(f'[client_portal] tenant {tenant_id!r}: the guest list of {", ".join(unread)} '
+                          f'could not be read, so the quota cannot be checked - refusing')
+            return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
         try:
             with _vm_ids_guard:
@@ -1187,14 +1241,20 @@ def _create_vm():
             return {'error': 'No free VM id left in your range - contact your administrator'}, 403
 
         try:
-            if rbac.tenant_has_quota(tenant_id):
+            if has_quota:
                 # Two holds. The VM itself, tied to its VMID, goes once the clone shows on the
                 # cluster. Its size, not tied, stays until the clone is done (the clone's row has
                 # no size, then the template's) and is then traded for a grow hold (below).
-                holds = [rbac.quota_hold(tenant_id, cluster_id, {'vms': 1}, vmids=[new_vmid]),
-                         rbac.quota_hold(tenant_id, cluster_id, {k: adds[k] for k in ('cores', 'memory_gb', 'disk_gb')})]
+                holds.append(rbac.quota_hold(tenant_id, cluster_id, {'vms': 1}, vmids=[new_vmid]))
+                holds.append(rbac.quota_hold(tenant_id, cluster_id, {k: adds[k] for k in ('cores', 'memory_gb', 'disk_gb')}))
         except Exception:
+            # without its holds a second create could pass the quota while this one clones
             logging.exception('[client_portal] could not hold the quota for the new VM')
+            for tok in holds:
+                rbac.quota_release(tok)
+            with _vm_ids_guard:
+                _vm_ids_in_flight.discard((cluster_id, new_vmid))
+            return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
     try:
         if quota_warning:
@@ -1266,6 +1326,22 @@ def _create_vm():
                 upid = None
             if not upid or not mgr._wait_for_task(node, upid, timeout=600):
                 err = 'resizing the disk failed'
+        if not err:
+            # one row: saving back the whole table (save_vm_acls) would bring back a grant an
+            # admin revoked since it was read
+            from pegaprox.core.db import get_db
+            try:
+                get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+            except Exception:
+                logging.exception(f'[client_portal] VM {new_vmid}: the ACL grant failed')
+                err = 'granting access to the VM failed'
+                # a failed commit leaves the row pending on this thread's connection, and the
+                # next commit there would grant the VM removed below
+                try:
+                    get_db().conn.rollback()
+                except Exception:
+                    pass
+            rbac.invalidate_vm_acls_cache()
         if err:
             # our clone task ended OK, so the VM on this VMID is ours to remove
             logging.error(f'[client_portal] VM {new_vmid} for {username}: {err} - removing it')
@@ -1287,23 +1363,6 @@ def _create_vm():
             rbac.quota_release(tok)
         with _vm_ids_guard:
             _vm_ids_in_flight.discard((cluster_id, new_vmid))
-
-    # save_vm_acls returns False on failure instead of raising
-    from pegaprox.utils.rbac import save_vm_acls
-    try:
-        acls = load_vm_acls()
-        acls.setdefault(cluster_id, {})[str(new_vmid)] = {'users': [username]}
-        granted = save_vm_acls(acls)
-    except Exception:
-        logging.exception(f'[client_portal] VM {new_vmid}: the ACL grant failed')
-        granted = False
-    if not granted:
-        log_audit(username, 'portal.vm_create_failed',
-                  f'Client portal: VM {new_vmid} on {cluster_id}/{node} was created but could not be '
-                  f'granted to {username}',
-                  cluster=cluster_name, cluster_id=cluster_id)
-        return {'error': 'The VM was created but could not be added to your account - contact your administrator',
-                'vmid': new_vmid}, 500
 
     log_audit(username, 'portal.vm_created',
               f'Client portal: created VM "{hostname}" (VM {new_vmid}) from template {template} on {cluster_id}/{node}',

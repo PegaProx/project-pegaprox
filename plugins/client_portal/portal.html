@@ -760,23 +760,23 @@ function renderCreateVmModal(){
         </div>
         ${tmpls.length===0?`<div style="text-align:center;padding:20px;color:var(--muted)"><p>No templates available</p><p class="text-xs mt-2">Try again shortly, or ask your administrator to allow VM templates.</p></div>`:`
         <div class="space-y-3">
-            <div><label class="text-xs" style="color:var(--muted)">Template</label>
+            <div><label for="vmT" class="text-xs" style="color:var(--muted)">Template</label>
                 <select id="vmT" class="input text-sm" onchange="pVmTpl()">${tmpls.map(t=>`<option value="${esc(''+t.vmid)}" data-disk="${diskMin(t)}" data-cores="${maxCores(t)}">${esc(t.name)}${t.disk_gb?` (${esc(''+t.disk_gb)} GB)`:''}${(t.sockets||1)>1?` · ${esc(''+t.sockets)} sockets`:''}</option>`).join('')}</select></div>
-            <div><label class="text-xs" style="color:var(--muted)">Hostname</label>
+            <div><label for="vmH" class="text-xs" style="color:var(--muted)">Hostname</label>
                 <input id="vmH" class="input text-sm" placeholder="my-vm"></div>
             <div style="display:flex;gap:8px">
-                <div style="flex:1"><label id="vmCL" class="text-xs" style="color:var(--muted)">Cores (1-${coresMax})</label>
+                <div style="flex:1"><label id="vmCL" for="vmC" class="text-xs" style="color:var(--muted)">Cores (1-${coresMax})</label>
                     <input id="vmC" type="number" min="1" max="${coresMax}" value="1" class="input text-sm"></div>
-                <div style="flex:1"><label class="text-xs" style="color:var(--muted)">RAM MB (512-${o.max_memory_mb||2048})</label>
-                    <input id="vmM" type="number" min="512" max="${o.max_memory_mb||2048}" value="1024" class="input text-sm"></div>
-                <div style="flex:1"><label id="vmDL" class="text-xs" style="color:var(--muted)">Disk GB (${minDisk}-${o.max_disk_gb||32})</label>
+                <div style="flex:1"><label for="vmM" class="text-xs" style="color:var(--muted)">RAM MB (512-${o.max_memory_mb||2048})</label>
+                    <input id="vmM" type="number" min="512" max="${o.max_memory_mb||2048}" value="${Math.min(1024,o.max_memory_mb||2048)}" class="input text-sm"></div>
+                <div style="flex:1"><label id="vmDL" for="vmD" class="text-xs" style="color:var(--muted)">Disk GB (${minDisk}-${o.max_disk_gb||32})</label>
                     <input id="vmD" type="number" min="${minDisk}" max="${o.max_disk_gb||32}" value="${minDisk}" class="input text-sm"></div>
             </div>
-            <div><label class="text-xs" style="color:var(--muted)">Login user name</label>
+            <div><label for="vmU" class="text-xs" style="color:var(--muted)">Login user name</label>
                 <input id="vmU" class="input text-sm" placeholder="admin" autocomplete="off"></div>
-            <div><label class="text-xs" style="color:var(--muted)">Password (min 8 chars)</label>
+            <div><label for="vmP" class="text-xs" style="color:var(--muted)">Password (min 8 chars)</label>
                 <input id="vmP" type="password" autocomplete="new-password" class="input text-sm"></div>
-            <div><label class="text-xs" style="color:var(--muted)">SSH public key (optional)</label>
+            <div><label for="vmK" class="text-xs" style="color:var(--muted)">SSH public key (optional)</label>
                 <input id="vmK" class="input text-sm" placeholder="ssh-ed25519 AAAA..." autocomplete="off"></div>
             ${quotaLine}
             <button id="vmBtn" class="btn btn-accent w-full" style="justify-content:center" onclick="submitCreateVm()">Create VM</button>
@@ -795,13 +795,12 @@ async function submitCreateVm(){
         cores:parseInt(g('vmC').value||'1'),memory:parseInt(g('vmM').value||'1024'),
         disk_gb:parseInt(g('vmD').value||'8'),username:(g('vmU').value||'').trim(),
         password:g('vmP').value||'',ssh_key:(g('vmK').value||'').trim()};
-    // the clone finishes before the answer, which can take a while for a full clone
-    const b=g('vmBtn');if(b){b.disabled=true;b.textContent='Creating…';}
+    const b=g('vmBtn'), m=S.modal;if(b){b.disabled=true;b.textContent='Creating…';}
     const r=await api(`${P}/vm/create`,{method:'POST',body});
     if(r){const d=await r.json().catch(()=>({}));
         if(r.ok&&d.success){toast(`VM "${d.hostname}" created (VM ${d.vmid})`,'success');
             if(d.quota_warning)toast(`Note: you are now over your quota (${(d.quota_warning.violations||[]).join(', ')})`,'info');
-            S.modal=null;setTimeout(loadVMs,2500);return;}
+            if(S.modal===m){S.modal=null;render();}setTimeout(()=>{if(S.screen==='dashboard'&&!S.modal)loadVMs();},2500);return;}
         toast(d.error||'Create failed','error');}
     else toast('Create failed','error');
     if(b){b.disabled=false;b.textContent='Create VM';}
