@@ -6532,6 +6532,20 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-stack > p, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-stack .cr-muted, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-row .cr-muted { margin: 0; font-size: 12.5px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-explain { display: block; margin-top: 2px; font-size: 12px; color: var(--cr-text-secondary); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-chip[data-on="left"] { color: var(--cr-warning); border-color: var(--cr-warning); border-style: dashed; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-stores td p { margin: 2px 0 0; font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-badges:empty { display: none; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-menu { position: fixed; left: auto; max-height: calc(100vh - 16px); overflow-y: auto; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-menu .cr-menu-item svg { flex: 0 0 auto; color: var(--cr-text-secondary); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-menu .cr-oc-menu-danger { color: var(--cr-error); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-menu .cr-oc-menu-danger svg { color: var(--cr-error); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-regions .cr-table { font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-region-row[data-change="add"] td { color: var(--cr-success); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-region-row[data-change="remove"] td { color: var(--cr-text-muted); text-decoration: line-through; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-ack { padding: 6px 8px; border: 1px solid var(--cr-warning); border-radius: 3px; background: var(--cr-warning-soft); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-array-edit { margin-top: 4px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-array-edit .cr-input { max-width: 280px; }
 
         /* -- 14. phones: the drawer and the wrapped header of #189 stay as they are -- */
         @media (max-width: 820px) {
