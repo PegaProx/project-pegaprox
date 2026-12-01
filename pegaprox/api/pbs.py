@@ -4303,6 +4303,9 @@ def scan_backup_status(cluster_id, cm):
     # Aggregate snapshots across all PBS servers linked to this cluster + the
     # cluster's local backup storages (vzdump files).
     by_vm = {}  # vmid -> {last_age_h, count_30d, encrypted, last_verify_age_h}
+    # one backup run counts once, however many places list it: a shared storage seen from
+    # two nodes, or a PBS datastore read directly and through PVE (#1402)
+    counted = set()
 
     def _bump(vmid, ts, encrypted=False, verified_ts=None):
         rec = by_vm.setdefault(int(vmid), {
@@ -4311,7 +4314,8 @@ def scan_backup_status(cluster_id, cm):
         })
         if ts and ts > rec['last_backup_ts']:
             rec['last_backup_ts'] = ts
-        if ts and ts >= cutoff_30d:
+        if ts and ts >= cutoff_30d and (rec['vmid'], ts) not in counted:
+            counted.add((rec['vmid'], ts))
             rec['count_30d'] += 1
         if encrypted:
             rec['encrypted'] = True
@@ -4379,8 +4383,23 @@ def scan_backup_status(cluster_id, cm):
     import re as _re
     _SAFE_NODE = _re.compile(r'^[a-zA-Z][a-zA-Z0-9.\-]{0,62}$')
 
+    # The direct read above covers a pbs storage only when it points at the root namespace of
+    # a PBS added here, linked and connected. Any other one (a PBS only PVE knows, a namespace)
+    # is listed through PVE, as the guest's Backups tab does. Unknown storage.cfg: read them all,
+    # the count above takes each run once. (#1402)
+    direct = [p for p in list(pbs_managers.values())
+              if cluster_id in (p.linked_clusters or []) and p.connected]
+    read_direct = set()
+    if direct:
+        for e in (_pbs_storages_of(cluster_id) or []):
+            if not _pbs_ns(e.get('namespace')) and any(_storage_is_this_pbs(e, p) for p in direct):
+                read_direct.add(str(e.get('storage') or ''))
+    # a shared storage is read once, by the first node that lists it
+    shared_taken, shared_failed = set(), set()
+
     def _scan_node(node):
-        """Returns list of (vmid, ts, encrypted, 0) tuples for one PVE node's vzdump backups."""
+        """Returns list of (vmid, ts, encrypted, verified_ts) tuples for the backup storages one
+        PVE node lists: its own, and the shared ones no other node has read."""
         bumps = []
         if not node or not _SAFE_NODE.match(node):
             return bumps
@@ -4392,24 +4411,38 @@ def scan_backup_status(cluster_id, cm):
         for s in stores:
             if 'backup' not in (s.get('content') or ''):
                 continue
-            if s.get('type') == 'pbs':
-                continue  # already counted PBS-side
             store_name = s.get('storage')
             # MK (D2 cont.) — same belt-and-suspenders for storage names
             if not store_name or not _SAFE_NODE.match(store_name):
                 continue
+            if s.get('type') == 'pbs' and store_name in read_direct:
+                continue
+            shared = bool(s.get('shared')) or s.get('type') == 'pbs'
+            if shared:
+                if store_name in shared_taken:
+                    continue
+                shared_taken.add(store_name)
             try:
                 cr = cm._api_get(f'https://{cm.host}:{cm.api_port}/api2/json/nodes/{node}/storage/{store_name}/content?content=backup')
-                items = cr.json().get('data', []) if cr.status_code == 200 else []
+                items = cr.json().get('data', []) if cr.status_code == 200 else None
             except Exception:
-                items = []
+                items = None
+            if items is None:
+                if shared:
+                    # let a later node try it; nobody did by the end = a partial scan
+                    shared_taken.discard(store_name)
+                    shared_failed.add(store_name)
+                continue
             for it in items:
                 vmid = it.get('vmid')
                 ts = it.get('ctime') or 0
                 if vmid is None:
                     continue
+                # PVE names a PBS backup's key under 'encrypted' and passes on its verify state
+                v = it.get('verification') or {}
+                verified_ts = ts if isinstance(v, dict) and v.get('state') == 'ok' else 0
                 try:
-                    bumps.append((int(vmid), ts, bool(it.get('encryption')), 0))
+                    bumps.append((int(vmid), ts, bool(it.get('encrypted') or it.get('encryption')), verified_ts))
                 except (ValueError, TypeError):
                     continue
         return bumps
@@ -4454,7 +4487,7 @@ def scan_backup_status(cluster_id, cm):
         results = run_concurrent_dict(tasks, timeout=8)
         # a None result = a fan-out task that timed out → the aggregate is partial;
         # don't pin it for the full TTL (see cache note at the top of this route)
-        _scan_complete = all(v is not None for v in results.values())
+        _scan_complete = all(v is not None for v in results.values()) and shared_failed <= shared_taken
         for bumps in results.values():
             for (vmid, ts, enc, verified_ts) in (bumps or []):
                 try:

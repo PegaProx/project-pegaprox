@@ -104,6 +104,8 @@ class _Xen:
 
 
 class _Pbs:
+    host, port, fingerprint = 'backup01.example', 8007, ''
+
     def __init__(self, linked, snapshots, connected=True):
         self.linked_clusters = linked
         self.connected = connected
@@ -160,6 +162,7 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(alert_events, '_clock', {})
     monkeypatch.setattr(clusters_mod, '_health_storage_cache', StorageDataCache(), raising=False)
     monkeypatch.setattr(pbs_mod, '_backup_status_cache', {})
+    monkeypatch.setattr(pbs_mod, '_pbs_storages_seen', {})
 
 
 # --- reading the exposition ----------------------------------------------------------------
@@ -304,6 +307,9 @@ def _backup_estate(api, pbs_connected=True):
         {'storage': 'local', 'type': 'dir', 'content': 'iso,backup'},
         {'storage': 'pbs-ds1', 'type': 'pbs', 'content': 'backup'},
         {'storage': 'local-lvm', 'type': 'lvmthin', 'content': 'images'}])
+    # pbs-ds1 is the root of ds1 on the PBS added below, so that one is read directly
+    c1.answer('/storage', [{'storage': 'pbs-ds1', 'type': 'pbs', 'server': 'backup01.example',
+                            'datastore': 'ds1', 'content': 'backup'}])
     c1.answer('/nodes/pve1/storage/local/content?content=backup', [
         {'volid': 'local:backup/vzdump-qemu-103-x.vma.zst', 'vmid': 103, 'ctime': int(NOW) - 86400 * 3},
         # a guest that is gone: no series for it
