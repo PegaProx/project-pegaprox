@@ -7431,6 +7431,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Proxmox VE refused the restore over a guest the backup is not of (code IDENTITY_MISMATCH), or an OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED), or no target storage was named while one of them is"
           }
         },
         "summary": "Restore a VM from backup",
@@ -10022,6 +10025,9 @@
           "200": {
             "description": "Success"
           },
+          "202": {
+            "description": "Leaving maintenance: the node mounts its OCFS2 datastores again first {message, job_id, code OCFS2_REJOIN_STARTED}; the job takes it out of maintenance once it is through"
+          },
           "400": {
             "description": "Bad request"
           },
@@ -10030,6 +10036,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The OCFS2 domain of the node cannot spare it now (code OCFS2_MAINTENANCE_REFUSED, reason: the gate code; a domain below three nodes takes accept_small_domain with the node name), or its rejoin could not start (code OCFS2_REJOIN_FAILED)"
           }
         },
         "parameters": [
@@ -10055,7 +10064,28 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "enable": {
+                    "type": "boolean"
+                  },
+                  "accept_small_domain": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    ],
+                    "description": "the node name: a node of an OCFS2 domain below three nodes goes into maintenance all the same"
+                  }
+                }
               }
             }
           }
@@ -10132,6 +10162,9 @@
           "200": {
             "description": "Success"
           },
+          "202": {
+            "description": "The node mounts its OCFS2 datastores again first {message, job_id, code OCFS2_REJOIN_STARTED}; the job takes it out of maintenance once it is through"
+          },
           "400": {
             "description": "Bad request"
           },
@@ -10140,6 +10173,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The OCFS2 rejoin of the node could not start, or OCFS2 changes are off and a datastore is not mounted there (code OCFS2_REJOIN_FAILED)"
           }
         },
         "parameters": [
@@ -10418,6 +10454,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The node is a node of an OCFS2 domain of the cluster (code OCFS2_DOMAIN_MEMBER): take it out of the domain first; or the removal needs SSH, which this cluster does not allow"
+          },
+          "503": {
+            "description": "Whether the node is a node of an OCFS2 domain could not be read (code OCFS2_DOMAIN_MEMBER); nothing was changed"
           }
         },
         "summary": "Remove a node from the Proxmox cluster",
@@ -10471,6 +10513,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The OCFS2 domain of the node holds the reboot or shutdown (code OCFS2_REBOOT_HELD, reason: the gate code - another node out, the domain degraded, a kernel without OCFS2 or off the tested list, a region LUN missing, a busy mount)"
           }
         },
         "summary": "Perform action on node (reboot, shutdown) - requires maintenance mode",
@@ -10935,14 +10980,29 @@
           "200": {
             "description": "Success"
           },
+          "202": {
+            "description": "method reflink: the fast clone job started: {success, method, newid, job_id}; follow it with GET .../ocfs2/fast-clone/{job_id}"
+          },
           "400": {
-            "description": "Bad request"
+            "description": "Bad request: method is neither copy nor reflink, an invalid target node or new id"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, a VM id outside the tenant range, the tenant quota, or for reflink a caller confined to part of the cluster or a request relayed from another site (code relayed), or OCFS2 changes switched off (code switched_off)"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "method reflink refused with the code of the first reason (fast_clone_off, vm_not_stopped, vm_has_snapshots, disk_elsewhere, linked_clone_source, datastore_full, domain_busy, newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally"
+          },
+          "500": {
+            "description": "The clone could not be started"
+          },
+          "503": {
+            "description": "For reflink: this is a standby instance"
           }
         },
         "summary": "Clone a VM or container",
@@ -10985,7 +11045,58 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "newid": {
+                    "type": "integer",
+                    "description": "the next free id when left out"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "full": {
+                    "type": "boolean",
+                    "description": "a full clone (default) or a linked one"
+                  },
+                  "target_node": {
+                    "type": "string"
+                  },
+                  "target_storage": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "copy",
+                      "reflink"
+                    ],
+                    "description": "reflink: a fast clone on the OCFS2 datastore of the VM, behind ocfs2_fast_clone; never falls back to a copy"
+                  },
+                  "ciuser": {
+                    "type": "string"
+                  },
+                  "cipassword": {
+                    "type": "string"
+                  },
+                  "sshkeys": {
+                    "type": "string"
+                  },
+                  "ipconfig0": {
+                    "type": "string"
+                  },
+                  "ipconfig1": {
+                    "type": "string"
+                  },
+                  "nameserver": {
+                    "type": "string"
+                  },
+                  "searchdomain": {
+                    "type": "string"
+                  }
+                }
               }
             }
           }
@@ -16070,6 +16181,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The migration preflight blocks it, the login of the target cluster may make no migration token, or an OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           }
         },
         "summary": "High-level cross-cluster migration API",
@@ -25689,6 +25803,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           }
         },
         "summary": "Execute a storage migration (move disk to different storage)",
@@ -35762,7 +35879,7 @@
           }
         },
         "summary": "Start a rolling update across all cluster nodes",
-        "description": "MK: Fixed GitHub Issue - skip up-to-date nodes and configurable timeout\n\nParameters (via JSON body):\n- include_reboot: bool - Whether to reboot nodes after update (default: False), needs node.reboot\n- node_order: list - Custom order of nodes to update\n- skip_up_to_date: bool - Skip nodes that have no updates available (default: True)\n- force_all: bool - Force update all nodes even if up-to-date (default: False)\n- skip_evacuation: bool - Update without moving the guests off first (default: False, not recommended)\n- wait_for_reboot: bool - Wait until a rebooted node is back before the next one (default: True)\n- pause_on_evacuation_error: bool - Pause the run when a guest cannot be moved (default: True)\n- allow_local_disks: bool - Live-migrate guests on local storage with --with-local-disks\n  instead of skipping them (default: False); the disks are copied over the network\n- migrate_templates: bool - Move the node's templates with it, offline (default: False, Proxmox only)\n- relax_anti_affinity: bool - Let negative affinity rules give way during the run (default: False, Proxmox only)\n- ceph_health_gate: str - 'off', 'degraded' or 'strict': hold the run when Ceph does not\n  come back healthy after a node (default: 'off')\n- evacuation_timeout: int - Timeout in seconds for VM evacuation (default: 1800 = 30 min)\n- update_timeout: int - Timeout in seconds for apt upgrade (default: 900 = 15 min)\n- reboot_timeout: int - Timeout in seconds for node reboot (default: 600 = 10 min)\n  (the three timeouts are clamped to 60-7200)\n- notify_channels: list - Alert channel ids (GET /api/alert-channels) that get\n  rolling_update.started, rolling_update.paused, rolling_update.interrupted and\n  rolling_update.finished (default: none)\n\nMK Oct 2026 - the run is kept in rolling_update_runs (core/rolling_runs.py) and refused\nwhile another one of the cluster is running or paused, across restarts too.",
+        "description": "MK: Fixed GitHub Issue - skip up-to-date nodes and configurable timeout\n\nParameters (via JSON body):\n- include_reboot: bool - Whether to reboot nodes after update (default: False), needs node.reboot\n- node_order: list - Custom order of nodes to update\n- skip_up_to_date: bool - Skip nodes that have no updates available (default: True)\n- force_all: bool - Force update all nodes even if up-to-date (default: False)\n- skip_evacuation: bool - Update without moving the guests off first (default: False, not recommended)\n- wait_for_reboot: bool - Wait until a rebooted node is back before the next one (default: True)\n- pause_on_evacuation_error: bool - Pause the run when a guest cannot be moved (default: True)\n- allow_local_disks: bool - Live-migrate guests on local storage with --with-local-disks\n  instead of skipping them (default: False); the disks are copied over the network\n- migrate_templates: bool - Move the node's templates with it, offline (default: False, Proxmox only)\n- relax_anti_affinity: bool - Let negative affinity rules give way during the run (default: False, Proxmox only)\n- ocfs2_packages: bool - Update the held OCFS2 packages of a node while it is out of its domain\n  (default: False, Proxmox only)\n- ceph_health_gate: str - 'off', 'degraded' or 'strict': hold the run when Ceph does not\n  come back healthy after a node (default: 'off')\n- evacuation_timeout: int - Timeout in seconds for VM evacuation (default: 1800 = 30 min)\n- update_timeout: int - Timeout in seconds for apt upgrade (default: 900 = 15 min)\n- reboot_timeout: int - Timeout in seconds for node reboot (default: 600 = 10 min)\n  (the three timeouts are clamped to 60-7200)\n- notify_channels: list - Alert channel ids (GET /api/alert-channels) that get\n  rolling_update.started, rolling_update.paused, rolling_update.interrupted and\n  rolling_update.finished (default: none)\n\nMK Oct 2026 - the run is kept in rolling_update_runs (core/rolling_runs.py) and refused\nwhile another one of the cluster is running or paused, across restarts too.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -35852,7 +35969,7 @@
             "description": "Success"
           },
           "400": {
-            "description": "Bad request"
+            "description": "Bad request: not paused, nothing to accept for this pause, or the node name not typed for ocfs2_domain_small (code typed)"
           },
           "401": {
             "description": "Not authenticated"
@@ -35862,7 +35979,7 @@
           }
         },
         "summary": "Continue a paused rolling update",
-        "description": "MK Oct 2026 - one that no worker waits for here (interrupted by a restart or a switch to\nanother instance, or paused before one) gets a worker that looks at its node again and\ngoes on from the phase it was in. A run paused for its quorum looks at it again on a\nContinue; {\"accept_quorum_risk\": true} takes that one node down all the same.",
+        "description": "MK Oct 2026 - one that no worker waits for here (interrupted by a restart or a switch to\nanother instance, or paused before one) gets a worker that looks at its node again and\ngoes on from the phase it was in. A run paused for its quorum looks at it again on a\nContinue; {\"accept_quorum_risk\": true} takes that one node down all the same. One paused\nby its OCFS2 domain goes on past a busy mount with {\"accept_ocfs2_risk\": true}, past a domain\nbelow three nodes only with the node name in \"typed\"; nothing else of the domain is\naccepted.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -35878,7 +35995,33 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "accept_quorum_risk": {
+                    "type": "boolean",
+                    "description": "a run paused for its quorum goes on"
+                  },
+                  "accept_ocfs2_risk": {
+                    "type": "boolean",
+                    "description": "a run its OCFS2 domain paused goes on past ocfs2_busy or ocfs2_domain_small"
+                  },
+                  "typed": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    ],
+                    "description": "the node name, for ocfs2_domain_small"
+                  }
+                }
               }
             }
           }
@@ -44678,6 +44821,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           }
         },
         "summary": "Kick off async deployment. Body: {template_id, node, storage, vmid?, name?}.",
@@ -54952,7 +55098,22 @@
                 "datastore-import",
                 "datastore-delete",
                 "datastore-mount",
-                "scripts-update"
+                "scripts-update",
+                "heartbeat-add",
+                "heartbeat-release",
+                "regions-apply",
+                "node-add",
+                "node-remove",
+                "node-dead",
+                "datastore-rescan",
+                "datastore-grow",
+                "datastore-evacuate",
+                "maint-leave",
+                "maint-rejoin",
+                "maint-packages",
+                "guests-recover",
+                "datastore-fsck",
+                "datastore-slots"
               ]
             },
             "description": "The change to plan"
@@ -54973,7 +55134,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "domain-create: the WWIDs of the heartbeat LUNs, comma separated"
+            "description": "domain-create: the WWIDs of up to 5 heartbeat LUNs besides the datastore LUN, comma separated"
           },
           {
             "name": "arrays",
@@ -54982,7 +55143,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "domain-create: one array or controller label per heartbeat LUN, comma separated, in the order of hb"
+            "description": "domain-create: one array or controller name per heartbeat LUN, comma separated, in the order of hb; an empty one leaves it to what the probe finds"
           },
           {
             "name": "name",
@@ -55039,7 +55200,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "datastore-create, datastore-import: the WWID of the LUN"
+            "description": "domain-create, datastore-create, datastore-import: the WWID of the datastore LUN; heartbeat-add: of the LUN to format"
           },
           {
             "name": "storeid",
@@ -55048,7 +55209,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "datastore-create, datastore-import, datastore-delete, datastore-mount: the storage id"
+            "description": "domain-create, datastore-create, datastore-import, datastore-delete, datastore-mount, datastore-rescan, datastore-grow, datastore-evacuate, datastore-fsck, datastore-slots: the storage id"
           },
           {
             "name": "slots",
@@ -55059,7 +55220,7 @@
               "minimum": 0,
               "maximum": 255
             },
-            "description": "datastore-create: node slots, 0 for twice the nodes of the domain (default 0)"
+            "description": "domain-create, datastore-create: node slots, 0 for twice the nodes of the domain (default 0); datastore-slots: the node slots it gets, more than it has"
           },
           {
             "name": "snapshot_mode",
@@ -55127,6 +55288,194 @@
               ]
             },
             "description": "datastore-mount: 1 brings back a datastore whose fsck did not end clean (default 0)"
+          },
+          {
+            "name": "array",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create, datastore-create, datastore-import, heartbeat-add: the array or controller of the LUN; left out, the probe tells it"
+          },
+          {
+            "name": "region_pref",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "prefer",
+                "exclude"
+              ]
+            },
+            "description": "datastore-create, datastore-import: whether the LUN should carry a heartbeat region (default auto)"
+          },
+          {
+            "name": "region_target",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                3,
+                4,
+                5
+              ]
+            },
+            "description": "domain-create, regions-apply: heartbeat regions the domain aims for (default 4)"
+          },
+          {
+            "name": "primary_array",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "domain-create, regions-apply: the array whose outage the domain does not survive"
+          },
+          {
+            "name": "placement_ack",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "every op that may move regions: 1 accepts that one array carries half or more of them (default 0)"
+          },
+          {
+            "name": "single_region_ack",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "domain-create: 1 starts the domain with one region when fewer than 3 LUNs can carry one (default 0)"
+          },
+          {
+            "name": "keep_as_heartbeat",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "datastore-delete: 1 keeps the LUN as a heartbeat LUN when its region cannot go (default 0)"
+          },
+          {
+            "name": "wwids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "heartbeat-release: 1 to 5 heartbeat LUNs, comma separated"
+          },
+          {
+            "name": "adopt",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "regions-apply: 1 takes the nodes' state into the database, nothing changes on a node (default 0)"
+          },
+          {
+            "name": "absent_ok",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "regions-apply: 1 goes ahead without the nodes that are off (default 0)"
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+            },
+            "description": "node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the job install what the node lacks); maint-leave, maint-rejoin, maint-packages: the node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one"
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "check",
+                "repair"
+              ]
+            },
+            "description": "datastore-fsck: check (the default, changes nothing) or repair"
+          },
+          {
+            "name": "remount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "datastore-fsck: 0 leaves the datastore offline after a clean run (default 1)"
+          },
+          {
+            "name": "stop_guests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "description": "datastore-slots: 1 shuts the guests with a disk on it down first and starts them again at the end (default 0)"
+          },
+          {
+            "name": "guests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "guests-recover: the VM ids to stop, move and start again, 1 to 20, comma separated"
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+            },
+            "description": "guests-recover: the healthy node they start on"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -55181,7 +55530,7 @@
             "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
           }
         },
-        "summary": "Prepare the OCFS2 domain of the plan agreed to: firewall, packages, node files, heartbeat LUNs, o2cb",
+        "summary": "Prepare the OCFS2 domain of the plan agreed to with its first datastore: firewall, packages, node files, mkfs, heartbeat regions, o2cb, the storage",
         "parameters": [
           {
             "name": "cluster_id",
@@ -55200,7 +55549,8 @@
                 "type": "object",
                 "required": [
                   "nodes",
-                  "hb",
+                  "wwid",
+                  "storeid",
                   "digest",
                   "password",
                   "typed"
@@ -55212,13 +55562,59 @@
                       "type": "string"
                     }
                   },
+                  "wwid": {
+                    "type": "string",
+                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                  },
+                  "storeid": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$"
+                  },
+                  "slots": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  },
+                  "snapshot_mode": {
+                    "type": "string",
+                    "enum": [
+                      "internal",
+                      "volume-chain"
+                    ]
+                  },
+                  "preallocation": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "metadata",
+                      "falloc",
+                      "full"
+                    ],
+                    "description": "how new disks take their space (default off: thin)"
+                  },
+                  "guest_trim": {
+                    "type": "boolean",
+                    "description": "discard=on on the disks PegaProx puts there"
+                  },
+                  "space_reclaim": {
+                    "type": "string",
+                    "enum": [
+                      "daily",
+                      "off"
+                    ],
+                    "description": "the daily trim that hands freed space back to the array (default daily)"
+                  },
+                  "array": {
+                    "type": "string",
+                    "description": "array or controller of the datastore LUN"
+                  },
                   "hb": {
                     "type": "array",
+                    "maxItems": 5,
                     "items": {
                       "type": "object",
                       "required": [
-                        "wwid",
-                        "array"
+                        "wwid"
                       ],
                       "properties": {
                         "wwid": {
@@ -55230,6 +55626,24 @@
                         }
                       }
                     }
+                  },
+                  "region_target": {
+                    "type": "integer",
+                    "enum": [
+                      3,
+                      4,
+                      5
+                    ]
+                  },
+                  "primary_array": {
+                    "type": "string"
+                  },
+                  "placement_ack": {
+                    "type": "boolean"
+                  },
+                  "single_region_ack": {
+                    "type": "boolean",
+                    "description": "start with one heartbeat region when fewer than 3 LUNs can carry one"
                   },
                   "name": {
                     "type": "string"
@@ -55469,6 +55883,23 @@
                     ],
                     "description": "the daily trim that hands freed space back to the array (default daily)"
                   },
+                  "array": {
+                    "type": "string",
+                    "description": "array or controller of the LUN; left out, the probe tells it"
+                  },
+                  "region_pref": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "prefer",
+                      "exclude"
+                    ],
+                    "description": "whether the LUN should carry a heartbeat region (default auto)"
+                  },
+                  "placement_ack": {
+                    "type": "boolean",
+                    "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
                   "digest": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{64}$",
@@ -55604,6 +56035,23 @@
                     ],
                     "description": "the daily trim that hands freed space back to the array (default daily)"
                   },
+                  "array": {
+                    "type": "string",
+                    "description": "array or controller of the LUN; left out, the probe tells it"
+                  },
+                  "region_pref": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "prefer",
+                      "exclude"
+                    ],
+                    "description": "whether the LUN should carry a heartbeat region (default auto)"
+                  },
+                  "placement_ack": {
+                    "type": "boolean",
+                    "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
                   "digest": {
                     "type": "string",
                     "pattern": "^[0-9a-f]{64}$",
@@ -55722,6 +56170,13 @@
                   "password": {
                     "type": "string",
                     "description": "the caller's own password"
+                  },
+                  "keep_as_heartbeat": {
+                    "type": "boolean",
+                    "description": "keep the LUN as a heartbeat LUN of the domain when its region cannot go"
+                  },
+                  "placement_ack": {
+                    "type": "boolean"
                   }
                 }
               }
@@ -56194,6 +56649,2255 @@
         "x-pegaprox-permissions": [
           "cluster.admin"
         ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/heartbeat-luns": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_heartbeat_add_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Format a LUN every node sees as a heartbeat LUN of the domain and make it a region on every node",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "wwid",
+                  "digest",
+                  "password",
+                  "typed"
+                ],
+                "properties": {
+                  "wwid": {
+                    "type": "string",
+                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                  },
+                  "array": {
+                    "type": "string"
+                  },
+                  "placement_ack": {
+                    "type": "boolean",
+                    "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/heartbeat-luns/release": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_heartbeat_release_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Heartbeat LUNs stop being regions on every node, another LUN taking their place first where the domain needs one",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "wwids",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "wwids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                    },
+                    "minItems": 1,
+                    "maxItems": 5
+                  },
+                  "placement_ack": {
+                    "type": "boolean",
+                    "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/regions": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_regions_apply_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Rebalance or repair the heartbeat regions of the domain, take the nodes' state into the database, or rewrite stopped nodes",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "region_target": {
+                    "type": "integer",
+                    "enum": [
+                      3,
+                      4,
+                      5
+                    ]
+                  },
+                  "primary_array": {
+                    "type": "string"
+                  },
+                  "placement_ack": {
+                    "type": "boolean",
+                    "description": "accept that one array carries half or more of the heartbeat regions"
+                  },
+                  "adopt": {
+                    "type": "boolean",
+                    "description": "take the nodes' state into the database; nothing changes on a node"
+                  },
+                  "absent_ok": {
+                    "type": "boolean",
+                    "description": "go ahead without the nodes that are off; they get the new list before they mount again"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/luns/{wwid}": {
+      "put": {
+        "operationId": "ocfs2.ocfs2_lun_update_put",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved: {success, lun}"
+          },
+          "400": {
+            "description": "Bad request: not a WWID, neither array nor region_pref, or a value they do not take"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found, or no OCFS2 domain of this cluster owns the LUN"
+          },
+          "500": {
+            "description": "The LUN could not be saved"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "The array of a LUN of the domain (null: what the probe finds) and whether it should carry a heartbeat region; the database only",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wwid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "array": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "the array or controller, null for the detected one"
+                  },
+                  "region_pref": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "prefer",
+                      "exclude"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/nodes": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_node_add_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Add a node of the cluster to the OCFS2 domain: its SAN and node files, every member one at a time, o2cb, the datastores",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+                  },
+                  "packages": {
+                    "type": "boolean",
+                    "description": "let the job install the packages the node lacks (default false)"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}": {
+      "delete": {
+        "operationId": "ocfs2.ocfs2_node_remove_delete",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Take a node that is up out of the OCFS2 domain, take back an add that did not finish, or clean a node that left",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}/dead": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_node_dead_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not the node name"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Take a dead node out of the OCFS2 domain once it is out of the corosync membership and silent on every region",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password",
+                  "typed"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 1,
+                    "description": "the node name, as the plan asks (confirm.type_text)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/rescan": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_rescan_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions (cluster.admin and storage.config on the whole cluster), code switched_off while OCFS2 changes are off, or code grow_switched_off while online grow is off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Rescan the LUN of a datastore: every path reads its size again, then the multipath maps follow, one node at a time",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/grow": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_grow_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions (cluster.admin and storage.config on the whole cluster), code switched_off while OCFS2 changes are off, or code grow_switched_off while online grow is off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Grow the filesystem of a datastore online to the size every node sees; it never shrinks again",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/evacuate": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_evacuate_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.config is missing on a guest with a disk to move (code guest_permission)"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Move every disk of a datastore to the other datastores of the domain, each within the fill limit of its target",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}/rejoin": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_node_rejoin_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Bring a node back into its domain: marker off, o2cb and the SAN unit up, every datastore mounted and probed",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/ocfs2/kernels": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_kernels_list_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "The list: {kernels [{kernel, kind, source (shipped or admin), result, note, added_by, added_at}], shipped [release], list_version}"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)"
+          },
+          "500": {
+            "description": "The tested kernels could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance: the active one keeps the tested kernels"
+          }
+        },
+        "summary": "The kernels OCFS2 ran on: those PegaProx ships, known bad ones, and what administrators added",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      },
+      "post": {
+        "operationId": "ocfs2.ocfs2_kernels_add_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Added: the list with success true"
+          },
+          "400": {
+            "description": "Bad request: no kernel release or series, or a note that is too long"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)"
+          },
+          "409": {
+            "description": "The kernel is on the shipped list (kernel_shipped) or listed already (kernel_listed)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "Mark a kernel release or series as tested for OCFS2: a node of a domain then reboots into it",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kernel",
+                  "password"
+                ],
+                "properties": {
+                  "kernel": {
+                    "type": "string",
+                    "description": "a release as uname -r prints it, or a series X.Y"
+                  },
+                  "note": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/api/ocfs2/kernels/{kernel}": {
+      "delete": {
+        "operationId": "ocfs2.ocfs2_kernels_remove_delete",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed: the list with success true"
+          },
+          "400": {
+            "description": "Bad request: no kernel release or series, or no JSON object"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)"
+          },
+          "404": {
+            "description": "The kernel is not on the list"
+          },
+          "409": {
+            "description": "The kernel is on the shipped list and stays (kernel_shipped)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "Take a kernel an administrator added off the tested list; the shipped ones stay",
+        "parameters": [
+          {
+            "name": "kernel",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "password"
+                ],
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options": {
+      "put": {
+        "operationId": "ocfs2.ocfs2_datastore_options_put",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim}, affects (\"new disks only\" after a preallocation change)}"
+          },
+          "202": {
+            "description": "The daily trim changes through a job that writes the reclaim file on every node: {success, datastore, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: not a storage id, or fill_limit, preallocation, guest_trim and space_reclaim of the values listed, at least one of them"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions (cluster.admin and storage.config), the caller does not reach the whole cluster, or code switched_off for anything but fill_limit while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found, or no OCFS2 datastore PegaProx manages under this id"
+          },
+          "409": {
+            "description": "Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad; the datastore is held offline or under fsck (datastore_offline, fsck_running, offline_state_unknown); another job works on the domain (domain_job_running, claim_held, jobs_unreadable); the datastore left the database meanwhile (datastore_gone)"
+          },
+          "500": {
+            "description": "The datastores could not be read, or the database did not keep the change (the storage is put back, or both values are named)"
+          },
+          "502": {
+            "description": "Proxmox VE did not read or did not take the preallocation of the storage"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "fill_limit": {
+                    "type": "integer",
+                    "minimum": 80,
+                    "maximum": 95,
+                    "description": "from this fill level PegaProx makes no new disks, clones or snapshots there; taken while OCFS2 changes are off too"
+                  },
+                  "preallocation": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "metadata",
+                      "falloc",
+                      "full"
+                    ],
+                    "description": "how new disks take their space (default off: thin)"
+                  },
+                  "guest_trim": {
+                    "type": "boolean",
+                    "description": "discard=on on the disks PegaProx puts there"
+                  },
+                  "space_reclaim": {
+                    "type": "string",
+                    "enum": [
+                      "daily",
+                      "off"
+                    ],
+                    "description": "the daily trim that hands freed space back to the array (default daily)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/drive-fix": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_drive_fix_start_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: guests is no list of {vmid, drives}, what names another change, or a VM or drive the status does not list for this fix"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
+          },
+          "404": {
+            "description": "Cluster not found, or PegaProx manages no OCFS2 datastore in this cluster"
+          },
+          "409": {
+            "description": "No VM is listed with a drive this fix changes, or a drive fix runs in this cluster already"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "discard=on and werror/rerror=stop on the guest disks the status lists for them, as a job",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "guests": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "vmid"
+                      ],
+                      "properties": {
+                        "vmid": {
+                          "type": "integer"
+                        },
+                        "drives": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "description": "The guests and drives to change; left out or empty: every guest the status lists"
+                  },
+                  "what": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "discard",
+                        "error_policy"
+                      ]
+                    },
+                    "description": "discard=on, werror/rerror=stop; both when left out"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/guests-recover": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_guests_recover_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.migrate is missing on one of the guests"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Stop the listed guests, move them offline to a healthy node of the domain and start them there; one not confirmed stopped stays where it is",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "guests",
+                  "target",
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "guests": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "minItems": 1,
+                    "maxItems": 20
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "the domain node the guests start on"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "vm.migrate"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/fast-clone": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_fast_clone_check_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "{eligible, datastore, storage, refusals [{code, severity, message}], disks [{key, volume, size_bytes}], features_known}; refusals carry fast_clone_off while the switch is off"
+          },
+          "400": {
+            "description": "Bad request: node, vmid, target_storage or target_node is not one"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions (vm.clone on the VM), or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "500": {
+            "description": "Whether a fast clone is possible could not be told"
+          },
+          "503": {
+            "description": "This is a standby instance, or the cluster is not connected"
+          }
+        },
+        "summary": "Whether ?node=&vmid= can be cloned fast on its OCFS2 datastore, and why not; reads Proxmox VE, never a node",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node of the VM"
+          },
+          {
+            "name": "vmid",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The VM"
+          },
+          {
+            "name": "target_storage",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The storage the clone is asked for; a fast clone stays on the source one"
+          },
+          {
+            "name": "target_node",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node the clone is made on; the source node when left out"
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.clone"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/fast-clone/{job_id}": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_fast_clone_job_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "{id, state, error, created_at, finished_at, newid, steps}"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions (vm.clone), or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "No fast clone job of this id that the caller started (a cluster.admin sees every one)"
+          },
+          "500": {
+            "description": "The job could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance"
+          }
+        },
+        "summary": "A fast clone job: for whoever started it, or a cluster.admin",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.clone"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/locks": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_datastore_locks_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "The oldest waiters on that node: {storeid, node, stats (false: the kernel keeps no lock times, null: unknown), lockres, waiting, waiters [{lock, type, inode, path, vmid, wait_ms, level, wants, master, master_number, holders [{node, level}] | null, waiting_on_master [{node, level, queue}] | null}], unread [the masters that gave no answer]}"
+          },
+          "400": {
+            "description": "Bad request: no datastore id, no node or one outside the domain, or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or the datastore is none of an OCFS2 domain PegaProx manages here"
+          },
+          "409": {
+            "description": "Another OCFS2 read of this cluster runs (code OCFS2_READ_BUSY)"
+          },
+          "500": {
+            "description": "The lock waits could not be read"
+          },
+          "502": {
+            "description": "The node gave no whole answer: no login, debugfs.ocfs2 missing, or the datastore is not mounted there"
+          },
+          "503": {
+            "description": "This is a standby instance, or the cluster is not connected"
+          }
+        },
+        "summary": "Who waits for which cluster lock of a datastore on ?node=, and who holds it; reads the nodes live",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The node of the domain whose lock waiters to read"
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/fsck": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_fsck_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; it needs cluster.admin and storage.config"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Take a datastore offline on every node and run fsck.ocfs2 on one, check or repair; mounted again once it ends clean",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "check",
+                      "repair"
+                    ],
+                    "description": "check (fsck.ocfs2 -fn, changes nothing, the default) or repair (-fy)"
+                  },
+                  "node": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+                    "description": "the node that runs fsck; left out, the fit node with the lowest o2cb number"
+                  },
+                  "remount": {
+                    "type": "boolean",
+                    "description": "mount it again once fsck ends clean (default true)"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the storeid, whole: asked for a repair and for a slot change (confirm.type_text of the plan)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/slots": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_datastore_slots_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job started: {success, job_id, job}"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; it needs cluster.admin and storage.config, and with stop_guests vm.stop and vm.start on every guest it shuts down (code guest_permission)"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Raise the node slots of a datastore: offline on every node, tunefs.ocfs2 -N, a check, mounted again",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "slots",
+                  "digest",
+                  "password",
+                  "typed"
+                ],
+                "properties": {
+                  "slots": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 255,
+                    "description": "the node slots it gets, more than it has"
+                  },
+                  "stop_guests": {
+                    "type": "boolean",
+                    "description": "shut the guests with a disk on it down through Proxmox VE first and start them again at the end (default false: running guests refuse)"
+                  },
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the storeid, whole: asked for a repair and for a slot change (confirm.type_text of the plan)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin",
+          "storage.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/support-bundles": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_support_bundle_create_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "Collecting: {success, bundle_id, bundle}"
+          },
+          "400": {
+            "description": "Bad request: domain is not the name of a domain, or not a Proxmox VE cluster"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or PegaProx knows no OCFS2 domain of that name in this cluster"
+          },
+          "409": {
+            "description": "A bundle of this cluster is being collected (code bundle_running, with its bundle_id), or others are (code bundle_busy)"
+          },
+          "429": {
+            "description": "6 bundles of this cluster in the last hour (code bundle_rate)"
+          },
+          "500": {
+            "description": "The support bundle could not be started"
+          },
+          "503": {
+            "description": "This is a standby instance, or the cluster is not connected"
+          }
+        },
+        "summary": "Collect the support bundle of one OCFS2 domain from its nodes and from PegaProx; reads only, kept one hour",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "domain"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                    "description": "the OCFS2 domain, managed or discovered"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_support_bundle_get_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request: not the id of a support bundle"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or the bundle is gone (code bundle_gone): it expired, or PegaProx restarted or failed over"
+          },
+          "503": {
+            "description": "This is a standby instance: support bundles are kept on the active one"
+          }
+        },
+        "summary": "A support bundle of the cluster: running, done or failed, per node what was read, its size and sha256",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bundle_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ],
+        "description": "The state of a support bundle of this cluster that this instance holds: {id, domain, state (running, done, failed), nodes {node: {state, bytes, cut, error}}, size_bytes, sha256, created_at, expires_at, error, filename}"
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}/download": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_support_bundle_download_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "The bundle, application/gzip, as an attachment"
+          },
+          "400": {
+            "description": "Bad request: not the id of a support bundle"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or the bundle is gone (code bundle_gone): it expired, or PegaProx restarted or failed over"
+          },
+          "409": {
+            "description": "The bundle is still being collected (code bundle_running) or failed (code bundle_failed)"
+          },
+          "503": {
+            "description": "This is a standby instance: support bundles are kept on the active one"
+          }
+        },
+        "summary": "The file of a finished support bundle, application/gzip",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bundle_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
+        ],
+        "description": "The file of a support bundle of this cluster that this instance holds, application/gzip, once it is done; X-Content-SHA256 carries its sha256"
       }
     },
     "/api/clusters/{cluster_id}/nodes/{node}/shellws": {
