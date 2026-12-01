@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 2
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Before the gate as well, so the gate runs after every datastore unit without naming one.
 # The start allows what ocfs2-mount waits one after the other: 120 s for the map, 20 s for

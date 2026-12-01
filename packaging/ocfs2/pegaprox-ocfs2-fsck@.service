@@ -1,0 +1,20 @@
+# PegaProx OCFS2 node bundle 2
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# One filesystem check of datastore %i, started by PegaProx on one node while the datastore
+# is offline on every node. Never restarted and never stopped by hand: a repair cut off
+# halfway leaves more damage than it found. A shutdown waits up to 30 minutes for it.
+# KillMode=mixed: a stop sends TERM to the wrapper alone, which waits for fsck.ocfs2. Sent to
+# fsck.ocfs2 too, as control-group does, it ends the run with exit 1, the same exit as a
+# repair that worked. Only the SIGKILL after TimeoutStopSec goes to both.
+[Unit]
+Description=PegaProx OCFS2 filesystem check of %i
+Requires=o2cb.service
+After=o2cb.service
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+TimeoutStopSec=1800
+KillMode=mixed
+ExecStart=/usr/lib/pegaprox/ocfs2-fsck %i

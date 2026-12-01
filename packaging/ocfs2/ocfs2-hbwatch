@@ -1,0 +1,178 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 2
+#
+# pegaprox-ocfs2-hbwatch.service: reads the disk heartbeat of every live region every 2 s
+# and keeps how long its write has been pending, because the status look of PegaProx comes
+# every 5 minutes and a stall of 40 s falls between two of them nearly always. o2hb fences
+# the node once a region's write waits the dead time ((dead_threshold - 1) x 2 s); half of
+# it is where the kernel starts its timeout negotiation, a quarter is early enough to look.
+#
+# Per live region it keeps the last value, the worst of the last hour (twelve 5-minute
+# buckets) and of the last day (24 hourly ones), the time and the count of samples at or
+# above 25 and 50 % of the dead time. The state goes to /run/pegaprox-ocfs2/hbwatch as a
+# whole file (a temporary one renamed over it) every 10 s, and at once when a region
+# crosses 25 or 50 %, which is also logged, once per episode; an episode ends below 10 %.
+# A region that is not live yet is left out: before it arms, its value means nothing.
+#
+# Reads only: debugfs (o2hb) and configfs (the dead threshold). Without o2hb loaded it goes
+# on and says "o2hb 0". "ocfs2-hbwatch <n>" takes n samples and ends, for a look by hand.
+#
+# NS Dec 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+STEP=2
+WRITE_EVERY=10
+DIR=$ROOT/run/pegaprox-ocfs2
+STATE=$DIR/hbwatch
+O2HB=$ROOT/sys/kernel/debug/o2hb
+CFG=$ROOT/sys/kernel/config/cluster
+UUID_RX='^[0-9A-F]{32}$'
+
+COUNT=${1:-0}
+case $COUNT in ''|*[!0-9]*) echo "usage: ocfs2-hbwatch [samples]"; exit 2 ;; esac
+COUNT=$((10#$COUNT))
+
+log() { printf 'pegaprox-ocfs2-hbwatch: %s\n' "$*"; }
+
+HOST=$(hostname -s 2>/dev/null || true)
+[[ $HOST =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || HOST=this-node
+
+NOW=0
+clock() {
+    local t
+    t=$(date +%s 2>/dev/null) || t=
+    case $t in ''|*[!0-9]*) NOW=$((NOW + STEP)) ;; *) NOW=$((10#$t)) ;; esac
+}
+
+# the dead time of the one o2cb cluster in configfs, in ms; - with none or with several
+DEAD=-
+dead_time() {
+    local f t='' n=0
+    for f in "$CFG"/*/heartbeat/dead_threshold; do
+        [ -f "$f" ] || continue
+        n=$((n + 1))
+        t=; IFS= read -r t 2>/dev/null < "$f" || true
+    done
+    DEAD=-
+    if [ "$n" = 1 ] && [[ $t =~ ^[0-9]{1,4}$ ]] && [ "$((10#$t))" -ge 2 ]; then
+        DEAD=$(((10#$t - 1) * 2000))
+    fi
+}
+
+declare -A NUM=() CUR=() B5=() S5=() BH=() SH=() SLOW_AT=() HUNG_AT=() SLOW_N=() HUNG_N=() SLOW_EP=() HUNG_EP=()
+LIVE=()
+O2HB_UP=0
+FAILED_LAST=0
+FAILED_MAX=0
+CROSSED=0
+
+sample() {
+    local -a live=() failed=()
+    local d u num ms pct k s
+    LIVE=()
+    O2HB_UP=0
+    if IFS=' ' read -r -a live 2>/dev/null < "$O2HB/live_regions"; then O2HB_UP=1; fi
+    if [ "$O2HB_UP" = 1 ] && IFS=' ' read -r -a failed 2>/dev/null < "$O2HB/failed_regions" && [ "${#failed[@]}" -gt 0 ]; then
+        FAILED_LAST=$NOW
+        [ "${#failed[@]}" -le "$FAILED_MAX" ] || FAILED_MAX=${#failed[@]}
+    fi
+    if [ "$O2HB_UP" = 0 ] || [ "${#live[@]}" -eq 0 ]; then return 0; fi
+    for d in "$O2HB"/*/; do
+        u=${d%/}; u=${u##*/}
+        [[ $u =~ $UUID_RX ]] || continue
+        num=; IFS= read -r num 2>/dev/null < "$d/num" || true
+        [[ $num =~ ^[0-9]{1,2}$ ]] || continue
+        case " ${live[*]} " in *" $num "*) ;; *) continue ;; esac
+        ms=; IFS= read -r ms 2>/dev/null < "$d/elapsed_time_in_ms" || true
+        [[ $ms =~ ^[0-9]{1,12}$ ]] || continue
+        ms=$((10#$ms))
+        LIVE+=("$u")
+        NUM[$u]=$num
+        CUR[$u]=$ms
+        s=$((NOW / 300)); k=$u.$((s % 12))
+        if [ "${S5[$k]:-}" != "$s" ]; then S5[$k]=$s; B5[$k]=0; fi
+        [ "$ms" -le "${B5[$k]}" ] || B5[$k]=$ms
+        s=$((NOW / 3600)); k=$u.$((s % 24))
+        if [ "${SH[$k]:-}" != "$s" ]; then SH[$k]=$s; BH[$k]=0; fi
+        [ "$ms" -le "${BH[$k]}" ] || BH[$k]=$ms
+        [ "$DEAD" != - ] || continue
+        pct=$((ms * 100 / DEAD))
+        if [ "$pct" -ge 25 ]; then
+            SLOW_AT[$u]=$NOW; SLOW_N[$u]=$((${SLOW_N[$u]:-0} + 1))
+            if [ -z "${SLOW_EP[$u]:-}" ]; then
+                SLOW_EP[$u]=1; CROSSED=1
+                log "region $u on $HOST: heartbeat write pending $((ms / 1000)) s ($pct % of the dead time)"
+            fi
+        fi
+        if [ "$pct" -ge 50 ]; then
+            HUNG_AT[$u]=$NOW; HUNG_N[$u]=$((${HUNG_N[$u]:-0} + 1))
+            if [ -z "${HUNG_EP[$u]:-}" ]; then
+                HUNG_EP[$u]=1; CROSSED=1
+                log "region $u on $HOST: heartbeat write pending $((ms / 1000)) s ($pct % of the dead time), the kernel negotiates its timeout now"
+            fi
+        fi
+        if [ "$pct" -lt 10 ]; then SLOW_EP[$u]=; HUNG_EP[$u]=; fi
+    done
+}
+
+# the worst of the buckets of region $1 within the last $3 slots of $2 seconds
+PEAK=0
+peak() {
+    local u=$1 len=$2 n=$3 s k i
+    PEAK=0
+    s=$((NOW / len))
+    for ((i = 0; i < n; i++)); do
+        k=$u.$i
+        if [ "$len" = 300 ]; then
+            [ -n "${S5[$k]:-}" ] && [ $((s - ${S5[$k]})) -lt "$n" ] && [ "${B5[$k]}" -gt "$PEAK" ] && PEAK=${B5[$k]}
+        else
+            [ -n "${SH[$k]:-}" ] && [ $((s - ${SH[$k]})) -lt "$n" ] && [ "${BH[$k]}" -gt "$PEAK" ] && PEAK=${BH[$k]}
+        fi
+    done
+    return 0
+}
+
+STARTED=0
+write_state() {
+    local tmp u p1
+    mkdir -p -- "$DIR" 2>/dev/null || true
+    tmp=$(mktemp "$DIR/.hbwatch.XXXXXX" 2>/dev/null) || { log "no temporary file in ${DIR#"$ROOT"}"; return 0; }
+    {
+        printf 'hbwatch 1\nstarted %s\nnow %s\nstep %s\ndead_ms %s\no2hb %s\n' "$STARTED" "$NOW" "$STEP" "$DEAD" "$O2HB_UP"
+        for u in "${LIVE[@]}"; do
+            peak "$u" 300 12; p1=$PEAK
+            peak "$u" 3600 24
+            printf 'region %s num %s cur %s p1h %s p24h %s t25 %s t50 %s n25 %s n50 %s\n' "$u" "${NUM[$u]}" "${CUR[$u]}" \
+                "$p1" "$PEAK" "${SLOW_AT[$u]:-0}" "${HUNG_AT[$u]:-0}" "${SLOW_N[$u]:-0}" "${HUNG_N[$u]:-0}"
+        done
+        printf 'failed %s %s\nend\n' "$FAILED_LAST" "$FAILED_MAX"
+    } > "$tmp" 2>/dev/null && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$STATE" && return 0
+    rm -f -- "$tmp"
+    log "${STATE#"$ROOT"} could not be written"
+}
+
+# a stop takes the state with it: a file nobody updates any more would read as a quiet heartbeat
+trap 'rm -f -- "$STATE"; exit 0' TERM INT
+
+clock
+STARTED=$NOW
+last=0
+n=0
+while :; do
+    clock
+    dead_time
+    CROSSED=0
+    sample
+    n=$((n + 1))
+    if [ "$CROSSED" = 1 ] || [ $((NOW - last)) -ge "$WRITE_EVERY" ] || [ "$n" = "$COUNT" ]; then
+        write_state
+        last=$NOW
+    fi
+    [ "$n" != "$COUNT" ] || exit 0
+    sleep "$STEP"
+done
