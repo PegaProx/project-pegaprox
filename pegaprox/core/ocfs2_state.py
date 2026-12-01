@@ -582,6 +582,9 @@ def get_job(job_id, cluster_id=None):
 # ---------------------------------------------------------------------------
 
 def _insert(conn, table, row):
+    for name in (table, *row):
+        if not isinstance(name, str) or not re.match(r'^[a-zA-Z0-9_]+$', name):
+            raise ValueError("Invalid input")
     cols = ','.join(row)
     conn.execute(f'INSERT INTO {table} ({cols}) VALUES ({",".join("?" * len(row))})', tuple(row.values()))
 
