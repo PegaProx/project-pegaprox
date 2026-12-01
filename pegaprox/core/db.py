@@ -2958,6 +2958,11 @@ class PegaProxDB:
                         CHECK (dead_time_basis IN ('', 'spread', 'measured')),
                     plan_nodes INTEGER NOT NULL DEFAULT 0
                         CHECK (typeof(plan_nodes) = 'integer' AND plan_nodes BETWEEN 0 AND 32),
+                    kernel_pin_guard INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1)),
+                    kernel_check TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN ('after', 'later')),
+                    kernel_check_node TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63),
+                    kernel_check_kernel TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_kernel) <= 64),
+                    kernel_check_why TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -2970,8 +2975,11 @@ class PegaProxDB:
             # node or region change not finished yet, two options, the dead time mode its
             # threshold was worked out with and what allowed a fast one (the spread of the
             # regions, or the measured paths the admin vouched for), and the most nodes it is
-            # planned for (0: never said, older rows). Tables made before these columns get
-            # them here
+            # planned for (0: never said, older rows), whether PegaProx pins a tested kernel on
+            # a member whose next boot is not (off for a domain made before: it changes the boot
+            # configuration, so an administrator turns it on), and the kernel check chosen at the
+            # creation, the node and kernel it named and why it did not start. Tables made
+            # before these columns get them here
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
             for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
                               ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
@@ -2992,7 +3000,14 @@ class PegaProxDB:
                               ('dead_time_basis', "TEXT NOT NULL DEFAULT '' CHECK (dead_time_basis IN "
                                                   "('', 'spread', 'measured'))"),
                               ('plan_nodes', "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(plan_nodes) = 'integer' "
-                                             "AND plan_nodes BETWEEN 0 AND 32)")):
+                                             "AND plan_nodes BETWEEN 0 AND 32)"),
+                              ('kernel_pin_guard', "INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1))"),
+                              ('kernel_check', "TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN "
+                                               "('after', 'later'))"),
+                              ('kernel_check_node', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63)"),
+                              ('kernel_check_kernel', "TEXT NOT NULL DEFAULT '' CHECK "
+                                                      "(length(kernel_check_kernel) <= 64)"),
+                              ('kernel_check_why', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300)")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
             cursor.execute('''
@@ -3139,6 +3154,65 @@ class PegaProxDB:
                     added_at TEXT NOT NULL
                 )
             ''')
+            # a kernel check that ran on a node of a cluster (core/ocfs2_kq.py): it rates that
+            # exact release for that cluster only, tested or bad. A later run of the same
+            # release replaces it; an admin deletes a bad one
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_checks (
+                    cluster_id TEXT NOT NULL,
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    result TEXT NOT NULL CHECK (result IN ('ok', 'bad')),
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    soak_minutes INTEGER NOT NULL DEFAULT 0 CHECK (soak_minutes BETWEEN 0 AND 1440),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    checked_by TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, kernel)
+                )
+            ''')
+            # the kernel pins PegaProx set on a node: the guard's, one a check runs with, and the
+            # one a failed check keeps. A pin that is not here is the admin's, and PegaProx never
+            # touches it
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_pins (
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    reason TEXT NOT NULL CHECK (reason IN ('guard', 'failed', 'check')),
+                    held TEXT NOT NULL DEFAULT '' CHECK (length(held) <= 64),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    hold INTEGER NOT NULL DEFAULT 0 CHECK (hold IN (0, 1)),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    pinned_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, node)
+                )
+            ''')
+            # where a kernel check stands, one row per job: what the job view and the status
+            # say of it, and the pin the node had before (put back after a run that passed)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_runs (
+                    job_id TEXT PRIMARY KEY CHECK (length(job_id) = 16 AND job_id NOT GLOB '*[^0-9a-f]*'),
+                    cluster_id TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    node TEXT NOT NULL,
+                    kernel TEXT NOT NULL,
+                    variant TEXT NOT NULL CHECK (variant IN ('candidate', 'running')),
+                    step TEXT NOT NULL DEFAULT '' CHECK (length(step) <= 40),
+                    soak_until INTEGER,
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    result TEXT NOT NULL DEFAULT '' CHECK (result IN ('', 'tested', 'bad')),
+                    pinned TEXT NOT NULL DEFAULT '' CHECK (pinned = '' OR json_valid(pinned)),
+                    before_pin TEXT NOT NULL DEFAULT '' CHECK (length(before_pin) <= 64),
+                    out TEXT NOT NULL DEFAULT '' CHECK (out IN ('', 'yes', 'no')),
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_kernel_runs_node '
+                           'ON ocfs2_kernel_runs(cluster_id, node, updated_at)')
         except Exception as e:
             logging.error(f"Error creating the OCFS2 tables: {e}")
         try:

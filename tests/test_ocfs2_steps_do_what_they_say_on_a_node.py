@@ -4,8 +4,8 @@ real bash:
   units       checks every action before the first runs, refuses a plain stop of o2cb and
               any unit outside its list, verifies the state after each action and stops at
               the first failure; stop and disable of a unit systemd has no file of pass;
-              o2cb-stop is refused while OCFS2 is mounted, takes the
-              drop-in aside and puts it back when o2cb does not stop; sysctl keeps the panic
+              o2cb-stop is refused while OCFS2 is mounted and lifts the stop refusal
+              only through a runtime drop-in, whatever the stop did; sysctl keeps the panic
               settings the node had, sysctl-restore sets them back
   mount       starts the datastore's unit and checks the mount; a busy mount is not
               unmounted, the processes using it are named and nothing is killed
@@ -147,26 +147,27 @@ def test_an_action_outside_the_list_refuses_all_of_them(node, actions):
     assert res['status'] == 'refused' and node.called('systemctl') == []
 
 
-def test_o2cb_stops_only_with_nothing_mounted_and_its_drop_in_taken_aside(node):
+def test_o2cb_stops_only_with_nothing_mounted_and_its_drop_in_stays(node):
     dropin = node.path('etc/systemd/system/o2cb.service.d/50-pegaprox.conf')
-    held = node.path('run/pegaprox-ocfs2/o2cb-50-pegaprox.conf')
+    stoppable = node.path('run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf')
     node.f('proc/self/mounts', f'/dev/mapper/x {MP} ocfs2 rw 0 0\n')
     res = _run(node, T.units(['o2cb-stop']))
     assert not res['ok'] and 'mounted at' in res['error'] and os.path.exists(dropin)
-    assert node.called('systemctl') == []
+    assert node.called('systemctl') == [] and not os.path.exists(stoppable)
     node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
-    # o2cb that does not stop gets its drop-in back
+    # o2cb that does not stop: the runtime drop-in goes all the same
     node.flag('fail-o2cb.service')
     res = _run(node, T.units(['o2cb-stop']))
-    assert not res['ok'] and 'its drop-in is back' in res['error'] and os.path.exists(dropin)
+    assert not res['ok'] and 'its stop is refused again' in res['error'] and os.path.exists(dropin)
+    assert not os.path.exists(stoppable)
     node.flag('fail-o2cb.service', False)
     res = _run(node, T.units(['o2cb-stop']))
-    assert res['ok'] and not os.path.exists(dropin) and os.path.exists(held)
-    assert node.called('systemctl')[-3:] == ['daemon-reload', 'stop -- o2cb.service', 'is-active -- o2cb.service']
+    assert res['ok'] and res['actions'][0]['detail'] == 'stopped', res
+    assert os.path.exists(dropin) and not os.path.exists(stoppable)
+    assert node.called('systemctl')[-4:] == ['daemon-reload', 'stop -- o2cb.service', 'is-active -- o2cb.service',
+                                             'daemon-reload']
     res = _run(node, T.units(['o2cb-dropin-restore']))
-    assert res['ok'] and os.path.exists(dropin) and not os.path.exists(held)
-    res = _run(node, T.units(['o2cb-dropin-restore']))
-    assert res['ok'] and res['actions'][0]['detail'] == 'in place'
+    assert res['ok'] and res['actions'][0]['detail'] == 'in place' and os.path.exists(dropin)
 
 
 # --- mount ------------------------------------------------------------------------------

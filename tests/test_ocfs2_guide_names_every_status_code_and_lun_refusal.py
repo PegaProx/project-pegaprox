@@ -1,10 +1,12 @@
 """The tables of docs/ocfs2.md are the codes PegaProx gives: one status row per alert and info
 code with the severity the code is emitted with, a runbook for every code that can be
-critical, and one row per reason a LUN is refused.
+critical, one row per reason a LUN is refused, and one per reason a kernel check does not
+start.
 
 MK Dec 2026
 """
 import glob
+import inspect
 import os
 import re
 
@@ -209,3 +211,62 @@ def test_every_lun_refusal_has_a_row(guide):
     rows = _table(guide, 'lun-refusals')
     assert _missing(rows, codes) == ([], [])
     assert _missing(rows, codes | {'lun_made_up'}) == (['lun_made_up'], [])
+
+
+# ---------------------------------------------------------------------------
+# what keeps a kernel check from starting
+# ---------------------------------------------------------------------------
+
+def kq_plan_codes(src):
+    """{code: 'refusal' or 'warning'} of the items the kernel check's plan gives by a code of its
+    own; the info notes and a code it hands on from the gate are not among them."""
+    return dict(re.findall(r"_item\(\s*'([a-z0-9_]+)',\s*'(refusal|warning)'", src))
+
+
+def _kq_section(text):
+    part = text[text.index('\n## Kernel checks\n'):]
+    return part[:part.index('\n## ', 1)]
+
+
+def test_every_kernel_check_refusal_has_a_row(guide):
+    from pegaprox.core import ocfs2_kq as Q
+    codes = kq_plan_codes(inspect.getsource(Q._plan_qualify) + inspect.getsource(Q._kernel_list))
+    assert {'kq_too_few_members', 'kq_kernel_bad', 'kq_next_boot_pinned', 'node_unreadable'} <= set(codes)
+    assert codes['kq_capacity'] == 'warning'
+    rows = _table(guide, 'kq-refusals')
+    assert len(rows) == len({_code(r[0]) for r in rows})
+    assert _missing(rows, codes) == ([], [])
+    assert _missing(rows, set(codes) | {'kq_made_up'}) == (['kq_made_up'], [])
+    # a warning lets the check start, and its row says so
+    for r in rows:
+        assert (codes[_code(r[0])] == 'warning') == r[1].startswith('A warning'), r[0]
+
+
+def test_the_reading_of_the_plan_codes():
+    src = ("p.add(_item('kq_a', 'refusal', 'x'))\n"
+           "p.add(_item('kq_b', 'warning', f'y'))\n"
+           "p.add(_item('kq_c', 'info', 'z'))\n"
+           "p.add(_item(v['code'], 'refusal', v['message']))\n")
+    assert kq_plan_codes(src) == {'kq_a': 'refusal', 'kq_b': 'warning'}
+
+
+def test_the_codes_a_kernel_check_shares_with_the_gate_are_named(guide):
+    from pegaprox.core import ocfs2_flows as FL, ocfs2_kq as Q, ocfs2_maint as M
+    plan = inspect.getsource(Q._plan_qualify)
+    # the plan asks the maintenance gate without its job check, and lets the two codes pass
+    # that its own kq_too_few_members says better
+    assert 'jobs=False' in plan
+    let = re.search(r"v\['code'\] not in \(([^)]*)\)", plan)
+    assert let
+    let = set(re.findall(r"'([a-z0-9_]+)'", let.group(1)))
+    assert let == {'ocfs2_domain_degraded', 'ocfs2_domain_small'}
+    gate = inspect.getsource(M._domain_verdict)
+    assert "if jobs:" in gate and "'ocfs2_job_running'" in gate[gate.index('if jobs:'):]
+    shared = set(re.findall(r"'(ocfs2_[a-z0-9_]+)'", gate)) - let - {'ocfs2_job_running'}
+    assert {'ocfs2_second_node', 'ocfs2_fsck_running', 'ocfs2_unreadable'} <= shared
+    # and what every plan on a domain refuses
+    assert "'scripts_outdated'" in inspect.getsource(FL.scripts_refusals)
+    assert "'domain_change_pending'" in inspect.getsource(FL._plan_on_domain)
+    shared |= {'scripts_outdated', 'domain_change_pending'}
+    section = _kq_section(guide)
+    assert sorted(c for c in shared if f'`{c}`' not in section) == []

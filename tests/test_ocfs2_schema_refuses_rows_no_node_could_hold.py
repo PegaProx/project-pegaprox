@@ -1,9 +1,9 @@
 """The OCFS2 tables in the database, and what their schema refuses on its own.
 
   a) A new database has ocfs2_domains, ocfs2_luns, ocfs2_domain_nodes, ocfs2_datastores,
-     ocfs2_jobs and ocfs2_kernels with their indexes. One from before them gets all six at
-     the next start and keeps every row it had; a start on a database that has them
-     already keeps their rows.
+     ocfs2_jobs, ocfs2_kernels and the three tables of the kernel checks with their indexes.
+     One from before them gets all of them at the next start and keeps every row it had; a
+     start on a database that has them already keeps their rows.
   b) The schema holds what a node needs even when code writes past the helpers: a domain
      name pp + 10 lowercase letters or digits, heartbeat mode global, threshold 3-61, a
      region target of 3, 4 or 5, the retired numbers a JSON list and a pending change an
@@ -32,7 +32,8 @@ from pegaprox.core import ocfs2_state as st
 from pegaprox.core.dbcrypto import IntegrityError
 from test_ha_core import env, _be_active, _be_standby, _wire  # noqa: F401
 
-TABLES = ('ocfs2_domains', 'ocfs2_luns', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs', 'ocfs2_kernels')
+TABLES = ('ocfs2_domains', 'ocfs2_luns', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs', 'ocfs2_kernels',
+          'ocfs2_kernel_checks', 'ocfs2_kernel_pins', 'ocfs2_kernel_runs')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -100,7 +101,8 @@ def test_a_database_from_before_the_tables_gets_them_and_keeps_its_rows(db):
     assert db.get_cluster('c1')['host'] == '10.0.0.1'
     assert db.get_server_setting('smtp_from_name') == 'kept'
     names = {r[0] for r in db.conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%ocfs2%'")}
-    assert set(TABLES) | {'idx_ocfs2_jobs_cluster', 'idx_ocfs2_jobs_claim', 'ocfs2_luns_domain'} <= names
+    assert set(TABLES) | {'idx_ocfs2_jobs_cluster', 'idx_ocfs2_jobs_claim', 'ocfs2_luns_domain',
+                          'idx_ocfs2_kernel_runs_node'} <= names
     seed_domain()
     assert len(st.list_domains('c1')) == 1
 

@@ -122,6 +122,14 @@ where the fast one asks it:
   POST .../ocfs2/domain/dead-time               /etc/default/o2cb and domain.conf on every node
                                                 with the new threshold, then the row
 
+A kernel is checked on the cluster that runs it (core/ocfs2_kq.py): one node goes through
+maintenance, a reboot into the kernel, the OCFS2 checks and a soak, and the kernel is rated
+tested or bad for this cluster. The Admin role and the password, as the ops that take a node
+out of the domain; the guard is the Admin role too, as the dead time:
+
+  POST .../ocfs2/kernel-qualify                 the check of the plan op=kernel-qualify
+  POST .../ocfs2/domain/kernel-pin-guard        the kernel pin guard on or off (audited)
+
 How long the guests on a domain's datastores wait for a disk (core/ocfs2_guest_timeouts.py),
 through the QEMU guest agent of each, on demand and at most 50 guests a call; cluster.admin
 and vm.config on every guest, as the guest agent's file read, one such call per cluster at a
@@ -143,7 +151,7 @@ from flask import Blueprint, jsonify, request, send_file
 
 from pegaprox.globals import cluster_managers
 from pegaprox.core import (
-    ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_deadtime, ocfs2_eval, ocfs2_flows, ocfs2_guest_timeouts,
+    ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_deadtime, ocfs2_eval, ocfs2_flows, ocfs2_guest_timeouts, ocfs2_kq,
     ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_state, ocfs2_watch,
 )
 from pegaprox.background import ocfs2_aio, ocfs2_drive_fix, ocfs2_health
@@ -410,6 +418,10 @@ def _status_more(cluster_id, views, vmid_ok):
         v['options'] = _options_of(d) if d else None
         v['dead_time'] = _dead_time_of(d, v) if d else None
         v['plan_nodes'] = ocfs2_state.plan_nodes_of(d) if d else None
+        # the kernels as the kernel part of the look saw them (core/ocfs2_kq.py), None before it
+        seen = (v.get('views') or {}).get('ocfs2_kq') or {}
+        v['kernel_pin_guard'] = bool(d.get('kernel_pin_guard', False)) if d else None
+        v['kernels'] = seen.get('kernels') if d else None
         pend = (d or {}).get('pending')
         if vmid_ok is None:
             v['pending'] = {'kind': pend['kind'], 'node': pend.get('node'), 'job_id': pend['job_id'],
@@ -677,12 +689,14 @@ def _one(raw, rx):
 
 
 def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, array=None, region_target=None,
-                   primary_array=None, placement_ack=False, single_region_ack=False, dead_time=None):
+                   primary_array=None, placement_ack=False, single_region_ack=False, dead_time=None,
+                   kernel_check=None, kernel_pin_guard=True):
     """(params, error) of a domain plan, the same from the query and from the body. store: the
     first datastore as _store_params read it; hb the extra heartbeat LUNs (none at all is
     fine), arrays one name per heartbeat LUN ('' leaves it to the probe). dead_time goes into
     the params only when it is fast, plan_nodes (in store) only when given: a plain domain
-    plans the same with or without them."""
+    plans the same with or without them. A check after setup reboots a node, so it is there
+    only when asked for (kernel_check after); the guard only when switched off."""
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= NODES_MAX or \
             not all(isinstance(n, str) and ocfs2_state.NODE_RE.fullmatch(n) for n in nodes) or \
             len(set(nodes)) != len(nodes):
@@ -706,6 +720,10 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, a
         return None, 'name: up to 64 characters'
     if dead_time is not None and dead_time not in ocfs2_eval.DEAD_TIME_MODES:
         return None, f"dead_time: {' or '.join(ocfs2_eval.DEAD_TIME_MODES)}"
+    if kernel_check is not None and kernel_check not in ocfs2_state.KQ_CHOICES:
+        return None, f"kernel_check: {' or '.join(ocfs2_state.KQ_CHOICES)}"
+    if not isinstance(kernel_pin_guard, bool):
+        return None, 'kernel_pin_guard: true or false'
     if store.get('plan_nodes') is not None and store['plan_nodes'] < len(nodes):
         return None, f'plan_nodes: at least the {len(nodes)} nodes the domain starts with'
     for key, v in (('packages', packages), ('aio_autofix', aio), ('ha_maintenance', ha_maint),
@@ -718,7 +736,9 @@ def _create_params(nodes, hb, arrays, name, packages, aio, ha_maint, *, store, a
                 region_target=region_target or ocfs2_state.REGION_TARGET_DEFAULT,
                 primary_array=_text(primary_array, ocfs2_flows.LABEL_MAX) if primary_array else '',
                 placement_ack=placement_ack, single_region_ack=single_region_ack,
-                **({'dead_time': 'fast'} if dead_time == 'fast' else {})), None
+                **({'dead_time': 'fast'} if dead_time == 'fast' else {}),
+                **({'kernel_check': 'after'} if kernel_check == 'after' else {}),
+                **({} if kernel_pin_guard else {'kernel_pin_guard': False})), None
 
 
 def _region_store_params(array, region_pref, placement_ack):
@@ -816,7 +836,8 @@ def _query_params(op):
                               if a.get('region_target') else None, primary_array=a.get('primary_array') or None,
                               placement_ack=_flag(a.get('placement_ack'), False),
                               single_region_ack=_flag(a.get('single_region_ack'), False),
-                              dead_time=a.get('dead_time'))
+                              dead_time=a.get('dead_time'), kernel_check=a.get('kernel_check'),
+                              kernel_pin_guard=_flag(a.get('kernel_pin_guard'), True))
     if op in ('datastore-create', 'datastore-import'):
         raw = a.get('slots', '0')
         # ASCII digits only: str.isdigit() also takes a superscript two, which int() refuses
@@ -959,7 +980,8 @@ def ocfs2_domain_create(cluster_id):
                                  region_target=data.get('region_target'), primary_array=data.get('primary_array') or None,
                                  placement_ack=data.get('placement_ack', False),
                                  single_region_ack=data.get('single_region_ack', False),
-                                 dead_time=data.get('dead_time'))
+                                 dead_time=data.get('dead_time'), kernel_check=data.get('kernel_check'),
+                                 kernel_pin_guard=data.get('kernel_pin_guard', True))
     if why:
         return _bad(why)
     mgr, err = _writable(cluster_id)
@@ -1214,7 +1236,7 @@ def ocfs2_jobs_list(cluster_id):
         return err
     ocfs2_jobs.sweep()
     try:
-        return jsonify({'jobs': ocfs2_jobs.jobs(cluster_id)})
+        return jsonify({'jobs': [_with_kq(j) for j in ocfs2_jobs.jobs(cluster_id)]})
     except Exception as e:
         log.warning(f"[OCFS2] jobs of {cluster_id}: {e}")
         return jsonify({'error': 'The OCFS2 jobs could not be read'}), 500
@@ -1231,7 +1253,20 @@ def ocfs2_job_get(cluster_id, job_id):
     view = ocfs2_jobs.job(cluster_id, job_id)
     if view is None:
         return jsonify({'error': 'Job not found'}), 404
-    return jsonify(view)
+    return jsonify(_with_kq(view))
+
+
+def _with_kq(view):
+    """A job view; a kernel check carries where it stands as well (kq)."""
+    if view.get('kind') == 'kernel-qualify':
+        row = ocfs2_state.get_kernel_run(view['id']) or {}
+        pinned = row.get('pinned')
+        view = dict(view, kq={'node': row.get('node'), 'kernel': row.get('kernel'), 'variant': row.get('variant'),
+                              'step': row.get('step') or None, 'soak_until': row.get('soak_until'),
+                              'checks': row.get('checks') or [], 'result': row.get('result') or None,
+                              'pinned': {'kernel': pinned.get('kernel'), 'reason': pinned.get('reason')}
+                              if pinned else None})
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -1488,7 +1523,8 @@ def _kernels_admin():
 
 def _kernel_list():
     from pegaprox.core import ocfs2_kernels
-    admin = ocfs2_state.list_kernels()
+    # every cluster's checks: each entry says which cluster it rates a kernel for
+    admin = ocfs2_state.list_kernels() + ocfs2_state.list_kernel_checks()
     return {'kernels': ocfs2_kernels.listing(admin), 'shipped': [e['release'] for e in ocfs2_kernels.SHIPPED],
             'list_version': ocfs2_kernels.LIST_VERSION}
 
@@ -1496,7 +1532,7 @@ def _kernel_list():
 @bp.route('/api/ocfs2/kernels', methods=['GET'])
 @require_auth(roles=[ROLE_ADMIN])
 def ocfs2_kernels_list():
-    """The kernels OCFS2 ran on: those PegaProx ships, known bad ones, and what administrators added"""
+    """The kernels OCFS2 ran on: those PegaProx ships, known bad ones, what administrators added, and what kernel checks rated on each cluster"""
     bad = _kernels_admin() or plan_consent.standby_refusal('This is a standby instance: the active one keeps the '
                                                            'tested kernels')
     if bad:
@@ -1543,10 +1579,14 @@ def ocfs2_kernels_add():
 @bp.route('/api/ocfs2/kernels/<kernel>', methods=['DELETE'])
 @require_auth(roles=[ROLE_ADMIN])
 def ocfs2_kernels_remove(kernel):
-    """Take a kernel an administrator added off the tested list; the shipped ones stay"""
+    """Take a kernel an administrator added off the tested list, or with ?cluster= what a kernel check rated for that cluster; the shipped ones stay"""
     from pegaprox.core import ocfs2_kernels
     if _one(kernel, ocfs2_state.KERNEL_RE) is None:
         return _bad(f'This is not {_KERNEL_TEXT}')
+    cluster = request.args.get('cluster')
+    if cluster is not None and (not isinstance(cluster, str) or not cluster or len(cluster) > 64
+                                or _CONTROL.search(cluster)):
+        return _bad('cluster: the id of the cluster whose check entry goes')
     data = _body()
     if data is None:
         return _bad('The request body must be a JSON object')
@@ -1556,6 +1596,12 @@ def ocfs2_kernels_remove(kernel):
     bad = _password(data, f'removing the kernel {kernel} from the tested list')
     if bad:
         return bad
+    if cluster is not None:
+        if not ocfs2_state.delete_kernel_check(cluster, kernel):
+            return jsonify({'error': f'No kernel check of {kernel} is kept for that cluster'}), 404
+        log_audit(_user(), 'ocfs2.kernel.remove', f'The kernel check entry of {kernel} on cluster {cluster} removed',
+                  ip_address=get_client_ip(), cluster_id=cluster)
+        return jsonify(dict(_kernel_list(), success=True))
     if any(e['release'] == kernel for e in ocfs2_kernels.SHIPPED):
         return jsonify({'error': f'{kernel} is on the list PegaProx ships and stays', 'code': 'kernel_shipped'}), 409
     if not ocfs2_state.delete_kernel(kernel):
@@ -1983,6 +2029,70 @@ def ocfs2_domain_dead_time(cluster_id):
     if bad:
         return bad
     return _start(cluster_id, mgr, 'dead-time', params, data)
+
+
+# ---------------------------------------------------------------------------
+# kernel checks and the kernel pin guard
+# ---------------------------------------------------------------------------
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/kernel-qualify', methods=['POST'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_kernel_qualify(cluster_id):
+    """Check a kernel on one node of the domain: maintenance, a reboot into it, the OCFS2 checks and the soak; it is rated tested or bad for this cluster"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    try:
+        params = ocfs2_kq.params_qualify(data)
+    except ocfs2_flows.ParamError as e:
+        return _bad(str(e))
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, f"checking the kernel on {params['node']}")
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'kernel-qualify', params, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/domain/kernel-pin-guard', methods=['POST'])
+@require_auth(roles=[ROLE_ADMIN])
+def ocfs2_kernel_pin_guard(cluster_id):
+    """Switch the kernel pin guard of the domain: PegaProx pins a member's tested kernel while its next boot is not"""
+    data = _body()
+    if data is None or not isinstance(data.get('enabled'), bool):
+        return _bad('enabled: true or false')
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    cerr = require_unconfined(cluster_id)
+    if cerr:
+        return cerr
+    refusal = plan_consent.standby_refusal(ocfs2_jobs.STANDBY)
+    if refusal:
+        return refusal
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
+    bad = _password(data, 'switching the kernel pin guard of the OCFS2 domain')
+    if bad:
+        return bad
+    try:
+        found = ocfs2_state.list_domains(cluster_id)
+    except Exception as e:
+        log.warning(f"[OCFS2] domains of {cluster_id}: {e}")
+        return jsonify({'error': 'The OCFS2 domains could not be read'}), 500
+    if len(found) != 1:
+        return jsonify({'error': 'PegaProx manages no OCFS2 domain in this cluster' if not found else
+                        'This cluster has more than one OCFS2 domain in the database'}), 404 if not found else 409
+    d = found[0]
+    if d.get('kernel_pin_guard', False) != data['enabled']:
+        ocfs2_state.update_domain(d['name'], cluster_id, kernel_pin_guard=data['enabled'])
+        mgr = cluster_managers.get(cluster_id)
+        label = getattr(getattr(mgr, 'config', None), 'name', None) or cluster_id
+        log_audit(_user(), 'ocfs2.domain.kernel_pin_guard',
+                  f"OCFS2 domain {d['name']}: kernel pin guard {'on' if data['enabled'] else 'off'}",
+                  ip_address=get_client_ip(), cluster=label, cluster_id=cluster_id)
+    return jsonify({'success': True, 'kernel_pin_guard': data['enabled']})
 
 
 # ---------------------------------------------------------------------------

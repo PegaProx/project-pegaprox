@@ -54,7 +54,7 @@ def test_one_acknowledgement_may_follow_the_lun_characters_of_a_fast_domain(type
 def test_the_plan_query_and_the_body_give_the_same_plan(world, monkeypatch):
     seen = []
 
-    def make_plan(op, cid, mgr, params, reaches=None):
+    def make_plan(op, cid, mgr, params, reaches=None, job_id=None):
         # what the route made of the request is all this test wants
         seen.append(params)
         raise R.ocfs2_flows.PlanError('stop here', 409)

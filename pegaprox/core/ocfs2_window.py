@@ -213,9 +213,10 @@ def _remount(shells, done):
     return fn
 
 
-# o2cb-stop took the drop-in aside, and o2cb starts only with it, after the SAN unit. The SAN
-# unit runs again, as the retry timer runs it: only a new run checks the LUNs against a
-# domain.conf the job rewrote. A node script refuses that while o2cb runs
+# o2cb starts only with its drop-in, after the SAN unit: the restore makes sure it is in place
+# (a node an older PegaProx stopped has it in /run still). The SAN unit runs again, as the
+# retry timer runs it: only a new run checks the LUNs against a domain.conf the job rewrote. A
+# node script refuses that while o2cb runs
 _START = ('o2cb-dropin-restore', 'restart:pegaprox-ocfs2-san.service', 'start:o2cb.service')
 
 

@@ -14736,32 +14736,9 @@ echo "AGENT_INSTALLED_OK"
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            # Get transport and open channel with PTY for sudo support
-                            transport = ssh.get_transport()
-                            # past exec_command, so asked here (#625)
-                            ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
-                            channel = transport.open_session()
-                            channel.get_pty()
-                            channel.settimeout(10)
-                            
-                            # Execute reboot command
-                            if is_root:
-                                channel.exec_command('shutdown -r now')
-                            else:
-                                channel.exec_command('sudo shutdown -r now')
-                            
-                            # Wait briefly for command to be sent
-                            time.sleep(3)
-                            
-                            # Try to read any output (will fail when connection drops, that's ok)
-                            try:
-                                output = channel.recv(1024).decode()
-                                if output:
-                                    task.add_output(f"Reboot output: {output.strip()}")
-                            except:
-                                pass
-                            
-                            channel.close()
+                            output = self._send_reboot(ssh, node_ip, is_root)
+                            if output:
+                                task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
                             # A rolling update may elect not to reboot a fully patched node.
@@ -14870,6 +14847,66 @@ echo "AGENT_INSTALLED_OK"
             # badge stuck until a service restart. Clear it server-side after a grace period.
             if task.status in ('completed', 'failed'):
                 self._schedule_update_clear(node_name, task)
+
+    def _send_reboot(self, ssh, node_ip, is_root, went=None):
+        """MK Dec 2026 - the reboot command of a node update, on a login that is open already.
+        What the node printed, '' for nothing; a connection that drops on the way raises, as a
+        reboot does. went: a list that gets an entry right before the command goes out, so a
+        caller can tell an error that sent nothing from one the reboot itself caused."""
+        # Get transport and open channel with PTY for sudo support
+        transport = ssh.get_transport()
+        # past exec_command, so asked here (#625)
+        ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
+        channel = transport.open_session()
+        channel.get_pty()
+        channel.settimeout(10)
+        if went is not None:
+            went.append('exec')
+        channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
+        # Wait briefly for command to be sent
+        time.sleep(3)
+        output = ''
+        # Try to read any output (will fail when connection drops, that's ok)
+        try:
+            output = channel.recv(1024).decode()
+        except Exception:
+            pass
+        channel.close()
+        return output.strip()
+
+    def reboot_node_now(self, node_name):
+        """MK Dec 2026 - one node rebooted the way a node update reboots it, for a caller that
+        did its own checks first (core/ocfs2_kq.py). (sent, why): sent once the command went
+        out, also when the login dropped on the way; why says what kept it from going out. An
+        error before the command (no channel, no transport) sent nothing."""
+        node_ip = self._get_node_ip(node_name)
+        if not node_ip:
+            return False, f'the address of {node_name} is not known'
+        failure = {}
+        ssh = self._ssh_connect(node_ip, failure=failure)
+        if not ssh:
+            why = failure.get('detail') or failure.get('kind')
+            return False, 'no SSH connection to the node' + (f' ({why})' if why else '')
+        try:
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+            is_root = login_uid(_read_capped(stdout)) == '0'
+            went = []
+            try:
+                self._send_reboot(ssh, node_ip, is_root, went=went)
+            except (ha.GuardRefused, LeaseRefused) as e:
+                return False, f'the reboot was not sent: {e}'
+            except Exception as e:
+                if not went:
+                    return False, f'the reboot was not sent ({type(e).__name__})'
+                self.logger.info(f"Reboot command sent to {node_name} (connection closed as expected): {e}")
+            return True, ''
+        except Exception as e:
+            return False, f'the reboot could not be sent ({type(e).__name__})'
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
 
     def _ocfs2_reboot_gate(self, node_name):
         """MK Dec 2026 - why the OCFS2 domain of node_name holds its reboot, None when it does not.

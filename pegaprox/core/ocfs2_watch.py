@@ -858,7 +858,8 @@ def _running_items(n, run, rated):
         lead = '' if K.SHIPPED else 'PegaProx ships no tested kernel yet. '
         return [E.item('kernel_untested', sev,
                        f"{lead}{n} runs {run}, whose series {K.series(run) or '?'} is not on the list of kernels OCFS2 "
-                       f"ran on. Mark it as tested once OCFS2 ran well with it.", node=n, kernel=run)]
+                       f"ran on. Check it on this cluster (OCFS2 panel, Kernel), or mark it as tested once OCFS2 ran "
+                       f"well with it.", node=n, kernel=run)]
     if st == 'patch':
         return [E.item('kernel_patch_untested', 'info',
                        f"{n} runs {run}: its series is on the list of kernels OCFS2 ran on, this release is not.",

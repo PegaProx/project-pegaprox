@@ -1,15 +1,22 @@
 # -*- coding: utf-8 -*-
 """Which kernels OCFS2 ran on, and what a node boots next - MK Dec 2026
 
-Pure functions, no database and no node: the caller hands in the admin entries
-(ocfs2_state.list_kernels()) and the probe's boot section.
+Pure functions, no database and no node: the caller hands in the admin entries and those
+the kernel checks left on its cluster (ocfs2_state.kernel_entries()) and the probe's boot
+section.
 
 A kernel is rated by status():
-  tested     the exact release is in SHIPPED or an admin entry
-  patch      another release of a listed series (X.Y) - passes only as a canary
+  tested     the exact release is in SHIPPED, an admin entry, or passed a kernel check on
+             this very cluster (source cluster)
+  patch      another release of a listed series (X.Y) - passes only as a canary. A cluster
+             entry lists no series: it rates its release and nothing else
   untested   its series is listed nowhere
-  bad        BAD names it, by release or by series; that beats every other entry
+  bad        BAD names it, by release or by series, or a kernel check on this cluster failed
+             with it; that beats every other entry
   unknown    no release, or one that is not a kernel release
+
+A cluster entry rates for its own cluster only: an entry of another cluster in the list is
+read as if it were not there. It never carries crash, path loss or fencing.
 
 SHIPPED holds what PegaProx ran its own tests on, with the exact `uname -r` of the test
 nodes. It stays empty until those runs are done: a release in it that nobody ran is the
@@ -26,6 +33,8 @@ LIST_VERSION = '2026-12-01'
 # what a test run covers; an entry needs at least the first three
 CHECKS = ('mount', 'reboot', 'crash', 'path_loss', 'mixed_kernels', 'fence')
 CHECKS_NEEDED = ('mount', 'reboot', 'crash')
+# what only a lab run checks; a kernel check on a cluster never claims it
+LAB_ONLY = ('crash', 'path_loss', 'fence')
 
 # {'release': exact uname -r, 'result': 'ok', 'checked': 'YYYY-MM-DD', 'checks': (...),
 #  'note': str}, filled from the test runs only
@@ -108,19 +117,33 @@ def series(release):
 
 def _admin(admin):
     """[(kernel, entry dict)] of the admin entries, dicts with 'kernel' or plain strings, in
-    their order. One that is neither a release nor a series is left out."""
+    their order. One that is neither a release nor a series is left out, and so is what a
+    kernel check left (source cluster)."""
     out = []
     for a in admin or ():
+        if isinstance(a, dict) and a.get('source') == 'cluster':
+            continue
         k = a.get('kernel') if isinstance(a, dict) else a
         if isinstance(k, str) and (SERIES_RE.match(k) or _KVER.match(k)):
             out.append((k, a if isinstance(a, dict) else {'kernel': k}))
     return out
 
 
-def status(release, admin=()):
-    """{'state': one of STATES, 'series', 'source' ('shipped' | 'admin' | 'bad' | None),
-    'entry' (the entry that decided it, or None), 'note', 'list_version'} of a kernel release.
-    `admin` is what ocfs2_state.list_kernels() returns."""
+def _checked(admin, cluster):
+    """{release: entry} of the kernel checks of `cluster` among the entries; nothing without
+    a cluster."""
+    if not cluster:
+        return {}
+    return {a['kernel']: a for a in admin or ()
+            if isinstance(a, dict) and a.get('source') == 'cluster' and a.get('cluster_id') == cluster
+            and isinstance(a.get('kernel'), str) and a.get('result') in ('ok', 'bad')}
+
+
+def status(release, admin=(), cluster=None):
+    """{'state': one of STATES, 'series', 'source' ('shipped' | 'admin' | 'cluster' | 'bad' |
+    None), 'entry' (the entry that decided it, or None), 'note', 'list_version'} of a kernel
+    release. `admin` is what ocfs2_state.kernel_entries() returns (list_kernels() alone does
+    too); the kernel checks count only for `cluster`."""
     out = {'state': 'unknown', 'series': None, 'source': None, 'entry': None, 'note': '',
            'list_version': LIST_VERSION}
     if not isinstance(release, str) or not _KVER.match(release):
@@ -130,12 +153,16 @@ def status(release, admin=()):
         if e.get('release') == release or (e.get('series') and series(e['series']) == ser):
             out.update(state='bad', source='bad', entry=e, note=e['why'])
             return out
+    mine = _checked(admin, cluster).get(release)
+    if mine is not None and mine['result'] == 'bad':
+        out.update(state='bad', source='cluster', entry=mine, note=mine.get('why') or 'its kernel check failed')
+        return out
     admins = _admin(admin)
     exact = [('shipped', e) for e in SHIPPED if e['release'] == release] + \
-        [('admin', a) for k, a in admins if k == release]
+        [('admin', a) for k, a in admins if k == release] + ([('cluster', mine)] if mine is not None else [])
     if exact:
         src, e = exact[0]
-        out.update(state='tested', source=src, entry=e, note=e.get('note', ''))
+        out.update(state='tested', source=src, entry=e, note=e.get('note', '') if src != 'cluster' else '')
         return out
     # a series is listed by any entry in it, a shipped release or what an admin added
     listed = [('shipped', e) for e in SHIPPED if series(e['release']) == ser] + \
@@ -150,22 +177,36 @@ def status(release, admin=()):
 
 def listing(admin=()):
     """Every entry for a list to show, by kernel: [{'kernel', 'kind' ('release' | 'series'),
-    'source' ('shipped' | 'admin'), 'result' ('ok' | 'bad'), 'note', 'checked', 'checks',
-    'added_by', 'added_at'}]. Known bad kernels come with result 'bad' and why as the note."""
+    'source' ('shipped' | 'admin' | 'cluster'), 'result' ('ok' | 'bad'), 'note', 'checked',
+    'checks', 'added_by', 'added_at', 'cluster_id', 'node', 'soak_minutes'}]. Known bad kernels
+    come with result 'bad' and why as the note. A kernel check's entry is one per cluster: the
+    checks it passed (never crash, path_loss or fence), its node and soak, why as the note;
+    cluster_id, node and soak_minutes are None on every other row."""
     out = []
+    more = {'cluster_id': None, 'node': None, 'soak_minutes': None}
     for e in SHIPPED:
-        out.append({'kernel': e['release'], 'kind': 'release', 'source': 'shipped', 'result': 'ok',
-                    'note': e.get('note', ''), 'checked': e['checked'], 'checks': list(e['checks']),
-                    'added_by': '', 'added_at': ''})
+        out.append(dict(more, kernel=e['release'], kind='release', source='shipped', result='ok',
+                        note=e.get('note', ''), checked=e['checked'], checks=list(e['checks']), added_by='',
+                        added_at=''))
     for e in BAD:
         k = e.get('release') or e.get('series')
-        out.append({'kernel': k, 'kind': 'release' if e.get('release') else 'series', 'source': 'shipped',
-                    'result': 'bad', 'note': e['why'], 'checked': '', 'checks': [], 'added_by': '', 'added_at': ''})
+        out.append(dict(more, kernel=k, kind='release' if e.get('release') else 'series', source='shipped',
+                        result='bad', note=e['why'], checked='', checks=[], added_by='', added_at=''))
     for k, a in _admin(admin):
-        out.append({'kernel': k, 'kind': 'series' if SERIES_RE.match(k) else 'release', 'source': 'admin',
-                    'result': 'ok', 'note': a.get('note', ''), 'checked': '', 'checks': [],
-                    'added_by': a.get('added_by', ''), 'added_at': a.get('added_at', '')})
-    out.sort(key=lambda r: (ocfs2_probe._kver_key(r['kernel']), r['source']))
+        out.append(dict(more, kernel=k, kind='series' if SERIES_RE.match(k) else 'release', source='admin',
+                        result='ok', note=a.get('note', ''), checked='', checks=[],
+                        added_by=a.get('added_by', ''), added_at=a.get('added_at', '')))
+    for a in admin or ():
+        if not (isinstance(a, dict) and a.get('source') == 'cluster' and isinstance(a.get('kernel'), str)
+                and _KVER.match(a['kernel'])):
+            continue
+        at = a.get('checked_at') or ''
+        out.append({'kernel': a['kernel'], 'kind': 'release', 'source': 'cluster',
+                    'result': 'bad' if a.get('result') == 'bad' else 'ok', 'note': a.get('why') or '',
+                    'checked': at[:10], 'checks': [c for c in a.get('checks') or () if c not in LAB_ONLY],
+                    'added_by': a.get('checked_by') or '', 'added_at': at, 'cluster_id': a.get('cluster_id'),
+                    'node': a.get('node'), 'soak_minutes': a.get('soak_minutes')})
+    out.sort(key=lambda r: (ocfs2_probe._kver_key(r['kernel']), r['source'], r['cluster_id'] or ''))
     return out
 
 
@@ -232,6 +273,16 @@ def next_boot(boot):
     return pick(_newest(installed), 'newest')
 
 
+def unpinned(boot):
+    """next_boot() of a node once no proxmox-boot-tool pin holds it, GRUB's default at the
+    newest kernel as Proxmox VE sets it up. The probe reads GRUB_DEFAULT with the file the
+    pin writes, so a default of the node's own is not seen here: the guard that lifts a pin
+    on this notices it at the next look and keeps the pin from then on."""
+    if not isinstance(boot, dict):
+        return next_boot(boot)
+    return next_boot(dict(boot, nextpin=None, pin=None, grubdefault=None))
+
+
 def readiness(boot, kernel):
     """{'vmlinuz', 'initrd' bool, 'missing' [module] or None (modinfo could not tell),
     'ready' bool} of `kernel` in a probe's boot section: OCFS2 comes up after a boot into it
@@ -258,12 +309,13 @@ def _canary(kernel, node, others):
     return None
 
 
-def kernel_verdict(boot, node, others, admin=()):
+def kernel_verdict(boot, node, others, admin=(), cluster=None):
     """Whether `node` may reboot, as far as its kernel goes: {'ok' bool, 'code' str|None,
     'message', 'kernel', 'source', 'state', 'candidates', 'series_change' bool}.
 
     others: {node: (member state, running kernel, O_DIRECT probe passed)} of the other
-    domain nodes. The codes: ocfs2_kernel_unknown, ocfs2_kernel_not_ready,
+    domain nodes; `cluster` the cluster whose kernel checks count. The codes: ocfs2_kernel_unknown,
+    ocfs2_kernel_not_ready,
     ocfs2_kernel_bad, ocfs2_kernel_untested, ocfs2_kernel_canary_failed. A patch release
     of a listed series passes like a tested one, under the same canary rule. series_change
     says the node leaves the series every other node runs; it is for the log only."""
@@ -291,7 +343,7 @@ def kernel_verdict(boot, node, others, admin=()):
             out.update(code='ocfs2_kernel_not_ready', state='not_ready', kernel=k,
                        message=f'{lead}{node} would boot {k} without {", ".join(what)}: OCFS2 would not come up.')
             return out
-        st = status(k, admin)
+        st = status(k, admin, cluster)
         if st['state'] == 'bad':
             out.update(code='ocfs2_kernel_bad', state='bad', kernel=k,
                        message=f'{lead}{node} would boot {k}, a kernel with a known OCFS2 problem: {st["note"]}. '
@@ -300,8 +352,9 @@ def kernel_verdict(boot, node, others, admin=()):
         if st['state'] in ('untested', 'unknown'):
             out.update(code='ocfs2_kernel_untested', state=st['state'], kernel=k,
                        message=f'{lead}{node} would boot {k}, which is not on the list of kernels OCFS2 ran on. '
-                               f'Mark {k} as tested (OCFS2 panel, administrators) once OCFS2 ran with it, or pin a '
-                               f'tested kernel with proxmox-boot-tool kernel pin.')
+                               f'Check {k} on this cluster (OCFS2 panel, Kernel), Mark {k} as tested '
+                               f'(administrators) once OCFS2 ran with it, or pin a tested kernel with '
+                               f'proxmox-boot-tool kernel pin.')
             return out
         why = _canary(k, node, others)
         if why:

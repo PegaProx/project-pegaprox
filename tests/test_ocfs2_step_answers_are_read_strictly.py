@@ -42,6 +42,8 @@ CALLS = {
     'fsck': T.fsck('status', 'ocfsdata', offline_id='0123456789abcdef'),
     'slots': T.slots_set('ocfsdata', DATA, U, CLUSTER, 12),
     'subdisk': T.subdisk('ocfsdata', DATA, 101, 'vm-101-disk-1.qcow2', 34359738368, 'off', '0123456789abcdef'),
+    'kernel': T.kernel_pin('7.0.14-26-pve', '7.0.6-2-pve'),
+    'kq': T.kq('write', 'ocfsdata', '0123456789abcdef', name='node-file'),
 }
 GOOD = {
     'mkfs': ['dev dm-9 107374182400', 'mkfs start', 'mkfs rc 0', f'sb o2cb {CLUSTER} G {U} ocfsnew'],
@@ -76,6 +78,8 @@ GOOD = {
              'result RC=0'],
     'slots': ['before 8', 'tunefs start', 'tunefs rc 0', 'slots 12'],
     'subdisk': ['made vm-101-disk-1.qcow2 34359738368 1310727'],
+    'kernel': ['before -', 'pinned 7.0.14-26-pve', 'nextboot 7.0.6-2-pve', 'esp 0', 'boots 7.0.6-2-pve', 'done'],
+    'kq': [f'sum {SHA}'],
 }
 
 

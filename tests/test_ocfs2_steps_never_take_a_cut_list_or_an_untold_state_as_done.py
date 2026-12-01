@@ -26,6 +26,7 @@ from _ocfs2_scripts import STOREID, ScriptNode
 MP = f'/mnt/pve/{STOREID}'
 DROPIN = 'etc/systemd/system/o2cb.service.d/50-pegaprox.conf'
 HELD = 'run/pegaprox-ocfs2/o2cb-50-pegaprox.conf'
+STOPPABLE = 'run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf'
 KEPT = 'var/lib/pegaprox/ocfs2-sysctl-before'
 
 
@@ -85,12 +86,12 @@ def _silent_systemd(node):
     node.rec('systemctl', 'case $1 in is-active|is-enabled) exit 1 ;; esac\n')
 
 
-def test_o2cb_whose_state_is_not_told_is_not_stopped_and_gets_its_drop_in_back(node):
+def test_o2cb_whose_state_is_not_told_is_not_stopped_and_its_stop_is_refused_again(node):
     node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
     _silent_systemd(node)
     res = _run(node, T.units(['o2cb-stop']))
     assert not res['ok'] and 'did not stop (it is unknown)' in res['error'], res
-    assert os.path.exists(node.path(DROPIN)) and not os.path.exists(node.path(HELD))
+    assert os.path.exists(node.path(DROPIN)) and not os.path.exists(node.path(STOPPABLE))
 
 
 def test_a_unit_whose_state_is_not_told_did_not_stop(node):

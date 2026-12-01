@@ -475,7 +475,8 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
         f'{p}/datastores/<storeid>/fsck': {'POST'}, f'{p}/datastores/<storeid>/slots': {'POST'},
         f'{p}/support-bundles': {'POST'}, f'{p}/support-bundles/<bundle_id>': {'GET'},
         f'{p}/support-bundles/<bundle_id>/download': {'GET'}, f'{p}/domain/dead-time': {'POST'},
-        f'{p}/guest-timeouts': {'GET', 'POST'}}
+        f'{p}/guest-timeouts': {'GET', 'POST'}, f'{p}/kernel-qualify': {'POST'},
+        f'{p}/domain/kernel-pin-guard': {'POST'}}
     for rule in (f'{p}/plan', f'{p}/jobs', f'{p}/jobs/<job_id>', f'{p}/status'):
         assert rule in ha.LEADER_ONLY_READS and rule in ha.FORWARDED_READS
     # the tested kernels are kept where the database is written
@@ -498,7 +499,8 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
     assert auth[f'{p}/datastores POST'] == {'roles': [], 'perms': ['cluster.admin', 'storage.create']}
     assert auth[f'{p}/datastores/import POST'] == {'roles': [], 'perms': ['cluster.admin', 'storage.create']}
     assert auth[f'{p}/datastores/<storeid> DELETE'] == {'roles': [], 'perms': ['cluster.admin', 'storage.delete']}
-    for rule in ('heartbeat-luns POST', 'heartbeat-luns/release POST', 'regions POST', 'domain/dead-time POST'):
+    for rule in ('heartbeat-luns POST', 'heartbeat-luns/release POST', 'regions POST', 'domain/dead-time POST',
+                 'kernel-qualify POST', 'domain/kernel-pin-guard POST'):
         assert auth[f'{p}/{rule}'] == {'roles': ['admin'], 'perms': []}, rule
     assert auth[f'{p}/luns/<wwid> PUT'] == {'roles': [], 'perms': ['cluster.admin', 'storage.config']}
     # the live read of who holds a lock: a read like the LUN list, the active's through a forwarding standby

@@ -68,6 +68,7 @@ _OP_MODULES = (
     'pegaprox.core.ocfs2_datapath',
     'pegaprox.core.ocfs2_offline',
     'pegaprox.core.ocfs2_deadtime',
+    'pegaprox.core.ocfs2_kq',
 )
 _OP_MODULE_NAMES = ('OPS', 'PLANS', 'RUNNERS', 'PARAMS', 'BLOCKERS', 'NO_PASSWORD')
 # heartbeat LUNs a new domain may bring besides its first datastore LUN
@@ -559,8 +560,10 @@ class Plan:
                             'type_text': list(self.type_text)}}
 
 
-def make_plan(op, cid, mgr, params, reaches=never_named):
-    """The plan of `op` with the checked `params` (see the routes for each op's keys)."""
+def make_plan(op, cid, mgr, params, reaches=never_named, job_id=None):
+    """The plan of `op` with the checked `params` (see the routes for each op's keys). job_id:
+    the job the plan is read again for, under its claim; a plan that looks for running jobs
+    leaves that one out."""
     reg = _registry()
     if op not in reg['ops']:
         raise PlanError(f'{op!r} is no OCFS2 operation')
@@ -572,7 +575,7 @@ def make_plan(op, cid, mgr, params, reaches=never_named):
     p.basis['bundle'] = [b['version'], b['sha256']] if b else None
     if bad:
         p.add(bad)
-    p.ctx.update(bundle=b, mgr=mgr, reads=_Reads(mgr))
+    p.ctx.update(bundle=b, mgr=mgr, reads=_Reads(mgr), job_id=job_id)
     core = {'domain-create': _plan_domain_create, 'domain-delete': _plan_domain_delete,
             'datastore-create': _plan_datastore_create, 'datastore-import': _plan_datastore_import,
             'datastore-delete': _plan_datastore_delete, 'datastore-mount': _plan_datastore_mount,
@@ -745,6 +748,8 @@ def _plan_domain_create(p, reaches):
                    journal_bytes=slots * JOURNAL_BYTES, preallocation=pre_mode, guest_trim=trim, space_reclaim=reclaim,
                    region_order=chosen, plan_nodes=plan_nodes,
                    dead_time=ocfs2_eval.dead_time_view(dead, threshold, budget, fast))
+    from pegaprox.core import ocfs2_kq
+    ocfs2_kq.create_facts(p, nodes, probes)
     p.ctx.update(ips=ips, need=need_pk, region_arrays=ocfs2_regions.lun_arrays(
         {n: pr for n, pr in probes.items() if pr.get('readable')}, wwids, labels))
     p.basis.update(evidence={w: evidence[w]['fingerprint'] for w in wwids}, ips=ips,
@@ -2257,6 +2262,7 @@ def run_domain_create(run, plan):
         a = plan.ctx['region_arrays'].get(data) or {}
         if a.get('key'):
             store.update(array_key=a['key'], array_source='admin' if p.get('array') else 'probe')
+        from pegaprox.core import ocfs2_kq
         # the generation comes out of the rows: the regions in the order the regions step
         # added them, which is the cluster.conf the nodes hold since
         ocfs2_state.insert_domain(run.cluster_id, name, threshold=threshold, nodes=rows, luns=luns, datastore=store,
@@ -2267,7 +2273,8 @@ def run_domain_create(run, plan):
                                   placement_ack=rp['ack_key'] if p.get('placement_ack') and rp['ack_key'] else '',
                                   dead_time=f['dead_time']['mode'],
                                   dead_time_basis=ocfs2_eval.dead_time_basis(f['dead_time']),
-                                  plan_nodes=f['plan_nodes'])
+                                  plan_nodes=f['plan_nodes'], kernel_pin_guard=f.get('kernel_pin_guard', True),
+                                  **ocfs2_kq.create_choice(f))
         run.log(step, 'ok', f'Domain {name} kept with the datastore {sid}')
         _audit(run, 'ocfs2.domain.create', f"{what} created: threshold {threshold} ({f['dead_time']['mode']} dead "
                                            f"time), datastore {sid} on {data} with {f['slots']} slots, regions on "
@@ -2304,7 +2311,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
                                               held=d.get('held') or []))
         res = _install(shells, nodes, files=files)
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
-        # the files above bring the drop-in back; a copy the stop held aside goes
+        # the files above bring the drop-in back; a copy an older stop held aside goes
         acts = ['o2cb-dropin-discard', 'daemon-reload', 'mask:ocfs2.service', 'sysctl'] + units_up(('enable',)) \
             + ['start:pegaprox-ocfs2-san.service', 'enable-now:o2cb.service'] + units_up(('enable-now', 'restart-on-update'))
         res = _on(shells, _good(res), ocfs2_steps.units(acts))
@@ -2411,8 +2418,8 @@ def run_domain_delete(run, plan):
         # /etc/default/o2cb back, which is no file of ours to stop at. With no datastore
         # left, a copy of /etc/fstab an older PegaProx never took away goes as well
         res = _install(shells, nodes, releases=paths, fstab_orig=True)
-        # the o2cb stop's undo puts the drop-in back from its held copy; with the files gone,
-        # the whole domain has to come back instead
+        # the o2cb stop's undo starts o2cb with the drop-in in /etc; with the files gone, the
+        # whole domain has to come back instead
         trail.undo = [u for u in trail.undo if u[0] != 'o2cb online again']
         trail.add('domain written back to the nodes', _domain_reinstall(run, shells, nodes, d, b))
         _require(run, step, res, 'PegaProx files removed, kept originals back')
@@ -3321,7 +3328,7 @@ def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named, t
     run.start()
     try:
         run.log('plan', 'running', 'Reading the plan again under the claim')
-        plan = make_plan(op, cid, mgr, params, reaches)
+        plan = make_plan(op, cid, mgr, params, reaches, job_id=run.id)
         if not nodejobs.same_digest(plan.digest(), agreed):
             run.log('plan', 'failed', PLAN_CHANGED)
             run.finish('failed', PLAN_CHANGED)

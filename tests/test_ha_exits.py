@@ -352,7 +352,10 @@ EXITS = {
     ('pegaprox/core/ha_transport.py', 'node_cmd', 'subprocess'): (2, 'guard'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ssh_connect', 'ssh-paramiko'): (1, 'guard'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ssh_execute', 'ssh-exec'): (1, 'client'),
-    ('pegaprox/core/manager.py', 'PegaProxManager._perform_node_update', 'ssh-exec'): (4, 'guard'),
+    ('pegaprox/core/manager.py', 'PegaProxManager._perform_node_update', 'ssh-exec'): (2, 'client'),
+    # the reboot command of a node update, and the OCFS2 kernel check's way to it (its uid read)
+    ('pegaprox/core/manager.py', 'PegaProxManager._send_reboot', 'ssh-exec'): (1, 'guard'),
+    ('pegaprox/core/manager.py', 'PegaProxManager.reboot_node_now', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/manager.py', 'PegaProxManager.sync_content_to_nodes', 'ssh-exec'): (5, 'client'),
     ('pegaprox/core/manager.py', 'PegaProxManager._resolve_storage_path', 'ssh-exec'): (1, 'client'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ssh_run_command_with_password', 'subprocess'): (1, 'local'),
@@ -542,13 +545,14 @@ def test_the_inventory_counts_what_the_report_says():
     # port), and the file PUT, GET and key read of the Windows preparation in a running guest,
     # less the three execs of the multipath routes, which go through NodeShell now, and the
     # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
-    # of an RBD target image in three more:
-    # 251 calls out of this process, 157 (function, kind) pairs in 143 functions; 46 of them
-    # guarded at the exit and 85 execs on a client from a guarded factory. No route relies on
+    # of an RBD target image in three more, and the reboot of a node update in a helper of its
+    # own that the OCFS2 kernel check reboots through as well:
+    # 251 calls out of this process, 159 (function, kind) pairs in 145 functions; 43 of them
+    # guarded at the exit and 88 execs on a client from a guarded factory. No route relies on
     # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 251 and len(EXITS) == 157
-    assert len({(f, q) for f, q, _k in EXITS}) == 143
-    assert by['guard'] == 46 and by['client'] == 85
+    assert sum(n for n, _v in EXITS.values()) == 251 and len(EXITS) == 159
+    assert len({(f, q) for f, q, _k in EXITS}) == 145
+    assert by['guard'] == 43 and by['client'] == 88
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),

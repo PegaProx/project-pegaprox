@@ -152,7 +152,7 @@ def parts():
     """{(openapi path, method): part} of every route described here."""
     out = {}
     for group in (_reads, _plan, _writes, _options, _jobs, _generic, _regions, _members, _operations,
-                  _datapath, _lock_waits, _offline_work, _dead_time, _guest_timeouts):
+                  _datapath, _lock_waits, _offline_work, _dead_time, _guest_timeouts, _kernel_checks):
         for key, part in group().items():
             if key in out:
                 raise ValueError(f'{key[1].upper()} {key[0]} is described twice')
@@ -201,7 +201,7 @@ def _reads():
 
 
 def _plan():
-    from pegaprox.core import ocfs2_eval, ocfs2_files, ocfs2_flows, ocfs2_state
+    from pegaprox.core import ocfs2_eval, ocfs2_files, ocfs2_flows, ocfs2_kq, ocfs2_state, ocfs2_steps
     creates, stores = 'domain-create', 'datastore-create, datastore-import'
     offline = 'datastore-fsck, datastore-slots'
     return {
@@ -258,9 +258,24 @@ def _plan():
                 _q('offline', 'regions-apply: 1 takes the domain down on every node for the change and brings it back '
                               'at its end, every guest on its datastores stopped first (default 0)', _FLAG),
                 _q('node', 'node-add, node-remove, node-dead: the node; node-add also takes packages= (1 lets the '
-                           'job install what the node lacks); maint-leave, maint-rejoin, maint-packages: the '
-                           'node of the domain; datastore-fsck: the node that runs fsck, left out PegaProx picks one',
+                           'job install what the node lacks); maint-leave, maint-rejoin, maint-packages, '
+                           'kernel-qualify, kernel-guard: the node of the domain; datastore-fsck: the node that runs '
+                           'fsck, left out PegaProx picks one',
                    {'type': 'string', 'pattern': f'^{ocfs2_state.NODE_RE.pattern}$'}),
+                _q('kernel', 'kernel-qualify: the kernel to check, as uname -r prints it (default: what the node boots '
+                             'next; the running kernel checks a plain reboot into it); kernel-guard: the kernel the '
+                             'guard pins or lets go of',
+                   {'type': 'string', 'pattern': f'^{ocfs2_steps.KVER_RE.pattern}$'}),
+                _q('soak_minutes', f'kernel-qualify: how long the node stays under watch after the checks (default '
+                                   f'{ocfs2_kq.SOAK_DEFAULT})',
+                   {'type': 'integer', 'minimum': ocfs2_kq.SOAK_MIN, 'maximum': ocfs2_kq.SOAK_MAX}),
+                _q('return_guests', 'kernel-qualify: 1 moves the guests back once the check passed (default 1)',
+                   _FLAG),
+                _q('action', 'kernel-guard: pin or lift', {'type': 'string', 'enum': ['pin', 'lift']}),
+                _q('kernel_check', f'{creates}: after checks the running kernel of the node the plan names once '
+                                   f'the domain is up, later (default) leaves it to the panel',
+                   {'type': 'string', 'enum': list(ocfs2_state.KQ_CHOICES)}),
+                _q('kernel_pin_guard', f'{creates}: the kernel pin guard of the domain (default 1)', _FLAG),
                 _q('mode', 'datastore-fsck: check (the default, changes nothing) or repair',
                    {'type': 'string', 'enum': list(ocfs2_files.FSCK_MODES)}),
                 _q('remount', 'datastore-fsck: 0 leaves the datastore offline after a clean run (default 1)', _FLAG),
@@ -284,7 +299,7 @@ def _plan():
 
 
 def _writes():
-    from pegaprox.core import ocfs2_state
+    from pegaprox.core import ocfs2_kq, ocfs2_state
     wwid, storeid = _rx(ocfs2_state.WWID_RE), _rx(ocfs2_state.STOREID_RE)
     modes = {'type': 'string', 'enum': list(ocfs2_state.SNAPSHOT_MODES)}
     agreed = _json({'digest': _DIGEST}, required=('digest',))
@@ -313,6 +328,12 @@ def _writes():
                 'ha_maintenance': {'type': 'boolean'},
                 'plan_nodes': _plan_nodes(),
                 'dead_time': _dead_time_mode(),
+                'kernel_check': {'type': 'string', 'enum': list(ocfs2_state.KQ_CHOICES),
+                                 'description': f'after: PegaProx checks the running kernel of the node the plan '
+                                                f'names once the domain is up, within '
+                                                f'{ocfs2_kq.AFTER_WINDOW // 3600} hours of the setup; later '
+                                                f'(default): the status keeps saying it is untested'},
+                'kernel_pin_guard': {'type': 'boolean', 'description': 'the kernel pin guard (default true)'},
                 'digest': _DIGEST,
                 'password': _PASSWORD,
                 'typed': dict(_typed(), description=_typed()['description'] + '; with dead_time fast, the '
@@ -539,8 +560,10 @@ def _operations():
                 'switched_off while OCFS2 changes are off, or code grow_switched_off while online grow is off')
     nodes = '/api/clusters/{cluster_id}/nodes/{node_name}'
     kernel_403 = 'Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)'
-    kernel_list = ('The list: {kernels [{kernel, kind, source (shipped or admin), result, note, added_by, '
-                   'added_at}], shipped [release], list_version}')
+    kernel_list = ('The list: {kernels [{kernel, kind, source (shipped, admin or cluster), result, note, checked, '
+                   'checks, added_by, added_at, cluster_id, node, soak_minutes}], shipped [release], list_version}; '
+                   'a cluster entry rates its kernel for that cluster only and never names crash, path_loss or '
+                   'fence')
     fill_409 = ('An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its '
                 'fill level cannot be read (code OCFS2_FILL_LOCKED)')
     # text, or a list of one text like the other typed confirmations
@@ -578,13 +601,15 @@ def _operations():
                 '503': 'This is a standby instance',
             }},
         ('/api/ocfs2/kernels/{kernel}', 'delete'): {
+            'query': [_q('cluster', 'the cluster whose kernel check entry goes, tested or bad; without it the '
+                                    'entry an administrator added')],
             'requestBody': _json({'password': _PASSWORD}, required=('password',)),
             'responses': {
                 '200': 'Removed: the list with success true',
-                '400': 'Bad request: no kernel release or series, or no JSON object',
+                '400': 'Bad request: no kernel release or series, a cluster= that is no cluster id, or no JSON object',
                 '401': _PASSWORD_401,
                 '403': kernel_403,
-                '404': 'The kernel is not on the list',
+                '404': 'The kernel is not on the list, or no check entry of it is kept for that cluster',
                 '409': 'The kernel is on the shipped list and stays (kernel_shipped)',
                 '429': _TOO_MANY_429,
                 '503': 'This is a standby instance',
@@ -637,7 +662,6 @@ def _operations():
 
 def _datapath():
     from pegaprox.core import ocfs2_clone, ocfs2_datapath, ocfs2_state
-    storeid = _rx(ocfs2_state.STOREID_RE)
     clone = '/api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}/clone'
     guests = {'type': 'array', 'items': {'type': 'object', 'required': ['vmid'],
                                          'properties': {'vmid': {'type': 'integer'},
@@ -884,6 +908,49 @@ def _dead_time():
                 '409': _PLAN_409 + '; the job takes the domain down on every node and back up, so the plan refuses '
                                    'while a guest on its datastores runs or HA wants one started '
                                    '(window_guests_running, window_ha_started) or a node is out for maintenance',
+            },
+        },
+    }
+
+
+def _kernel_checks():
+    """A kernel checked on one node of the domain, and the kernel pin guard."""
+    from pegaprox.core import ocfs2_kq, ocfs2_state, ocfs2_steps
+    return {
+        (f'{BASE}/kernel-qualify', 'post'): {
+            'requestBody': _json({
+                'node': {'type': 'string', 'pattern': f'^{ocfs2_state.NODE_RE.pattern}$'},
+                'kernel': {'type': 'string', 'pattern': f'^{ocfs2_steps.KVER_RE.pattern}$',
+                           'description': 'the kernel to check; left out, what the node boots next'},
+                'soak_minutes': {'type': 'integer', 'minimum': ocfs2_kq.SOAK_MIN, 'maximum': ocfs2_kq.SOAK_MAX,
+                                 'description': f'default {ocfs2_kq.SOAK_DEFAULT}'},
+                'return_guests': {'type': 'boolean', 'description': 'default true'},
+                'digest': _DIGEST,
+                'password': _PASSWORD,
+            }, required=('node', 'digest', 'password')),
+            'responses': {
+                **_PASSWORD_WRITE,
+                '202': _STARTED_202 + '; the job view (jobs routes) carries kq {node, kernel, variant, step, '
+                                      'soak_until, checks [{name, ok, detail}], result, pinned}',
+                '400': 'Bad request: no node name, a kernel that is no release, soak_minutes out of range, or no '
+                       'digest of a plan (code consent_required)',
+                '403': 'The caller has not the Admin role or does not reach the whole cluster, or code '
+                       'switched_off while OCFS2 changes are off',
+            },
+        },
+        (f'{BASE}/domain/kernel-pin-guard', 'post'): {
+            'requestBody': _json({'enabled': {'type': 'boolean'}, 'password': _PASSWORD},
+                                 required=('enabled', 'password')),
+            'responses': {
+                '200': 'Kept: {success, kernel_pin_guard}',
+                '400': 'Bad request: enabled is not true or false',
+                '401': _PASSWORD_401,
+                '403': 'The caller has not the Admin role or does not reach the whole cluster',
+                '404': 'Cluster not found, or PegaProx manages no OCFS2 domain in it',
+                '409': 'The cluster has more than one OCFS2 domain in the database',
+                '429': _TOO_MANY_429,
+                '500': 'The OCFS2 domains could not be read',
+                '503': 'This is a standby instance',
             },
         },
     }

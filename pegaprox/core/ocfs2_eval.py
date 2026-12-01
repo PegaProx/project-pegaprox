@@ -1825,6 +1825,7 @@ _ITEM_MODULES = (
     'pegaprox.core.ocfs2_watch',
     'pegaprox.core.ocfs2_deadtime',
     'pegaprox.core.ocfs2_guest_timeouts',
+    'pegaprox.core.ocfs2_kq',
 )
 
 
@@ -1843,7 +1844,7 @@ class Look:
     look, None for a first one); managed (a domain of the database, not one a discovery found);
     maintenance_nodes (the nodes PegaProx has in maintenance). cluster_list(path) reads a list
     of the cluster API once for every domain of the cycle; kernels_tested(kver) rates a kernel
-    with the admin's list."""
+    with the admin's list and what the kernel checks rated on the domain's cluster."""
 
     def __init__(self, domain, probes, *, storages=None, guests=None, carry=None, cluster_nodes=None,
                  versions=None, now=None, since=None, lists=None, maintenance=(), kernels=None):
@@ -1884,7 +1885,7 @@ class Look:
         """ocfs2_kernels.status() of a kernel release with the admin's entries. Without them a
         kernel the shipped list does not rate tested or bad is unknown, never untested."""
         from pegaprox.core import ocfs2_kernels
-        got = ocfs2_kernels.status(kver, self._kernels or ())
+        got = ocfs2_kernels.status(kver, self._kernels or (), self.domain.get('cluster_id'))
         if self._kernels is None and got['state'] in ('untested', 'patch'):
             got = dict(got, state='unknown')
         return got

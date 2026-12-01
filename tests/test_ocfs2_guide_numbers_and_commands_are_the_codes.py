@@ -3,6 +3,7 @@ constant that changes turns this red until the guide says the same.
 
 MK Dec 2026
 """
+import inspect
 import os
 import re
 
@@ -10,8 +11,8 @@ import pytest
 
 from pegaprox.background import ocfs2_health
 from pegaprox.core import (ocfs2_bundle, ocfs2_datapath, ocfs2_eval as E, ocfs2_files as F, ocfs2_flows as FL,
-                           ocfs2_guest_timeouts as GT, ocfs2_kernels, ocfs2_maint, ocfs2_offline, ocfs2_regions,
-                           ocfs2_state as S, ocfs2_watch)
+                           ocfs2_guest_timeouts as GT, ocfs2_kernels, ocfs2_kq as Q, ocfs2_maint, ocfs2_offline,
+                           ocfs2_regions, ocfs2_state as S, ocfs2_watch)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GIB = 1024 ** 3
@@ -153,7 +154,61 @@ def expected():
     for key in ('ocfs2SnapInternalHint', 'ocfs2SnapChainHint'):
         for num in re.findall(r'[0-9]+(?:\.[0-9]+)? (?:s|GiB)\b', _en(key)):
             out.append((f'{key} {num}', num))
+    out += _kernel_check(steps)
     return [x for x in out if x[1]]
+
+
+_WORDS = {5: 'five', 6: 'six', 7: 'seven', 8: 'eight', 9: 'nine'}
+
+
+def _kernel_check(steps):
+    """What the kernel check section says of the job, its node scripts and the panel."""
+    guarded = [g.replace('_', ' ') for g in Q.GUARDED]
+    out = [
+        ('kq support note', Q.SUPPORT_NOTE),
+        ('kq soak', f'sets the soak, {Q.SOAK_DEFAULT} minutes by default, {Q.SOAK_MIN} to {Q.SOAK_MAX}'),
+        ('kq evacuation', f'the job waits up to {Q.EVACUATION_WAIT // 3600} hours until none runs there'),
+        ('kq others', f'the check needs {ocfs2_maint.MIN_OTHERS} other healthy members'),
+        ('kq reboot', f'waits up to {Q.REBOOT_WAIT // 60} minutes for it and reads the kernel it runs'),
+        ('kq not back', f'After {Q.REBOOT_WAIT // 60} minutes the job ends failed'),
+        ('kq not back job', f'did not come back within {Q.REBOOT_WAIT // 60} minutes'),
+        ('kq settle', f'waits up to {Q.SETTLE_WAIT // 60} minutes for o2cb and every datastore'),
+        ('kq soak look', f'Every {Q.SOAK_EVERY // 60} minutes PegaProx reads the domain'),
+        ('kq soak blind', f'cannot be read {Q.SOAK_BLIND} times in a row'),
+        ('kq pingpong', f'{Q.PINGPONG_TURNS} turns of {Q.PINGPONG_COUNT} creates and renames from each side'),
+        ('kq guarded', ', '.join(guarded[:-1]) + f' or {guarded[-1]} kernel'),
+        ('kq choices', f'`kernel_check` (`{S.KQ_CHOICES[0]}` or `{S.KQ_CHOICES[1]}`)'),
+        ('kq after window', f'It starts on its own only within {Q.AFTER_WINDOW // 3600} hours of the setup'),
+        ('kq after window status', f'more than {Q.AFTER_WINDOW // 3600} hours after the setup'),
+        ('kq way out', '"Advanced options"'),
+    ]
+    kq = steps[steps.index("_KQ = r'''"):]
+    kq = kq[:kq.index("\n'''\n")]
+    write = re.search(r'dd if=/dev/urandom of="\$F" bs=1M count=([0-9]+) ', kq)
+    size = re.search(r'fallocate -l ([0-9]+)M -- "\$F"', kq)
+    hole = re.search(r'--punch-hole --keep-size --offset [0-9]+ --length ([0-9]+) ', kq)
+    assert write and size and hole
+    out.append(('kq write', f'{write.group(1)} MiB written on the node'))
+    out.append(('kq punch', f'a hole of {int(hole.group(1)) // 1024 ** 2} MiB punched into a file of '
+                            f'{size.group(1)} MiB'))
+    # the scratch directory: the datastore's mountpoint, .pegaprox, one directory per job
+    assert 'MP=/mnt/pve/$ID' in kq and 'TOP=$ROOT$MP/.pegaprox' in kq and 'DIR=$TOP/kq-${DOC[JOB]}' in kq
+    out.append(('kq scratch', '`/mnt/pve/<storeid>/.pegaprox/kq-<job>/`'))
+    files = dict(re.findall(r'^(PIN|NEXTPIN|UUIDS|GRUBPIN)=\$ROOT(/\S+)$', steps, re.M))
+    assert len(files) == 4
+    out += [(f'kq file {k}', f'`{v}`') for k, v in sorted(files.items())]
+    stop = re.search(r'^STOPPABLE=\$ROOT(/\S+)$', steps, re.M)
+    assert stop
+    out.append(('o2cb stop drop-in', f'`{stop.group(1)}`'))
+    for key in ('ocfs2KqCheckThis', 'ocfs2KqAfter', 'ocfs2KqLater', 'ocfs2StepKernel', 'ocfs2Kernels', 'ocfs2KqClear'):
+        out.append((f'label {key}', f'**{_en(key)}**'))
+    out.append(('label ocfs2KqPinnedBecause',
+                '"' + _en('ocfs2KqPinnedBecause').replace('{kernel}', 'X').replace('{failed}', 'Y') + '"'))
+    wizard = re.search(r"const CR_OC_WIZARD = \[([^\]]*)\];", _read('web', 'src', 'cr_ocfs2.js'))
+    assert wizard
+    count = len(re.findall(r"'[a-z]+'", wizard.group(1)))
+    out.append(('wizard steps', f'has {_WORDS[count]} steps'))
+    return out
 
 
 EXPECTED = expected()
@@ -171,6 +226,27 @@ def test_the_constants_the_guide_says_in_words():
     assert ocfs2_bundle.TTL == 3600 and GT.RECOMMENDED_MAX == 3600
     # Proxmox VE 9.0 is the floor the preflight compares with
     assert re.search(r'elif v < \(9, 0, 0\):', _read('pegaprox', 'core', 'ocfs2_eval.py'))
+
+
+def _kq_section():
+    guide = _read('docs', 'ocfs2.md')
+    part = guide[guide.index('\n## Kernel checks\n'):]
+    return part[:part.index('\n## ', 1)]
+
+
+def test_the_checks_are_listed_in_the_order_the_job_runs_them():
+    listed = re.findall(r'^   - `([a-z0-9_]+)`:', _kq_section(), re.M)
+    ran = re.findall(r"self\.mark\('([a-z0-9_]+)', True", inspect.getsource(Q._Qualify.checks_run))
+    # the soak is its own step after them
+    assert Q.CHECKS[-1] == 'soak'
+    assert ran == list(Q.CHECKS[:-1])
+    assert listed == ran
+
+
+def test_the_soak_names_every_code_that_ends_it():
+    sec = _kq_section()
+    soak = sec[sec.index('6. **Soak.**'):sec.index('7. **Passed.**')]
+    assert set(re.findall(r'`([a-z0-9_]+)`', soak)) == set(Q.SOAK_CODES)
 
 
 def test_every_op_is_listed_in_the_api_section():

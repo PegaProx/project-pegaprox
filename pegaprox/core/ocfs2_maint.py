@@ -352,11 +352,25 @@ def leave(mgr, node, who='system'):
             return {'state': 'skipped', 'users': [], 'job_id': None,
                     'message': 'OCFS2 changes are switched off: the datastores stay mounted, and the units unmount '
                                'them when the node shuts down'}
+        job = checked_by(cid, node)
+        if job:
+            # the check holds the claim of the domain and takes the node out itself
+            return {'state': 'skipped', 'users': [], 'job_id': job,
+                    'message': f'the kernel check (job {job}) takes {node} out of its domain itself'}
         return _inline('maint-leave', mgr, {'node': node}, who)
     except Exception as e:
         log.error(f"[OCFS2] leave of {node} broke off: {type(e).__name__}: {e}", exc_info=True)
         return {'state': 'failed', 'message': f'The leave broke off ({type(e).__name__})', 'users': [],
                 'job_id': None}
+
+
+def checked_by(cluster_id, node):
+    """The id of the kernel check that runs on `node`, None for none."""
+    row = ocfs2_state.kernel_runs(cluster_id).get(node)
+    if not row:
+        return None
+    job = ocfs2_state.get_job(row['job_id'], cluster_id)
+    return row['job_id'] if job is not None and job.get('state') == 'running' else None
 
 
 def update_packages(mgr, node, who='system'):
@@ -620,11 +634,12 @@ def reboot_refusal(mgr, node, accepted=()):
     canaries = _odirect(mgr, d, probes, sorted(n for n, k in running.items() if k in want and states[n] == 'healthy'))
     others = {n: (states[n], k, canaries.get(n)) for n, k in running.items()}
     try:
-        admin = ocfs2_state.list_kernels()
+        # the admin's list and what the kernel checks rated on this cluster
+        admin = ocfs2_state.kernel_entries(cid)
     except Exception as e:
         log.warning(f"[OCFS2] the tested kernels could not be read: {e}")
         admin = ()
-    kv = ocfs2_kernels.kernel_verdict(boot, node, others, admin)
+    kv = ocfs2_kernels.kernel_verdict(boot, node, others, admin, cid)
     if not kv['ok']:
         return _verdict(kv['code'], node, kv['message'], kernel=kv['kernel'])
     if kv.get('series_change'):
@@ -887,6 +902,33 @@ def plan_rejoin(p, reaches):
         p.step('exit', f'Take {node} out of maintenance, Proxmox VE HA maintenance last')
 
 
+def rejoin_steps(run, shells, d, node, datastores, stopped=False):
+    """`node` back into its domain on a login of the job: the marker off, the SAN unit and o2cb
+    started, held against the domain's files, each of `datastores` mounted and probed. stopped:
+    o2cb was stopped, so its drop-in is made sure of first. Raises StepFailed."""
+    step = 'release'
+    run.check(step)
+    FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['leave-release'])), 'Maintenance marker removed')
+    step = 'start'
+    run.check(step)
+    FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(
+        (['o2cb-dropin-restore'] if stopped else []) + ['start:pegaprox-ocfs2-san.service', 'start:o2cb.service'])),
+        'SAN unit and o2cb running')
+    step = 'verify'
+    gen, _o2, cfs = FL._expected(d)
+    r = FL._on(shells, [node], ocfs2_steps.verify(d['name']))[node]
+    if not r.get('ok') or r['cluster_conf'] != gen or r['configfs'] != cfs:
+        raise nodejobs.StepFailed(step, f"{node} does not run the domain as PegaProx has it"
+                                  + ('' if r.get('ok') else f": {r.get('error')}"))
+    run.log(step, 'ok', f'{node} runs cluster.conf and configfs of the domain')
+    for sid in datastores:
+        step = 'mount'
+        run.check(step)
+        FL._require(run, step, FL._on(shells, [node], ocfs2_steps.mount(sid)), f'{sid} mounted')
+        step = 'probe'
+        FL._probe_step(run, shells, [node], sid, False)
+
+
 def run_rejoin(run, plan):
     mgr = plan.ctx['mgr']
     d, node = plan.ctx['domain'], plan.ctx['node']
@@ -895,26 +937,7 @@ def run_rejoin(run, plan):
     try:
         shells = FL._open(run, mgr, [node])
         step = 'release'
-        run.check(step)
-        FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['leave-release'])), 'Maintenance marker removed')
-        step = 'start'
-        run.check(step)
-        FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['start:pegaprox-ocfs2-san.service',
-                                                                          'start:o2cb.service'])),
-                    'SAN unit and o2cb running')
-        step = 'verify'
-        gen, _o2, cfs = FL._expected(d)
-        r = FL._on(shells, [node], ocfs2_steps.verify(d['name']))[node]
-        if not r.get('ok') or r['cluster_conf'] != gen or r['configfs'] != cfs:
-            raise nodejobs.StepFailed(step, f"{node} does not run the domain as PegaProx has it"
-                                      + ('' if r.get('ok') else f": {r.get('error')}"))
-        run.log(step, 'ok', f'{node} runs cluster.conf and configfs of the domain')
-        for sid in plan.ctx['datastores']:
-            step = 'mount'
-            run.check(step)
-            FL._require(run, step, FL._on(shells, [node], ocfs2_steps.mount(sid)), f'{sid} mounted')
-            step = 'probe'
-            FL._probe_step(run, shells, [node], sid, False)
+        rejoin_steps(run, shells, d, node, plan.ctx['datastores'])
         run.log('kernel', 'ok', f"{node} runs {plan.ctx.get('kernel') or 'a kernel the probe did not name'}")
         FL._audit(run, 'ocfs2.node.rejoin', f"{what}: back in the domain, {', '.join(plan.ctx['datastores']) or 'nothing'} "
                                             f"mounted")

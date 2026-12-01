@@ -101,6 +101,8 @@ class Node:
         self.online = False
         self.mounts = {}               # storeid -> wwid
         self.held, self.held_aside = set(), False
+        # what an older PegaProx's stop left in /run, for a node that still has it
+        self.held_aside_text = '[Unit]\n'
         self.packages = {'ocfs2-tools': PKG_VERSION}
         self.busy = set()
         self.section_rc = {}           # probe section -> exit code it ends with
@@ -584,9 +586,7 @@ class FakeShell:
         if a == 'o2cb-stop':
             if n.mounts:
                 return 'an OCFS2 filesystem is mounted'
-            if dropin in n.files:
-                n.held_aside_text = n.files.pop(dropin)
-                n.held_aside = True
+            # the drop-in in /etc stays; only a runtime one in /run lets the stop through
             n.online, n.kernel_threshold = False, None
             n.units['o2cb.service'][1] = 'inactive'
             if F.O2CB_DEFAULTS in n.files:

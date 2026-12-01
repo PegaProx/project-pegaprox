@@ -395,9 +395,11 @@ SYNC_TABLES = (
     # onto: the group is one member, and a promoted standby keeps the admin's mapping
     'federation_identity_map',
     # the OCFS2 domains with their LUNs, nodes and datastores, the jobs with their claims, so
-    # an instance taking over mid-job sees the claim, and the kernels marked as tested. The
+    # an instance taking over mid-job sees the claim, and the kernels marked as tested, those
+    # a check rated on a cluster, the pins PegaProx set and where each check stands. The
     # domains stay first: emptying that table cascades to the three after it (core/db.py)
     'ocfs2_domains', 'ocfs2_luns', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs', 'ocfs2_kernels',
+    'ocfs2_kernel_checks', 'ocfs2_kernel_pins', 'ocfs2_kernel_runs',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',

@@ -35,7 +35,7 @@ after "log "):
               of this node, a region o2cb holds (pinned) is never removed, and afterwards
               what runs is compared with what ran: a region lost on the way fails the step,
               one the kernel kept goes back into cluster.conf by its UUID and fails it too
-  units       systemctl actions from a fixed list, o2cb's stop with its drop-in taken aside;
+  units       systemctl actions from a fixed list, o2cb's stop through a runtime drop-in;
               the panic settings and the unit states of o2cb and ocfs2.service noted
               before the first domain and set back by a teardown; the marker that holds a
               node out of its domain for maintenance, and lifting the HA maintenance the
@@ -90,7 +90,7 @@ APT_RUN = 900
 Call = collections.namedtuple('Call', 'step data timeout limit values')
 
 STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt', 'member', 'slotwatch',
-         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk')
+         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk', 'kernel', 'kq')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
@@ -223,6 +223,8 @@ _PARTS = collections.OrderedDict([
     ('rx_storeid', r'''RX_STOREID='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
 '''),
     ('rx_pkg', r'''RX_PKG='^[a-z0-9][a-z0-9+.-]{0,63}$'
+'''),
+    ('rx_kver', r'''RX_KVER='^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[0-9]{1,6}-pve$'
 '''),
     ('sc', r'''# shellcheck disable=SC2317,SC2329 # through _bounded
 _sc() { systemctl "$@" 2>&1; }
@@ -737,7 +739,11 @@ _unit() {
   return 1
 }
 DROPIN=$ROOT/etc/systemd/system/o2cb.service.d/50-pegaprox.conf
+# where an older PegaProx moved the drop-in for a stop; restore still puts such a copy back
 HELD=$ROOT/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf
+# the stop goes through a runtime drop-in that sorts after ours and lifts RefuseManualStop;
+# the one in /etc never moves, so a reboot in between keeps the SAN order and the live check
+STOPPABLE=$ROOT/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf
 # what panic_on_oops and panic were before the first apply; on disk, so a teardown after a
 # reboot still knows them
 KEPT=$ROOT/var/lib/pegaprox/ocfs2-sysctl-before
@@ -922,23 +928,27 @@ _act() {
       while read -r _ t f _; do
         [ "$f" = ocfs2 ] && { WHY="an OCFS2 filesystem is mounted at $(_safe "$t")"; return 1; }
       done < "$ROOT/proc/self/mounts"
-      if [ -f "$DROPIN" ]; then
-        mkdir -p -- "${HELD%/*}"
-        chmod 0700 -- "${HELD%/*}"
-        mv -f -- "$DROPIN" "$HELD" || { WHY="the drop-in of o2cb could not be taken aside"; return 1; }
+      if ! mkdir -p -- "${STOPPABLE%/*}" || ! printf '[Unit]\nRefuseManualStop=no\n' > "$STOPPABLE"; then
+        rm -f -- "$STOPPABLE"
+        WHY="${STOPPABLE#"$ROOT"} could not be written"
+        return 1
       fi
       _bounded 60 _sc daemon-reload
       _bounded 300 _sc stop -- o2cb.service
       s=$(_state is-active o2cb.service)
+      # the refusal is back either way, before anything is said
+      rm -f -- "$STOPPABLE"
+      _bounded 60 _sc daemon-reload
+      v=$RC
       # stopped only where systemd says so; no answer is no stop
       if ! _stopped "$s"; then
-        if [ -f "$HELD" ] && [ ! -e "$DROPIN" ]; then mv -f -- "$HELD" "$DROPIN"; fi
-        _bounded 60 _sc daemon-reload
-        WHY="o2cb did not stop (it is $(_safe "${s:-unknown}")); its drop-in is back"
+        WHY="o2cb did not stop (it is $(_safe "${s:-unknown}")); its stop is refused again"
         return 1
       fi
-      _ok "stopped, drop-in held aside" ;;
+      if [ "$v" = 0 ]; then _ok "stopped"; else _ok "stopped; the reload after it ended with exit $v"; fi ;;
     o2cb-dropin-restore)
+      # what a stop that broke off left in /run goes first
+      rm -f -- "$STOPPABLE"
       if [ -f "$HELD" ]; then
         [ ! -e "$DROPIN" ] || { WHY="a drop-in of o2cb is in place already and one is held aside"; return 1; }
         mkdir -p -- "${DROPIN%/*}"
@@ -947,7 +957,7 @@ _act() {
         [ "$RC" = 0 ] || { WHY="systemctl daemon-reload ended with exit $RC"; return 1; }
         _ok restored
       elif [ -f "$DROPIN" ]; then
-        # a retry after a restore whose reload failed: systemd may not know the file yet
+        # the usual case: the drop-in never left; the reload drops what a stop allowed
         _bounded 60 _sc daemon-reload
         [ "$RC" = 0 ] || { WHY="systemctl daemon-reload ended with exit $RC"; return 1; }
         _ok "in place"
@@ -956,7 +966,8 @@ _act() {
         return 1
       fi ;;
     o2cb-dropin-discard)
-      rm -f -- "$HELD"
+      # the domain leaves this node for good: no copy of the drop-in is put back later
+      rm -f -- "$HELD" "$STOPPABLE"
       _ok discarded ;;
     leave-hold)
       local at tmp
@@ -2679,6 +2690,273 @@ MADE_DIR=0
 _end ok 0
 '''
 
+_KERNEL = r'''_key() {
+  case $1 in
+    ACTION) echo '^(list|read|pin|unpin)$' ;;
+    RUNNING|NEXT|EXPECT) echo "$RX_KVER" ;;
+    BEFORE) echo "^(-|${RX_KVER:1:${#RX_KVER}-2})$" ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION
+ACTION=${DOC[ACTION]}
+PIN=$ROOT/etc/kernel/proxmox-boot-pin
+NEXTPIN=$ROOT/etc/kernel/next-boot-pin
+UUIDS=$ROOT/etc/kernel/proxmox-boot-uuids
+GRUBPIN=$ROOT/etc/default/grub.d/proxmox-kernel-pin.cfg
+command -v proxmox-boot-tool >/dev/null 2>&1 || _fail "proxmox-boot-tool is not on this node"
+# the first line of a pin file, '-' without one; a line that is no release reads as '?'
+_pinned() {
+  local x=
+  if [ ! -e "$1" ]; then printf -- '-'; return; fi
+  IFS= read -r x < "$1" 2>/dev/null || true
+  if [[ $x =~ $RX_KVER ]]; then printf '%s' "$x"; else printf '?'; fi
+}
+ESP=0
+[ ! -e "$UUIDS" ] || ESP=1
+# what proxmox-boot-tool lists as installed, one release a line; a cut or failed list stops
+LISTED=()
+_list() {
+  local l
+  LISTED=()
+  _bounded 60 proxmox-boot-tool kernel list
+  [ "$RC" = 0 ] && [ "$CUT" = 0 ] || return 1
+  while IFS= read -r l; do
+    l=${l//[[:space:]]/}
+    [[ $l =~ $RX_KVER ]] || continue
+    case " ${LISTED[*]} " in *" $l "*) ;; *) LISTED+=("$l") ;; esac
+  done <<< "$OUT"
+}
+_listed() { case " ${LISTED[*]} " in *" $1 "*) return 0 ;; esac; return 1; }
+# the release the GRUB pin file names for its default entry, '-' without the file
+_grubpin() {
+  local l k=-
+  [ -e "$GRUBPIN" ] || { printf -- '-'; return; }
+  while IFS= read -r l; do
+    case $l in GRUB_DEFAULT=*) ;; *) continue ;; esac
+    if [[ $l =~ gnulinux-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve)-advanced ]]; then k=${BASH_REMATCH[1]}; else k='?'; fi
+  done < "$GRUBPIN"
+  printf '%s' "$k"
+}
+_refresh() {
+  [ "$ESP" = 1 ] || return 0
+  _bounded 300 proxmox-boot-tool refresh
+  [ "$RC" = 0 ] || { printf '%s' "$OUT" | _log; return 1; }
+}
+_state() {
+  local r
+  r=$(uname -r 2>/dev/null || true)
+  [[ $r =~ $RX_KVER ]] || r='?'
+  printf 'running %s\n' "$r"
+  printf 'pin %s\n' "$(_pinned "$PIN")"
+  printf 'nextpin %s\n' "$(_pinned "$NEXTPIN")"
+  printf 'grubpin %s\n' "$(_grubpin)"
+  printf 'esp %s\n' "$ESP"
+}
+# the permanent pin back as it was ('-': none), a one-time pin gone
+_back() {
+  local ok=0
+  if [ -e "$NEXTPIN" ]; then
+    _bounded 120 proxmox-boot-tool kernel unpin --next-boot
+    [ "$RC" = 0 ] || ok=1
+  fi
+  if [ "$1" = - ]; then
+    if [ -e "$PIN" ]; then
+      _bounded 120 proxmox-boot-tool kernel unpin
+      [ "$RC" = 0 ] || ok=1
+    fi
+  else
+    _bounded 120 proxmox-boot-tool kernel pin "$1"
+    [ "$RC" = 0 ] || ok=1
+  fi
+  _refresh || ok=1
+  if [ "$(_pinned "$PIN")" != "$1" ] || [ -e "$NEXTPIN" ]; then ok=1; fi
+  return "$ok"
+}
+case $ACTION in
+  list)
+    _list || _fail "proxmox-boot-tool kernel list did not answer whole (exit $RC)"
+    _state
+    for k in "${LISTED[@]}"; do printf 'kernel %s\n' "$k"; done
+    printf 'done\n' ;;
+  read)
+    _state
+    printf 'done\n' ;;
+  pin)
+    _need RUNNING
+    RUNNING=${DOC[RUNNING]}; NEXT=${DOC[NEXT]:-}
+    [ "$(uname -r 2>/dev/null)" = "$RUNNING" ] || _refuse "this node does not run $RUNNING"
+    _list || _fail "proxmox-boot-tool kernel list did not answer whole (exit $RC)"
+    _listed "$RUNNING" || _refuse "proxmox-boot-tool does not list $RUNNING"
+    [ -z "$NEXT" ] || _listed "$NEXT" || _refuse "proxmox-boot-tool does not list $NEXT"
+    [ ! -e "$NEXTPIN" ] || _refuse "a one-time pin is set already ($(_pinned "$NEXTPIN"))"
+    BEFORE=$(_pinned "$PIN")
+    [ "$BEFORE" != '?' ] || _refuse "the pin file names no kernel release"
+    printf 'before %s\n' "$BEFORE"
+    # the permanent pin first: a node that reboots after this boots the running kernel, never
+    # the newest one; the one-time pin of the candidate only on top of it
+    WHY=
+    _bounded 120 proxmox-boot-tool kernel pin "$RUNNING"
+    if [ "$RC" != 0 ] || [ "$(_pinned "$PIN")" != "$RUNNING" ]; then
+      printf '%s' "$OUT" | _log
+      WHY="the pin of $RUNNING did not take (exit $RC)"
+    fi
+    printf 'pinned %s\n' "$(_pinned "$PIN")"
+    if [ -z "$WHY" ] && [ -n "$NEXT" ] && [ "$NEXT" != "$RUNNING" ]; then
+      _bounded 120 proxmox-boot-tool kernel pin "$NEXT" --next-boot
+      if [ "$RC" != 0 ] || [ "$(_pinned "$NEXTPIN")" != "$NEXT" ]; then
+        printf '%s' "$OUT" | _log
+        WHY="the one-time pin of $NEXT did not take (exit $RC)"
+      fi
+    fi
+    [ -n "$WHY" ] || _refresh || WHY="proxmox-boot-tool refresh ended with exit $RC"
+    WANT=$RUNNING
+    [ -z "$NEXT" ] || WANT=$NEXT
+    # read back what boots next: the pin files, and on plain GRUB the entry the pin file sets
+    if [ -z "$WHY" ]; then
+      G=$(_grubpin)
+      if [ "$ESP" = 0 ] && [ "$G" != "$WANT" ]; then WHY="GRUB's default names ${G}, not $WANT"; fi
+    fi
+    printf 'nextboot %s\n' "$(_pinned "$NEXTPIN")"
+    printf 'esp %s\n' "$ESP"
+    if [ -n "$WHY" ]; then
+      if _back "$BEFORE"; then printf 'undone %s\n' "$BEFORE"; else printf 'undone failed\n'; fi
+      _fail "$WHY"
+    fi
+    printf 'boots %s\n' "$WANT"
+    printf 'done\n' ;;
+  unpin)
+    _need BEFORE
+    BEFORE=${DOC[BEFORE]}
+    NOW=$(_pinned "$PIN")
+    # only the pin PegaProx set goes: one the admin put in its place meanwhile stays
+    if [ -n "${DOC[EXPECT]+x}" ] && [ "$NOW" != "${DOC[EXPECT]}" ] && [ "$NOW" != "$BEFORE" ]; then
+      _refuse "the pin is $NOW now, not the one PegaProx set (${DOC[EXPECT]})"
+    fi
+    [ "$BEFORE" = - ] || { _list && _listed "$BEFORE"; } || _refuse "proxmox-boot-tool does not list $BEFORE"
+    _back "$BEFORE" || _fail "the pin did not go back to $BEFORE (it is $(_pinned "$PIN"), one-time $(_pinned "$NEXTPIN"))"
+    printf 'pin %s\n' "$(_pinned "$PIN")"
+    printf 'done\n' ;;
+esac
+_end ok 0
+'''
+
+_KQ = r'''_key() {
+  case $1 in
+    ACTION) echo '^(write|verify|pingpong|reflink|punch|kmsg|modules|clean)$' ;;
+    STOREID) echo "$RX_STOREID" ;;
+    JOB) echo '^[0-9a-f]{16}$' ;;
+    NAME) echo '^[a-z][a-z0-9-]{0,62}(\.clone)?$' ;;
+    SUM) echo '^[0-9a-f]{64}$' ;;
+    SIDE) echo '^[ab]$' ;;
+    TURN) echo '^([1-9]|[1-5][0-9]|6[0-4])$' ;;
+    COUNT) echo '^([1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need ACTION
+ACTION=${DOC[ACTION]}
+if [ "$ACTION" = modules ]; then
+  for m in ocfs2 ocfs2_stack_o2cb ocfs2_stackglue ocfs2_nodemanager ocfs2_dlm ocfs2_dlmfs; do
+    if [ -d "$ROOT/sys/module/$m" ]; then printf 'module %s 1\n' "$m"; else printf 'module %s 0\n' "$m"; fi
+  done
+  _end ok 0
+fi
+if [ "$ACTION" = kmsg ]; then
+  # ERROR lines of the cluster stack since this boot; the ring buffer is all a boot keeps
+  _bounded 30 dmesg
+  if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then _fail "dmesg did not answer whole (exit $RC)"; fi
+  n=0
+  while IFS= read -r l; do
+    case $l in *ERROR*) ;; *) continue ;; esac
+    [[ $l =~ (o2hb|o2net|o2cb|o2dlm|dlm_|dlm:|ocfs2|OCFS2) ]] || continue
+    n=$((n + 1))
+    [ "$n" -gt 5 ] || printf 'line %s\n' "$(_safe "$l")"
+  done <<< "$OUT"
+  printf 'errors %s\n' "$n"
+  _end ok 0
+fi
+_need STOREID JOB
+ID=${DOC[STOREID]}
+case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
+MP=/mnt/pve/$ID
+_mounted "$MP" || _fail "$MP is no OCFS2 mount on this node"
+# everything a check writes lives here and goes with the clean action
+TOP=$ROOT$MP/.pegaprox
+DIR=$TOP/kq-${DOC[JOB]}
+if [ -L "$TOP" ] || [ -L "$DIR" ]; then _fail "the scratch directory is a symbolic link"; fi
+if [ "$ACTION" = clean ]; then
+  if [ -e "$DIR" ]; then
+    _bounded 120 rm -rf --one-file-system -- "$DIR"
+    if [ "$RC" != 0 ] || [ -e "$DIR" ]; then _fail "the scratch directory could not be removed (exit $RC)"; fi
+  fi
+  rmdir -- "$TOP" 2>/dev/null || true
+  printf 'cleaned\n'
+  _end ok 0
+fi
+if ! mkdir -p -- "$DIR" || ! chmod 0700 -- "$DIR"; then _fail "the scratch directory could not be made"; fi
+F=
+if [ -n "${DOC[NAME]+x}" ]; then F=$DIR/${DOC[NAME]}; fi
+_sum() {
+  local s
+  _bounded 120 sha256sum -- "$1"
+  [ "$RC" = 0 ] || return 1
+  s=${OUT%% *}
+  [[ $s =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$s"
+}
+case $ACTION in
+  write)
+    _need NAME
+    [ ! -e "$F" ] || _fail "${DOC[NAME]} is there already"
+    _bounded 120 dd if=/dev/urandom of="$F" bs=1M count=8 iflag=fullblock oflag=direct conv=fsync status=none
+    [ "$RC" = 0 ] || _fail "the write ended with exit $RC"
+    S=$(_sum "$F") || _fail "the checksum could not be read"
+    printf 'sum %s\n' "$S" ;;
+  verify)
+    _need NAME SUM
+    [ -f "$F" ] || _fail "${DOC[NAME]} is not there on this node"
+    S=$(_sum "$F") || _fail "the checksum could not be read"
+    if [ "$S" = "${DOC[SUM]}" ]; then printf 'match 1\n'; else printf 'match 0\n'; fi ;;
+  reflink)
+    _need NAME
+    if [ ! -f "$F" ] || [ -e "$F.clone" ]; then _fail "${DOC[NAME]} is not there, or its clone is"; fi
+    _bounded 60 cp --reflink=always -- "$F" "$F.clone"
+    [ "$RC" = 0 ] || _fail "cp --reflink=always ended with exit $RC"
+    printf 'cloned\n' ;;
+  punch)
+    _need NAME
+    [ ! -e "$F" ] || _fail "${DOC[NAME]} is there already"
+    _bounded 60 fallocate -l 64M -- "$F"
+    [ "$RC" = 0 ] || _fail "fallocate ended with exit $RC"
+    A=$(stat -c '%b %s' -- "$F") || _fail "the file could not be read"
+    _bounded 60 fallocate --punch-hole --keep-size --offset 1048576 --length 16777216 -- "$F"
+    [ "$RC" = 0 ] || _fail "fallocate --punch-hole ended with exit $RC"
+    B=$(stat -c '%b %s' -- "$F") || _fail "the file could not be read"
+    [[ "$A $B" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || _fail "the size of the file reads oddly"
+    printf 'punched %s %s\n' "$A" "$B" ;;
+  pingpong)
+    _need SIDE TURN COUNT
+    P=$DIR/pingpong
+    mkdir -p -- "$P" || _fail "the shared directory could not be made"
+    i=0
+    while [ "$i" -lt "${DOC[COUNT]}" ]; do
+      i=$((i + 1))
+      x=$P/${DOC[SIDE]}-${DOC[TURN]}-$i
+      if ! { : > "$x.new" && mv -f -- "$x.new" "$x"; }; then _fail "create and rename $i of turn ${DOC[TURN]} failed"; fi
+    done
+    n=0
+    for x in "$P"/*; do
+      case $x in *.new) _fail "a rename was left half way: ${x##*/}" ;; esac
+      [ -e "$x" ] && n=$((n + 1))
+    done
+    printf 'seen %s\n' "$n" ;;
+esac
+_end ok 0
+'''
+
 _USES = {
     'mkfs': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
     'superblock': ('rx_wwid', 'dm', 'sb'),
@@ -2698,12 +2976,14 @@ _USES = {
     'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm'),
     'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb'),
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
+    'kernel': ('rx_kver',),
+    'kq': ('rx_storeid', 'mounted'),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
            'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT, 'member': _MEMBER, 'slotwatch': _SLOTWATCH,
            'san-setup': _SAN_SETUP, 'reach': _REACH, 'grow': _GROW, 'clone': _CLONE, 'locks': _LOCKS,
-           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK}
+           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK, 'kernel': _KERNEL, 'kq': _KQ}
 
 
 def _compose(step):
@@ -2873,8 +3153,11 @@ def units(actions):
     was enabled and disables it where it was not, masks ocfs2.service where it was masked
     and unmasks it elsewhere, then drops the note; it never starts or stops a unit, and with
     nothing noted it only unmasks ocfs2.service and answers "nothing kept"), 'o2cb-stop'
-    (refused while any OCFS2 is mounted; takes the drop-in aside, reloads, stops, puts it
-    back if o2cb does not stop), 'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold'
+    (refused while any OCFS2 is mounted; a runtime drop-in in /run lifts RefuseManualStop for
+    the stop and goes again whatever the stop did, the one in /etc stays where it is),
+    'o2cb-dropin-restore' (drops what a stop that broke off left in /run and reloads; puts back
+    a drop-in an older PegaProx held aside), 'o2cb-dropin-discard' (the domain leaves the node
+    for good: neither copy in /run comes back), 'leave-hold'
     (writes MAINT_MARKER with the time: the node left its domain), 'leave-release' (removes
     it), 'ha-maint-release' (lifts the HA maintenance the gate asked for, when HA_MARKER says
     it did), or '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
@@ -3267,6 +3550,95 @@ def subdisk(storeid, wwid, vmid, file, size_bytes, preallocation, tag):
                   'preallocation': preallocation})
 
 
+# a Proxmox VE kernel as uname -r prints it, the same rule the node scripts read it with
+KVER_RE = re.compile(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[0-9]{1,6}-pve')
+# pin: the list, the two pins, a refresh where an ESP list exists, and the way back the same
+KERNEL_PIN_BUDGET = 60 + 120 + 120 + 300 + 120 + 120 + 300 + 30
+KQ_ACTIONS = ('write', 'verify', 'pingpong', 'reflink', 'punch', 'kmsg', 'modules', 'clean')
+KQ_NAME_RE = re.compile(r'[a-z][a-z0-9-]{0,62}(?:\.clone)?')
+_SHA_RE = re.compile(r'[0-9a-f]{64}')
+
+
+def _kver(value, what):
+    if not isinstance(value, str) or not KVER_RE.fullmatch(value):
+        _err(f'{what}: a kernel release as uname -r prints it')
+    return value
+
+
+def kernel_list():
+    """What the node runs and boots next (the pins, the GRUB pin file, an ESP list) and every
+    kernel proxmox-boot-tool lists."""
+    return _call('kernel', [('ACTION', 'list')], 100, {'action': 'list'})
+
+
+def kernel_read():
+    """What the node runs and the pins it has, without the kernel list."""
+    return _call('kernel', [('ACTION', 'read')], 40, {'action': 'read'})
+
+
+def kernel_pin(running, nxt=None):
+    """Pin `running` (it must be what the node runs) for good, then `nxt` for the next boot
+    only; refresh where an ESP list exists, and read back that the next boot is `nxt` (or
+    `running`). Anything off puts the pins back as they were and fails."""
+    running = _kver(running, 'running')
+    pairs, values = [('ACTION', 'pin'), ('RUNNING', running)], {'action': 'pin', 'running': running, 'next': None}
+    if nxt is not None and nxt != running:
+        values['next'] = _kver(nxt, 'next')
+        pairs.append(('NEXT', values['next']))
+    return _call('kernel', pairs, KERNEL_PIN_BUDGET, values)
+
+
+def kernel_unpin(before, expect=None):
+    """The permanent pin back to `before` ('-' for none), a one-time pin gone. With `expect`
+    the step refuses when the node is pinned to anything but that or `before`: a pin the admin
+    set meanwhile stays."""
+    if before != '-':
+        before = _kver(before, 'before')
+    pairs, values = [('ACTION', 'unpin'), ('BEFORE', before)], {'action': 'unpin', 'before': before}
+    if expect is not None:
+        pairs.append(('EXPECT', _kver(expect, 'expect')))
+        values['expect'] = expect
+    return _call('kernel', pairs, 60 + 120 + 120 + 300 + 30, values)
+
+
+def kq(action, storeid=None, job=None, name=None, sha=None, side=None, turn=None, count=None):
+    """One part of a kernel check on a datastore, in <mountpoint>/.pegaprox/kq-<job>/: write
+    (8 MiB of random data to `name`, its sha256), verify (`name` against `sha`), reflink
+    (`name` to `name`.clone with cp --reflink=always), punch (fallocate 64 MiB, punch 16 MiB),
+    pingpong (`count` creates and renames of `side` in turn `turn` in one shared directory, and
+    how many the directory holds), clean (the directory gone); kmsg reads the ERROR lines of
+    the cluster stack since boot, modules which of P.BOOT_MODULES are loaded; neither needs a
+    datastore."""
+    if action not in KQ_ACTIONS:
+        _err(f'{action!r} is no part of a kernel check')
+    pairs, values = [('ACTION', action)], {'action': action}
+    if action in ('kmsg', 'modules'):
+        return _call('kq', pairs, 60, values)
+    sid = _checked(F.check_storeid, storeid)
+    if not isinstance(job, str) or not S.JOB_ID_RE.fullmatch(job):
+        _err('job: a job id')
+    pairs += [('STOREID', sid), ('JOB', job)]
+    values.update(storeid=sid, job=job)
+    if action in ('write', 'verify', 'reflink', 'punch'):
+        if not isinstance(name, str) or not KQ_NAME_RE.fullmatch(name):
+            _err('name: a scratch file name')
+        pairs.append(('NAME', name))
+        values['name'] = name
+    if action == 'verify':
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            _err('sha: a sha256 in hex')
+        pairs.append(('SUM', sha))
+        values['sha'] = sha
+    if action == 'pingpong':
+        if side not in ('a', 'b') or type(turn) is not int or not 1 <= turn <= 64 or \
+                type(count) is not int or not 1 <= count <= 256:
+            _err('side a or b, a turn of 1 to 64, a count of 1 to 256')
+        pairs += [('SIDE', side), ('TURN', turn), ('COUNT', count)]
+        values.update(side=side, turn=turn, count=count)
+    timeout = {'write': 160, 'verify': 160, 'reflink': 90, 'punch': 150, 'pingpong': 120, 'clean': 150}[action]
+    return _call('kq', pairs, timeout, values)
+
+
 # ---------------------------------------------------------------------------
 # the answers
 # ---------------------------------------------------------------------------
@@ -3282,6 +3654,7 @@ _U = r'[0-9A-F]{32}'
 _SHA = r'[0-9a-f]{64}'
 _SID = r'[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]'
 _SB = rf'([a-z0-9]{{1,16}}) ([A-Za-z0-9_.-]{{1,16}}) (G|-) ({_U})( {_SAFE}{{0,64}})?'
+_KV = r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[0-9]{1,6}-pve'
 _LINES = {
     'mkfs': {
         'dev': re.compile(r'^dev (dm-[0-9]{1,6}) ([0-9]{1,19})$'),
@@ -3421,6 +3794,31 @@ _LINES = {
     },
     'subdisk': {
         'made': re.compile(r'^made (vm-[0-9]{1,9}-disk-[0-9]{1,3}\.qcow2) ([0-9]{1,20}) ([0-9]{1,20})$'),
+    },
+    'kernel': {
+        'running': re.compile(rf'^running ({_KV}|\?)$'),
+        'pin': re.compile(rf'^pin ({_KV}|-|\?)$'),
+        'nextpin': re.compile(rf'^nextpin ({_KV}|-|\?)$'),
+        'grubpin': re.compile(rf'^grubpin ({_KV}|-|\?)$'),
+        'esp': re.compile(r'^esp ([01])$'),
+        'kernel': re.compile(rf'^kernel ({_KV})$'),
+        'before': re.compile(rf'^before ({_KV}|-)$'),
+        'pinned': re.compile(rf'^pinned ({_KV}|-|\?)$'),
+        'nextboot': re.compile(rf'^nextboot ({_KV}|-|\?)$'),
+        'boots': re.compile(rf'^boots ({_KV})$'),
+        'undone': re.compile(rf'^undone ({_KV}|-|failed)$'),
+        'done': re.compile(r'^(done)$'),
+    },
+    'kq': {
+        'sum': re.compile(rf'^sum ({_SHA})$'),
+        'match': re.compile(r'^match ([01])$'),
+        'seen': re.compile(r'^seen ([0-9]{1,6})$'),
+        'cloned': re.compile(r'^(cloned)$'),
+        'punched': re.compile(r'^punched ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})$'),
+        'errors': re.compile(r'^errors ([0-9]{1,9})$'),
+        'line': re.compile(rf'^line ({_SAFE}{{0,300}})$'),
+        'cleaned': re.compile(r'^(cleaned)$'),
+        'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
     },
     'slots': {
         'before': re.compile(r'^before ([0-9]{1,3})$'),
@@ -4193,10 +4591,92 @@ def _p_subdisk(call, res, got):
     res['_complete'] = res['status'] == 'ok'
 
 
+def _p_kernel(call, res, got):
+    v = call.values
+    one = {}
+    res.update(running=None, pin=None, nextpin=None, grubpin=None, esp=None, kernels=[], before=None, pinned=None,
+               nextboot=None, boots=None, undone=None)
+    for verb, m in got:
+        if verb == 'kernel':
+            res['kernels'].append(m.group(1))
+            continue
+        if verb in one:
+            raise _Odd(f'{verb} is answered twice')
+        one[verb] = m.group(1)
+    for k in ('running', 'pin', 'nextpin', 'grubpin', 'before', 'pinned', 'nextboot', 'boots', 'undone'):
+        res[k] = one.get(k)
+    res['esp'] = None if 'esp' not in one else one['esp'] == '1'
+    if res['status'] != 'ok':
+        return
+    if 'done' not in one:
+        raise _Odd('it ended ok without its last line')
+    want = {'list': {'running', 'pin', 'nextpin', 'grubpin', 'esp'}, 'read': {'running', 'pin', 'nextpin', 'grubpin',
+                                                                               'esp'},
+            'pin': {'before', 'pinned', 'nextboot', 'esp', 'boots'}, 'unpin': {'pin'}}[v['action']]
+    if not want <= set(one):
+        raise _Odd('a part of the answer is missing')
+    if v['action'] == 'pin':
+        res['_complete'] = res['pinned'] == v['running'] and res['boots'] == (v['next'] or v['running']) and \
+            res['nextboot'] == (v['next'] or '-') and 'undone' not in one
+        res['_why'] = 'the pins read back other than asked for'
+    elif v['action'] == 'unpin':
+        res['_complete'] = res['pin'] == v['before']
+        res['_why'] = f"the pin reads {res['pin']}, not {v['before']}"
+    else:
+        res['_complete'] = True
+
+
+def _p_kq(call, res, got):
+    v = call.values
+    res.update(sha=None, match=None, seen=None, cloned=False, punched=None, errors=None, lines=[], cleaned=False,
+               modules=None)
+    told = set()
+    for verb, m in got:
+        if verb == 'line':
+            res['lines'].append(m.group(1))
+            continue
+        if verb == 'module':
+            mods = res['modules'] = res['modules'] or {}
+            if m.group(1) in mods or m.group(1) not in P.BOOT_MODULES:
+                raise _Odd('a module is answered twice, or one PegaProx did not ask for')
+            mods[m.group(1)] = m.group(2) == '1'
+            continue
+        if verb in told:
+            raise _Odd(f'{verb} is answered twice')
+        told.add(verb)
+        if verb == 'sum':
+            res['sha'] = m.group(1)
+        elif verb == 'match':
+            res['match'] = m.group(1) == '1'
+        elif verb == 'seen':
+            res['seen'] = int(m.group(1))
+        elif verb == 'cloned':
+            res['cloned'] = True
+        elif verb == 'punched':
+            res['punched'] = {'blocks_before': int(m.group(1)), 'size_before': int(m.group(2)),
+                              'blocks_after': int(m.group(3)), 'size_after': int(m.group(4))}
+        elif verb == 'errors':
+            res['errors'] = int(m.group(1))
+        elif verb == 'cleaned':
+            res['cleaned'] = True
+    if res['status'] != 'ok':
+        return
+    if v['action'] == 'modules':
+        if told or set(res['modules'] or ()) != set(P.BOOT_MODULES):
+            raise _Odd('the answer does not name every module')
+        res['_complete'] = True
+        return
+    need = {'write': 'sum', 'verify': 'match', 'pingpong': 'seen', 'reflink': 'cloned', 'punch': 'punched',
+            'kmsg': 'errors', 'clean': 'cleaned'}[v['action']]
+    if told != {need}:
+        raise _Odd(f'the answer of {v["action"]} is not {need} alone')
+    res['_complete'] = True
+
+
 _PARSE = {'mkfs': _p_mkfs, 'superblock': _p_superblock, 'region': _p_region, 'units': _p_units, 'mount': _p_mount,
           'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt, 'member': _p_member, 'slotwatch': _p_slotwatch,
           'san-setup': _p_san, 'reach': _p_reach, 'grow': _p_grow, 'clone': _p_clone, 'locks': _p_locks,
-          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk}
+          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk, 'kernel': _p_kernel, 'kq': _p_kq}
 
 
 def run(shell, call):

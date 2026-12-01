@@ -109,6 +109,17 @@ RETIRED_MAX = 255
 # a kernel an admin marked as tested: an exact `uname -r` or a series like 7.0
 KERNEL_RE = re.compile(r'[0-9][A-Za-z0-9.+_~-]{0,63}')
 KERNEL_NOTE_MAX = 200
+# what a kernel check on a cluster runs, in its order (core/ocfs2_kq.py); an entry it leaves
+# names those that passed. Never crash, path loss or fencing: those stay with the lab runs
+KQ_CHECKS = ('modules', 'o2cb', 'regions', 'mount', 'mixed_kernels', 'odirect', 'cross_io', 'lock_pingpong',
+             'reflink', 'punch_hole', 'kmsg', 'remount', 'soak')
+KQ_RESULTS = ('ok', 'bad')
+KQ_SOAK_MAX = 1440
+KQ_WHY_MAX = 300
+KQ_CHOICES = ('after', 'later')
+KQ_VARIANTS = ('candidate', 'running')
+# a check notes its pin while it runs, and the one a failed check keeps stays noted as failed
+PIN_REASONS = ('guard', 'failed', 'check')
 
 JOB_STATES = ('running', 'done', 'failed', 'partial', 'interrupted')
 JOB_KEEP_DAYS = 90
@@ -519,6 +530,11 @@ def _check_domain(f):
     if basis not in DEAD_TIME_BASES or (dead == 'standard' and basis):
         raise Ocfs2StateError("dead_time_basis is spread or measured for the fast dead time, '' for the standard "
                               "one", 'dead_time_basis')
+    check_node, check_kernel = f.get('kernel_check_node', ''), f.get('kernel_check_kernel', '')
+    if check_node != '':
+        _match(check_node, NODE_RE, 'kernel_check_node', 'a node name')
+    if check_kernel != '':
+        _match(check_kernel, KERNEL_RE, 'kernel_check_kernel', 'a kernel release')
     return {
         'name': _match(f.get('name'), NAME_RE, 'name', 'pp and 10 lowercase letters or digits'),
         'cluster_id': _text(f.get('cluster_id'), 'cluster_id', CLUSTER_ID_MAX, empty_ok=False),
@@ -543,10 +559,24 @@ def _check_domain(f):
         'dead_time': dead,
         'dead_time_basis': basis,
         'plan_nodes': _int(f.get('plan_nodes', 0), 'plan_nodes', 0, PLAN_NODES_MAX),
+        # older backups know none of these: no check asked for, and the guard off, since it
+        # rewrites the boot configuration of every member and only an administrator turns it on
+        'kernel_pin_guard': _flag(f, 'kernel_pin_guard', False),
+        'kernel_check': _choice(f.get('kernel_check', 'later'), KQ_CHOICES, 'kernel_check'),
+        # the node and the kernel the plan of the creation named for the check after setup
+        'kernel_check_node': check_node,
+        'kernel_check_kernel': check_kernel,
+        'kernel_check_why': _text(f.get('kernel_check_why', ''), 'kernel_check_why', KQ_WHY_MAX),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
     }
+
+
+def _choice(value, choices, field):
+    if value not in choices:
+        raise Ocfs2StateError(f"{field} is one of {', '.join(choices)}", field)
+    return value
 
 
 def _check_node(f):
@@ -680,6 +710,48 @@ def _check_kernel(f):
             'added_at': _stamp(f.get('added_at'), 'added_at')}
 
 
+def _check_kernel_check(f):
+    """A kernel check entry of one cluster, or Ocfs2StateError."""
+    if not isinstance(f, dict):
+        raise Ocfs2StateError('a kernel check entry is an object', 'kernel_checks')
+    checks = f.get('checks', [])
+    if not isinstance(checks, list) or not set(checks) <= set(KQ_CHECKS) or len(set(checks)) != len(checks):
+        raise Ocfs2StateError('checks names kernel checks, each once', 'checks')
+    job = f.get('job_id', '')
+    if job != '':
+        _match(job, JOB_ID_RE, 'job_id', 'a job id')
+    return {'cluster_id': _text(f.get('cluster_id'), 'cluster_id', CLUSTER_ID_MAX, empty_ok=False),
+            'kernel': _match(f.get('kernel'), KERNEL_RE, 'kernel', 'a kernel release'),
+            'node': _match(f.get('node'), NODE_RE, 'node', 'a node name'),
+            'result': _choice(f.get('result'), KQ_RESULTS, 'result'),
+            'checks': [c for c in KQ_CHECKS if c in checks],
+            'soak_minutes': _int(f.get('soak_minutes', 0), 'soak_minutes', 0, KQ_SOAK_MAX),
+            'why': _text(f.get('why', ''), 'why', KQ_WHY_MAX),
+            'job_id': job,
+            'checked_by': _text(f.get('checked_by', ''), 'checked_by', USER_MAX),
+            'checked_at': _stamp(f.get('checked_at'), 'checked_at')}
+
+
+def _check_pin(f):
+    if not isinstance(f, dict):
+        raise Ocfs2StateError('a kernel pin is an object', 'kernel_pins')
+    held = f.get('held', '')
+    if held != '':
+        _match(held, KERNEL_RE, 'held', 'a kernel release')
+    job = f.get('job_id', '')
+    if job != '':
+        _match(job, JOB_ID_RE, 'job_id', 'a job id')
+    return {'cluster_id': _text(f.get('cluster_id'), 'cluster_id', CLUSTER_ID_MAX, empty_ok=False),
+            'node': _match(f.get('node'), NODE_RE, 'node', 'a node name'),
+            'kernel': _match(f.get('kernel'), KERNEL_RE, 'kernel', 'a kernel release'),
+            'reason': _choice(f.get('reason'), PIN_REASONS, 'reason'),
+            'held': held,
+            'why': _text(f.get('why', ''), 'why', KQ_WHY_MAX),
+            'hold': _flag(f, 'hold', False),
+            'job_id': job,
+            'pinned_at': _stamp(f.get('pinned_at'), 'pinned_at')}
+
+
 def _step(f):
     if not isinstance(f, dict):
         raise Ocfs2StateError('a step is an object', 'steps')
@@ -728,8 +800,9 @@ def _check_job(f):
 _DOMAIN_COLS = ('name', 'cluster_id', 'display_name', 'heartbeat_mode', 'threshold', 'generation', 'aio_autofix',
                 'ha_maintenance', 'targets', 'held', 'region_target', 'primary_array', 'placement_ack', 'retired',
                 'pending', 'ha_expected', 'pause_on_error', 'dead_time', 'dead_time_basis', 'plan_nodes',
+                'kernel_pin_guard', 'kernel_check', 'kernel_check_node', 'kernel_check_kernel', 'kernel_check_why',
                 'created_by', 'created_at', 'updated_at')
-_DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error')
+_DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error', 'kernel_pin_guard')
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'fs_features',
@@ -859,6 +932,75 @@ def list_kernels():
     'added_at'}]."""
     return [{k: r[k] for k in ('kernel', 'note', 'added_by', 'added_at')}
             for r in get_db().conn.execute('SELECT * FROM ocfs2_kernels ORDER BY kernel')]
+
+
+_CHECK_COLS = ('cluster_id', 'kernel', 'node', 'result', 'checks', 'soak_minutes', 'why', 'job_id', 'checked_by',
+               'checked_at')
+_PIN_COLS = ('cluster_id', 'node', 'kernel', 'reason', 'held', 'why', 'hold', 'job_id', 'pinned_at')
+_RUN_COLS = ('job_id', 'cluster_id', 'domain', 'node', 'kernel', 'variant', 'step', 'soak_until', 'checks', 'result',
+             'pinned', 'before_pin', 'out', 'updated_at')
+
+
+def _kernel_check_out(r):
+    out = {k: r[k] for k in _CHECK_COLS}
+    out['checks'] = json.loads(r['checks'])
+    out['source'] = 'cluster'
+    return out
+
+
+def list_kernel_checks(cluster_id=None):
+    """What kernel checks rated on the clusters, of one cluster or of all: [{'cluster_id',
+    'kernel', 'node', 'result' ok|bad, 'checks', 'soak_minutes', 'why', 'job_id', 'checked_by',
+    'checked_at', 'source': 'cluster'}]."""
+    conn = get_db().conn
+    if cluster_id is None:
+        rows = conn.execute('SELECT * FROM ocfs2_kernel_checks ORDER BY cluster_id, kernel')
+    else:
+        rows = conn.execute('SELECT * FROM ocfs2_kernel_checks WHERE cluster_id = ? ORDER BY kernel', (cluster_id,))
+    return [_kernel_check_out(r) for r in rows]
+
+
+def kernel_entries(cluster_id):
+    """The admin's entries and those the checks left on `cluster_id`, the list
+    ocfs2_kernels.status() reads."""
+    return list_kernels() + list_kernel_checks(cluster_id)
+
+
+def list_kernel_pins(cluster_id):
+    """{node: pin row} of the pins PegaProx set on the nodes of a cluster."""
+    out = {}
+    for r in get_db().conn.execute('SELECT * FROM ocfs2_kernel_pins WHERE cluster_id = ?', (cluster_id,)):
+        out[r['node']] = dict({k: r[k] for k in _PIN_COLS}, hold=bool(r['hold']))
+    return out
+
+
+def _run_out(r):
+    out = {k: r[k] for k in _RUN_COLS}
+    out['checks'] = json.loads(r['checks'])
+    out['pinned'] = json.loads(r['pinned']) if r['pinned'] else None
+    return out
+
+
+def get_kernel_run(job_id):
+    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id):
+        return None
+    r = get_db().conn.execute('SELECT * FROM ocfs2_kernel_runs WHERE job_id = ?', (job_id,)).fetchone()
+    return _run_out(r) if r else None
+
+
+def kernel_runs(cluster_id, domain=None):
+    """{node: the newest kernel check row of each node} of a cluster (or of one domain)."""
+    conn = get_db().conn
+    if domain is None:
+        rows = conn.execute('SELECT * FROM ocfs2_kernel_runs WHERE cluster_id = ? ORDER BY updated_at, rowid',
+                            (cluster_id,))
+    else:
+        rows = conn.execute('SELECT * FROM ocfs2_kernel_runs WHERE cluster_id = ? AND domain = ? '
+                            'ORDER BY updated_at, rowid', (cluster_id, domain))
+    out = {}
+    for r in rows:
+        out[r['node']] = _run_out(r)
+    return out
 
 
 def list_jobs(cluster_id, limit=50):
@@ -1023,7 +1165,8 @@ def _place(entries, rows, now):
 def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, display_name='', aio_autofix=True,
                   ha_maintenance=True, pause_on_error=False, ha_expected=True, targets=(), held=(), created_by='',
                   region_target=REGION_TARGET_DEFAULT, primary_array='', placement_ack='', dead_time='standard',
-                  dead_time_basis='', plan_nodes=0):
+                  dead_time_basis='', plan_nodes=0, kernel_pin_guard=True, kernel_check='later', kernel_check_node='',
+                  kernel_check_kernel=''):
     """A new domain with its nodes, its regions and the datastore formatted with it, all in
     one transaction; returns the generation the rows make.
 
@@ -1035,14 +1178,18 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
     an older backup comes without one, a job always brings it. Refused when a LUN, a
     volume or a node is taken. dead_time: the mode the threshold was worked out with,
     dead_time_basis what allowed a fast one (DEAD_TIME_BASES); plan_nodes: the most nodes the
-    domain is planned for (0: not said)."""
+    domain is planned for (0: not said); kernel_pin_guard and kernel_check as the admin chose
+    them (KQ_CHOICES), with the node and kernel the plan named for a check after setup."""
     now = _now()
     d = _check_domain({'name': name, 'cluster_id': cluster_id, 'display_name': display_name,
                        'threshold': threshold, 'aio_autofix': aio_autofix, 'ha_maintenance': ha_maintenance,
                        'pause_on_error': pause_on_error, 'ha_expected': ha_expected, 'targets': targets,
                        'held': held, 'region_target': region_target, 'primary_array': primary_array,
                        'placement_ack': placement_ack, 'created_by': created_by, 'dead_time': dead_time,
-                       'dead_time_basis': dead_time_basis, 'plan_nodes': plan_nodes, 'created_at': now,
+                       'dead_time_basis': dead_time_basis, 'plan_nodes': plan_nodes,
+                       'kernel_pin_guard': kernel_pin_guard, 'kernel_check': kernel_check,
+                       'kernel_check_node': kernel_check_node, 'kernel_check_kernel': kernel_check_kernel,
+                       'created_at': now,
                        'updated_at': now})
     if not isinstance(nodes, (list, tuple)):
         raise Ocfs2StateError('nodes is a list', 'nodes')
@@ -1071,7 +1218,7 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
 
 
 _UPDATABLE = ('display_name', 'aio_autofix', 'ha_maintenance', 'targets', 'held', 'ha_expected', 'pause_on_error',
-              'plan_nodes')
+              'plan_nodes', 'kernel_pin_guard', 'kernel_check_why')
 
 
 def _update_in(conn, name, cluster_id, fields):
@@ -1093,7 +1240,8 @@ def _update_domain(name, cluster_id, fields):
 
 def update_domain(name, cluster_id, **fields):
     """Change what a job or an option may change of a domain: display_name, aio_autofix,
-    ha_maintenance, targets, held, ha_expected, pause_on_error, plan_nodes. Everything is checked as a
+    ha_maintenance, targets, held, ha_expected, pause_on_error, plan_nodes, kernel_pin_guard,
+    kernel_check_why. Everything is checked as a
     whole row before the write. False when there is no such domain in that cluster. The
     generation is none of these: the helpers that change nodes or regions compute it."""
     odd = sorted(set(fields) - set(_UPDATABLE))
@@ -1653,6 +1801,82 @@ def delete_kernel(kernel):
     return _write(lambda conn: conn.execute('DELETE FROM ocfs2_kernels WHERE kernel = ?', (kernel,)).rowcount == 1)
 
 
+def put_kernel_check(cluster_id, kernel, *, node, result, checks, soak_minutes, why='', job_id='', checked_by=''):
+    """What a kernel check found on a cluster; an earlier entry of the same release there
+    goes."""
+    k = _check_kernel_check({'cluster_id': cluster_id, 'kernel': kernel, 'node': node, 'result': result,
+                             'checks': list(checks or ()), 'soak_minutes': soak_minutes, 'why': why or '',
+                             'job_id': job_id or '', 'checked_by': checked_by or '', 'checked_at': _now()})
+    row = dict(k, checks=json.dumps(k['checks'], separators=(',', ':')))
+
+    def work(conn):
+        conn.execute('DELETE FROM ocfs2_kernel_checks WHERE cluster_id = ? AND kernel = ?', (cluster_id, kernel))
+        _insert(conn, 'ocfs2_kernel_checks', row)
+        return True
+    return _write(work)
+
+
+def delete_kernel_check(cluster_id, kernel):
+    """Drop what a check rated of a release on a cluster; False when there was nothing."""
+    if not isinstance(kernel, str) or not isinstance(cluster_id, str):
+        return False
+    return _write(lambda conn: conn.execute('DELETE FROM ocfs2_kernel_checks WHERE cluster_id = ? AND kernel = ?',
+                                            (cluster_id, kernel)).rowcount == 1)
+
+
+def put_kernel_pin(cluster_id, node, *, kernel, reason, held='', why='', hold=False, job_id=''):
+    """Note a pin PegaProx set on a node; one noted before on that node is replaced."""
+    k = _check_pin({'cluster_id': cluster_id, 'node': node, 'kernel': kernel, 'reason': reason, 'held': held or '',
+                    'why': why or '', 'hold': hold, 'job_id': job_id or '', 'pinned_at': _now()})
+    row = dict(k, hold=int(k['hold']))
+
+    def work(conn):
+        conn.execute('DELETE FROM ocfs2_kernel_pins WHERE cluster_id = ? AND node = ?', (cluster_id, node))
+        _insert(conn, 'ocfs2_kernel_pins', row)
+        return True
+    return _write(work)
+
+
+def delete_kernel_pin(cluster_id, node, kernel=None, pinned_at=None):
+    """Forget the pin PegaProx noted on a node (only when it names `kernel`, and only the note
+    made at `pinned_at`, if given)."""
+    where, args = 'cluster_id = ? AND node = ?', [cluster_id, node]
+    for col, value in (('kernel', kernel), ('pinned_at', pinned_at)):
+        if value is not None:
+            where += f' AND {col} = ?'
+            args.append(value)
+    return _write(lambda conn: conn.execute(f'DELETE FROM ocfs2_kernel_pins WHERE {where}', args).rowcount == 1)
+
+
+def put_kernel_run(job_id, **fields):
+    """Write where a kernel check stands: the first call (with cluster_id, node, kernel and
+    variant) makes the row, each later one changes the fields it names."""
+    _match(job_id, JOB_ID_RE, 'job_id', 'a job id')
+    odd = sorted(set(fields) - set(_RUN_COLS))
+    if odd:
+        raise Ocfs2StateError(f"{', '.join(odd)} is no field of a kernel check", odd[0])
+    if 'variant' in fields:
+        _choice(fields['variant'], KQ_VARIANTS, 'variant')
+    if 'result' in fields:
+        _choice(fields['result'], ('',) + ('tested', 'bad'), 'result')
+    if 'out' in fields:
+        _choice(fields['out'], ('', 'yes', 'no'), 'out')
+    row = dict(fields, updated_at=_now())
+    if 'checks' in row:
+        row['checks'] = json.dumps(row['checks'], separators=(',', ':'))
+    if 'pinned' in row:
+        row['pinned'] = json.dumps(row['pinned'], separators=(',', ':')) if row['pinned'] else ''
+
+    def work(conn):
+        if conn.execute('SELECT 1 FROM ocfs2_kernel_runs WHERE job_id = ?', (job_id,)).fetchone():
+            sets = ', '.join(f'{k} = ?' for k in row)
+            conn.execute(f'UPDATE ocfs2_kernel_runs SET {sets} WHERE job_id = ?', tuple(row.values()) + (job_id,))
+        else:
+            _insert(conn, 'ocfs2_kernel_runs', dict(row, job_id=job_id))
+        return True
+    return _write(work)
+
+
 # ---------------------------------------------------------------------------
 # jobs
 # ---------------------------------------------------------------------------
@@ -1786,14 +2010,18 @@ def prune_jobs(now=None, keep_days=JOB_KEEP_DAYS):
 # ---------------------------------------------------------------------------
 
 def backup_rows():
-    """Every domain with its nodes, datastores and LUNs, every job, and the kernels marked
-    as tested, for a config backup. No secret is in any of it. Raises when the tables
-    cannot be read."""
+    """Every domain with its nodes, datastores and LUNs, every job, the kernels marked as
+    tested, what the kernel checks rated on each cluster and the pins PegaProx set, for a
+    config backup. No secret is in any of it. Raises when the tables cannot be read."""
     conn = get_db().conn
     jobs = [_job_out(r) for r in conn.execute('SELECT * FROM ocfs2_jobs ORDER BY created_at, id')]
     # the regions are the LUNs with a place: the backup carries the LUNs once
     domains = [{k: v for k, v in d.items() if k != 'regions'} for d in list_domains()]
-    return {'format': BACKUP_FORMAT, 'domains': domains, 'jobs': jobs, 'kernels': list_kernels()}
+    pins = [p for r in conn.execute('SELECT DISTINCT cluster_id FROM ocfs2_kernel_pins')
+            for p in list_kernel_pins(r[0]).values()]
+    return {'format': BACKUP_FORMAT, 'domains': domains, 'jobs': jobs, 'kernels': list_kernels(),
+            'kernel_checks': [{k: v for k, v in c.items() if k != 'source'} for c in list_kernel_checks()],
+            'kernel_pins': pins}
 
 
 RESTORED = ("rows may be older than the nodes: the status names a node that differs; Repair regions > Take "
@@ -1836,12 +2064,16 @@ def restore_rows(data, cluster_known, mode='merge', dry_run=False):
     A domain whose name, nodes, LUNs or volumes another domain here holds is left out. A
     job comes back only when its id is not here; one that was running is interrupted, its
     lease held by nobody here. The kernels are added to the list here in merge mode and
-    replace it in overwrite mode. Everything is checked before the first row is written,
+    replace it in overwrite mode; so are the kernel checks and the pins, by cluster and
+    release or node, for the clusters this instance has (a backup without them changes
+    neither). Everything is checked before the first row is written,
     and a write that fails takes the others back with it."""
     fmt = data.get('format') if isinstance(data, dict) else None
     if type(fmt) is not int or fmt not in BACKUP_FORMATS_READ:
-        return {'domains': 0, 'jobs': 0, 'kernels': 0}, [], ['OCFS2: not a format this version reads'], []
+        return {'domains': 0, 'jobs': 0, 'kernels': 0, 'kernel_checks': 0, 'kernel_pins': 0}, [], \
+            ['OCFS2: not a format this version reads'], []
     errors, kept, todo, jobs_todo, warnings, kernels_todo = [], [], [], [], [], []
+    checks_todo, pins_todo = [], []
     now = _now()
 
     def work(conn):
@@ -1939,6 +2171,27 @@ def restore_rows(data, cluster_known, mode='merge', dry_run=False):
                     listed.add(k['kernel'])
                     kernels_todo.append(k)
 
+        # a backup older than the kernel checks has neither list: nothing changes here then
+        for key, check, table, keys, out in (
+                ('kernel_checks', _check_kernel_check, 'ocfs2_kernel_checks', ('cluster_id', 'kernel'), checks_todo),
+                ('kernel_pins', _check_pin, 'ocfs2_kernel_pins', ('cluster_id', 'node'), pins_todo)):
+            rows = data.get(key)
+            if not isinstance(rows, list):
+                continue
+            have = set() if mode == 'overwrite' else \
+                {tuple(r) for r in conn.execute(f'SELECT {keys[0]}, {keys[1]} FROM {table}')}
+            for entry in rows:
+                try:
+                    k = check(entry)
+                except Ocfs2StateError as e:
+                    errors.append(f'OCFS2 {key}: {e}')
+                    continue
+                at = (k[keys[0]], k[keys[1]])
+                if at in have or not cluster_known(k['cluster_id']):
+                    continue
+                have.add(at)
+                out.append(k)
+
         if dry_run:
             return
         for d, nodes, stores, luns in todo:
@@ -1959,6 +2212,14 @@ def restore_rows(data, cluster_known, mode='merge', dry_run=False):
             conn.execute('DELETE FROM ocfs2_kernels')
         for k in kernels_todo:
             _insert(conn, 'ocfs2_kernels', k)
+        for key, table in (('kernel_checks', 'ocfs2_kernel_checks'), ('kernel_pins', 'ocfs2_kernel_pins')):
+            if isinstance(data.get(key), list) and mode == 'overwrite':
+                conn.execute(f'DELETE FROM {table}')
+        for k in checks_todo:
+            _insert(conn, 'ocfs2_kernel_checks', dict(k, checks=json.dumps(k['checks'], separators=(',', ':'))))
+        for k in pins_todo:
+            _insert(conn, 'ocfs2_kernel_pins', dict(k, hold=int(k['hold'])))
 
     _write(work)
-    return {'domains': len(todo), 'jobs': len(jobs_todo), 'kernels': len(kernels_todo)}, kept, errors, warnings
+    return {'domains': len(todo), 'jobs': len(jobs_todo), 'kernels': len(kernels_todo),
+            'kernel_checks': len(checks_todo), 'kernel_pins': len(pins_todo)}, kept, errors, warnings

@@ -3892,6 +3892,8 @@ def restore_config():
                 results['restored']['ocfs2_domains'] = counts['domains']
                 results['restored']['ocfs2_jobs'] = counts['jobs']
                 results['restored']['ocfs2_kernels'] = counts['kernels']
+                results['restored']['ocfs2_kernel_checks'] = counts['kernel_checks']
+                results['restored']['ocfs2_kernel_pins'] = counts['kernel_pins']
                 if kept:
                     results['skipped']['ocfs2_domains'] = 'kept as they are here: ' + ', '.join(kept)
                 results['errors'].extend(why)

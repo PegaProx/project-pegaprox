@@ -156,8 +156,10 @@ def test_the_listing_has_every_entry_by_version_with_where_it_came_from(lists):
     assert by['7.0.14-26-pve']['source'] == 'shipped' and by['7.0.14-26-pve']['checks'] == list(RUN['checks'])
     assert by['7.10.1-1-pve']['source'] == 'admin' and by['7.10.1-1-pve']['added_by'] == 'root@pam'
     assert by['7.1']['kind'] == 'series' and by['7.1']['result'] == 'ok'
-    assert all(set(r) == {'kernel', 'kind', 'source', 'result', 'note', 'checked', 'checks', 'added_by', 'added_at'}
-               for r in rows)
+    assert all(set(r) == {'kernel', 'kind', 'source', 'result', 'note', 'checked', 'checks', 'added_by', 'added_at',
+                          'cluster_id', 'node', 'soak_minutes'} for r in rows)
+    # those three are a kernel check's alone
+    assert all(r['cluster_id'] is None and r['node'] is None and r['soak_minutes'] is None for r in rows)
 
 
 def test_the_functions_change_nothing_they_are_given(lists):

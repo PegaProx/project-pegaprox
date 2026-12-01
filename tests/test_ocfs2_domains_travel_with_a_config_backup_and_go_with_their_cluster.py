@@ -425,6 +425,11 @@ def test_the_delete_of_a_cluster_takes_its_rows_out_of_every_table_that_has_them
     st.start_job('c1', 'create', 'domain:pptest000001', 'inst-a', 60, domain='pptest000001')
     j2 = st.start_job('c2', 'create', 'domain:pptest000002', 'inst-a', 60, domain='pptest000002')
     st.add_kernel('7.0', 'server-wide', 'root')
+    # what kernel checks leave per cluster goes with its cluster too
+    for k, cid in enumerate(('c1', 'c2'), 1):
+        st.put_kernel_check(cid, '7.0.14-26-pve', node=f'node{k}', result='ok', checks=['modules'], soak_minutes=15)
+        st.put_kernel_pin(cid, f'node{k}', kernel='7.0.6-2-pve', reason='guard', held='7.0.14-26-pve')
+        st.put_kernel_run(f'{k:016x}', cluster_id=cid, node=f'node{k}', kernel='7.0.14-26-pve', variant='candidate')
     before = dump(db)
 
     db.delete_cluster('c1')

@@ -308,7 +308,7 @@ class _Seen:
     def kernels(self):
         if 'kernels' not in self._once:
             try:
-                self._once['kernels'] = ocfs2_state.list_kernels()
+                self._once['kernels'] = ocfs2_state.kernel_entries(self.cid)
             except Exception as e:
                 log.debug(f"[OCFS2] kernel list unreadable: {e}")
                 self._once['kernels'] = None
@@ -466,6 +466,10 @@ def _managed_target(d, running=None):
             'ha_expected': d.get('ha_expected', True), 'pause_on_error': d.get('pause_on_error', False),
             'dead_time': d.get('dead_time') or 'standard', 'dead_time_basis': d.get('dead_time_basis') or '',
             'plan_nodes': d.get('plan_nodes') or 0,
+            'kernel_pin_guard': d.get('kernel_pin_guard', False), 'kernel_check': d.get('kernel_check') or 'later',
+            'kernel_check_node': d.get('kernel_check_node') or '',
+            'kernel_check_kernel': d.get('kernel_check_kernel') or '',
+            'kernel_check_why': d.get('kernel_check_why') or '', 'created_at': d.get('created_at') or '',
             'datastores': [{'storeid': s['storeid'], 'wwid': s['wwid'], 'uuid': s['fs_uuid'],
                             'size_bytes': s['size_bytes'], 'slots': s['slots'],
                             'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
@@ -1151,6 +1155,35 @@ def _follow():
                 log.info(f"[OCFS2] mount job {started.get('id')} started on {cid} after a clean check")
 
 
+def _kernels():
+    """After a cycle: what the kernel part of each look asks for (core/ocfs2_kq.py), the
+    guard's pin or the check chosen at setup, at most one start per cluster. Only with OCFS2
+    changes switched on; the notes of pins someone lifted by hand go either way."""
+    from pegaprox.core import ocfs2_kq
+    with _lock:
+        entries = sorted(((cid, dict(e)) for (cid, _n), e in _cache.items() if e.get('managed')),
+                         key=lambda x: (x[0], x[1]['domain']))
+    for cid, e in entries:
+        ocfs2_kq.forget_stale(cid, e)
+    if not ocfs2_state.datastores_enabled():
+        return
+    asked = set()
+    for cid, e in entries:
+        if cid in asked or _stop.is_set() or not ha.is_active():
+            continue
+        mgr = cluster_managers.get(cid)
+        if mgr is None or not getattr(mgr, 'is_connected', False) or ocfs2_kq.due(e) is None:
+            continue
+        asked.add(cid)
+        try:
+            started = ocfs2_kq.start_due(cid, mgr, e)
+        except Exception as exc:
+            log.error(f"[OCFS2] kernel guard on {cid} failed: {type(exc).__name__}: {exc}")
+            continue
+        if started:
+            log.info(f"[OCFS2] job {started.get('id')} ({started.get('kind')}) started on {cid} for the kernels")
+
+
 def _loop():
     while not _stop.is_set():
         began = _mono()
@@ -1165,6 +1198,7 @@ def _loop():
                 ocfs2_jobs.sweep()
                 run_cycle()
                 _follow()
+                _kernels()
                 _prune()
             else:
                 _active_since[0] = None
