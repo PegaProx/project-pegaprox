@@ -24,6 +24,12 @@
 # be started, so this waits until every region of cluster.conf has its device and its
 # heartbeat thread in configfs, or fails o2cb.
 #
+# A LUN the array maps (again) after the node logged in shows up only after a rescan of the
+# sessions: nothing else tells the node. While region LUNs are missing, the sessions to the
+# domain's targets are rescanned 10 s into the wait and then every 30 s, as long as 30 s are
+# left for udev and multipathd to build the map. "ocfs2-san rescan <wwid>..." does that once
+# for pegaprox-ocfs2-retry when a datastore LUN has no map. Fibre Channel is not rescanned.
+#
 # Reads /etc/pegaprox/ocfs2/domain.conf, which PegaProx renders; nothing of it is sourced.
 # Logs out of nothing: open-iscsi does that at shutdown, after o2cb has stopped.
 #
@@ -39,6 +45,12 @@ WAIT=120
 LIVE_WAIT=60
 case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); LIVE_WAIT=$WAIT ;; esac
 LOGIN_BUDGET=60
+# a rescan inside the region wait takes half its interval at most, the other half is udev's
+# and multipathd's; one for pegaprox-ocfs2-retry takes RESCAN_BUDGET at most
+RESCAN_AFTER=10
+RESCAN_EVERY=30
+RESCAN_BUDGET=40
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) RESCAN_AFTER=0; RESCAN_EVERY=$WAIT ;; esac
 # the slot guard: three LUNs, two reads of at most 4 s each and 5 s between them stay
 # inside 30 s, whatever the domain's region count
 SLOT_LUNS=3
@@ -55,7 +67,7 @@ UUID_RX='^[0-9A-F]{32}$'
 MODE=${1:-}
 log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
 die() { log "$*"; exit 1; }
-case $MODE in ''|live) ;; *) echo "usage: ocfs2-san [live]"; exit 2 ;; esac
+case $MODE in ''|live|rescan) ;; *) echo "usage: ocfs2-san [live | rescan <wwid>...]"; exit 2 ;; esac
 
 # One pattern per key; a list key names its bounds and the pattern of each element
 domain_key() {
@@ -192,6 +204,42 @@ logged_in() {
     return 1
 }
 
+# Every session to a target of the domain rescans its LUNs, until SECONDS reaches $1; the
+# rest are the LUNs missing, for the log. The session list is read anew: the logins may have
+# added sessions since
+rescan() {
+    local end=$1 line sid t n=0 list left
+    local -a f
+    shift
+    [ "${#targets[@]}" -gt 0 ] || { log "no iSCSI target in domain.conf to rescan for $*"; return 0; }
+    left=$((end - SECONDS)); [ "$left" -le 15 ] || left=15
+    [ "$left" -ge 1 ] || { log "no time left to rescan for $*"; return 0; }
+    _bounded "$left" iscsiadm -m session
+    case $RC in
+        0) list=$OUT ;;
+        21) log "no iSCSI session to rescan for $*"; return 0 ;;
+        *) log "the iSCSI sessions could not be listed for a rescan (exit $RC)"; return 0 ;;
+    esac
+    while IFS= read -r line; do
+        read -r -a f <<< "$line"
+        [ "${#f[@]}" -ge 4 ] || continue
+        sid=${f[1]#[}; sid=${sid%]}
+        [[ $sid =~ ^[0-9]{1,6}$ ]] || continue
+        for t in "${targets[@]}"; do
+            if [ "${f[3]}" != "${t%@*}" ] || [ "${f[2]%,*}" != "${t##*@}" ]; then continue; fi
+            left=$((end - SECONDS)); [ "$left" -le 10 ] || left=10
+            if [ "$left" -lt 1 ]; then
+                log "no time left to rescan session $sid"
+            else
+                _bounded "$left" iscsiadm -m session -r "$sid" --rescan
+                if [ "$RC" = 0 ]; then n=$((n + 1)); else log "the rescan of session $sid failed (exit $RC)"; fi
+            fi
+            break
+        done
+    done <<< "$list"
+    log "rescanned $n iSCSI session(s) of the domain's targets for $*"
+}
+
 # The regions of $CLUSTER in cluster.conf in file order, into CREG, and the o2cb number of
 # the node named $1, into CNUM (empty when it has no stanza). The layout is o2cb's: a
 # "name:" line opens a stanza, its keys follow as "<tab>key = value"
@@ -269,6 +317,18 @@ uuids=()
 targets=()
 [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
 
+# --- pegaprox-ocfs2-retry: the LUNs of datastores that did not mount -----------------------
+if [ "$MODE" = rescan ]; then
+    shift
+    missing=()
+    for w in "$@" "${hbs[@]}"; do
+        [[ $w =~ $WWID_RX ]] || { log "${w//[![:graph:]]/?} is no WWID, it is not looked for"; continue; }
+        if ! dm_of "$w" || [ "$(sectors_of "$DM")" -eq 0 ]; then missing+=("$w"); fi
+    done
+    [ "${#missing[@]}" -eq 0 ] || rescan $((SECONDS + RESCAN_BUDGET)) "${missing[@]}"
+    exit 0
+fi
+
 # A node that heartbeats already moves its own slot; one that does not must find it still
 host=$(hostname -s 2>/dev/null || true)
 [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "the short host name of this node is not one Proxmox VE takes"
@@ -332,6 +392,7 @@ for t in "${targets[@]}"; do
 done
 
 deadline=$((SECONDS + WAIT))
+scan=$((SECONDS + RESCAN_AFTER))
 while :; do
     missing=()
     for w in "${hbs[@]}"; do
@@ -339,6 +400,10 @@ while :; do
     done
     [ "${#missing[@]}" -eq 0 ] && break
     [ "$SECONDS" -lt "$deadline" ] || die "region LUNs still missing after ${WAIT}s: ${missing[*]}"
+    if [ "$SECONDS" -ge "$scan" ] && [ $((deadline - SECONDS)) -ge "$RESCAN_EVERY" ]; then
+        rescan $((SECONDS + RESCAN_EVERY / 2)) "${missing[@]}"
+        scan=$((SECONDS + RESCAN_EVERY))
+    fi
     sleep 2
 done
 
