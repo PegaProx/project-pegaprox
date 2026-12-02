@@ -2149,11 +2149,19 @@ _facts() {
     printf 'kmsg unknown\n'
   else
     rx="beyond end of device|ocfs2.*ERROR|OCFS2.*ERROR|I/O error, dev ${DM}[^0-9]"
+    # dmesg dates its lines from the monotonic clock, the kernel stamps them with cpu_clk: on a
+    # long-running VM the dates run early by seconds, so they are put right before the compare
+    local drift
+    drift=$({ head -n 12 "$ROOT/sys/kernel/debug/sched/debug" 2>/dev/null || true; } |
+      awk -F': *' '$1 ~ /^ktime/ { k = $2 } $1 ~ /^cpu_clk/ { c = $2 } END { if (k != "" && c != "") printf "%d", (k - c) / 1000 }')
+    [[ $drift =~ ^-?[0-9]{1,9}$ ]] || drift=0
     local -a hits=()
     while IFS= read -r line; do
       [[ $line =~ $rx ]] || continue
       at=$(date -d "${line%% *}" +%s 2>/dev/null || echo 0)
-      if ! [[ $at =~ ^[0-9]{1,12}$ ]] || [ "$at" -lt "$since" ]; then continue; fi
+      if ! [[ $at =~ ^[0-9]{1,12}$ ]]; then continue; fi
+      at=$((at + drift))
+      if [ "$at" -lt "$since" ]; then continue; fi
       n=$((n + 1))
       [ "${#hits[@]}" -ge 5 ] || hits+=("$line")
     done <<< "$OUT"

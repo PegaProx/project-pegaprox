@@ -227,6 +227,17 @@ def test_kernel_lines_count_only_since_the_time_given(node):
     assert res['kmsg'] == 1
 
 
+def test_kernel_line_times_are_put_right_by_the_clock_drift(node):
+    # dmesg dates this node's lines 20 s early: cpu_clk runs behind ktime
+    node.f('sys/kernel/debug/sched/debug', 'ktime                                   : 1000000.000000\n'
+                                             'cpu_clk                                 : 980000.000000\n')
+    node.set('dmesg', f'2026-12-01T10:00:00,000000+00:00 {node.dm}: attempt to access beyond end of device\n')
+    at = calendar.timegm((2026, 12, 1, 10, 0, 10))
+    # dated 10:00:00, it was logged at 10:00:20: after the time given
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at))
+    assert res['ok'] and res['kmsg'] == 1, res
+
+
 # --- the answer, read strictly -------------------------------------------------------------
 
 FACTS = ['clock 1764590400', f'map mpatha dm-7 {100 * GIB}', f'path sdc active ready {100 * GIB}',

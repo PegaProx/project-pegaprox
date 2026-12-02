@@ -219,6 +219,33 @@ def test_kernel_lines_of_a_dead_region_a_collision_and_a_thin_array_pass_the_fil
     assert P.kmsg_device(k['last']['thin_space_exhausted']) == 'dm-7'
 
 
+SCHED = ('Sched Debug Version: v0.11, 7.0.6-2-pve #1\n'
+         'ktime                                   : 14581123088.408520\n'
+         'sched_clk                               : 14581106786.509848\n'
+         'cpu_clk                                 : 14581106726.082044\n'
+         'jiffies                                 : 18875784067\n')
+HB_LINE = '(o2hb-1C14CAC7AC,87629,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
+NOISE = 'seq_file: buggy .next function lockres_seq_next [ocfs2_dlm] did not update position index'
+
+
+def test_kernel_line_times_are_put_right_by_the_clock_drift_and_debugfs_noise_is_dropped(node):
+    # measured on a node up 168 days: dmesg dated its lines 16.36 s early
+    node.f('sys/kernel/debug/sched/debug', SCHED)
+    stub(node.bin, 'dmesg', "cat <<'EOF'\n" + f'2026-12-02T16:52:01,874247+01:00 {HB_LINE}\n'
+                            f'2026-12-02T16:52:02,000000+01:00 {NOISE}\nEOF\n')
+    k = _probe(node)['kmsg']
+    assert k['clock_drift_s'] == 16.362
+    assert k['lines'] == [f'2026-12-02T16:52:18,236247+01:00 {HB_LINE}']
+    assert k['counts']['hb_io_error'] == 1
+
+
+def test_without_the_scheduler_clocks_the_times_stay_as_dmesg_gave_them(node):
+    stub(node.bin, 'dmesg', "cat <<'EOF'\n" + f'2026-12-02T16:52:01,874247+01:00 {HB_LINE}\nEOF\n')
+    k = _probe(node)['kmsg']
+    assert k['clock_drift_s'] is None
+    assert k['lines'] == [f'2026-12-02T16:52:01,874247+01:00 {HB_LINE}']
+
+
 def test_node_files_a_value_over_its_cap_is_unknown_and_a_file_too_large_spoils_the_part(node):
     node.f('etc/pegaprox/ocfs2/domain.conf', f'CLUSTER=x\nREGION_UUIDS={"A" * 32}\nHELD={"p," * 2100}\n')
     pp = _probe(node)['pp_conf']

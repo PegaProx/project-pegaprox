@@ -123,8 +123,19 @@ KMSG_WATCH = (
 )
 # kinds a node logs for any LUN it has: they count only on a path or map of the domain
 DEVICE_KINDS = frozenset(('thin_soft_threshold', 'thin_space_exhausted', 'lun_lost_permanently'))
-_HB_THREAD = re.compile(r'\(o2hb-([0-9A-Fa-f]{8}),')
+# the heartbeat thread is named after the start of its region's UUID: o2hb- and as much of it
+# as the 15 characters of a task name leave (10 hex digits), 8 on older kernels
+_HB_THREAD = re.compile(r'\(o2hb-([0-9A-Fa-f]{8,10}),')
 _IMAGE = re.compile(r'^/?images/([0-9]{1,9})/')
+
+
+def hb_thread_regions(lines, names):
+    """The regions the o2hb threads of `lines` belong to: the label of each region of `names`
+    (UUID -> name) whose UUID starts as a thread name does, then `region <start>` for a
+    thread no region of `names` matches."""
+    short = sorted({m.group(1).upper() for ln in lines for m in [_HB_THREAD.search(ln)] if m})
+    return [_label(u, names) for u in sorted(names) if any(u.startswith(s) for s in short)] + \
+        [f'region {s}' for s in short if not any(u.startswith(s) for u in names)]
 
 _RANK = {'info': 0, 'warning': 1, 'critical': 2}
 
@@ -469,9 +480,7 @@ def _kmsg(look, names, since):
             sev = aged(gravity, at, look.now, since)
             extra = ''
             if kind == 'hb_io_error':
-                short = sorted({m.group(1).upper() for ln in got for m in [_HB_THREAD.search(ln)] if m})
-                regs = [_label(u, names) for u in sorted(names) if u[:8] in short] + \
-                    [f'region {s}' for s in short if not any(u[:8] == s for u in names)]
+                regs = hb_thread_regions(got, names)
                 extra = f" ({', '.join(regs)})" if regs else ''
             elif kind in DEVICE_KINDS and P.kmsg_device(last) is None:
                 extra = ' (the line names no device, so it may be about another LUN of the node)'

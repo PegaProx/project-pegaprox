@@ -38,6 +38,7 @@ script of its own with its own deadline: DEEP_SCRIPT, run_deep_check(), parse_de
 """
 
 import copy
+import datetime
 import ipaddress
 import re
 
@@ -675,9 +676,14 @@ _blockdev() {
 # the ring buffer, not the journal: a node that logs its firewall to the kernel has a
 # journal of millions of kernel lines, and this runs every five minutes
 _kmsg() {
+  # the kernel stamps its lines with cpu_clk, while dmesg dates them from the monotonic clock:
+  # on a long-running VM the two drift apart by seconds, so the probe says by how much
+  { head -n 12 /sys/kernel/debug/sched/debug 2>/dev/null || true; } |
+    awk -F': *' '$1 ~ /^ktime/ { k = $2 } $1 ~ /^cpu_clk/ { c = $2 } END { if (k != "" && c != "") printf "~~kclock %s %s\n", k, c }'
   { dmesg --time-format iso 2>/dev/null; printf '~~klog %s\n' "$?"; } |
     grep -E -e '^~~klog ' -e 'o2hb|o2net|o2dlm|o2cb|o2quo|ocfs2|OCFS2|Direct IO failed|beyond end of device|no free slots|I/O error, dev dm-|Buffer I/O error on dev dm-' \
       -e '[Tt]hin provisioning soft threshold|Space allocation failed write protect|critical space allocation error|Logical unit not supported|ASC=0x(25|27|38) ASCQ=' |
+    grep -v -F 'buggy .next function' |
     tail -n 301 | cut -c1-400
 }
 # its exit code differs between a stopped and a running firewall: the Status line says it
@@ -2033,16 +2039,48 @@ def parse_blockdev(sec):
     return _blank('ok', maps=maps, mounted=sorted(mounted), swaps=swaps)
 
 
-@_defaults(lines=[], counts={}, last={})
+_KCLOCK = re.compile(r'^~~kclock ([0-9]{1,15}(?:\.[0-9]{1,9})?) ([0-9]{1,15}(?:\.[0-9]{1,9})?)\Z')
+_ISO_HEAD = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})(?= |\Z)')
+# drift below this is left alone: a line keeps the time dmesg gave it
+_KCLOCK_MIN_S = 0.5
+
+
+def _shifted(line, secs):
+    """`line` with the dmesg time at its start moved by `secs`, in the same form; as it is
+    when it starts with no time."""
+    m = _ISO_HEAD.match(line)
+    if not m:
+        return line
+    try:
+        at = datetime.datetime.strptime(m.group(1) + m.group(3).replace(':', ''), '%Y-%m-%dT%H:%M:%S%z')
+    except ValueError:
+        return line
+    frac = int((m.group(2) or ',0')[1:7].ljust(6, '0')) / 1e6
+    t = at + datetime.timedelta(seconds=frac + secs)
+    stamp = t.strftime('%Y-%m-%dT%H:%M:%S') + f',{t.microsecond:06d}' + m.group(3)
+    return stamp + line[m.end():]
+
+
+@_defaults(lines=[], counts={}, last={}, clock_drift_s=None)
 def parse_kmsg(sec):
     """lines [str] (the filtered kernel messages, oldest first, at most 300), counts {kind:
-    int} and last {kind: line} for every kind of KMSG_KINDS."""
+    int} and last {kind: line} for every kind of KMSG_KINDS. clock_drift_s: how far dmesg's
+    times run early (ktime minus cpu_clk), None where the node did not say; from half a second
+    on, the times of the lines are put right by it."""
     lines, bad = _body(sec, parse_kmsg.defaults)
     if bad:
         return bad
+    drift = None
+    if lines:
+        m = _KCLOCK.match(lines[0])
+        if m:
+            drift = round((float(m.group(1)) - float(m.group(2))) / 1000.0, 3)
+            lines = lines[1:]
     if not lines or not re.match(r'^~~klog 0\Z', lines[-1]):
         raise _Odd('the kernel log could not be read')
     kept = [ln for ln in lines[:-1] if ln.strip()]
+    if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
+        kept = [_shifted(ln, drift) for ln in kept]
     counts = {k: 0 for k, _p in KMSG_KINDS}
     last = {}
     for ln in kept:
@@ -2051,7 +2089,7 @@ def parse_kmsg(sec):
                 counts[kind] += 1
                 last[kind] = ln[:400]
                 break
-    return _blank('ok', lines=kept, counts=counts, last=last)
+    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
 
 
 @_defaults(enabled=None, running=None, status=None)
