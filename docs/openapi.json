@@ -3042,7 +3042,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "The clusters the caller sees. Besides the connection and balancing settings each carries paused, paused_by, paused_at (UTC, ISO 8601) and paused_note, pve_cluster_id (the random id of a PVE 9.3+ cluster as last read, empty when none was seen) and, where another entry the caller sees is the same cluster, also_added_as [{id, name}]. A paused cluster has connected false."
           },
           "400": {
             "description": "Bad request"
@@ -3052,7 +3052,7 @@
           }
         },
         "summary": "Get all configured clusters (filtered by tenant + VM ACLs)",
-        "description": "NS: Clusters are now sorted by sort_order, then by name for consistent ordering\nLW: Apr 2026 - users with VM ACLs can see their clusters without cluster.view (#248)",
+        "description": "NS: Clusters are now sorted by sort_order, then by name for consistent ordering\nLW: Apr 2026 - users with VM ACLs can see their clusters without cluster.view (#248)\nMK Dec 2026 - paused, paused_by, paused_at and paused_note: a cluster an admin paused\n(POST /api/clusters/<id>/pause), not connected on purpose. pve_cluster_id: the random\nid of a PVE 9.3+ cluster as last read; also_added_as names the other entries of the\nsame cluster the caller sees.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -3080,6 +3080,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry"
           }
         },
         "summary": "Add a new cluster",
@@ -3104,7 +3107,8 @@
         ],
         "x-pegaprox-permissions": [
           "cluster.add"
-        ]
+        ],
+        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the\nProxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."
       }
     },
     "/api/clusters/{cluster_id}/config/export": {
@@ -3224,6 +3228,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry, or CLUSTER_PAUSED: the cluster is paused, resume it first"
           }
         },
         "summary": "Re-configure cluster credentials. Requires re-authentication. (#256) Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.",
@@ -3247,6 +3254,131 @@
             }
           }
         },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.config"
+        ],
+        "description": "MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under\nanother entry, 409 CLUSTER_PAUSED while the cluster is paused."
+      }
+    },
+    "/api/clusters/{cluster_id}/pause": {
+      "post": {
+        "operationId": "clusters.pause_cluster_post",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Paused: {success, paused, paused_by, paused_at, paused_note}"
+          },
+          "400": {
+            "description": "The note is no string, too long or holds control characters, or code NOT_PAUSABLE for an ESXi host"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "CLUSTER_PAUSED: the cluster is paused already"
+          }
+        },
+        "summary": "Pause a cluster",
+        "description": "Its configuration stays, and PegaProx makes no call to it - no polling, metrics,\nbalancing, HA monitor, scheduled jobs or alerts - until it is resumed. Nothing is\nswitched off on the cluster itself. Body: {\"note\": \"...\"}, optional, 500 characters\nat most. Who paused it, when and the note are kept with the cluster.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "optional, shown with the cluster; no control characters but newline and tab"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/resume": {
+      "post": {
+        "operationId": "clusters.resume_cluster_post",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Resumed: {success, paused}; the cluster connects again"
+          },
+          "400": {
+            "description": "code NOT_PAUSABLE for an ESXi host"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "CLUSTER_NOT_PAUSED: the cluster is not paused"
+          },
+          "500": {
+            "description": "The manager could not be built; the cluster stays paused"
+          }
+        },
+        "summary": "Resume a paused cluster",
+        "description": "Its manager is built from the stored configuration and started, as on a start of\nPegaProx: polling, balancing, the HA monitor, scheduled jobs and alerts come back.\nJobs that came due while it was paused are not run late.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
