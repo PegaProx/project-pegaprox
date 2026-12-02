@@ -112,13 +112,15 @@ def test_a_series_is_never_matched_as_text(lists):
     assert K.status('7.0.1-1-pve')['state'] == 'bad'
 
 
-def test_what_an_admin_added_counts_like_a_shipped_entry(lists):
+def test_what_an_admin_added_rates_its_release_and_a_series_entry_its_series(lists):
     lists()
     admin = [{'kernel': '7.0.14-26-pve', 'note': 'ran a week on our nodes', 'added_by': 'root@pam',
               'added_at': '2026-12-01T10:00:00Z'}]
     st = K.status('7.0.14-26-pve', admin)
     assert st['state'] == 'tested' and st['source'] == 'admin' and st['note'] == 'ran a week on our nodes'
-    assert K.status('7.0.20-1-pve', admin)['state'] == 'patch'
+    # an exact release lets no other release of its series in, not even as a canary: the admin
+    # picked the release, not the series
+    assert K.status('7.0.20-1-pve', admin)['state'] == 'untested'
     assert K.status('7.0.20-1-pve')['state'] == 'untested'
     # a series an admin lets in: its releases pass as patches, never as tested
     assert K.status('7.1.3-1-pve', ['7.1'])['state'] == 'patch'
@@ -180,7 +182,7 @@ def test_the_rows_an_admin_keeps_rate_and_list_as_they_read_back(db, lists):
     admin = S.list_kernels()
     st = K.status('7.0.14-26-pve', admin)
     assert st['state'] == 'tested' and st['source'] == 'admin' and st['note'] == 'ran a week on our nodes'
-    assert K.status('7.0.20-1-pve', admin)['state'] == 'patch'
+    assert K.status('7.0.20-1-pve', admin)['state'] == 'untested'
     assert K.status('7.1.3-1-pve', admin)['state'] == 'patch'
     assert K.status('7.10.3-1-pve', admin)['state'] == 'untested'
     by = {r['kernel']: r for r in K.listing(admin)}

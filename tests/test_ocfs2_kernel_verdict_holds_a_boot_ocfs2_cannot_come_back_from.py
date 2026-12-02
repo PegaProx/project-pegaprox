@@ -125,7 +125,7 @@ def test_an_untested_kernel_holds_and_says_how_to_go_on():
     b = boot(kernels={'7.1.0-1-pve': {'initrd': True, 'missing': []}, '7.0.14-26-pve': {'initrd': True, 'missing': []}})
     v = K.kernel_verdict(b, 'node1', HEALTHY)
     assert v['ok'] is False and v['code'] == 'ocfs2_kernel_untested' and v['kernel'] == '7.1.0-1-pve'
-    assert 'Mark 7.1.0-1-pve as tested' in v['message'] and 'proxmox-boot-tool kernel pin' in v['message']
+    assert 'mark 7.1.0-1-pve as tested' in v['message'] and 'proxmox-boot-tool kernel pin' in v['message']
     # an administrator's entry lets it through, as a canary on this first node
     v = K.kernel_verdict(b, 'node1', HEALTHY, admin=[{'kernel': '7.1.0-1-pve'}])
     assert v['ok'] is True and v['state'] == 'tested' and v['series_change'] is True

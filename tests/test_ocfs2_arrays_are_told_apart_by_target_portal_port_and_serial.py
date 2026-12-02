@@ -93,3 +93,11 @@ def test_ipv6_and_tpgt_come_off_the_portal():
     assert R._portal('[2001:db8::5]:3260,1') == '[2001:db8::5]'
     assert R._portal('192.0.2.50:3260,1') == '192.0.2.50'
     assert R._portal('192.0.2.50') == '192.0.2.50'
+
+
+def test_a_key_taken_from_the_paths_reads_as_words_and_a_name_stays_as_given():
+    assert R.array_words(f'iqn:{IQN1}') == f'the array of target {IQN1}'
+    assert R.array_words(f'iqn:{IQN1}', capital=True) == f'The array of target {IQN1}'
+    assert R.array_words('portal:10.0.0.5:3260') == 'the array at portal 10.0.0.5:3260'
+    assert R.array_words('array-a') == 'array-a' and R.array_words('') == 'one array'
+

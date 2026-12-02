@@ -233,7 +233,7 @@ def test_a_node_that_may_reboot_leaves_its_domain_on_the_way(env):
 def test_an_untested_kernel_holds_and_says_how_to_go_on(env):
     v = M.reboot_refusal(env.mgr, 'node2')
     assert _code(v) == 'ocfs2_kernel_untested' and v['kernel'] == NEXT
-    assert 'Mark' in v['message'] and 'proxmox-boot-tool kernel pin' in v['message']
+    assert 'mark' in v['message'] and 'proxmox-boot-tool kernel pin' in v['message']
     # nothing was left: the kernel decides first
     assert SID in env.c.nodes['node2'].mounts
 

@@ -9,6 +9,8 @@
 
 MK Dec 2026
 """
+import datetime
+
 import pytest
 
 import _ocfs2_node as N
@@ -92,6 +94,15 @@ def test_a_dead_region_names_its_lun_and_counts_every_line():
     # a domain PegaProx does not manage names it by the device configfs gives the region
     got = _at(NOW - 20, *lines)
     assert f'region 1 ({N.HB[0]})' in got[0]['message']
+
+
+def test_lines_from_before_the_domain_existed_are_not_about_it():
+    born = dict(MANAGED, created_at=datetime.datetime.fromtimestamp(NOW - 600, datetime.timezone.utc)
+                .isoformat(timespec='seconds'))
+    line = '(o2hb-A0000000,2213,0):o2hb_bio_end_io:276 ERROR: IO Error 10'
+    # a test cluster on the same node logged it ten minutes before the domain was made
+    assert _at(NOW - 900, line, domain=born) == []
+    assert [i['code'] for i in _at(NOW - 300, line, domain=born)] == ['kmsg_hb_io_error']
 
 
 def test_a_heartbeat_thread_of_ten_digits_names_its_own_region_only():

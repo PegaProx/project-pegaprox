@@ -49,6 +49,16 @@ SWITCH_TEXT = ('Online heartbeat changes are off on this server (Settings, OCFS2
                'they are while o2cb runs.')
 
 _RANK = {'iqn': 0, 'fcnode': 1, 'portal': 2, 'fcport': 3, 'naa': 4}
+_KIND_WORDS = {'iqn': 'the array of target {}', 'fcnode': 'the array of FC node {}', 'portal': 'the array at portal {}',
+               'fcport': 'the array of FC port {}', 'naa': 'the array of NAA prefix {}'}
+
+
+def array_words(key, capital=False):
+    """How a message names the array behind `key`: a name the admin gave as it is, a key
+    PegaProx took from the paths (kind:value) in words; 'one array' for none."""
+    kind, sep, rest = str(key or '').partition(':')
+    text = _KIND_WORDS[kind].format(rest) if sep and rest and kind in _KIND_WORDS else (key or 'one array')
+    return text[:1].upper() + text[1:] if capital else text
 
 
 def _item(code, severity, message, node=None):
@@ -994,7 +1004,7 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                    {n: facts[n] for n in running}, mounted_after=mounted_after and bool(running)))
     if rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal',
-                    f"{rp['half_on']} would carry {rp['per_array'].get(rp['half_on'])} of {rp['count']} regions: its "
+                    f"{array_words(rp['half_on'], True)} would carry {rp['per_array'].get(rp['half_on'])} of {rp['count']} regions: its "
                     f"outage fences every node. Acknowledge it as the primary array, or add a heartbeat LUN on a third "
                     f"array or site."))
     _placement_items(p, rp, acked)
@@ -1079,11 +1089,11 @@ def _fast_items(p, d, rp, counts_before, total_before, *, repair):
 def _placement_items(p, rp, acked):
     if rp['verdict'] == 'one_array':
         p.add(_item('placement_one_array', 'warning',
-                    f"Every heartbeat region sits on {rp['half_on'] or 'one array'}: an outage of that array fences "
+                    f"Every heartbeat region sits on {array_words(rp['half_on'])}: an outage of that array fences "
                     f"every node of the domain at once."))
     elif rp['verdict'] == 'half_on' and acked:
         p.add(_item('placement_primary_array', 'warning',
-                    f"{rp['half_on']} carries half or more of the regions: its outage fences every node; the outage "
+                    f"{array_words(rp['half_on'], True)} carries half or more of the regions: its outage fences every node; the outage "
                     f"of any other array does not."))
     elif rp['verdict'] == 'single':
         p.add(_item('regions_single', 'warning', 'One heartbeat region: a stall of that LUN longer than the dead time '
@@ -1418,7 +1428,7 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False):
         return False
     acked = p.params['placement_ack'] or (rp['ack_key'] and d.get('placement_ack') == rp['ack_key'])
     if rp['verdict'] == 'half_on' and not acked:
-        p.add(_item('placement_needs_ack', 'refusal', f"{rp['half_on']} would carry half or more of the regions: "
+        p.add(_item('placement_needs_ack', 'refusal', f"{array_words(rp['half_on'], True)} would carry half or more of the regions: "
                                                       f"acknowledge it as the primary array."))
     _placement_items(p, rp, acked)
     by = {c['wwid']: c for c in cands}
@@ -1661,7 +1671,7 @@ def plan_domain_create(p, nodes, probes, threshold, data, hb, labels):
     acked = params.get('placement_ack') or False
     if rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal',
-                    f"{rp['half_on']} would carry half or more of the regions: acknowledge it as the primary array, "
+                    f"{array_words(rp['half_on'], True)} would carry half or more of the regions: acknowledge it as the primary array, "
                     f"or add a heartbeat LUN on a third array or site."))
     _placement_items(p, rp, acked)
     for c in cands:
@@ -1962,11 +1972,11 @@ def _region_view(look, regions, nodes_view, tols, out):
                                    f"Rebalance regions would add {', '.join(best['add']) or 'none'} and remove "
                                    f"{', '.join(best['remove']) or 'none'}."))
     if verdict == 'one_array':
-        out.append(ocfs2_eval.item('placement_one_array', 'info', f'Every heartbeat region sits on {half or "one"} '
-                                                                   f'array: its outage fences every node.'))
+        out.append(ocfs2_eval.item('placement_one_array', 'info', f'Every heartbeat region sits on {array_words(half)}: '
+                                                                   f'its outage fences every node.'))
     elif verdict == 'half_on':
         out.append(ocfs2_eval.item('placement_half_on_one_array', 'info' if acked else 'warning',
-                                   f'{half} carries {counts.get(half)} of {r} heartbeat regions: its outage fences '
+                                   f'{array_words(half, True)} carries {counts.get(half)} of {r} heartbeat regions: its outage fences '
                                    f'every node' + (' (acknowledged as the primary array).' if acked else '.')))
     for lun in luns.values():
         if lun.get('origin') == 'kept':

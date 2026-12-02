@@ -48,6 +48,15 @@ def test_a_tested_release_says_nothing_and_another_of_its_series_is_a_note(shipp
     assert view['kernels']['list_version'] == K.LIST_VERSION
 
 
+def test_a_next_kernel_of_a_listed_series_says_it_boots_as_a_canary(monkeypatch):
+    # 7.0.6-2 is the listed release, so 7.0.14-26 is a patch of a listed series: no "not on the list"
+    monkeypatch.setattr(K, 'SHIPPED', (dict(TESTED[0], release='7.0.6-2-pve'),))
+    its, _u, view, _c = _rated()
+    nxt = of(its, 'kernel_next_untested')
+    assert nxt and all('as a canary' in i['message'] and 'not on the list' not in i['message'] for i in nxt), nxt
+    assert view['kernels']['nodes']['node2']['next_state'] == 'patch'
+
+
 def test_a_series_nobody_tested_is_a_warning_and_mixed_series_one_more(shipped):
     its, _u, _v, _c = _rated({3: {'kernel': '6.17.13-21-pve'}})
     un = of(its, 'kernel_untested')

@@ -8,8 +8,9 @@ section.
 A kernel is rated by status():
   tested     the exact release is in SHIPPED, an admin entry, or passed a kernel check on
              this very cluster (source cluster)
-  patch      another release of a listed series (X.Y) - passes only as a canary. A cluster
-             entry lists no series: it rates its release and nothing else
+  patch      another release of a listed series (X.Y) - passes only as a canary. A series is
+             listed by a shipped release in it or by an admin entry for the series; an admin
+             entry for an exact release and a cluster entry rate their release and nothing else
   untested   its series is listed nowhere
   bad        BAD names it, by release or by series, or a kernel check on this cluster failed
              with it; that beats every other entry
@@ -164,9 +165,10 @@ def status(release, admin=(), cluster=None):
         src, e = exact[0]
         out.update(state='tested', source=src, entry=e, note=e.get('note', '') if src != 'cluster' else '')
         return out
-    # a series is listed by any entry in it, a shipped release or what an admin added
+    # a series is listed by a shipped release in it or by an admin entry for the series itself;
+    # an exact release an admin listed rates that release and nothing else
     listed = [('shipped', e) for e in SHIPPED if series(e['release']) == ser] + \
-        [('admin', a) for k, a in admins if series(k) == ser]
+        [('admin', a) for k, a in admins if SERIES_RE.match(k) and series(k) == ser]
     if ser and listed:
         src, e = listed[0]
         out.update(state='patch', source=src, entry=e, note=e.get('note', ''))
@@ -352,7 +354,7 @@ def kernel_verdict(boot, node, others, admin=(), cluster=None):
         if st['state'] in ('untested', 'unknown'):
             out.update(code='ocfs2_kernel_untested', state=st['state'], kernel=k,
                        message=f'{lead}{node} would boot {k}, which is not on the list of kernels OCFS2 ran on. '
-                               f'Check {k} on this cluster (OCFS2 panel, Kernel), Mark {k} as tested '
+                               f'Check {k} on this cluster (OCFS2 panel, Kernel), mark {k} as tested '
                                f'(administrators) once OCFS2 ran with it, or pin a tested kernel with '
                                f'proxmox-boot-tool kernel pin.')
             return out

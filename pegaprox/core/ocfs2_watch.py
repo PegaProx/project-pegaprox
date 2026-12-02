@@ -24,6 +24,7 @@ items(look) is a part of ocfs2_eval.health() (ocfs2_eval._ITEM_MODULES). explain
 the live read behind GET .../datastores/<storeid>/locks: who holds what a waiter waits for.
 """
 
+import datetime
 import math
 import re
 
@@ -456,8 +457,22 @@ def _devices(look, p):
     return out
 
 
+def _born(domain):
+    """The Unix time the domain was created, None when it does not say."""
+    raw = (domain or {}).get('created_at')
+    if not isinstance(raw, str):
+        return None
+    try:
+        at = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
 def _kmsg(look, names, since):
     out = []
+    # what a node logged before the domain existed is not about it (another cluster, a test)
+    born = _born(look.domain)
     for n, p in sorted(look.readable.items()):
         k = _sec(p, 'kmsg')
         if not k:
@@ -467,7 +482,9 @@ def _kmsg(look, names, since):
         todo = [row for row in KMSG_WATCH if counts.get(row[0])]
         if not todo:
             continue
-        lines = _kinds(k['lines'], {row[0] for row in todo})
+        kept = k['lines'] if born is None else \
+            [ln for ln in k['lines'] if (E.kmsg_time(ln) is None or E.kmsg_time(ln) >= born)]
+        lines = _kinds(kept, {row[0] for row in todo})
         devs = _devices(look, p) if any(row[0] in DEVICE_KINDS for row in todo) else None
         for kind, code, gravity, what, means in todo:
             got = lines[kind]
@@ -914,8 +931,15 @@ def _next_items(look, n, run, boot, entry):
                           f"{n} would boot {', '.join(bad)} next, a kernel with a known OCFS2 problem: pin another "
                           f"one with proxmox-boot-tool kernel pin.", node=n, kernel=bad[0]))
     elif new:
-        out.append(E.item('kernel_next_untested', 'info',
-                          f"{n} would boot {', '.join(new)} next, which is not on the list of kernels OCFS2 ran on.",
+        untested = [k for k in new if states[k] == 'untested']
+        patch = [k for k in new if states[k] == 'patch']
+        said = []
+        if untested:
+            said.append(f"{', '.join(untested)}, which is not on the list of kernels OCFS2 ran on")
+        if patch:
+            said.append(f"{', '.join(patch)}, a release of a listed series that is not listed itself: it boots on one "
+                        f"node at a time as a canary")
+        out.append(E.item('kernel_next_untested', 'info', f"{n} would boot {'; and '.join(said)} next.",
                           node=n, kernel=new[0]))
     return out
 
