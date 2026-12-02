@@ -493,6 +493,7 @@ def test_the_status_is_read_in_the_shapes_the_server_sends(mod):
         fixed: crOcFixedByGuest(%(f)s),
         drift: %(d)s.map(crOcDrift),
         chips: %(d)s.map(d => ['node1', 'node2', 'node3'].map(n => crOcScriptState(d, n, crOcDrift(d)))),
+        labels: %(d)s.map(d => ['node1', 'node2', 'node3'].map(n => crOcScriptLabel(k => k, d, n, crOcDrift(d)))),
         running: %(r)s.map(crOcRunningId),
         options: [crOcOptionsBody({ aio_autofix: false, ha_maintenance: true }, { aio_autofix: true, ha_maintenance: true }),
                   crOcOptionsBody({ aio_autofix: false, ha_maintenance: false }, { aio_autofix: true, ha_maintenance: true }),
@@ -514,6 +515,10 @@ def test_the_status_is_read_in_the_shapes_the_server_sends(mod):
     assert got['drift'] == [['node2'], ['node2', 'node3'], [], [], ['node1']]
     # a version nobody read, or one next to a shipped version not known, is never shown as current
     assert got['chips'] == [['1', '0', ''], ['1', '0', '0'], ['', '', ''], ['', '', ''], ['0', '', '']]
+    # a drifting node on the shipped number runs another build of it, not the same version twice
+    assert got['labels'][0] == ['node1 4', 'node2 3', 'node3 ocfs2NotRead']
+    assert got['labels'][1] == ['node1 4', 'node2 3', 'node3 none']
+    assert got['labels'][4] == ['node1 4 (ocfs2ScriptsOtherBuild)', 'node2 ocfs2NotRead', 'node3 ocfs2NotRead']
     # a domain being set up runs on the cluster's claim: the status names its job at the top
     assert got['running'] == [JOB_ID, 'fedcba9876543210', '', '']
     assert got['options'] == [{'aio_autofix': False}, {'aio_autofix': False, 'ha_maintenance': False}, {}]
@@ -546,8 +551,12 @@ def test_the_panel_asks_discover_once_when_it_opens_and_polls_only_the_cache(mod
 
 def test_only_the_status_and_a_running_job_are_ever_read_on_a_timer(mod):
     timers = re.findall(r'setTimeout\(([^,]+),', mod)
-    # the abort of a request, the status of the panel, a job while it runs
-    assert sorted(timers) == sorted(['() => ctrl.abort()', 'tick', 'tick', 'poll']), timers
+    # the abort of a request, the status of the panel, a job while it runs, and the status
+    # again while the server looks at a domain after a job
+    assert sorted(timers) == sorted(['() => ctrl.abort()', 'tick', 'tick', 'poll', 'readStatus']), timers
+    again = _between(mod, 'const refreshing = ', '}, [st.body]);')
+    assert "some(x => x.refreshing === true)" in again and 'if (!refreshing) return undefined;' in again
+    assert 'setTimeout(readStatus, CR_OC_REFRESH_MS)' in again and 'return () => clearTimeout(timer);' in again
     job = _fn(mod, 'useCrOcJob')
     assert '`${crOcBase(clusterId)}/jobs/${jobId}`' in job and not any(r in job for r in LIVE)
     # the live reads sit behind clicks and the opening of a step or dialog, each named once

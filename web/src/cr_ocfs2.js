@@ -23,6 +23,8 @@
 
         const CR_OC_POLL = 2000;
         const CR_OC_STATUS_EVERY = 60000;
+        // while the server looks at a domain again after a job, the status is read this often
+        const CR_OC_REFRESH_MS = 5000;
         // /discover, /luns, /preflight and /plan log in to every node they name
         const CR_OC_LIVE_MS = 240000;
         const CR_OC_SEND_MS = 60000;
@@ -93,6 +95,13 @@
             failed_bit_cleared: 'ocfs2CodeFailedBitCleared',
             failed_bit_stays: 'ocfs2CodeFailedBitStays',
             heartbeat_lun_former_region: 'ocfs2CodeHbFormerRegion',
+            // a node only a failed region keeps live, which Repair regions lets go, and region
+            // numbers that differ between the nodes, in the look and in a plan
+            heartbeat_node_held: 'ocfs2CodeNodeHeld',
+            region_frees_held_node: 'ocfs2CodeFreesHeldNode',
+            heartbeat_region_numbers_differ: 'ocfs2CodeRegionNumbersDiffer',
+            region_order_numbers: 'ocfs2CodeRegionOrderNumbers',
+            region_numbers_differ: 'ocfs2CodeRegionNumbersAfter',
             dead_time_fast_refused: 'ocfs2CodeDeadFastRefused',
             dead_time_fast_possible: 'ocfs2CodeDeadFastPossible',
             dead_time_fast_unbacked: 'ocfs2CodeDeadFastUnbacked',
@@ -588,6 +597,15 @@
             const have = s.nodes && typeof s.nodes === 'object' ? s.nodes : {};
             const told = crOcList(d.items).filter(i => i.code === 'scripts_outdated').map(i => String(i.node || ''));
             return Object.keys(have).filter(n => (have[n] != null && have[n] !== s.shipped) || told.includes(n)).sort();
+        }
+
+        // the chip text of one node: its version, and where it drifts with the shipped number,
+        // that it runs another build of it (the stamp compares the files, not the number)
+        function crOcScriptLabel(t, d, n, drift) {
+            const s = d && d.scripts && typeof d.scripts === 'object' ? d.scripts : {};
+            const v = s.nodes && typeof s.nodes === 'object' ? s.nodes[n] : null;
+            if (v == null) return `${n} ${drift.includes(n) ? t('none') : t('ocfs2NotRead')}`;
+            return drift.includes(n) && v === s.shipped ? `${n} ${v} (${t('ocfs2ScriptsOtherBuild')})` : `${n} ${v}`;
         }
 
         // the chip of one node: '1' runs the shipped scripts, '0' drifts, '' is not known
@@ -2994,7 +3012,7 @@
                                     <span className="cr-oc-chips">
                                         {Object.keys(versions).sort(crCompare).map(n => (
                                             <span key={n} className="cr-oc-chip" data-on={crOcScriptState(d, n, drift)} data-cr-oc-script={n}>
-                                                {`${n} ${versions[n] != null ? versions[n] : drift.includes(n) ? t('none') : t('ocfs2NotRead')}`}
+                                                {crOcScriptLabel(t, d, n, drift)}
                                             </span>
                                         ))}
                                     </span>
@@ -3142,6 +3160,14 @@
                 timer = setTimeout(tick, CR_OC_STATUS_EVERY);
                 return () => clearTimeout(timer);
             }, []);
+            // a job ended and the server looks at its domain again: the status is read once that
+            // look is there, not a minute later. Each answer that still says so sets the next read
+            const refreshing = !!st.body && crOcList(st.body.domains).some(x => x.refreshing === true);
+            useEffect(() => {
+                if (!refreshing) return undefined;
+                const timer = setTimeout(readStatus, CR_OC_REFRESH_MS);
+                return () => clearTimeout(timer);
+            }, [st.body]);
 
             if (!gate.view) return null;
             const body = st.body;

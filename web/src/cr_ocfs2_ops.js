@@ -62,9 +62,12 @@
         const CR_OCS_FIXES = { datastore_disks_without_discard: 'discard', disk_error_policy: 'error_policy' };
         // the items that offer Repair regions; taking the nodes' set into the database only fits
         // a node that runs another set than the database holds. A failed bit a removed region
-        // left offers Add heartbeat LUN on its own line too: a new region may take its number
+        // left offers Add heartbeat LUN on its own line too: a new region may take its number. A
+        // node only a failed region keeps live goes once Repair removes that region; region
+        // numbers that differ offer it where the item says cluster.conf has another order
         const CR_OCS_REPAIR = ['heartbeat_region_set_differs', 'heartbeat_conf_stale', 'region_conf_stale', 'heartbeat_lun_missing',
-                               'heartbeat_region_missing', 'heartbeat_region_failed', 'heartbeat_failed_bit_stale'];
+                               'heartbeat_region_missing', 'heartbeat_region_failed', 'heartbeat_failed_bit_stale',
+                               'heartbeat_node_held'];
         // what GET /luns refuses of a former heartbeat LUN of the domain only because it still
         // carries that region; the plan lets these pass (ocfs2_regions.FORMER_ACCEPTS)
         const CR_OCS_FORMER_ACCEPTS = ['lun_has_ocfs2', 'deep_head_not_zero', 'deep_tail_not_zero', 'deep_samples_not_zero', 'deep_signature'];
@@ -180,7 +183,22 @@
 
         function crOcsRepair(d) {
             const items = crOcList(d && d.items);
-            return { repair: items.some(i => CR_OCS_REPAIR.includes(i.code)), differs: items.some(i => i.code === 'heartbeat_region_set_differs') };
+            return { repair: items.some(i => CR_OCS_REPAIR.includes(i.code) || (i.code === 'heartbeat_region_numbers_differ' && i.repair === true)),
+                     differs: items.some(i => i.code === 'heartbeat_region_set_differs') };
+        }
+
+        // the regions whose o2hb number differs between the nodes: {severity, repair, regions:
+        // [{uuid, numbers {node: number}}]}, null without the item. Info while a region change runs
+        function crOcsNumbers(d) {
+            const it = crOcList(d && d.items).find(i => i.code === 'heartbeat_region_numbers_differ');
+            if (!it) return null;
+            const regions = crOcList(it.regions).filter(x => crOcsStr(x.uuid)).map(x => {
+                const per = crOcsObj(x.numbers) || {};
+                return { uuid: x.uuid, numbers: Object.keys(per).filter(n => CR_OC_NODE_RE.test(n) && Number.isInteger(per[n]))
+                    .sort(crCompare).map(n => [n, per[n]]) };
+            });
+            return { severity: CR_OC_SEV[it.severity] && it.severity !== 'refusal' ? it.severity : 'warning',
+                     repair: it.repair === true, regions };
         }
 
         // the nodes that still count a removed region as failed: the failed bits, and how many
@@ -864,6 +882,14 @@
             const heartbeats = r.list.filter(x => x.role === 'heartbeat');
             const nodes = Object.keys(d.nodes || {}).sort(crCompare);
             const stale = crOcsStaleBits(d);
+            const numbers = crOcsNumbers(d);
+            // a region by its place and its datastore, or the end of its LUN
+            const regionName = (uuid) => {
+                const x = r.list.find(y => y.uuid === uuid);
+                if (!x) return String(uuid).slice(0, 8);
+                const what = crOcsStr(x.storeid) || crOcLast8(x.wwid);
+                return Number.isFinite(x.position) ? `${x.position} (${what})` : what;
+            };
             // the regions per array; the verdict under them names both arrays of an even split
             const placement = Object.keys(r.perArray).filter(a => Number.isFinite(r.perArray[a])).sort(crCompare)
                 .map(a => `${a} ${r.perArray[a]}`).join(', ');
@@ -932,6 +958,33 @@
                             )}
                         </CrNcState>
                     ))}
+                    {numbers && (
+                        <CrNcState id={`oc-region-numbers-${d.domain}`} kind={CR_OC_SEV[numbers.severity][0]} data-cr-oc-region-numbers={numbers.severity}>
+                            <p>
+                                {[crFill(t('ocfs2RegionNumbersDiffer'), { n: numbers.regions.length, count: r.count }),
+                                  numbers.severity === 'critical' ? t('ocfs2RegionNumbersFence') : '',
+                                  t(numbers.repair ? 'ocfs2RegionNumbersRepair' : 'ocfs2RegionNumbersReboot')].filter(Boolean).join(' ')}
+                            </p>
+                            <ul className="cr-oc-items">
+                                {numbers.regions.map(x => (
+                                    <li key={x.uuid} data-cr-oc-region-numbers-of={x.uuid}>
+                                        <span className="cr-strong">{regionName(x.uuid)}</span>
+                                        <span className="cr-oc-chips">
+                                            {x.numbers.map(([n, k]) => (
+                                                <span key={n} className="cr-oc-chip" data-cr-oc-region-number={n}>{`${n} ${k}`}</span>
+                                            ))}
+                                        </span>
+                                    </li>
+                                ))}
+                            </ul>
+                            {mine && can.regions && numbers.repair && numbers.severity !== 'info' && (
+                                <div className="cr-oc-row">
+                                    <CrButton icon={<Icons.Wrench />} onClick={() => setDlg({ kind: 'regions', repair: true })}
+                                        data-cr-oc-region-numbers-repair="">{t('ocfs2RegionsRepair')}</CrButton>
+                                </div>
+                            )}
+                        </CrNcState>
+                    )}
                     {r.list.length > 0 && (
                         <div className="cr-table-scroll">
                             <table className="corp-datagrid cr-table cr-nn-table" aria-label={t('ocfs2RegionsTitle')} data-cr-oc-region-table={d.domain}>
@@ -960,6 +1013,7 @@
                                                             const st = CR_OCS_REGION_STATE[v.state];
                                                             const bits = [t(st ? st[1] : 'ocfs2StateUnknown')];
                                                             if (v.pinned === true) bits.push(t('ocfs2RegionPinned'));
+                                                            if (Number.isInteger(v.num)) bits.push(crFill(t('ocfs2RegionNum'), { n: v.num }));
                                                             if (crOcAge(v.elapsed_ms) !== null) bits.push(crFill(t('ocfs2RegionLag'), { s: crOcAge(v.elapsed_ms) }));
                                                             return (
                                                                 <span key={n} className="cr-oc-chip" data-on={st ? st[0] : ''} data-cr-oc-region-node={n}

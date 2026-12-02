@@ -1093,3 +1093,148 @@ def test_runtime_a_heartbeat_write_that_is_in_time_again_reads_as_a_warning(open
     assert it.locator('.cr-badge').get_attribute('class').split() == ['cr-badge', 'cr-badge-warning']
     assert 'It writes in time again' in it.inner_text()
     assert not app.errors, app.errors
+
+
+# --- a node a failed region keeps live, and region numbers that differ between the nodes ----------
+
+HELD_UUID = 'B2' * 16
+
+
+def _held(node):
+    return {'code': 'heartbeat_node_held', 'severity': 'critical', 'node': node, 'numbers': [3], 'regions': [HELD_UUID],
+            'message': f'{node} counts node 3 (node3) as heartbeating only through the failed region(s) region B2B2B2B2.'}
+
+
+def _numbers(severity='critical', repair=True):
+    return {'code': 'heartbeat_region_numbers_differ', 'severity': severity, 'node': None, 'repair': repair,
+            'regions': [{'uuid': f'{2:032x}', 'numbers': {'node1': 1, 'node2': 1, 'node3': 3}},
+                        {'uuid': f'{9:032x}', 'numbers': {'node1': 3, 'node2': 3, 'node3': 1}}],
+            'message': 'The o2hb numbers of 2 of 3 heartbeat regions differ between the nodes.'}
+
+
+def test_a_held_node_offers_repair_and_region_numbers_are_read_strictly(mod, core):
+    odd = dict(_numbers(), regions=[{'uuid': HELD_UUID, 'numbers': {'node1': 1, 'node3': 3, 'bad node': 2, 'node4': '2',
+                                                                    'node5': 1.5}},
+                                    {'uuid': '', 'numbers': {'node1': 1}}, 'x'])
+    got = _js(mod, core, '''[crOcsRepair({ items: [%s] }), crOcsRepair({ items: [%s] }), crOcsRepair({ items: [%s] }),
+        crOcsNumbers({ items: [%s] }), crOcsNumbers({ items: [] }), crOcsNumbers(null),
+        crOcsNumbers({ items: [%s] }).severity]''' % (
+        json.dumps(_held('node1')), json.dumps(_numbers(repair=False)), json.dumps(_numbers()), json.dumps(odd),
+        json.dumps(dict(_numbers(), severity='refusal'))))
+    # Repair regions removes the region that keeps the node: it shows. For numbers only where
+    # cluster.conf has another order than the nodes number them
+    assert got[0] == {'repair': True, 'differs': False}
+    assert got[1] == {'repair': False, 'differs': False} and got[2] == {'repair': True, 'differs': False}
+    assert got[3] == {'severity': 'critical', 'repair': True,
+                      'regions': [{'uuid': HELD_UUID, 'numbers': [['node1', 1], ['node3', 3]]}]}
+    assert got[4] is None and got[5] is None and got[6] == 'warning'
+    for code, key in (('heartbeat_node_held', 'ocfs2CodeNodeHeld'), ('region_frees_held_node', 'ocfs2CodeFreesHeldNode'),
+                      ('heartbeat_region_numbers_differ', 'ocfs2CodeRegionNumbersDiffer'),
+                      ('region_order_numbers', 'ocfs2CodeRegionOrderNumbers'),
+                      ('region_numbers_differ', 'ocfs2CodeRegionNumbersAfter')):
+        assert f"            {code}: '{key}'," in core, code
+    sec = _fn(mod, 'CrOcRegions')
+    assert "{mine && can.regions && numbers.repair && numbers.severity !== 'info' && (" in sec
+    assert "crFill(t('ocfs2RegionNum'), { n: v.num })" in sec
+
+
+def test_every_new_key_is_in_each_language_once_before_the_pinned_tail():
+    keys = ['ocfs2CodeNodeHeld', 'ocfs2CodeFreesHeldNode', 'ocfs2CodeRegionNumbersDiffer', 'ocfs2CodeRegionOrderNumbers',
+            'ocfs2CodeRegionNumbersAfter', 'ocfs2RegionNumbersDiffer', 'ocfs2RegionNumbersFence', 'ocfs2RegionNumbersRepair',
+            'ocfs2RegionNumbersReboot', 'ocfs2RegionNum', 'ocfs2ScriptsOtherBuild']
+    blocks = _blocks()
+    assert len(blocks) == 10
+    for lang, text in blocks.items():
+        tail = text.index(TAIL)
+        for key in keys:
+            found = list(re.finditer(rf"^ {{16}}{key}: '((?:[^'\\]|\\.)*)',$", text, re.M))
+            assert len(found) == 1 and found[0].start() < tail, (lang, key)
+            value = found[0].group(1)
+            assert chr(0x2014) not in value, (lang, key)
+            for ph in re.findall(r'\{[a-z]+\}', re.search(rf"^ {{16}}{key}: '((?:[^'\\]|\\.)*)',$", blocks['en'],
+                                                            re.M).group(1)):
+                assert ph in value, (lang, key, ph)
+    # German says du, as its neighbours do
+    de = blocks['de']
+    assert 'Starte die abweichenden Nodes neu' in de and 'Starten Sie' not in de[de.index('ocfs2CodeNodeHeld'):de.index(TAIL)]
+
+
+def _numbered(look, nums):
+    """The regions of a look with the o2hb number each node gives each of them."""
+    out = dict(look)
+    out['list'] = [dict(x, nodes={n: {'state': 'live', 'quorum': True, 'pinned': 0, 'elapsed_ms': 1004, 'num': k}
+                                  for n, k in nums.get(x['uuid'], {}).items()}) for x in look['list']]
+    return out
+
+
+def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repair(open_app):
+    look = _numbered(_spread(), {f'{2:032x}': {'node1': 1, 'node2': 1, 'node3': 3}})
+    app = open_app(extra=_reads(_status([_domain(items=[_numbers()], views={'ocfs2_regions': look})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    box = sec.locator('[data-cr-oc-region-numbers]')
+    assert box.get_attribute('data-cr-oc-region-numbers') == 'critical' and box.get_attribute('data-cr-nc-state') == 'error'
+    text = box.inner_text()
+    assert text.startswith('The o2hb numbers of 2 of 3 regions differ between the nodes: such a region gets no timeout '
+                           'extension when its writes hang on every node at once, and fails after one dead time. That is '
+                           'half or more of the regions: a stall of all of them together fences every node. cluster.conf '
+                           'lists them in another order than the nodes number them: Repair regions writes it in their order.')
+    row = box.locator(f'[data-cr-oc-region-numbers-of="{2:032x}"]')
+    assert row.locator('.cr-strong').inner_text() == f'2 ({wwid(2)[-8:]})'
+    assert row.locator('[data-cr-oc-region-number]').all_inner_texts() == ['node1 1', 'node2 1', 'node3 3']
+    # a region the look does not list is named by the start of its UUID
+    assert box.locator(f'[data-cr-oc-region-numbers-of="{9:032x}"] .cr-strong').inner_text() == f'{9:032x}'[:8]
+    assert box.locator('[data-cr-oc-region-numbers-repair]').inner_text().strip() == 'Repair regions'
+    assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
+    # each node's chip in the region table names the number in its title
+    chip = sec.locator(f'[data-cr-oc-region="{wwid(2)}"] [data-cr-oc-region-node="node3"]')
+    assert 'o2hb number 3' in chip.get_attribute('title')
+    head = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_region_numbers_differ"] '
+                        '[data-cr-oc-item-head]')
+    assert head.inner_text() == 'Regions run under different o2hb numbers on the nodes'
+    box.locator('[data-cr-oc-region-numbers-repair]').click()
+    page.locator('[data-cr-upd-dialog="oc-regions-apply"]').wait_for(timeout=8000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_numbers_without_another_order_say_reboot_and_offer_no_repair(open_app):
+    app = open_app(extra=_reads(_status([_domain(items=[_numbers('warning', repair=False)], views={'ocfs2_regions': _spread()})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    box = sec.locator('[data-cr-oc-region-numbers]')
+    assert box.get_attribute('data-cr-nc-state') == 'warning'
+    assert 'That is half or more' not in box.inner_text()
+    assert box.inner_text().strip().split('\n')[0].endswith(
+        'Reboot the nodes that differ, one at a time: a node that starts o2cb numbers the regions in cluster.conf order.')
+    assert box.locator('[data-cr-oc-region-numbers-repair]').count() == 0
+    assert sec.locator('[data-cr-oc-regions-repair]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_node_a_failed_region_keeps_live_offers_repair(open_app):
+    items = [_held('node1'), _held('node2')]
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
+    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"] [data-cr-oc-item-head]')
+    assert heads.all_inner_texts() == ['A failed region keeps a node that is gone counted as live'] * 2
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_status_is_read_again_while_a_look_after_a_job_is_due(open_app):
+    import time
+    app = open_app(extra=_reads(_status([_domain(refreshing=True, views={'ocfs2_regions': _spread()})])))
+    page = _open_storage(app)
+    _regions_of(page)
+    first = len(_gets(app, '/status'))
+    page.wait_for_timeout(5800)
+    assert len(_gets(app, '/status')) >= first + 1
+    # the look is there: no read before the minute is up
+    app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain(views={'ocfs2_regions': _spread()})]))
+    page.wait_for_timeout(5800)
+    settled = len(_gets(app, '/status'))
+    t0 = time.monotonic()
+    page.wait_for_timeout(6000)
+    assert len(_gets(app, '/status')) == settled, time.monotonic() - t0
+    assert not app.errors, app.errors
