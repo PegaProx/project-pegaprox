@@ -1869,9 +1869,11 @@ answers 409 `OCFS2_REBOOT_HELD` with the reason. **The kernel list:** the next k
 be one OCFS2 ran on. PegaProx ships no tested kernel in this version, so a kernel is
 checked on the cluster ([Kernel checks](#kernel-checks)), or an administrator marks it as
 tested (**Tested kernels** in the panel, `POST /api/ocfs2/kernels`: an exact release such
-as `7.0.14-26-pve`, or a series such as `7.0`). A kernel checked on this cluster counts as
+as `7.0.14-26-pve`, or a series such as `7.0`). An exact release lets in that release
+only; a series lets in each of its releases. A kernel checked on this cluster counts as
 tested here, and one that failed its check as bad; a check rates its exact release only.
-Another release of a listed series passes as a canary: the first domain node on a new
+A release of a series on the list, as a series or through a release PegaProx ships, that is
+not listed itself passes as a canary: the first domain node on a new
 kernel goes, every further node waits until each node already running it is healthy and
 passes an O_DIRECT probe. A kernel without its OCFS2 modules or its initrd is held
 (`ocfs2_kernel_not_ready`). Pin another kernel with `proxmox-boot-tool kernel pin` when
