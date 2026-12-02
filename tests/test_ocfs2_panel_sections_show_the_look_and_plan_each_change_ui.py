@@ -13,6 +13,12 @@ regions say how many sit on each array; where each of two arrays carries half, t
 acknowledgement and the plan name both, and on two arrays the default target says it turns into 5
 or 3.
 
+A node that still counts a removed region as failed gets a line of its own with Add heartbeat LUN,
+and Repair regions shows; while a region change runs the line offers nothing. Add heartbeat LUN
+also offers a heartbeat LUN this domain had before and says that it is taken back without
+formatting; the request is the one of any other LUN. A plan names the failed bits each node counts
+now and after it, and a job shows the steps the server names, the new ones included.
+
 Source checks read web/src and the bundle; the pure part of the module runs in node on top of the
 pure part of cr_ocfs2.js. The runtime tests drive the built bundle in headless Chromium and skip
 where Playwright is not installed. LW Dec 2026
@@ -643,10 +649,102 @@ def test_a_plan_names_both_arrays_of_an_even_split_in_its_verdict_and_its_acknow
     assert got[3] == 'ocfs2CodeRegionsOddForTwo'
 
 
+# --- the failed bit a removed region leaves, and a heartbeat LUN taken back ----------------------
+
+def _stale(node, severity='critical', **kw):
+    i = {'code': 'heartbeat_failed_bit_stale', 'severity': severity, 'node': node,
+         'message': f'{node} still counts 1 removed heartbeat region(s) as failed (o2hb number(s) 1).'}
+    i.update(kw)
+    return i
+
+
+def test_a_node_that_counts_a_removed_region_as_failed_gets_a_line_and_repair(mod, core):
+    items = [_stale('node2', numbers=[1], tolerance=0),
+             _stale('node1', 'info', numbers=[4, 1], tolerance=-1),
+             # a second item of one node, a node name that is none, and another code
+             _stale('node2', numbers=[7], tolerance=3), _stale('bad node', numbers=[1]),
+             {'code': 'heartbeat_region_failed', 'severity': 'critical', 'node': 'node5', 'numbers': [2]},
+             # what the item does not say is not made up; a severity it does not know warns
+             _stale('node3', 'bogus', numbers=['2', 3, None, 1.5]), _stale('node4', 'refusal')]
+    got = _js(mod, core, '''[crOcsStaleBits({ items: %s }), crOcsStaleBits({}), crOcsStaleBits(null),
+        crOcsRepair({ items: [{ code: 'heartbeat_failed_bit_stale' }] })]''' % json.dumps(items))
+    assert got[0] == [
+        {'node': 'node1', 'bits': [4, 1], 'margin': 0, 'severity': 'info'},
+        {'node': 'node2', 'bits': [1], 'margin': 0, 'severity': 'critical'},
+        {'node': 'node3', 'bits': [3], 'margin': None, 'severity': 'warning'},
+        {'node': 'node4', 'bits': [], 'margin': None, 'severity': 'warning'},
+    ]
+    assert got[1] == [] and got[2] == []
+    # Repair regions shows for it as well
+    assert got[3] == {'repair': True, 'differs': False}
+    sec = _fn(mod, 'CrOcRegions')
+    # the line offers Add heartbeat LUN where the main button would, and not while a change runs
+    assert "{mine && can.regions && s.severity !== 'info' && (" in sec
+    assert "onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max}\n" in sec
+    assert 'kind={CR_OC_SEV[s.severity][0]}' in sec
+
+
+def test_a_former_heartbeat_lun_of_the_domain_is_offered_without_what_only_says_it_carries_the_region(mod, core):
+    u = 'A2' * 16
+    luns = [{'former_region': {'uuid': u, 'label': 'ppexample012-hb2', 'domain': 'ppexample012'}},
+            {'former_region': {'uuid': u, 'label': 'ppother000001-hb2', 'domain': 'ppother000001'}},
+            {'former_region': {'uuid': u, 'domain': 'ppexample012'}},
+            {'former_region': {'label': 'ppexample012-hb2', 'domain': 'ppexample012'}},
+            {'former_region': {'uuid': u, 'label': 'ppexample012-hb2'}},
+            {'former_region': None}, {}, None]
+    got = _js(mod, core, '''[%s.map(l => crOcsFormer(l, 'ppexample012')), crOcsFormer(%s, ''), crOcsFormer(%s, undefined)]'''
+              % (json.dumps(luns), json.dumps(luns[0]), json.dumps(luns[4])))
+    assert got[0] == [{'uuid': u, 'label': 'ppexample012-hb2'}, None, {'uuid': u, 'label': u}, None, None, None, None, None]
+    assert got[1:] == [None, None]
+    refusals = [{'code': 'lun_has_ocfs2', 'severity': 'refusal'}, {'code': 'deep_head_not_zero', 'severity': 'refusal'},
+                {'code': 'deep_tail_not_zero', 'severity': 'refusal'}, {'code': 'deep_samples_not_zero', 'severity': 'refusal'},
+                {'code': 'deep_signature', 'severity': 'refusal', 'types': ['ocfs2']},
+                {'code': 'deep_signature', 'severity': 'refusal', 'types': ['ocfs2', 'LVM2_member']},
+                {'code': 'deep_signature', 'severity': 'refusal'},
+                {'code': 'lun_is_lvm_pv', 'severity': 'refusal'}, 'junk']
+    got = _js(mod, core, 'crOcsFormerRefusals(%s).map(i => [i.code, i.types || null])' % json.dumps(refusals))
+    # only what says it carries that region goes; another signature, or one not named, stays
+    assert got == [['deep_signature', ['ocfs2', 'LVM2_member']], ['deep_signature', None], ['lun_is_lvm_pv', None]]
+    dlg = _fn(mod, 'CrOcHbAddDialog')
+    # the dialog lets it be picked; the form is the one of any other LUN
+    assert 'const pickable = (l) => l.eligible === true || !!crOcsFormer(l, d.domain);' in dlg
+    assert 'const lun = shown.find(l => l.wwid === wwid && pickable(l)) || null;' in dlg
+    assert 'disabled={!pickable(l)}' in dlg and 'l.eligible !== true' not in dlg
+    assert "refusals: crOcsFormerRefusals(l.refusals)" in dlg
+    assert 'form={{ wwid, array: array.trim(), placement_ack: ack }}' in dlg
+
+
+def test_a_take_back_says_so_in_the_plan_and_where_its_wwid_is_typed(mod, core):
+    got = _js(mod, core, '''[[{ former_region: 'A2A2' }, { former_region: '' }, { former_region: null }, { former_region: 1 }, {}, null]
+        .map(crOcTakenBack), ['heartbeat_failed_bit_stale', 'failed_bit_cleared', 'failed_bit_stays',
+                              'heartbeat_lun_former_region'].map(crOcCodeKey)]''')
+    assert got[0] == [True, False, False, False, False, False]
+    assert got[1] == ['ocfs2CodeFailedBitStale', 'ocfs2CodeFailedBitCleared', 'ocfs2CodeFailedBitStays', 'ocfs2CodeHbFormerRegion']
+    flow = _fn(core, 'CrOcFlow')
+    back = "if (c.lun && i < c.of.length && op === 'heartbeat-add' && crOcTakenBack(p.facts)) return crFill(t('ocfs2TypeLast8Back'),"
+    assert back in flow and flow.index(back) < flow.index("return crFill(t('ocfs2TypeLast8'),")
+    assert "t(crOcTakenBack(f) ? 'ocfs2FactHbTakenBack' : 'ocfs2FactHbLabel')" in _fn(core, 'CrOcFacts')
+    # the plan asks for its last characters all the same: Start arms as for a LUN that gets formatted
+    w = wwid(0xa2)
+    plan = {'op': 'heartbeat-add', 'ok': True, 'digest': 'ab' * 32, 'refusals': [], 'facts': {'former_region': 'A2' * 16},
+            'confirm': {'password': True, 'type_text': [w[-8:]]}}
+    got = _js(mod, core, '''[crOcArmed('heartbeat-add', { wwid: '%s' }, %s, ['%s'], 'pw'), crOcArmed('heartbeat-add', { wwid: '%s' }, %s, [], 'pw')]'''
+              % (w, json.dumps(plan), w[-8:], w, json.dumps(plan)))
+    assert got == [True, False]
+
+
+def test_the_region_moves_name_the_failed_bits_each_node_counts(core):
+    moves = _fn(core, 'CrOcRegionMoves')
+    assert "{ k: 'failedbits', label: t('ocfs2FailedBits'), value: bits || null, wide: true }" in moves
+    # a node without any is left out; one whose bits all clear says none afterwards
+    assert "(nums(fb[n].before).length || nums(fb[n].after).length)" in moves
+    assert "nums(fb[n].after).length ? crFill(t('ocfs2FailedBitsOf')" in moves and "crFill(t('ocfs2FailedBitsCleared')" in moves
+
+
 # --- runtime -------------------------------------------------------------------------------------
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: E402,F401
-    DIGEST, JOB_ID, OC, _domain, _job, _open_storage, _plan, _reads, _status, browser, open_app)
+    DIGEST, JOB_ID, OC, _domain, _job, _lun_entry, _open_storage, _plan, _reads, _status, browser, open_app)
 
 LABELS = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
           'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
@@ -757,4 +855,241 @@ def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
     assert dlg.locator('[data-cr-nc-field="oc-primary-array"] [data-cr-nc-hint]').count() == 0
     ack = dlg.locator('[data-cr-oc-check="placement_ack"]')
     assert ack.inner_text().strip() == 'I understand: an outage of array-a fences every node of the domain'
+    assert not app.errors, app.errors
+
+
+# --- runtime: the failed bit a removed region leaves, and a heartbeat LUN taken back ------------
+
+from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import _gets  # noqa: E402
+
+SPREAD = {'array-a': 1, 'array-b': 1, 'array-c': 1}
+FORMER, OTHER, FREE = wwid(0xa2), wwid(0xa3), wwid(0xa9)
+FORMER_UUID = 'A2' * 16
+NO_LUNS = {'luns': [], 'nodes': {}, 'unread_clusters': [], 'unread_other_clusters': 0}
+
+
+def _spread(**kw):
+    look = dict(_look(SPREAD, []), verdict='spread', as_planned=True, tolerance=0)
+    look.update(kw)
+    return look
+
+
+def _job_of(kind, steps):
+    return {'id': JOB_ID, 'kind': kind, 'state': 'done', 'error': '', 'created_at': '2026-12-02T08:00:00+00:00',
+            'finished_at': None, 'started_by': 'admin',
+            'steps': [{'at': f'2026-12-02T08:00:0{i}+00:00', 'step': s, 'state': st, 'message': m} for i, (s, st, m) in enumerate(steps)]}
+
+
+def _regions_facts(before, after, bits, **kw):
+    """facts.regions of a plan: the regions before and after it and the failed bits per node."""
+    reg = lambda w, n: {'wwid': w, 'uuid': f'{n:032x}', 'role': 'heartbeat', 'array': f'array-{"abcd"[n % 4]}', 'position': n}  # noqa: E731
+    r = {'before': [reg(w, n) for n, w in enumerate(before, 1)], 'after': [reg(w, n) for n, w in enumerate(after, 1)],
+         'add': [w for w in after if w not in before], 'remove': [w for w in before if w not in after],
+         'count_before': len(before), 'count_after': len(after), 'per_array_after': {}, 'verdict_after': 'spread',
+         'arrays': {}, 'ack_needed': False, 'acked': False, 'outcome': 'changed', 'failed_bits': bits}
+    r.update(kw)
+    return r
+
+
+def test_runtime_a_node_that_counts_a_removed_region_as_failed_offers_add_heartbeat_lun(open_app):
+    items = [_stale('node2', numbers=[1], tolerance=0), _stale('node1', numbers=[1], tolerance=0)]
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})]),
+                                {('GET', f'{OC}/luns'): (200, NO_LUNS)}))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    assert sec.locator('[data-cr-oc-failed-bit]').evaluate_all('xs => xs.map(x => x.dataset.crOcFailedBit)') == ['node1', 'node2']
+    line = sec.locator('[data-cr-oc-failed-bit="node2"]')
+    assert line.get_attribute('data-cr-nc-state') == 'error'
+    assert line.inner_text().strip().startswith(
+        'node2 still counts a removed region as failed (failed bit 1): the bit counts like a failed region. node2 may lose 0 more '
+        'region(s) before it fences. A new heartbeat LUN takes the lowest free region number and clears the failed bit when that '
+        'is its number; the plan says whether it does. A reboot of the node clears it too.')
+    # Repair regions shows for it, and the health list gives it a headline
+    assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
+    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"] [data-cr-oc-item-head]')
+    assert heads.all_inner_texts() == ['A node counts a removed region as failed'] * 2
+    # the line opens Add heartbeat LUN, which reads the LUNs only then
+    add = line.locator('[data-cr-oc-failed-bit-add="node2"]')
+    assert add.is_enabled() and add.inner_text().strip() == 'Add heartbeat LUN'
+    assert not _gets(app, '/luns')
+    add.click()
+    page.locator('[data-cr-upd-dialog="oc-heartbeat-add"] [data-cr-oc-ops="heartbeat-add"]').wait_for(timeout=8000)
+    page.locator('[data-cr-upd-dialog="oc-heartbeat-add"] [data-cr-nc-for="oc-luns"][data-cr-nc-state="warning"]').wait_for(timeout=8000)
+    assert len(_gets(app, '/luns')) == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_while_a_region_change_runs_the_line_is_info_and_offers_nothing(open_app):
+    items = [_stale('node2', 'info', numbers=[1], tolerance=0)]
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()},
+                                                 pending={'kind': 'regions', 'job_running': True})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    line = sec.locator('[data-cr-oc-failed-bit="node2"]')
+    assert line.get_attribute('data-cr-nc-state') == 'info'
+    assert 'node2 still counts a removed region as failed (failed bit 1)' in line.inner_text()
+    assert line.locator('[data-cr-oc-failed-bit-add]').count() == 0
+    assert not app.errors, app.errors
+
+
+def test_runtime_at_the_most_regions_the_line_offers_add_heartbeat_lun_switched_off(open_app):
+    items = [_stale('node2', numbers=[1, 3], tolerance=0)]
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread(max=3)})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    line = sec.locator('[data-cr-oc-failed-bit="node2"]')
+    assert '(failed bit 1, 3)' in line.inner_text()
+    assert line.locator('[data-cr-oc-failed-bit-add="node2"]').is_disabled()
+    assert sec.locator('[data-cr-oc-hb-add]').is_disabled()
+    assert not app.errors, app.errors
+
+
+def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_domain(open_app):
+    has_ocfs2 = lambda w, label: [{'code': 'lun_has_ocfs2', 'severity': 'refusal', 'node': 'node1',  # noqa: E731
+                                   'message': f'{w} holds an OCFS2 labelled {label} on node1.'}]
+    luns = dict(NO_LUNS, luns=[
+        _lun_entry(FREE, 1024 ** 3, 'sf'),
+        dict(_lun_entry(FORMER, 1024 ** 3, 's2', eligible=False, refusals=has_ocfs2(FORMER, 'ppexample012-hb2')),
+             former_region={'uuid': FORMER_UUID, 'label': 'ppexample012-hb2', 'domain': 'ppexample012'}),
+        dict(_lun_entry(OTHER, 1024 ** 3, 's3', eligible=False, refusals=has_ocfs2(OTHER, 'ppother000001-hb1')),
+             former_region={'uuid': 'B3' * 16, 'label': 'ppother000001-hb1', 'domain': 'ppother000001'})])
+    three = [wwid(1), wwid(2), wwid(3)]
+    take = _plan('heartbeat-add',
+                 facts={'wwid': FORMER, 'label': 'ppexample012-hb2', 'size_bytes': 1024 ** 3, 'former_region': FORMER_UUID,
+                        'regions': _regions_facts(three, three + [FORMER], {n: {'before': [1], 'after': [], 'cleared': [1]}
+                                                                          for n in ('node1', 'node2', 'node3')},
+                                                  tolerance_before=0, tolerance_after=1)},
+                 infos=[{'code': 'heartbeat_lun_former_region', 'severity': 'info', 'node': None,
+                         'message': f'{FORMER} carries ppexample012-hb2, the region {FORMER_UUID} this domain had before: it '
+                                    f'becomes a heartbeat region of every node again as it is, nothing is formatted.'},
+                        {'code': 'failed_bit_cleared', 'severity': 'info', 'node': None,
+                         'message': 'A new region takes the o2hb number a removed failed region left counted as failed '
+                                    '(node1: 1; node2: 1; node3: 1): afterwards no node counts a failed region it does not run.'}],
+                 steps=[{'id': 'recheck', 'text': f'Check {FORMER} again on every node of the domain, right before it becomes a region'},
+                        {'id': 'superblock', 'text': f'Read the region {FORMER_UUID} on it on every node'},
+                        {'id': 'regions-add', 'text': f'Add the region {FORMER_UUID}, one node at a time'},
+                        {'id': 'database', 'text': 'Keep the regions and the policy in the database'}],
+                 confirm={'password': True, 'type_text': [FORMER[-8:]]})
+    job = _job_of('heartbeat-add', [('recheck', 'ok', ''), ('superblock', 'ok', ''), ('regions-add', 'ok', ''),
+                                    ('regions-verify', 'ok', '4 region(s) on node1, node2, node3'), ('database', 'ok', '4 region(s) kept')])
+    app = open_app(extra=_reads(_status([_domain(views={'ocfs2_regions': _spread()})]), {
+        ('GET', f'{OC}/luns'): (200, luns), ('GET', f'{OC}/plan'): (200, take),
+        ('POST', f'{OC}/heartbeat-luns'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
+    page = _open_storage(app)
+    _regions_of(page).locator('[data-cr-oc-hb-add]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-heartbeat-add"]')
+    dlg.locator('[data-cr-oc-luns="hb-add"]').wait_for(timeout=8000)
+    assert 'is taken back as it is, without formatting' in dlg.locator('[data-cr-oc-ops="heartbeat-add"] > p').first.inner_text()
+    # the former heartbeat LUN of this domain can be picked and says what happens to it; that it
+    # carries the region is no refusal here
+    assert dlg.locator(f'[data-cr-oc-pick="{FORMER}"]').is_enabled()
+    assert dlg.locator(f'[data-cr-oc-former="{FORMER}"]').inner_text() == \
+        'Takes back ppexample012-hb2, a heartbeat LUN this domain had before, without formatting'
+    assert dlg.locator(f'[data-cr-oc-lun="{FORMER}"] [data-cr-oc-item]').count() == 0
+    # one of another domain is not offered, and its refusal stays said
+    assert dlg.locator(f'[data-cr-oc-pick="{OTHER}"]').is_disabled()
+    assert dlg.locator(f'[data-cr-oc-former="{OTHER}"]').count() == 0
+    assert dlg.locator(f'[data-cr-oc-lun="{OTHER}"] [data-cr-oc-item="lun_has_ocfs2"]').count() == 1
+    assert dlg.locator(f'[data-cr-oc-pick="{FREE}"]').is_enabled()
+    dlg.locator(f'[data-cr-oc-pick="{FORMER}"]').check()
+    dlg.locator('[data-cr-oc-field="array"]').wait_for(timeout=5000)
+    dlg.locator('[data-cr-oc-next="heartbeat-add"]').click()
+    start = dlg.locator('[data-cr-oc-start="heartbeat-add"]')
+    start.wait_for(timeout=8000)
+    # the plan is asked as for any other LUN, and says it formats nothing
+    assert [u for u in app.server.urls if '/plan' in u][-1].endswith(f'/plan?op=heartbeat-add&wwid={FORMER}')
+    label = dlg.locator('[data-cr-nc-kv="oc-facts-heartbeat-add"] [data-cr-nc-k="label"]').inner_text()
+    assert 'Taken back without formatting' in label and 'ppexample012-hb2' in label and 'Formatted as' not in label
+    assert dlg.locator('[data-cr-oc-item="heartbeat_lun_former_region"] [data-cr-oc-item-head]').inner_text() == \
+        'Takes back a former heartbeat LUN without formatting'
+    assert dlg.locator('[data-cr-oc-item="failed_bit_cleared"] [data-cr-oc-item-head]').inner_text() == 'A new region clears a failed bit'
+    moves = dlg.locator('[data-cr-nc-kv="oc-region-moves"]')
+    assert 'node1: 1 now, none afterwards; node2: 1 now, none afterwards; node3: 1 now, none afterwards' in \
+        moves.locator('[data-cr-nc-k="failedbits"]').inner_text()
+    assert '4 (1 may stall)' in moves.locator('[data-cr-nc-k="after"]').inner_text()
+    assert dlg.locator('[data-cr-oc-plan-step]').evaluate_all('xs => xs.map(x => x.dataset.crOcPlanStep)') == \
+        ['recheck', 'superblock', 'regions-add', 'database']
+    assert dlg.locator('[data-cr-oc-typed="0"] > span').inner_text() == \
+        f'Type the last 8 characters of {FORMER} to confirm that this LUN becomes a heartbeat region again'
+    dlg.locator('[data-cr-oc-typed-input="0"]').fill(FORMER[-8:])
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    start.click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    # the request of any other heartbeat LUN: the server knows the LUN it takes back
+    assert app.server.bodies[f'{OC}/heartbeat-luns'][-1] == {'wwid': FORMER, 'digest': DIGEST, 'password': 'secret',
+                                                             'typed': [FORMER[-8:]]}
+    log = dlg.locator('[data-cr-oc-log-step]').evaluate_all('xs => xs.map(x => x.dataset.crOcLogStep)')
+    assert log == ['recheck', 'superblock', 'regions-add', 'regions-verify', 'database']
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_repair_names_the_failed_bits_that_stay_and_its_job_shows_the_new_steps(open_app):
+    failed = '0' * 31 + '3'
+    items = [{'code': 'heartbeat_region_failed', 'severity': 'critical', 'node': node, 'regions': [failed], 'numbers': [1],
+              'message': f'{node} reports region 00000000 (heartbeat LUN {wwid(3)}) failed.'} for node in ('node1', 'node2', 'node3')]
+    four = [wwid(1), wwid(2), wwid(3), wwid(4)]
+    bits = {n: {'before': [1], 'after': [1], 'cleared': []} for n in ('node1', 'node2', 'node3')}
+    bits['node4'] = {'before': [], 'after': [], 'cleared': []}
+    plan = _plan('regions-apply',
+                 facts={'regions': _regions_facts(four, [wwid(1), wwid(2), wwid(4)], bits, tolerance_before=0, tolerance_after=0)},
+                 warnings=[{'code': 'failed_bit_stays', 'severity': 'warning', 'node': None,
+                            'message': 'node1, node2, node3 still count a removed region as failed after this change (o2hb number(s) '
+                                       'node1: 1; node2: 1; node3: 1): with 3 regions they may lose 0 more before they fence, not 1.'}],
+                 steps=[{'id': 'regions-check', 'text': 'Read configfs, cluster.conf, mounts and failed regions on every node: exactly as now'},
+                        {'id': 'regions-failed', 'text': f'Remove the region {failed}, which failed, one node at a time, before anything is added'},
+                        {'id': 'database', 'text': 'Keep the regions and the policy in the database'}])
+    stays = ('node1, node2, node3 still count a removed region as failed (o2hb number(s) node1: 1; node2: 1; node3: 1): a region '
+             'added to the domain takes the lowest free number and clears it, Add heartbeat LUN or Rebalance regions with one region more')
+    job = _job_of('regions-apply', [('regions-check', 'ok', ''), ('regions-failed', 'ok', f'region {failed[:8]} removed'),
+                                    ('regions-verify', 'warning', stays), ('database', 'ok', '3 region(s) kept')])
+    look = _spread(list=[dict(x, position=n) for n, x in enumerate(_look({'array-a': 2, 'array-b': 1, 'array-c': 1}, [])['list'], 1)], count=4)
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': look})]), {
+        ('GET', f'{OC}/plan'): (200, plan),
+        ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    assert sec.locator('[data-cr-oc-failed-bit]').count() == 0
+    sec.locator('[data-cr-oc-regions-repair]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
+    dlg.locator('[data-cr-oc-next="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-password-input]').wait_for(timeout=8000)
+    moves = dlg.locator('[data-cr-nc-kv="oc-region-moves"]')
+    # the counts take the bit off; every node that counts one says it, the one without is left out
+    assert '4 (0 may stall)' in moves.locator('[data-cr-nc-k="before"]').inner_text()
+    assert moves.locator('[data-cr-nc-k="failedbits"] dd').inner_text().strip() == \
+        'node1: 1 now, 1 afterwards; node2: 1 now, 1 afterwards; node3: 1 now, 1 afterwards'
+    item = dlg.locator('[data-cr-oc-item="failed_bit_stays"]')
+    assert item.get_attribute('data-cr-oc-sev') == 'warning'
+    assert item.locator('[data-cr-oc-item-head]').inner_text() == 'A failed bit stays after this change'
+    assert dlg.locator('[data-cr-oc-plan-step="regions-failed"]').inner_text() == \
+        f'Remove the region {failed}, which failed, one node at a time, before anything is added'
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    dlg.locator('[data-cr-oc-start="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/regions'][-1]['digest'] == DIGEST
+    # the job shows the steps the server names, the new one and a step that ends with a warning
+    step = dlg.locator('[data-cr-oc-log-step="regions-failed"]')
+    assert step.get_attribute('data-cr-oc-log-state') == 'ok' and f'region {failed[:8]} removed' in step.inner_text()
+    verify = dlg.locator('[data-cr-oc-log-step="regions-verify"]')
+    assert verify.get_attribute('data-cr-oc-log-state') == 'warning'
+    assert verify.locator('.cr-badge').get_attribute('class').split() == ['cr-badge', 'cr-badge-warning', 'cr-badge-plain']
+    assert stays in verify.inner_text()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_heartbeat_write_that_is_in_time_again_reads_as_a_warning(open_app):
+    items = [{'code': 'heartbeat_write_hung', 'severity': 'warning', 'node': 'node2', 'region': 'A' * 32, 'wwid': wwid(1),
+              'message': f'region AAAAAAAA ({wwid(1)}): heartbeat writes were pending up to 31 s (52 % of the dead time of 60 s) '
+                         f'only on node2: look at its paths. It writes in time again (1.2 s now).'}]
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
+    page = _open_storage(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    assert dom.locator('[data-cr-oc-heartbeat]').get_attribute('data-cr-oc-heartbeat') == 'warning'
+    it = dom.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_write_hung"]')
+    assert it.get_attribute('data-cr-oc-sev') == 'warning'
+    assert it.locator('.cr-badge').get_attribute('class').split() == ['cr-badge', 'cr-badge-warning']
+    assert 'It writes in time again' in it.inner_text()
     assert not app.errors, app.errors

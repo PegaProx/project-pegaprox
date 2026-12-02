@@ -88,6 +88,11 @@
             region_files_rewritten: 'ocfs2CodeRegionFilesRewritten',
             // one region more or one fewer, so that only one of two arrays carries half
             regions_odd_for_two_arrays: 'ocfs2CodeRegionsOddForTwo',
+            // the failed bit a removed region leaves, and a heartbeat LUN taken back without mkfs
+            heartbeat_failed_bit_stale: 'ocfs2CodeFailedBitStale',
+            failed_bit_cleared: 'ocfs2CodeFailedBitCleared',
+            failed_bit_stays: 'ocfs2CodeFailedBitStays',
+            heartbeat_lun_former_region: 'ocfs2CodeHbFormerRegion',
             dead_time_fast_refused: 'ocfs2CodeDeadFastRefused',
             dead_time_fast_possible: 'ocfs2CodeDeadFastPossible',
             dead_time_fast_unbacked: 'ocfs2CodeDeadFastUnbacked',
@@ -488,12 +493,16 @@
 
         // the LUNs a write formats, in the order their WWIDs are typed: the datastore LUN and the
         // heartbeat LUNs of a new domain, the LUN of a new datastore or heartbeat LUN. null for
-        // an op that formats none
+        // an op that formats none. A heartbeat LUN taken back is not formatted, but its plan
+        // asks for its last characters all the same
         function crOcFormats(op, f) {
             if (op === 'domain-create') return [f.wwid, ...f.hb.map(h => h.wwid)];
             if (op === 'datastore-create' || op === 'heartbeat-add') return [f.wwid];
             return null;
         }
+
+        // the facts of an Add heartbeat LUN plan that takes back a heartbeat LUN the domain had before
+        const crOcTakenBack = (facts) => !!facts && typeof facts === 'object' && typeof facts.former_region === 'string' && facts.former_region !== '';
 
         // what the plan asks to be typed: the server's list and nothing else; null when the
         // answer carries none, which no dialog takes for "nothing to type"
@@ -998,8 +1007,9 @@
                         { k: 'clean', label: t('ocfs2FactLastCheck'), value: yes(off.clean) },
                         { k: 'nodes', label: t('nodes'), value: words(f.nodes), wide: true }];
             } else if (op === 'heartbeat-add') {
+                // a former heartbeat LUN keeps its label: nothing is formatted
                 rows = [{ k: 'size', label: t('size'), value: bytes(f.size_bytes) },
-                        { k: 'label', label: t('ocfs2FactHbLabel'), value: words(f.label), mono: true }];
+                        { k: 'label', label: t(crOcTakenBack(f) ? 'ocfs2FactHbTakenBack' : 'ocfs2FactHbLabel'), value: words(f.label), mono: true }];
             } else if (op === 'dead-time') {
                 // the dead time the domain has, and the one the change gives it
                 const dt = crOcDeadTime(f.dead_time);
@@ -1047,12 +1057,21 @@
                 ? `${n} (${crFill(t('ocfs2RegionsTolerance'), { n: Number.isInteger(tol) ? tol : crOcTolerance(n) })})` : null);
             const per = r.per_array_after && typeof r.per_array_after === 'object' ? Object.keys(r.per_array_after).sort(crCompare)
                 .map(k => `${arrayName(k)} ${r.per_array_after[k]}`).join(', ') : '';
+            // the failed bits each running node counts now and after the change; the counts above
+            // take them off already. A node without any is left out
+            const fb = r.failed_bits && typeof r.failed_bits === 'object' && !Array.isArray(r.failed_bits) ? r.failed_bits : {};
+            const nums = (v) => (Array.isArray(v) ? v.filter(Number.isInteger) : []);
+            const said = (v) => (nums(v).length ? nums(v).join(', ') : t('none'));
+            const bits = Object.keys(fb).sort(crCompare).filter(n => fb[n] && typeof fb[n] === 'object' && (nums(fb[n].before).length || nums(fb[n].after).length))
+                .map(n => (nums(fb[n].after).length ? crFill(t('ocfs2FailedBitsOf'), { node: n, before: said(fb[n].before), after: said(fb[n].after) })
+                    : crFill(t('ocfs2FailedBitsCleared'), { node: n, before: said(fb[n].before) }))).join('; ');
             const rows = [
                 // a new domain has no regions before it: nothing to say there
                 { k: 'before', label: t('ocfs2RegionsBefore'), value: before.length > 0 || r.count_before > 0 ? count(r.count_before, r.tolerance_before) : null },
                 { k: 'after', label: t('ocfs2RegionsAfter'), value: count(r.count_after, r.tolerance_after) },
                 { k: 'arrays', label: t('ocfs2Placement'), value: per || null, wide: true,
                   note: crOcVerdict(t, r.verdict_after, crOcHalves(r).map(arrayName)) },
+                { k: 'failedbits', label: t('ocfs2FailedBits'), value: bits || null, wide: true },
             ].filter(x => x.value != null && x.value !== '');
             // nothing is marked added on a new domain: every region is new there
             const list = [...after.map(x => ({ x, change: before.length && !before.some(b => id(b) === id(x)) ? 'add' : '' })),
@@ -1283,8 +1302,10 @@
             };
 
             if (jobId) return <CrOcJob clusterId={clusterId} jobId={jobId} onEnd={onEnd} />;
-            // a LUN that gets formatted, a node or a datastore by its whole name, else the text itself
+            // a LUN that gets formatted, a node or a datastore by its whole name, else the text itself.
+            // A heartbeat LUN taken back is typed the same way, but nothing formats it
             const label = (i) => {
+                if (c.lun && i < c.of.length && op === 'heartbeat-add' && crOcTakenBack(p.facts)) return crFill(t('ocfs2TypeLast8Back'), { wwid: c.of[i] || '' });
                 if (c.lun && i < c.of.length) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });
                 if (c.lun) return crFill(t('ocfs2DeadFastTyped'), { text: c.asked[i] });
                 const w = CR_OC_TYPE_WORD[op];

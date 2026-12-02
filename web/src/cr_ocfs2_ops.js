@@ -61,9 +61,13 @@
         // the hints the drive fix answers, and what it sets
         const CR_OCS_FIXES = { datastore_disks_without_discard: 'discard', disk_error_policy: 'error_policy' };
         // the items that offer Repair regions; taking the nodes' set into the database only fits
-        // a node that runs another set than the database holds
+        // a node that runs another set than the database holds. A failed bit a removed region
+        // left offers Add heartbeat LUN on its own line too: a new region may take its number
         const CR_OCS_REPAIR = ['heartbeat_region_set_differs', 'heartbeat_conf_stale', 'region_conf_stale', 'heartbeat_lun_missing',
-                               'heartbeat_region_missing', 'heartbeat_region_failed'];
+                               'heartbeat_region_missing', 'heartbeat_region_failed', 'heartbeat_failed_bit_stale'];
+        // what GET /luns refuses of a former heartbeat LUN of the domain only because it still
+        // carries that region; the plan lets these pass (ocfs2_regions.FORMER_ACCEPTS)
+        const CR_OCS_FORMER_ACCEPTS = ['lun_has_ocfs2', 'deep_head_not_zero', 'deep_tail_not_zero', 'deep_samples_not_zero', 'deep_signature'];
 
         // what each write of this file hands CrOcFlow as its form: the fields of the plan's query and
         // of the route's body, under their own names (digest, password and typed come from the flow).
@@ -179,6 +183,21 @@
             return { repair: items.some(i => CR_OCS_REPAIR.includes(i.code)), differs: items.some(i => i.code === 'heartbeat_region_set_differs') };
         }
 
+        // the nodes that still count a removed region as failed: the failed bits, and how many
+        // more regions the node may lose (null where the item does not say). Info while a
+        // region change runs
+        function crOcsStaleBits(d) {
+            const out = [];
+            crOcList(d && d.items).forEach(i => {
+                const n = crOcsStr(i.node);
+                if (i.code !== 'heartbeat_failed_bit_stale' || !CR_OC_NODE_RE.test(n) || out.some(x => x.node === n)) return;
+                out.push({ node: n, bits: (Array.isArray(i.numbers) ? i.numbers : []).filter(Number.isInteger),
+                           margin: Number.isInteger(i.tolerance) ? Math.max(0, i.tolerance) : null,
+                           severity: CR_OC_SEV[i.severity] && i.severity !== 'refusal' ? i.severity : 'warning' });
+            });
+            return out.sort((a, b) => crCompare(a.node, b.node));
+        }
+
         // the arrays whose outage an acknowledgement accepts: the ones the look found at half or
         // more (both of an even split), else the primary one picked
         const crOcsAckArrays = (r, primary) => (r && r.halves.length ? r.halves : [primary || (r && r.primary) || ''].filter(Boolean));
@@ -187,6 +206,21 @@
             if (x.role === 'datastore') return crFill(t('ocfs2RegionRoleDatastore'), { storeid: crOcsStr(x.storeid) || '?' });
             if (crOcsStr(x.former_storeid)) return crFill(t('ocfs2RegionRoleKept'), { storeid: x.former_storeid });
             return t('ocfs2RegionRoleHeartbeat');
+        }
+
+        // a heartbeat LUN this domain had before (Repair regions dropped it): Add heartbeat LUN
+        // takes it back as it is, without formatting. One of another domain is none
+        function crOcsFormer(lun, domain) {
+            const f = crOcsObj(lun && lun.former_region);
+            if (!f || !crOcsStr(f.uuid) || !crOcsStr(domain) || f.domain !== domain) return null;
+            return { uuid: f.uuid, label: crOcsStr(f.label) || f.uuid };
+        }
+
+        // the refusals of a former heartbeat LUN that still count; what only says it carries the
+        // region goes. A signature other than OCFS2 alone stays
+        function crOcsFormerRefusals(list) {
+            return crOcList(list).filter(i => !(CR_OCS_FORMER_ACCEPTS.includes(i.code)
+                && (i.code !== 'deep_signature' || (Array.isArray(i.types) && i.types.length === 1 && i.types[0] === 'ocfs2'))));
         }
 
         // the nodes of a domain with what the status knows of each: the o2cb number, online in
@@ -648,7 +682,8 @@
             );
         }
 
-        // a small LUN every node sees, formatted as a heartbeat LUN of the domain
+        // a small LUN every node sees, formatted as a heartbeat LUN of the domain, or one the domain
+        // had before, taken back as it is. The request is the same either way: the server knows it
         function CrOcHbAddDialog({ clusterId, d, onClose, onChanged }) {
             const { t } = useTranslation();
             const nodes = Object.keys(d.nodes || {}).sort(crCompare);
@@ -659,8 +694,10 @@
             const [ack, setAck] = useState(false);
             useEffect(() => { if (nodes.length) read(); }, []);
             const taken = r ? r.list.map(x => x.wwid) : [];
-            const shown = luns.rows.filter(l => !taken.includes(l.wwid));
-            const lun = shown.find(l => l.wwid === wwid && l.eligible === true) || null;
+            const shown = luns.rows.filter(l => !taken.includes(l.wwid))
+                .map(l => (crOcsFormer(l, d.domain) ? { ...l, refusals: crOcsFormerRefusals(l.refusals) } : l));
+            const pickable = (l) => l.eligible === true || !!crOcsFormer(l, d.domain);
+            const lun = shown.find(l => l.wwid === wwid && pickable(l)) || null;
             const detected = lun && crOcsObj(lun.array) ? crOcsStr(lun.array.label) : '';
             const detectedBy = t(lun && crOcsObj(lun.array) && lun.array.source === 'admin' ? 'ocfs2ArraySourceAdmin' : 'ocfs2ArraySourceProbe');
             const pick = (l) => {
@@ -680,8 +717,12 @@
                         <CrOcLunTable id="hb-add" luns={shown} nodes={nodes}
                             render={l => (
                                 <input type="radio" name="cr-oc-hb-add" aria-label={l.wwid} data-cr-oc-pick={l.wwid} checked={wwid === l.wwid}
-                                    disabled={l.eligible !== true} onChange={() => pick(l)} />
-                            )} />
+                                    disabled={!pickable(l)} onChange={() => pick(l)} />
+                            )}
+                            extra={l => {
+                                const f = crOcsFormer(l, d.domain);
+                                return f ? <p className="cr-nc-hint" data-cr-oc-former={l.wwid}>{crFill(t('ocfs2HbTakeBack'), { label: f.label })}</p> : null;
+                            }} />
                     )}
                     {luns.state === 'ok' && (
                         <div className="cr-oc-row">
@@ -822,6 +863,7 @@
             }
             const heartbeats = r.list.filter(x => x.role === 'heartbeat');
             const nodes = Object.keys(d.nodes || {}).sort(crCompare);
+            const stale = crOcsStaleBits(d);
             // the regions per array; the verdict under them names both arrays of an even split
             const placement = Object.keys(r.perArray).filter(a => Number.isFinite(r.perArray[a])).sort(crCompare)
                 .map(a => `${a} ${r.perArray[a]}`).join(', ');
@@ -874,6 +916,22 @@
                     <p className="cr-muted">{t(r.arrays.length === 2 ? 'ocfs2RegionsIntroTwo' : 'ocfs2RegionsIntro')}</p>
                     {r.count === 1 && <CrNcState id={`oc-regions-single-${d.domain}`} kind="warning">{t('ocfs2RegionsSingle')}</CrNcState>}
                     {gate && gate.regions === false && <CrNcState id={`oc-regions-off-${d.domain}`} kind="info">{t('ocfs2SwitchRegionsOff')}</CrNcState>}
+                    {/* while a region change runs the line is info and offers nothing: that change may clear the bit */}
+                    {stale.map(s => (
+                        <CrNcState key={s.node} id={`oc-failed-bit-${d.domain}-${s.node}`} kind={CR_OC_SEV[s.severity][0]} data-cr-oc-failed-bit={s.node}>
+                            <p>
+                                {[crFill(t('ocfs2FailedBitStale'), { node: s.node, bits: s.bits.join(', ') || '?' }),
+                                  s.margin !== null ? crFill(t('ocfs2FailedBitMargin'), { node: s.node, n: s.margin }) : '',
+                                  t('ocfs2FailedBitWay')].filter(Boolean).join(' ')}
+                            </p>
+                            {mine && can.regions && s.severity !== 'info' && (
+                                <div className="cr-oc-row">
+                                    <CrButton icon={<Icons.Plus />} onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max}
+                                        data-cr-oc-failed-bit-add={s.node}>{t('ocfs2HbAdd')}</CrButton>
+                                </div>
+                            )}
+                        </CrNcState>
+                    ))}
                     {r.list.length > 0 && (
                         <div className="cr-table-scroll">
                             <table className="corp-datagrid cr-table cr-nn-table" aria-label={t('ocfs2RegionsTitle')} data-cr-oc-region-table={d.domain}>
