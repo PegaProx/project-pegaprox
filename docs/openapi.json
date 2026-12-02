@@ -54892,7 +54892,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "{luns [{wwid, ..., refusals, eligible, former_region}], nodes, unread_clusters, unread_other_clusters}; former_region {uuid, label, domain} names a heartbeat LUN that domain had before, which Add heartbeat LUN takes back without mkfs although it is not eligible, else null"
           },
           "400": {
             "description": "Bad request: a node in nodes= the cluster does not list, or not a Proxmox VE cluster"
@@ -55435,7 +55435,7 @@
                 "1"
               ]
             },
-            "description": "every op that may move regions: 1 accepts that one array carries half or more of them (default 0)"
+            "description": "every op that may move regions: 1 accepts that one array carries half or more of them, or each of two half (default 0)"
           },
           {
             "name": "single_region_ack",
@@ -56099,7 +56099,7 @@
                   },
                   "placement_ack": {
                     "type": "boolean",
-                    "description": "accept that one array carries half or more of the heartbeat regions"
+                    "description": "accept that one array carries half or more of the heartbeat regions, or each of two carries half"
                   },
                   "plan_nodes": {
                     "type": "integer",
@@ -56257,7 +56257,7 @@
                   },
                   "placement_ack": {
                     "type": "boolean",
-                    "description": "accept that one array carries half or more of the heartbeat regions"
+                    "description": "accept that one array carries half or more of the heartbeat regions, or each of two carries half"
                   },
                   "plan_nodes": {
                     "type": "integer",
@@ -56902,7 +56902,7 @@
             "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
           }
         },
-        "summary": "Format a LUN every node sees as a heartbeat LUN of the domain and make it a region on every node",
+        "summary": "Format a LUN every node sees as a heartbeat LUN of the domain and make it a region on every node; one that carried a region of this domain before becomes one again without mkfs",
         "parameters": [
           {
             "name": "cluster_id",
@@ -56928,7 +56928,8 @@
                 "properties": {
                   "wwid": {
                     "type": "string",
-                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$"
+                    "pattern": "^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$",
+                    "description": "an empty LUN, formatted as <cluster>-hbN; or one that carried a region of this domain before (an OCFS2 of the domain labelled <cluster>-hbN that no node runs), which becomes a region again without mkfs"
                   },
                   "array": {
                     "type": "string"
@@ -57186,7 +57187,8 @@
         ],
         "x-pegaprox-roles": [
           "admin"
-        ]
+        ],
+        "description": "Rebalance or repair the heartbeat regions of the domain, take the nodes' state into the database, or rewrite stopped nodes. A region whose LUN is gone or that failed leaves first, then the additions: a new region takes the lowest free o2hb number, so it clears the failed bit a removed failed region leaves on a node. The plan names that bit (failed_bit_cleared, failed_bit_stays) and counts it in tolerance_before and tolerance_after."
       }
     },
     "/api/clusters/{cluster_id}/ocfs2/luns/{wwid}": {

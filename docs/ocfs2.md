@@ -261,7 +261,10 @@ on that node ([Read-only after an error](#read-only-after-an-error)).
 At boot, in this order:
 
 1. `pegaprox-ocfs2-san.service` logs in to the iSCSI targets of domain.conf and waits up
-   to 120 s for every region LUN that cluster.conf names. It refuses a region LUN of
+   to 120 s for every region LUN that cluster.conf names. While one is missing it rescans
+   the sessions to the domain's targets (`iscsiadm -m session -r <sid> --rescan`), 10 s
+   into the wait and then every 30 s while 30 s are left: a LUN the array maps after the
+   node logged in shows up only after a rescan. It refuses a region LUN of
    another cluster, a region on a device that is no path of its LUN (a copy of the LUN),
    and a second host heartbeating with this node's number. A failure stops the node from
    joining instead of letting it join short of a region.
@@ -275,10 +278,15 @@ At boot, in this order:
    HA maintenance with a marker, so HA does not start a guest there that cannot run (a
    domain option, on by default). When everything is mounted and passes an O_DIRECT
    probe, it lifts only the maintenance it set.
-5. `pegaprox-ocfs2-retry.timer` fires 3 minutes after boot and then every 2 minutes,
-   every 10 minutes once the node is up for half an hour. It starts what did not come up
-   (a SAN that came later than the node, a region LUN that was away) and runs the gate
-   again, which then lifts its HA maintenance.
+5. `pegaprox-ocfs2-retry.timer` fires 3 minutes after boot and then 2 minutes after the
+   end of each run, every 10 minutes once the node is up for half an hour. A run that
+   waits for a missing region LUN takes the SAN unit's 120 s itself, so the runs start
+   about every 4 minutes then (measured 4:04). It starts what did not come up (a SAN that
+   came later than the node, a region LUN that was away), rescans the sessions first for
+   a datastore whose LUN has no map, and runs the gate again, which then lifts its HA
+   maintenance. Fibre Channel is not rescanned: after mapping a LUN back to an FC node
+   that booted without it, run `echo '- - -' > /sys/class/scsi_host/hostN/scan` for its
+   HBAs (not `issue_lip`, which resets the link under the other LUNs).
 
 `o2cb.service` refuses a manual stop, and `ocfs2.service` is masked, because its stop runs
 `umount -a` and `fuser -km`. Where a job has to stop o2cb itself (a kernel check, taking the
@@ -287,7 +295,13 @@ does so only with nothing OCFS2 mounted, through a second drop-in in `/run` that
 refusal for that one stop and goes again right after it. The drop-in in `/etc` stays where
 it is, so a node that reboots before o2cb starts again still has the SAN order and the
 region check. At shutdown systemd stops the guests first, then the mounts, then o2cb, then
-the SAN.
+the SAN. All of them are ordered after lvm2's `blk-availability.service`, so they stop
+before it: its stop runs `blkdeactivate -u`, which unmounts every mount it finds on a
+device-mapper map (only `/`, `/usr`, `/var` and the like are spared, no option skips
+OCFS2) without waiting for the guests, and then takes the maps down. In the lab, before
+that ordering, it unmounted a datastore while its guests still ran and raced o2cb's stop,
+which then failed ("Heartbeat region in use") and left the heartbeat running until the
+reset. A datastore that stays busy at its stop is still mounted when `blkdeactivate` comes.
 
 Measured on a lab node with the shipped units, in seconds after boot: multipathd 32,
 open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate 72.6, the HA
@@ -420,9 +434,13 @@ removed. It holds for the arrays it names, one array or both of an even split, a
 status then lists `placement_half_on_one_array` as info. Naming one of two arrays at half
 each as the primary array does not acknowledge the outage of the other one.
 
-In the lab one region LUN of four vanished: the region was marked failed after the dead
-time, no node fenced, and writers on the other datastores saw no error (at most 8 ms). When
-the LUN came back, the region recovered by itself within 15 to 40 s.
+In the lab one region LUN of four vanished: the region was marked failed, no node fenced,
+and writers on the other datastores saw no error (at most 8 ms). When the LUN came back,
+the region recovered by itself within 8 to 40 s. A region that every node loses at once is
+marked failed after about one and a half dead times, not after one: at half the dead time
+the nodes find that all of them hang on it and the kernel starts the timeout once more, and
+only the I/O errors that follow stop that. Measured 92 to 95 s with a dead time of 60 s. A
+region that only some nodes lose fails on them after the dead time.
 
 ### One or two LUNs
 
@@ -439,7 +457,9 @@ removing one moves its region elsewhere first, and the plan shows the regions be
 after with what each array carries. On their own:
 
 - **Add a heartbeat LUN** (`POST .../heartbeat-luns`, the Admin role, the last 8
-  characters of its WWID typed),
+  characters of its WWID typed): an empty LUN is formatted; a heartbeat LUN this domain
+  had before, which Repair regions dropped, carries its region still and becomes one again
+  without mkfs, once no node runs it or names it in cluster.conf,
 - **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`),
 - **Rebalance or Repair regions** (`POST .../regions`): picks the regions again, removes
   a dead one, takes the regions the nodes run into the database (`adopt`), and rewrites
@@ -449,11 +469,30 @@ after with what each array carries. On their own:
   region LUN is gone for good at 3 regions.
 
 A change runs in this order: regions whose LUN is gone on a running node leave first, one
-node at a time; then the additions on every node; then the other removals, one region and
-one node at a time. Neither `o2cb remove-heartbeat` nor `o2cb.init online` tells by its
-exit code what happened, so PegaProx compares what runs before and after on every node.
-The database holds the change as pending until it ended
+node at a time, then failed regions while o2cb lets them go; then the additions on every
+node; then the other removals, one region and one node at a time. Neither
+`o2cb remove-heartbeat` nor `o2cb.init online` tells by its exit code what happened, so
+PegaProx compares what runs before and after on every node. The database holds the change
+as pending until it ended
 ([A change of the domain did not finish](#a-change-of-the-domain-did-not-finish)).
+
+**A removed failed region still counts.** The kernel numbers the regions of a node and
+fences once twice its failed region numbers reach its quorum regions. It clears the failed
+mark of a number when a region under that number writes again, but not when the region is
+removed (`fs/ocfs2/cluster/heartbeat.c`, in every kernel up to at least 7.0).
+So a node that removed a failed region counts one failed region more than it runs: with 3
+regions left it fences on the next region failure, not the second. The status calls that
+`heartbeat_failed_bit_stale` and takes it off every tolerance it shows; the plans do the
+same before and after the change. A new region gets the lowest number no region of that
+node runs under and clears its mark once it writes. That is why failed regions leave
+before the additions: the replacement takes their number, and the plan says so
+(`failed_bit_cleared`). Where nothing is added, the plan warns (`failed_bit_stays`) and
+names the ways out: **Add heartbeat LUN** with a free LUN, or with the LUN that was removed
+once it is back (it carries its old region, which comes back without mkfs), or
+**Rebalance regions** with a region target one higher where a datastore LUN is free. A
+restart of o2cb keeps the marks, as the module stays loaded; it numbers the regions from 0
+again, which clears only a mark below the region count. A reboot of the node clears them
+all.
 
 While o2cb runs, region changes need the switch `ocfs2_online_regions` on top of
 `ocfs2_enabled`; without it the regions stay as they are until o2cb is stopped on every
@@ -1377,6 +1416,7 @@ critical links to its runbook.
 | `hbwatch_not_running` | warning | The heartbeat watch of a node does not run: a stall between two looks goes unseen. | Restart `pegaprox-ocfs2-hbwatch.service`, or update node scripts. |
 | `heartbeat_conf_stale` | critical or info | cluster.conf of a node names other regions than the database; info while a region change runs. | [A node does not mount](#a-node-does-not-mount) |
 | `heartbeat_conf_wide` | warning | domain.conf of a node still takes the region sets of a change that did not finish there. | Repair regions. |
+| `heartbeat_failed_bit_stale` | critical or info | A node still counts a removed region as failed: o2hb keeps the failed bit of a region that is removed after it failed, so the node fences one region failure earlier than its regions allow. Info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_fence_risk` | critical | Slow regions alone could make a node fence itself. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `heartbeat_lun_degraded` | critical or warning | A region LUN runs on one path; critical when the node may not lose a region. | [One path lost](#one-path-lost) |
 | `heartbeat_lun_kept` | info | A former datastore LUN stays a heartbeat LUN; its files are still on it. | Release it when it is no longer needed. |
@@ -1387,7 +1427,7 @@ critical links to its runbook.
 | `heartbeat_node_missing` | warning | A node does not see another node heartbeat. | [A node crashed](#a-node-crashed), [Network split](#network-split) |
 | `heartbeat_peak_24h` | info | Heartbeat writes were slow within the last day. | Look at that LUN and its array. |
 | `heartbeat_quorum_lost` | critical or info | A node has lost regions and may fence soon; info while a region change runs. | [All paths of one node lost](#all-paths-of-one-node-lost) |
-| `heartbeat_region_failed` | critical | A node reports a failed region. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_region_failed` | critical | A node reports a region it runs as failed, named by the start of its UUID and its LUN. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_region_missing` | warning or info | A node heartbeats on fewer regions than configured; info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_region_on_path` | critical | A region runs on a single path instead of its multipath map. | [A node does not mount](#a-node-does-not-mount) |
 | `heartbeat_region_set_differs` | critical or info | A node runs other regions than the database; info while a region change runs. | [A node does not mount](#a-node-does-not-mount) |
@@ -1395,7 +1435,7 @@ critical links to its runbook.
 | `heartbeat_regions_few` | warning or info | The domain has few regions for the LUNs it could use. | [How many regions](#how-many-regions). |
 | `heartbeat_regions_not_as_planned` | info | Rebalance regions would pick other LUNs. | Run Rebalance regions when convenient. |
 | `heartbeat_slot_collision` | critical or info | Another host writes the heartbeat slot of a node: two hosts with one o2cb number, or another cluster on the LUN. Critical for a day, then a note. | [A node does not mount](#a-node-does-not-mount) |
-| `heartbeat_write_hung` | critical | Heartbeat writes of a region stay pending for half the dead time or more. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_write_hung` | critical or warning | Heartbeat writes of a region stay pending for half the dead time or more; a warning when the region writes in time again by the look. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
 | `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
 | `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
@@ -1416,7 +1456,7 @@ critical links to its runbook.
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region after the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
@@ -1526,7 +1566,7 @@ one is a refusal unless the meaning says otherwise.
 | `deep_tail_not_zero` | The last 16 MiB of the LUN hold data. | Clear the LUN on the array if it is really free. |
 | `deep_unreadable` | The deep check got no answer from a node. | Check the node, then again. |
 | `lun_has_holders` | Something on a node holds the map. | Find the holder. |
-| `lun_has_ocfs2` | The LUN holds an OCFS2 already. | Import it if it belongs to this domain; otherwise clear it on the array. |
+| `lun_has_ocfs2` | The LUN holds an OCFS2 already. | Import it if it belongs to this domain; otherwise clear it on the array. A heartbeat LUN this domain had before (its cluster name, labelled `<cluster>-hbN`, run by no node) is no refusal for Add heartbeat LUN: it becomes a region again as it is. |
 | `lun_has_partition_table` | The LUN has a partition table. | Whole LUNs only: clear it on the array. |
 | `lun_has_signature` | The LUN carries a signature (filesystem, RAID). | Clear it on the array if it is really free. |
 | `lun_identity_differs` | The paths or the nodes report different vendors, models or serials. | A copy or a wrong mapping: fix it on the array. |
@@ -1569,7 +1609,7 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `the short host name of this node is not one Proxmox VE takes` | SAN unit | `hostname -s` is no valid node name. Fix the host name. |
 | `cluster.conf names no region of <cluster> that a LUN of domain.conf carries` | SAN unit | During a region change the node holds the old cluster.conf and the new domain.conf. Run Repair regions; it rewrites a node that was down. |
 | `this node is not in cluster.conf of <cluster>` | SAN unit | The node is no member. Add it through the panel ([Add or remove a node](#add-or-remove-a-node)). |
-| `region LUNs still missing after <seconds>s: <wwids>` | SAN unit | A region LUN did not show up within 120 s. The gate sets HA maintenance; the retry timer mounts once the LUN is back. [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
+| `region LUNs still missing after <seconds>s: <wwids>` | SAN unit | A region LUN did not show up within 120 s, a rescan of the sessions to the domain's targets included (`rescanned <n> iSCSI session(s) ...` before it). The gate sets HA maintenance; the retry timer mounts once the LUN is back. [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
 | `the OCFS2 superblocks of this node could not be read (exit <rc>)` | SAN unit | `mounted.ocfs2` failed. Check ocfs2-tools and the paths. |
 | `region LUN <wwid> went away` | SAN unit | The map vanished while the unit read it. Look at the paths. |
 | `region LUN <wwid> is no global heartbeat region of <cluster>` | SAN unit | Another filesystem sits on a region LUN. Never format it by hand; open a support bundle. |
@@ -1653,17 +1693,30 @@ datastore mounted, HA maintenance lifted.
 
 ### A region LUN or an array is gone
 
-**Shows as:** `heartbeat_region_failed`, `kmsg_hb_io_error`, `kmsg_hb_write_hung`,
-`kmsg_hb_write_timeout`, `kmsg_hb_all_hung`, `heartbeat_write_hung`,
-`kmsg_lun_lost_permanently` (critical); `datastore_hanging` or `datastore_read_only` for
-datastores on it.
+**Shows as:** `heartbeat_region_failed` (it names the region by the start of its UUID and
+its LUN), `kmsg_hb_io_error`, `kmsg_hb_write_hung`, `kmsg_hb_write_timeout`,
+`kmsg_hb_all_hung`, `heartbeat_write_hung`, `kmsg_lun_lost_permanently`,
+`heartbeat_lun_paths_failed` while the map is still there, `heartbeat_lun_missing` on a node
+that booted without it (critical); `datastore_hanging` or `datastore_read_only` for
+datastores on it. After the region was removed: `heartbeat_failed_bit_stale` (critical).
 
 **Happens by itself:** while the lost LUNs carry fewer than half of the regions, no node
 fences. The kernel logs heartbeat I/O errors every 2 s and marks the region failed after
-the dead time. In the lab, with one region LUN of four gone, writers on the other
-datastores saw no error (at most 8 ms), and the region recovered by itself 15 to 40 s
-after the LUN came back. Datastores on a lost LUN hang, then turn read-only; their guests
-get I/O errors, or pause with pause on error.
+the dead time, after about one and a half dead times when every node lost it (92 to 95 s
+with a dead time of 60 s in the lab). In the lab, with one region LUN of four gone, writers
+on the other datastores saw no error (at most 8 ms), and the region recovered by itself 8 to
+40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
+while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
+retry timer rescan while a LUN of the domain is missing. Datastores on a lost LUN hang, then
+turn read-only; their guests get I/O errors, or pause with pause on error.
+
+While a region is failed, the kernel cannot read the heartbeat of the other nodes on it, so
+it keeps every node that was alive there as alive: in the lab a node that shut down still
+counted as heartbeating for more than 3 minutes, until the region was back and its slot ran
+out. From the kernel code, not measured: a node that crashes in that time is not evicted,
+and its locks are not recovered, until the region is back or removed (removing a region
+drops what it saw of every node); the survivors' I/O that needs one of its locks waits that
+long. So remove a region whose LUN does not come back soon with Repair regions.
 
 **Do:** bring the LUN or the array back. Move the guests of the affected datastores with
 **Recover guests** if a node is cut off from some LUNs only. A LUN that is gone for good
@@ -1671,9 +1724,28 @@ leaves as a region with Repair regions while at least 3 regions remain without i
 more before); at 3 with anything mounted it cannot (`region_dead_pinned`): the LUN must come
 back, or Repair regions runs with **Take the domain down for it**, after every guest on
 the domain's datastores is shut down
-([The domain down for a job](#the-domain-down-for-a-job)). **Do not:**
-reboot a node while a region LUN is missing: it cannot rejoin until the LUN is back or the
-region is removed. **Check:** `failed_regions` empty, then
+([The domain down for a job](#the-domain-down-for-a-job)). Repair regions takes a free LUN
+in the same job where one can carry a region; it adds it after the failed region left, so
+the new region takes the number of the failed one
+([Changing the regions](#changing-the-regions)). At 3 regions with a mount o2cb lets the
+failed one go only after the addition, and its mark stays.
+
+Without a free LUN the nodes that removed the failed region still count it
+(`heartbeat_failed_bit_stale`, and the plan's `failed_bit_stays`): one more region failure
+fences them. Clear it as soon as you can: **Add heartbeat LUN** with a new small LUN, or with
+the removed LUN once it is mapped again. Repair regions forgets that LUN, but it still
+carries its region, and the heartbeat LUN add takes it back as it is, without mkfs and
+without a wipe; an OCFS2 of another cluster, or a datastore, is still refused
+(`lun_has_ocfs2`). A node that booted while the LUN was unmapped needs a rescan first
+(`iscsiadm -m session --rescan`), or the add refuses with `lun_missing_on_node`. Where a
+datastore LUN carries no region, **Rebalance regions** with a region target one higher
+adds it. The plan says which node's mark the new region clears (`failed_bit_cleared`); a
+node that keeps one, because a lower number was free, needs one more. A reboot of the node
+clears it as well; node maintenance counts a node with that mark as degraded.
+
+**Do not:** reboot a node while a region LUN is missing: it cannot rejoin until the LUN is
+back or the region is removed. **Check:** `failed_regions` empty on every node (`cat
+/sys/kernel/debug/o2hb/failed_regions`), then
 [Read-only after an error](#read-only-after-an-error) for datastores that went read-only.
 
 ### The whole SAN is gone
@@ -1682,9 +1754,9 @@ region is removed. **Check:** `failed_regions` empty, then
 
 **Happens by itself:** when every region is gone, every node fences and reboots. Guests on
 other storages start again with the nodes; the gate keeps HA in maintenance on each node
-whose datastores are missing. When the SAN is back, the retry timer (every 2 minutes, every
-10 minutes once a node is up for half an hour) mounts and lifts the maintenance. This has
-not run in the lab.
+whose datastores are missing. When the SAN is back, the retry timer (about every 4 minutes
+while the SAN unit waits for its LUNs, every 10 minutes once a node is up for half an hour)
+rescans the sessions, mounts and lifts the maintenance. This has not run in the lab.
 
 **Do:** bring the SAN back, then watch the nodes mount. **Do not:** start OCFS2 guests by
 hand, or mount by hand. **Check:** every datastore mounted on every node, no HA maintenance
@@ -1703,7 +1775,9 @@ overwrites of written blocks saw one pause of 6.5 s at the eviction. In an earli
 with a dead time of 120 s, a database guest stood still for about 70 s until the eviction
 and then went on with no failed transaction. HA restarts the HA guests of the dead node;
 in the lab the guest was back after 3:28, on the same node, because the node rebooted
-itself before HA had to fence it.
+itself before HA had to fence it. While a heartbeat region is failed, the dead node is not
+evicted until that region is back or removed
+([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)).
 
 **Do:** nothing while it recovers. If the node stays dead, remove it as dead
 ([Add or remove a node](#add-or-remove-a-node)). **Do not:** start its guests elsewhere
@@ -2024,6 +2098,9 @@ yet.
 - Live migration and HA within a domain only.
 - With 3 regions or fewer and anything mounted, o2cb keeps every region (the kernel pins
   them).
+- A node keeps counting a failed region after it was removed, until a new region takes its
+  number or the node reboots ([Changing the regions](#changing-the-regions)).
+- The node units rescan iSCSI sessions for a LUN that is missing, not Fibre Channel hosts.
 - A kernel check needs a domain of 3 nodes or more, takes one node at a time and rates one
   exact kernel release for one cluster. It never tests a crash, the loss of every path or
   a fence.
