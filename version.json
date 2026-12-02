@@ -221,6 +221,7 @@
     "pegaprox/core/ocfs2_members.py",
     "pegaprox/core/ocfs2_offline.py",
     "pegaprox/core/ocfs2_probe.py",
+    "pegaprox/core/ocfs2_provision.py",
     "pegaprox/core/ocfs2_regions.py",
     "pegaprox/core/ocfs2_state.py",
     "pegaprox/core/ocfs2_steps.py",

@@ -54762,6 +54762,68 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/volumes": {
+      "get": {
+        "operationId": "ocfs2.ocfs2_datastore_volumes_get",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "{storeid, domain, provisioned_bytes, allocated_bytes, volume_count, provisioned_pct, provisioned_at, provisioned_stale, provisioned_why, limit, hidden, volumes [{vmid, volid, format, size_bytes, allocated_bytes}]}: the volumes the status look read last (every 15 min), the ones that take the most space first, at most limit (500); volume_count tells how many there are. A figure is null while it is not known: not read yet, its read more than 45 min old, or a volume listed without it. provisioned_stale: the last read failed and the figures are those of the one before. Without cluster.admin only the volumes of the guests the caller may see; hidden counts the others"
+          },
+          "400": {
+            "description": "Bad request: not a storage id"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found, or no OCFS2 domain of this cluster has a datastore under this id"
+          },
+          "500": {
+            "description": "The OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance: the OCFS2 status is kept on the active one"
+          }
+        },
+        "summary": "The volumes of one datastore as the status look last read them, the ones that take the most space first; from the cache only",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "storeid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "storage.view"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/ocfs2/discover": {
       "get": {
         "operationId": "ocfs2.ocfs2_discover_get",
@@ -58083,19 +58145,19 @@
         ],
         "responses": {
           "200": {
-            "description": "Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, subclusters}, affects (\"new disks only\" after a preallocation or subclusters change)}"
+            "description": "Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, subclusters, overcommit_warn}, affects (\"new disks only\" after a preallocation or subclusters change)}"
           },
           "202": {
             "description": "The daily trim changes through a job that writes the reclaim file on every node: {success, datastore, job_id, job}"
           },
           "400": {
-            "description": "Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim and subclusters of the values listed, at least one of them"
+            "description": "Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim, subclusters and overcommit_warn of the values listed, at least one of them"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions (cluster.admin and storage.config), the caller does not reach the whole cluster, or code switched_off for anything but fill_limit while OCFS2 changes are off"
+            "description": "Insufficient permissions (cluster.admin and storage.config), the caller does not reach the whole cluster, or code switched_off for anything but fill_limit and overcommit_warn while OCFS2 changes are off"
           },
           "404": {
             "description": "Cluster not found, or no OCFS2 datastore PegaProx manages under this id"
@@ -58113,7 +58175,7 @@
             "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
           }
         },
-        "summary": "The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks",
+        "summary": "The options of a datastore: fill limit and overcommit warning (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks",
         "parameters": [
           {
             "name": "cluster_id",
@@ -58170,6 +58232,15 @@
                   "subclusters": {
                     "type": "boolean",
                     "description": "PegaProx makes the new qcow2 disks it creates there itself, with 128 KiB clusters and subclusters (default false); a disk that cannot be made that way is allocated by Proxmox VE as before"
+                  },
+                  "overcommit_warn": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 100,
+                    "maximum": 1000,
+                    "description": "from this share of the datastore size (in %) the virtual sizes of its volumes make the status warn (overcommit_high); null, the default, never warns; taken while OCFS2 changes are off too"
                   }
                 }
               }

@@ -204,7 +204,10 @@ and the kernel pin guard. The sections on them say so again.
 
 A domain is one o2cb cluster. Its name is `pp` and 10 random lowercase letters or digits;
 you can give it a display name. Each node gets an o2cb number: its Corosync node id when
-that is free and at most 254, else the smallest free one. Every node holds the same
+that is free, at most 254 and never held by a node that left the domain, else the smallest
+number that is free and never left. A removed node's number is not handed out again, so a
+new host never takes over an old node's heartbeat slot; when only such numbers are left, an
+add is refused (`o2cb_numbers_retired`). Every node holds the same
 `/etc/ocfs2/cluster.conf`, byte for byte, and `/etc/pegaprox/ocfs2/domain.conf`, which
 names the region LUNs, the iSCSI targets to log in and the sha256 of cluster.conf and of
 the o2cb configuration the node has to run before it may mount.
@@ -460,12 +463,15 @@ rounded up to an even number of seconds: as long as the budget, with no margin p
   leaves room for an array that fails over its controllers more slowly than any timeout on
   the node says.
 - **Fast**: down to what the paths need, never below threshold 11 (20 s). It is offered
-  only where it gives a shorter time than standard, and allowed only where the regions sit
-  so that losing any one array leaves more than half of them (that array may then stall
-  as long as it likes without fencing anyone), or else where every node told the timeout
-  of every path; then you type the acknowledgement `dead time <seconds> s`. Without the
-  spread, fast leaves no margin: an array that holds I/O even a heartbeat longer than its
-  paths say fences every node.
+  only where it gives a shorter time than standard, and it always needs every node to have
+  told the timeout of every path and its polling interval: a path failover on one node
+  stalls every region on that node and has to end within the dead time, whatever the
+  arrays do. On top of that it is allowed where the regions sit so that losing any one
+  array leaves more than half of them (that array may then stall as long as it likes
+  without fencing anyone), or else with the acknowledgement you type, `dead time <seconds> s`.
+  A budget with an assumed value in it refuses fast (`budget_assumed`). Without the spread,
+  fast leaves no margin: an array that holds I/O even a heartbeat longer than its paths say
+  fences every node.
 - No domain goes above threshold 61 (120 s): a budget that needs more is refused
   (`threshold_budget_exceeded`). A budget that cannot be worked out refuses as well.
 
@@ -619,7 +625,10 @@ its result, and the pin a failed check kept.
    `/etc/kernel/proxmox-boot-uuids` exists. Before anything reboots, the pin files are read
    back, and on plain GRUB the default entry the pin sets. When they do not read as asked,
    or the answer never came, the pins go back as they were, and the node rejoins and leaves
-   maintenance. Where the pins do not go back, it stays in maintenance.
+   maintenance. Where the pins do not go back, it stays in maintenance. A pin someone set
+   on the node after PegaProx read them stops the check before anything is written: the
+   step pins only while the pin it read is still the node's, so that pin stays, and the
+   node rejoins and leaves maintenance.
 4. **Reboot.** PegaProx counts the guests on the node once more: one that moved there since
    the maintenance step stops the check before the reboot, and it is taken back like a pin
    that did not read back. Then PegaProx reboots the node the way a node update does, waits
@@ -1160,6 +1169,36 @@ the balancer. At 95 % it is critical. A domain PegaProx only discovered is locke
 The Proxmox VE GUI and CLI do not know the lock
 ([A datastore runs full](#a-datastore-runs-full)).
 
+### Provisioned space
+
+Thin disks take space as their guests write, so the disks on a datastore can be promised
+more space than it has. The datastore row shows how much: **provisioned** is the sum of the
+virtual sizes of every volume on it (disks attached or not, templates, container volumes,
+saved VM states), **allocated** what those volumes take, with the number of disks and the
+provisioned space as a share of the datastore size. Above 100 % the datastore is
+overcommitted, and the row marks it so. **Disks** lists the volumes that take the most
+space, 500 at most, with their VM, format, size and allocated space
+(`GET .../datastores/<storeid>/volumes`, `storage.view`; without `cluster.admin` only the
+volumes of the guests you may see).
+
+The figures come from the content list Proxmox VE gives of each storage on the datastore,
+read on one node of the domain in the status look, at most every 15 minutes: for that list
+Proxmox VE runs `qemu-img info` on every file. The look reads the same list for its disk
+checks, and the figures are added up from that read, so they cost no request of their own.
+When a read fails the row keeps the last figures and says when they were read; after
+45 minutes without a good read they are not known, shown empty and never as 0. They are not
+known either while a storage on the datastore is disabled (Proxmox VE lists no volume of a
+disabled storage), and the provisioned or allocated sum is not known where Proxmox VE lists
+a volume without its size or its used space.
+
+The datastore option **Warn when provisioned above** (`overcommit_warn`, 100 to 1000 %, off
+by default) turns a provisioned share above it into the warning `overcommit_high`. While it
+is set, figures that are not known make the domain unknown, except while PegaProx holds the
+datastore offline for a check or a slot change. Like the fill limit it is a value of
+PegaProx alone, taken with the switch off. Without it nothing warns: running past 100 % is
+what thin disks are for, and the fill level is what keeps PegaProx from filling a datastore
+([Fill level](#fill-level)).
+
 ### All paths down and guest recovery
 
 A node that loses every path to the SAN loses its regions too and fences itself
@@ -1206,6 +1245,7 @@ digest is the one you agreed to.
 | Operation | Needs | Password | Notes |
 |---|---|---|---|
 | `GET /api/clusters/{cluster_id}/ocfs2/status` | storage.view | no | From the cache only; WWIDs, paths and kernel lines for `cluster.admin` only |
+| `GET /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/volumes` | storage.view | no | From the cache only; without `cluster.admin` only the volumes of the guests you may see |
 | `GET /api/clusters/{cluster_id}/ocfs2/discover` | cluster.admin | no | Logs in to every node |
 | `GET /api/clusters/{cluster_id}/ocfs2/luns` | cluster.admin | no | Logs in to the nodes named |
 | `GET /api/clusters/{cluster_id}/ocfs2/luns/{wwid}/check` | cluster.admin | no | Reads 288 MiB of the LUN on each node |
@@ -1236,7 +1276,7 @@ digest is the one you agreed to.
 | `GET /api/ocfs2/kernels` | Admin role | no | No tenant and no cluster limit |
 | `POST /api/ocfs2/kernels` | Admin role | yes | No tenant and no cluster limit |
 | `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit; `?cluster=` removes the check entry of that cluster |
-| `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` alone |
+| `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone |
 | `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
 | `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate` on every guest |
 | `GET /api/clusters/{cluster_id}/ocfs2/fast-clone` | vm.clone | no | `vm.clone` on the VM; answers `fast_clone_off` while that switch is off |
@@ -1290,7 +1330,7 @@ critical links to its runbook.
 | `datastore_wrong_device` | critical | The mountpoint of a datastore holds another OCFS2 than the datastore. | [A node does not mount](#a-node-does-not-mount) |
 | `dead_node_back` | critical | A node removed as dead runs the domain again. | [Add or remove a node](#add-or-remove-a-node) |
 | `dead_time_fast_possible` | info | A shorter dead time is possible for the domain. | [The dead time](#the-dead-time). |
-| `dead_time_fast_unbacked` | warning | The domain runs the fast dead time, but its regions are no longer spread so that an array stall cannot fence, and its paths are not measured in full or nobody typed the acknowledgement for them. | Spread the regions again, set the fast dead time again with the acknowledgement, or go back to the standard dead time ([The dead time](#the-dead-time)). |
+| `dead_time_fast_unbacked` | warning | The domain runs the fast dead time, but its regions are no longer spread so that an array stall cannot fence, and its paths are not measured in full or nobody typed the acknowledgement for them; or its regions are spread, but the nodes no longer report the timeout of every path and their polling interval (the item lists what is missing). | Spread the regions again, set the fast dead time again with the acknowledgement, or go back to the standard dead time ([The dead time](#the-dead-time)). |
 | `disk_cache_buffered` | info | Guest disks use the host page cache (`cache=writeback` or `writethrough`). | Prefer `cache=none` on OCFS2. |
 | `disk_cache_unsafe` | warning | A guest disk uses `cache=unsafe`: a host crash loses writes the guest saw as done. | Set another cache mode. |
 | `disk_controller_shared` | info | SCSI disks sit on a controller other than VirtIO SCSI single: one lock wait reaches all of them. | Use VirtIO SCSI single. |
@@ -1405,6 +1445,7 @@ critical links to its runbook.
 | `o2cb_other_cluster` | critical | A node runs another o2cb cluster. | [A node does not mount](#a-node-does-not-mount) |
 | `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one. | [Network split](#network-split) |
 | `ocfs2_service_not_masked` | warning | ocfs2.service is not masked: its stop runs `umount -a` and kills what holds the mounts. | `systemctl mask ocfs2.service` on that node. |
+| `overcommit_high` | warning | The virtual sizes of the volumes on a datastore add up to a larger share of its size than its overcommit warning allows. | Grow the LUN, move disks to another datastore or raise the warning ([Provisioned space](#provisioned-space)). |
 | `panic_sysctl` | critical | `kernel.panic_on_oops` or `kernel.panic` do not let a fence end in a reboot: the node halts and stays down. | Update node scripts, remove what overrides `/etc/sysctl.d/90-pegaprox-ocfs2.conf`, then `sysctl --system`; [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `paths_degraded` | warning | A datastore LUN runs on fewer than two paths. | [One path lost](#one-path-lost) |
 | `paths_differ_between_nodes` | warning | The nodes see a LUN on different numbers of paths. | Fix the paths of the node with fewer. |
@@ -1781,8 +1822,10 @@ have not run in the lab yet.
 - **Add** (`POST .../domain/nodes`, the Admin role, the password): a node of the cluster
   outside the domain. Its iSCSI and multipath for the domain's LUNs, its node files, then
   every member learns the new node set, one at a time, then o2cb starts on the new node
-  and every datastore mounts there; its storages come last. Refused beyond 8 nodes and
-  when a datastore has no free slot.
+  and every datastore mounts there; its storages come last. Refused beyond 8 nodes, when
+  a datastore has no free slot, and when every o2cb number still free once belonged to a
+  removed node (`o2cb_numbers_retired`): those are not handed out again
+  ([The domain](#the-domain)).
 - **Remove** (`DELETE .../domain/nodes/<node>`, the Admin role, the password): a node that
   is up. Its storages leave it, its datastores are unmounted (a busy one stops the job),
   o2cb stops there, and only then the members drop it. A domain keeps at least 3 nodes
@@ -1804,11 +1847,17 @@ takes an unfinished add back. None of the node jobs has run in the lab yet.
 `newest_kernel_module_missing`.
 
 **Maintenance.** Entering maintenance on a domain node goes through a gate first: no
-second node of the same domain out at the same time, 2 other members healthy (a domain
-below three nodes only with the node name typed), every other member readable, no OCFS2
-job on the domain, no fsck on this node. After the evacuation the node **leaves** its
+second node of the same domain out or on its way in at the same time, 2 other members
+healthy (a domain below three nodes only with the node name typed), every other member
+readable, no OCFS2 job on the domain, no fsck on this node. From the gate until the node
+is in maintenance the domain is held for it, for a maintenance started by hand, by a
+rolling update or by a kernel check alike, so two requests for two nodes of one domain
+cannot both pass (`ocfs2_second_node`). After the evacuation the node **leaves** its
 domain: a marker in `/run/pegaprox/ocfs2-maint`, then every datastore unmounted through
-its unit. o2cb keeps running, so the heartbeat does not change. While the marker is there
+its unit. o2cb keeps running, so the heartbeat does not change. A leave that was refused,
+failed or found a mount still busy leaves the node in maintenance with its datastores
+mounted and puts an error on the maintenance task; the node row of the Datacenter view
+shows its maintenance chip as a warning with that error. While the marker is there
 the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` of the
 maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
 cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
@@ -1953,6 +2002,8 @@ yet.
 - The dead time is 20 s to 120 s; the standard one is 60 s at least.
 - A fill limit of 80 to 95 %, default 90. The Proxmox VE GUI and CLI pass by the fill lock,
   the aio rules and the discard setting.
+- An overcommit warning of 100 to 1000 %, off by default; the provisioned space is read at
+  most every 15 minutes.
 - Live migration and HA within a domain only.
 - With 3 regions or fewer and anything mounted, o2cb keeps every region (the kernel pins
   them).
@@ -1978,6 +2029,7 @@ the speed figures in this guide come from a nested lab and are ratios only.
 | A host crashes | its locks free once its heartbeat expires | writes that need a lock of the dead node wait until it is evicted (the dead time); overwrites see one short pause |
 | Disk files | the disk files of ESXi | qcow2 |
 | Thin, lazy zeroed, eager zeroed | thin, thick lazy zeroed, thick eager zeroed | `off`, `falloc`, `full` (and `metadata`) |
+| Provisioned space | shown per datastore next to its capacity | shown per datastore next to its size, read at most every 15 minutes, with a warning from a chosen share |
 | Space back to the array | automatic space reclamation | guest TRIM per datastore and a daily `fstrim` from one node |
 | Fast full copy | copy offload to the array where it has it | reflink inside the datastore |
 | Snapshots | delta disks | inside the qcow2 or as a volume chain, pauses measured |
