@@ -11439,6 +11439,9 @@
                 autoInstallErrBondTwo: 'Mindestens zwei Ports',
                 autoInstallErrBondDup: 'Doppelt aufgeführt: {mac}',
                 autoInstallErrVlan: 'Eine Zahl von 2 bis 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} der gespeicherten Snapshots in diesem Bereich wurden aus dem RRD von Proxmox VE nachgetragen, weil PegaProx nicht abfragen konnte (5-Minuten-Mittelwerte).",
+                crRpFilled: "{n} davon wurden aus dem RRD von Proxmox VE nachgetragen, weil PegaProx den Cluster nicht abfragen konnte (5-Minuten-Mittelwerte).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -23412,6 +23415,9 @@
                 autoInstallErrBondTwo: 'At least two ports',
                 autoInstallErrBondDup: 'Listed twice: {mac}',
                 autoInstallErrVlan: 'A number from 2 to 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} of the stored snapshots in this range were filled from the RRD of Proxmox VE after PegaProx could not poll (5-minute averages).",
+                crRpFilled: "{n} of them were filled from the RRD of Proxmox VE after PegaProx could not poll the cluster (5-minute averages).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -35168,6 +35174,9 @@
                 autoInstallErrBondTwo: '至少两个端口',
                 autoInstallErrBondDup: '重复列出：{mac}',
                 autoInstallErrVlan: '2 到 4094 之间的数字',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "此范围内有 {n} 个已存储的快照是在 PegaProx 无法轮询后从 Proxmox VE 的 RRD 补全的(5 分钟平均值)。",
+                crRpFilled: "其中 {n} 个是在 PegaProx 无法轮询集群后从 Proxmox VE 的 RRD 补全的(5 分钟平均值)。",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -46921,6 +46930,9 @@
                 autoInstallErrBondTwo: 'Co najmniej dwa porty',
                 autoInstallErrBondDup: 'Podano dwukrotnie: {mac}',
                 autoInstallErrVlan: 'Liczba od 2 do 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} z zapisanych migawek w tym zakresie uzupełniono z RRD Proxmox VE, gdy PegaProx nie mógł odpytywać (średnie 5-minutowe).",
+                crRpFilled: "{n} z nich uzupełniono z RRD Proxmox VE, gdy PegaProx nie mógł odpytywać klastra (średnie 5-minutowe).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -58871,6 +58883,9 @@
                 autoInstallErrBondTwo: 'Au moins deux ports',
                 autoInstallErrBondDup: 'Indiqué deux fois : {mac}',
                 autoInstallErrVlan: 'Un nombre de 2 à 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} des instantanés enregistrés de cette plage ont été complétés à partir du RRD de Proxmox VE après que PegaProx n'a pas pu interroger (moyennes sur 5 minutes).",
+                crRpFilled: "{n} d'entre eux ont été complétés à partir du RRD de Proxmox VE après que PegaProx n'a pas pu interroger le cluster (moyennes sur 5 minutes).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -70847,6 +70862,9 @@
                 autoInstallErrBondTwo: 'Al menos dos puertos',
                 autoInstallErrBondDup: 'Aparece dos veces: {mac}',
                 autoInstallErrVlan: 'Un número de 2 a 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} de las instantáneas guardadas en este rango se completaron con el RRD de Proxmox VE después de que PegaProx no pudiera consultar (promedios de 5 minutos).",
+                crRpFilled: "{n} de ellas se completaron con el RRD de Proxmox VE después de que PegaProx no pudiera consultar el clúster (promedios de 5 minutos).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -82802,6 +82820,9 @@
                 autoInstallErrBondTwo: 'Pelo menos duas portas',
                 autoInstallErrBondDup: 'Indicado duas vezes: {mac}',
                 autoInstallErrVlan: 'Um número de 2 a 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} dos snapshots armazenados neste intervalo foram preenchidos a partir do RRD do Proxmox VE depois que o PegaProx não conseguiu consultar (médias de 5 minutos).",
+                crRpFilled: "{n} deles foram preenchidos a partir do RRD do Proxmox VE depois que o PegaProx não conseguiu consultar o cluster (médias de 5 minutos).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -94743,6 +94764,9 @@
                 autoInstallErrBondTwo: '최소 두 개의 포트',
                 autoInstallErrBondDup: '두 번 지정됨: {mac}',
                 autoInstallErrVlan: '2에서 4094 사이의 숫자',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "이 범위에 저장된 스냅샷 중 {n}개는 PegaProx가 폴링하지 못한 뒤 Proxmox VE의 RRD로 채운 것입니다(5분 평균).",
+                crRpFilled: "그중 {n}개는 PegaProx가 클러스터를 폴링하지 못한 뒤 Proxmox VE의 RRD로 채운 것입니다(5분 평균).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -106674,6 +106698,9 @@
                 autoInstallErrBondTwo: 'Almeno due porte',
                 autoInstallErrBondDup: 'Indicato due volte: {mac}',
                 autoInstallErrVlan: 'Un numero da 2 a 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "{n} degli snapshot memorizzati in questo intervallo sono stati completati dall'RRD di Proxmox VE dopo che PegaProx non ha potuto interrogare (medie di 5 minuti).",
+                crRpFilled: "{n} di questi sono stati completati dall'RRD di Proxmox VE dopo che PegaProx non ha potuto interrogare il cluster (medie di 5 minuti).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -118477,6 +118504,9 @@
                 autoInstallErrBondTwo: 'Не меньше двух портов',
                 autoInstallErrBondDup: 'Указан дважды: {mac}',
                 autoInstallErrVlan: 'Число от 2 до 4094',
+                // LW Dec 2026 - snapshots filled from the RRD of Proxmox VE after PegaProx could not poll
+                crPfFilled: "Снимков в этом диапазоне, дополненных из RRD Proxmox VE после того, как PegaProx не смог опросить: {n} (средние за 5 минут).",
+                crRpFilled: "Из них дополнены из RRD Proxmox VE после того, как PegaProx не смог опросить кластер: {n} (средние за 5 минут).",
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',

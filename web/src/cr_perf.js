@@ -266,8 +266,16 @@
             );
         }
 
+        // the points of the zoomed range PegaProx filled from the RRD of Proxmox VE after it could not
+        // poll; the stored history lists their times, an RRD preset has none
+        function crPfFilled(zoom) {
+            const s = zoom && zoom.range ? zoom.source('cpu') : null;
+            if (!s || !Array.isArray(s.filled)) return 0;
+            return s.filled.filter(x => x >= zoom.range.from && x <= zoom.range.to).length;
+        }
+
         // the newest sample and its age, the step, the gaps; under the charts
-        function CrPfQuality({ q, range, fromHistory, xcp, t }) {
+        function CrPfQuality({ q, range, fromHistory, filled, xcp, t }) {
             if (!q) return null;
             const lead = q.stretches.filter(s => s.lead);
             const inner = q.stretches.filter(s => !s.lead);
@@ -289,6 +297,7 @@
                         {q.holes > 0 && <> {crFill(t('crPfHoles'), { n: q.holes })}</>}
                     </p>
                     {fromHistory && <p className="cr-pf-qline cr-muted" data-cr-pf-history="">{t('crPfZoomHistory')}</p>}
+                    {filled > 0 && <p className="cr-pf-qline cr-muted" data-cr-pf-filled={filled}>{crFill(t('crPfFilled'), { n: filled })}</p>}
                     {xcp && <p className="cr-pf-qline cr-tone-text cr-tone-warning" data-cr-pf-xcp="">{t('crPfXcp')}</p>}
                     <p className="cr-pf-qline cr-muted">{t('crPfTimesHere')}</p>
                 </div>
@@ -769,7 +778,7 @@
                         state={state} busy={loading} onRetry={onReload}
                         errorText={p && p.error ? crFill(t('crPfFailedWhy'), { why: p.error }) : null}
                         tools={<CrButton icon={<Icons.RotateCw />} onClick={onReload} disabled={loading} data-cr-pf-refresh="" title={t('crPfRefreshTip')}>{t('refresh')}</CrButton>}
-                        quality={<CrPfQuality q={q} range={rangeLabel} fromHistory={zoom.fromHistory} xcp={xcp} t={t} />}
+                        quality={<CrPfQuality q={q} range={rangeLabel} fromHistory={zoom.fromHistory} filled={crPfFilled(zoom)} xcp={xcp} t={t} />}
                         more={<CrPfMore groups={groups} t={t} id="cr-pf-node" />}
                         footer={<CrPfNotCollected text={t('crPfNotCollectedNode')} />}
                         charts={charts} />
@@ -848,7 +857,7 @@
                     <CrPerfPanel title={t('performanceMetrics')} range={range} onRange={onRange} zoom={zoom}
                         state={state} busy={loading} emptyText={isRunning ? null : t('crPerfNotRunning')} onRetry={onReload}
                         tools={isRunning ? <CrButton icon={<Icons.RotateCw />} onClick={onReload} disabled={loading} data-cr-pf-refresh="" title={t('crPfRefreshTip')}>{t('refresh')}</CrButton> : null}
-                        quality={<CrPfQuality q={q} range={rangeLabel} fromHistory={zoom.fromHistory} xcp={xcp} t={t} />}
+                        quality={<CrPfQuality q={q} range={rangeLabel} fromHistory={zoom.fromHistory} filled={crPfFilled(zoom)} xcp={xcp} t={t} />}
                         more={isRunning ? <CrPfMore groups={groups} t={t} id="cr-pf-guest" /> : null}
                         footer={isRunning ? <CrPfNotCollected text={t('crPfNotCollectedGuest')} /> : null}
                         charts={charts} />
