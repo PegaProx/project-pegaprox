@@ -5445,7 +5445,7 @@
           }
         },
         "summary": "One page of the guests of every cluster the caller reaches",
-        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with `can`: which of start, stop,\nreboot, snapshot and migrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running);\none that cannot be read answers 400 with code SEARCH_SYNTAX.",
+        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -10883,7 +10883,7 @@
           }
         },
         "summary": "Perform action on VM (start, stop, shutdown, reboot, reset, suspend, resume)",
-        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs",
+        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs\nA stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;\nnot for an HA resource, whose stop goes through PVE's HA stack).",
         "parameters": [
           {
             "name": "cluster_id",
