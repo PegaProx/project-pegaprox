@@ -596,6 +596,8 @@ def ssh_blocked_for(mgr, host=None):
     if callable(probe):
         reason = probe(host) if host is not None else probe()
         return reason if isinstance(reason, str) else None
+    if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+        return 'CLUSTER_PAUSED'
     if bool(getattr(getattr(mgr, 'config', None), 'ssh_disabled', False)):
         return 'SSH_DISABLED'
     return None

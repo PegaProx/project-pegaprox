@@ -1639,6 +1639,19 @@ def _start_managers(config, only=None):
     for cluster_id, cluster_data in config.items():
         config_obj = PegaProxConfig(cluster_data)
         ctype = cluster_data.get('cluster_type', 'proxmox')
+        if config_obj.paused:
+            # MK Dec 2026 - paused by an admin: listed like any other, never started. What
+            # skips a cluster that is not connected skips this one too
+            from pegaprox.core.manager import hold_paused
+            if ctype == 'xcpng':
+                from pegaprox.core.xcpng import XcpngManager
+                manager = XcpngManager(cluster_id, config_obj)
+            else:
+                manager = PegaProxManager(cluster_id, config_obj)
+            hold_paused(manager)
+            g.cluster_managers[cluster_id] = manager
+            print(f"Cluster {cluster_data['name']} is paused - its manager is not started")
+            continue
         if ctype == 'xcpng':
             from pegaprox.core.xcpng import XcpngManager
             manager = XcpngManager(cluster_id, config_obj)

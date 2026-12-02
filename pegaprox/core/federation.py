@@ -4686,7 +4686,9 @@ CLUSTER_SYNC_COLUMNS = ('id', 'name', 'host', 'user', 'pass_encrypted',
                         'proxlb_pins_strict', 'predictive_balancing',
                         'predictive_threshold', 'balance_cpu_weight',
                         'balance_mem_weight', 'balance_io_weight', 'cpu_baseline',
-                        'vnc_tunnel', 'ssh_disabled', 'backup_sla_max_age_hours')
+                        'vnc_tunnel', 'ssh_disabled', 'backup_sla_max_age_hours',
+                        # a cluster paused for maintenance stays paused where it is adopted
+                        'paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cluster_id')
 CLUSTER_ENCRYPTED_COLUMNS = ('pass_encrypted', 'ssh_key_encrypted', 'ha_settings',
                              'api_token_secret_encrypted')
 

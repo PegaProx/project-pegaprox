@@ -1667,6 +1667,14 @@ class PegaProxDB:
                 # MK Oct 2026 - CIDR the remote migrations into this cluster dial its nodes in.
                 # Empty = off, the management host as before (core/transfer_net.py)
                 ('transfer_network', "TEXT DEFAULT ''"),
+                # MK Dec 2026 - a paused cluster keeps its row and gets no call from PegaProx
+                # until it is resumed; who paused it, when and why go along
+                ('paused', "INTEGER DEFAULT 0"),
+                ('paused_by', "TEXT DEFAULT ''"),
+                ('paused_at', "TEXT DEFAULT ''"),
+                ('paused_note', "TEXT DEFAULT ''"),
+                # the random id PVE 9.3 gives a cluster (/cluster/status), as last read
+                ('pve_cluster_id', "TEXT DEFAULT ''"),
             ]:
                 if col_name not in cluster_columns:
                     try:
@@ -4379,9 +4387,25 @@ class PegaProxDB:
                 'location_label': row['location_label'] if 'location_label' in row.keys() and row['location_label'] else '',
                 'node_ui_suffix': row['node_ui_suffix'] if 'node_ui_suffix' in row.keys() and row['node_ui_suffix'] else '',
                 'transfer_network': row['transfer_network'] if 'transfer_network' in row.keys() and row['transfer_network'] else '',
+                **self._pause_fields_of(row),
             }
 
         return clusters
+
+    @staticmethod
+    def _pause_fields_of(row):
+        """The pause of a cluster row and the PVE cluster id last read, for both readers."""
+        keys = row.keys()
+
+        def text(col):
+            return str(row[col] or '') if col in keys else ''
+        return {
+            'paused': bool(row['paused']) if 'paused' in keys else False,
+            'paused_by': text('paused_by'),
+            'paused_at': text('paused_at'),
+            'paused_note': text('paused_note'),
+            'pve_cluster_id': text('pve_cluster_id'),
+        }
 
     def get_cluster(self, cluster_id: str) -> dict:
         """Get single cluster"""
@@ -4487,6 +4511,7 @@ class PegaProxDB:
             'longitude': float(row['longitude']) if 'longitude' in row.keys() and row['longitude'] is not None else None,
             'location_label': row['location_label'] if 'location_label' in row.keys() and row['location_label'] else '',
             'transfer_network': row['transfer_network'] if 'transfer_network' in row.keys() and row['transfer_network'] else '',
+            **self._pause_fields_of(row),
         }
 
     def save_cluster(self, cluster_id: str, data: dict):
@@ -4519,7 +4544,9 @@ class PegaProxDB:
         # MK: Mar 2026 - preserve group_id/display_name/sort_order that aren't in config data (#111)
         cursor.execute('SELECT group_id, display_name, sort_order, created_at, '
                        'proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict, '
-                       'migration_cooldown, transfer_network, smbios_autoconfig FROM clusters WHERE id = ?', (cluster_id,))
+                       'migration_cooldown, transfer_network, smbios_autoconfig, '
+                       'paused, paused_by, paused_at, paused_note, pve_cluster_id '
+                       'FROM clusters WHERE id = ?', (cluster_id,))
         existing = cursor.fetchone()
 
         # MK May 2026 — preserve previously-set worldmap location across save_cluster
@@ -4560,9 +4587,11 @@ class PegaProxDB:
              node_ui_suffix,
              proxlb_tags_enabled, proxlb_pins_auto_migrate, proxlb_pins_strict,
              transfer_network,
+             paused, paused_by, paused_at, paused_note, pve_cluster_id,
              created_at, updated_at, fed_owner)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, COALESCE((SELECT fed_owner FROM clusters WHERE id = ?), ''))
         ''', (
             cluster_id,
@@ -4621,6 +4650,13 @@ class PegaProxDB:
             1 if data.get('proxlb_pins_auto_migrate', existing['proxlb_pins_auto_migrate'] if existing else False) else 0,
             1 if data.get('proxlb_pins_strict', existing['proxlb_pins_strict'] if existing else False) else 0,
             str(data.get('transfer_network', existing['transfer_network'] if existing else '') or '').strip(),
+            # MK Dec 2026 - the same for the pause and the PVE cluster id: a save without them
+            # (a restore from a backup before them) keeps what is stored
+            1 if data.get('paused', existing['paused'] if existing else False) else 0,
+            str(data.get('paused_by', existing['paused_by'] if existing else '') or ''),
+            str(data.get('paused_at', existing['paused_at'] if existing else '') or ''),
+            str(data.get('paused_note', existing['paused_note'] if existing else '') or ''),
+            str(data.get('pve_cluster_id', existing['pve_cluster_id'] if existing else '') or ''),
             existing['created_at'] if existing else now,
             now,
             cluster_id
@@ -4634,6 +4670,8 @@ class PegaProxDB:
         'ha_enabled', 'ha_check_interval', 'smbios_autoconfig', 'max_migrations_per_cycle',
         # MK May 2026 — worldmap (per-cluster location).
         'latitude', 'longitude', 'location_label',
+        # the manager notes the PVE cluster id when it connects
+        'pve_cluster_id',
     })
 
     def update_cluster(self, cluster_id: str, fields: dict):

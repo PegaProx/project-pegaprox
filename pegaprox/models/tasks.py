@@ -233,3 +233,11 @@ class PegaProxConfig:
         # a VM is flagged as breached. 0 = SLA tracking disabled. Warning band is
         # 80% of the limit (hardcoded for now, could be its own setting later).
         self.backup_sla_max_age_hours = int(cluster_data.get('backup_sla_max_age_hours', 0) or 0)
+        # MK Dec 2026 - paused by an admin (POST .../pause): the manager is built and never
+        # started, nothing goes out to the cluster until it is resumed
+        self.paused = cluster_data.get('paused', False) is True
+        self.paused_by = str(cluster_data.get('paused_by', '') or '')
+        self.paused_at = str(cluster_data.get('paused_at', '') or '')
+        self.paused_note = str(cluster_data.get('paused_note', '') or '')
+        # the random id of the PVE cluster (9.3+), as last read on a connect
+        self.pve_cluster_id = str(cluster_data.get('pve_cluster_id', '') or '')
