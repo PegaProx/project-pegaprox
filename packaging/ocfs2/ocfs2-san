@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 2
+# PegaProx OCFS2 node bundle 3
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -46,11 +46,12 @@ LIVE_WAIT=60
 case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); LIVE_WAIT=$WAIT ;; esac
 LOGIN_BUDGET=60
 # a rescan inside the region wait takes half its interval at most, the other half is udev's
-# and multipathd's; one for pegaprox-ocfs2-retry takes RESCAN_BUDGET at most
+# and multipathd's; one for pegaprox-ocfs2-retry takes RESCAN_BUDGET at most. A wait set by
+# PEGAPROX_OCFS2_WAIT scans once at the first miss, one second under the wait: SECONDS may tick first
 RESCAN_AFTER=10
 RESCAN_EVERY=30
 RESCAN_BUDGET=40
-case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) RESCAN_AFTER=0; RESCAN_EVERY=$WAIT ;; esac
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) RESCAN_AFTER=0; RESCAN_EVERY=$((WAIT > 2 ? WAIT - 1 : 1)) ;; esac
 # the slot guard: three LUNs, two reads of at most 4 s each and 5 s between them stay
 # inside 30 s, whatever the domain's region count
 SLOT_LUNS=3

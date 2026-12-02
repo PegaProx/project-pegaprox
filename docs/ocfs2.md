@@ -310,7 +310,7 @@ LRM 94, and an HA guest started at 101.
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 2`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 3`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -437,10 +437,13 @@ each as the primary array does not acknowledge the outage of the other one.
 In the lab one region LUN of four vanished: the region was marked failed, no node fenced,
 and writers on the other datastores saw no error (at most 8 ms). When the LUN came back,
 the region recovered by itself within 8 to 40 s. A region that every node loses at once is
-marked failed after about one and a half dead times, not after one: at half the dead time
-the nodes find that all of them hang on it and the kernel starts the timeout once more, and
-only the I/O errors that follow stop that. Measured 92 to 95 s with a dead time of 60 s. A
-region that only some nodes lose fails on them after the dead time.
+marked failed after about one and a half dead times, not after one, as long as every node
+runs it under the same o2hb number ([Region numbers](#region-numbers)): at half the dead
+time the nodes find that all of them hang on it and the kernel starts the timeout once more,
+and only the I/O errors that follow stop that. Measured 92 to 95 s with a dead time of 60 s.
+Where the numbers differ the nodes cannot agree on that, and the region fails after the dead
+time (measured 60.8 to 64.4 s). A region that only some nodes lose fails on them after the
+dead time.
 
 ### One or two LUNs
 
@@ -458,8 +461,9 @@ after with what each array carries. On their own:
 
 - **Add a heartbeat LUN** (`POST .../heartbeat-luns`, the Admin role, the last 8
   characters of its WWID typed): an empty LUN is formatted; a heartbeat LUN this domain
-  had before, which Repair regions dropped, carries its region still and becomes one again
-  without mkfs, once no node runs it or names it in cluster.conf,
+  had before, which Repair regions dropped or Release heartbeat LUNs gave back, carries its
+  region still and becomes one again without mkfs, once no node runs it or names it in
+  cluster.conf (the LUN list shows it with `former_region`),
 - **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`),
 - **Rebalance or Repair regions** (`POST .../regions`): picks the regions again, removes
   a dead one, takes the regions the nodes run into the database (`adopt`), and rewrites
@@ -498,7 +502,32 @@ While o2cb runs, region changes need the switch `ocfs2_online_regions` on top of
 `ocfs2_enabled`; without it the regions stay as they are until o2cb is stopped on every
 node. Measured by hand in the lab: adding a region while o2cb ran took 5 to 7 s per node,
 removing one 0.6 to 1.1 s, and writers on every node saw no error (at most 28 ms). The
-region jobs of PegaProx have not run in the lab yet.
+region jobs of PegaProx in the lab, three nodes with writers on two datastores: a heartbeat
+LUN taken back in 35 to 37 s, a release in 11 s, the removal of a failed region in 3 s, no
+write error, the slowest write 81 ms.
+
+### Region numbers
+
+Each node numbers its regions itself, and the kernel keys the messages of its timeout
+negotiation by that number (`crc32_le(number + 32, region name)` in
+`fs/ocfs2/cluster/heartbeat.c`). When the writes of a region hang on every node at once and no I/O error comes, the nodes negotiate and wait for
+the array instead of failing the region; a node that runs the region under another number
+never reaches the others, so nobody gets that extension and the region fails after the dead
+time on every node. The status names such regions (`heartbeat_region_numbers_differ`): a
+warning, critical where they are half or more of the regions, since a stall of all of them
+together then fences every node. The numbers part where nodes have a different history: a
+node that starts o2cb starts the regions in the order of the heartbeat entries of its
+cluster.conf (`o2cb start-heartbeat` in ocfs2-tools) and runs them as 0 to n-1, while a
+running node keeps the numbers each region got when it was added, the lowest free one. So
+PegaProx writes cluster.conf in the order of the numbers the running nodes give the regions,
+where they run them as 0 to n-1: Repair regions does it while nothing else changes
+(`region_order_numbers`), every region change at its end. Where every node has gaps in its
+numbers (a region was removed and nothing took its number), no order gives those numbers,
+and the regions line up only once every node restarted o2cb, one at a time. A running region
+keeps its number: no region change renumbers a node, and the plans say which regions run
+under different numbers afterwards (`region_numbers_differ`). The way out is a reboot of
+each node that differs, one at a time, once cluster.conf has the order: it comes back with
+the numbers of the others.
 
 ## The dead time
 
@@ -958,8 +987,10 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 2`. When a node runs other scripts
-than this PegaProx ships, the status says `scripts_outdated`. **Update node scripts**
+Each file carries the line `PegaProx OCFS2 node bundle 3`, and every change to one of them
+comes with a new number. The node keeps the number and a sha256 over all the files; when a
+node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
+names a node with the same number but other files another build of it. **Update node scripts**
 (`POST .../scripts`, the Admin role) writes them to every domain node that answers,
 without unmounting anything; nodes that are off stay listed. A node whose scripts are
 newer than the ones of this PegaProx is refused (`scripts_newer_on_node`): update PegaProx
@@ -1371,7 +1402,7 @@ critical links to its runbook.
 | `cluster_conf_differs` | critical | cluster.conf differs between the nodes. | [A node does not mount](#a-node-does-not-mount) |
 | `cluster_conf_drift` | warning | cluster.conf on the nodes is the same everywhere, but not the one PegaProx wrote. | PegaProx changes nothing until you decide: find out who changed it, and open a support bundle before you touch it. |
 | `cluster_conf_missing` | critical | A node has no /etc/ocfs2/cluster.conf. | [A node does not mount](#a-node-does-not-mount) |
-| `cluster_conf_order` | warning | cluster.conf of a node lists the regions in another order than the database. | Rebalance regions writes it in the order o2cb has them. |
+| `cluster_conf_order` | warning | cluster.conf of a node lists the regions in another order than the database. | Repair regions writes it in the order PegaProx keeps. |
 | `configfs_nodes_differ` | critical | The nodes run o2cb with different node lists: a node whose list differs cannot mount. | [A node does not mount](#a-node-does-not-mount) |
 | `container_on_ocfs2` | warning | A container has a volume on an OCFS2 datastore. | Move it to another storage: containers on OCFS2 are not supported. |
 | `datastore_disks_without_discard` | info | Guest disks on a datastore with guest TRIM pass no discards. | The drive fix sets `discard=on` ([Discard and the daily trim](#discard-and-the-daily-trim)). |
@@ -1424,11 +1455,13 @@ critical links to its runbook.
 | `heartbeat_lun_not_in_pve_allowlist` | warning | A region LUN is not on Proxmox VE's multipath list while Proxmox VE manages multipath.conf. | Add its WWID to Proxmox VE's list. |
 | `heartbeat_lun_paths_failed` | critical | A region LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `heartbeat_mode` | critical | A node heartbeats in another mode than global. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_node_held` | critical | A failed region keeps a node that is gone counted as live: o2net has no connection to it and the regions that write saw it stop, but a failed region reads no heartbeat, so the kernel never reports the node down and the DLM does not evict it. Not a network split. | Repair regions removes the failed region, and the node is reported down: [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_node_missing` | warning | A node does not see another node heartbeat. | [A node crashed](#a-node-crashed), [Network split](#network-split) |
 | `heartbeat_peak_24h` | info | Heartbeat writes were slow within the last day. | Look at that LUN and its array. |
 | `heartbeat_quorum_lost` | critical or info | A node has lost regions and may fence soon; info while a region change runs. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `heartbeat_region_failed` | critical | A node reports a region it runs as failed, named by the start of its UUID and its LUN. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_region_missing` | warning or info | A node heartbeats on fewer regions than configured; info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_region_numbers_differ` | warning or critical or info | A region runs under different o2hb numbers on the nodes: it gets no timeout extension when its writes hang on every node, and fails after one dead time. Critical when such regions are half or more of all; info while a region change runs. | [Region numbers differ between the nodes](#region-numbers-differ-between-the-nodes) |
 | `heartbeat_region_on_path` | critical | A region runs on a single path instead of its multipath map. | [A node does not mount](#a-node-does-not-mount) |
 | `heartbeat_region_set_differs` | critical or info | A node runs other regions than the database; info while a region change runs. | [A node does not mount](#a-node-does-not-mount) |
 | `heartbeat_region_wrong_lun` | critical | A region runs on another device than its LUN: a copy of the LUN, or a single path. | [A node does not mount](#a-node-does-not-mount) |
@@ -1454,9 +1487,9 @@ critical links to its runbook.
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once and runs it under the same o2hb number. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
@@ -1498,7 +1531,7 @@ critical links to its runbook.
 | `node_left_cluster` | critical | A domain node is no node of the Proxmox VE cluster any more. | [Add or remove a node](#add-or-remove-a-node) |
 | `o2cb_not_running` | critical | o2cb does not run the domain on a node. | [A node does not mount](#a-node-does-not-mount) |
 | `o2cb_other_cluster` | critical | A node runs another o2cb cluster. | [A node does not mount](#a-node-does-not-mount) |
-| `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one. | [Network split](#network-split) |
+| `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one, and a region that writes still sees it (a node only failed regions keep live is `heartbeat_node_held`). | [Network split](#network-split) |
 | `ocfs2_service_not_masked` | warning | ocfs2.service is not masked: its stop runs `umount -a` and kills what holds the mounts. | `systemctl mask ocfs2.service` on that node. |
 | `overcommit_high` | warning | The virtual sizes of the volumes on a datastore add up to a larger share of its size than its overcommit warning allows. | Grow the LUN, move disks to another datastore or raise the warning ([Provisioned space](#provisioned-space)). |
 | `panic_sysctl` | critical | `kernel.panic_on_oops` or `kernel.panic` do not let a fence end in a reboot: the node halts and stays down. | Update node scripts, remove what overrides `/etc/sysctl.d/90-pegaprox-ocfs2.conf`, then `sysctl --system`; [All paths of one node lost](#all-paths-of-one-node-lost) |
@@ -1509,7 +1542,7 @@ critical links to its runbook.
 | `placement_one_array` | info | Every region sits on one array. | [Placement over arrays](#placement-over-arrays). |
 | `recovery_running` | warning | A datastore recovers a dead node (journal replay). | [A node crashed](#a-node-crashed) |
 | `region_conf_stale` | critical | domain.conf of a node names other region LUNs: at its next boot the SAN unit waits for the wrong ones. | [A node does not mount](#a-node-does-not-mount) |
-| `scripts_outdated` | warning | A node runs other node scripts than this PegaProx ships. | Update node scripts ([The node scripts](#the-node-scripts)). |
+| `scripts_outdated` | warning | A node runs other node scripts than this PegaProx ships: another version, none, or another build of the same version. | Update node scripts ([The node scripts](#the-node-scripts)). |
 | `slots_no_spare` | warning | A datastore has as many slots as the domain has nodes. | Raise its slots before adding a node ([Growth and node slots](#growth-and-node-slots)). |
 | `slots_too_few` | critical | A datastore has fewer slots than the domain has nodes. | [Add or remove a node](#add-or-remove-a-node) |
 | `snapshots_internal` | info | A storage keeps snapshots inside the qcow2. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
@@ -1698,12 +1731,14 @@ its LUN), `kmsg_hb_io_error`, `kmsg_hb_write_hung`, `kmsg_hb_write_timeout`,
 `kmsg_hb_all_hung`, `heartbeat_write_hung`, `kmsg_lun_lost_permanently`,
 `heartbeat_lun_paths_failed` while the map is still there, `heartbeat_lun_missing` on a node
 that booted without it (critical); `datastore_hanging` or `datastore_read_only` for
-datastores on it. After the region was removed: `heartbeat_failed_bit_stale` (critical).
+datastores on it; `heartbeat_node_held` when a node went down meanwhile. After the region
+was removed: `heartbeat_failed_bit_stale` (critical).
 
 **Happens by itself:** while the lost LUNs carry fewer than half of the regions, no node
 fences. The kernel logs heartbeat I/O errors every 2 s and marks the region failed after
-the dead time, after about one and a half dead times when every node lost it (92 to 95 s
-with a dead time of 60 s in the lab). In the lab, with one region LUN of four gone, writers
+the dead time, after about one and a half dead times when every node lost it and runs it
+under the same o2hb number (92 to 95 s with a dead time of 60 s in the lab; 60.8 to 64.4 s
+where the numbers differed, see [Region numbers](#region-numbers)). In the lab, with one region LUN of four gone, writers
 on the other datastores saw no error (at most 8 ms), and the region recovered by itself 8 to
 40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
 while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
@@ -1711,12 +1746,23 @@ retry timer rescan while a LUN of the domain is missing. Datastores on a lost LU
 turn read-only; their guests get I/O errors, or pause with pause on error.
 
 While a region is failed, the kernel cannot read the heartbeat of the other nodes on it, so
-it keeps every node that was alive there as alive: in the lab a node that shut down still
-counted as heartbeating for more than 3 minutes, until the region was back and its slot ran
-out. From the kernel code, not measured: a node that crashes in that time is not evicted,
-and its locks are not recovered, until the region is back or removed (removing a region
-drops what it saw of every node); the survivors' I/O that needs one of its locks waits that
-long. So remove a region whose LUN does not come back soon with Repair regions.
+it keeps every node that was alive there as alive, and a node counts as alive while any
+region has it. In the lab a node that shut down cleanly still counted as heartbeating for
+5.5 minutes, until the region was back and its slot ran out; o2net had no connection to it
+and the kernel logged "not fencing this node, heartbeating: 3, connected: 2". The status
+calls that `heartbeat_node_held`, not a network split. From the kernel code, not measured:
+a node that crashes in that time is not evicted, and its locks and its journal are not
+recovered, until the region is back or removed; the survivors' I/O that needs one of its
+locks waits that long, and a datastore that is not mounted on a survivor does not mount
+there (the mount waits for an o2net connection to every node the heartbeat counts). Removing
+the region stops its heartbeat thread, which takes the node out of that region; with no
+region left that has it, the kernel reports it down: o2quo stops counting it, the DLM
+evicts it from the datastores it still had mounted and OCFS2 replays its journal (nothing
+to do after a clean unmount). So remove a region whose LUN does not come back soon with
+Repair regions: a node held that way does not stop it as long as the change removes the
+region that holds it, while a real split still does. Add heartbeat LUN stays refused while a node is held: a new region becomes a
+quorum region only once it sees every node the kernel counts as alive, and the held node
+never writes to it.
 
 **Do:** bring the LUN or the array back. Move the guests of the affected datastores with
 **Recover guests** if a node is cut off from some LUNs only. A LUN that is gone for good
@@ -1728,7 +1774,13 @@ the domain's datastores is shut down
 in the same job where one can carry a region; it adds it after the failed region left, so
 the new region takes the number of the failed one
 ([Changing the regions](#changing-the-regions)). At 3 regions with a mount o2cb lets the
-failed one go only after the addition, and its mark stays.
+failed one go only after the addition, and its mark stays. An array that unmaps the LUN
+leaves the map on the nodes that ran the region: it counts as failed, not gone, and at 3
+regions with a mount Repair regions refuses with `region_pinned`. No heartbeat LUN is added
+while a region is failed either, so the ways out are the same as for a gone LUN: bring the
+LUN back (the region writes again and clears its mark by itself, in the lab 2 s after its
+paths came back), or Repair regions with **Take the domain down for it**, which leaves out a
+region LUN without an active path.
 
 Without a free LUN the nodes that removed the failed region still count it
 (`heartbeat_failed_bit_stale`, and the plan's `failed_bit_stays`): one more region failure
@@ -1747,6 +1799,26 @@ clears it as well; node maintenance counts a node with that mark as degraded.
 back or the region is removed. **Check:** `failed_regions` empty on every node (`cat
 /sys/kernel/debug/o2hb/failed_regions`), then
 [Read-only after an error](#read-only-after-an-error) for datastores that went read-only.
+
+### Region numbers differ between the nodes
+
+**Shows as:** `heartbeat_region_numbers_differ`, with the numbers each node gives each region;
+in a region plan `region_numbers_differ`.
+
+**Happens by itself:** nothing changes the number of a region while it runs. Such a region
+gets no timeout extension when its writes hang on every node at once: it fails after the
+dead time on every node instead of waiting for the array, and after one dead time instead of
+about one and a half when its LUN is gone. Each node whose number differs from the one of
+the lowest live node, which decides, logs `send NEGO_TIMEOUT msg to node <n> fail -92`. Where
+those regions are half or more of all, a
+stall of all of them together without an I/O error fences every node
+([Region numbers](#region-numbers)).
+
+**Do:** where the item says that cluster.conf lists the regions in another order than the
+nodes number them, run **Repair regions** first: it writes cluster.conf in their order and
+changes nothing else. Then reboot the nodes the item names, one at a time, through
+maintenance: each starts o2cb with the numbers of the others. Where no node runs the regions
+as 0 to n-1, every node needs that reboot. **Check:** the item is gone.
 
 ### The whole SAN is gone
 
@@ -1794,7 +1866,9 @@ margin for guests that wait through it ([Guest disk timeouts](#guest-disk-timeou
 **Happens by itself:** the kernel decides (`fs/ocfs2/cluster/quorum.c`): after the o2net
 idle timeout of 60 s the side with fewer nodes fences; at an even split the half with the
 lowest o2cb number stays. With the firewall switched on without the o2net rule every node
-fences. This has not run in the lab.
+fences. This has not run in the lab. A node that is down and that only a failed region keeps
+counted as heartbeating is no split: that is `heartbeat_node_held`
+([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)).
 
 **Do:** fix the link 0 network. **Do not:** switch the firewall on while
 `firewall_rule_missing` shows. **Check:** `o2net_not_connected` gone, every node
