@@ -122,7 +122,7 @@
         function crInventory(clusters, allMetrics, opts) {
             const per = {};
             const sum = { clusters: clusters.length, connected: 0, counted: 0, reporting: 0, nodesMissing: 0, uncounted: [],
-                          nodes: null, vms: null, cts: null, cpu: null, mem: null, storage: null };
+                          nodes: null, vms: null, cts: null, cpu: null, mem: null, storage: null, paused: 0 };
             const add = (key, part) => {
                 if (!part) return;
                 const cur = sum[key] || {};
@@ -136,6 +136,8 @@
             const blank = { nodes: null, vms: null, cts: null, cpu: null, mem: null, storage: null, hardware: null, quorate: null };
             clusters.forEach(c => {
                 if (c.connected) sum.connected++;
+                // LW Dec 2026 - paused by an admin: not connected on purpose, and not counted as offline
+                if (c.paused === true) sum.paused++;
                 // an ESXi connection has no datacenter status and no nodes of this kind
                 if (!c.connected || c.cluster_type === 'esxi') { per[c.id] = null; return; }
                 sum.counted++;
@@ -184,6 +186,8 @@
             const what = { cpu: 'CPU', mem: 'RAM', storage: t('storage') };
             clusters.forEach(c => {
                 const name = clusterLabel(c);
+                // a paused cluster is no alert: an admin stopped the calls to it
+                if (c.paused === true) return;
                 if (!c.connected) {
                     out.push({ id: `${c.id}:offline`, sev: 'error', kind: 'offline', cluster: c, name, text: t('crAlertDisconnected') });
                     return;
@@ -219,7 +223,8 @@
         function CrSummaryStrip({ inv, alerts, onShowAlerts }) {
             const { t } = useTranslation();
             const s = inv.sum;
-            const offline = s.clusters - s.connected;
+            const paused = s.paused || 0;
+            const offline = s.clusters - s.connected - paused;
             const nodeOff = s.nodes ? s.nodes.total - s.nodes.online : 0;
             // LW Nov 2026 - the node count says which clusters it leaves out (no answer yet, or one without any node)
             const nodeSub = [nodeOff > 0 ? crFill(t('crNOffline'), { n: nodeOff }) : '',
@@ -236,7 +241,8 @@
                 <section className="cr-stat-row" aria-label={t('crSummary')} data-cr-summary="">
                     <CrStat id="clusters" label={t('crClusters')} value={s.connected} unit={`/ ${s.clusters}`}
                         tone={offline > 0 ? 'error' : null} title={leftTitle}
-                        sub={offline > 0 ? crFill(t('crNOffline'), { n: offline }) : t('crAllOnline')}
+                        sub={[offline > 0 ? crFill(t('crNOffline'), { n: offline }) : '',
+                              paused > 0 ? crFill(t('crClNPaused'), { n: paused }) : ''].filter(Boolean).join(', ') || t('crAllOnline')}
                         note={left > 0 ? crFill(t('crDashNoStatusN'), { n: left }) : null} />
                     {(s.nodes || (s.reporting > 0 && s.nodesMissing > 0)) && (
                         <CrStat id="nodes" label={t('nodes')} value={s.nodes ? s.nodes.online : '-'} unit={s.nodes ? `/ ${s.nodes.total}` : null}
@@ -303,7 +309,8 @@
             // LW Nov 2026 - a connected cluster whose status is not current (none yet, none that came, an old
             // one, or one without any node) is no green dot and no Online: its row says which, with dashes
             const live = (x) => !x.r || x.r.state === 'ok';
-            const rank = (x) => (!x.c.connected ? 0 : live(x) ? 1 : 0.5);
+            const isPaused = (x) => x.c.paused === true;
+            const rank = (x) => (isPaused(x) ? 0.25 : !x.c.connected ? 0 : live(x) ? 1 : 0.5);
             const stateBadge = (x) => {
                 const st = x.r.state;
                 const at = x.r.lastUpdate ? crFmtTime(x.r.lastUpdate) : '';
@@ -317,12 +324,14 @@
                 // LW Nov 2026 - a status without any node is "not read" here as in the strip and on the
                 // Datacenter page: no green dot, no Online, no 0/0
                 { key: 'dot', label: '', menuLabel: t('status'), width: 30, resizable: false, sortValue: rank,
-                  render: x => <span className={`cr-dot cr-dot-${!x.c.connected || x.alerts.some(a => a.sev === 'error') ? 'error' : !live(x) ? 'neutral' : 'success'}`} aria-hidden="true" /> },
+                  render: x => <span className={`cr-dot cr-dot-${isPaused(x) ? 'neutral' : !x.c.connected || x.alerts.some(a => a.sev === 'error') ? 'error' : !live(x) ? 'neutral' : 'success'}`} aria-hidden="true" /> },
                 { key: 'name', label: t('name'), flex: true, min: 160, sortValue: x => clusterLabel(x.c),
                   render: x => <span className="cr-strong" title={x.c.host || ''}>{clusterLabel(x.c)}</span> },
                 { key: 'group', label: t('group'), width: 120, hidden: !hasGroups, sortValue: x => x.group || null, render: x => x.group },
                 { key: 'status', label: t('status'), width: 104, sortValue: rank,
-                  render: x => (x.c.connected && !live(x)
+                  render: x => (isPaused(x)
+                      ? <span data-cr-cl-state="paused"><CrBadge tone="neutral">{t('paused')}</CrBadge></span>
+                      : x.c.connected && !live(x)
                       ? stateBadge(x)
                       : <CrBadge tone={x.c.connected ? 'success' : 'error'}>{x.c.connected ? t('online') : t('offline')}</CrBadge>) },
                 { key: 'nodes', label: t('nodes'), width: 80, align: 'right', mono: true, sortValue: x => (x.r && x.r.nodes ? x.r.nodes.total : null),
@@ -356,12 +365,14 @@
                 all: rows.length,
                 online: rows.filter(x => x.c.connected && live(x)).length,
                 unread: rows.filter(x => x.c.connected && !live(x)).length,
-                offline: rows.filter(x => !x.c.connected).length,
+                offline: rows.filter(x => !x.c.connected && !isPaused(x)).length,
+                paused: rows.filter(isPaused).length,
                 alerts: rows.filter(x => x.alerts.length).length,
             }), [rows]);
             const filter = useMemo(() => (show === 'online' ? x => x.c.connected && live(x)
                 : show === 'unread' ? x => x.c.connected && !live(x)
-                : show === 'offline' ? x => !x.c.connected
+                : show === 'offline' ? x => !x.c.connected && !isPaused(x)
+                : show === 'paused' ? isPaused
                 : show === 'alerts' ? x => x.alerts.length > 0 : null), [show]);
 
             const openMenu = (x, e) => {
@@ -389,7 +400,8 @@
                 });
             };
             const chips = [['all', t('all')], ['online', t('online')], ...(counts.unread || show === 'unread' ? [['unread', t('crNodesNotRead')]] : []),
-                           ['offline', t('offline')], ['alerts', t('alerts')]];
+                           ['offline', t('offline')], ...(counts.paused || show === 'paused' ? [['paused', t('paused')]] : []),
+                           ['alerts', t('alerts')]];
             return (
                 <>
                     <CrTable id="dash-clusters" columns={columns} rows={rows} rowKey={x => x.c.id} filter={filter} searchable
@@ -770,10 +782,13 @@
                     <span className="cr-ico" aria-hidden="true"><Icon /></span>
                 </button>
             );
+            // LW Dec 2026 - paused is no outage: its own word, and who paused it and why under the head
+            const paused = cluster.paused === true;
             return (
+                <>
                 <CrObjectHeader kind="cluster" icon={<Icons.Database />} name={clusterLabel(cluster)} id={cluster.host}
-                    status={<CrStateBadge state={cluster.connected ? 'online' : 'offline'} />}
-                    badges={healthBadge}
+                    status={<CrStateBadge state={paused ? 'paused' : cluster.connected ? 'online' : 'offline'} />}
+                    badges={<>{healthBadge}<CrAddedTwice cluster={cluster} /></>}
                     meta={[
                         info && info.standalone && { key: 'mode', label: t('type'), value: t('crStandalone') },
                         guests && { key: 'guests', label: t('guests'), value: `${guests.running}/${guests.total} ${t('running').toLowerCase()}` },
@@ -789,6 +804,87 @@
                             {icon(Icons.Trash, t('deleteCluster'), onDelete, ' cr-icon-danger')}
                         </>
                     )} />
+                {paused && (
+                    <div className="cr-callout cr-callout-info" role="status" data-cr-cl-paused="">
+                        <Icons.Pause className="w-4 h-4" />
+                        <div><CrClusterPausedNote cluster={cluster} /></div>
+                    </div>
+                )}
+                </>
+            );
+        }
+
+        // LW Dec 2026 - a Proxmox VE cluster that is configured twice (the same cluster id, PVE 9.3+): said on
+        // both entries, nothing is blocked for it
+        function CrAddedTwice({ cluster }) {
+            const { t } = useTranslation();
+            const others = Array.isArray(cluster.also_added_as) ? cluster.also_added_as : [];
+            if (!others.length) return null;
+            const names = others.map(o => o.name || o.id).join(', ');
+            return (
+                <span data-cr-added-twice="" title={crFill(t('crClAddedTwiceHint'), { names })}>
+                    <CrBadge tone="warning">{t('crClAddedTwice')}</CrBadge>
+                </span>
+            );
+        }
+
+        // who paused a cluster, when, the note, and what that means
+        function CrClusterPausedNote({ cluster }) {
+            const { t } = useTranslation();
+            const at = cluster.paused_at ? new Date(cluster.paused_at) : null;
+            const when = at && !isNaN(at.getTime()) ? crFmtDate(at, { second: undefined }) : '-';
+            return (
+                <>
+                    <p data-cr-cl-paused-by="">{crFill(t('crClPausedBy'), { user: cluster.paused_by || '-', time: when })}</p>
+                    {cluster.paused_note && <p className="cr-cl-pause-note" data-cr-cl-paused-note="">{cluster.paused_note}</p>}
+                    <p className="cr-muted">{t('crClPausedHint')}</p>
+                </>
+            );
+        }
+
+        // the question before a pause, with the optional note
+        function CrClusterPauseDialog({ cluster, busy, onCancel, onConfirm }) {
+            const { t } = useTranslation();
+            const [note, setNote] = useState('');
+            return (
+                <CrUpdDialog id="cl-pause" title={crFill(t('crClPauseDialogTitle'), { name: clusterLabel(cluster) })}
+                    sub={t('crClPauseHint')} busy={busy} onCancel={onCancel}
+                    footer={(
+                        <>
+                            <CrButton onClick={onCancel} disabled={busy} data-cr-cl-pause-cancel="">{t('cancel')}</CrButton>
+                            <CrButton variant="primary" onClick={() => onConfirm(note.trim())} disabled={busy} data-cr-cl-pause-go="">{t('crClPause')}</CrButton>
+                        </>
+                    )}>
+                    <div className="cr-nc-form">
+                        <CrNcField id="cl-pause-note" label={t('crClPauseNote')} wide hint={`${t('crClPauseNoteHint')} ${note.length} / 500`}>
+                            <textarea id="cr-nc-cl-pause-note" className="cr-input cr-nc-textarea" rows={3} maxLength={500} value={note}
+                                onChange={e => setNote(e.target.value)} data-cr-cl-pause-note="" />
+                        </CrNcField>
+                    </div>
+                </CrUpdDialog>
+            );
+        }
+
+        // LW Dec 2026 - pause and resume, in the settings of a cluster. Paused, PegaProx keeps its configuration
+        // and makes no call to it until it is resumed. onPause(note) and onResume answer whether it worked; without
+        // canEdit the state is shown and nothing can be changed here
+        function CrClusterPause({ cluster, canEdit, busy, onPause, onResume }) {
+            const { t } = useTranslation();
+            const [asking, setAsking] = useState(false);
+            const paused = cluster.paused === true;
+            return (
+                <CrPanel title={t('crClPauseTitle')} data-cr-cl-pause={paused ? 'paused' : 'running'}
+                    actions={canEdit && (paused
+                        ? <CrButton variant="primary" icon={<Icons.Play />} onClick={onResume} disabled={busy} data-cr-cl-resume="">{t('crClResume')}</CrButton>
+                        : <CrButton icon={<Icons.Pause />} onClick={() => setAsking(true)} disabled={busy} data-cr-cl-pause-open="">{t('crClPause')}</CrButton>)}>
+                    {paused
+                        ? <div className="cr-callout cr-callout-info" role="status"><Icons.Pause className="w-4 h-4" /><div><CrClusterPausedNote cluster={cluster} /></div></div>
+                        : <p className="cr-cl-pause-fine">{t('crClPauseHint')}</p>}
+                    {asking && (
+                        <CrClusterPauseDialog cluster={cluster} busy={busy} onCancel={() => setAsking(false)}
+                            onConfirm={async (note) => { if (await onPause(note)) setAsking(false); }} />
+                    )}
+                </CrPanel>
             );
         }
 

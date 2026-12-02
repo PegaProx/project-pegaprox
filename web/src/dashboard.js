@@ -1473,6 +1473,10 @@
             const hasOfflineNodes = offlineNodesCount > 0;
             // rename, re-configure, delete and regroup belong on the active instance (#625)
             const { haReadOnly } = useAuth();
+            // LW Dec 2026 - Corporate Redesigned says paused, not offline, for a cluster an admin paused
+            const { isCorpRedesigned } = useLayout();
+            const crPaused = isCorpRedesigned && cluster.paused === true;
+            const crTwice = isCorpRedesigned && Array.isArray(cluster.also_added_as) && cluster.also_added_as.length > 0;
 
             const statusColor = cluster.connected === false
                 ? 'bg-red-500' : hasOfflineNodes
@@ -1483,8 +1487,8 @@
             if (isCorporate) {
                 const isSelected = selectedCluster?.id === cluster.id;
                 const isExpanded = expandedSidebarClusters?.[cluster.id];
-                const clrStatusDot = cluster.connected === false ? '#f54f47' : hasOfflineNodes ? '#efc006' : cluster.status === 'running' ? '#60b515' : '#728b9a';
-                const clusterIcon = <Icons.Database className="w-4 h-4 flex-shrink-0" style={{color: cluster.connected === false ? 'var(--color-error)' : hasOfflineNodes ? 'var(--color-warning)' : 'var(--corp-accent)'}} />;
+                const clrStatusDot = crPaused ? '#728b9a' : cluster.connected === false ? '#f54f47' : hasOfflineNodes ? '#efc006' : cluster.status === 'running' ? '#60b515' : '#728b9a';
+                const clusterIcon = <Icons.Database className="w-4 h-4 flex-shrink-0" style={{color: crPaused ? 'var(--corp-text-muted)' : cluster.connected === false ? 'var(--color-error)' : hasOfflineNodes ? 'var(--color-warning)' : 'var(--corp-accent)'}} />;
                 return (
                     <div
                         onClick={() => setSelectedCluster(cluster)}
@@ -1510,7 +1514,9 @@
                         {clusterIcon}
                         <span className="truncate flex-1 font-medium">{cluster.display_name || cluster.name}</span>
                         {cluster.cluster_type === 'xcpng' && <span className="text-[9px] px-1 py-0 font-medium rounded" style={{background: 'rgba(34,211,238,0.12)', color: '#22d3ee'}}>XCP - Tech Preview</span>}
-                        {cluster.connected === false && <span className="text-[9px] px-1 py-0 font-medium" style={{background: 'rgba(245,79,71,0.15)', color: '#f54f47'}}>OFFLINE</span>}
+                        {crPaused && <span className="text-[9px] px-1 py-0 font-medium" data-cr-tree-paused="" title={cluster.paused_note || undefined} style={{background: 'rgba(114,139,154,0.18)', color: 'var(--corp-text-secondary)'}}>{t('paused')}</span>}
+                        {crTwice && <span className="text-[9px] px-1 py-0 font-medium" data-cr-tree-twice="" title={(t('crClAddedTwiceHint') || '').replace('{names}', cluster.also_added_as.map(o => o.name || o.id).join(', '))} style={{background: 'rgba(239,192,6,0.15)', color: '#efc006'}}>2&#215;</span>}
+                        {cluster.connected === false && !crPaused && <span className="text-[9px] px-1 py-0 font-medium" style={{background: 'rgba(245,79,71,0.15)', color: '#f54f47'}}>OFFLINE</span>}
                         {hasOfflineNodes && cluster.connected !== false && <span className="text-[9px] px-1 py-0 font-medium" style={{background: 'rgba(239,192,6,0.15)', color: '#efc006'}}>{offlineNodesCount}&#9888;</span>}
                         {cluster.connected !== false && (hwHealth === 'critical' || hwHealth === 'warning') && <span className="text-[9px] px-1 py-0 font-medium rounded" title={t('degradedHardware') || 'Degraded hardware'} style={{background: hwHealth === 'critical' ? 'rgba(245,79,71,0.15)' : 'rgba(239,192,6,0.15)', color: hwHealth === 'critical' ? '#f54f47' : '#efc006'}}>HW&#9888;</span>}
                         <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{background: clrStatusDot}} />
@@ -21194,6 +21200,34 @@
                 }
             };
 
+            // LW Dec 2026 - pause and resume of a cluster (Corporate Redesigned settings). Answers whether it
+            // worked, so the dialog stays open on a refusal; the list is read again either way
+            const [clusterPauseBusy, setClusterPauseBusy] = useState(false);
+            const handleClusterPause = async (cluster, pause, note) => {
+                if (haReadOnly) { haRefusedRef.current?.(); return false; }  // the active acts (#625)
+                setClusterPauseBusy(true);
+                try {
+                    const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cluster.id)}/${pause ? 'pause' : 'resume'}`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                        body: JSON.stringify(pause ? { note: note || '' } : {}),
+                    });
+                    const ok = !!(r && r.ok);
+                    if (ok) {
+                        addToast(t(pause ? 'crClPauseDone' : 'crClResumeDone'));
+                    } else {
+                        const err = r ? await r.json().catch(() => ({})) : {};
+                        addToast(err.error || t(pause ? 'crClPauseFailed' : 'crClResumeFailed'), 'error');
+                    }
+                    await fetchClusters();
+                    return ok;
+                } catch (error) {
+                    addToast(t(pause ? 'crClPauseFailed' : 'crClResumeFailed'), 'error');
+                    return false;
+                } finally {
+                    setClusterPauseBusy(false);
+                }
+            };
+
             // #717 — drop pinned SSH host keys for a cluster whose node host key changed
             // (CIS hardening / reinstall) so the next connect re-pins, without deleting the cluster.
             const handleRepinHostKeys = async (clusterId) => {
@@ -27617,6 +27651,15 @@
                                         {/* Settings Tab */}
                                         {activeTab === 'settings' && (
                                             <div className={`grid grid-cols-1 lg:grid-cols-2 ${isCorporate ? 'gap-3' : 'gap-6'}`}>
+                                                {/* LW Dec 2026 - pause and resume; the site that leads a cluster of another site does that */}
+                                                {isCorpRedesigned && !selectedCluster.fed && selectedCluster.cluster_type !== 'esxi' && (
+                                                    <div className="lg:col-span-2">
+                                                        <CrClusterPause key={selectedCluster.id} cluster={selectedCluster} busy={clusterPauseBusy}
+                                                            canEdit={!haReadOnly && can('cluster.config')}
+                                                            onPause={(note) => handleClusterPause(selectedCluster, true, note)}
+                                                            onResume={() => handleClusterPause(selectedCluster, false)} />
+                                                    </div>
+                                                )}
                                                 <div className={isCorporate ? 'border border-proxmox-border p-4 space-y-4' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6 space-y-6'}>
                                                     <h3 className={isCorporate ? 'font-semibold text-sm' : 'font-semibold'}>{t('balancingConfig')}</h3>
                                                     

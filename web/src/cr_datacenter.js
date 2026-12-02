@@ -33,6 +33,8 @@
             const c = x.cluster || {};
             if (c.cluster_type === 'esxi') return { state: 'unsupported' };
             if (!x.canStatus) return { state: 'forbidden' };
+            // LW Dec 2026 - paused by an admin: no status is read, and that is no outage
+            if (c.paused === true) return { state: 'paused' };
             if (c.connected === false) return { state: 'disconnected', error: c.connection_error || '' };
             const answers = [];
             if (x.entry && x.entry.data) answers.push({ data: x.entry.data, at: new Date(x.entry.lastUpdate).getTime() || 0 });
@@ -125,6 +127,7 @@
         function crDcInfra(x) {
             const c = x.cluster;
             if (!c) return { level: 'unknown', items: [] };
+            if (c.paused === true) return { level: 'unknown', items: [] };
             if (c.connected === false) {
                 const { per } = crInventory([c], {});
                 return { level: 'critical', items: crAlerts([c], per, x.t) };
@@ -440,11 +443,11 @@
             const cl = data && data.cluster;
             const conn = (
                 <CrDcCell id="connection" label={t('crDcConnection')} icon={<Icons.Link />}
-                    state={kind === 'esxi' ? 'unsupported' : c.connected === false ? 'disconnected' : 'connected'}
-                    tone={c.connected === false ? 'error' : kind === 'esxi' ? 'neutral' : 'success'}
-                    value={c.connected === false ? t('crDcNotConnected') : t('crDcConnected')}>
+                    state={kind === 'esxi' ? 'unsupported' : c.paused === true ? 'paused' : c.connected === false ? 'disconnected' : 'connected'}
+                    tone={c.paused === true ? 'neutral' : c.connected === false ? 'error' : kind === 'esxi' ? 'neutral' : 'success'}
+                    value={c.paused === true ? t('paused') : c.connected === false ? t('crDcNotConnected') : t('crDcConnected')}>
                     <CrDcLine id="conn-basis">{t('crDcConnBasis')}</CrDcLine>
-                    {c.connected === false && c.connection_error && <CrDcLine id="conn-error" tone="error">{c.connection_error}</CrDcLine>}
+                    {c.connected === false && c.paused !== true && c.connection_error && <CrDcLine id="conn-error" tone="error">{c.connection_error}</CrDcLine>}
                     {cl && cl.standalone === true && st.data.nodes.total === 1 && <CrDcLine id="conn-kind">{crFill(t('crDcStandaloneNode'), { name: cl.name || '' })}</CrDcLine>}
                     {cl && cl.standalone === false && kind === 'proxmox' && cl.name && <CrDcLine id="conn-kind">{`${t('crPveCluster')}: ${cl.name}`}</CrDcLine>}
                     {kind === 'xcpng' && <CrDcLine id="conn-kind">{t('crDcXcpPool')}</CrDcLine>}
@@ -676,6 +679,7 @@
                     case 'forbidden': return box('info', Icons.Info, t('crDcForbidden'));
                     case 'unsupported': return box('info', Icons.Info, t('crDcUnsupported'));
                     case 'disconnected': return box('error', Icons.AlertCircle, t('crDcDisconnected'), c.connection_error || '');
+                    case 'paused': return box('info', Icons.Pause, t('paused'), t('crClPausedHint'));
                     case 'failed': return box('error', Icons.AlertCircle, crFill(t('crDcFailed'), { why }));
                     case 'empty': return box('warning', Icons.AlertTriangle, t('crDcEmpty'), crFill(t('crDcAnsweredAt'), { time: clock(st.at) }));
                     case 'unread': return box('warning', Icons.AlertTriangle, t('crDcUnread'));
