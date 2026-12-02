@@ -14,7 +14,9 @@ o2cb comes up only with all of them there.
   the rule  count: the domain's target (3, 4 or 5) once that many LUNs can carry one,
             else 4 or 3 when there are that many, else 1; never 2. Heartbeat LUNs always
             carry one. Picked fewest first over the arrays; an array that would carry half
-            or more needs the admin's word (the primary array, whose loss fences).
+            or more needs the admin's word (the primary array, whose loss fences). An even
+            count on two arrays puts half on each, and the loss of either fences: one region
+            more or one fewer then, where the LUNs and the target allow it.
   a change  dead regions first (their LUN is gone on a running node), one node at a time;
             then the additions, every node at once; then the other removals, one region
             and one node at a time. A node with a mount lets a region go only while it has
@@ -254,7 +256,8 @@ def per_array(chosen, by):
 
 def placement_verdict(counts, total, primary=''):
     """(verdict, array): single, one_array, spread (no array carries half), half_on (that
-    array carries half or more, with 2 arrays at least), none."""
+    array carries half or more, with 2 arrays at least; on an even split over two arrays both
+    do, see halves), none."""
     if total <= 0:
         return 'none', ''
     if total == 1:
@@ -268,8 +271,24 @@ def placement_verdict(counts, total, primary=''):
     return 'half_on', worst[0]
 
 
+def halves(counts, total, primary=''):
+    """The arrays whose outage alone fences every node, the primary first: the one that
+    carries half or more, or both of two arrays that carry half each. [] for one array."""
+    if total < 2 or len(counts) < 2:
+        return []
+    return sorted((a for a, c in counts.items() if 2 * c >= total), key=lambda a: (a != primary, a))
+
+
 def ack_key(array):
-    return f'half_on:{array}'[:ocfs2_state.PLACEMENT_ACK_MAX]
+    """What an acknowledgement is kept as: the array that carries half or more, or both
+    arrays of an even split (no array name has a comma)."""
+    names = [array] if isinstance(array, str) else sorted(array)
+    return f"half_on:{','.join(names)}"[:ocfs2_state.PLACEMENT_ACK_MAX]
+
+
+def halves_words(arrays, capital=False):
+    """'the array of target x' or 'A and B' for the arrays of halves()."""
+    return ' and '.join(array_words(a, capital and not k) for k, a in enumerate(arrays))
 
 
 def want_count(n, target, forced=0):
@@ -311,7 +330,9 @@ def region_plan(luns, current, *, target=ocfs2_state.REGION_TARGET_DEFAULT, prim
     go whatever happens (a deleted datastore, a released LUN, a dead region).
 
     {'chosen' (the order the nodes will have), 'add', 'remove', 'count', 'want', 'tolerance',
-    'per_array', 'verdict', 'half_on', 'ack_key', 'short', 'spares_needed', 'three_for_spread'}."""
+    'per_array', 'verdict', 'half_on', 'halves', 'ack_key', 'short', 'spares_needed',
+    'three_for_spread', 'odd_for_two' ({'count', 'arrays'} of the even split it avoided, or
+    None)}."""
     by = {lun['wwid']: lun for lun in luns}
     gone = set(leaving)
     cur = [w for w in current if w in by]
@@ -331,14 +352,28 @@ def region_plan(luns, current, *, target=ocfs2_state.REGION_TARGET_DEFAULT, prim
         alt = _choose(start, pool, PIN_CUT, by, cur, primary)
         if placement_verdict(per_array(alt, by), len(alt), primary)[0] == 'spread':
             chosen, verdict, half, three = alt, 'spread', '', True
+    odd = None
+    even = halves(per_array(chosen, by), len(chosen), primary)
+    if len(even) == 2:
+        # two arrays at half each: the outage of either one fences every node. One region more
+        # (at most one past the target) or else one fewer leaves only one of them at half
+        low = max(len(start), min(PIN_CUT, n) if mounted and len(cur) >= PIN_CUT else 1)
+        for k in (len(chosen) + 1, len(chosen) - 1):
+            alt = _choose(start, pool, k, by, cur, primary) if low <= k <= min(n, target + 1, REGIONS_MAX) else []
+            if len(alt) == k and len(halves(per_array(alt, by), k)) < 2:
+                odd = {'count': len(chosen), 'arrays': even}
+                chosen = alt
+                verdict, half = placement_verdict(per_array(chosen, by), k, primary)
+                break
+    hv = halves(per_array(chosen, by), len(chosen), primary) if verdict == 'half_on' else []
     add = [w for w in chosen if w not in cur]
     order = [w for w in cur if w in chosen] + add
     short = bool(mounted and cur and len(chosen) < PIN_CUT and len(cur) >= PIN_CUT)
     return {'chosen': order, 'add': add, 'remove': [w for w in cur if w not in chosen], 'count': len(chosen),
             'want': want, 'tolerance': ocfs2_eval.tolerance(len(chosen)), 'per_array': per_array(chosen, by),
-            'verdict': verdict, 'half_on': half, 'ack_key': ack_key(half) if verdict == 'half_on' else '',
+            'verdict': verdict, 'half_on': half, 'halves': hv, 'ack_key': ack_key(hv) if hv else '',
             'short': short, 'spares_needed': max(0, PIN_CUT - len(chosen)) if short else 0,
-            'three_for_spread': three}
+            'three_for_spread': three, 'odd_for_two': odd}
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +865,9 @@ def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
     if reorder:
         got = FL._install(shells, reorder, files={ocfs2_files.CLUSTER_CONF: want})
         FL._require(run, step, got, 'cluster.conf in the order the regions were added')
+    else:
+        run.log(step, 'ok', f"cluster.conf lists the regions in their order already: "
+                            f"{', '.join(running) or 'no running node'}")
     if down:
         step = 'regions-offline'
         run.check(step)
@@ -881,8 +919,10 @@ def region_facts(rp, before, after, cands, arrays, *, primary='', acked=False, o
         'add': list(rp['add']), 'remove': list(rp['remove']),
         'count_before': len(before), 'count_after': len(after),
         'tolerance_before': ocfs2_eval.tolerance(len(before)), 'tolerance_after': ocfs2_eval.tolerance(len(after)),
-        'per_array_after': rp['per_array'], 'verdict_after': rp['verdict'], 'half_on_array': rp['half_on'],
-        'primary_array': primary,
+        'per_array_after': rp['per_array'], 'verdict_after': rp['verdict'],
+        # only where an array carries half: on one array the verdict says it all
+        'half_on_array': rp['half_on'] if rp['verdict'] == 'half_on' else '',
+        'half_on_arrays': list(rp['halves']), 'primary_array': primary,
         'arrays': {a['key']: {'label': a['label'], 'source': a['source'], 'evidence': a['evidence']}
                    for a in arrays.values() if a['key']},
         'ack_needed': rp['verdict'] == 'half_on', 'acked': bool(acked), 'pinned': bool(rp['short']),
@@ -1002,7 +1042,12 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
         _set_items(p, d, facts)
     p.add(feasible({'count': len(current), 'dead': dead_u, 'remove': rest, 'after': rp['count']},
                    {n: facts[n] for n in running}, mounted_after=mounted_after and bool(running)))
-    if rp['verdict'] == 'half_on' and not acked:
+    if rp['verdict'] == 'half_on' and not acked and len(rp['halves']) == 2:
+        p.add(_item('placement_needs_ack', 'refusal',
+                    f"{halves_words(rp['halves'], True)} would each carry {rp['per_array'].get(rp['half_on'])} of "
+                    f"{rp['count']} regions: the outage of either one fences every node. Acknowledge that, or add a "
+                    f"heartbeat LUN on a third array or site."))
+    elif rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal',
                     f"{array_words(rp['half_on'], True)} would carry {rp['per_array'].get(rp['half_on'])} of {rp['count']} regions: its "
                     f"outage fences every node. Acknowledge it as the primary array, or add a heartbeat LUN on a third "
@@ -1012,6 +1057,7 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     if rp['three_for_spread']:
         p.add(_item('regions_three_for_spread', 'info', 'Three regions on three arrays: any one array may fail; a '
                                                         'fourth would put half of them on one array.'))
+    _odd_item(p, rp)
     for w in rp['add']:
         if not by[w]['eligible'] and by[w]['role'] == 'datastore':
             p.add(_item('region_not_fit', 'refusal', f'{w} cannot carry a region: '
@@ -1091,6 +1137,10 @@ def _placement_items(p, rp, acked):
         p.add(_item('placement_one_array', 'warning',
                     f"Every heartbeat region sits on {array_words(rp['half_on'])}: an outage of that array fences "
                     f"every node of the domain at once."))
+    elif rp['verdict'] == 'half_on' and acked and len(rp['halves']) == 2:
+        p.add(_item('placement_primary_array', 'warning',
+                    f"{halves_words(rp['halves'], True)} each carry half of the regions: the outage of either one "
+                    f"fences every node."))
     elif rp['verdict'] == 'half_on' and acked:
         p.add(_item('placement_primary_array', 'warning',
                     f"{array_words(rp['half_on'], True)} carries half or more of the regions: its outage fences every node; the outage "
@@ -1101,6 +1151,15 @@ def _placement_items(p, rp, acked):
     elif rp['verdict'] == 'spread':
         p.add(_item('placement_spread', 'info', 'No array carries half of the regions: the outage of any one array '
                                                 'leaves the domain running.'))
+
+
+def _odd_item(p, rp):
+    odd = rp.get('odd_for_two')
+    if odd:
+        p.add(_item('regions_odd_for_two_arrays', 'info',
+                    f"{rp['count']} regions rather than {odd['count']}: with {odd['count']}, "
+                    f"{halves_words(odd['arrays'])} would each carry half of them, and the outage of either one would "
+                    f"fence every node."))
 
 
 def change_steps(p, ch):
@@ -1427,10 +1486,15 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False):
         p.add(_item('regions_none', 'refusal', 'No LUN of the domain is there on every node to carry a region.'))
         return False
     acked = p.params['placement_ack'] or (rp['ack_key'] and d.get('placement_ack') == rp['ack_key'])
-    if rp['verdict'] == 'half_on' and not acked:
+    if rp['verdict'] == 'half_on' and not acked and len(rp['halves']) == 2:
+        p.add(_item('placement_needs_ack', 'refusal', f"{halves_words(rp['halves'], True)} would each carry half of "
+                                                      f"the regions, and the outage of either one fences every node: "
+                                                      f"acknowledge that."))
+    elif rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal', f"{array_words(rp['half_on'], True)} would carry half or more of the regions: "
                                                       f"acknowledge it as the primary array."))
     _placement_items(p, rp, acked)
+    _odd_item(p, rp)
     by = {c['wwid']: c for c in cands}
     _fast_items(p, d, rp, per_array([w for w in current if w in by], by), len(current), repair=True)
     uuid_of = {r['wwid']: r['uuid'] for r in d['regions']}
@@ -1555,6 +1619,11 @@ def run_heartbeat_release(run, plan):
     def body(shells, trail, left, step):
         step[0] = 'regions'
         after = apply_change(run, trail, shells, d, plan.ctx['region_change'], left)
+        step[0] = 'database'
+        run.check(step[0])
+        # the placement the release leaves was acknowledged with it
+        _save_policy(run, d, plan)
+        run.log(step[0], 'ok', f"{', '.join(wwids)} forgotten; {len(after['regions'])} region(s) kept")
         return f"heartbeat LUN(s) {', '.join(wwids)} released; {len(after['regions'])} regions, each LUN keeps " \
                f"its filesystem"
     _job(run, plan, 'ocfs2.heartbeat.release', f"OCFS2 domain {d['name']}: release of {', '.join(wwids)}", body)
@@ -1586,6 +1655,7 @@ def run_regions_apply(run, plan):
             ocfs2_state.clear_pending(d['name'], run.cluster_id, plan.ctx['takeover'])
             run.log(step[0], 'ok', f"The unfinished region change of job {plan.ctx['takeover']} is ended")
         _save_policy(run, d, plan)
+        run.log(step[0], 'ok', f"{len(after['regions'])} region(s) and the policy kept")
         return f"{len(after['regions'])} regions" + ('' if ch else ', nothing changed on the nodes')
     _job(run, plan, 'ocfs2.regions.apply', f"OCFS2 domain {d['name']}: heartbeat regions", body)
 
@@ -1619,6 +1689,7 @@ def _run_offline(run, plan, shells, d, step, trail):
     run.check(step[0])
     ocfs2_state.rewrite_regions(d['name'], run.cluster_id, drop=off['drop'], add=off['add'],
                                 expect_generation=ocfs2_files.generation(nxt), **_policy(plan))
+    run.log(step[0], 'ok', f"{len(nxt['regions'])} region(s) and the policy kept")
     # kept: the nodes keep the new regions, nothing is taken back
     trail.undo = []
     done = f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
@@ -1669,11 +1740,16 @@ def plan_domain_create(p, nodes, probes, threshold, data, hb, labels):
                     f'not fence every node. Add {PIN_CUT - able} small heartbeat LUN(s), or confirm the single region '
                     f'(single_region_ack).'))
     acked = params.get('placement_ack') or False
-    if rp['verdict'] == 'half_on' and not acked:
+    if rp['verdict'] == 'half_on' and not acked and len(rp['halves']) == 2:
+        p.add(_item('placement_needs_ack', 'refusal',
+                    f"{halves_words(rp['halves'], True)} would each carry half of the regions, and the outage of either "
+                    f"one fences every node: acknowledge that, or add a heartbeat LUN on a third array or site."))
+    elif rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal',
                     f"{array_words(rp['half_on'], True)} would carry half or more of the regions: acknowledge it as the primary array, "
                     f"or add a heartbeat LUN on a third array or site."))
     _placement_items(p, rp, acked)
+    _odd_item(p, rp)
     for c in cands:
         if c['role'] == 'heartbeat' and not c['eligible']:
             p.add(_item('region_not_fit', 'refusal', f"{c['wwid']} cannot carry a region: "
@@ -1730,6 +1806,8 @@ def plan_datastore_add(p, d, nodes, probes, online, wwid):
             if p.facts.get('regions'):
                 p.facts['regions']['outcome'] = 'waiting_ack' if code == 'regions_wait_for_ack' else \
                     'waiting_switch' if code == 'regions_wait_for_switch' else 'none'
+        # why a new LUN stays out: it would split the regions evenly over two arrays
+        p.add([i for i in side.items if i['code'] == 'regions_odd_for_two_arrays'])
         p.ctx['region_change'] = None
         p.basis['regions'] = {'skipped': sorted({i['code'] for i in why})}
         return
@@ -1750,6 +1828,7 @@ def run_datastore_add(run, plan, shells, d_after):
     try:
         apply_change(run, trail, {n: s for n, s in shells.items() if n in ch['running'] + ch['down']}, d_after,
                      ch, left)
+        _save_policy(run, d_after, plan)
         return ''
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_files.Ocfs2FilesError,
             ocfs2_steps.StepError) as e:
@@ -1951,7 +2030,9 @@ def _region_view(look, regions, nodes_view, tols, out):
     best = region_plan(cands, current, target=target, primary=primary, mode='best', mounted=True)
     counts = per_array([w for w in current if w in by], by)
     verdict, half = placement_verdict(counts, len(current), primary)
-    acked = verdict == 'half_on' and (dom.get('placement_ack') == ack_key(half) or primary == half)
+    hv = halves(counts, len(current), primary) if verdict == 'half_on' else []
+    # an even split is acknowledged only as such: naming one of the two primary does not cover the other
+    acked = bool(hv) and (dom.get('placement_ack') == ack_key(hv) or (len(hv) == 1 and primary == half))
     able = sum(1 for c in cands if c['role'] == 'heartbeat' or (c['eligible'] and c['pref'] != 'exclude'))
     r = len(current)
     off = not ocfs2_state.online_regions_enabled()
@@ -1975,9 +2056,11 @@ def _region_view(look, regions, nodes_view, tols, out):
         out.append(ocfs2_eval.item('placement_one_array', 'info', f'Every heartbeat region sits on {array_words(half)}: '
                                                                    f'its outage fences every node.'))
     elif verdict == 'half_on':
-        out.append(ocfs2_eval.item('placement_half_on_one_array', 'info' if acked else 'warning',
-                                   f'{array_words(half, True)} carries {counts.get(half)} of {r} heartbeat regions: its outage fences '
-                                   f'every node' + (' (acknowledged as the primary array).' if acked else '.')))
+        said = (f'{halves_words(hv, True)} each carry {counts.get(half)} of {r} heartbeat regions: the outage of '
+                f'either one fences every node' + (' (acknowledged).' if acked else '.')) if len(hv) == 2 else \
+            (f'{array_words(half, True)} carries {counts.get(half)} of {r} heartbeat regions: its outage fences '
+             f'every node' + (' (acknowledged as the primary array).' if acked else '.'))
+        out.append(ocfs2_eval.item('placement_half_on_one_array', 'info' if acked else 'warning', said))
     for lun in luns.values():
         if lun.get('origin') == 'kept':
             out.append(ocfs2_eval.item('heartbeat_lun_kept', 'info',
@@ -1994,7 +2077,7 @@ def _region_view(look, regions, nodes_view, tols, out):
     return {
         'count': r, 'target': target, 'max': REGIONS_MAX,
         'tolerance': min(tols) if tols else None, 'tolerance_design': ocfs2_eval.tolerance(r),
-        'per_array': counts, 'verdict': verdict, 'primary_array': primary, 'acked': bool(acked),
+        'per_array': counts, 'verdict': verdict, 'half_on': hv, 'primary_array': primary, 'acked': bool(acked),
         'list': [{'position': x['position'], 'wwid': x['wwid'], 'uuid': x['uuid'],
                   'role': (luns.get(x['wwid']) or {}).get('role', x.get('role')),
                   'storeid': (luns.get(x['wwid']) or {}).get('storeid', ''),

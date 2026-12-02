@@ -64,6 +64,14 @@ def test_an_array_with_fewer_than_half_the_regions_does_not_fence_alone():
                luns=[{'wwid': DATA, 'role': 'datastore', 'array_key': 'array-c'}])
     (it,) = [i for i in D.apd_items(dom, domain(**GOOD))[0] if i['code'] == 'apd_partial_array']
     assert it['severity'] == 'info' and it['arrays'] == ['array-b', 'array-c']
+    # each one on its own, not both together
+    assert it['message'].startswith('Losing either array-b or array-c alone does not fence a node (4 regions in all)')
+    dom = dict(DOMAIN, regions=_regions('array-a', 'array-a', 'array-a', 'array-b'))
+    (it,) = [i for i in D.apd_items(dom, domain(**GOOD))[0] if i['code'] == 'apd_partial_array']
+    assert it['message'].startswith('Losing array-b alone does not fence a node')
+    dom = dict(DOMAIN, regions=_regions('array-a', 'array-b', 'array-c', 'array-d'))
+    (it,) = [i for i in D.apd_items(dom, domain(**GOOD))[0] if i['code'] == 'apd_partial_array']
+    assert it['message'].startswith('Losing any one of array-a, array-b, array-c or array-d alone does not fence')
     # two and two: losing either loses half the regions, which fences
     dom = dict(DOMAIN, regions=_regions('array-a', 'array-a', 'array-b', 'array-b'))
     assert 'apd_partial_array' not in [c for c, _n in codes(D.apd_items(dom, domain(**GOOD))[0])]

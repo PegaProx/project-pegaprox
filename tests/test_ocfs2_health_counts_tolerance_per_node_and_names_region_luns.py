@@ -7,7 +7,9 @@ cluster.conf names against the database, the order, the region LUNs domain.conf 
 SAN unit wait for, a region on another device than its LUN. Region LUNs get heartbeat codes
 for their paths, each LUN once. While a region change of the domain runs, a node between the
 old and the new set is an info, not an alarm. Every code that can alert has a fixed title.
-Plus the view the panel shows, full for cluster.admin and counts only for everybody else.
+Two arrays at half the regions each are both named, and only an acknowledgement of both turns
+the warning into a note. Plus the view the panel shows, full for cluster.admin and counts only
+for everybody else.
 
 MK Dec 2026
 """
@@ -85,6 +87,27 @@ def test_a_region_lun_down_to_one_path_has_its_own_code_and_counts_once(db):
     deg = [i for i in res['items'] if i['code'] in ('heartbeat_lun_degraded', 'paths_degraded') and i['node'] == 'node1']
     assert sorted((i['code'], i['wwid']) for i in deg) == sorted(
         [('heartbeat_lun_degraded', N.HB[0]), ('heartbeat_lun_degraded', N.HB[1]), ('heartbeat_lun_degraded', N.DATA)])
+
+
+def test_two_arrays_at_half_each_are_both_named_and_acknowledged_only_together(db):
+    arrays = {N.HB[0]: 'east', N.HB[1]: 'west', N.HB[2]: 'east', N.DATA: 'west'}
+    target(regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA], arrays=arrays)
+
+    def placement(**policy):
+        if policy:
+            ocfs2_state.set_region_policy(N.CLUSTER, CID, **policy)
+        res = look(H._managed_target(ocfs2_state.list_domains(CID)[0])['domain'])
+        (it,) = [i for i in res['items'] if i['code'] == 'placement_half_on_one_array']
+        return it, res['views']['ocfs2_regions']
+    it, view = placement()
+    assert it['severity'] == 'warning' and view['half_on'] == ['east', 'west'] and not view['acked']
+    assert it['message'] == 'East and west each carry 2 of 4 heartbeat regions: the outage of either one fences ' \
+                            'every node.'
+    # east named primary and acknowledged alone does not cover the outage of west
+    it, view = placement(primary_array='east', placement_ack='half_on:east')
+    assert it['severity'] == 'warning' and not view['acked']
+    it, view = placement(placement_ack='half_on:east,west')
+    assert it['severity'] == 'info' and view['acked'] and it['message'].endswith('(acknowledged).')
 
 
 def test_every_code_that_can_alert_has_a_title(db):

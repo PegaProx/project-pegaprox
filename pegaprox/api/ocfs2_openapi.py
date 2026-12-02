@@ -144,7 +144,7 @@ def _store_regions():
         'region_pref': {'type': 'string', 'enum': list(ocfs2_state.REGION_PREFS),
                         'description': 'whether the LUN should carry a heartbeat region (default auto)'},
         'placement_ack': {'type': 'boolean', 'description': 'accept that one array carries half or more of the '
-                                                            'heartbeat regions'},
+                                                            'heartbeat regions, or each of two carries half'},
     }
 
 
@@ -262,7 +262,7 @@ def _plan():
                    {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)}),
                 _q('primary_array', f'{creates}, regions-apply: the array whose outage the domain does not survive'),
                 _q('placement_ack', 'every op that may move regions: 1 accepts that one array carries half or more '
-                                    'of them (default 0)', _FLAG),
+                                    'of them, or each of two half (default 0)', _FLAG),
                 _q('single_region_ack', f'{creates}: 1 starts the domain with one region when fewer than 3 LUNs can '
                                         f'carry one (default 0)', _FLAG),
                 _q('keep_as_heartbeat', 'datastore-delete: 1 keeps the LUN as a heartbeat LUN when its region cannot '

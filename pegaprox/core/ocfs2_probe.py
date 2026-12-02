@@ -2081,15 +2081,22 @@ def parse_kmsg(sec):
     kept = [ln for ln in lines[:-1] if ln.strip()]
     if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
         kept = [_shifted(ln, drift) for ln in kept]
+    counts, last = kmsg_counts(kept)
+    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
+
+
+def kmsg_counts(lines):
+    """counts {kind: int} and last {kind: line} of kernel lines: each line counts for the first
+    kind of KMSG_KINDS that matches it."""
     counts = {k: 0 for k, _p in KMSG_KINDS}
     last = {}
-    for ln in kept:
+    for ln in lines:
         for kind, pat in KMSG_KINDS:
             if pat.search(ln):
                 counts[kind] += 1
                 last[kind] = ln[:400]
                 break
-    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
+    return counts, last
 
 
 @_defaults(enabled=None, running=None, status=None)

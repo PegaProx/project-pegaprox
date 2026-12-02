@@ -434,16 +434,22 @@ def _status_more(cluster_id, views, vmid_ok):
                             'job_running': pend['job_id'] in ids} if pend else None
         kept = {s['storeid']: s for s in d['datastores']} if d else {}
         luns = {x['wwid']: x for x in d['luns']} if d else {}
+        # the array of each LUN as the look found it; a probe's key a row keeps is only what it
+        # was when the LUN became a region, an admin's name is meant at once
+        rv = (v.get('views') or {}).get('ocfs2_regions') or {}
+        seen = {x.get('wwid'): x.get('array') for x in list(rv.get('list') or ()) + list(rv.get('candidates') or ())
+                if isinstance(x, dict)}
         for ds in v.get('datastores') or []:
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
             ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit',
                                                      'subclusters', 'overcommit_warn')} if row else None
             if vmid_ok is None:
-                # the LUN under it, cluster.admin only: the array an admin named, its place among
+                # the LUN under it, cluster.admin only: the array it sits on, its place among
                 # the heartbeat regions (None: it carries none) and whether it may carry one
                 lun = luns.get(row.get('wwid')) or {}
-                ds['array'] = lun.get('array_key') or None
+                named = lun.get('array_key') if lun.get('array_source') == 'admin' else ''
+                ds['array'] = named or seen.get(row.get('wwid')) or lun.get('array_key') or None
                 ds['region'] = lun.get('position')
                 ds['region_pref'] = lun.get('region_pref')
             ds.setdefault('mounted_on', None)

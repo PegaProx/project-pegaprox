@@ -6,7 +6,8 @@ one, and may take the place of a data region where the rule says so. Releasing h
 LUNs takes them off every node, other LUNs coming first where the domain needs them; a
 release that would leave fewer than 3 regions with a mount is refused and says how many can
 go now. That is also how a domain of three dedicated heartbeat LUNs moves its heartbeat to
-the datastores. Both need online heartbeat changes switched on.
+the datastores. Both need online heartbeat changes switched on. A release that leaves half the
+regions on each of two arrays names both: the outage of either one fences.
 
 MK Dec 2026
 """
@@ -81,3 +82,19 @@ def test_only_heartbeat_luns_are_released(env):
     FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.DATA], heartbeat=N.HB[:2], stores=(N.DATA,))
     p = plan(env, 'heartbeat-release', {'wwids': [N.DATA], 'placement_ack': False})
     assert [i['code'] for i in p.refusals] == ['release_not_heartbeat']
+
+
+def test_a_release_that_leaves_half_on_each_of_two_arrays_names_both(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA, N.FREE], heartbeat=list(N.HB), stores=(N.DATA, N.FREE),
+            arrays={N.HB[0]: 'east', N.HB[1]: 'west', N.HB[2]: 'north', N.DATA: 'east', N.FREE: 'west'})
+    env.pve.data['/storage'].append(dict(FREE_STORAGE))
+    # north goes, nothing can take its place: 2 and 2, and the outage of either array fences
+    p = plan(env, 'heartbeat-release', {'wwids': [N.HB[2]], 'placement_ack': False})
+    (it,) = [i for i in p.refusals if i['code'] == 'placement_needs_ack']
+    assert it['message'].startswith('East and west would each carry 2 of 4 regions: the outage of either one fences '
+                                    'every node.')
+    assert p.facts['regions']['half_on_arrays'] == ['east', 'west']
+    p = plan(env, 'heartbeat-release', {'wwids': [N.HB[2]], 'placement_ack': True})
+    assert p.ok, p.public()['refusals']
+    (it,) = [i for i in p.items if i['code'] == 'placement_primary_array']
+    assert it['message'] == 'East and west each carry half of the regions: the outage of either one fences every node.'

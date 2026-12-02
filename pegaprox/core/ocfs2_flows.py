@@ -2966,6 +2966,10 @@ def run_datastore_delete(run, plan):
         run.check(step)
         keep = bool(plan.ctx.get('keep_region'))
         ocfs2_state.delete_datastore(run.cluster_id, sid, keep_region=keep)
+        if plan.ctx.get('region_change'):
+            # the placement its region leaves behind was acknowledged with the removal
+            from pegaprox.core import ocfs2_regions
+            ocfs2_regions._save_policy(run, d, plan)
         run.log(step, 'ok', f'Datastore {sid} forgotten; {wwid} keeps its filesystem'
                 + (' and stays a heartbeat LUN of the domain' if keep else ''))
         _fstab_orig_left(run, 'files', removed)

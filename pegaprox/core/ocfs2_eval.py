@@ -93,6 +93,28 @@ def kmsg_time(line):
         return None
 
 
+def _born(domain):
+    """The Unix time the domain was created, None when it does not say."""
+    raw = (domain or {}).get('created_at')
+    if not isinstance(raw, str):
+        return None
+    try:
+        at = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def kmsg_lines(lines, domain):
+    """The kernel lines that can be about the domain: what a node logged before the domain
+    was created is about something else (another cluster, a test). A line without a time
+    stays."""
+    born = _born(domain)
+    if born is None:
+        return list(lines)
+    return [ln for ln in lines if kmsg_time(ln) is None or kmsg_time(ln) >= born]
+
+
 def item(code, severity, message, **where):
     assert severity in SEVERITIES
     out = {'code': code, 'severity': severity, 'message': message, 'node': None}
@@ -2108,7 +2130,7 @@ def heartbeat_set_items(look):
 def kmsg_items(look):
     """What the kernel logged on each node, with the age of 'Direct IO failed' told against
     whether a disk on the datastores still runs io_uring. The heartbeat, o2net and thin array
-    lines age in ocfs2_watch."""
+    lines age in ocfs2_watch. Lines from before the domain was created do not count."""
     items = []
     # whether no disk on the datastores runs io_uring now; not known without the guests and storages
     uring_gone = look.disks is not None and look.storages is not None and \
@@ -2118,9 +2140,9 @@ def kmsg_items(look):
         if k['state'] != 'ok':
             look.unknown.append(_unknown(n, 'kernel messages', k['error']))
             continue
-        c = k['counts']
+        c, lasts = ocfs2_probe.kmsg_counts(kmsg_lines(k['lines'], look.domain))
         if c['direct_io_failed']:
-            last = k['last']['direct_io_failed']
+            last = lasts['direct_io_failed']
             at = kmsg_time(last)
             if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
                 items.append(item('kmsg_direct_io_failed', 'warning',
@@ -2136,7 +2158,7 @@ def kmsg_items(look):
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
                                  ('dm_io_error', 'kmsg_dm_io_error', 'I/O errors on multipath maps')):
             if c[kind]:
-                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {k["last"][kind][:160]}',
+                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {lasts[kind][:160]}',
                                   node=n, count=c[kind]))
     return items
 

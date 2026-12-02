@@ -91,6 +91,8 @@ def test_with_o2cb_stopped_everywhere_the_files_are_rewritten_on_every_node(env)
     assert p.ctx['offline']['drop'] == [N.REGIONS[1]]
     row = run_job(env, 'regions-apply', APPLY)
     assert row['state'] == 'done', row
+    # both steps of the plan have their line
+    assert {s['id'] for s in p.steps} <= {s['step'] for s in row['steps'] if s['state'] == 'ok'}
     d = ocfs2_state.list_domains(CID)[0]
     assert N.HB[1] not in [r['wwid'] for r in d['regions']] and len(d['regions']) == 4
     for node in env.c.nodes.values():
@@ -146,3 +148,21 @@ def test_a_mount_gives_a_stopped_node_with_an_old_region_list_the_domains_files_
     other.mounts = {}
     p = plan(env, 'datastore-mount', {'storeid': 'ocfsdata'})
     assert 'heartbeat_region_set_differs' in {i['code'] for i in p.refusals}
+
+
+def test_with_o2cb_stopped_everywhere_half_on_each_of_two_arrays_names_both(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.DATA], heartbeat=N.HB[:2], stores=(N.DATA,),
+            arrays={N.HB[0]: 'east', N.HB[1]: 'west', N.DATA: 'east'})
+    for node in env.c.nodes.values():
+        stop(node)
+        node.gone = {N.DATA}
+    FR.online_regions(False)
+    # the data LUN is gone: the two heartbeat LUNs are left, one on each array
+    p = plan(env, 'regions-apply', APPLY)
+    (it,) = [i for i in p.refusals if i['code'] == 'placement_needs_ack']
+    assert it['message'] == 'East and west would each carry half of the regions, and the outage of either one ' \
+                            'fences every node: acknowledge that.'
+    p = plan(env, 'regions-apply', dict(APPLY, placement_ack=True))
+    assert p.ok, p.public()['refusals']
+    (it,) = [i for i in p.items if i['code'] == 'placement_primary_array']
+    assert 'either one' in it['message']

@@ -6,7 +6,8 @@ new region as a quorum region, a removal only once it left every node. domain.co
 both states while the change runs, and the database holds the change as pending until the
 end. A failure takes back what the job did, in reverse; a region whose removal the node
 refuses on the way back stays in the rows and on the nodes, the job ends partial and names
-the nodes. A job that finds the nodes otherwise than its plan changes nothing.
+the nodes. A job that finds the nodes otherwise than its plan changes nothing. Every step the
+plan lists has its line in the job log, also one that found nothing to do.
 
 MK Dec 2026
 """
@@ -110,3 +111,21 @@ def test_a_job_that_finds_the_nodes_otherwise_than_its_plan_changes_nothing(env)
     assert row['state'] == 'failed' and 'changed since the plan' in row['error']
     assert [c for c in env.c.calls if c[1] == 'region'] == []
     assert regions() == list(N.HB)
+
+
+@pytest.mark.parametrize('op,params', [
+    ('heartbeat-release', RELEASE),
+    # the data LUN comes in as the fourth region
+    ('regions-apply', {'region_target': 4, 'primary_array': None, 'placement_ack': False, 'adopt': False,
+                       'absent_ok': False}),
+    # as planned already: the database step alone
+    ('regions-apply', {'region_target': 3, 'primary_array': None, 'placement_ack': False, 'adopt': False,
+                       'absent_ok': False}),
+])
+def test_every_step_the_plan_lists_has_its_line_in_the_job_log(env, op, params):
+    p = plan(env, op, params)
+    row = run_job(env, op, params)
+    assert row['state'] == 'done', row
+    logged = {s['step'] for s in row['steps'] if s['state'] == 'ok'}
+    assert [s['id'] for s in p.steps if s['id'] not in logged] == []
+    assert 'database' in [s['id'] for s in p.steps]

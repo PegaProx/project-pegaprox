@@ -2,7 +2,8 @@
 endangers guests (a datastore not mounted, read-only or hanging, cluster.conf that differs,
 failed heartbeat regions, Direct IO errors, a LUN without a path), warnings for what makes
 the next failure worse. A node or a part of it that could not be read is unknown, which no
-warning hides and no 'ok' covers; a known critical is never hidden behind an unknown.
+warning hides and no 'ok' covers; a known critical is never hidden behind an unknown. What
+the kernel logged before the domain was created is not about it.
 
 The local alloc window, LAWinMoves between two runs, and returning freed space to the array
 (fstrim.timer when the LUN takes unmap) are checked here too.
@@ -135,6 +136,22 @@ def test_direct_io_failed_in_the_kernel_log_is_critical():
     assert item['severity'] == 'critical' and 'io_uring' in item['message']
     res = check(domain(per_node={2: {'kmsg_extra': ['2026-11-28T22:10:01,0+01:00 dm-10: attempt to access beyond end of device']}}, **GOOD))
     assert 'kmsg_beyond_end' in codes(res, 'warning')
+
+
+def test_kernel_lines_from_before_the_domain_was_created_are_not_about_it():
+    lines = ['2026-11-28T22:10:01,0+01:00 (kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5',
+             '2026-11-28T22:10:02,0+01:00 dm-10: attempt to access beyond end of device',
+             '2026-11-28T22:10:03,0+01:00 (mount.ocfs2,4712,1):ocfs2_find_slot:440 ERROR: no free slots available',
+             '2026-11-28T22:10:04,0+01:00 OCFS2: ERROR (device dm-10): ocfs2_validate_inode_block: bad inode',
+             '2026-11-28T22:10:05,0+01:00 I/O error, dev dm-11, sector 2185 op 0x1:(WRITE) flags 0x800']
+    kinds = {'kmsg_direct_io_failed', 'kmsg_beyond_end', 'kmsg_no_free_slots', 'kmsg_ocfs2_error', 'kmsg_dm_io_error'}
+    probes = domain(per_node={2: {'kmsg_extra': lines}}, **GOOD)
+    # a test cluster on the node logged them at 21:10 UTC, twenty minutes before the domain was made
+    assert not kinds & codes(check(probes, dict(DOMAIN, created_at='2026-11-28T21:30:00+00:00')))
+    res = check(probes, dict(DOMAIN, created_at='2026-11-28T21:00:00+00:00'))
+    assert kinds <= codes(res)
+    item = next(i for i in res['items'] if i['code'] == 'kmsg_dm_io_error')
+    assert item['count'] == 1 and 'dev dm-11' in item['message']
 
 
 

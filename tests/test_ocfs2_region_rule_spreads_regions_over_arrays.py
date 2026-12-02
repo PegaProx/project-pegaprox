@@ -6,8 +6,11 @@ the boot dependencies. Heartbeat LUNs always carry one. A domain with a mount an
 never plans below 3 (o2cb pins them); what it cannot reach is short, with the spares it
 needs. The pick goes fewest first over the arrays, the primary array first among equals,
 a current region before a new one, a preferred LUN before the others, an excluded one never.
-With target 4, three regions on three arrays beat four with half on one. The verdict says
-whether one array carries half or more, and names the key an acknowledgement has to match.
+With target 4, three regions on three arrays beat four with half on one. On two arrays an
+even count puts half on each, and the outage of either fences: one region more (at most one
+past the target) or else one fewer leaves only one of them at half. The verdict says whether
+one array carries half or more, and names the key an acknowledgement has to match; an even
+split that stays names both arrays.
 
 MK Dec 2026
 """
@@ -119,3 +122,58 @@ def test_an_ineligible_lun_is_no_candidate_but_a_current_region_stays_in_best():
     luns = [lun('a', position=1, eligible=False), lun('b', 'B'), lun('c', 'C'), lun('d', 'D', eligible=False)]
     rp = R.region_plan(luns, ['a'], target=3, mode='best', mounted=True)
     assert 'a' in rp['chosen'] and 'd' not in rp['chosen']
+
+
+def test_two_arrays_get_an_odd_count_so_only_one_of_them_fences():
+    # four LUNs on two arrays: 2 and 2 would fence on either outage, 3 leaves B below half
+    rp = R.region_plan(stores('A', 'A', 'B', 'B'), [], target=4, mode='best', mounted=False)
+    assert rp['count'] == 3 and rp['per_array'] == {'A': 2, 'B': 1}
+    assert (rp['verdict'], rp['half_on'], rp['halves'], rp['ack_key']) == ('half_on', 'A', ['A'], 'half_on:A')
+    assert rp['odd_for_two'] == {'count': 4, 'arrays': ['A', 'B']}
+    # with a fifth LUN one more beats one fewer
+    rp = R.region_plan(stores('A', 'A', 'A', 'B', 'B'), [], target=4, mode='best', mounted=False)
+    assert rp['count'] == 5 and rp['per_array'] == {'A': 3, 'B': 2} and rp['halves'] == ['A']
+    # the extra one goes to the primary array
+    rp = R.region_plan(stores('A', 'A', 'B', 'B'), [], target=4, primary='B', mode='best', mounted=False)
+    assert rp['per_array'] == {'A': 1, 'B': 2} and rp['half_on'] == 'B'
+    # target 5 with four LUNs, and a running domain at 2 and 2 that rebalances
+    assert R.region_plan(stores('A', 'A', 'B', 'B'), [], target=5, mode='best', mounted=False)['count'] == 3
+    luns = [lun('a1', 'A', position=1), lun('b1', 'B', position=2), lun('a2', 'A', position=3),
+            lun('b2', 'B', position=4)]
+    rp = R.region_plan(luns, ['a1', 'b1', 'a2', 'b2'], target=4, mode='best', mounted=True)
+    assert rp['remove'] == ['b2'] and rp['per_array'] == {'A': 2, 'B': 1}
+    # an odd count from the rule stays as it is
+    rp = R.region_plan(stores('A', 'A', 'B', 'B', 'B'), [], target=5, mode='best', mounted=False)
+    assert rp['count'] == 5 and rp['odd_for_two'] is None
+
+
+def test_a_new_lun_on_two_arrays_comes_in_only_where_the_count_stays_odd():
+    luns = [lun('a1', 'A', position=1), lun('b1', 'B', position=2), lun('a2', 'A', position=3), lun('b2', 'B')]
+    # 2 and 1 now: a fourth region would put half on each
+    rp = R.region_plan(luns, ['a1', 'b1', 'a2'], target=4, mode='fill', mounted=True)
+    assert rp['add'] == [] and rp['per_array'] == {'A': 2, 'B': 1}
+    # 2 and 2 now: a fifth region on either array ends the even split
+    luns = [lun('a1', 'A', position=1), lun('b1', 'B', position=2), lun('a2', 'A', position=3),
+            lun('b2', 'B', position=4), lun('a3', 'A')]
+    rp = R.region_plan(luns, ['a1', 'b1', 'a2', 'b2'], target=4, mode='fill', mounted=True)
+    assert rp['add'] == ['a3'] and rp['per_array'] == {'A': 3, 'B': 2} and rp['halves'] == ['A']
+
+
+def test_an_even_split_that_stays_names_both_arrays():
+    # fill only adds and no LUN is left: either outage fences, and the key names both
+    luns = [lun('a1', 'A', position=1), lun('b1', 'B', position=2), lun('a2', 'A', position=3),
+            lun('b2', 'B', position=4)]
+    rp = R.region_plan(luns, ['a1', 'b1', 'a2', 'b2'], target=4, mode='fill', mounted=True)
+    assert rp['count'] == 4 and rp['odd_for_two'] is None
+    assert (rp['verdict'], rp['halves'], rp['ack_key']) == ('half_on', ['A', 'B'], 'half_on:A,B')
+    # one more would be two past target 3
+    rp = R.region_plan(luns + [lun('a3', 'A')], ['a1', 'b1', 'a2', 'b2'], target=3, mode='fill', mounted=True)
+    assert rp['count'] == 4 and rp['halves'] == ['A', 'B']
+    # two heartbeat LUNs always carry a region: 1 and 1
+    rp = R.region_plan([lun('h1', 'A', 'heartbeat'), lun('h2', 'B', 'heartbeat')], [], target=4, mode='best',
+                       mounted=False)
+    assert rp['halves'] == ['A', 'B'] and rp['ack_key'] == 'half_on:A,B'
+    # the primary one comes first, the key stays the same
+    assert R.halves({'A': 2, 'B': 2}, 4, primary='B') == ['B', 'A']
+    assert R.ack_key(['B', 'A']) == R.ack_key(['A', 'B']) != R.ack_key('A')
+    assert R.halves({'A': 2, 'B': 1, 'C': 1}, 4) == ['A'] and R.halves({'A': 3}, 3) == []

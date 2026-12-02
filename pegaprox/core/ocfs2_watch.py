@@ -24,7 +24,6 @@ items(look) is a part of ocfs2_eval.health() (ocfs2_eval._ITEM_MODULES). explain
 the live read behind GET .../datastores/<storeid>/locks: who holds what a waiter waits for.
 """
 
-import datetime
 import math
 import re
 
@@ -457,22 +456,8 @@ def _devices(look, p):
     return out
 
 
-def _born(domain):
-    """The Unix time the domain was created, None when it does not say."""
-    raw = (domain or {}).get('created_at')
-    if not isinstance(raw, str):
-        return None
-    try:
-        at = datetime.datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    return at.timestamp() if at.tzinfo is not None else None
-
-
 def _kmsg(look, names, since):
     out = []
-    # what a node logged before the domain existed is not about it (another cluster, a test)
-    born = _born(look.domain)
     for n, p in sorted(look.readable.items()):
         k = _sec(p, 'kmsg')
         if not k:
@@ -482,9 +467,8 @@ def _kmsg(look, names, since):
         todo = [row for row in KMSG_WATCH if counts.get(row[0])]
         if not todo:
             continue
-        kept = k['lines'] if born is None else \
-            [ln for ln in k['lines'] if (E.kmsg_time(ln) is None or E.kmsg_time(ln) >= born)]
-        lines = _kinds(kept, {row[0] for row in todo})
+        # what a node logged before the domain existed is not about it
+        lines = _kinds(E.kmsg_lines(k['lines'], look.domain), {row[0] for row in todo})
         devs = _devices(look, p) if any(row[0] in DEVICE_KINDS for row in todo) else None
         for kind, code, gravity, what, means in todo:
             got = lines[kind]

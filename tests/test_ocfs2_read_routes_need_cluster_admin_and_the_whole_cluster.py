@@ -122,6 +122,21 @@ def test_a_cluster_admin_reads_the_array_region_and_preference_of_each_datastore
     assert (ds['array'], ds['region'], ds['region_pref']) == ('array-b', None, 'prefer')
 
 
+def test_a_datastore_lun_that_carries_no_region_has_the_array_the_look_found(world):
+    """A LUN without a region keeps no array in its row: the entry says what the look found,
+    as the regions view lists it among the candidates. An admin's name is meant at once."""
+    from pegaprox.core import ocfs2_state
+    _status_entry(ITEMS, UNKNOWN)
+    found = 'iqn:iqn.2005-10.org.example:san'
+    H._cache[(CID, N.CLUSTER)]['views'] = {'ocfs2_regions': {'list': [], 'candidates': [
+        {'wwid': N.DATA, 'storeid': 'ocfsdata', 'array': found, 'array_source': 'probe'}]}}
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region']) == (found, None)
+    ocfs2_state.set_lun(CID, N.DATA, array_key='array-b')
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert ds['array'] == 'array-b'
+
+
 def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     _status_entry(ITEMS, UNKNOWN)
     r = world.as_['operator'].get(STATUS)

@@ -382,8 +382,11 @@ def _partial_arrays(domain):
     weak = sorted(a for a, k in on_array.items() if 2 * k < len(regions))
     if not weak:
         return []
+    # each of them on its own, not all of them together
+    which = weak[0] if len(weak) == 1 else f'either {weak[0]} or {weak[1]}' if len(weak) == 2 else \
+        f"any one of {', '.join(weak[:-1])} or {weak[-1]}"
     return [item('apd_partial_array', 'info',
-                 f"Losing only {', '.join(weak)} does not fence a node ({len(regions)} regions in all): its datastores "
+                 f"Losing {which} alone does not fence a node ({len(regions)} regions in all): its datastores "
                  f"there then hang or turn read-only on that node, and HA moves nothing.", arrays=weak)]
 
 
