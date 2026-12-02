@@ -377,7 +377,8 @@ dead time, so a domain of R regions tolerates ceil(R / 2) - 1 lost regions:
 Each domain has a region target of 3, 4 or 5, default 4. PegaProx gives the domain
 the target once that many LUNs can carry a region, else 4 or 3 when there are that many,
 else 1. Never 2: two regions fence on one failure like one, with twice the boot
-dependencies. Heartbeat LUNs always carry a region. A domain has 1 to 32 regions.
+dependencies. Heartbeat LUNs always carry a region. A domain has 1 to 32 regions. The
+arrays the LUNs sit on can move the count by one ([Placement over arrays](#placement-over-arrays)).
 
 Why 4 rather than 3: with mounts on a node, o2cb keeps every region while there are 3 or
 fewer (the kernel pins them). At exactly 3 a region whose LUN died for good cannot leave
@@ -396,14 +397,28 @@ LUN yourself, which wins. A LUN whose array cannot be told carries no region.
 - **One array:** every array outage fences every node at once, and the guests on other
   storages of those nodes restart too. At least 3 regions keep a single stalled LUN or
   path from fencing anything (`placement_one_array`).
-- **Two arrays:** one of them always carries half or more of the regions. Its outage
-  fences every node, the outage of the other one does not. PegaProx asks you to
-  acknowledge that array as the **primary array** (`placement_ack`), and warns until you
-  do (`placement_half_on_one_array`). A small heartbeat LUN on a third failure domain (a
-  third array, a separate controller pair) makes a spread placement possible.
+- **Two arrays:** one of them always carries half or more of the regions, and its outage
+  fences every node. With an even count both carry exactly half, and the outage of
+  either one fences every node. So with two arrays PegaProx picks an odd count: one region
+  more than the rule gives where the LUNs allow it and that stays at most one past the
+  target, else one fewer. Target 4 then gives 5 regions (3 and 2), or 3 (2 and 1) with
+  only four LUNs. Only the array with the larger share fences every node, the outage of
+  the other one does not. PegaProx asks you to acknowledge that array as the **primary
+  array** (`placement_ack`), and warns until you do (`placement_half_on_one_array`).
+  Where an even split stays (heartbeat LUNs always carry a region, and a release or a
+  datastore change keeps every other region and may find no LUN to add), the plan, the
+  acknowledgement and the warning name both arrays. A small heartbeat LUN on a third
+  failure domain (a third array, a separate controller pair) makes a spread placement
+  possible.
 - **Three or more arrays:** the regions are spread so that no array carries half of them.
   Losing any one array fences nobody; its datastores hang or turn read-only on the nodes,
   and the status says what to move.
+
+The acknowledgement is kept with the domain by the change you gave it to: the domain
+create, Rebalance, a heartbeat LUN added or released, a datastore created, imported or
+removed. It holds for the arrays it names, one array or both of an even split, and the
+status then lists `placement_half_on_one_array` as info. Naming one of two arrays at half
+each as the primary array does not acknowledge the outage of the other one.
 
 In the lab one region LUN of four vanished: the region was marked failed after the dead
 time, no node fenced, and writers on the other datastores saw no error (at most 8 ms). When
@@ -1450,7 +1465,7 @@ critical links to its runbook.
 | `paths_degraded` | warning | A datastore LUN runs on fewer than two paths. | [One path lost](#one-path-lost) |
 | `paths_differ_between_nodes` | warning | The nodes see a LUN on different numbers of paths. | Fix the paths of the node with fewer. |
 | `paths_failed` | critical | A datastore LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
-| `placement_half_on_one_array` | warning or info | One array carries half or more of the regions: its outage fences every node. Info once acknowledged as the primary array. | [Placement over arrays](#placement-over-arrays). |
+| `placement_half_on_one_array` | warning or info | One array carries half or more of the regions: its outage fences every node. Two arrays at half each are both named: the outage of either one fences every node. Info once acknowledged, an even split only as such. | [Placement over arrays](#placement-over-arrays). Rebalance regions gives two arrays an odd count where the LUNs allow it. |
 | `placement_one_array` | info | Every region sits on one array. | [Placement over arrays](#placement-over-arrays). |
 | `recovery_running` | warning | A datastore recovers a dead node (journal replay). | [A node crashed](#a-node-crashed) |
 | `region_conf_stale` | critical | domain.conf of a node names other region LUNs: at its next boot the SAN unit waits for the wrong ones. | [A node does not mount](#a-node-does-not-mount) |
