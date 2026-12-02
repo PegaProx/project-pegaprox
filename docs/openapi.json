@@ -48682,11 +48682,212 @@
         },
         "summary": "The guided setup's answer file, built from its fields and checked like any other. Nothing is stored: the wizard saves what it showed through the normal create call, so there is one save path and one set of rules.",
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "required": [
+                  "fields"
+                ],
+                "properties": {
+                  "fields": {
+                    "type": "object",
+                    "description": "Exactly these keys, any other is refused with a 400. A bad value comes back in field_errors under its dotted key, such as network.bond.members.",
+                    "properties": {
+                      "global": {
+                        "type": "object",
+                        "properties": {
+                          "keyboard": {
+                            "type": "string"
+                          },
+                          "country": {
+                            "type": "string",
+                            "pattern": "^[a-z]{2}$"
+                          },
+                          "timezone": {
+                            "type": "string"
+                          },
+                          "mailto": {
+                            "type": "string"
+                          },
+                          "fqdn": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "source": {
+                                    "const": "from-dhcp"
+                                  },
+                                  "domain": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
+                          },
+                          "root_password_hashed": {
+                            "type": "string",
+                            "description": "The hash from /api/auto-install/password-hash; a clear password is refused"
+                          },
+                          "root_ssh_keys": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "network": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "enum": [
+                              "from-dhcp",
+                              "from-answer"
+                            ]
+                          },
+                          "cidr": {
+                            "type": "string"
+                          },
+                          "gateway": {
+                            "type": "string"
+                          },
+                          "dns": {
+                            "type": "string"
+                          },
+                          "filter": {
+                            "type": "object",
+                            "description": "The management port, from-answer only; not read with a bond",
+                            "properties": {
+                              "ID_NET_NAME_MAC": {
+                                "type": "string"
+                              },
+                              "ID_NET_NAME": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "bond": {
+                            "type": "object",
+                            "description": "[network.bond], bond0 as the management port, with either source. Needs a Proxmox VE 9.3-1 or newer ISO.",
+                            "required": [
+                              "mode"
+                            ],
+                            "properties": {
+                              "mode": {
+                                "enum": [
+                                  "balance-rr",
+                                  "active-backup",
+                                  "balance-xor",
+                                  "broadcast",
+                                  "802.3ad",
+                                  "balance-tlb",
+                                  "balance-alb"
+                                ]
+                              },
+                              "members": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$"
+                                },
+                                "minItems": 2,
+                                "maxItems": 32,
+                                "description": "MAC addresses of the ports, or filter instead"
+                              },
+                              "filter": {
+                                "type": "object",
+                                "description": "One property with a pattern every port matches, instead of members",
+                                "properties": {
+                                  "ID_NET_NAME_MAC": {
+                                    "type": "string"
+                                  },
+                                  "ID_NET_NAME": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "hash_policy": {
+                                "enum": [
+                                  "layer2",
+                                  "layer2+3",
+                                  "layer3+4"
+                                ],
+                                "description": "802.3ad and balance-xor only, left out otherwise"
+                              },
+                              "primary_interface": {
+                                "type": "string",
+                                "pattern": "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$",
+                                "description": "A member, active-backup only, left out otherwise"
+                              }
+                            }
+                          },
+                          "vlan": {
+                            "type": "object",
+                            "description": "[network.vlan], from-answer only; with from-dhcp the host keeps the tag the installer booted with. Needs a Proxmox VE 9.3-1 or newer ISO.",
+                            "required": [
+                              "vid"
+                            ],
+                            "properties": {
+                              "vid": {
+                                "type": "integer",
+                                "minimum": 2,
+                                "maximum": 4094
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "disk": {
+                        "type": "object",
+                        "properties": {
+                          "filesystem": {
+                            "enum": [
+                              "ext4",
+                              "xfs",
+                              "zfs",
+                              "btrfs"
+                            ]
+                          },
+                          "raid": {
+                            "type": "string"
+                          },
+                          "disk_list": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "filter": {
+                            "type": "object",
+                            "description": "One property with a pattern",
+                            "properties": {
+                              "ID_SERIAL": {
+                                "type": "string"
+                              },
+                              "ID_SERIAL_SHORT": {
+                                "type": "string"
+                              },
+                              "ID_WWN": {
+                                "type": "string"
+                              },
+                              "ID_MODEL": {
+                                "type": "string"
+                              },
+                              "DEVNAME": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -48799,6 +49000,9 @@
           },
           "403": {
             "description": "Unknown, revoked or spent token"
+          },
+          "422": {
+            "description": "The installer is too old for the file: a [network.bond] or [network.vlan] needs a Proxmox VE 9.3-1 or newer ISO, whose fetch reports $schema.version 1.1. Nothing is served and no use is spent; the run is listed as failed."
           }
         },
         "summary": "Where the prepared ISO asks for its answer file. Plain-text TOML back.",
