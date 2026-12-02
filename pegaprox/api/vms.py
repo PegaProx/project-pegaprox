@@ -6486,6 +6486,9 @@ def get_vm_metrics_history_api(cluster_id, vmid):
 
     Query params:
     - from, to: unix seconds, a year apart at most; cut to what is stored
+
+    filled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE
+    after it could not poll the cluster (5-minute averages); absent when there are none.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -6499,9 +6502,13 @@ def get_vm_metrics_history_api(cluster_id, vmid):
         return jsonify({'error': why}), 400
     key = str(vmid)
 
+    # MK Dec 2026 - a guest filled from the RRD carries no mark of its own (the guest columns
+    # have no room for one), the cluster it was filled with does
     def _guest(clusters):
-        return ((clusters.get(cluster_id) or {}).get('vms') or {}).get(key)
-    out = history_series(load_metrics_range(start, end, _guest, cluster_id=cluster_id, parts=('vms',)),
+        cd = clusters.get(cluster_id) or {}
+        g = (cd.get('vms') or {}).get(key)
+        return dict(g, filled=cd['filled']) if isinstance(g, dict) and cd.get('filled') else g
+    out = history_series(load_metrics_range(start, end, _guest, cluster_id=cluster_id, parts=('vms', 'head')),
                          {'cpu': 'cpu', 'memory': 'mem'})
     out.update({'vmid': vmid, 'from': int(start), 'to': int(end)})
     return jsonify(out)

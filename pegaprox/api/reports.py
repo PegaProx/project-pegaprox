@@ -1706,6 +1706,9 @@ def get_cluster_report_summary(cluster_id):
     live.unread names what the live read did not get ('nodes' for CPU and memory,
     'guests' for the running counts) and is absent after a complete read. Without stored
     samples, cpu, memory and vms_running then carry null rather than 0.
+
+    filled counts the snapshots of the window PegaProx filled from the RRD of Proxmox VE
+    after it could not poll the cluster (5-minute averages); absent when there are none.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -1800,7 +1803,12 @@ def get_cluster_report_summary(cluster_id):
         # MK Oct 2026 - only this cluster's totals are kept of each snapshot
         def _totals(clusters):
             c = clusters.get(cluster_id)
-            return {cluster_id: {'totals': c.get('totals') or {}}} if isinstance(c, dict) else {}
+            if not isinstance(c, dict):
+                return {}
+            kept = {'totals': c.get('totals') or {}}
+            if c.get('filled'):
+                kept['filled'] = c['filled']
+            return {cluster_id: kept}
         filtered = [{'timestamp': ts, 'clusters': kept}
                     for ts, kept in load_metrics_range(picked[0], picked[1], _totals,
                                                        cluster_id=cluster_id, parts=('head',))]
@@ -1849,6 +1857,9 @@ def get_cluster_report_summary(cluster_id):
 
         report['timestamps'].append(_with_offset(snapshot.get('timestamp', '')))
         report['data_points'] += 1
+        # MK Dec 2026 - filled from the RRD after PegaProx could not poll (metrics_gaps)
+        if cluster_data.get('filled'):
+            report['filled'] = report.get('filled', 0) + 1
 
         totals = cluster_data.get('totals', {})
 
