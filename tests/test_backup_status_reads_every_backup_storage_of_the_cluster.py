@@ -88,6 +88,10 @@ def _cluster(node_storages, contents, storage_cfg=None):
 
 @pytest.fixture(autouse=True)
 def _alone(monkeypatch):
+    # the scan reads the wall clock: start it at NOW, so the ages below hold however long
+    # after the import this file runs
+    start = time.monotonic()
+    monkeypatch.setattr(time, 'time', lambda: NOW + (time.monotonic() - start))
     monkeypatch.setattr(pbs_mod, '_backup_status_cache', {})
     monkeypatch.setattr(pbs_mod, '_pbs_storages_seen', {})
     monkeypatch.setattr(pbs_mod, 'pbs_managers', {})
