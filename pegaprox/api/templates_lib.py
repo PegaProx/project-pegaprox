@@ -546,10 +546,11 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
         # the volid passed to qm set is built from the (now-quoted) storage
         # plus the vmid integer; quote the whole arg as a unit so a hostile
         # storage value can't escape.
-        # aio is a fixed ',aio=native' when the storage is on an OCFS2 datastore, '' elsewhere
+        # aio is a fixed ',aio=native' when the storage is on an OCFS2 datastore, '' elsewhere,
+        # with the datastore's discard and error policy; the volume carries no option of its own
         from pegaprox.background import ocfs2_aio
         scsi_vol = _imported_volume(imported, storage, vmid_i)
-        scsi_arg = shlex.quote(scsi_vol + ocfs2_aio.attach_suffix(cluster_id, scsi_vol))
+        scsi_arg = shlex.quote(scsi_vol + ocfs2_aio.attach_suffix(cluster_id, scsi_vol, options=''))
         ide_arg = shlex.quote(f"{storage}:cloudinit")
         run(
             f"qm set {vmid_i} --scsihw virtio-scsi-pci "

@@ -4,7 +4,9 @@ run now, and whether the fast one is allowed and why.
 
 A fast dead time the domain could have and does not use is information, nothing to act on.
 A domain that runs fast while its regions sit on one array and its paths are not measured
-in full any more gets a warning: an array that stalls longer fences every node. The status
+in full any more gets a warning: an array that stalls longer fences every node. So does one
+whose regions are spread while a node no longer tells all of its paths: a failover on that
+node that takes longer fences it. The status
 route puts the row's mode and threshold over what the last look saw, and adds the number of
 nodes the domain is planned for.
 
@@ -90,14 +92,22 @@ def test_fast_without_spread_regions_or_measured_paths_warns(loop):
     _v, items = look()
     # measured paths back it, the admin vouched for them
     assert not {'dead_time_fast_possible', 'dead_time_fast_unbacked'} & set(items)
+    told = loop.answers['node2']
     unmeasured(loop)
     v, items = look()
     it = items['dead_time_fast_unbacked']
     assert it['severity'] == 'warning' and 'fences every node' in it['message']
     assert v['views']['ocfs2_deadtime']['mode'] == 'fast'
+    # spread regions cover an array that stalls, not a failover on node2 its budget cannot tell
     spread()
-    _v, items = look()
-    assert 'dead_time_fast_unbacked' not in items
+    v, items = look()
+    it = items['dead_time_fast_unbacked']
+    assert v['views']['ocfs2_deadtime']['fast_why'] == 'budget_assumed'
+    assert it['why'] == 'budget_assumed' and 'node2: multipathd did not tell its polling_interval' in it['message']
+    # node2 tells it again
+    loop.answers['node2'] = told
+    v, items = look()
+    assert v['views']['ocfs2_deadtime']['fast_why'] == 'spread' and 'dead_time_fast_unbacked' not in items
 
 
 def test_fast_the_spread_allowed_warns_once_the_spread_is_gone_though_the_paths_are_measured(loop):

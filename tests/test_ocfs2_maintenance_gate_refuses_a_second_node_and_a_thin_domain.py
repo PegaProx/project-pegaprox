@@ -5,7 +5,9 @@ Maintenance: no second node of the domain out (in PegaProx maintenance, or holdi
 with nothing mounted), two other healthy members, every other member readable, no OCFS2 job
 on the domain, no fsck on the node. A domain below three nodes goes only with the node name
 typed. The gate only reads, so it holds with OCFS2 changes off as well. A node in no domain
-is not looked at.
+is not looked at. From its gate until it is registered a node holds its domain (entering):
+a request for another node of the domain meanwhile is refused as a second one, and the hold
+ends with the block, whichever way it ends.
 
 Reboot: the same, then a change of the domain left half way, a region LUN without two active
 paths, what the node boots next (its initrd and modules, on the tested list, a canary that is
@@ -125,6 +127,36 @@ def test_a_domain_below_three_nodes_goes_only_with_the_node_typed(env, monkeypat
     assert M.maintenance_refusal(env.mgr, 'node2', accepted=('ocfs2_domain_small',)) is None
 
 
+def test_a_node_on_its_way_into_maintenance_counts_as_out_for_the_others(env):
+    with M.entering(env.mgr, 'node2') as refused:
+        assert refused is None
+        with M.entering(env.mgr, 'node3') as second:
+            assert _code(second) == 'ocfs2_second_node' and 'node2 of the OCFS2 domain' in second['message']
+        v = M.maintenance_refusal(env.mgr, 'node3')
+        assert _code(v) == 'ocfs2_second_node' and 'node2' in v['message']
+        # a second request for the same node goes on, and its end does not end the first one's hold
+        with M.entering(env.mgr, 'node2') as again:
+            assert again is None
+        assert _code(M.maintenance_refusal(env.mgr, 'node3')) == 'ocfs2_second_node'
+    assert M.maintenance_refusal(env.mgr, 'node3') is None
+    # a block that raises lets go too
+    with pytest.raises(RuntimeError):
+        with M.entering(env.mgr, 'node3') as refused:
+            assert refused is None
+            raise RuntimeError('the entry broke off')
+    assert M.maintenance_refusal(env.mgr, 'node2') is None and M._entering == {}
+
+
+def test_a_node_another_request_took_in_meanwhile_is_refused_without_a_probe(env):
+    env.mgr.nodes_in_maintenance = {'node3': object()}
+    with M.entering(env.mgr, 'node2') as second:
+        assert _code(second) == 'ocfs2_second_node' and 'node3' in second['message']
+    assert env.c.calls == [] and M._entering == {}
+    # a node in no domain holds nothing
+    with M.entering(env.mgr, 'node9') as refused:
+        assert refused is None and M._entering == {}
+
+
 def test_an_even_count_left_behind_is_said(env):
     assert M.maintenance_warnings(env.mgr, 'node2')
     assert 'even number' in M.maintenance_warnings(env.mgr, 'node2')[0]
@@ -159,6 +191,31 @@ def test_the_route_takes_a_small_domain_with_the_node_name(env, route, monkeypat
     # as a list of one, the way the typed confirmations go
     r = route.put(f'/api/clusters/{CID}/nodes/node2/maintenance', json={'enable': True, 'accept_small_domain': ['node2']})
     assert r.status_code == 200, r.get_json()
+
+
+def test_a_request_for_another_node_while_one_enters_is_refused(env, route):
+    said = []
+
+    def enter(node, **kw):
+        if node == 'node2':
+            # node3 is asked for while node2 is on its way in, before the manager has it
+            r = route.put(f'/api/clusters/{CID}/nodes/node3/maintenance', json={'enable': True})
+            said.append((r.status_code, r.get_json().get('reason')))
+        env.mgr.nodes_in_maintenance[node] = object()
+        return env.mgr.enter_maintenance_mode.return_value
+    env.mgr.enter_maintenance_mode.side_effect = enter
+    r = route.put(f'/api/clusters/{CID}/nodes/node2/maintenance', json={'enable': True})
+    assert r.status_code == 200, r.get_json()
+    assert said == [(409, 'ocfs2_second_node')] and list(env.mgr.nodes_in_maintenance) == ['node2']
+    assert M._entering == {}
+
+
+def test_a_refused_gate_holds_nothing(env, route):
+    env.c.nodes['node3'].mounts.pop(SID)
+    r = route.put(f'/api/clusters/{CID}/nodes/node2/maintenance', json={'enable': True})
+    assert r.status_code == 409 and r.get_json()['reason'] == 'ocfs2_domain_degraded'
+    assert M._entering == {}
+    env.mgr.enter_maintenance_mode.assert_not_called()
 
 
 # --- reboot ------------------------------------------------------------------------------

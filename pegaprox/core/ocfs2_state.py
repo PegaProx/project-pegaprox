@@ -274,22 +274,24 @@ def _used_numbers(used):
 
 def o2cb_number(nodeid, used, retired=()):
     """The o2cb number of a node joining a domain whose nodes hold `used`: its corosync
-    `nodeid` when that is 1-254 and free (a retired one too, the plan warns about it), else
-    the smallest number neither in use nor retired, else the smallest free retired one.
-    `retired` takes numbers or the domain's retired entries. Raises Ocfs2StateError when
-    all 255 are taken."""
+    `nodeid` when that is 1-254, free and not retired, else the smallest number neither in
+    use nor retired. A retired number is never handed out again, not even as the node's own
+    id: Proxmox VE gives the id of a deleted node to the next host that joins, and a node
+    that left may still write its heartbeat slot somewhere. `retired` takes numbers or the
+    domain's retired entries. Raises Ocfs2StateError when no number is left (field
+    'retired' when only retired ones are)."""
     taken = _used_numbers(used)
     gone = _used_numbers(r.get('number') if isinstance(r, dict) else r for r in retired or ())
     own = _nodeid(nodeid)
-    if own is not None and 0 < own <= NUMBER_MAX and own not in taken:
+    if own is not None and 0 < own <= NUMBER_MAX and own not in taken and own not in gone:
         return own
     for n in range(NUMBER_MAX + 1):
         if n not in taken and n not in gone:
             return n
-    # handed out again only once nothing else is free: a node that left may still write
-    # its heartbeat slot somewhere
-    for n in sorted(gone - taken):
-        return n
+    if gone - taken:
+        raise Ocfs2StateError(f'Every o2cb node number of this domain is in use or left with a removed or dead '
+                              f'node ({len(gone - taken)} of them), and a number that left is never handed out '
+                              f'again', 'retired')
     raise Ocfs2StateError(f'All {NUMBER_MAX + 1} o2cb node numbers (0-{NUMBER_MAX}) of this '
                           'domain are in use', 'number')
 

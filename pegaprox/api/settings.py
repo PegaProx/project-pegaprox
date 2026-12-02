@@ -6380,12 +6380,25 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             # before each node's evacuation and its update (design 5.2, #625)
             if not ha.confirm_step(f'rolling update of {node_name}'):
                 raise Exception('this instance does not hold the lease of its group')
-            maintenance_task = mgr.enter_maintenance_mode(
-                node_name,
-                skip_evacuation=skip_evacuation,
-                allow_local_disks=allow_local_disks,  # NS #330
-                **({'migrate_templates': True} if migrate_templates else {}),  # #763
-            )
+            from pegaprox.core import ocfs2_maint
+            while True:
+                # MK Dec 2026 - the OCFS2 domain is held from here until the node is registered;
+                # another node of it that went into maintenance since the gate above sends the
+                # run back to that gate, which waits until the domain can spare this one again
+                with ocfs2_maint.entering(mgr, node_name) as second:
+                    if not second:
+                        maintenance_task = mgr.enter_maintenance_mode(
+                            node_name,
+                            skip_evacuation=skip_evacuation,
+                            allow_local_disks=allow_local_disks,  # NS #330
+                            **({'migrate_templates': True} if migrate_templates else {}),  # #763
+                        )
+                        break
+                _log(f"OCFS2 domain of {node_name}: {second['message']}")
+                if not _ocfs2_holds(idx, node_name, 'maintenance'):
+                    return 'stop'
+                if not ha.confirm_step(f'rolling update of {node_name}'):
+                    raise Exception('this instance does not hold the lease of its group')
 
             if not maintenance_task:
                 logging.error(f"[RollingUpdate] Failed to start maintenance mode on {node_name}")

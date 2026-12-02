@@ -482,13 +482,17 @@ class _Qualify:
     def maintenance(self):
         step = 'maintenance'
         self.run.check(step)
-        # noted first: the manager registers the node before anything in it can raise, and the
-        # way back takes out only a node noted as in
-        self.note(step=step, out='yes')
-        # as the maintenance route asks for it: local disks move where the cluster says they may
-        task = self.mgr.enter_maintenance_mode(self.node, who=self.run.user or 'system',
-                                               allow_local_disks=getattr(self.mgr.config, 'balance_local_disks',
-                                                                         False) is True)
+        # the domain held from here until the node is registered, as by the maintenance route
+        with M.entering(self.mgr, self.node) as second:
+            if second:
+                raise nodejobs.StepFailed(step, second['message'])
+            # noted first: the manager registers the node before anything in it can raise, and
+            # the way back takes out only a node noted as in
+            self.note(step=step, out='yes')
+            # as the maintenance route asks for it: local disks move where the cluster says they may
+            task = self.mgr.enter_maintenance_mode(self.node, who=self.run.user or 'system',
+                                                   allow_local_disks=getattr(self.mgr.config, 'balance_local_disks',
+                                                                             False) is True)
         end = _mono() + EVACUATION_WAIT
         while getattr(task, 'status', None) not in ('completed', 'completed_with_errors', 'failed', 'cancelled'):
             if _mono() >= end:
@@ -551,11 +555,15 @@ class _Qualify:
         self.pinned = True
         self.trail.add('the kernel pins back as they were', lambda: self.unpin('rollback'))
         nxt = self.kernel if self.variant == 'candidate' else None
-        r = self.on(node, ocfs2_steps.kernel_pin(self.running, nxt))
-        if r.get('before') not in (None, self.before):
-            # pinned by someone else between the two reads: theirs is what goes back
-            self.before = r['before']
-            self.note(before_pin='' if self.before == '-' else self.before)
+        # against the pin as read: one an admin set since is theirs, and the node refuses
+        r = self.on(node, ocfs2_steps.kernel_pin(self.running, nxt, before=self.before))
+        if r.get('status') == 'refused':
+            # refused before anything was written: nothing to take back on the node, and the
+            # note goes back as it was
+            self.trail.undo.pop()
+            self.pinned = False
+            self.note_back()
+            raise nodejobs.StepFailed(step, f"{node} refused the pin, its pins stay as they are: {r.get('error')}")
         if not r.get('ok'):
             back = r.get('undone')
             raise nodejobs.StepFailed(step, f"{r.get('error')}; " + (
@@ -570,6 +578,10 @@ class _Qualify:
             raise nodejobs.StepFailed(step, f"the pins did not go back: {r.get('error')}")
         self.pinned = False
         # the note goes back as it was too
+        self.note_back()
+
+    def note_back(self):
+        """PegaProx's note of the node's pin as it was before the check made its own."""
         cid, node = self.run.cluster_id, self.node
         try:
             prev = self.prev_pin

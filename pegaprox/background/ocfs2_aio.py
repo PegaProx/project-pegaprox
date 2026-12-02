@@ -367,19 +367,19 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
     return changed
 
 
-def attach_suffix(cluster_id, volume, cache=None, options=None):
+def attach_suffix(cluster_id, volume, cache=None, options=None, aio=None):
     """What an attach command appends for a volume PegaProx imported: ',aio=native' or
     ',aio=threads' (by `cache`) when the volume is on an OCFS2 datastore, '' otherwise. The
     suffix is a fixed text, never anything read elsewhere; a caller with an aio of its own
-    other than io_uring keeps that one. options: the other options the caller writes for
-    the drive ('discard=on,ssd=1'); only with it does the suffix also carry discard and the
-    error policy of a managed datastore (with_extras), since a key named twice makes Proxmox
-    VE refuse the whole attach."""
+    other than io_uring keeps that one (aio='native' or 'threads'). options: the other
+    options the caller writes for the drive ('discard=on,ssd=1', '' for none); only with it
+    does the suffix also carry discard and the error policy of a managed datastore
+    (with_extras), since a key named twice makes Proxmox VE refuse the whole attach."""
     storage = volume.split(':', 1)[0] if isinstance(volume, str) and ':' in volume else None
     if not storage or not on_ocfs2(cluster_id, storage):
         return ''
     try:
-        suffix = f',aio={aio_for(cache or None)}'
+        suffix = f",aio={aio if aio in ('native', 'threads') else aio_for(cache or None)}"
     except DriveUnreadable:
         return ''
     if isinstance(options, str):

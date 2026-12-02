@@ -314,6 +314,8 @@ FAST_WHY = {
                 'the nodes, so it takes your typed acknowledgement',
     'not_spread': 'an array carries half or more of the heartbeat regions (or the array of one cannot be told), and '
                   'not every node told the timeout of every path',
+    'budget_assumed': 'not every node told the timeout of every path and its polling interval, and a path failover '
+                      'on a node stalls every heartbeat region there, however the regions are spread',
     'no_gain': 'the paths need the standard dead time or more already',
     'budget_unknown': 'the path timeouts cannot be worked out',
     'budget_exceeded': 'the paths need more than the highest threshold',
@@ -341,10 +343,10 @@ def budget_measured(budget, nodes, probes):
 
 
 def fast_dead_time(budget, *, counts, total, nodes, probes):
-    """What the fast dead time gives and whether it may be chosen: allowed where the regions
-    sit so that no single array can fence a node, else where every node measured its whole
-    path budget, then only with the admin's typed acknowledgement (ack). Never where it gives
-    nothing over the standard one.
+    """What the fast dead time gives and whether it may be chosen: only where every node
+    measured its whole path budget (budget_measured), since the fast one ends with it; then
+    where the regions sit so that no single array can fence a node, else only with the
+    admin's typed acknowledgement (ack). Never where it gives nothing over the standard one.
 
     {'allowed', 'why' (a FAST_WHY key), 'ack', 'threshold', 'seconds' (of fast),
     'standard_threshold', 'standard_seconds'}; the numbers are None without a budget."""
@@ -358,9 +360,12 @@ def fast_dead_time(budget, *, counts, total, nodes, probes):
         return dict(out, why='budget_exceeded')
     if fast >= std:
         return dict(out, why='no_gain')
+    measured = budget_measured(budget, nodes, probes)
     if array_loss_tolerated(counts, total):
-        return dict(out, allowed=True, why='spread')
-    if budget_measured(budget, nodes, probes):
+        # the spread covers an array that stalls, not a failover on a node: that one has to
+        # end within the dead time, so the paths are measured here as well
+        return dict(out, allowed=True, why='spread') if measured else dict(out, why='budget_assumed')
+    if measured:
         return dict(out, allowed=True, why='measured', ack=True)
     return dict(out, why='not_spread')
 
@@ -384,9 +389,11 @@ def dead_time_basis(view):
 def fast_refusal(fast):
     """The refusal of a plan that asks for the fast dead time where it is not allowed."""
     secs = f" ({fast['seconds']} s instead of {fast['standard_seconds']} s)" if fast['seconds'] else ''
+    fix = ('have every node tell the timeout of each path and its multipathd polling_interval'
+           if fast['why'] == 'budget_assumed' else 'spread the heartbeat regions over three arrays or more')
     return item('dead_time_fast_refused', 'refusal',
                 f"The fast dead time{secs} is not possible here: {FAST_WHY[fast['why']]}. Keep the standard "
-                f"dead time, or spread the heartbeat regions over three arrays or more.", why=fast['why'])
+                f"dead time, or {fix}.", why=fast['why'])
 
 
 def fast_planned(budget, fast):

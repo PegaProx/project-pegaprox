@@ -8,9 +8,9 @@ job that noted it, and the o2cb numbers of nodes that left.
      one transaction with the node row; leave_domain_node ends a remove, a dead node or an
      add taken back. Both refuse when the rows would make another cluster.conf than the
      one the members got, and leave nothing of the change behind then.
-  c) A number that left is retired with its node and how; the fallback hands out a free
-     number first and a retired one only when nothing else is free, a node keeps its own
-     corosync id even when it was retired. number_history names the last time it left.
+  c) A number that left is retired with its node and how and is never handed out again,
+     not even as a node's own corosync id: with nothing else free the number is refused.
+     number_history names the last time it left.
 
 MK Dec 2026
 """
@@ -191,16 +191,21 @@ def test_the_retired_list_keeps_the_newest(dom):
 
 # --- c) numbers ---------------------------------------------------------------------------------
 
-def test_a_retired_number_is_handed_out_last():
+def test_a_retired_number_is_never_handed_out_again():
     gone = [{'number': 0, 'node': 'a', 'how': 'removed', 'at': 't'}, 2, 4]
     assert S.o2cb_number(None, [1, 3], retired=gone) == 5
     assert S.o2cb_number(None, [1, 3]) == 0
-    # its own corosync id it keeps, retired or not; the plan warns about that
-    assert S.o2cb_number(2, [1, 3], retired=gone) == 2
+    # not even as the node's own corosync id: Proxmox VE gives a deleted node's id to the next host
+    assert S.o2cb_number(2, [1, 3], retired=gone) == 5
+    assert S.o2cb_number(6, [1, 3], retired=gone) == 6
     rest = [n for n in range(255) if n not in (0, 2, 4)]
-    assert S.o2cb_number(None, rest, retired=gone) == 0
-    assert S.o2cb_number(None, rest + [0], retired=gone) == 2
-    with pytest.raises(S.Ocfs2StateError):
+    with pytest.raises(S.Ocfs2StateError, match='never handed out again') as e:
+        S.o2cb_number(2, rest, retired=gone)
+    assert e.value.field == 'retired'
+    with pytest.raises(S.Ocfs2StateError, match='never handed out again'):
+        S.o2cb_number(None, rest + [0], retired=gone)
+    with pytest.raises(S.Ocfs2StateError, match='All 255') as e:
         S.o2cb_number(None, range(255), retired=gone)
+    assert e.value.field == 'number'
     with pytest.raises(S.Ocfs2StateError):
         S.o2cb_number(None, [1], retired=[300])

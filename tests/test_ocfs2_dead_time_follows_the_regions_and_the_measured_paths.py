@@ -1,10 +1,11 @@
 """The dead time of a domain: standard never goes below o2cb's 31 (60 s), fast goes down to
 what the paths need, never below 11 (20 s), and only where it is safe.
 
-Fast is safe where losing any one array leaves more than half of the heartbeat regions
-running (o2hb fences a node once half or more of them stall), or where every node told the
-timeout of every path, which an admin then has to vouch for. A budget that assumed anything
-is not measured.
+Fast ends with the path budget, so it rests on a budget every node told in full: a budget
+that assumed anything is not measured, and allows fast nowhere, since a failover on one node
+stalls every region there however they are spread. On such a budget fast needs no word of the
+admin where losing any one array leaves more than half of the heartbeat regions running
+(o2hb fences a node once half or more of them stall), and the typed acknowledgement elsewhere.
 
 MK Dec 2026
 """
@@ -85,6 +86,35 @@ def test_spread_regions_allow_fast_without_a_word_of_the_admin():
     got = fast(counts={'a': 1, 'b': 1, 'c': 1, 'd': 1})
     assert (got['allowed'], got['why'], got['ack']) == (True, 'spread', False)
     assert (got['threshold'], got['seconds'], got['standard_threshold'], got['standard_seconds']) == (21, 40, 31, 60)
+
+
+def _untimed_path(probes):
+    sess = probes['node3']['iscsi_sys']['sessions']
+    path = probes['node3']['blockdev']['maps'][DATA]['slaves'][1]['name']
+    for s in sess.values():
+        if path in s['devices']:
+            s['devices'] = [d for d in s['devices'] if d != path]
+    return probes
+
+
+@pytest.mark.parametrize('spoil', ['untimed_path', 'no_polling_interval', 'unread_node'])
+def test_spread_regions_allow_fast_only_on_a_measured_budget(spoil):
+    probes = domain()
+    if spoil == 'untimed_path':
+        _untimed_path(probes)
+    elif spoil == 'no_polling_interval':
+        del probes['node2']['mp_extra']['config']['defaults']['polling_interval']
+    b = budget(probes)
+    if spoil == 'unread_node':
+        # the budget of the nodes that were read, for a domain of three
+        probes = {n: probes[n] for n in ('node1', 'node2')}
+        b = E.effective_budget(probes, WWIDS)
+    assert b['known']
+    got = E.fast_dead_time(b, counts={'a': 1, 'b': 1, 'c': 1, 'd': 1}, total=4, nodes=NODES, probes=probes)
+    assert (got['allowed'], got['why'], got['ack']) == (False, 'budget_assumed', False)
+    assert (got['threshold'], got['standard_threshold']) == (21, 31)
+    no = E.fast_refusal(got)
+    assert no['why'] == 'budget_assumed' and 'polling_interval' in no['message'] and 'spread the' not in no['message']
 
 
 def test_regions_on_one_array_allow_fast_only_on_a_measured_budget_and_the_admins_word():

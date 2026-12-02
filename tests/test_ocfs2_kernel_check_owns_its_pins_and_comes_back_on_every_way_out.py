@@ -13,7 +13,8 @@ way, on the fake domain of _ocfs2_flows:
     maintenance under its pin; looks that cannot read the node for a while, in the same
     boot, do not end the soak
   * the pins are read before the pin step writes, noted as PegaProx's and taken back even when
-    the pin's answer goes missing; a node whose pins did not go back stays in maintenance
+    the pin's answer goes missing; a node whose pins did not go back stays in maintenance; a
+    pin set between the read and the pin step stays, and the check stops before any reboot
   * a pin a check left behind is said by the status and lifted by the guard
   * after a failed check the node goes back to its pinned kernel even when the kernel that
     failed does not let go of the domain, and the scratch files go once it is back
@@ -22,7 +23,8 @@ way, on the fake domain of _ocfs2_flows:
     back on a node that may run another kernel, and a failed kernel whose way back stopped is
     told to keep its pin
   * a job that lost its lease or runs on a standby leaves the maintenance as it is; one whose
-    maintenance entry raised takes it back; every login of a check is closed
+    maintenance entry raised takes it back; every login of a check is closed; another node of
+    the domain taken into maintenance after the plan stops the check before its own entry
   * the guard notes its pin before it pins, and a note whose pin someone lifted goes
   * a domain from before the guard has it off
 
@@ -43,6 +45,7 @@ from test_ocfs2_luns_table_keeps_one_ordered_region_list import _hb, _old_domain
 
 CANDIDATE = '7.0.14-26-pve'      # what node2 boots next, and what node1 runs
 OLD = '7.0.6-2-pve'              # what node2 runs
+ADMIN_PIN = '6.17.13-21-pve'     # a pin an admin sets by hand
 
 
 @pytest.fixture
@@ -421,6 +424,34 @@ def test_a_pin_the_node_had_comes_back_when_the_pin_answer_goes_missing(env):
     assert (env.c.kstate['node2']['pin'], env.c.kstate['node2']['nextpin']) == (OLD, '-')
     pin = ocfs2_state.list_kernel_pins(CID)['node2']
     assert (pin['kernel'], pin['reason'], pin['held']) == (OLD, 'guard', CANDIDATE)
+
+
+def test_a_pin_set_between_the_read_and_the_pin_stays_and_nothing_reboots(env, monkeypatch):
+    real = ocfs2_state.list_kernel_pins
+
+    def pins(cid):
+        # the admin pins node2 right after the pin step read its pins
+        seq = KQ.kinds(env, 'node2')
+        if 'kernel:read' in seq and 'kernel:pin' not in seq:
+            env.c.kstate['node2']['pin'] = ADMIN_PIN
+        return real(cid)
+    monkeypatch.setattr(ocfs2_state, 'list_kernel_pins', pins)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and 'refused the pin' in row['error'], row
+    assert [c[2]['BEFORE'] for c in env.c.calls if c[1] == 'kernel:pin'] == ['-']
+    st = env.c.kstate['node2']
+    assert (st['pin'], st['nextpin'], st['running']) == (ADMIN_PIN, '-', OLD)
+    seq = KQ.kinds(env, 'node2')
+    assert 'reboot' not in seq and 'kernel:unpin' not in seq
+    assert 'node2' not in env.mgr.nodes_in_maintenance
+    assert real(CID) == {}
+
+
+def test_another_node_taken_in_after_the_plan_stops_the_check_before_its_maintenance(env):
+    row = run_job(env, 'kernel-qualify', params(), before=lambda p: env.mgr.nodes_in_maintenance.update(node3=object()))
+    assert row['state'] == 'failed' and 'node3 of the OCFS2 domain' in row['error'], row
+    assert 'maintenance:enter' not in KQ.kinds(env, 'node2') and 'node2' not in env.mgr.nodes_in_maintenance
+    assert K.M._entering == {}
 
 
 def test_a_node_whose_pins_did_not_go_back_stays_in_maintenance(env):

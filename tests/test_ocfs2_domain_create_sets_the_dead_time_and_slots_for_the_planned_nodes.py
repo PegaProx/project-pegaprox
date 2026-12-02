@@ -2,9 +2,10 @@
 planned to grow to (ocfs2_flows).
 
 The dead time stays standard (threshold 31 at least, 60 s) unless the admin asks for fast.
-Fast goes down to what the paths need, and the plan allows it only where no single array
-carries half of the heartbeat regions, or where every node told the timeout of every path;
-then the admin types the acknowledgement the plan names, after the LUN characters.
+Fast goes down to what the paths need, so the plan allows it only where every node told the
+timeout of every path and its polling interval: without a word of the admin where no single
+array carries half of the heartbeat regions, else with the acknowledgement the plan names,
+typed after the LUN characters.
 
 mkfs gives a datastore a journal slot for each node the domain is planned for and 8 more,
 twice its nodes at least: growing then needs no offline slot change. A datastore made or
@@ -107,11 +108,17 @@ def test_fast_is_refused_where_neither_the_regions_nor_the_paths_back_it(env, mo
     assert p.ok and 'dead_time_fast_possible' not in codes(p)
 
 
-def test_spread_regions_allow_fast_whatever_the_paths_told(env, monkeypatch):
+def test_spread_regions_allow_fast_only_on_paths_every_node_told(env, monkeypatch):
+    # a failover on a node stalls every region there, spread or not: it has to end within
+    # the dead time, which an assumed polling interval cannot tell
     loose(monkeypatch, 'node1', 'node3')
     p = plan(env, 'domain-create', FR.create_params(dead_time='fast', **SPREAD))
-    assert p.ok, p.public()['refusals']
-    assert (p.facts['threshold'], p.facts['dead_time']['fast_why']) == (21, 'spread')
+    refused = [i for i in p.refusals if i['code'] == 'dead_time_fast_refused']
+    assert refused and refused[0]['why'] == 'budget_assumed', p.public()['refusals']
+    assert 'polling_interval' in refused[0]['message']
+    assert p.facts['dead_time']['fast_allowed'] is False and p.facts['threshold'] == 31
+    p = plan(env, 'domain-create', FR.create_params(**SPREAD))
+    assert p.ok and 'dead_time_fast_possible' not in codes(p)
 
 
 def test_fast_and_standard_plan_apart(env):

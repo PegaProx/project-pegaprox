@@ -3524,30 +3524,34 @@ def set_maintenance_mode(cluster_id, node_name):
     usr = getattr(request, 'session', {}).get('user', 'system')
 
     if enable:
-        # MK Dec 2026 - a node of an OCFS2 domain goes only while the domain can spare it; a
-        # domain below three nodes takes the node name typed as the admin's word
-        if getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
-            from pegaprox.core import ocfs2_maint
-            small = ocfs2_maint.typed_text(data.get('accept_small_domain'))
-            refused = ocfs2_maint.maintenance_refusal(
-                mgr, node_name, accepted=('ocfs2_domain_small',) if small == node_name else ())
-            if refused:
-                return jsonify({'error': refused['message'], 'code': 'OCFS2_MAINTENANCE_REFUSED',
-                                'reason': refused['code'], 'typed': refused.get('typed')}), 409
         # #763, #954 - the evacuation options of the rolling update, for this
         # node: its templates move with it, and the negative affinity rules over its guests
         # are off until it leaves maintenance. Both off unless asked for, Proxmox only.
         migrate_templates, relax_anti_affinity = evacuation_options(mgr, data)
         if skip_evacuation:
             migrate_templates = relax_anti_affinity = False
-        # MK Aug 2026 (#629): thread the cluster's local-disk-balance flag through so a
-        # maintenance evacuation migrates local-disk VMs with --with-local-disks too,
-        # like the balancer/anti-affinity path does (same config flag). Off by default,
-        # so behaviour is unchanged unless "Balance VMs with Local Disks" is enabled.
-        task = mgr.enter_maintenance_mode(node_name, skip_evacuation=skip_evacuation,
-                                          allow_local_disks=getattr(mgr.config, 'balance_local_disks', False),
-                                          **_maintenance_extras(mgr, migrate_templates=migrate_templates,
-                                                                relax_anti_affinity=relax_anti_affinity, who=usr))
+        # MK Dec 2026 - a node of an OCFS2 domain goes only while the domain can spare it; a
+        # domain below three nodes takes the node name typed as the admin's word. The domain
+        # stays held for the node from the gate until the manager has it in maintenance, so a
+        # request for another node of it meanwhile is refused as a second one
+        from pegaprox.core import ocfs2_maint
+        with ocfs2_maint.entering(mgr, node_name) as refused:
+            if not refused and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+                small = ocfs2_maint.typed_text(data.get('accept_small_domain'))
+                refused = ocfs2_maint.maintenance_refusal(
+                    mgr, node_name, accepted=('ocfs2_domain_small',) if small == node_name else ())
+            if refused:
+                return jsonify({'error': refused['message'], 'code': 'OCFS2_MAINTENANCE_REFUSED',
+                                'reason': refused['code'], 'typed': refused.get('typed')}), 409
+            # MK Aug 2026 (#629): thread the cluster's local-disk-balance flag through so a
+            # maintenance evacuation migrates local-disk VMs with --with-local-disks too,
+            # like the balancer/anti-affinity path does (same config flag). Off by default,
+            # so behaviour is unchanged unless "Balance VMs with Local Disks" is enabled.
+            task = mgr.enter_maintenance_mode(node_name, skip_evacuation=skip_evacuation,
+                                              allow_local_disks=getattr(mgr.config, 'balance_local_disks', False),
+                                              **_maintenance_extras(mgr, migrate_templates=migrate_templates,
+                                                                    relax_anti_affinity=relax_anti_affinity,
+                                                                    who=usr))
 
         if skip_evacuation:
             log_audit(usr, 'node.maintenance_entered', f"Node {node_name} entered maintenance mode (skip_evacuation=True)", cluster=mgr.config.name)

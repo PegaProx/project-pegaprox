@@ -6,7 +6,9 @@ Maintenance of a node of an OCFS2 domain, the way PegaProx runs it:
   enter     the gate (maintenance_refusal) first: no second node of the same domain out at
             the same time, two other members healthy (a domain below three nodes only when
             the admin types the node's name), every other member readable, no OCFS2 job on
-            the domain, no fsck on this node. Then the evacuation as always.
+            the domain, no fsck on this node. Then the evacuation as always. From the gate
+            until the manager has the node registered the domain is held for it (entering):
+            a request for another node of the domain meanwhile finds it out already.
   leave     once the guests are gone and before the task says completed (op maint-leave,
             run on the evacuation's thread): the marker /run/pegaprox/ocfs2-maint, then each
             datastore unmounted through its unit; o2cb keeps running, so the heartbeat does
@@ -34,6 +36,7 @@ the node is out of its domain: unhold, install the newer version, hold again, th
 defaults, the drop-in and the mask checked.
 """
 
+import contextlib
 import logging
 import re
 import threading
@@ -64,6 +67,11 @@ _JOB_RX = re.compile(r'^rejoin job ([0-9a-f]{16})$')
 _flights = {}
 _flights_lock = threading.Lock()
 FLIGHT_WAIT = ocfs2_probe.HEALTH_TIMEOUT + 30
+# the node of a domain on its way into maintenance, from its gate until the manager has it
+# registered: {(cluster_id, domain): (node, requests for it on the way)}. The gate of any
+# other node of that domain counts it as out already (entering)
+_entering = {}
+_entering_lock = threading.Lock()
 
 
 # looked up at each call: this module is first imported deep inside a maintenance exit, and a
@@ -215,11 +223,18 @@ def _verdict(code, node, message, **more):
                  'acceptable': code in ACCEPTABLE, 'typed': node if code in TYPED else None}, **more)
 
 
+def _coming(d):
+    """The node of the domain `d` on its way into maintenance, None for none."""
+    with _entering_lock:
+        return _entering.get((d.get('cluster_id'), d['name']), (None, 0))[0]
+
+
 def _domain_verdict(mgr, d, node, states, probes, accepted=(), jobs=True):
     """The first reason the domain cannot spare `node` now, None when it can."""
     cid = d['cluster_id']
     others = sorted(n for n in states if n != node)
-    away = sorted(n for n in others if n in _in_maintenance(mgr) or states[n] == 'left')
+    coming = _coming(d)
+    away = sorted(n for n in others if n in _in_maintenance(mgr) or states[n] == 'left' or n == coming)
     if away:
         return _verdict('ocfs2_second_node', node,
                         f"{', '.join(away)} of the OCFS2 domain {d['name']} {'is' if len(away) == 1 else 'are'} out "
@@ -285,6 +300,42 @@ def maintenance_refusal(mgr, node, accepted=()):
         warn = _parity(d, node)
         v['warnings'] = [warn] if warn else []
     return v
+
+
+@contextlib.contextmanager
+def entering(mgr, node):
+    """Holds the OCFS2 domain of `node` while the caller takes it into maintenance: the gate
+    and enter_maintenance_mode() go inside the block, and until it ends the gate of any other
+    node of the domain counts this one as out. Yields None, or the ocfs2_second_node verdict
+    (and holds nothing) while another node of the domain is in maintenance or on its way in.
+    A node in no managed domain holds nothing; a database that cannot be read is the gate's
+    to refuse."""
+    try:
+        d = domain_of(_cid(mgr), node)
+    except Exception as e:
+        log.warning(f"[OCFS2] domains unreadable for the maintenance of {node}: {e}")
+        d = None
+    if d is None:
+        yield None
+        return
+    key = (d.get('cluster_id'), d['name'])
+    with _entering_lock:
+        who, count = _entering.get(key, (node, 0))
+        out = sorted(n['node'] for n in d['nodes'] if n['node'] != node and n['node'] in _in_maintenance(mgr))
+        if who == node and not out:
+            _entering[key] = (node, count + 1)
+    if who != node or out:
+        said = (f"{', '.join(out)} of the OCFS2 domain {d['name']} {'is' if len(out) == 1 else 'are'} out" if out else
+                f"{who} of the OCFS2 domain {d['name']} is on its way into maintenance")
+        yield _verdict('ocfs2_second_node', node, f'{said} already: one node of a domain at a time.')
+        return
+    try:
+        yield None
+    finally:
+        with _entering_lock:
+            who, count = _entering.pop(key, (node, 1))
+            if count > 1:
+                _entering[key] = (who, count - 1)
 
 
 def maintenance_warnings(mgr, node):

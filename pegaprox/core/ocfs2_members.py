@@ -508,7 +508,8 @@ def _plan_node_add(p, reaches):
         try:
             number = ocfs2_state.o2cb_number(pre['nodeid'], [r['number'] for r in rows], d.get('retired') or ())
         except ocfs2_state.Ocfs2StateError as e:
-            p.add(_item('o2cb_numbers', 'refusal', str(e)))
+            # the numbers that left stay retired: refused, never handed out to the new node
+            p.add(_item('o2cb_numbers_retired' if e.field == 'retired' else 'o2cb_numbers', 'refusal', str(e)))
     if number is None or not ip:
         return
     hist = ocfs2_state.number_history(d, number)

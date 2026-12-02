@@ -6,7 +6,9 @@ then each datastore unmounted through its unit, o2cb left running. A busy mount 
 what the leave unmounted, marker off first (the mount unit refuses while it is there), and
 names the processes. It is refused for node scripts other than the shipped ones, a fsck on
 the node, a second node out, HA that does not hold the node in maintenance and a guest still
-running there with a disk on the domain. With OCFS2 changes off it is skipped.
+running there with a disk on the domain. With OCFS2 changes off it is skipped. A leave that
+was refused, failed or found a busy mount leaves the task completed with an error that says
+so; what held the mount stays on task.ocfs2, which a confined caller does not get.
 
 The rejoin runs before Proxmox VE HA maintenance is lifted: marker off, units started, the
 domain checked in configfs, every datastore mounted and probed; with then_exit it takes the
@@ -250,6 +252,26 @@ def test_the_leave_comes_before_the_status_the_rolling_update_waits_for(db, monk
     m._maintenance_ready('node2', task, 'completed')
     assert seen == ['evacuating'] and task.status == 'completed' and task.ocfs2['state'] == 'left'
     assert task.to_dict()['ocfs2']['state'] == 'left'
+
+
+@pytest.mark.parametrize('state,error', [('left', False), ('skipped', False), ('refused', True), ('failed', True),
+                                         ('busy', True)])
+def test_a_leave_that_did_not_happen_is_an_error_on_the_task(db, monkeypatch, state, error):
+    from pegaprox.api.helpers import maintenance_without_guests
+    m = _manager()
+    task = m.nodes_in_maintenance['node2']
+    task._registered = True
+    task.status = 'evacuating'
+    monkeypatch.setattr(M, 'leave', lambda mgr, node, who='system': {
+        'state': state, 'message': 'kvm (4711) holds ocfsdata', 'users': [{'pid': 4711}], 'job_id': None})
+    m._maintenance_ready('node2', task, 'completed')
+    assert task.status == 'completed' and task.ocfs2['state'] == state
+    if not error:
+        assert task.error is None
+        return
+    assert f'did not leave its OCFS2 domain ({state})' in task.error and '4711' not in task.error
+    view = maintenance_without_guests(task.to_dict())
+    assert view['error'] == task.error and 'ocfs2' not in view
 
 
 def test_a_confined_caller_does_not_see_who_held_a_mount():

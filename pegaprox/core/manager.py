@@ -6202,7 +6202,8 @@ class PegaProxManager:
     def _maintenance_ready(self, node_name, task, status):
         """MK Dec 2026 - the end of an evacuation: a node of an OCFS2 domain leaves the domain
         first (core/ocfs2_maint.py), then the task takes the status a rolling update waits for.
-        Never raises; a leave that did not happen is on task.ocfs2, the units unmount at shutdown."""
+        Never raises; a leave that did not happen is on task.ocfs2, and one that was refused,
+        failed or found a busy mount on task.error as well; the units unmount at shutdown."""
         if self._evacuation_called_off(node_name, task):
             return
         try:
@@ -6213,6 +6214,11 @@ class PegaProxManager:
                 if got.get('state') != 'left':
                     self.logger.warning(f"[MAINT] {node_name} did not leave its OCFS2 domain ({got.get('state')}): "
                                         f"{got.get('message')}")
+                if got.get('state') not in ('left', 'skipped'):
+                    # the guests moved all the same: the status stays theirs. The message stays on
+                    # task.ocfs2, which a confined caller does not get (it names what held a mount)
+                    task.error = (f"{node_name} is in maintenance but did not leave its OCFS2 domain "
+                                  f"({got.get('state')}): its datastores stay mounted there")
         except Exception as e:
             self.logger.error(f"[MAINT] OCFS2 leave of {node_name} broke off: {e}")
         if not self._evacuation_called_off(node_name, task):

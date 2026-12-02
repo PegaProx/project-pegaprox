@@ -717,12 +717,14 @@ class V2PMigrationTask:
         if getattr(self, 'disk_ssd', False) is True and bus in ('scsi', 'sata', 'ide'):
             opts += ',ssd=1'
         aio = getattr(self, 'aio_mode', '')
-        if vol and aio not in ('native', 'threads'):
+        if vol:
             # MK Nov 2026 - io_uring, picked or PVE's default, fails on an OCFS2 datastore once the
-            # qcow2 grows: native there, threads next to a cache that is not a direct one
+            # qcow2 grows: native there, threads next to a cache that is not a direct one. A native
+            # or threads picked stays, and the datastore's discard and error policy come along
+            # for every key opts does not name already
             from pegaprox.background import ocfs2_aio
             fixed = ocfs2_aio.attach_suffix(getattr(self, 'target_cluster', None), vol,
-                                            cache=getattr(self, 'disk_cache', '') or None)
+                                            cache=getattr(self, 'disk_cache', '') or None, options=opts, aio=aio)
             if fixed:
                 return opts + fixed
         if aio:

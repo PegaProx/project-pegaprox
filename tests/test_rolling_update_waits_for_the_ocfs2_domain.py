@@ -5,14 +5,16 @@ Before a node goes into maintenance and before its update the run asks the domai
 Continue asks again. Only ocfs2_busy and ocfs2_domain_small (the node name typed) can be
 accepted, for that one node. A reboot the update task held pauses the run too, and Continue
 installs again and asks once more. The finish of a node waits for its rejoin ('sync'). The
-held OCFS2 packages go along only when the run was started with that option.
+held OCFS2 packages go along only when the run was started with that option. The node goes
+into maintenance under the hold of its domain (ocfs2_maint.entering): when another node of
+the domain went in since the gate, the run goes back to the gate instead.
 
 MK Dec 2026
 """
 import pytest
 
 from pegaprox.core import ocfs2_maint, rolling_runs
-from pegaprox.models.tasks import UpdateTask
+from pegaprox.models.tasks import MaintenanceTask, UpdateTask
 from test_rolling_runs_survive_restart import (CID, NODES, _a_fresh_process, _Cluster, _start,  # noqa: F401
                                                _until, _worker_gone, fast, root)
 
@@ -140,6 +142,36 @@ def test_a_held_reboot_pauses_and_continue_asks_again(api, seed, db, root, fast,
     _worker_gone()
     assert [c for c in cluster.calls if c == ('update', ONE)] == [('update', ONE)] * 2
     assert rolling_runs.current(cluster)['status'] == 'completed'
+
+
+def test_another_node_taken_in_since_the_gate_sends_the_run_back_to_it(api, seed, db, root, fast,  # noqa: F811
+                                                                         monkeypatch):
+    domain = {'cluster_id': CID, 'name': 'ppdomain0001', 'nodes': [{'node': n} for n in NODES]}
+    monkeypatch.setattr(ocfs2_maint, 'domain_of', lambda cid, node: domain if node in NODES else None)
+    cluster = api.set_manager(CID, _Domain())
+    looks = []
+
+    def gate(mgr, node, phase, *, sleep, stop, accepted=(), include_reboot=False):
+        looks.append((node, phase))
+        if (node, phase) == (ONE, 'maintenance') and looks.count((ONE, 'maintenance')) == 1:
+            # another request takes TWO into maintenance right after the gate let ONE go
+            cluster.nodes_in_maintenance[TWO] = MaintenanceTask(TWO)
+            return {'ok': True}
+        if node == ONE and TWO in cluster.nodes_in_maintenance:
+            return _held('ocfs2_second_node')
+        return {'ok': True, 'skipped': True}
+    monkeypatch.setattr(ocfs2_maint, 'rolling_gate', gate)
+    _start(api, root)
+    assert _paused(cluster)
+    state = rolling_runs.current(cluster)
+    assert state['paused_reason'] == 'ocfs2' and state['paused_details']['code'] == 'ocfs2_second_node'
+    assert ('enter', ONE) not in cluster.calls and looks.count((ONE, 'maintenance')) == 2
+    # TWO is back: Continue asks the gate again, and ONE goes in
+    cluster.nodes_in_maintenance.pop(TWO)
+    assert _resume(api, root).status_code == 200
+    _worker_gone()
+    assert ('enter', ONE) in cluster.calls and rolling_runs.current(cluster)['status'] == 'completed'
+    assert ocfs2_maint._entering == {}
 
 
 def test_the_finish_of_a_node_waits_for_its_rejoin(api, seed, db, root, fast, gate):  # noqa: F811

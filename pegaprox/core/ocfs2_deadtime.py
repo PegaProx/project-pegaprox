@@ -301,6 +301,15 @@ def items(look):
             f"The domain runs the fast dead time ({ocfs2_eval.dead_time(threshold)} s), but "
             f"{ocfs2_eval.FAST_WHY['not_spread']}: an array that stalls longer than that fences every node. "
             f"Spread the heartbeat regions again, or go back to the standard dead time.", why=fast['why']))
+    elif mode == 'fast' and fast['why'] == 'budget_assumed' and budget.get('loose'):
+        # a node that tells less of its paths than when the fast one was set; one that could not
+        # be read is said by the status on its own
+        out.append(ocfs2_eval.item(
+            'dead_time_fast_unbacked', 'warning',
+            f"The domain runs the fast dead time ({ocfs2_eval.dead_time(threshold)} s), but "
+            f"{ocfs2_eval.FAST_WHY['budget_assumed']} ({'; '.join(budget['loose'][:3])}): a failover that "
+            f"takes longer than that fences the node. Set those values so every node tells them, or go back to "
+            f"the standard dead time.", why=fast['why']))
     elif mode == 'fast' and fast['why'] == 'measured' and dom.get('dead_time_basis') != 'measured':
         # the spread allowed it without a word of the admin; the measured paths alone want that word
         out.append(ocfs2_eval.item(
