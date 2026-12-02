@@ -290,12 +290,13 @@ def test_why_a_fast_dead_time_is_possible_is_said_in_the_ui_words(mod, ops):
     # the reason in the UI words where the server names one it knows, else as given
     lines = _ops_js(mod, ops, """(() => { const t = (k) => ({ ocfs2DeadFastAllowed: 'yes {seconds} s: {why}', ocfs2DeadFastNot: 'no: {why}' }[k] || `<${k}>`);
         return [['spread', true, 24], ['not_spread', false, null], ['measured', true, 30], ['something new', false, 20], ['', false, 20],
-                ['hasOwnProperty', false, 20]].map(([why, fast, fs]) => crOcFastLine(t, { why, fast, fastSeconds: fs })); })()""")
+                ['hasOwnProperty', false, 20], ['budget_assumed', false, null]].map(([why, fast, fs]) => crOcFastLine(t, { why, fast, fastSeconds: fs })); })()""")
     assert lines == ['yes 24 s: <ocfs2FastWhySpread>', 'no: <ocfs2FastWhyNotSpread>', 'yes 30 s: <ocfs2FastWhyMeasured>',
-                     'no: something new', 'no: ?', 'no: hasOwnProperty']
-    en = _blocks()['en']
-    for key in _js(mod, 'Object.values(CR_OC_FAST_WHY)'):
-        assert _value(en, key), key
+                     'no: something new', 'no: ?', 'no: hasOwnProperty', 'no: <ocfs2FastWhyBudgetAssumed>']
+    # every reason the server can give has its words in every language
+    for lang, block in _blocks().items():
+        for key in _js(mod, 'Object.values(CR_OC_FAST_WHY)'):
+            assert _value(block, key), (lang, key)
 
 
 def test_another_dead_time_is_a_planned_change_with_the_password_and_the_word(mod):

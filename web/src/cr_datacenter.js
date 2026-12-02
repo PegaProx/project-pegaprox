@@ -199,7 +199,10 @@
             if (r.maint) {
                 const mt = r.maintTask;
                 const p = mt && crDcNum(mt.progress_percent) && mt.total_vms > 0 ? ` ${crPct(mt.progress_percent)}` : '';
-                out.push({ key: 'maint', tone: 'info', text: t('maintenance') + p, title: mt && mt.status ? `${t('maintenance')}: ${mt.status}` : t('maintenance') });
+                // what went wrong on the way in stays on the task, e.g. a node that did not leave its OCFS2 domain
+                const err = mt && typeof mt.error === 'string' ? mt.error.trim() : '';
+                out.push({ key: 'maint', tone: err ? 'warning' : 'info', text: t('maintenance') + p,
+                           title: [mt && mt.status ? `${t('maintenance')}: ${mt.status}` : t('maintenance'), err].filter(Boolean).join('\n') });
             }
             if (r.updating || (r.update && r.update.status === 'failed')) {
                 const failed = r.update && r.update.status === 'failed';

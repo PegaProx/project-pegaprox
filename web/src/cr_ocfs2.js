@@ -46,6 +46,8 @@
         const CR_OC_DEAD_TIMES = ['standard', 'fast'];
         const CR_OC_TEXT_MAX = 64;
         const CR_OC_FILL = [80, 95];
+        // the overcommit warning of a datastore in % of its size (ocfs2_state); empty is none
+        const CR_OC_OVERCOMMIT = [100, 1000];
         // what a new datastore may get for space allocation; metadata only shows where a storage has it
         const CR_OC_PREALLOC = ['off', 'falloc', 'full'];
         const CR_OC_PREFS = ['auto', 'prefer', 'exclude'];
@@ -134,7 +136,7 @@
         // why a fast dead time is possible or not, as the status and the plans name it
         const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
                                  no_gain: 'ocfs2FastWhyNoGain', budget_unknown: 'ocfs2FastWhyBudgetUnknown',
-                                 budget_exceeded: 'ocfs2FastWhyBudgetExceeded' };
+                                 budget_exceeded: 'ocfs2FastWhyBudgetExceeded', budget_assumed: 'ocfs2FastWhyBudgetAssumed' };
         // what a typed text that is no WWID stands for, per op; the text itself is the plan's
         const CR_OC_TYPE_WORD = { 'node-dead': ['ocfs2TypeNodeName', 'node'], 'datastore-slots': ['ocfs2TypeStore', 'storeid'],
                                   'datastore-fsck': ['ocfs2TypeStore', 'storeid'], 'dead-time': ['ocfs2DeadFastTyped', 'text'] };
@@ -588,16 +590,17 @@
             return out;
         }
 
-        // the same for the options of a datastore: the fill limit a whole number, guest TRIM and
-        // subclusters a flag, allocation and reclamation a word
-        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters'];
+        // the same for the options of a datastore: the fill limit a whole number, the overcommit
+        // warning one or null for none, guest TRIM and subclusters a flag, allocation and
+        // reclamation a word
+        const CR_OC_STORE_FIELDS = ['fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn'];
         const CR_OC_STORE_FLAGS = ['guest_trim', 'subclusters'];
         function crOcStoreOptionsBody(edits, stored) {
             const out = {};
             CR_OC_STORE_FIELDS.forEach(k => {
                 const v = edits[k];
-                const ok = k === 'fill_limit' ? Number.isInteger(v) : CR_OC_STORE_FLAGS.includes(k) ? typeof v === 'boolean'
-                    : typeof v === 'string' && v !== '';
+                const ok = k === 'fill_limit' ? Number.isInteger(v) : k === 'overcommit_warn' ? v === null || Number.isInteger(v)
+                    : CR_OC_STORE_FLAGS.includes(k) ? typeof v === 'boolean' : typeof v === 'string' && v !== '';
                 if (ok && v !== stored[k]) out[k] = v;
             });
             return out;
@@ -631,7 +634,8 @@
             const fill = Number.isInteger(pick('fill_limit')) ? pick('fill_limit') : Number.isInteger(s && s.fill_limit_pct) ? s.fill_limit_pct : null;
             return { fill_limit: fill, preallocation: typeof pick('preallocation') === 'string' ? pick('preallocation') : '',
                      guest_trim: pick('guest_trim') === true, space_reclaim: pick('space_reclaim') === 'off' ? 'off' : 'daily',
-                     subclusters: pick('subclusters') === true };
+                     subclusters: pick('subclusters') === true,
+                     overcommit_warn: Number.isInteger(pick('overcommit_warn')) ? pick('overcommit_warn') : null };
         }
 
         // the fill level the lock goes by: used plus the local alloc windows held for the nodes
@@ -642,6 +646,20 @@
             const eff = Number.isFinite(s.effective_pct) ? s.effective_pct : null;
             return { pct: eff != null ? eff : plain, effective: eff != null, locked: s.locked === true,
                      limit: crOcStoredOptions(s).fill_limit, reserve: Number.isFinite(s.reserve_bytes) ? s.reserve_bytes : null };
+        }
+
+        // what the disks on a datastore are promised against its size, as the status look read it
+        // last (at most every quarter hour): a figure the status does not know stays null and is
+        // never shown as 0. over: past the size; high: past the datastore's overcommit warning
+        function crOcProvisionedOf(s) {
+            const num = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+            const pct = num(s.provisioned_pct);
+            const warn = crOcStoredOptions(s).overcommit_warn;
+            return { prov: num(s.provisioned_bytes), alloc: num(s.allocated_bytes), pct,
+                     count: Number.isInteger(s.volume_count) && s.volume_count >= 0 ? s.volume_count : null,
+                     at: num(s.provisioned_at), stale: s.provisioned_stale === true,
+                     why: typeof s.provisioned_why === 'string' ? s.provisioned_why : '',
+                     warn, over: pct != null && pct > 100, high: pct != null && warn != null && pct > warn };
         }
 
         // an unfinished node or region change as the status names it to cluster.admin: what it
@@ -814,6 +832,7 @@
                 CrOcSlotsDialog: typeof CrOcSlotsDialog === 'function' && CrOcSlotsDialog,
                 CrOcFsckDialog: typeof CrOcFsckDialog === 'function' && CrOcFsckDialog,
                 CrOcLocksDialog: typeof CrOcLocksDialog === 'function' && CrOcLocksDialog,
+                CrOcVolumesDialog: typeof CrOcVolumesDialog === 'function' && CrOcVolumesDialog,
                 CrOcGuestTimeouts: typeof CrOcGuestTimeouts === 'function' && CrOcGuestTimeouts,
                 CrOcKqRun: typeof CrOcKqRun === 'function' && CrOcKqRun,
             };
@@ -2287,11 +2306,12 @@
             );
         }
 
-        // the options of one datastore: its fill limit (a database value, taken with the switch off
-        // as well), the space allocation of its new disks, guest TRIM and the daily reclamation
-        // (PUT .../options; the reclamation file lives on the nodes, so a change of it comes back as
-        // a job) and whether its LUN may carry a heartbeat region (PUT /luns/<wwid>). Only what was
-        // changed here goes out; a save without a job closes the dialog and the status shows it
+        // the options of one datastore: its fill limit and overcommit warning (database values,
+        // taken with the switch off as well), the space allocation of its new disks, guest TRIM and
+        // the daily reclamation (PUT .../options; the reclamation file lives on the nodes, so a
+        // change of it comes back as a job) and whether its LUN may carry a heartbeat region (PUT
+        // /luns/<wwid>). Only what was changed here goes out; a save without a job closes the
+        // dialog and the status shows it
         function CrOcStoreOptionsDialog({ clusterId, d, ds, gate, onClose, onChanged }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
@@ -2301,6 +2321,7 @@
             const wwid = typeof s.wwid === 'string' && CR_OC_WWID_RE.test(s.wwid) ? s.wwid : '';
             const [edits, setEdits] = useState({});
             const [fill, setFill] = useState(stored.fill_limit == null ? '' : String(stored.fill_limit));
+            const [over, setOver] = useState(stored.overcommit_warn == null ? '' : String(stored.overcommit_warn));
             const [pref, setPref] = useState(storedPref);
             const [busy, setBusy] = useState(false);
             const [why, setWhy] = useState('');
@@ -2309,8 +2330,12 @@
             useEffect(() => () => { alive.current = false; }, []);
             const fillNum = /^\s*[0-9]{2}\s*$/.test(fill) ? parseInt(fill, 10) : NaN;
             const fillValid = fill.trim() === '' || (fillNum >= CR_OC_FILL[0] && fillNum <= CR_OC_FILL[1]);
+            // empty takes the warning away
+            const overNum = /^\s*[0-9]{1,4}\s*$/.test(over) ? parseInt(over, 10) : NaN;
+            const overValid = over.trim() === '' || (overNum >= CR_OC_OVERCOMMIT[0] && overNum <= CR_OC_OVERCOMMIT[1]);
             const draft = { ...stored, ...edits };
-            const body = crOcStoreOptionsBody({ ...(gate.config ? edits : {}), ...(gate.fill && fill.trim() !== '' && fillValid ? { fill_limit: fillNum } : {}) }, stored);
+            const body = crOcStoreOptionsBody({ ...(gate.config ? edits : {}), ...(gate.fill && fill.trim() !== '' && fillValid ? { fill_limit: fillNum } : {}),
+                                                ...(gate.fill && overValid ? { overcommit_warn: over.trim() === '' ? null : overNum } : {}) }, stored);
             const prefChanged = gate.config && wwid !== '' && pref !== storedPref;
             const changed = Object.keys(body).length > 0 || prefChanged;
             const chain = s.snapshot_mode === 'volume-chain';
@@ -2319,7 +2344,7 @@
             const edit = (k, v) => setEdits(x => ({ ...x, [k]: v }));
 
             const save = async () => {
-                if (!changed || busy || !fillValid) return;
+                if (!changed || busy || !fillValid || !overValid) return;
                 setBusy(true);
                 setWhy('');
                 let id = '';
@@ -2371,7 +2396,7 @@
                         <>
                             <CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close="ds-options">{t('close')}</CrButton>
                             {!jobId && (
-                                <CrButton variant="primary" onClick={save} disabled={busy || !changed || !fillValid} data-cr-oc-ds-options-save="">{t('save')}</CrButton>
+                                <CrButton variant="primary" onClick={save} disabled={busy || !changed || !fillValid || !overValid} data-cr-oc-ds-options-save="">{t('save')}</CrButton>
                             )}
                         </>
                     )}>
@@ -2382,6 +2407,12 @@
                                     hint={fillValid ? t('ocfs2FillLimitIntro') : crFill(t('ocfs2FillLimitBad'), { min: CR_OC_FILL[0], max: CR_OC_FILL[1] })}>
                                     <input id="cr-nc-oc-fill" type="number" min={CR_OC_FILL[0]} max={CR_OC_FILL[1]} className="cr-input" value={fill}
                                         disabled={!gate.fill || busy} onChange={e => setFill(e.target.value)} data-cr-oc-field="fill_limit" />
+                                </CrNcField>
+                                <CrNcField id="oc-overcommit" label={t('ocfs2OvercommitWarn')} hintTone={overValid ? undefined : 'error'}
+                                    hint={overValid ? t('ocfs2OvercommitWarnIntro')
+                                        : crFill(t('ocfs2OvercommitWarnBad'), { min: CR_OC_OVERCOMMIT[0], max: CR_OC_OVERCOMMIT[1] })}>
+                                    <input id="cr-nc-oc-overcommit" type="number" min={CR_OC_OVERCOMMIT[0]} max={CR_OC_OVERCOMMIT[1]} className="cr-input"
+                                        value={over} disabled={!gate.fill || busy} onChange={e => setOver(e.target.value)} data-cr-oc-field="overcommit_warn" />
                                 </CrNcField>
                                 <CrNcField id="oc-ds-region-pref" label={t('ocfs2RegionPref')} hint={wwid ? t('ocfs2RegionPrefHint') : t('ocfs2RegionPrefUnknown')}>
                                     <select id="cr-nc-oc-ds-region-pref" className="cr-select" value={pref} disabled={!gate.config || busy || !wwid}
@@ -2514,11 +2545,13 @@
         }
 
         // the actions of a datastore behind one button. The list goes on the page body: the
-        // scrolling table would cut it off. A scroll or a resize closes it, as a click beside it does
+        // scrolling table would cut it off. A scroll or a resize closes it, as a click beside it does.
+        // Where it would run past the bottom of the window it opens above the button, before it shows
         function CrOcMenu({ id, items }) {
             const { t } = useTranslation();
             const [at, setAt] = useState(null);
             const btn = useRef(null);
+            const box = useRef(null);
             const list = items.filter(Boolean);
             useEffect(() => {
                 if (!at) return undefined;
@@ -2526,6 +2559,14 @@
                 window.addEventListener('scroll', shut, true);
                 window.addEventListener('resize', shut);
                 return () => { window.removeEventListener('scroll', shut, true); window.removeEventListener('resize', shut); };
+            }, [at]);
+            React.useLayoutEffect(() => {
+                if (!at || at.up || !box.current || !btn.current) return;
+                const m = box.current.getBoundingClientRect();
+                const r = btn.current.getBoundingClientRect();
+                if (m.bottom > window.innerHeight - 8 && r.top - m.height - 4 >= 8) {
+                    setAt({ ...at, top: Math.round(r.top - m.height - 4), up: true });
+                }
             }, [at]);
             if (!list.length) return null;
             const open = () => {
@@ -2541,7 +2582,8 @@
                     {at && ReactDOM.createPortal(
                         <>
                             <div className="cr-click-away" onClick={() => setAt(null)} />
-                            <div className="cr-menu cr-oc-menu" role="menu" style={{ top: at.top, right: at.right }} data-cr-oc-menu-of={id}
+                            <div ref={box} className="cr-menu cr-oc-menu" role="menu" style={{ top: at.top, right: at.right }} data-cr-oc-menu-of={id}
+                                data-cr-oc-menu-up={at.up ? '1' : '0'}
                                 onKeyDown={e => { if (e.key === 'Escape') setAt(null); }}>
                                 {list.map(it => (
                                     <button key={it.k} type="button" role="menuitem" className={`cr-menu-item${it.danger ? ' cr-oc-menu-danger' : ''}`}
@@ -2558,7 +2600,9 @@
         }
 
         // one datastore of a domain: what it is set to, how full it is counting the local alloc
-        // windows of its nodes (the lock goes by that), where it is mounted, and its actions
+        // windows of its nodes (the lock goes by that), what its disks are promised, where it is
+        // mounted, and its actions. The disks behind the promise are read from the status cache
+        // when their dialog opens, for whoever sees the panel
         function CrOcStoreRow({ clusterId, d, ds: raw, gate, mine, full, LockCell, onOpen, onChanged }) {
             const { t } = useTranslation();
             const ds = crOcStore(d, raw);
@@ -2567,6 +2611,10 @@
             const missing = mounts.some(m => m.on === false);
             const fill = crOcFillOf(ds);
             const opts = crOcStoredOptions(ds);
+            const prov = crOcProvisionedOf(ds);
+            const provAt = prov.at != null ? crFmtDate(prov.at) || '?' : '?';
+            const disks = crOcPart('CrOcVolumesDialog') && CR_OC_STOREID_RE.test(sid) && prov.count > 0
+                ? () => onOpen({ kind: 'ops', part: 'CrOcVolumesDialog', d, ds: raw }) : null;
             const off = ds.offline && typeof ds.offline === 'object' ? ds.offline : null;
             const region = ds.region === true || Number.isInteger(ds.region);
             const others = (Array.isArray(ds.storages) ? ds.storages : []).filter(s => s !== sid);
@@ -2602,6 +2650,14 @@
                         </div>
                         <span className="cr-oc-badges" data-cr-oc-badges={sid}>
                             {fill.locked && <span data-cr-oc-badge="locked"><CrBadge tone="error" title={title}><Icons.Lock className="w-3 h-3" /> {t('ocfs2Locked')}</CrBadge></span>}
+                            {prov.over && (
+                                <span data-cr-oc-badge="overcommit">
+                                    <CrBadge tone={prov.high ? 'warning' : 'info'}
+                                        title={prov.high ? crFill(t('ocfs2OvercommitHigh'), { warn: prov.warn }) : crFill(t('ocfs2OvercommitTitle'), { pct: prov.pct })}>
+                                        {t('ocfs2Overcommitted')}
+                                    </CrBadge>
+                                </span>
+                            )}
                             {off && (
                                 <span data-cr-oc-badge="offline">
                                     <CrBadge tone={off.running ? 'info' : 'warning'}>
@@ -2618,6 +2674,19 @@
                                 <span data-cr-oc-badge="subclusters"><CrBadge tone="neutral" dot={false} title={t('ocfs2SubclustersHint')}>{t('ocfs2SubclustersShort')}</CrBadge></span>
                             )}
                         </span>
+                        <div className="cr-oc-row" data-cr-oc-provisioned={sid} data-cr-oc-prov-state={prov.prov == null && prov.count == null ? 'unknown' : prov.stale ? 'stale' : 'ok'}
+                            data-cr-oc-prov-high={prov.high ? '1' : '0'}>
+                            <span className={prov.high ? 'cr-nc-hint cr-nc-hint-warning' : 'cr-muted'}
+                                title={prov.at == null ? prov.why || undefined : crFill(t(prov.stale ? 'ocfs2ProvisionedOld' : 'ocfs2ProvisionedRead'), { at: provAt })}>
+                                {prov.prov == null && prov.count == null ? t('ocfs2ProvisionedUnknown')
+                                    : crFill(t('ocfs2Provisioned'), { prov: prov.prov != null ? crBytes(prov.prov) : '?',
+                                                                      size: Number.isFinite(ds.size_bytes) ? crBytes(ds.size_bytes) : '?',
+                                                                      pct: prov.pct != null ? prov.pct : '?', alloc: prov.alloc != null ? crBytes(prov.alloc) : '?',
+                                                                      n: prov.count != null ? prov.count : '?' })}
+                                {prov.stale && ` ${crFill(t('ocfs2ProvisionedOld'), { at: provAt })}`}
+                            </span>
+                            {disks && <CrButton className="cr-btn-xs" icon={<Icons.List />} onClick={disks} data-cr-oc-disks={sid}>{t('ocfs2Disks')}</CrButton>}
+                        </div>
                         {off && off.running && off.node && (
                             <p className="cr-muted" data-cr-oc-fsck-runs="">{crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}</p>
                         )}

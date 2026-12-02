@@ -35,7 +35,7 @@ def mod():
 GIB = 1024 ** 3
 OPS_PARTS = ('CrOcRegions', 'CrOcNodes', 'CrOcHeartbeat', 'CrOcNetwork', 'CrOcKernels', 'CrOcHints', 'CrOcLockCell',
              'CrOcNodeAddDialog', 'CrOcHbAddDialog', 'CrOcBundleDialog', 'CrOcRescanDialog', 'CrOcGrowDialog', 'CrOcSlotsDialog',
-             'CrOcFsckDialog', 'CrOcLocksDialog', 'CrOcGuestTimeouts')
+             'CrOcFsckDialog', 'CrOcLocksDialog', 'CrOcGuestTimeouts', 'CrOcVolumesDialog')
 
 
 # --- the gates ---------------------------------------------------------------------------------
@@ -134,11 +134,13 @@ def test_a_datastore_row_reads_its_own_fields_over_what_a_module_keeps_for_it(mo
         bare: crOcStoredOptions({ storeid: 'x' }) }; })()''' % (json.dumps(d), json.dumps(ds)))
     # the row's own size wins over the module's
     assert got['s']['size_bytes'] == 100 * GIB and got['s']['region'] == 2 and got['s']['region_pref'] == 'prefer'
-    assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off', 'subclusters': False}
+    assert got['opts'] == {'fill_limit': 92, 'preallocation': 'falloc', 'guest_trim': True, 'space_reclaim': 'off', 'subclusters': False,
+                           'overcommit_warn': None}
     assert got['fill'] == {'pct': 96.5, 'effective': True, 'locked': True, 'limit': 92, 'reserve': 3 * GIB}
     # without the lock's own figure the meter shows df, and locked is only what the status says
     assert got['plain'] == {'pct': 25, 'effective': False, 'locked': False, 'limit': None, 'reserve': None}
-    assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False}
+    assert got['bare'] == {'fill_limit': None, 'preallocation': '', 'guest_trim': False, 'space_reclaim': 'daily', 'subclusters': False,
+                           'overcommit_warn': None}
 
 
 # --- the wizard's picks ------------------------------------------------------------------------

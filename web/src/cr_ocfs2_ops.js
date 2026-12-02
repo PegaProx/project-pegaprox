@@ -4,11 +4,12 @@
         // the nodes, the heartbeat timing, the cluster network, the kernels, the guest disk hints
         // and the guest disk timeouts, each taking {clusterId, d, gate, full, onChanged}. Plus the
         // dialogs a datastore row and the domain header open (grow, rescan, slots, fsck, lock waits,
-        // support bundle, add node), which CrOcOpsDialog hands out by kind.
+        // the disks of a datastore, support bundle, add node), which CrOcOpsDialog hands out by kind.
         // What a section shows is the status the panel read (d); nothing here reads on a timer but
         // a support bundle while it is collected. The lock waits are read live on Explain only, the
         // LUNs, the cluster nodes, the guests and the kernel list when their dialog or section
-        // opens, the disk timeouts inside the guests on a click. Every change of the nodes goes
+        // opens, the disks of a datastore from the status cache when theirs opens, the disk
+        // timeouts inside the guests on a click. Every change of the nodes goes
         // through CrOcFlow: planned first, then started with the digest of the plan on screen. The
         // array of a LUN is a field of the database and the tested kernels a list of the server:
         // both are written directly, the kernels and the guest timeouts with the password again.
@@ -1918,6 +1919,103 @@
                                                 <td>{w.master ? <span className="cr-mono">{w.master}</span> : <CrNcMissing />}</td>
                                                 <td>{w.holders.length ? w.holders.join(', ') : <CrNcMissing />}</td>
                                                 <td>{w.queued.length ? w.queued.join(', ') : <span className="cr-muted">{t('none')}</span>}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+                </CrUpdDialog>
+            );
+        }
+
+        // the volumes of a datastore as the server hands them: every field checked, nothing guessed
+        function crOcsVolumes(list) {
+            const num = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+            return (Array.isArray(list) ? list : []).filter(v => v && typeof v.volid === 'string' && v.volid !== '').map(v => ({
+                vmid: Number.isInteger(v.vmid) && v.vmid > 0 ? v.vmid : null, volid: v.volid,
+                format: typeof v.format === 'string' ? v.format : '', size: num(v.size_bytes), alloc: num(v.allocated_bytes),
+            }));
+        }
+
+        // the disks of one datastore that take the most space, as the status look read them last
+        // (GET .../volumes: the server's cache, no node is asked), read once when it opens. Without
+        // cluster.admin the server leaves out the guests this account may not see and counts them
+        function CrOcVolumesDialog({ clusterId, d, ds, storeid, onClose }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [st, setSt] = useState({ state: 'loading', body: null, why: '' });
+            const alive = useRef(true);
+            const seq = useRef(0);
+            useEffect(() => () => { alive.current = false; }, []);
+            const read = async () => {
+                const my = ++seq.current;
+                setSt({ state: 'loading', body: null, why: '' });
+                const r = await crOcCall(getAuthHeaders, 'GET', `${crOcBase(clusterId)}/datastores/${encodeURIComponent(storeid)}/volumes`);
+                if (!alive.current || my !== seq.current) return;
+                if (r.ok && Array.isArray(r.data.volumes)) setSt({ state: 'ok', body: r.data, why: '' });
+                else setSt({ state: 'error', body: null, why: r.ok ? t('ocfs2AnswerIncomplete') : crOcWhy(t, r) });
+            };
+            useEffect(() => { read(); }, []);
+            const b = st.body;
+            const rows = b ? crOcsVolumes(b.volumes) : [];
+            // the figures of the answer over the row's own: its size and its overcommit warning
+            const s = { ...(d && ds ? crOcStore(d, ds) : {}), ...(b || {}) };
+            const prov = b ? crOcProvisionedOf(s) : null;
+            const size = Number.isFinite(s.size_bytes) ? s.size_bytes : null;
+            const hidden = b && Number.isInteger(b.hidden) && b.hidden > 0 ? b.hidden : 0;
+            const known = !!prov && (prov.prov != null || prov.count != null);
+            const at = prov && prov.at != null ? crFmtDate(prov.at) || '?' : '?';
+            return (
+                <CrUpdDialog id="oc-volumes" title={crFill(t('ocfs2VolumesTitle'), { storeid })} wide busy={false} onCancel={onClose}
+                    footer={<CrButton onClick={onClose} data-cr-oc-dialog-close="volumes">{t('close')}</CrButton>}>
+                    <div className="cr-oc-stack" data-cr-oc-volumes-dialog={storeid} data-cr-oc-volumes-read={st.state}>
+                        {st.state === 'loading' && <CrNcState id="oc-volumes" kind="loading" />}
+                        {st.state === 'error' && <CrNcState id="oc-volumes" kind="error" onRetry={read}>{st.why}</CrNcState>}
+                        {b && !known && (
+                            <CrNcState id="oc-volumes-unknown" kind="info">
+                                <p>{t('ocfs2VolumesUnknown')}</p>
+                                {prov.why && <p className="cr-muted">{prov.why}</p>}
+                            </CrNcState>
+                        )}
+                        {b && known && (
+                            <p className={prov.high ? 'cr-nc-hint cr-nc-hint-warning' : 'cr-muted'} data-cr-oc-volumes-sum="">
+                                {crFill(t('ocfs2Provisioned'), { prov: prov.prov != null ? crBytes(prov.prov) : '?', size: size != null ? crBytes(size) : '?',
+                                                                  pct: prov.pct != null ? prov.pct : '?', alloc: prov.alloc != null ? crBytes(prov.alloc) : '?',
+                                                                  n: prov.count != null ? prov.count : '?' })}
+                            </p>
+                        )}
+                        {b && known && (
+                            <p className="cr-muted" data-cr-oc-volumes-at={prov.stale ? 'stale' : 'ok'}>
+                                {crFill(t(prov.stale ? 'ocfs2ProvisionedOld' : 'ocfs2ProvisionedRead'), { at })}
+                            </p>
+                        )}
+                        {b && known && prov.count > rows.length + hidden && (
+                            <p className="cr-muted" data-cr-oc-volumes-top="">{crFill(t('ocfs2VolumesTop'), { shown: rows.length + hidden, n: prov.count })}</p>
+                        )}
+                        {hidden > 0 && <p className="cr-muted" data-cr-oc-volumes-hidden="">{crFill(t('ocfs2VolumesHidden'), { n: hidden })}</p>}
+                        {b && known && !rows.length && !hidden && <p className="cr-muted" data-cr-oc-volumes-none="">{t('ocfs2VolumesNone')}</p>}
+                        {rows.length > 0 && (
+                            <div className="cr-table-scroll">
+                                <table className="corp-datagrid cr-table cr-nn-table" aria-label={crFill(t('ocfs2VolumesTitle'), { storeid })}>
+                                    <thead>
+                                        <tr>
+                                            <th style={{ width: 70 }}>{t('ocfs2VolumeVm')}</th>
+                                            <th>{t('ocfs2VolumeId')}</th>
+                                            <th style={{ width: 70 }}>{t('ocfs2VolumeFormat')}</th>
+                                            <th style={{ width: 90 }}>{t('ocfs2VolumeSize')}</th>
+                                            <th style={{ width: 90 }}>{t('ocfs2VolumeAllocated')}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {rows.map(v => (
+                                            <tr key={v.volid} data-cr-oc-volume={v.volid}>
+                                                <td>{v.vmid != null ? v.vmid : <CrNcMissing />}</td>
+                                                <td><span className="cr-mono">{v.volid}</span></td>
+                                                <td>{v.format || <CrNcMissing />}</td>
+                                                <td>{v.size != null ? crBytes(v.size) : <CrNcMissing />}</td>
+                                                <td>{v.alloc != null ? crBytes(v.alloc) : <CrNcMissing />}</td>
                                             </tr>
                                         ))}
                                     </tbody>

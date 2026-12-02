@@ -604,6 +604,25 @@ def test_runtime_warnings_say_what_was_not_read(open_app):
     assert app.errors == []
 
 
+def test_runtime_a_maintenance_that_went_wrong_on_the_way_in_says_so(open_app):
+    # LW Dec 2026 - the task of a node that is in maintenance but did not leave its OCFS2 domain
+    # carries why, and the row's maintenance chip turns to a warning with that in its title
+    said = 'pve4 is in maintenance but did not leave its OCFS2 domain (failed): its datastores stay mounted there'
+    went = dict(MAINT, status='completed', migrated_vms=2, progress_percent=100.0, error=said)
+    app = open_app(nodes={'pve1': _node(10, 20, 30), 'pve4': _node(5, 20, 10, maintenance_mode=True, maintenance_task=went)})
+    page = _open_dc(app)
+    rows = _rows(page)
+    assert rows['pve4']['chips'] == 'maint' and said in rows['pve4']['warnTitle'], rows['pve4']
+    chip = page.locator('[data-cr-table="dc-nodes"] tr.cr-row', has_text='pve4').locator('[data-cr-dc-warn] .cr-badge')
+    assert 'cr-badge-warning' in chip.get_attribute('class')
+    # without one the chip stays the calm one
+    calm = open_app(nodes={'pve4': _node(5, 20, 10, maintenance_mode=True, maintenance_task=dict(went, error=None))})
+    page = _open_dc(calm)
+    chip = page.locator('[data-cr-table="dc-nodes"] tr.cr-row', has_text='pve4').locator('[data-cr-dc-warn] .cr-badge')
+    assert 'cr-badge-info' in chip.get_attribute('class')
+    assert app.errors == [] and calm.errors == []
+
+
 def test_runtime_with_everything_read_a_quiet_node_says_none(open_app):
     app = open_app(nodes={'pve1': _node(10, 20, 30)}, c1=_status(online=1, offline=0),
                    extra={('GET', f'{C1}/active-alerts'): (200, {'active_alerts': []}),
