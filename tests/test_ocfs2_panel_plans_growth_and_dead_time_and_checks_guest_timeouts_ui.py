@@ -668,6 +668,8 @@ def test_runtime_the_wizard_plans_the_growth_and_the_fast_dead_time(open_app):
     facts.wait_for(timeout=8000)
     assert 'every node told the timeout of every path' in facts.inner_text()
     wiz.locator('[data-cr-oc-next="domain"]').click()
+    # no node named for a check right after setup: the word that it waits
+    wiz.locator('[data-cr-oc-kq-ack] input').check()
     wiz.locator('[data-cr-oc-next="kernel"]').click()
     start = wiz.locator('[data-cr-oc-start="domain-create"]')
     start.wait_for(timeout=8000)

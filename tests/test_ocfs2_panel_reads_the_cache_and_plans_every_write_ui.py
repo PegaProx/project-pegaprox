@@ -1089,8 +1089,11 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
     assert '31' in wiz.locator('[data-cr-nc-kv="oc-facts-domain-create"]').inner_text()
     wiz.locator('[data-cr-oc-next="domain"]').click()
-    # the plan named no kernels: none counts as checked, the check after setup stays picked
+    # the plan named no kernels and no node for a check: none counts as checked, so the
+    # domain goes on only with the word that the check waits
     wiz.locator('[data-cr-oc-kq-unchecked]').wait_for(timeout=8000)
+    assert wiz.locator('[data-cr-oc-next="kernel"]').is_disabled()
+    wiz.locator('[data-cr-oc-kq-ack] input').check()
     wiz.locator('[data-cr-oc-next="kernel"]').click()
     start = wiz.locator('[data-cr-oc-start="domain-create"]')
     start.wait_for(timeout=8000)
