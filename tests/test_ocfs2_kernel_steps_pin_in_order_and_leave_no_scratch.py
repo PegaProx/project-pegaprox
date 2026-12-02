@@ -5,7 +5,8 @@ on a made-up node:
           both read back (the pin files, and on plain GRUB the entry the pin file sets);
           anything off puts the pins back as they were and fails. A release that is not
           what the node runs, or that proxmox-boot-tool does not list, is refused, and so
-          is a one-time pin already there. unpin leaves a pin alone it did not set
+          is a one-time pin already there, or a pin other than the one the caller read.
+          unpin leaves a pin alone it did not set, a one-time pin too unless asked
   kq      the scratch files in <mountpoint>/.pegaprox/kq-<job>/ only, read back, and gone
           with clean; the kernel log counts ERROR lines of the cluster stack only
 
@@ -120,13 +121,32 @@ def test_the_running_kernel_alone_gets_only_the_permanent_pin(node):
 
 def test_unpin_puts_back_the_pin_before_and_leaves_one_it_did_not_set(node):
     assert _run(node, T.kernel_pin(RUNNING, CANDIDATE))['ok']
-    res = _run(node, T.kernel_unpin('-', expect=RUNNING))
+    res = _run(node, T.kernel_unpin('-', expect=RUNNING, once=True))
     assert res['ok'] and _pins(node) == ('-', '-'), res
     # the admin pinned another kernel meanwhile: it stays
     node.f('etc/kernel/proxmox-boot-pin', '6.17.13-21-pve\n')
     res = _run(node, T.kernel_unpin('-', expect=RUNNING))
     assert res['status'] == 'refused' and 'not the one PegaProx set' in res['error']
     assert _pins(node) == ('6.17.13-21-pve', '-')
+
+
+def test_a_pin_set_since_the_caller_read_it_is_not_replaced(node):
+    node.f('etc/kernel/proxmox-boot-pin', '6.17.13-21-pve\n')
+    res = _run(node, T.kernel_pin(RUNNING, before='-'))
+    assert res['status'] == 'refused' and 'not - as read before' in res['error'], res
+    assert not any(c.startswith('kernel pin') for c in node.called('proxmox-boot-tool'))
+    assert _pins(node) == ('6.17.13-21-pve', '-')
+    # the pin the caller read is still there: it goes ahead
+    res = _run(node, T.kernel_pin(RUNNING, before='6.17.13-21-pve'))
+    assert res['ok'] and res['before'] == '6.17.13-21-pve' and _pins(node) == (RUNNING, '-'), res
+
+
+def test_unpin_leaves_a_one_time_pin_it_was_not_asked_to_take(node):
+    node.f('etc/kernel/proxmox-boot-pin', f'{RUNNING}\n')
+    node.f('etc/kernel/next-boot-pin', f'{CANDIDATE}\n')
+    res = _run(node, T.kernel_unpin('-', expect=RUNNING))
+    assert res['ok'] and _pins(node) == ('-', CANDIDATE), res
+    assert 'kernel unpin --next-boot' not in node.called('proxmox-boot-tool')
 
 
 def test_the_state_reads_what_the_node_runs_and_its_pins(node):

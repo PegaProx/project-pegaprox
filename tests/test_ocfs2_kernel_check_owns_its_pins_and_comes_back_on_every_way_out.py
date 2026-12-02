@@ -3,13 +3,26 @@ way, on the fake domain of _ocfs2_flows:
 
   * a node that rebooted during the soak never passes it, also when it comes back on the same
     kernel, when the last looks could not read it, or when it rebooted right after the last look
+  * only an answer of the node's script rates a kernel. A check without one waits for the
+    node: read again in another boot than it came up in, at once or a few looks later, on the
+    pinned kernel or on the same one, it failed that check, and a node back on the pinned
+    kernel is not rebooted twice; a one-time pin left on it goes first, and one that does
+    not go stops the way back before any reboot. Read in the same boot, or not read again within
+    SOAK_BLIND_FOR, a command the lease held back, a node the soak cannot read for that long,
+    or a failure seen by a job that lost its lease ends the job unrated, the node in
+    maintenance under its pin; looks that cannot read the node for a while, in the same
+    boot, do not end the soak
   * the pins are read before the pin step writes, noted as PegaProx's and taken back even when
     the pin's answer goes missing; a node whose pins did not go back stays in maintenance
   * a pin a check left behind is said by the status and lifted by the guard
   * after a failed check the node goes back to its pinned kernel even when the kernel that
     failed does not let go of the domain, and the scratch files go once it is back
-  * a reboot that was never sent, or that the node never did, puts things back; once a reboot
-    went out, nothing is taken back on a node that may run another kernel
+  * a reboot that was never sent, or that the node never did, puts things back, and so does a
+    guest that moved onto the node before the reboot; once a reboot went out, nothing is taken
+    back on a node that may run another kernel, and a failed kernel whose way back stopped is
+    told to keep its pin
+  * a job that lost its lease or runs on a standby leaves the maintenance as it is; one whose
+    maintenance entry raised takes it back; every login of a check is closed
   * the guard notes its pin before it pins, and a note whose pin someone lifted goes
   * a domain from before the guard has it off
 
@@ -23,7 +36,8 @@ import pytest
 import _ocfs2_kq as KQ
 from _ocfs2_flows import CID, WITH_DATASTORE, Cluster, db_domain, make_env, run_job
 from pegaprox.background import ocfs2_health as H
-from pegaprox.core import ocfs2_eval, ocfs2_flows as FL, ocfs2_kq as K, ocfs2_state
+from pegaprox.core import ocfs2_eval, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_kq as K, ocfs2_state, ocfs2_steps
+from _ocfs2_flows import plan
 from test_ocfs2_kernel_pin_guard_pins_only_what_it_set import _look
 from test_ocfs2_luns_table_keeps_one_ordered_region_list import _hb, _old_domain, older  # noqa: F401
 
@@ -135,6 +149,240 @@ def test_a_reboot_right_after_the_last_look_is_seen_before_the_entry(env, monkey
     row = run_job(env, 'kernel-qualify', params())
     assert done and row['state'] == 'failed' and f'it runs {OLD} now' in row['error'], row
     assert ocfs2_state.list_kernel_checks(CID)[0]['result'] == 'bad'
+
+
+def _job_id():
+    return next(iter(ocfs2_state.list_jobs(CID)), {}).get('id')
+
+
+def _blind(monkeypatch, looks):
+    """The probes of the soak in turn: True for one that cannot read node2, False for one
+    that reads it; past the end of `looks` every one reads it. The list empties as it goes."""
+    real, left = FL._probe, list(looks)
+
+    def probe(mgr, nodes, online, full=False):
+        got = real(mgr, nodes, online, full=full)
+        if left and 'node2' in got and (ocfs2_state.get_kernel_run(_job_id()) or {}).get('step') == 'soak' and \
+                left.pop(0):
+            got['node2'] = {'readable': False, 'error': 'no route to host'}
+        return got
+    monkeypatch.setattr(FL, '_probe', probe)
+    return left
+
+
+def _unrated_and_pinned(env, row):
+    """No entry, node2 on the candidate in maintenance under the check's pin, and the status
+    saying so."""
+    assert not ocfs2_state.list_kernel_checks(CID)
+    st = env.c.kstate['node2']
+    assert (st['running'], st['pin'], st['nextpin']) == (CANDIDATE, OLD, '-')
+    assert ocfs2_state.list_kernel_pins(CID)['node2']['reason'] == 'check'
+    assert 'node2' in env.mgr.nodes_in_maintenance and KQ.kinds(env, 'node2').count('reboot') == 1
+    run = ocfs2_state.get_kernel_run(row['id'])
+    assert run['result'] == '' and run['pinned'] is None
+    look, _d = _look(env, maintenance=('node2',))
+    it = next(i for i in K.items(look)[0] if i['code'] == 'kq_interrupted')
+    assert 'is in maintenance' in it['message'] and f'pinned to {OLD}' in it['message'], it
+    assert 'stopped at stopped' not in it['message']
+
+
+def test_looks_that_cannot_read_the_node_in_the_same_boot_do_not_end_the_soak(env, monkeypatch):
+    # four looks in a row, 8 minutes, less than the bound; then two that read it, and four
+    # more: the bound counts from the last look that read the node
+    left = _blind(monkeypatch, [True] * 4 + [False] * 2 + [True] * 4)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'done' and left == [], row
+    assert ocfs2_state.list_kernel_checks(CID)[0]['result'] == 'ok'
+
+
+def test_a_node_the_soak_cannot_read_for_too_long_ends_the_job_unrated(env, monkeypatch):
+    _blind(monkeypatch, [True] * 10 ** 4)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and f'node2 could not be read for {K.SOAK_BLIND_FOR // 60} minutes' in \
+        row['error'] and 'is not rated' in row['error'] and 'stays in maintenance' in row['error'], row
+    _unrated_and_pinned(env, row)
+    # the job gave up once the bound was over, not before and not much later
+    blind = env.clock_kq[0] - (ocfs2_state.get_kernel_run(row['id'])['soak_until'] - 15 * 60)
+    assert K.SOAK_BLIND_FOR <= blind < K.SOAK_BLIND_FOR + K.SOAK_EVERY, blind
+    gone = [s for s in ocfs2_state.get_job(row['id'])['steps'] if s['state'] == 'failed']
+    assert gone and 'could not be read' in gone[0]['message']
+
+
+@pytest.mark.parametrize('node,key', [('node2', 'kq:modules'), ('node1', 'kq:verify'), ('node2', 'kq:kmsg')])
+def test_a_check_without_an_answer_rates_nothing(env, node, key):
+    # carried out on the node, the answer lost on the way back
+    env.c.answer_lost = {(node, key)}
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and f'{node} gave no answer' in row['error'] and 'is not rated' in row['error'], row
+    assert 'stays in maintenance' in row['error'] and 'rolled back' not in row['error']
+    _unrated_and_pinned(env, row)
+    # the scratch files of the cross-node checks go all the same
+    assert env.c.scratch == {}
+
+
+def _goes_down(env, monkeypatch, node, after, blind=0, crash=True):
+    """The first kq call of `node` after its `after` call takes the node down (the test
+    loses that answer with answer_lost), and with crash the node boots again as a panic
+    brings it. The next `blind` probes, or all of them with blind=None, cannot read it.
+    Returns ([the clock when it went down], [the blind probes left])."""
+    kq, down, left = ocfs2_steps.SCRIPTS['kq'], [], []
+    real = FL._probe
+
+    def on_call(n, script):
+        if n == node and script == kq and env.c.called(after, node) and not down:
+            down.append(env.clock_kq[0])
+            if crash:
+                _crash(env, node)
+            left.append(blind)
+    env.c.on_call = on_call
+
+    def probe(mgr, nodes, online, full=False):
+        got = real(mgr, nodes, online, full=full)
+        if left and node in got and (left[0] is None or left[0] > 0):
+            if left[0] is not None:
+                left[0] -= 1
+            got[node] = {'readable': False, 'error': 'no route to host'}
+        return got
+    monkeypatch.setattr(FL, '_probe', probe)
+    return down, left
+
+
+@pytest.mark.parametrize('blind', [0, 3])
+def test_a_check_that_takes_the_node_down_fails_the_kernel(env, monkeypatch, blind):
+    # the write of the cross-node check resets node2: no answer, and it comes back on the
+    # pinned kernel in a boot of its own, at once or a few looks later
+    env.c.answer_lost = {('node2', 'kq:write')}
+    down, left = _goes_down(env, monkeypatch, 'node2', 'kq:modules', blind=blind)
+    row = run_job(env, 'kernel-qualify', params())
+    assert down and left == [0], left
+    assert row['state'] == 'failed' and f'cross_io failed: node2 rebooted during the cross_io check: it runs {OLD} ' \
+        f'now' in row['error'] and 'pinned to it' in row['error'], row
+    entry = ocfs2_state.list_kernel_checks(CID)[0]
+    assert (entry['kernel'], entry['result']) == (CANDIDATE, 'bad') and 'cross_io' not in entry['checks']
+    st = env.c.kstate['node2']
+    assert (st['running'], st['pin'], st['nextpin']) == (OLD, OLD, '-')
+    assert ocfs2_state.list_kernel_pins(CID)['node2']['reason'] == 'failed'
+    # back on the pinned kernel already: the planned reboot and the reset, no third one
+    assert KQ.kinds(env, 'node2').count('reboot') == 2
+    assert 'node2' not in env.mgr.nodes_in_maintenance and env.c.scratch == {}
+
+
+def _reset_keeping_the_one_time_pin(env, monkeypatch):
+    """The write of the cross-node check resets node2, and the one-time pin of the candidate
+    survives it."""
+    env.c.answer_lost = {('node2', 'kq:write')}
+    real = _crash
+
+    def crash_keeping_the_pin(e, node):
+        real(e, node)
+        e.c.kstate[node]['nextpin'] = CANDIDATE
+    monkeypatch.setitem(globals(), '_crash', crash_keeping_the_pin)
+    _goes_down(env, monkeypatch, 'node2', 'kq:modules')
+
+
+def test_a_one_time_pin_left_after_a_reset_goes_before_the_node_is_let_go(env, monkeypatch):
+    # rejoined with it, the node would boot the kernel that failed at its next reboot
+    _reset_keeping_the_one_time_pin(env, monkeypatch)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and 'cross_io failed' in row['error'] and 'pinned to it' in row['error'], row
+    st = env.c.kstate['node2']
+    assert (st['running'], st['pin'], st['nextpin']) == (OLD, OLD, '-')
+    unpin = [c[2] for c in env.c.calls if c[1] == 'kernel:unpin'][-1]
+    assert (unpin['BEFORE'], unpin['EXPECT'], unpin['ONCE']) == (OLD, OLD, '1')
+    assert KQ.kinds(env, 'node2').count('reboot') == 2 and 'node2' not in env.mgr.nodes_in_maintenance
+
+
+def test_a_one_time_pin_that_does_not_go_stops_the_way_back_before_any_reboot(env, monkeypatch):
+    _reset_keeping_the_one_time_pin(env, monkeypatch)
+    env.c.fail[('node2', 'kernel:unpin')] = 'proxmox-boot-tool: exit 2'
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and f'the one-time pin of {CANDIDATE} on node2 did not go' in row['error'], row
+    st = env.c.kstate['node2']
+    assert (st['running'], st['pin'], st['nextpin']) == (OLD, OLD, CANDIDATE)
+    assert KQ.kinds(env, 'node2').count('reboot') == 2 and 'node2' in env.mgr.nodes_in_maintenance
+    assert ocfs2_state.list_kernel_checks(CID)[0]['result'] == 'bad'
+    look, _d = _look(env, maintenance=('node2',))
+    it = next(i for i in K.items(look)[0] if i['code'] == 'kq_interrupted')
+    assert f'one-time pin {CANDIDATE}' in it['message'], it
+    assert 'Remove the one-time pin first with proxmox-boot-tool kernel unpin --next-boot' in it['message'], it
+
+
+def test_a_check_without_an_answer_on_a_node_that_does_not_come_back_rates_nothing(env, monkeypatch):
+    env.c.answer_lost = {('node2', 'kq:write')}
+    down, left = _goes_down(env, monkeypatch, 'node2', 'kq:modules', blind=None, crash=False)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and f'node2 could not be read for {K.SOAK_BLIND_FOR // 60} minutes' in \
+        row['error'] and 'is not rated' in row['error'], row
+    # it waited the whole bound for the node, and not much more
+    assert K.SOAK_BLIND_FOR <= env.clock_kq[0] - down[0] < K.SOAK_BLIND_FOR + K.LOOK_EVERY
+    left.clear()
+    _unrated_and_pinned(env, row)
+
+
+def test_the_boot_a_kernel_came_up_in_is_read_before_the_checks(env, monkeypatch):
+    # node1 checks the kernel it runs, so a reset brings it back on that very kernel: only
+    # the boot id read right after the reboot tells, the first check comes before any other
+    env.c.answer_lost = {('node1', 'kq:modules')}
+    down, _left = _goes_down(env, monkeypatch, 'node1', 'reboot')
+    row = run_job(env, 'kernel-qualify', params(node='node1', kernel=None))
+    assert down and row['state'] == 'failed' and \
+        'modules failed: node1 rebooted during the modules check' in row['error'], row
+    assert ocfs2_state.list_kernel_checks(CID)[0]['result'] == 'bad'
+
+
+def test_a_boot_the_reboot_read_could_not_tell_is_read_with_the_checks(env, monkeypatch):
+    # the look right after the reboot reads no boot id; the one of the checks does, and the
+    # soak goes by it
+    real = FL._probe
+
+    def probe(mgr, nodes, online, full=False):
+        got = real(mgr, nodes, online, full=full)
+        if list(nodes) == ['node1'] and 'node1' in got:
+            got['node1'] = dict(got['node1'], dmstat={'state': 'unreadable'})
+        return got
+    monkeypatch.setattr(FL, '_probe', probe)
+    crashed = []
+    _soak_looks(monkeypatch, lambda now, until: crashed or crashed.append(_crash(env, 'node1')))
+    row = run_job(env, 'kernel-qualify', params(node='node1', kernel=None))
+    assert crashed and row['state'] == 'failed' and 'soak failed: node1 rebooted during the soak' in row['error'], row
+
+
+@pytest.mark.parametrize('how', ['not_pushed', 'lost'])
+def test_a_check_the_lease_held_back_rates_nothing(env, monkeypatch, how):
+    real, held = ocfs2_state.renew_lease, []
+
+    def renew(job_id, holder, seconds):
+        if held:
+            raise ocfs2_state.Ocfs2StateError('database is locked', 'lease')
+        return real(job_id, holder, seconds)
+    monkeypatch.setattr(ocfs2_state, 'renew_lease', renew)
+    kq = ocfs2_steps.SCRIPTS['kq']
+
+    def on_call(node, script):
+        # right after the modules answer: the next command never leaves
+        if node == 'node2' and script == kq and not held:
+            if how == 'lost':
+                ocfs2_state.finish_job(_job_id(), 'interrupted', 'taken over')
+            else:
+                held.append(1)
+    env.c.on_call = on_call
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == ('interrupted' if how == 'lost' else 'failed'), row
+    steps = [s['message'] for s in ocfs2_state.get_job(row['id'])['steps'] if s['state'] == 'failed']
+    assert any(('no longer holds its lease' if how == 'lost' else 'is not rated') in m for m in steps), steps
+    _unrated_and_pinned(env, row)
+
+
+def test_a_failure_seen_after_the_lease_was_lost_rates_nothing(env):
+    env.c.kq_unloaded.add('ocfs2_dlm')
+    kq = ocfs2_steps.SCRIPTS['kq']
+    env.c.on_call = lambda node, script: node == 'node2' and script == kq and \
+        ocfs2_state.finish_job(_job_id(), 'interrupted', 'taken over')
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'interrupted', row
+    _unrated_and_pinned(env, row)
+    # not even the check is marked failed
+    assert {c['name']: c['ok'] for c in ocfs2_state.get_kernel_run(row['id'])['checks']}['modules'] is None
 
 
 # --- the pins and their note -------------------------------------------------------------------
@@ -318,6 +566,102 @@ def test_nothing_is_taken_back_once_the_reboot_went_out(env, monkeypatch):
     assert 'node2' in env.mgr.nodes_in_maintenance
     # the pin the check set keeps the node off the candidate at its next boot
     assert env.c.kstate['node2']['pin'] == OLD and ocfs2_state.list_kernel_pins(CID)['node2']['reason'] == 'check'
+
+
+def test_a_guest_that_moved_onto_the_node_stops_the_reboot_and_the_check_goes_back(env):
+    counts = iter([0, 1])
+    env.mgr._count_vms_on_node.side_effect = lambda node: next(counts, 0)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and '1 guest(s) run on node2 again' in row['error'] and \
+        'rolled back' in row['error'], row
+    assert 'reboot' not in KQ.kinds(env, 'node2')
+    assert (env.c.kstate['node2']['pin'], env.c.kstate['node2']['nextpin']) == ('-', '-')
+    assert 'node2' not in env.mgr.nodes_in_maintenance and not ocfs2_state.list_kernel_checks(CID)
+
+
+def test_a_failed_kernel_whose_way_back_stopped_is_told_to_keep_its_pin(env):
+    env.c.kq_unloaded.add('ocfs2_dlm')
+    real = env.mgr.reboot_node_now.side_effect
+
+    def reboot(node):
+        # the reboot back to the pinned kernel does not go out
+        if env.c.called('reboot', node):
+            return False, 'the reboot was not sent (SSHException)'
+        return real(node)
+    env.mgr.reboot_node_now.side_effect = reboot
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and 'modules failed' in row['error'], row
+    st = env.c.kstate['node2']
+    assert (st['running'], st['pin']) == (CANDIDATE, OLD)
+    look, _d = _look(env, maintenance=('node2',))
+    it = next(i for i in K.items(look)[0] if i['code'] == 'kq_interrupted')
+    assert f'Keep the pin: it keeps node2 off {CANDIDATE}' in it['message'] and f'node2 runs {CANDIDATE}' in \
+        it['message'] and f'Reboot it into {OLD}, then rejoin it' in it['message'], it
+    assert 'unpin' not in it['message'] and 'run the check again' not in it['message']
+    # back on the pinned kernel but out of the domain: no reboot asked for any more
+    st['running'] = OLD
+    it = next(i for i in K.items(_look(env, maintenance=('node2',))[0])[0] if i['code'] == 'kq_interrupted')
+    assert 'Reboot it' not in it['message'] and 'Rejoin it from the OCFS2 panel' in it['message']
+
+
+def _run_with(env, par, hook):
+    """run_job, with hook(run) inside the maintenance entry."""
+    p = plan(env, 'kernel-qualify', par)
+    run = J.Run(CID, 'kernel-qualify', domain=p.ctx['domain']['name'], digest=p.digest(), user='root')
+    run.start()
+    real = env.mgr.enter_maintenance_mode.side_effect
+
+    def enter(node, **kw):
+        task = real(node, **kw)
+        hook(run)
+        return task
+    env.mgr.enter_maintenance_mode.side_effect = enter
+    FL.runners()['kernel-qualify'](run, p)
+    return run.row()
+
+
+@pytest.mark.parametrize('how', ['lost', 'standby'])
+def test_a_job_without_its_lease_or_on_a_standby_leaves_the_maintenance_alone(env, monkeypatch, how):
+    from pegaprox.core import ha
+    env.stuck = [{'vmid': 102, 'name': 'db', 'error': 'no target'}]
+
+    def hook(run):
+        if how == 'lost':
+            ocfs2_state.finish_job(run.id, 'interrupted', 'taken over')
+            run.lost = True
+        else:
+            monkeypatch.setattr(ha, 'is_active', lambda: False)
+    _run_with(env, params(return_guests=True), hook)
+    assert 'maintenance:exit:checked' not in KQ.kinds(env, 'node2') and env.moved == []
+    assert 'node2' in env.mgr.nodes_in_maintenance
+
+
+def test_a_maintenance_entry_that_raises_after_it_took_the_node_is_taken_back(env):
+    real = env.mgr.enter_maintenance_mode.side_effect
+
+    def enter(node, **kw):
+        real(node, **kw)
+        raise RuntimeError('the ceph flags could not be set')
+    env.mgr.enter_maintenance_mode.side_effect = enter
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'failed' and 'RuntimeError' in row['error'], row
+    assert 'node2' not in env.mgr.nodes_in_maintenance
+    assert ocfs2_state.get_kernel_run(row['id'])['out'] == 'no'
+
+
+def test_every_login_of_a_check_is_closed(env, monkeypatch):
+    real, opened = FL._opener, []
+
+    def opener(mgr, node):
+        sh = real(mgr, node)
+        opened.append(sh)
+        return sh
+    monkeypatch.setattr(FL, '_opener', opener)
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'done', row
+    # node1 is logged in to again after the reboot of node2: the first login goes too
+    assert sum(1 for s in opened if s.node == 'node1') >= 2
+    assert [s.node for s in opened if not s.closed] == []
 
 
 def test_guests_that_moved_for_a_check_that_stopped_at_maintenance_come_back(env):

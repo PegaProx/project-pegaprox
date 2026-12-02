@@ -38,6 +38,9 @@ def _kernel(shell, doc):
         return shell._frame('kernel', state() + ['done'])
     if a == 'pin':
         before, running, nxt = st['pin'], doc['RUNNING'], doc.get('NEXT')
+        if 'BEFORE' in doc and before != doc['BEFORE']:
+            return shell._frame('kernel', [f"refused the pin is {before} now, not {doc['BEFORE']} as read before"],
+                                'refused')
         st['pin'] = running
         lines = [f'before {before}', f'pinned {running}']
         if nxt:
@@ -52,7 +55,10 @@ def _kernel(shell, doc):
     if expect and st['pin'] not in (expect, before):
         return shell._frame('kernel', [f"refused the pin is {st['pin']} now, not the one PegaProx set ({expect})"],
                             'refused')
-    st['pin'], st['nextpin'] = before, '-'
+    st['pin'] = before
+    # a one-time pin goes only for a caller that set one itself
+    if doc.get('ONCE') == '1':
+        st['nextpin'] = '-'
     return shell._frame('kernel', [f'pin {before}', 'done'])
 
 

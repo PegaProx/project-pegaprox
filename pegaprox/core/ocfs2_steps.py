@@ -2695,6 +2695,7 @@ _KERNEL = r'''_key() {
     ACTION) echo '^(list|read|pin|unpin)$' ;;
     RUNNING|NEXT|EXPECT) echo "$RX_KVER" ;;
     BEFORE) echo "^(-|${RX_KVER:1:${#RX_KVER}-2})$" ;;
+    ONCE) echo '^1$' ;;
     *) return 1 ;;
   esac
 }
@@ -2754,10 +2755,10 @@ _state() {
   printf 'grubpin %s\n' "$(_grubpin)"
   printf 'esp %s\n' "$ESP"
 }
-# the permanent pin back as it was ('-': none), a one-time pin gone
+# the permanent pin back as it was ('-': none), and a one-time pin gone unless $2 is 0
 _back() {
-  local ok=0
-  if [ -e "$NEXTPIN" ]; then
+  local ok=0 once=${2:-1}
+  if [ "$once" = 1 ] && [ -e "$NEXTPIN" ]; then
     _bounded 120 proxmox-boot-tool kernel unpin --next-boot
     [ "$RC" = 0 ] || ok=1
   fi
@@ -2771,7 +2772,8 @@ _back() {
     [ "$RC" = 0 ] || ok=1
   fi
   _refresh || ok=1
-  if [ "$(_pinned "$PIN")" != "$1" ] || [ -e "$NEXTPIN" ]; then ok=1; fi
+  if [ "$(_pinned "$PIN")" != "$1" ]; then ok=1; fi
+  if [ "$once" = 1 ] && [ -e "$NEXTPIN" ]; then ok=1; fi
   return "$ok"
 }
 case $ACTION in
@@ -2793,6 +2795,10 @@ case $ACTION in
     [ ! -e "$NEXTPIN" ] || _refuse "a one-time pin is set already ($(_pinned "$NEXTPIN"))"
     BEFORE=$(_pinned "$PIN")
     [ "$BEFORE" != '?' ] || _refuse "the pin file names no kernel release"
+    # the caller's pin as it read it: one set since is not PegaProx's to replace
+    if [ -n "${DOC[BEFORE]+x}" ] && [ "$BEFORE" != "${DOC[BEFORE]}" ]; then
+      _refuse "the pin is $BEFORE now, not ${DOC[BEFORE]} as read before"
+    fi
     printf 'before %s\n' "$BEFORE"
     # the permanent pin first: a node that reboots after this boots the running kernel, never
     # the newest one; the one-time pin of the candidate only on top of it
@@ -2835,7 +2841,9 @@ case $ACTION in
       _refuse "the pin is $NOW now, not the one PegaProx set (${DOC[EXPECT]})"
     fi
     [ "$BEFORE" = - ] || { _list && _listed "$BEFORE"; } || _refuse "proxmox-boot-tool does not list $BEFORE"
-    _back "$BEFORE" || _fail "the pin did not go back to $BEFORE (it is $(_pinned "$PIN"), one-time $(_pinned "$NEXTPIN"))"
+    # a one-time pin goes only where the caller set it (ONCE)
+    ONCE=${DOC[ONCE]:-0}
+    _back "$BEFORE" "$ONCE" || _fail "the pin did not go back to $BEFORE (it is $(_pinned "$PIN"), one-time $(_pinned "$NEXTPIN"))"
     printf 'pin %s\n' "$(_pinned "$PIN")"
     printf 'done\n' ;;
 esac
@@ -3576,28 +3584,33 @@ def kernel_read():
     return _call('kernel', [('ACTION', 'read')], 40, {'action': 'read'})
 
 
-def kernel_pin(running, nxt=None):
+def kernel_pin(running, nxt=None, before=None):
     """Pin `running` (it must be what the node runs) for good, then `nxt` for the next boot
     only; refresh where an ESP list exists, and read back that the next boot is `nxt` (or
-    `running`). Anything off puts the pins back as they were and fails."""
+    `running`). Anything off puts the pins back as they were and fails. With `before` (the
+    pin the caller read, '-' for none) the step refuses when the node is pinned otherwise now."""
     running = _kver(running, 'running')
     pairs, values = [('ACTION', 'pin'), ('RUNNING', running)], {'action': 'pin', 'running': running, 'next': None}
     if nxt is not None and nxt != running:
         values['next'] = _kver(nxt, 'next')
         pairs.append(('NEXT', values['next']))
+    if before is not None:
+        pairs.append(('BEFORE', before if before == '-' else _kver(before, 'before')))
     return _call('kernel', pairs, KERNEL_PIN_BUDGET, values)
 
 
-def kernel_unpin(before, expect=None):
-    """The permanent pin back to `before` ('-' for none), a one-time pin gone. With `expect`
-    the step refuses when the node is pinned to anything but that or `before`: a pin the admin
-    set meanwhile stays."""
+def kernel_unpin(before, expect=None, once=False):
+    """The permanent pin back to `before` ('-' for none). With `expect` the step refuses when
+    the node is pinned to anything but that or `before`: a pin the admin set meanwhile stays.
+    A one-time pin goes only with `once`, for a caller that set one itself; else it stays."""
     if before != '-':
         before = _kver(before, 'before')
     pairs, values = [('ACTION', 'unpin'), ('BEFORE', before)], {'action': 'unpin', 'before': before}
     if expect is not None:
         pairs.append(('EXPECT', _kver(expect, 'expect')))
         values['expect'] = expect
+    if once:
+        pairs.append(('ONCE', '1'))
     return _call('kernel', pairs, 60 + 120 + 120 + 300 + 30, values)
 
 

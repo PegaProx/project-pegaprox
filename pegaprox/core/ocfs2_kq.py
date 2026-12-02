@@ -44,7 +44,7 @@ import logging
 import time
 from datetime import datetime
 
-from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_jobs, ocfs2_kernels, ocfs2_state, ocfs2_steps
+from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_jobs, ocfs2_kernels, ocfs2_state, ocfs2_steps
 from pegaprox.core import ocfs2_flows as FL
 from pegaprox.core import ocfs2_maint as M
 
@@ -63,8 +63,9 @@ EVACUATION_WAIT = 4 * 3600
 SETTLE_WAIT = 600
 LOOK_EVERY = 10
 SOAK_EVERY = 120
-# a node the soak cannot read this many times in a row fails it
-SOAK_BLIND = 3
+# how long the soak keeps looking at a node it cannot read; still blind after that, the job
+# stops without rating the kernel
+SOAK_BLIND_FOR = 600
 PINGPONG_TURNS, PINGPONG_COUNT = 8, 32
 LOGIN_TRIES = 6
 WAY_OUT = ('pick the previous kernel under "Advanced options" in its boot menu, on the console of the node')
@@ -78,6 +79,10 @@ SOAK_CODES = frozenset(('heartbeat_write_hung', 'heartbeat_fence_risk', 'heartbe
 GUARDED = ('untested', 'unknown', 'bad', 'not_ready')
 # the check chosen at setup starts on its own only this long after the creation
 AFTER_WINDOW = 2 * 3600
+# refusals of that check that pass on their own: nothing is kept on the domain, and the next
+# look tries again while the window is open
+PASSING = frozenset(('kq_job_running', 'jobs_unreadable', 'node_unreadable', 'kernels_unreadable', 'refs_unreadable',
+                     'pve_unreadable', 'ocfs2_unreadable', 'ocfs2_fsck_running'))
 SCRATCH = 'the scratch files removed'
 
 
@@ -449,6 +454,9 @@ class _Qualify:
         for attempt in range(LOGIN_TRIES):
             try:
                 got = FL._open(self.run, self.mgr, nodes)
+                # a login from before the reboot is closed, not just forgotten
+                for n in got:
+                    self.drop(n)
                 self.shells.update(got)
                 return
             except nodejobs.StepFailed:
@@ -474,12 +482,13 @@ class _Qualify:
     def maintenance(self):
         step = 'maintenance'
         self.run.check(step)
-        self.note(step=step)
+        # noted first: the manager registers the node before anything in it can raise, and the
+        # way back takes out only a node noted as in
+        self.note(step=step, out='yes')
         # as the maintenance route asks for it: local disks move where the cluster says they may
         task = self.mgr.enter_maintenance_mode(self.node, who=self.run.user or 'system',
                                                allow_local_disks=getattr(self.mgr.config, 'balance_local_disks',
                                                                          False) is True)
-        self.note(out='yes')
         end = _mono() + EVACUATION_WAIT
         while getattr(task, 'status', None) not in ('completed', 'completed_with_errors', 'failed', 'cancelled'):
             if _mono() >= end:
@@ -555,7 +564,8 @@ class _Qualify:
         self.run.log(step, 'ok', f"{self.running} pinned for good; the next boot is {r['boots']}")
 
     def unpin(self, step):
-        r = self.on(self.node, ocfs2_steps.kernel_unpin(self.before or '-', expect=self.running))
+        # the one-time pin of the candidate is the check's own: it goes too
+        r = self.on(self.node, ocfs2_steps.kernel_unpin(self.before or '-', expect=self.running, once=True))
         if not r.get('ok'):
             raise nodejobs.StepFailed(step, f"the pins did not go back: {r.get('error')}")
         self.pinned = False
@@ -583,6 +593,12 @@ class _Qualify:
     def reboot(self, step, want):
         """The node rebooted and back up on `want`; raises _NotBack when it is not back in time."""
         self.run.check(step)
+        # a guest moved onto the node since the maintenance step would go down with it
+        left = self.mgr._count_vms_on_node(self.node)
+        if left != 0:
+            said = f'{left} guest(s) run on {self.node} again' if left > 0 else \
+                f'The guests on {self.node} could not be counted'
+            raise nodejobs.StepFailed(step, f'{said}: it is not rebooted')
         FL._confirm(step, f'reboot of {self.node}')
         # a node that answers from this boot later never rebooted
         self.booted_from = self.boot_of()[1]
@@ -602,6 +618,8 @@ class _Qualify:
         r = self.on(self.node, ocfs2_steps.kernel_read())
         if not r.get('ok'):
             raise nodejobs.StepFailed(step, f"What {self.node} runs could not be read: {r.get('error')}")
+        # the boot it came up in: the checks and the soak fail on any other
+        self.boot_id = self.boot_of()[1]
         self.run.log(step, 'ok', f"{self.node} is back on {r['running']}")
         return r['running'] == want, r['running']
 
@@ -617,12 +635,52 @@ class _Qualify:
                 return r
             _sleep(LOOK_EVERY)
 
+    def heard(self, r, node, check):
+        """r when the node's script answered it. Without an answer (none came, or the lease
+        held the command back) the node may have gone down with the kernel: once it reads
+        again in another boot the check failed, in the same boot the answer was lost and the
+        job stops without a rating, as it does when the node does not read again in time."""
+        if r.get('status') is not None:
+            return r
+        self.run.log('checks', 'running', f"{node} gave no answer in the {check} check ({r.get('error')}); waiting up "
+                                          f"to {SOAK_BLIND_FOR // 60} minutes for {self.node} to read again")
+        self.look('checks', check, [self.node], _now(), lambda: LOOK_EVERY)
+        raise nodejobs.StepFailed('checks', f"{node} gave no answer in the {check} check ({r.get('error')}), and "
+                                            f"{self.node} still runs the boot it came up in: {self.kernel} is not rated")
+
+    def look(self, step, check, nodes, seen, pause):
+        """The probes of `nodes` once one reads the node, a look every pause() seconds. A node
+        on another kernel or in another boot than the candidate came up in fails `check`: one
+        that crashed and came back runs the pinned kernel, or its boot id changed. One that
+        cannot be read for SOAK_BLIND_FOR since `seen` stops the job without a rating."""
+        while True:
+            _sleep(pause())
+            if self.run.lost:
+                raise nodejobs.StepFailed(step, ocfs2_jobs.LEASE_LOST)
+            probes = FL._probe(self.mgr, nodes, {n: True for n in nodes}, full=False)
+            me = probes.get(self.node) or {}
+            if me.get('readable'):
+                break
+            # a look that cannot read the node says nothing about the kernel: the boot it
+            # answers from once it reads again does
+            if _now() - seen >= SOAK_BLIND_FOR:
+                raise nodejobs.StepFailed(step, f'{self.node} could not be read for {SOAK_BLIND_FOR // 60} minutes; '
+                                                f'{self.kernel} is not rated')
+        k, boot = M._running_kernel(me), _boot_id(me)
+        if (k and k != self.kernel) or (self.boot_id and boot and boot != self.boot_id):
+            during = 'the soak' if check == 'soak' else f'the {check} check'
+            raise _Failed(check, f'{self.node} rebooted during {during}: it runs {k or "?"} now')
+        return probes
+
+    def ask(self, node, call, check):
+        return self.heard(self.on(node, call), node, check)
+
     def checks_run(self):
         node, peer, name = self.node, self.peer, self.d['name']
         gen, _o2, cfs = FL._expected(self.d)
         self.note(step='checks')
-        r = self.settle()
-        got = self.on(node, ocfs2_steps.kq('modules'))
+        r = self.heard(self.settle(), node, 'o2cb')
+        got = self.ask(node, ocfs2_steps.kq('modules'), 'modules')
         missing = sorted(m for m, ok in (got.get('modules') or {}).items() if not ok)
         if not got.get('ok') or missing:
             raise _Failed('modules', f"not loaded: {', '.join(missing)}" if got.get('ok') else got.get('error'))
@@ -641,20 +699,21 @@ class _Qualify:
                                      f"{hb.get('failed_regions') or 'none'}")
         self.mark('regions', True, f'{len(conf)} live regions, as cluster.conf names them')
         for sid in self.sids:
-            m = self.on(node, ocfs2_steps.mount(sid))
+            m = self.ask(node, ocfs2_steps.mount(sid), 'mount')
             if not m.get('ok'):
                 raise _Failed('mount', f"{sid}: {m.get('error')}")
         self.mark('mount', True, f"{', '.join(self.sids)} mounted")
         members = self.plan.ctx['nodes']
         probes = FL._probe(self.mgr, members, {n: True for n in members}, full=False)
-        # the boot the checks run in: the soak fails on any other
-        self.boot_id = _boot_id(probes.get(node))
+        # read after the reboot already; this one where that read told none
+        if self.boot_id is None:
+            self.boot_id = _boot_id(probes.get(node))
         others = {n: M._running_kernel(pr) for n, pr in probes.items() if n != node}
         mixed = sorted(n for n, k in others.items() if k and k != self.kernel)
         self.mark('mixed_kernels', True, f"joined next to {', '.join(f'{n} {others[n]}' for n in mixed)}" if mixed
                   else f'every member runs {self.kernel}')
         for sid in self.sids:
-            p = self.on(node, ocfs2_steps.probe(sid, io_uring=False))
+            p = self.ask(node, ocfs2_steps.probe(sid, io_uring=False), 'odirect')
             if not p.get('ok') or p.get('odirect') != 'ok':
                 raise _Failed('odirect', f"{sid}: {p.get('error') or p.get('odirect')}")
         self.mark('odirect', True, 'O_DIRECT write and read on every datastore')
@@ -663,10 +722,10 @@ class _Qualify:
         sums = {}
         for writer, reader in ((node, peer), (peer, node)):
             name = 'node-file' if writer == node else 'peer-file'
-            w = self.on(writer, ocfs2_steps.kq('write', sid, job, name=name))
+            w = self.ask(writer, ocfs2_steps.kq('write', sid, job, name=name), 'cross_io')
             if not w.get('ok'):
                 raise _Failed('cross_io', f"the write on {writer}: {w.get('error')}")
-            r = self.on(reader, ocfs2_steps.kq('verify', sid, job, name=name, sha=w['sha']))
+            r = self.ask(reader, ocfs2_steps.kq('verify', sid, job, name=name, sha=w['sha']), 'cross_io')
             if not r.get('ok') or not r.get('match'):
                 raise _Failed('cross_io', r.get('error') or f'what {writer} wrote reads otherwise on {reader}')
             sums[name] = w['sha']
@@ -674,32 +733,33 @@ class _Qualify:
         seen = 0
         for turn in range(1, PINGPONG_TURNS + 1):
             for who, side in ((node, 'a'), (peer, 'b')):
-                pp = self.on(who, ocfs2_steps.kq('pingpong', sid, job, side=side, turn=turn, count=PINGPONG_COUNT))
+                pp = self.ask(who, ocfs2_steps.kq('pingpong', sid, job, side=side, turn=turn, count=PINGPONG_COUNT),
+                              'lock_pingpong')
                 seen += PINGPONG_COUNT
                 if not pp.get('ok') or pp.get('seen') != seen:
                     raise _Failed('lock_pingpong', pp.get('error') or f"{who} saw {pp.get('seen')} of {seen} entries")
         self.mark('lock_pingpong', True, f'{seen} creates and renames from both sides in one directory')
-        rl = self.on(node, ocfs2_steps.kq('reflink', sid, job, name='node-file'))
-        rv = self.on(peer, ocfs2_steps.kq('verify', sid, job, name='node-file.clone', sha=sums['node-file'])) \
-            if rl.get('ok') else rl
+        rl = self.ask(node, ocfs2_steps.kq('reflink', sid, job, name='node-file'), 'reflink')
+        rv = self.ask(peer, ocfs2_steps.kq('verify', sid, job, name='node-file.clone', sha=sums['node-file']),
+                      'reflink') if rl.get('ok') else rl
         if not rv.get('match'):
             raise _Failed('reflink', rv.get('error') or f'the clone reads otherwise on {peer}')
         self.mark('reflink', True, f'cp --reflink=always on {node}, the clone read back on {peer}')
-        ph = self.on(node, ocfs2_steps.kq('punch', sid, job, name='punch-file'))
+        ph = self.ask(node, ocfs2_steps.kq('punch', sid, job, name='punch-file'), 'punch_hole')
         pd = ph.get('punched') or {}
         if not ph.get('ok') or pd.get('blocks_after', 0) >= pd.get('blocks_before', 0) \
                 or pd.get('size_after') != pd.get('size_before'):
             raise _Failed('punch_hole', ph.get('error') or 'the hole freed no blocks')
         self.mark('punch_hole', True, f"{pd['blocks_before'] - pd['blocks_after']} blocks freed by the hole")
         self.clean('checks')
-        km = self.on(node, ocfs2_steps.kq('kmsg'))
+        km = self.ask(node, ocfs2_steps.kq('kmsg'), 'kmsg')
         if not km.get('ok') or km.get('errors'):
             raise _Failed('kmsg', km.get('error') or f"{km['errors']} ERROR line(s): " + '; '.join(km['lines'][:2]))
         self.mark('kmsg', True, 'no ERROR of o2hb, o2net, the DLM or OCFS2 since boot')
         for s in self.sids:
-            u = self.on(node, ocfs2_steps.unmount(s))
-            m = self.on(node, ocfs2_steps.mount(s)) if u.get('ok') else u
-            pr = self.on(node, ocfs2_steps.probe(s, io_uring=False)) if m.get('ok') else m
+            u = self.ask(node, ocfs2_steps.unmount(s), 'remount')
+            m = self.ask(node, ocfs2_steps.mount(s), 'remount') if u.get('ok') else u
+            pr = self.ask(node, ocfs2_steps.probe(s, io_uring=False), 'remount') if m.get('ok') else m
             if not pr.get('ok') or pr.get('odirect') != 'ok':
                 raise _Failed('remount', f"{s}: {pr.get('error') or pr.get('odirect')}")
         self.mark('remount', True, f"{', '.join(self.sids)} unmounted and mounted again")
@@ -717,6 +777,20 @@ class _Qualify:
             bad.append(f"{n}: {r.get('error')}")
         raise nodejobs.StepFailed(step, 'the scratch files stay: ' + '; '.join(bad))
 
+    def scratch_back(self):
+        """Once the reboot went out a failure takes back nothing but the scratch files: the
+        node stays as it is, and the job says that, not "rolled back"."""
+        if not self.trail.settled or not any(u[0] == SCRATCH for u in self.trail.undo):
+            return
+        gone = False
+        try:
+            gone = not self.run.lost and ha.is_active() and self.cleaned('rollback')
+        except Exception as e:
+            log.warning(f"[OCFS2] kernel check {self.run.id}: the scratch files were not removed: {e}")
+        self.trail.undo = []
+        if not gone:
+            self.trail.settled += f'; the scratch files stay in .pegaprox/kq-{self.run.id}/ on {self.sids[0]}'
+
     def cleaned(self, step):
         """clean(), with a failure logged instead of raised: whether the files are gone."""
         try:
@@ -732,24 +806,13 @@ class _Qualify:
         self.run.log('soak', 'running', f'{self.node} stays a member without guests for {self.soak} minutes')
         nodes = self.plan.ctx['nodes']
         target = FL._domain_target(self.d)
-        carry, since, blind = None, _now(), 0
+        carry, since = None, _now()
+        # the last look that read the node
+        seen = _now()
         # it ends with a look that read the node, past the end: blind looks never pass it
         while True:
-            _sleep(min(SOAK_EVERY, max(LOOK_EVERY, until - _now())))
-            if self.run.lost:
-                raise nodejobs.StepFailed('soak', ocfs2_jobs.LEASE_LOST)
-            probes = FL._probe(self.mgr, nodes, {n: True for n in nodes}, full=False)
-            me = probes.get(self.node) or {}
-            if not me.get('readable'):
-                blind += 1
-                if blind >= SOAK_BLIND:
-                    raise _Failed('soak', f'{self.node} could not be read {blind} times in a row')
-                continue
-            blind = 0
-            # a node that crashed and came back runs the pinned kernel, or at least another boot
-            k, boot = M._running_kernel(me), _boot_id(me)
-            if (k and k != self.kernel) or (self.boot_id and boot and boot != self.boot_id):
-                raise _Failed('soak', f'{self.node} rebooted during the soak: it runs {k or "?"} now')
+            probes = self.look('soak', 'soak', nodes, seen, lambda: min(SOAK_EVERY, max(LOOK_EVERY, until - _now())))
+            seen = _now()
             res = ocfs2_eval.health(target, probes, carry=carry, since=since, now=_now(),
                                     kernels=self.plan.ctx['entries'])
             carry, since = res['carry'], _now()
@@ -861,8 +924,27 @@ class _Qualify:
                 raise nodejobs.StepFailed(step, r.get('error') or f'{sid} did not unmount on {node}')
         FL._require(self.run, step, FL._on(self.shells, [node], ocfs2_steps.units(['o2cb-stop'])), 'o2cb stopped')
 
+    def on_pinned(self, step):
+        """Whether the node runs the pinned kernel, read on a login of its own: one taken
+        before a reset of the node answers no more. A one-time pin still there goes first and
+        the pin stays; one that does not go stops the way back, so that no reboot starts the
+        kernel that failed."""
+        self.drop(self.node)
+        r = self.on(self.node, ocfs2_steps.kernel_read())
+        if not r.get('ok'):
+            return False
+        if r.get('nextpin') != '-':
+            u = self.on(self.node, ocfs2_steps.kernel_unpin(self.running, expect=self.running, once=True))
+            if not u.get('ok'):
+                raise nodejobs.StepFailed(step, f"the one-time pin of {r.get('nextpin')} on {self.node} did not go "
+                                                f"({u.get('error')}): {self.node} is not rebooted into it")
+            self.run.log(step, 'ok', f"the one-time pin of {r.get('nextpin')} removed, the pin to {self.running} kept")
+        return r.get('running') == self.running
+
     def failed_end(self, f):
         """A check failed on the candidate: the node out, back on the pinned kernel, the pin kept."""
+        # a job that lost its lease rates nothing and writes nothing more
+        self.run.check('back')
         why = f'{f.check} failed: {f.detail}'
         self.mark(f.check, False, f.detail)
         ocfs2_state.put_kernel_check(self.run.cluster_id, self.kernel, node=self.node, result='bad',
@@ -887,7 +969,10 @@ class _Qualify:
             scratch = not self.cleaned(step)
         stays = ''
         try:
-            if self.variant == 'candidate':
+            if self.variant == 'candidate' and self.on_pinned(step):
+                # the kernel reset the node, and it came back on the pinned one: no reboot
+                self.run.log(step, 'ok', f'{node} runs the pinned {self.running} again already')
+            elif self.variant == 'candidate':
                 try:
                     self.leave_again(step)
                 except nodejobs.StepFailed as e:
@@ -991,10 +1076,12 @@ def run_qualify(run, plan):
         q.passed_end()
     except (nodejobs.StepFailed, ocfs2_state.Ocfs2StateError, ocfs2_steps.StepError) as e:
         msg = getattr(e, 'message', str(e))
+        q.scratch_back()
         FL._end(run, q.trail, getattr(e, 'step', step), msg, 'ocfs2.kernel.check', q.what)
         _after_rollback(q)
     except Exception as e:
         log.error(f"[OCFS2] kernel check {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
+        q.scratch_back()
         FL._end(run, q.trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.kernel.check', q.what)
         _after_rollback(q)
     finally:
@@ -1007,9 +1094,11 @@ def _after_rollback(q):
     or whose pins did not go back, stays where it is, and the status says what to do."""
     row = ocfs2_state.get_kernel_run(q.run.id) or {}
     step = row.get('step')
-    # out of maintenance only where the node never left the domain, or is back in it
+    # out of maintenance only where the node never left the domain, or is back in it; and only
+    # by a job that still holds its lease, on the active instance, as a rollback goes
     if row.get('out') == 'yes' and not q.pinned and (step == 'maintenance' or
-                                                     (q.rejoined and step in ('leave', 'pin', 'reboot'))):
+                                                     (q.rejoined and step in ('leave', 'pin', 'reboot'))) \
+            and not q.run.lost and ha.is_active():
         try:
             if q.mgr.exit_maintenance_mode(q.node, who=q.run.user or 'system', ocfs2='checked'):
                 q.note(out='no')
@@ -1137,7 +1226,8 @@ def run_guard(run, plan):
             # note without a pin is dropped by the next look
             ocfs2_state.put_kernel_pin(run.cluster_id, node, kernel=kernel, reason='guard', held=plan.ctx['held'],
                                        hold=plan.ctx['hold'], job_id=run.id)
-            r = FL._on(shells, [node], ocfs2_steps.kernel_pin(kernel))[node]
+            # the plan found no pin there: one set since is the admin's, and the node refuses
+            r = FL._on(shells, [node], ocfs2_steps.kernel_pin(kernel, before='-'))[node]
             if not r.get('ok'):
                 # the node said nothing stayed pinned: nothing to note either
                 if r.get('status') == 'refused' or r.get('undone') not in (None, 'failed'):
@@ -1145,6 +1235,7 @@ def run_guard(run, plan):
                 raise nodejobs.StepFailed(step, r.get('error') or 'the pin did not take')
             text = f"{node} pinned to {kernel}: {plan.ctx['held'] or 'its next boot'} is not tested on this cluster"
         else:
+            # a one-time pin set since is the admin's too: it stays
             r = FL._on(shells, [node], ocfs2_steps.kernel_unpin('-', expect=kernel))[node]
             if not r.get('ok'):
                 raise nodejobs.StepFailed(step, r.get('error') or 'the pin did not go')
@@ -1310,9 +1401,27 @@ def _run_items(look, runs, running, pins):
                 + "Rejoin it from the OCFS2 panel if it is out of the domain and take it out of maintenance.",
                 node=n, job_id=job))
             continue
+        kept_pin = (row.get('pinned') or {}).get('kernel') if row['result'] == 'bad' else None
+        if kept_pin:
+            # the kernel failed and the way back stopped: the kept pin is what keeps the node off
+            # it at its next boot, and it may still run it
+            now = M._running_kernel(look.readable[n])
+            out.append(ocfs2_eval.item(
+                'kq_interrupted', 'warning',
+                f"{k} failed its check on {n} (job {job}) and the way back did not finish: {n} runs "
+                f"{now or 'a kernel that cannot be told'}, is {'in' if maint else 'not in'} maintenance and "
+                f"{'in' if inside else 'out of'} the domain, {pins_said}. Keep the pin: it keeps {n} off {k}. "
+                + (f"Remove the one-time pin first with proxmox-boot-tool kernel unpin --next-boot, or a reboot "
+                   f"starts {nextpin}. " if nextpin else '')
+                + (f"Reboot it into {kept_pin}, then rejoin it" if now != kept_pin else "Rejoin it")
+                + " from the OCFS2 panel if it is out of the domain, and take it out of maintenance.",
+                node=n, job_id=job))
+            continue
+        # a run that ended on a failure is noted as stopped: no step to name then
+        at = '' if row['step'] == 'stopped' else f" at {row['step'] or 'its start'}"
         out.append(ocfs2_eval.item(
             'kq_interrupted', 'warning',
-            f"The check of {k} on {n} (job {job}) stopped at {row['step'] or 'its start'} and did not finish: {n} is "
+            f"The check of {k} on {n} (job {job}) stopped{at} and did not finish: {n} is "
             f"{'in' if maint else 'not in'} maintenance and {'in' if inside else 'out of'} the domain, {pins_said}. "
             f"Rejoin it from the OCFS2 panel if it is out of the domain, take it out of maintenance, and lift a pin "
             f"the check set with proxmox-boot-tool kernel unpin (kernel unpin --next-boot for a one-time pin), or run "
@@ -1414,7 +1523,8 @@ def due(entry):
 
 def start_due(cid, mgr, entry):
     """Start what due() names; the check after setup carries the consent of the create, and a
-    refusal of it is kept on the domain for the status to say. Never raises."""
+    refusal of it is kept on the domain for the status to say, unless it passes on its own
+    (PASSING). Never raises."""
     got = due(entry)
     if got is None:
         return None
@@ -1437,6 +1547,10 @@ def start_due(cid, mgr, entry):
             why = f"{params['node']} does not run {params['kernel']} any more"
         elif plan is not None and plan.ok:
             return FL.start(op, cid, mgr, params, plan.digest(), user=who)
+        elif plan is not None and all(i['code'] in PASSING for i in plan.refusals):
+            # another job, or a read that failed: the next look tries again
+            log.info(f"[OCFS2] the kernel check after setup on {cid} waits: {plan.refusals[0]['message']}")
+            return None
         elif plan is not None:
             why = '; '.join(i['message'] for i in plan.refusals[:2])
     except ocfs2_jobs.Refused as e:

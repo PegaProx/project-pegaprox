@@ -3,11 +3,13 @@
   * a member whose next boot is untested, unknown, bad or not ready gets its running tested
     kernel pinned, through a job of its own; the pin is noted, and lifted once the kernel the
     node would boot without it is tested on this cluster
-  * a pin PegaProx did not set is never touched and is said as info; with the guard off the
-    status says what an unplanned reboot would boot
+  * a pin PegaProx did not set is never touched and is said as info, also one set between
+    the guard's look and its job, and a one-time pin set then stays when the guard lifts its
+    own; with the guard off the status says what an unplanned reboot would boot
   * a node whose own boot default is not the newest kernel keeps the pin for good
   * the status names a check that runs, one that stopped half way, a node that did not come
-    back, and the check chosen at setup that has not run
+    back, and the check chosen at setup that has not run; that check waits out another job or
+    a read that failed, and keeps only a refusal that does not pass on its own
 
 MK Dec 2026
 """
@@ -129,6 +131,31 @@ def test_the_guard_pins_notes_and_lifts_its_own_pin(env):
     assert (lift['BEFORE'], lift['EXPECT']) == ('-', OLD)
 
 
+def test_a_pin_the_admin_set_after_the_guards_look_stays(env):
+    ocfs2_state.put_kernel_check(CID, OLD, node='node2', result='ok', checks=['modules'], soak_minutes=15)
+    admin = '6.17.2-1-pve'
+    row = run_job(env, 'kernel-guard', {'node': 'node2', 'action': 'pin', 'kernel': OLD},
+                  before=lambda p: env.c.kstate['node2'].__setitem__('pin', admin))
+    assert row['state'] == 'failed' and f'the pin is {admin} now' in row['error'], row
+    assert env.c.kstate['node2']['pin'] == admin
+    # and its note went with the refusal: the pin stays the admin's
+    assert 'node2' not in ocfs2_state.list_kernel_pins(CID)
+    assert [c[2] for c in env.c.calls if c[1] == 'kernel:pin'][-1]['BEFORE'] == '-'
+
+
+def test_lifting_the_guards_pin_leaves_a_one_time_pin_set_since(env):
+    for k in (OLD, NEW):
+        ocfs2_state.put_kernel_check(CID, k, node='node2', result='ok', checks=['modules'], soak_minutes=15)
+    env.c.kstate['node2']['pin'] = OLD
+    ocfs2_state.put_kernel_pin(CID, 'node2', kernel=OLD, reason='guard', held=NEW)
+    once = '6.17.2-1-pve'
+    row = run_job(env, 'kernel-guard', {'node': 'node2', 'action': 'lift', 'kernel': OLD},
+                  before=lambda p: env.c.kstate['node2'].__setitem__('nextpin', once))
+    assert row['state'] == 'done', row
+    assert (env.c.kstate['node2']['pin'], env.c.kstate['node2']['nextpin']) == ('-', once)
+    assert 'ONCE' not in [c[2] for c in env.c.calls if c[1] == 'kernel:unpin'][-1]
+
+
 def test_the_guard_does_nothing_when_switched_off_on_the_domain(env):
     ocfs2_state.put_kernel_check(CID, OLD, node='node2', result='ok', checks=['modules'], soak_minutes=15)
     d = ocfs2_state.list_domains(CID)[0]
@@ -243,6 +270,28 @@ def test_the_check_chosen_at_setup_starts_once_and_says_why_it_did_not(env, monk
     assert view['check_after'] is None
     it = next(i for i in items if i['code'] == 'kernel_check_pending')
     assert 'did not start' in it['message'] and 'Check this kernel' in it['message']
+
+
+@pytest.mark.parametrize('case', ['job', 'login'])
+def test_the_check_after_setup_waits_out_what_passes_on_its_own(env, monkeypatch, case):
+    d = _after()
+    monkeypatch.setattr(K, 'still_admin', lambda user, cid: True)
+    started = []
+    monkeypatch.setattr(FL, 'start', lambda op, cid, mgr, params, digest, user='', **kw: started.append(op) or {
+        'id': '0' * 16, 'kind': op})
+    entry = {'domain': d['name'], 'views': {K.KEY: {'guard': {}, 'check_after': {'node': 'node2', 'kernel': OLD}}}}
+    if case == 'job':
+        job = ocfs2_state.start_job(CID, 'fast-clone', 'clone:ocfsdata', 'elsewhere:1', 300, domain=N.CLUSTER)
+    else:
+        env.c.fail[('node2', 'login')] = 'Connection refused'
+    for _look_again in range(2):
+        assert K.start_due(CID, env.mgr, entry) is None and started == []
+        assert ocfs2_state.list_domains(CID)[0]['kernel_check_why'] == ''
+    if case == 'job':
+        ocfs2_state.finish_job(job, 'done', '')
+    else:
+        env.c.fail.pop(('node2', 'login'))
+    assert K.start_due(CID, env.mgr, entry) is not None and started == ['kernel-qualify']
 
 
 def test_the_check_after_setup_takes_only_the_node_and_kernel_the_plan_named(env, monkeypatch):

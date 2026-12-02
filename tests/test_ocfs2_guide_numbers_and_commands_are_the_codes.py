@@ -174,7 +174,7 @@ def _kernel_check(steps):
         ('kq not back job', f'did not come back within {Q.REBOOT_WAIT // 60} minutes'),
         ('kq settle', f'waits up to {Q.SETTLE_WAIT // 60} minutes for o2cb and every datastore'),
         ('kq soak look', f'Every {Q.SOAK_EVERY // 60} minutes PegaProx reads the domain'),
-        ('kq soak blind', f'cannot be read {Q.SOAK_BLIND} times in a row'),
+        ('kq soak blind', f'cannot be read for {Q.SOAK_BLIND_FOR // 60} minutes'),
         ('kq pingpong', f'{Q.PINGPONG_TURNS} turns of {Q.PINGPONG_COUNT} creates and renames from each side'),
         ('kq guarded', ', '.join(guarded[:-1]) + f' or {guarded[-1]} kernel'),
         ('kq choices', f'`kernel_check` (`{S.KQ_CHOICES[0]}` or `{S.KQ_CHOICES[1]}`)'),
