@@ -1638,7 +1638,7 @@
         }
 
         // LW: Feb 2026 - Corporate VM Detail View (experimental)
-        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind }) {
+        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind, crNodeVersion }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly, haStandby, haConsolesElsewhere } = useAuth();
             const { isCorpRedesigned } = useLayout();
@@ -2213,7 +2213,9 @@
                                 )}
                                 {isRunning && (
                                     <button onClick={() => { onForceStop(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
-                                        <Icons.XCircle className="w-3.5 h-3.5" /> {t('forceStop')}
+                                        <Icons.XCircle className="w-3.5 h-3.5" /> {isCorpRedesigned
+                                            ? <CrVmStopLabel vm={vm} clusterId={clusterId} ha={haEnabled} pveversion={crNodeVersion} />
+                                            : t('forceStop')}
                                     </button>
                                 )}
                                 </>)}

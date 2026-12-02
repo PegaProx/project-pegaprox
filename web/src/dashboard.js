@@ -745,8 +745,10 @@
             ['(tag:db OR tag:cache) AND NOT node:pve3', 'searchSyntaxGroup'],
             ['name:"web 01"', 'searchSyntaxQuote'],
             ['id:100-199', 'searchSyntaxRange'],
+            ['lock:any', 'searchSyntaxLock'],
+            ['ha:error', 'searchSyntaxHa'],
         ];
-        const SEARCH_SYNTAX_PREFIXES = 'tag: node: name: id: ip: mac: notes: status: type: cluster: pool:';
+        const SEARCH_SYNTAX_PREFIXES = 'tag: node: name: id: ip: mac: notes: status: type: cluster: pool: lock: ha:';
         const SEARCH_SYNTAX_ERRORS = {
             unclosed_paren: 'searchErrUnclosedParen', unexpected_paren: 'searchErrUnexpectedParen',
             empty_group: 'searchErrEmptyGroup', unclosed_quote: 'searchErrUnclosedQuote',
@@ -24767,6 +24769,8 @@
                                                         backupStatus={isCorpRedesigned ? vmsBackupStatus : undefined}
                                                         backupFor={isCorpRedesigned ? vmsBackupFor : undefined}
                                                         crKind={isCorpRedesigned ? ((allClusters.find(c => c.id === (selectedSidebarVm._clusterId || selectedCluster.id)) || {}).cluster_type || 'proxmox') : undefined}
+                                                        crNodeVersion={isCorpRedesigned ? ((((selectedSidebarVm._clusterId || selectedCluster.id) === selectedCluster.id
+                                                            ? clusterMetrics : (sidebarClusterData[selectedSidebarVm._clusterId] || {}).metrics) || {})[selectedSidebarVm.node] || {}).pveversion : undefined}
                                                         crNav={crTaskNav}
                                                         crOpen={isCorpRedesigned ? (what, cid) => {
                                                             // LW Oct 2026 - the module behind a line of the guest's health

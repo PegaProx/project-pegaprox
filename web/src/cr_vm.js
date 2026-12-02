@@ -326,6 +326,30 @@
             return live;
         }
 
+        // LW Dec 2026 - a stop of a guest whose shutdown still runs aborts that shutdown first, on
+        // Proxmox VE 8.2 and newer and never for an HA resource (manager.py _stop_overrules_shutdown).
+        // The menu says so when the cluster's task list has the guest's shutdown running; a node
+        // version that was not read says nothing
+        function crVmStopOverrules(vm, tasks, pveversion, ha) {
+            if (!vm || vm.status !== 'running' || ha || vm.hastate) return false;
+            const m = /pve-manager\/(\d+)\.(\d+)/.exec(String(pveversion || ''));
+            if (!m || Number(m[1]) < 8 || (Number(m[1]) === 8 && Number(m[2]) < 2)) return false;
+            const kind = vm.type === 'lxc' ? 'vzshutdown' : 'qmshutdown';
+            return Array.isArray(tasks) && tasks.some(x => x && x.type === kind && x.status === 'running'
+                && String(x.vmid != null ? x.vmid : x.id) === String(vm.vmid));
+        }
+
+        // the Force Stop of a guest's Actions menu, from the task feed and the live row
+        function CrVmStopLabel({ vm, clusterId, ha, pveversion }) {
+            const { t } = useTranslation();
+            React.useSyncExternalStore(crTaskFeed.subscribe, crTaskFeed.version);
+            const fresh = useCrVmLiveRow(vm, clusterId);
+            const own = crTaskFeed.get(clusterId);
+            const overrule = crVmStopOverrules(fresh ? { ...vm, hastate: fresh.hastate } : vm, own && own.list, pveversion, ha);
+            // the longer label wraps beside the icon instead of squeezing it
+            return <span className="flex-1 min-w-0" data-cr-vm-stop={overrule ? 'overrule' : 'stop'}>{overrule ? t('crVmStopOverrule') : t('forceStop')}</span>;
+        }
+
         // the lock that holds: the lock read when it worked (made on open and again whenever the row's
         // lock changes, and it ends with an Unlock), else the lock the guest list names
         function crVmLockedBy(vm, lockInfo, lockRead) {

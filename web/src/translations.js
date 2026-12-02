@@ -11414,6 +11414,10 @@
                 crClNPaused: '{n} pausiert',
                 crClAddedTwice: 'Doppelt hinzugefügt',
                 crClAddedTwiceHint: 'Dieser Proxmox-VE-Cluster ist hier ein zweites Mal hinzugefügt, als {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Eine Konfigurationssperre wie backup oder snapshot, any für jede Sperre',
+                searchSyntaxHa: 'Der HA-Status wie started oder error, managed für jeden HA-Gast',
+                crVmStopOverrule: 'Force Stop, bricht das laufende Herunterfahren ab',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -23362,6 +23366,10 @@
                 crClNPaused: '{n} paused',
                 crClAddedTwice: 'Added twice',
                 crClAddedTwiceHint: 'This Proxmox VE cluster is added here a second time, as {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'A config lock such as backup or snapshot, any for every lock',
+                searchSyntaxHa: 'The HA state such as started or error, managed for every HA guest',
+                crVmStopOverrule: 'Force Stop, aborting the running shutdown',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -35093,6 +35101,10 @@
                 crClNPaused: '{n} 个已暂停',
                 crClAddedTwice: '重复添加',
                 crClAddedTwiceHint: '该 Proxmox VE 集群在此处被第二次添加，名称为 {names}。',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: '配置锁，例如 backup 或 snapshot，any 表示任意锁',
+                searchSyntaxHa: 'HA 状态，例如 started 或 error，managed 表示所有 HA 客户机',
+                crVmStopOverrule: '强制停止，并中止正在进行的关机',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -46821,6 +46833,10 @@
                 crClNPaused: 'wstrzymane: {n}',
                 crClAddedTwice: 'Dodany dwukrotnie',
                 crClAddedTwiceHint: 'Ten klaster Proxmox VE jest tu dodany po raz drugi, jako {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Blokada konfiguracji, np. backup lub snapshot, any oznacza dowolną blokadę',
+                searchSyntaxHa: 'Stan HA, np. started lub error, managed oznacza każdego gościa w HA',
+                crVmStopOverrule: 'Wymuś zatrzymanie, przerywając trwające wyłączanie',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -58746,6 +58762,10 @@
                 crClNPaused: '{n} en pause',
                 crClAddedTwice: 'Ajouté deux fois',
                 crClAddedTwiceHint: 'Ce cluster Proxmox VE est ajouté ici une deuxième fois, sous le nom {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Un verrou de configuration comme backup ou snapshot, any pour tout verrou',
+                searchSyntaxHa: 'L\'état HA comme started ou error, managed pour tout invité en HA',
+                crVmStopOverrule: 'Forcer l\'arrêt, en interrompant l\'extinction en cours',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -70697,6 +70717,10 @@
                 crClNPaused: '{n} en pausa',
                 crClAddedTwice: 'Añadido dos veces',
                 crClAddedTwiceHint: 'Este clúster de Proxmox VE está añadido aquí una segunda vez, como {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Un bloqueo de configuración como backup o snapshot, any para cualquier bloqueo',
+                searchSyntaxHa: 'El estado HA como started o error, managed para cualquier invitado en HA',
+                crVmStopOverrule: 'Detener forzado, abortando el apagado en curso',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -82627,6 +82651,10 @@
                 crClNPaused: '{n} pausados',
                 crClAddedTwice: 'Adicionado duas vezes',
                 crClAddedTwiceHint: 'Este cluster Proxmox VE foi adicionado aqui uma segunda vez, como {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Um bloqueio de configuração como backup ou snapshot, any para qualquer bloqueio',
+                searchSyntaxHa: 'O estado HA como started ou error, managed para qualquer convidado em HA',
+                crVmStopOverrule: 'Forçar Parada, abortando o desligamento em andamento',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -94543,6 +94571,10 @@
                 crClNPaused: '{n}개 일시 중지됨',
                 crClAddedTwice: '중복 추가됨',
                 crClAddedTwiceHint: '이 Proxmox VE 클러스터는 여기에 {names}(으)로 한 번 더 추가되어 있습니다.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'backup, snapshot 같은 구성 잠금, any는 모든 잠금',
+                searchSyntaxHa: 'started, error 같은 HA 상태, managed는 모든 HA 게스트',
+                crVmStopOverrule: '강제 중지, 진행 중인 종료를 중단',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -106449,6 +106481,10 @@
                 crClNPaused: '{n} in pausa',
                 crClAddedTwice: 'Aggiunto due volte',
                 crClAddedTwiceHint: 'Questo cluster Proxmox VE è aggiunto qui una seconda volta, come {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Un blocco di configurazione come backup o snapshot, any per qualsiasi blocco',
+                searchSyntaxHa: 'Lo stato HA come started o error, managed per ogni guest in HA',
+                crVmStopOverrule: 'Forza arresto, interrompendo lo spegnimento in corso',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -118227,6 +118263,10 @@
                 crClNPaused: 'приостановлено: {n}',
                 crClAddedTwice: 'Добавлен дважды',
                 crClAddedTwiceHint: 'Этот кластер Proxmox VE добавлен здесь второй раз, как {names}.',
+                // LW Dec 2026 - lock: and ha: of the search, and a stop that aborts a running shutdown
+                searchSyntaxLock: 'Блокировка конфигурации, например backup или snapshot, any означает любую блокировку',
+                searchSyntaxHa: 'Состояние HA, например started или error, managed означает любой гость под HA',
+                crVmStopOverrule: 'Принудительно остановить, прервав текущее выключение',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',

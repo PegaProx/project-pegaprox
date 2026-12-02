@@ -23,7 +23,8 @@ from test_ha_ui import LANGS, _App, _blocks, browser  # noqa: F401 (browser is a
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYS = ['searchSyntaxHelp', 'searchSyntaxTitle', 'searchSyntaxFree', 'searchSyntaxAnd', 'searchSyntaxOr',
-        'searchSyntaxNot', 'searchSyntaxGroup', 'searchSyntaxQuote', 'searchSyntaxRange', 'searchSyntaxPrefixes',
+        'searchSyntaxNot', 'searchSyntaxGroup', 'searchSyntaxQuote', 'searchSyntaxRange', 'searchSyntaxLock',
+        'searchSyntaxHa', 'searchSyntaxPrefixes',
         'searchSyntaxNote', 'searchErrUnclosedParen', 'searchErrUnexpectedParen', 'searchErrEmptyGroup',
         'searchErrUnclosedQuote', 'searchErrTermBefore', 'searchErrTermAfter', 'searchErrEmptyValue',
         'searchErrBadId', 'searchErrBadType', 'searchErrTooLong', 'searchErrTooManyTerms', 'searchErrTooDeep']
@@ -206,8 +207,9 @@ def test_runtime_the_help_lists_examples_that_go_into_the_box(search_app, layout
     _open_help(page)
     help_ = page.locator('[data-search-syntax-help]')
     help_.wait_for(timeout=3000)
-    assert help_.locator('[data-search-syntax-example]').count() == 7
+    assert help_.locator('[data-search-syntax-example]').count() == 9
     assert 'Search syntax' in help_.inner_text() and 'cluster:' in help_.inner_text()
+    assert 'pool: lock: ha:' in help_.inner_text()
     # it is not cut off by the search box it belongs to
     box = help_.bounding_box()
     assert box and box['height'] > 200 and box['x'] >= 0 and box['x'] + box['width'] <= 1600
