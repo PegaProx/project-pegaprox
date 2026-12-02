@@ -164,7 +164,8 @@ def global_search():
     
     Also supports prefix filters like tag:web, node:pve1, ip:192.168, status:running,
     mac:bc:24:11, notes:backup, name:web, id:100 or id:100-199, type:vm|ct|node,
-    cluster:lab, pool:dev
+    cluster:lab, pool:dev, lock:backup (the guest's config lock, lock:any for any) and
+    ha:error (its Proxmox VE HA state, ha:managed for any HA resource)
     You can combine tags with comma: tag:web,production (AND logic)
 
     Terms combine with AND, OR and NOT (or a '-' in front), terms side by side are ANDed,
@@ -342,6 +343,9 @@ def _search_facts(r, cluster_id, cluster_name, indexed):
         'cluster_name': cluster_name,
         'cluster': str(cluster_name).lower(),
         'pool': str(r.get('pool') or '').lower(),
+        # PVE's own of the guest list row (cluster/resources), for lock: and ha:
+        'lock': str(r.get('lock') or '').lower(),
+        'ha': str(r.get('hastate') or '').lower(),
         # what the guest search index knows of this guest: MACs, notes, the
         # static IPs of its config. A hit there says which value it was
         'entry': entry,

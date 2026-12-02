@@ -4668,6 +4668,8 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     """Perform action on VM (start, stop, shutdown, reboot, reset, suspend, resume)
     
     NS: Updated Dec 2025 - Now checks VM-specific ACLs
+    A stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;
+    not for an HA resource, whose stop goes through PVE's HA stack).
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok:

@@ -123,7 +123,7 @@ def test_the_admin_gets_every_guest_of_every_cluster(estate, db):
         'node': 'pve1', 'status': 'running', 'template': False, 'vcpus': 2, 'cpu': 0.5,
         'mem': GiB, 'memory': 4 * GiB, 'disk': 12 * GiB, 'disk_size': 30 * GiB, 'uptime': 3600,
         'ip_addresses': ['10.0.0.11', 'fd00::11'], 'pool': 'prod', 'tags': ['prod', 'web'],
-        'can': ALL_TRUE}
+        'lock': '', 'ha_state': '', 'can': ALL_TRUE}
     lab = next(g for g in body['guests'] if g['vmid'] == 103)
     # a stopped guest: what the agent cache still holds of it is not current, nor is an uptime
     assert (lab['ip_addresses'], lab['uptime'], lab['disk']) == ([], 0, 0)

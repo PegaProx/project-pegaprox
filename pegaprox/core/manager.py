@@ -14970,6 +14970,12 @@ echo "AGENT_INSTALLED_OK"
                 if self.config.user.lower().startswith('root@'):
                     data['skiplock'] = 1
 
+            # MK Dec 2026 - a shutdown of the guest that still runs holds its lock, so the stop
+            # waited for it and failed. overrule-shutdown aborts that shutdown first and does
+            # nothing when none runs: a stop stays a stop (where it is sent, see below)
+            if action == 'stop' and self._stop_overrules_shutdown(node, vmid):
+                data['overrule-shutdown'] = 1
+
             self.logger.info(f"VM Action: {action} on {vm_type}/{vmid}@{node}" + (" FORCE" if force else ""))
             resp = self._api_post(url, data=data if data else None)
 
@@ -14991,6 +14997,16 @@ echo "AGENT_INSTALLED_OK"
                 data.pop('skiplock', None)
                 resp = self._api_post(url, data=data if data else None)
 
+            # the guest list or the version read was older than the guest: PVE refuses the
+            # parameter for an HA resource and a node before 8.2 knows none, both with a 400
+            # that names it. The stop goes again as it went before
+            if (resp.status_code == 400 and 'overrule-shutdown' in data
+                    and 'overrule-shutdown' in (resp.text or '')):
+                self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
+                                    f"stopping without it")
+                data.pop('overrule-shutdown', None)
+                resp = self._api_post(url, data=data if data else None)
+
             if resp.status_code == 200:
                 # #237: clear no-agent cache on start/reboot so agent gets re-checked
                 if action in ('start', 'reboot', 'reset'):
@@ -15005,6 +15021,38 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"[ERROR] vm_action: {e}")
             return {'success': False, 'error': str(e)}
     
+    # Proxmox VE 8.2 (qemu-server 8.1.2, pve-container 5.0.10) brought overrule-shutdown to the
+    # stop of a VM and of a container. A node is asked for its version once in a while, not
+    # per guest: a bulk stop of 300 guests reads each node once
+    OVERRULE_SHUTDOWN_PVE = (8, 2)
+    _STOP_VERSION_TTL = 300
+
+    def _stop_overrules_shutdown(self, node, vmid) -> bool:
+        """Whether a stop of `vmid` on `node` goes with overrule-shutdown=1: the guest list
+        shows it without an HA state and pve-manager on `node` is 8.2 or newer. PVE refuses
+        the parameter for an HA resource, whose stop goes through ha-manager, and a node
+        before 8.2 has none. What cannot be read counts as neither: the stop goes as before."""
+        try:
+            rows = self.get_vm_resources(max_age=30)
+        except Exception:
+            return False
+        # a list that was not read is empty, and has no such guest
+        row = next((r for r in rows or () if isinstance(r, dict) and str(r.get('vmid')) == str(vmid)), None)
+        if row is None or row.get('hastate'):
+            return False
+        seen = getattr(self, '_stop_versions', None)
+        if not isinstance(seen, dict):
+            seen = self._stop_versions = {}
+        now = time.monotonic()
+        held = seen.get(node)
+        if held and now - held[0] < self._STOP_VERSION_TTL:
+            ver = held[1]
+        else:
+            ver = self.get_node_pve_version(node)
+            if isinstance(ver, tuple):
+                seen[node] = (now, ver)
+        return isinstance(ver, tuple) and ver[:2] >= self.OVERRULE_SHUTDOWN_PVE
+
     def node_guests_action(self, node: str, action: str, vmids: List[int], target: str = None,
                            maxworkers: int = 1, with_local_disks: bool = False) -> Dict[str, Any]:
         """startall / stopall / migrateall of one node, for the guests listed only.

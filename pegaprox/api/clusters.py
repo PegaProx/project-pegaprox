@@ -4092,6 +4092,8 @@ def _guest_page_row(cid, cluster_name, g, ips, tags):
         'uptime': int(g.get('uptime') or 0) if running else 0,
         'ip_addresses': [str(a) for a in (agent_ips or (g.get('ip_addresses') if running else None) or [])],
         'pool': str(g.get('pool') or ''), 'tags': sorted(tags.get(vmid, ())),
+        # PVE's config lock and HA state of the guest, '' for none (lock: and ha: of the filter)
+        'lock': str(g.get('lock') or ''), 'ha_state': str(g.get('hastate') or ''),
     }
 
 
@@ -4153,6 +4155,7 @@ def _guest_text_filter(rows, text):
             'ip': (ips[0] if ips else '').lower(), 'ip_raw': ips[0] if ips else None,
             'tags': [t.lower() for t in g['tags']], 'status': g['status'].lower(), 'type': g['type'],
             'cluster_id': g['cluster_id'], 'cluster': g['cluster_name'].lower(), 'pool': g['pool'].lower(),
+            'lock': str(g.get('lock') or '').lower(), 'ha': str(g.get('ha_state') or '').lower(),
             'entry': entry, 'live_ips': ips, 'text': _guest_text(g),
         }
         if reading.match(search_query.guest_hit, facts) is not None:
@@ -4189,13 +4192,14 @@ def get_guest_page():
     - status: running, stopped or other; type: qemu, lxc or template; tag: one tag
     - sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc
 
-    The answer has the rows of the page (guests, each with `can`: which of start, stop,
-    reboot, snapshot and migrate the caller may do to it), total (the guests the filters
+    The answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE
+    reports them, '' for none, and `can`: which of start, stop, reboot, snapshot and
+    migrate the caller may do to it), total (the guests the filters
     leave), count (all the caller sees), status_counts (by status, the status filter aside),
     tags (every tag among the guests) and clusters (each with its state and guest count).
     The figures are those of the cluster's guest list, a few seconds old at most.
-    q also takes the expressions of the global search (tag:web OR node:pve2, -status:running);
-    one that cannot be read answers 400 with code SEARCH_SYNTAX.
+    q also takes the expressions of the global search (tag:web OR node:pve2, -status:running,
+    lock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.
     """
     from pegaprox.background import alert_events
     from pegaprox.utils.concurrent import run_concurrent
