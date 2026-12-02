@@ -1398,3 +1398,489 @@ def test_a_by_id_path_is_not_a_disk_name(api, seed, name):
     assert body['valid'] is False and any('by-' in e for e in body['errors']), body
     assert c.post('/api/auto-install/validate', json={'answer': ANSWER.replace(
         'disk-list = ["sda"]', 'disk-list = ["cciss/c0d0"]')}).get_json()['valid'] is True
+
+
+# --- management bond and VLAN tag ([network.bond], [network.vlan], PVE 9.3-1) -------
+# Keys and examples from the wiki (Automated_Installation: Management Bond, Management
+# VLAN, and the examples "all possible sections" and "Management Bond With a VLAN Tag").
+
+def _validate(api, seed, answer):
+    return _admin(api, seed).post('/api/auto-install/validate', json={'answer': answer}).get_json()
+
+
+def _with_network(network):
+    """ANSWER with its [network] section swapped for `network`."""
+    return ANSWER.replace('[network]\nsource = "from-dhcp"\n', network)
+
+
+# the wiki example "Management Bond With a VLAN Tag", word for word
+BOND_VLAN_NET = """\
+[network]
+source = "from-answer"
+cidr = "10.10.10.10/24"
+dns = "10.10.10.1"
+gateway = "10.10.10.1"
+
+[network.bond]
+members = ["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9b"]
+mode = "802.3ad"
+hash-policy = "layer3+4"
+
+[network.vlan]
+vid = 10
+"""
+
+# the network part of the wiki example with all possible sections
+DHCP_BOND_NET = """\
+[network]
+source = "from-dhcp"
+
+[network.interface-name-pinning]
+enabled = true
+
+[network.interface-name-pinning.mapping]
+"24:8a:07:1e:05:bc" = "lan0"
+"24:8a:07:1e:05:bd" = "lan1"
+"b4:2e:99:ac:ad:b4" = "lan2"
+
+[network.bond]
+members = ["24:8a:07:1e:05:bc", "24:8a:07:1e:05:bd"]
+mode = "active-backup"
+primary-interface = "24:8a:07:1e:05:bc"
+"""
+
+FILTER_BOND_NET = """\
+[network]
+source = "from-answer"
+cidr = "192.0.2.10/24"
+dns = "192.0.2.53"
+gateway = "192.0.2.1"
+
+[network.bond]
+filter.ID_NET_NAME = "enp65s0f*"
+filter.ID_VENDOR_FROM_DATABASE = "Intel*"
+filter-match = "all"
+mode = "balance-xor"
+"""
+
+BOND_MODES = ['active-backup', 'balance-rr', 'balance-xor', 'broadcast', '802.3ad', 'balance-tlb', 'balance-alb']
+ISO_NOTE = 'Proxmox VE 9.3-1 or newer ISO'
+
+
+@pytest.mark.parametrize('network', [BOND_VLAN_NET, DHCP_BOND_NET, FILTER_BOND_NET,
+                                     BOND_VLAN_NET.replace('e4:3d:1a:fa:37:9b', 'E4:3D:1A:FA:37:9B'),
+                                     BOND_VLAN_NET.replace('vid = 10', 'vid = 4094'),
+                                     BOND_VLAN_NET.replace('vid = 10', 'vid = 2')],
+                         ids=['bond-vlan', 'dhcp-bond-primary', 'bond-by-filter', 'upper-case-mac',
+                              'vid-4094', 'vid-2'])
+def test_the_documented_bond_and_vlan_forms_validate(api, seed, network):
+    body = _validate(api, seed, _with_network(network))
+    assert body['valid'] is True, body
+    assert any(ISO_NOTE in w for w in body['warnings']), body['warnings']
+
+
+@pytest.mark.parametrize('mode', BOND_MODES)
+def test_every_documented_bond_mode_is_taken(api, seed, mode):
+    net = BOND_VLAN_NET.replace('mode = "802.3ad"\nhash-policy = "layer3+4"\n', f'mode = "{mode}"\n')
+    assert _validate(api, seed, _with_network(net))['valid'] is True
+
+
+@pytest.mark.parametrize('policy', ['layer2', 'layer2+3', 'layer3+4'])
+def test_every_documented_hash_policy_is_taken(api, seed, policy):
+    net = BOND_VLAN_NET.replace('"layer3+4"', f'"{policy}"')
+    body = _validate(api, seed, _with_network(net))
+    assert body['valid'] is True, body
+    assert not any('hash-policy' in w for w in body['warnings']), body['warnings']
+
+
+def test_a_static_network_with_a_vlan_and_one_port_validates(api, seed):
+    net = ('[network]\nsource = "from-answer"\ncidr = "192.0.2.10/24"\ndns = "192.0.2.53"\n'
+           'gateway = "192.0.2.1"\nfilter.ID_NET_NAME_MAC = "*e43d1afa379a"\n\n[network.vlan]\nvid = 100\n')
+    body = _validate(api, seed, _with_network(net))
+    assert body['valid'] is True, body
+    assert any(ISO_NOTE in w for w in body['warnings'])
+
+
+def _bond(**over):
+    """BOND_VLAN_NET with [network.bond] lines replaced; a value of None drops the line."""
+    lines = {'members': '["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9b"]', 'mode': '"802.3ad"',
+             'hash-policy': '"layer3+4"'}
+    lines.update(over)
+    body = ''.join(f'{k} = {v}\n' for k, v in lines.items() if v is not None)
+    head, rest = BOND_VLAN_NET.split('[network.bond]\n')
+    return _with_network(head + '[network.bond]\n' + body + '\n[network.vlan]' + rest.split('[network.vlan]', 1)[1])
+
+
+@pytest.mark.parametrize('answer,needle', [
+    (_bond(mode=None), 'missing "mode"'),
+    (_bond(mode='"lacp"'), '"mode" must be one of'),
+    (_bond(mode='4'), '"mode" must be one of'),
+    (_bond(members='["e4:3d:1a:fa:37:9a"]'), 'at least two MAC'),
+    (_bond(members='[]'), 'at least two MAC'),
+    (_bond(members=None), 'at least two MAC'),
+    (_bond(members='"e4:3d:1a:fa:37:9a, e4:3d:1a:fa:37:9b"'), 'at least two MAC'),
+    (_bond(members='["e4:3d:1a:fa:37:9a", "eno1"]'), 'must be MAC addresses'),
+    (_bond(members='["e4:3d:1a:fa:37:9a", "e43d1afa379b"]'), 'must be MAC addresses'),
+    (_bond(members='["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9a:00"]'), 'must be MAC addresses'),
+    (_bond(members='["e4:3d:1a:fa:37:9a", 7]'), 'must be MAC addresses'),
+    # the installer compares the parsed address, not the spelling
+    (_bond(members='["e4:3d:1a:fa:37:9a", "E4:3D:1A:FA:37:9A"]'), 'same port twice'),
+    (_bond(**{'filter.ID_NET_NAME': '"enp65s0f*"'}), 'both "members" and "filter"'),
+    (_bond(members=None, **{'filter.ID_NET_NAME': '7'}), 'udev properties to patterns'),
+    (_bond(members=None, **{'filter.ID_NET_NAME': '"enp*"', 'filter-match': '"some"'}), '"filter-match"'),
+    (_bond(**{'hash-policy': '"layer2+4"'}), '"hash-policy" must be one of'),
+    (_bond(**{'hash-policy': None, 'primary-interface': '"e4:3d:1a:fa:37:9a"'}), 'only allowed in active-backup'),
+    (_bond(mode='"active-backup"', **{'hash-policy': None, 'primary-interface': '"e4:3d:1a:fa:37:00"'}),
+     'one of the members'),
+    (_bond(mode='"active-backup"', **{'hash-policy': None, 'primary-interface': '"eno1"'}),
+     '"primary-interface" must be the MAC'),
+    (_bond(members=None, mode='"balance-rr"', **{'hash-policy': None, 'filter.ID_NET_NAME': '"enp*"',
+                                                  'primary-interface': '"e4:3d:1a:fa:37:9a"'}),
+     'only allowed in active-backup'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = 1')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = 4095')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = 0')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = "10"')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = true')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = 10.0')), 'from 2 to 4094'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'tag = 10')), 'missing "vid"'),
+    (_with_network(BOND_VLAN_NET.replace('[network.vlan]\nvid = 10\n', '').replace(
+        'gateway = "10.10.10.1"\n', 'gateway = "10.10.10.1"\nvlan = 10\n')), '[network.vlan] must be a table'),
+    (_with_network(BOND_VLAN_NET.replace('[network.bond]\n', '').replace(
+        'members = ["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9b"]\nmode = "802.3ad"\nhash-policy = "layer3+4"\n',
+        'bond = "802.3ad"\n')), '[network.bond] must be a table'),
+    # the VLAN of a DHCP install is the one the installer booted with, not an answer key
+    (_with_network('[network]\nsource = "from-dhcp"\n\n[network.vlan]\nvid = 10\n'), 'needs source = "from-answer"'),
+    # without a bond the static network still needs its port
+    (_with_network(BOND_VLAN_NET.replace(
+        '[network.bond]\nmembers = ["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9b"]\nmode = "802.3ad"\n'
+        'hash-policy = "layer3+4"\n\n', '')), 'also needs "filter"'),
+])
+def test_the_validator_refuses_what_the_installer_refuses_in_a_bond_or_vlan(api, seed, answer, needle):
+    body = _validate(api, seed, answer)
+    assert body['valid'] is False, (needle, body)
+    assert any(needle in e for e in body['errors']), (needle, body['errors'])
+
+
+@pytest.mark.parametrize('answer,needle', [
+    # the installer reads hash-policy in 802.3ad and balance-xor mode only
+    (_bond(mode='"active-backup"'), 'only read in 802.3ad and balance-xor'),
+    (_bond(mode='"balance-alb"', **{'hash-policy': None}), 'rewrites the source MAC'),
+    (_bond(mode='"balance-tlb"', **{'hash-policy': None}), 'rewrites the source MAC'),
+    (_with_network(BOND_VLAN_NET.replace('gateway = "10.10.10.1"\n',
+                                         'gateway = "10.10.10.1"\nfilter.ID_NET_NAME = "eno1"\n')),
+     '"filter" is ignored next to [network.bond]'),
+    (_bond(mtu='9000'), 'may not know: mtu'),
+    (_with_network(BOND_VLAN_NET.replace('vid = 10', 'vid = 10\nmtu = 9000')), 'may not know: mtu'),
+])
+def test_what_works_but_is_usually_a_mistake_is_a_warning(api, seed, answer, needle):
+    body = _validate(api, seed, answer)
+    assert body['valid'] is True, (needle, body)
+    assert any(needle in w for w in body['warnings']), (needle, body['warnings'])
+
+
+def test_an_answer_without_bond_or_vlan_is_judged_as_before(api, seed):
+    """No new warning and no new error for a file that has neither table."""
+    body = _validate(api, seed, ANSWER)
+    assert body == {'valid': True, 'errors': [], 'warnings': [
+        'This answer file stores the root password in clear text. "root-password-hashed" is the better habit.']}
+    static = _with_network('[network]\nsource = "from-answer"\ncidr = "192.0.2.10/24"\ndns = "192.0.2.53"\n'
+                           'gateway = "192.0.2.1"\n')
+    assert _validate(api, seed, static)['errors'] == ['[network] source=from-answer also needs "filter"']
+
+
+# guided setup: what the wizard sends for a bond and a tag
+
+STATIC = {'source': 'from-answer', 'cidr': '10.10.10.10/24', 'gateway': '10.10.10.1', 'dns': '10.10.10.1'}
+LACP = {'mode': '802.3ad', 'members': ['e4:3d:1a:fa:37:9a', 'e4:3d:1a:fa:37:9b'], 'hash_policy': 'layer3+4'}
+
+
+def _net_fields(**network):
+    f = copy.deepcopy(FIELDS)
+    f['network'] = network
+    return f
+
+
+def _network_text(answer):
+    """The lines from [network] up to [disk-setup]."""
+    return answer[answer.index('[network]'):answer.index('[disk-setup]')]
+
+
+def test_a_bond_with_a_vlan_is_written_as_the_wiki_writes_it(api, seed):
+    body = _compose(_admin(api, seed), _net_fields(**STATIC, bond=LACP, vlan={'vid': 10}))
+    assert body['valid'] is True and body['field_errors'] == {}, body
+    assert _network_text(body['answer']) == BOND_VLAN_NET + '\n'
+    assert any(ISO_NOTE in w for w in body['warnings']), body['warnings']
+    parsed = tomllib.loads(body['answer'])['network']
+    assert parsed['bond'] == {'members': LACP['members'], 'mode': '802.3ad', 'hash-policy': 'layer3+4'}
+    assert parsed['vlan'] == {'vid': 10}
+    assert 'filter' not in parsed, 'bond0 is the management port, a NIC filter would only be ignored'
+
+
+def test_a_dhcp_bond_with_a_preferred_port_is_written_as_the_wiki_writes_it(api, seed):
+    bond = {'mode': 'active-backup', 'members': ['24:8a:07:1e:05:bc', '24:8a:07:1e:05:bd'],
+            'primary_interface': '24:8a:07:1e:05:bc'}
+    body = _compose(_admin(api, seed), _net_fields(source='from-dhcp', bond=bond))
+    assert body['valid'] is True, body
+    assert _network_text(body['answer']) == (
+        '[network]\nsource = "from-dhcp"\n\n[network.bond]\n'
+        'members = ["24:8a:07:1e:05:bc", "24:8a:07:1e:05:bd"]\nmode = "active-backup"\n'
+        'primary-interface = "24:8a:07:1e:05:bc"\n\n')
+
+
+def test_bond_ports_picked_by_a_name_pattern(api, seed):
+    bond = {'mode': 'active-backup', 'filter': {'ID_NET_NAME': 'enp65s0f*'}}
+    c = _admin(api, seed)
+    body = _compose(c, _net_fields(**STATIC, bond=bond, filter={'ID_NET_NAME': 'eno1'}))
+    assert body['valid'] is True, body
+    assert _network_text(body['answer']) == (
+        '[network]\nsource = "from-answer"\ncidr = "10.10.10.10/24"\ndns = "10.10.10.1"\n'
+        'gateway = "10.10.10.1"\n\n[network.bond]\nfilter.ID_NET_NAME = "enp65s0f*"\nmode = "active-backup"\n\n')
+    # the members are only known on the machine, so a preferred port cannot be held against them here
+    body = _compose(c, _net_fields(**STATIC, bond=dict(bond, primary_interface='e4:3d:1a:fa:37:9a')))
+    assert body['valid'] is True, body
+    assert tomllib.loads(body['answer'])['network']['bond']['primary-interface'] == 'e4:3d:1a:fa:37:9a'
+
+
+def test_a_vlan_is_dropped_with_dhcp_and_leftovers_of_another_mode_too(api, seed):
+    """Like the static fields next to from-dhcp and a raid level next to ext4: what the
+    form kept from an earlier pick is not written, the installer would refuse it."""
+    c = _admin(api, seed)
+    body = _compose(c, _net_fields(source='from-dhcp', vlan={'vid': 10},
+                                   bond=dict(LACP, mode='active-backup', hash_policy='layer3+4')))
+    assert body['valid'] is True, body
+    assert tomllib.loads(body['answer'])['network'] == {
+        'source': 'from-dhcp', 'bond': {'members': LACP['members'], 'mode': 'active-backup'}}
+    body = _compose(c, _net_fields(**STATIC, bond=dict(LACP, primary_interface=LACP['members'][0])))
+    assert body['valid'] is True, body
+    assert 'primary-interface' not in tomllib.loads(body['answer'])['network']['bond']
+
+
+@pytest.mark.parametrize('mode', BOND_MODES)
+@pytest.mark.parametrize('source', ['from-dhcp', 'from-answer'])
+def test_every_mode_composes_a_file_the_validator_takes(api, seed, mode, source):
+    net = dict(STATIC) if source == 'from-answer' else {'source': 'from-dhcp'}
+    if source == 'from-answer':
+        net['vlan'] = {'vid': 4094}
+    body = _compose(_admin(api, seed), _net_fields(**net, bond=dict(LACP, mode=mode)))
+    assert body['valid'] is True and body['errors'] == [], body
+    assert tomllib.loads(body['answer'])['network']['bond']['mode'] == mode
+
+
+@pytest.mark.parametrize('bond,vlan,key', [
+    ({'members': LACP['members']}, None, 'network.bond.mode'),
+    (dict(LACP, mode='lacp'), None, 'network.bond.mode'),
+    (dict(LACP, mode=4), None, 'network.bond.mode'),
+    (dict(LACP, members=['e4:3d:1a:fa:37:9a']), None, 'network.bond.members'),
+    (dict(LACP, members=[]), None, 'network.bond.members'),
+    ({'mode': '802.3ad'}, None, 'network.bond.members'),
+    (dict(LACP, members=['e4:3d:1a:fa:37:9a', 'E4:3D:1A:FA:37:9A']), None, 'network.bond.members'),
+    (dict(LACP, members=['e4:3d:1a:fa:37:9a', 'e43d1afa379b']), None, 'network.bond.members'),
+    (dict(LACP, members=['e4:3d:1a:fa:37:9a', 'e4:3d:1a:fa:37:9b"\nmode = "x']), None, 'network.bond.members'),
+    (dict(LACP, members=['e4:3d:1a:fa:37:9a', 7]), None, 'network.bond.members'),
+    (dict(LACP, members=[f'e4:3d:1a:fa:37:{i:02x}' for i in range(33)]), None, 'network.bond.members'),
+    (dict(LACP, filter={'ID_NET_NAME': 'enp*'}), None, 'network.bond.members'),
+    ({'mode': '802.3ad', 'filter': {'ID_NET_NAME': 'enp*"\n[global]'}}, None, 'network.bond.filter'),
+    ({'mode': '802.3ad', 'filter': {'ID_NET_NAME': 'enp*', 'ID_NET_NAME_MAC': '*'}}, None, 'network.bond.filter'),
+    (dict(LACP, hash_policy='layer2+4'), None, 'network.bond.hash_policy'),
+    (dict(LACP, mode='active-backup', primary_interface='e4:3d:1a:fa:37:00'), None, 'network.bond.primary_interface'),
+    (dict(LACP, mode='active-backup', primary_interface='eno1'), None, 'network.bond.primary_interface'),
+    # with a pattern nothing lists the members, so only the spelling can be checked here
+    ({'mode': 'active-backup', 'filter': {'ID_NET_NAME': 'enp*'}, 'primary_interface': 'eno1'}, None,
+     'network.bond.primary_interface'),
+    ({'mode': 'active-backup', 'filter': {'ID_NET_NAME': 'enp*'}, 'primary_interface': 'e4:3d:1a:fa:37:9a"\nx = "'},
+     None, 'network.bond.primary_interface'),
+    ({}, None, 'network.bond.mode'),
+    (None, {'vid': 1}, 'network.vlan'),
+    (None, {'vid': 4095}, 'network.vlan'),
+    (None, {'vid': '10'}, 'network.vlan'),
+    (None, {'vid': True}, 'network.vlan'),
+    (None, {'vid': 10.0}, 'network.vlan'),
+    (None, {}, 'network.vlan'),
+])
+def test_a_bad_bond_or_vlan_is_reported_against_its_field(api, seed, bond, vlan, key):
+    net = dict(STATIC)
+    if bond is not None:
+        net['bond'] = bond
+    else:
+        net['filter'] = {'ID_NET_NAME': 'eno1'}
+    if vlan is not None:
+        net['vlan'] = vlan
+    body = _compose(_admin(api, seed), _net_fields(**net))
+    assert body['valid'] is False, body
+    assert key in body['field_errors'], body
+    assert body['answer'] == '', 'nothing half-built goes back'
+
+
+@pytest.mark.parametrize('network,name', [
+    (dict(STATIC, bond=dict(LACP, mtu=9000)), 'mtu'),
+    (dict(STATIC, bond=dict(LACP, filter_match='all')), 'filter_match'),
+    (dict(STATIC, bond=dict(LACP, **{'hash-policy': 'layer2'})), 'hash-policy'),
+    (dict(STATIC, bond={'mode': '802.3ad', 'filter': {'ID_VENDOR_FROM_DATABASE': 'Intel*'}}), 'ID_VENDOR_FROM_DATABASE'),
+    (dict(STATIC, filter={'ID_NET_NAME': 'eno1'}, vlan={'vid': 10, 'mtu': 9000}), 'mtu'),
+    (dict(STATIC, bond=dict(LACP, members='e4:3d:1a:fa:37:9a,e4:3d:1a:fa:37:9b')), 'members'),
+    (dict(STATIC, bond='802.3ad'), 'network.bond'),
+    (dict(STATIC, filter={'ID_NET_NAME': 'eno1'}, vlan=10), 'network.vlan'),
+])
+def test_a_bond_or_vlan_off_the_shape_is_refused_by_name(api, seed, network, name):
+    r = _admin(api, seed).post('/api/auto-install/compose', json={'fields': _net_fields(**network)})
+    assert r.status_code == 400, r.data
+    assert name in r.get_json()['error']
+
+
+# a file the guided setup wrote before bonds existed must come out the same, byte for byte
+
+def test_the_guided_setup_writes_a_dhcp_file_byte_for_byte_as_before(api, seed):
+    body = _compose(_admin(api, seed), FIELDS)
+    assert body['answer'] == (
+        '[global]\nkeyboard = "de"\ncountry = "de"\nfqdn = "pve01.lab.example.com"\n'
+        'mailto = "root@example.com"\ntimezone = "Europe/Berlin"\n'
+        f'root-password-hashed = "{HASHED}"\n\n'
+        '[network]\nsource = "from-dhcp"\n\n'
+        '[disk-setup]\nfilesystem = "ext4"\ndisk-list = ["sda"]\n')
+    assert body['warnings'] == []
+
+
+def test_the_guided_setup_writes_a_static_file_byte_for_byte_as_before(api, seed):
+    f = copy.deepcopy(FIELDS)
+    f['global']['fqdn'] = {'source': 'from-dhcp', 'domain': 'lab.example.com'}
+    f['global']['root_ssh_keys'] = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0 ops "laptop"']
+    f['network'] = dict(STATIC, filter={'ID_NET_NAME_MAC': '*e43d1afa379a'})
+    f['disk'] = {'filesystem': 'zfs', 'raid': 'raid1', 'disk_list': ['sda', 'sdb']}
+    body = _compose(_admin(api, seed), f)
+    assert body['answer'] == (
+        '[global]\nkeyboard = "de"\ncountry = "de"\nfqdn.source = "from-dhcp"\nfqdn.domain = "lab.example.com"\n'
+        'mailto = "root@example.com"\ntimezone = "Europe/Berlin"\n'
+        f'root-password-hashed = "{HASHED}"\n'
+        'root-ssh-keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq0 ops \\"laptop\\""]\n\n'
+        '[network]\nsource = "from-answer"\ncidr = "10.10.10.10/24"\ndns = "10.10.10.1"\n'
+        'gateway = "10.10.10.1"\nfilter.ID_NET_NAME_MAC = "*e43d1afa379a"\n\n'
+        '[disk-setup]\nfilesystem = "zfs"\nzfs.raid = "raid1"\ndisk-list = ["sda", "sdb"]\n')
+    assert body['warnings'] == []
+
+
+def test_a_file_without_bond_or_vlan_is_served_unchanged(api, seed):
+    """Served with the webhook appended and nothing else, to an installer of any age."""
+    c = _admin(api, seed)
+    created = _create(c)
+    for schema in ({'version': '1.0'}, {'version': '1.1'}, None):
+        info = dict(FETCH_BODY)
+        if schema is None:
+            info.pop('$schema')
+        else:
+            info['$schema'] = schema
+        r = _fetch(api, created['token'], info=info)
+        assert r.status_code == 200, (schema, r.data)
+        served = r.data.decode()
+        assert served.startswith(ANSWER.rstrip() + '\n\n[post-installation-webhook]\nurl = "'), served
+
+
+# the installer reports what it takes; one too old for the file is told, not served
+
+def _bond_profile(c, **over):
+    return _create(c, answer=_with_network(BOND_VLAN_NET), **over)
+
+
+def _info(version):
+    info = copy.deepcopy(FETCH_BODY)
+    if version is None:
+        info.pop('$schema')
+    else:
+        info['$schema'] = {'version': version}
+    return info
+
+
+@pytest.mark.parametrize('version', ['1.0', '0.9'])
+def test_an_installer_too_old_for_a_bond_is_told_and_its_run_fails(api, seed, version):
+    c = _admin(api, seed)
+    created = _bond_profile(c, max_uses=1)
+    r = _fetch(api, created['token'], info=_info(version))
+    assert r.status_code == 422, r.data
+    assert ISO_NOTE in r.get_json()['error']
+    for part in (b'hunter2', b'pve01.lab', b'post-installation-webhook', b'e4:3d:1a'):
+        assert part not in r.data, 'nothing of the file goes out'
+    runs = _runs(c)
+    assert len(runs) == 1 and runs[0]['status'] == 'failed', runs
+    assert ISO_NOTE in runs[0]['message']
+    assert runs[0]['product'] == 'PowerEdge R660'
+    # nothing was handed over, so the one use is still there for the right ISO
+    assert _profile_row(created['id'])['uses'] == 0
+    from pegaprox.core.db import get_db
+    rows = get_db().conn.cursor().execute(
+        "SELECT details FROM audit_log WHERE action = 'autoinstall.installer_too_old'").fetchall()
+    assert len(rows) == 1 and f'schema {version}' in rows[0]['details'], [dict(r) for r in rows]
+
+    # the same machine booted from a 9.3 ISO: served, its run goes back to installing
+    served = _fetch(api, created['token'], info=_info('1.1'))
+    assert served.status_code == 200, served.data
+    assert tomllib.loads(served.data.decode())['network']['vlan'] == {'vid': 10}
+    runs = _runs(c)
+    assert len(runs) == 1 and runs[0]['status'] == 'installing' and runs[0]['message'] == '', runs
+    assert _profile_row(created['id'])['uses'] == 1
+    assert _fetch(api, created['token'], info=_info('1.1')).status_code == 403
+
+
+@pytest.mark.parametrize('version', ['1.1', '1.3', '2.0', None, '', '1', 'x.y', '1.1.0', '1.0.5', ' 1.0', 7])
+def test_a_new_enough_or_unreadable_schema_gets_the_file(api, seed, version):
+    """Only a version that reads as major.minor and is lower decides; a missing or
+    malformed one is no proof of an old installer, and the installer has the last word."""
+    c = _admin(api, seed)
+    created = _bond_profile(c)
+    info = _info('1.0')
+    info['$schema'] = {'version': version} if version is not None else None
+    r = _fetch(api, created['token'], info=info)
+    assert r.status_code == 200, (version, r.data)
+    assert '[network.bond]' in r.data.decode()
+
+
+def test_a_vlan_alone_also_needs_the_new_installer(api, seed):
+    net = ('[network]\nsource = "from-answer"\ncidr = "192.0.2.10/24"\ndns = "192.0.2.53"\n'
+           'gateway = "192.0.2.1"\nfilter.ID_NET_NAME_MAC = "*e43d1afa379a"\n\n[network.vlan]\nvid = 100\n')
+    created = _create(_admin(api, seed), answer=_with_network(net))
+    assert _fetch(api, created['token'], info=_info('1.0')).status_code == 422
+    assert _fetch(api, created['token'], info=_info('1.1')).status_code == 200
+
+
+@pytest.mark.parametrize('revoke', [
+    "UPDATE auto_install_profiles SET enabled = 0 WHERE id = ?",
+    "UPDATE auto_install_profiles SET token_hash = 'rotated' WHERE id = ?",
+    "UPDATE auto_install_profiles SET uses = max_uses WHERE id = ?",
+])
+def test_a_revoke_during_a_too_old_fetch_records_nothing(api, seed, monkeypatch, revoke):
+    """The too old path spends no use, but the claim statement still decides whether
+    the profile takes fetches at all - after the body was read, not before."""
+    c = _admin(api, seed)
+    created = _bond_profile(c, max_uses=3)
+    from pegaprox.core.db import get_db
+
+    def revoked():
+        get_db().conn.execute(revoke, (created['id'],))
+        get_db().conn.commit()
+    _between_check_and_claim(monkeypatch, revoked)
+
+    r = _fetch(api, created['token'], info=_info('1.0'))
+    assert r.status_code == 403, r.data
+    assert _runs(c) == []
+
+
+def test_the_api_reference_names_the_wizard_fields_and_the_422():
+    """docs/openapi.json describes the compose body by hand; it has to name exactly
+    what build_answer takes, and the answer route its refusal of an old installer."""
+    import os
+    import pegaprox.api.auto_install as ai
+    ref = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'docs', 'openapi.json')
+    with open(ref, encoding='utf-8') as fh:
+        paths = json.load(fh)['paths']
+    schema = paths['/api/auto-install/compose']['post']['requestBody']['content']['application/json']['schema']
+    fields = schema['properties']['fields']['properties']
+    assert set(fields) == set(ai._COMPOSE_SHAPE)
+    for section, keys in ai._COMPOSE_SHAPE.items():
+        assert set(fields[section]['properties']) == set(keys), section
+    net = fields['network']['properties']
+    assert set(net['bond']['properties']) == set(ai._BOND_SHAPE)
+    assert set(net['vlan']['properties']) == set(ai._VLAN_SHAPE)
+    assert net['bond']['properties']['mode']['enum'] == list(ai._BOND_MODES)
+    assert net['bond']['properties']['hash_policy']['enum'] == list(ai._BOND_HASH_POLICIES)
+    vid = net['vlan']['properties']['vid']
+    assert (vid['minimum'], vid['maximum']) == (ai._VLAN_MIN, ai._VLAN_MAX)
+    assert '9.3-1' in paths['/api/auto-install/answer']['post']['responses']['422']['description']
