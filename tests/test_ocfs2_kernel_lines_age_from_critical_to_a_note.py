@@ -113,7 +113,7 @@ def test_a_heartbeat_thread_of_ten_digits_names_its_own_region_only():
     # 8 digits, as older kernels write them, still find the region; here both start that way
     older = '(o2hb-1C14CAC7,87629,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
     assert W.hb_thread_regions([older], names) == ['region 1 (wwid-a)', 'region 2 (wwid-b)']
-    assert W.hb_thread_regions(['(o2hb-FFFFFFFFFF,1,1):o2hb_bio_end_io:276 ERROR: IO Error 10'], names) == \
+    assert W.hb_thread_regions(['(o2hb-FFFFFFFFFF,1,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'], names) == \
         ['region FFFFFFFFFF']
 
 

@@ -44,8 +44,10 @@ OPS = ('node-add', 'node-remove', 'node-dead')
 # every one of them changes the o2cb cluster of running nodes: the password, always
 NO_PASSWORD = ()
 # a heartbeating node without o2net, a region on a single path, two hosts on one slot: no
-# plan changes a domain in that state
-BLOCKERS = frozenset(('o2net_not_connected', 'heartbeat_region_on_path', 'heartbeat_slot_collision'))
+# plan changes a domain in that state. A node only a failed region keeps live is no split;
+# Repair regions, which removes that region, is the one change that lets it go
+BLOCKERS = frozenset(('o2net_not_connected', 'heartbeat_region_on_path', 'heartbeat_slot_collision',
+                      'heartbeat_node_held'))
 
 # register-cluster, the node part of a re-online, until a whole o2cb.init online has been tried
 # under mounts on real nodes
@@ -72,6 +74,7 @@ TITLES = {
     'node_left_cluster': 'a domain node is no node of the cluster any more',
     'domain_below_three': 'the domain runs with fewer than 3 nodes',
     'o2net_not_connected': 'a heartbeating node has no o2net connection',
+    'heartbeat_node_held': 'a failed heartbeat region keeps a node that is gone counted as live',
     'heartbeat_region_on_path': 'a heartbeat region runs on a single path',
     'dead_node_back': 'a node removed as dead runs the domain again',
 }
@@ -1868,13 +1871,55 @@ def membership_refusal(cluster_id, node):
     return None
 
 
+def held_by_failed(hb, lacking):
+    """{node number: [region UUID]} of the nodes of `lacking` (live in o2hb, no o2net
+    connection) that o2hb counts live only through failed regions of the o2hb answer `hb`.
+    A failed region reads no slot any more, so every node that was live in it stays live
+    there, and o2hb keeps a node live while any region has it. A node some region that
+    writes still sees, or a region whose number or node list is not read, makes it a split."""
+    failed = hb.get('failed_regions')
+    regions = hb.get('regions') or {}
+    if failed is None or not regions:
+        return {}
+    out = {}
+    for k in lacking:
+        through, alone = [], True
+        for u, r in regions.items():
+            num, live = r.get('num'), r.get('livenodes') or []
+            # the node itself is live in every region that writes: an empty list was not read
+            if num is None or (num not in failed and not live):
+                alone = False
+                break
+            if k in live:
+                if num not in failed:
+                    alone = False
+                    break
+                through.append(u)
+        if alone and through:
+            out[k] = sorted(through)
+    return out
+
+
+def _held_text(n, who, words):
+    return (f"{n} counts {who} as heartbeating only through the failed region(s) {', '.join(words)}: o2net has no "
+            f"connection to it and the regions that write saw its heartbeat stop, so it is down, but a failed region "
+            f"reads no heartbeat any more and o2hb never reports it gone. Until then the DLM does not evict it (locks "
+            f"it held stay held, its journal is not recovered), and a datastore not mounted on {n} does not mount "
+            f"there. Repair regions removes the failed region: o2hb then reports it down, the DLM evicts it and OCFS2 "
+            f"recovers its journal (nothing to recover after a clean unmount). Add heartbeat LUN does not help: a new "
+            f"region becomes a quorum region only once it sees every node o2hb counts live, and {who} never writes "
+            f"to it.")
+
+
 def items(look):
     """The membership part of the status: a domain node the cluster lost, a domain below three
-    nodes, a node that sees another one heartbeat without an o2net connection to it, and a
-    heartbeat region on a single path device instead of its multipath map."""
+    nodes, a node that sees another one heartbeat without an o2net connection to it (a split,
+    or a node that is gone and that only a failed region keeps live), and a heartbeat region
+    on a single path device instead of its multipath map."""
     E = ocfs2_eval
     d, name = look.domain, look.domain['cluster_name']
     numbers = {n: (v or {}).get('number') for n, v in (d.get('nodes') or {}).items()}
+    names_of = {v: k for k, v in numbers.items() if v is not None}
     out = []
     if look.managed:
         names = {(e.get('node') or e.get('name')) for e in look.cluster_nodes or () if isinstance(e, dict)}
@@ -1894,10 +1939,19 @@ def items(look):
         if hb.get('state') == 'ok' and hb.get('available') and hb.get('connected') is not None \
                 and hb.get('livenodes') is not None:
             lacking = sorted(set(hb['livenodes']) - {numbers.get(n)} - set(hb['connected']))
-            if lacking:
+            held = held_by_failed(hb, lacking)
+            split = [k for k in lacking if k not in held]
+            if split:
                 out.append(E.item('o2net_not_connected', 'critical',
-                                  f"{n} sees node(s) {' '.join(map(str, lacking))} heartbeat without an o2net connection: "
-                                  f"o2quo fences one side within the idle timeout.", node=n, numbers=lacking))
+                                  f"{n} sees node(s) {' '.join(map(str, split))} heartbeat without an o2net connection: "
+                                  f"o2quo fences one side within the idle timeout.", node=n, numbers=split))
+            if held:
+                gone = sorted(held)
+                who = ', '.join(f'node {k} ({names_of[k]})' if k in names_of else f'node {k}' for k in gone)
+                uuids = sorted({u for k in gone for u in held[k]})
+                out.append(E.item('heartbeat_node_held', 'critical', _held_text(n, who, [E.region_words(d, u)
+                                                                                          for u in uuids]),
+                                  node=n, numbers=gone, regions=uuids))
         c = ((p.get('configfs') or {}).get('clusters') or {}).get(name) \
             if (p.get('configfs') or {}).get('state') == 'ok' else None
         for uuid, r in sorted(((c or {}).get('regions') or {}).items()):

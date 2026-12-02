@@ -511,7 +511,12 @@ def _regions():
                            'first, then the additions: a new region '
                            'takes the lowest free o2hb number, so it clears the failed bit a removed failed region '
                            'leaves on a node. The plan names that bit (failed_bit_cleared, failed_bit_stays) and '
-                           'counts it in tolerance_before and tolerance_after.',
+                           'counts it in tolerance_before and tolerance_after. A node that only a failed region keeps '
+                           'live (heartbeat_node_held) does not refuse it where the change removes that region '
+                           '(region_frees_held_node). cluster.conf takes the order of the o2hb numbers the running '
+                           'nodes give the regions where they run them as 0 to n-1 (region_order_numbers), so a node '
+                           'that starts o2cb gets the same numbers; regions that keep different numbers are named '
+                           '(region_numbers_differ).',
             'requestBody': _json({
                 'region_target': {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)},
                 'primary_array': {'type': 'string'},

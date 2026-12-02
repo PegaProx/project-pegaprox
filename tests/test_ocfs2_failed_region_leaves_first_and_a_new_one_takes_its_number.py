@@ -12,7 +12,7 @@ failed region more than it runs. Here a small model of that runs under the fake 
     take the bit off the tolerance and give it its own code instead of a failed region
   * the LUN of the removed region, once it is back, is taken back by Add heartbeat LUN as it
     is, without mkfs, and takes the number back; an OCFS2 of another cluster or a datastore
-    of the domain is still refused
+    of the domain is still refused; so is a heartbeat LUN Release gave back
   * the verify of a region change fails on a failed region that runs, by its UUID
 
 MK Dec 2026
@@ -21,97 +21,20 @@ import pytest
 
 import _ocfs2_flows as FLW
 import _ocfs2_node as N
+import _ocfs2_fake_kernel as FK
 import _ocfs2_fake_regions as FR
-from _ocfs2_flows import CID, WITH_DATASTORE, make_env, plan, run_job
+from _ocfs2_fake_kernel import fail
+from _ocfs2_flows import CID, plan, run_job
 from pegaprox.background import ocfs2_health as H
 from pegaprox.core import ocfs2_eval as E, ocfs2_flows as FL, ocfs2_regions as R, ocfs2_state
 
 APPLY = {'region_target': None, 'primary_array': None, 'placement_ack': False, 'adopt': False, 'absent_ok': False}
-FREE_STORAGE = {'storage': 'ocfsfree', 'type': 'dir', 'path': '/mnt/pve/ocfsfree', 'content': 'images', 'shared': 1,
-                'is_mountpoint': 'yes'}
 ADD = {'array': '', 'placement_ack': False}
-
-
-class Kernel:
-    """o2hb on each fake node: the number of each region it runs, its failed bits, and the
-    regions whose LUN fails every heartbeat (failing). A new region takes the lowest free
-    number and clears that bit once it writes, unless its LUN fails; a removed one frees its
-    number and keeps its bit."""
-
-    def __init__(self, c):
-        self.c = c
-        self.nums = {n: {} for n in c.nodes}
-        self.failed = {n: set() for n in c.nodes}
-        self.failing = set()
-
-    def sync(self, n):
-        node = self.c.nodes[n]
-        regions = node.conf()[2] if node.online else []
-        nums = self.nums[n]
-        for u in [u for u in nums if u not in regions]:
-            del nums[u]
-        for u in regions:
-            if u not in nums:
-                nums[u] = min(set(range(32)) - set(nums.values()))
-                if u not in self.failing:
-                    self.failed[n].discard(nums[u])
-            if u in self.failing:
-                self.failed[n].add(nums[u])
-        return nums
-
-    def o2hb(self, n):
-        nums = self.sync(n)
-        run = ' '.join(str(k) for k in sorted(nums.values()))
-        peers = ' '.join(str(x) for x in self.c.live_numbers(N.CLUSTER))
-        return (['debugfs 1', 'o2hb 1', f'live_regions = {run} ', f'quorum_regions = {run} ',
-                 f"failed_regions = {' '.join(map(str, sorted(self.failed[n])))} ", f'livenodes = {peers} ',
-                 f"connected = {' '.join(str(x) for x in self.c.live_numbers(N.CLUSTER) if x != N.NODES[n][1])} "]
-                + [f'hbregion {u} {k} 1004 0 = {peers} ' for u, k in sorted(nums.items(), key=lambda x: x[1])])
-
-    def verify(self, n):
-        def edit(lines):
-            if 'hb unknown' in lines:
-                return lines
-            nums = self.sync(n)
-            run = ' '.join(str(k) for k in sorted(nums.values()))
-            out = []
-            for ln in lines:
-                if ln.startswith(('hb live_regions', 'hb quorum_regions')):
-                    ln = f"{ln.split(' ')[0]} {ln.split(' ')[1]} {run}".rstrip()
-                elif ln.startswith('hb failed_regions'):
-                    ln = f"hb failed_regions {' '.join(map(str, sorted(self.failed[n])))}".rstrip()
-                elif ln.startswith('hbinfo '):
-                    u = ln.split(' ')[1]
-                    ln = f'hbinfo {u} {nums[u]} 0 1004'
-                out.append(ln)
-            return out
-        return edit
 
 
 @pytest.fixture
 def env(db, monkeypatch):
-    e = make_env(monkeypatch, storages=WITH_DATASTORE)
-    e.pve.data['/storage'].append(dict(FREE_STORAGE))
-    FR.online_regions()
-    e.k = Kernel(e.c)
-    real = N.bodies
-    names = {i: n for n, i in FLW.IDX.items()}
-
-    def bodies(i, **kw):
-        o = kw.get('override')
-        if o and 'o2hb' in o and e.c.nodes[names[i]].online:
-            o['o2hb'] = e.k.o2hb(names[i])
-        return real(i, **kw)
-    monkeypatch.setattr(N, 'bodies', bodies)
-    for n in e.c.nodes:
-        e.c.verify_edit[n] = e.k.verify(n)
-    return e
-
-
-def fail(env, wwid):
-    env.k.failing.add(FR.UUIDS[wwid])
-    for n in env.c.nodes:
-        env.k.sync(n)
+    return FK.env(monkeypatch)
 
 
 def look(env):
@@ -140,10 +63,13 @@ def test_a_failed_region_leaves_before_its_replacement_which_takes_its_number(en
     assert (r['tolerance_before'], r['tolerance_after']) == (0, 1)
     codes = {i['code'] for i in p.items}
     assert 'failed_bit_cleared' in codes and 'failed_bit_stays' not in codes
+    # the new region runs as 2 on every node: cluster.conf takes that place, so a node that
+    # starts o2cb numbers the regions as the running ones do
+    assert 'region_order_numbers' in codes
     row = run_job(env, 'regions-apply', APPLY)
     assert row['state'] == 'done', row
     d = ocfs2_state.list_domains(CID)[0]
-    assert [x['wwid'] for x in d['regions']] == [N.HB[0], N.HB[1], N.DATA, N.FREE]
+    assert [x['wwid'] for x in d['regions']] == [N.HB[0], N.HB[1], N.FREE, N.DATA]
     for n in FLW.NODES:
         assert env.k.failed[n] == set() and env.k.nums[n][FR.UUIDS[N.FREE]] == 2, n
     gone = [k for k, c in enumerate(env.c.calls) if c[1] == 'region' and c[2] == f'remove:{N.REGIONS[2]}']
@@ -193,6 +119,11 @@ def test_without_a_free_lun_the_job_ends_done_and_everything_counts_the_bit(env,
     row = run_job(env, 'heartbeat-add', dict(ADD, wwid=N.HB[1]))
     assert row['state'] == 'done', row
     assert env.c.called('mkfs') == []
+    # the job logs each step the plan listed
+    logged = {s['step'] for s in row['steps']}
+    assert {s['id'] for s in p.public()['steps']} - logged == set(), logged
+    assert any(s['step'] == 'superblock' and s['state'] == 'ok' and N.REGIONS[1] in s['message']
+               for s in row['steps'])
     d = ocfs2_state.list_domains(CID)[0]
     assert N.REGIONS[1] in [x['uuid'] for x in d['regions']]
     for n in FLW.NODES:
@@ -335,3 +266,19 @@ def test_with_only_the_bit_left_repair_names_the_ways_and_a_rebalance_that_adds_
     assert row['state'] == 'done', row
     for n in FLW.NODES:
         assert env.k.failed[n] == set() and env.k.nums[n][FR.UUIDS[N.FREE]] == 4, n
+
+
+def test_a_released_heartbeat_lun_is_taken_back_as_it_is_too(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA], heartbeat=list(N.HB), stores=(N.DATA,))
+    row = run_job(env, 'heartbeat-release', {'wwids': [N.HB[2]], 'placement_ack': False})
+    assert row['state'] == 'done', row
+    assert N.REGIONS[2] not in [r['uuid'] for r in ocfs2_state.list_domains(CID)[0]['regions']]
+    p = plan(env, 'heartbeat-add', dict(ADD, wwid=N.HB[2]))
+    assert p.ok, p.public()['refusals']
+    (it,) = [i for i in p.items if i['code'] == 'heartbeat_lun_former_region']
+    assert f'the region {N.REGIONS[2]} this domain had before' in it['message'] and 'nothing is formatted' in it['message']
+    assert p.facts['former_region'] == N.REGIONS[2] and p.facts['label'] == f'{N.CLUSTER}-hb3'
+    row = run_job(env, 'heartbeat-add', dict(ADD, wwid=N.HB[2]))
+    assert row['state'] == 'done', row
+    assert env.c.called('mkfs') == []
+    assert N.REGIONS[2] in [r['uuid'] for r in ocfs2_state.list_domains(CID)[0]['regions']]

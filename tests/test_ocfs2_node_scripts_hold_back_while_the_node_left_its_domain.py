@@ -8,8 +8,8 @@ keeps running. Until the rejoin takes the marker away:
   * a datastore unit refuses to mount, naming the way back; one mounted already is still
     looked at as before
   * a marker that is only a link counts as well; without any marker all of it runs as before
-  * the marker sits in /run, so a reboot clears it, and every shipped file carries bundle 2,
-    the first that knows it
+  * the marker sits in /run, so a reboot clears it, and every shipped file carries bundle 2
+    or later, 2 being the first that knows it
 
 MK Dec 2026
 """
@@ -84,14 +84,15 @@ def test_without_the_marker_everything_runs_as_before(node):
     assert out.returncode == 1 and node.called('ha-manager') == ['crm-command node-maintenance enable node1']
 
 
-def test_the_marker_is_runtime_state_and_every_file_carries_bundle_2():
+def test_the_marker_is_runtime_state_and_every_file_carries_bundle_2_or_later():
     for name in ('ocfs2-retry', 'ocfs2-gate', 'ocfs2-mount'):
         with open(os.path.join(PKG, name)) as fh:
             assert 'MAINT=$ROOT/run/pegaprox/ocfs2-maint' in fh.read(), name
-    assert F.bundle()['version'] == 2
+    v = F.bundle()['version']
+    assert v >= 2
     for src, _p, _m in F.BUNDLE_FILES:
         with open(os.path.join(PKG, src)) as fh:
             head = fh.read().split('\n')[:3]
-        assert any(ln in ('# PegaProx OCFS2 node bundle 2', '// PegaProx OCFS2 node bundle 2') for ln in head), src
+        assert any(ln in (f'# PegaProx OCFS2 node bundle {v}', f'// PegaProx OCFS2 node bundle {v}') for ln in head), src
     with open(os.path.join(PKG, F.INSTALLER)) as fh:
         assert 'node bundle' not in '\n'.join(fh.read().split('\n')[:3])

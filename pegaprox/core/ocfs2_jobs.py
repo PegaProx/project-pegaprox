@@ -224,11 +224,23 @@ class Run:
     def finish(self, state, error=''):
         """End the row in `state`, once. A write that fails is tried again a few times: a job
         that is over must not sit on its claim until the lease runs out and then read
-        interrupted."""
+        interrupted. Then the status loop looks at the domain again."""
         self._stop.set()
         if self.ended is not None:
             return False
         self.ended = state
+        try:
+            return self._end_row(state, error)
+        finally:
+            if self.domain:
+                # the status of the domain is the look from before the job
+                try:
+                    from pegaprox.background import ocfs2_health
+                    ocfs2_health.look_soon(self.cluster_id, self.domain)
+                except Exception as e:
+                    log.warning(f"[OCFS2] job {self.id}: no look asked for after it: {e}")
+
+    def _end_row(self, state, error):
         for attempt in range(1, FINISH_TRIES + 1):
             try:
                 return ocfs2_state.finish_job(self.id, state, error)

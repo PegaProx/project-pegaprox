@@ -62,6 +62,7 @@ _run_lock = threading.Lock()      # one cycle at a time
 _cache = {}                       # (cluster id, domain) -> what the last look found
 _discovered = {}                  # cluster id -> {'at', 'domains': {name: record}}
 _inflight = set()                 # clusters a look of this loop is under way on
+_due = {}                         # (cluster id, domain) -> when an OCFS2 job on it ended
 _cycle = {'running': False, 'started': None, 'finished': None, 'duration_s': None, 'domains': 0,
           'skipped': 0}
 _active_since = [None]
@@ -225,6 +226,7 @@ def public_view(view, vmid_ok=None):
                         'offline': _public_offline(d.get('offline'))}
                        for d in view.get('datastores') or []],
         'scripts': dict(view.get('scripts') or {}),
+        'refreshing': bool(view.get('refreshing')),
         'views': views,
     }
 
@@ -799,6 +801,10 @@ def _script_items(t, stamps):
             # an older PegaProx would write scripts that cannot read the files the newer ones left
             text = (f'{n} runs node scripts version {st[0]}, newer than the version {ship[0]} this PegaProx ships: '
                     f'update PegaProx; it does not write older node scripts over them.')
+        elif st and st[0] == ship[0]:
+            # the stamp compares the content: a number alone is no reason
+            text = (f'{n} runs another build of node scripts version {st[0]} than this PegaProx ships (sha256 '
+                    f'{str(st[1] or "?")[:12]}, shipped {ship[1][:12]}): "Update node scripts" brings them in line.')
         else:
             have = f'version {st[0]}' if st else 'none'
             text = f'{n} runs node scripts {have}, this PegaProx ships version {ship[0]}: "Update node scripts" brings ' \
@@ -984,8 +990,47 @@ def _prune():
 # what the routes and the alert rule read
 # ---------------------------------------------------------------------------
 
+def look_soon(cluster_id, domain):
+    """An OCFS2 job on the domain ended: the loop looks at it at its next tick rather than its
+    next cycle, and until that look is stored the status says it is refreshing. What the look
+    before the job found is not what the nodes run after it."""
+    with _lock:
+        _due[(cluster_id, domain)] = _now()
+
+
+def _look_due():
+    """The looks look_soon() asked for, each managed domain once; one whose cluster a cycle
+    looks at right now stays due for the next tick."""
+    with _lock:
+        for key in [k for k, at in _due.items() if (_cache.get(k) or {}).get('checked_at', 0) >= at]:
+            _due.pop(key, None)
+        due = dict(_due)
+    if not due:
+        return
+    try:
+        managed = ocfs2_state.list_domains()
+    except Exception as e:
+        log.warning(f"[OCFS2] domains unreadable, the look after a job waits: {e}")
+        return
+    with _lock:
+        for key in [k for k in due if k not in {(d['cluster_id'], d['name']) for d in managed}]:
+            _due.pop(key, None)
+    by = {}
+    for d in managed:
+        if (d['cluster_id'], d['name']) in due:
+            by.setdefault(d['cluster_id'], []).append((0, _managed_target(d)))
+    for cid, items in sorted(by.items()):
+        if _stop.is_set():
+            return
+        _cluster_run(cid, items, _mono())
+
+
 def _view(e, now):
     v = dict(e)
+    at = _due.get((e['cluster_id'], e['domain']))
+    # a cycle looks within the interval anyway: a look that never came says nothing after that
+    if at is not None and (e.get('checked_at') or 0) < at and now - at < INTERVAL:
+        v['refreshing'] = True
     # the status route adds its own fields to each datastore; they stay out of the cache
     v['datastores'] = [dict(ds) for ds in e.get('datastores') or []]
     for k in ('lawinmoves', 'storages_on', 'guests_read', 'guests_whole', 'guests_unread', 'carry'):
@@ -1218,6 +1263,11 @@ def _loop():
             log.error(f"[OCFS2] support bundles not swept: {e}")
         while not _stop.is_set() and _mono() - began < INTERVAL:
             _stop.wait(min(TICK, max(0.0, INTERVAL - (_mono() - began))))
+            try:
+                if ha.is_active():
+                    _look_due()
+            except Exception as e:
+                log.error(f"[OCFS2] the look after a job failed: {e}")
 
 
 def start_ocfs2_health_thread():

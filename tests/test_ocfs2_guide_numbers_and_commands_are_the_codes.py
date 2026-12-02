@@ -70,6 +70,8 @@ def expected():
         ('heartbeat interval', f'every {E.HB_INTERVAL_S} s'),
         ('dead time formula', f'(threshold - 1) x {E.HB_INTERVAL_S} s'),
         ('regions', f'1 to {S.REGIONS_MAX} regions'),
+        ('node bundle', f"`PegaProx OCFS2 node bundle {F.bundle()['version']}`"),
+        ('negotiation key', f'`crc32_le(number + {ocfs2_regions.O2HB_NUMBERS}, region name)`'),
         ('region targets', 'region target of ' + ', '.join(map(str, S.REGION_TARGETS[:-1]))
          + f' or {S.REGION_TARGETS[-1]}, default {S.REGION_TARGET_DEFAULT}'),
         ('pinned regions', f'while there are {ocfs2_regions.PIN_CUT} or fewer'),

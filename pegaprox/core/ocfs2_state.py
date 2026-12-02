@@ -1583,6 +1583,31 @@ def drop_regions(domain, cluster_id, uuids, *, expect_generation=None):
     return _write(work)
 
 
+def order_regions(domain, cluster_id, uuids, *, expect_generation=None):
+    """The regions of the domain take the order of `uuids`, which names each of them once:
+    new places after the last one, so no two share a place on the way. Returns the
+    generation."""
+    want = _region_uuids(uuids)
+    now = _now()
+
+    def work(conn):
+        _domain_there(conn, domain, cluster_id)
+        rows = conn.execute('SELECT uuid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? '
+                            'AND region_position IS NOT NULL', (domain, cluster_id)).fetchall()
+        if {r['uuid'] for r in rows} != set(want):
+            raise Ocfs2StateError(f'uuids names other regions than domain {domain} has', 'uuids')
+        top = conn.execute('SELECT MAX(region_position) FROM ocfs2_luns WHERE domain = ? AND cluster_id = ?',
+                           (domain, cluster_id)).fetchone()[0] or 0
+        if top + len(want) > POSITION_MAX:
+            raise Ocfs2StateError('the places of this domain ran out; take the nodes\' state again', 'position')
+        for k, u in enumerate(want, 1):
+            conn.execute('UPDATE ocfs2_luns SET region_position = ?, updated_at = ? WHERE uuid = ?', (top + k, now, u))
+        conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
+                     (now, domain, cluster_id))
+        return _settle(conn, domain, cluster_id, expect_generation)
+    return _write(work)
+
+
 def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, region_target=None,
                     primary_array=None, placement_ack=None):
     """The database step of a region set written to every node while o2cb runs on none, in

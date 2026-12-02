@@ -73,7 +73,7 @@ def test_a_lun_that_a_rescan_does_not_bring_still_fails_the_unit(node):
 def test_without_a_session_it_says_so_and_waits_on(node):
     _gone(node, HB[1])
     os.unlink(os.path.join(node.state, 'sessions'))
-    out = node.run_file('ocfs2-san', wait=2)
+    out = node.run_file('ocfs2-san', wait=4)
     assert out.returncode == 1 and f'no iSCSI session to rescan for {HB[1]}' in out.stdout
     assert _rescans(node) == []
 

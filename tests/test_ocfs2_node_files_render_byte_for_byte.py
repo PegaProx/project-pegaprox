@@ -9,8 +9,10 @@
   * every value is checked again: an IPv6 address, a newline, a shell word, a second node
     with the same number, a storage id PegaProx keeps for itself are refused
   * the bundle carries one version in every file and one sha256 over all of them; the version
-    is 2 since the region LUNs, the offline hold, the heartbeat watch and the nightly trim, and
-    every unit a node runs has its way up in NODE_UNITS
+    is 3 since the rescans of the SAN unit and the stop before blk-availability, and every unit
+    a node runs has its way up in NODE_UNITS
+  * a node script that changes without a new version fails here: a node that ran the old one
+    would read as current by its number while its stamp says otherwise
 
 MK Nov 2026
 """
@@ -227,9 +229,22 @@ def test_the_domain_and_datastore_files_come_from_the_rows_of_the_database():
         F.cluster_conf(CLUSTER, CLUSTER_NODES, REGIONS)
 
 
+# the sha256 of each bundle version as it ships. A change to a file of packaging/ocfs2 that
+# BUNDLE_FILES names: raise the version line in every one of them and put the new sum here
+SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e'}
+
+
+def test_a_changed_node_script_comes_with_a_new_version():
+    b = F.bundle()
+    assert b['version'] in SHIPPED, f"bundle version {b['version']} has no sha256 here yet: {b['sha256']}"
+    assert b['sha256'] == SHIPPED[b['version']], \
+        f"packaging/ocfs2 changed under version {b['version']}: raise the version and record {b['sha256']}"
+    assert b['version'] == max(SHIPPED)
+
+
 def test_the_bundle_has_one_version_in_every_file_and_one_sha256():
     b = F.bundle()
-    assert b['version'] == 2
+    assert b['version'] == 3
     assert len(b['files']) == len(F.BUNDLE_FILES) and re.fullmatch(r'[0-9a-f]{64}', b['sha256'])
     for src, path, mode in F.BUNDLE_FILES:
         with open(os.path.join(F.packaging_dir(), src), 'rb') as fh:

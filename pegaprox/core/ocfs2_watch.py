@@ -105,10 +105,11 @@ KMSG_WATCH = (
     ('hb_all_hung', 'kmsg_hb_all_hung', 'critical', 'heartbeat write(s) hung for every node',
      'a region LUN stalled for every node: look at that LUN and its array'),
     ('hb_write_timeout', 'kmsg_hb_write_timeout', 'critical', 'heartbeat write timeout(s)',
-     'the kernel gave up on a region: after the dead time, or about one and a half when every node lost it'),
+     'the kernel gave up on a region: after the dead time, or after about one and a half dead times when every node '
+     'lost it and runs it under the same o2hb number'),
     ('hb_io_error', 'kmsg_hb_io_error', 'critical', 'heartbeat I/O error(s)',
-     'a region LUN fails its writes; it is marked failed after the dead time, or about one and a half dead times '
-     'when every node lost it'),
+     'a region LUN fails its writes; it is marked failed after the dead time, or after about one and a half dead '
+     'times when every node lost it and runs it under the same o2hb number'),
     ('hb_other_node', 'heartbeat_slot_collision', 'day', "line(s) saying another node writes its heartbeat slot",
      'two nodes run with one o2cb number, or another cluster heartbeats on the LUN'),
     ('o2net_idle', 'kmsg_o2net_idle', 'critical', 'o2net connection timeout(s)',
@@ -127,14 +128,21 @@ DEVICE_KINDS = frozenset(('thin_soft_threshold', 'thin_space_exhausted', 'lun_lo
 # the heartbeat thread is named after the start of its region's UUID: o2hb- and as much of it
 # as the 15 characters of a task name leave (10 hex digits), 8 on older kernels
 _HB_THREAD = re.compile(r'\(o2hb-([0-9A-Fa-f]{8,10}),')
+# mlog puts the task that runs into the line: o2hb_bio_end_io runs as whatever task completes
+# the I/O (another region's thread, ksoftirqd), and its line names no device. Only what the
+# heartbeat thread logs itself tells its region
+_BIO_END = re.compile(r'\):o2hb_bio_end_io:')
+_HB_START = re.compile(r'o2hb: Heartbeat started on region ([0-9A-Fa-f]{32})\b')
 _IMAGE = re.compile(r'^/?images/([0-9]{1,9})/')
 
 
 def hb_thread_regions(lines, names):
     """The regions the o2hb threads of `lines` belong to: the label of each region of `names`
     (UUID -> name) whose UUID starts as a thread name does, then `region <start>` for a
-    thread no region of `names` matches."""
-    short = sorted({m.group(1).upper() for ln in lines for m in [_HB_THREAD.search(ln)] if m})
+    thread no region of `names` matches. A line of o2hb_bio_end_io names no region: the task
+    in it is the one that completed the I/O."""
+    short = sorted({m.group(1).upper() for ln in lines if not _BIO_END.search(ln)
+                    for m in [_HB_THREAD.search(ln)] if m})
     return [_label(u, names) for u in sorted(names) if any(u.startswith(s) for s in short)] + \
         [f'region {s}' for s in short if not any(u.startswith(s) for u in names)]
 
@@ -330,7 +338,7 @@ def _heartbeat(look, names, since, unknown):
                     'regions': [{k: v for k, v in r.items() if k not in ('peak_ms', 'over', 'level', 'back')}
                                 for r in rows]}
         items.extend(_node_heartbeat(n, rows, dead, margin, q, names, recent))
-    items.extend(_slow_items(slow, seen, names))
+    items.extend(_slow_items(slow, seen, names, {n: _region_starts(look, p) for n, p in look.readable.items()}))
     return items, {'nodes': nodes}
 
 
@@ -361,14 +369,31 @@ def _node_heartbeat(n, rows, dead, margin, q, names, recent):
     return out
 
 
-def _slow_items(slow, seen, names):
-    """One item for a region slow on every node that runs it (the LUN or its array), else one
-    per node (that node's paths)."""
+def _region_starts(look, p):
+    """{UUID: Unix time} of the last 'Heartbeat started on region' line the kernel log of the
+    node holds for each region; {} where it was not read."""
+    k = _sec(p, 'kmsg')
+    out = {}
+    for ln in E.kmsg_lines(k['lines'], look.domain) if k else ():
+        m = _HB_START.search(ln)
+        at = E.kmsg_time(ln) if m else None
+        if at is not None:
+            out[m.group(1).upper()] = at
+    return out
+
+
+def _slow_items(slow, seen, names, starts=None):
+    """One item for a region slow on every node that ran it then (the LUN or its array), else
+    one per node (that node's paths). A node that started the region only after the last slow
+    write the others saw (it rebooted, or was down) saw nothing of it either way."""
     out = []
     for u in sorted(slow):
         by = slow[u]
         label = _label(u, names)
-        everywhere = len(seen[u]) > 1 and set(by) == set(seen[u])
+        last = max((r.get('last_hung_at') or r.get('last_slow_at') or 0) for r in by.values())
+        late = sorted(n for n in seen[u] if n not in by and last and ((starts or {}).get(n) or {}).get(u, 0) > last)
+        ran = [n for n in seen[u] if n not in late]
+        everywhere = len(ran) > 1 and set(by) == set(ran)
         groups = [sorted(by)] if everywhere else [[n] for n in sorted(by)]
         for group in groups:
             rows = [by[n] for n in group]
@@ -376,7 +401,8 @@ def _slow_items(slow, seen, names):
             # over by now: a warning until the next look, not an alarm that reads as current
             back = all(r.get('back') for r in rows)
             top = max(rows, key=lambda r: (r['peak_ms'] or 0) * 1000 // r['dead'])
-            where = 'on every node: look at the LUN and its array' if everywhere else \
+            where = (f"on every node that ran it then ({', '.join(late)} started it only afterwards): look at the LUN "
+                     f"and its array" if late else 'on every node: look at the LUN and its array') if everywhere else \
                 f'only on {group[0]}: look at its paths'
             text = (f"{label}: heartbeat writes {'were ' if back else ''}pending up to "
                     f"{(top['peak_ms'] or 0) / 1000:.0f} s ({_pct(top['peak_ms'], top['dead'])} % of the dead time of "
@@ -492,7 +518,7 @@ def _kmsg(look, names, since):
             extra = ''
             if kind == 'hb_io_error':
                 regs = hb_thread_regions(got, names)
-                extra = f" ({', '.join(regs)})" if regs else ''
+                extra = f" ({', '.join(regs)})" if regs else ' (of a heartbeat region the lines do not name)'
             elif kind in DEVICE_KINDS and P.kmsg_device(last) is None:
                 extra = ' (the line names no device, so it may be about another LUN of the node)'
             out.append(E.item(code, sev, f"{n} logged {len(got)} {what}{extra}, the last at {_when(at)}: {means}. "

@@ -328,7 +328,7 @@ def test_the_job_log_and_the_lease_step_no_config_version():
 WRITERS = {'insert_domain', 'insert_domain_node', 'insert_datastore', 'start_job', 'log_job_step',
            'finish_job', 'prune_jobs', 'save_switch', 'restore_rows', '_write', '_insert',
            # the region and membership changes are a job's database step, never a route's
-           'add_regions', 'drop_regions', 'adopt_domain', 'set_pending', 'clear_pending', 'join_domain_node',
+           'add_regions', 'drop_regions', 'order_regions', 'adopt_domain', 'set_pending', 'clear_pending', 'join_domain_node',
            'leave_domain_node', 'set_probe_arrays', 'delete_domain', 'delete_datastore', '_settle'}
 
 

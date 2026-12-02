@@ -473,7 +473,16 @@ def feasible(change, facts, *, mounted_after):
         items.append(_item('region_failed_elsewhere', 'refusal',
                            f"A node reports failed region(s) {', '.join(sorted(failed - set(remove)))} that this change "
                            f"keeps: no healthy region is removed until they are back or removed."))
-    if remove and mounted_after and after < PIN_CUT:
+    stuck = sorted(u for u in remove if u in failed)
+    if remove and mounted_after and after < PIN_CUT and stuck:
+        # no heartbeat LUN is added while a region is failed: what works is its LUN or the domain down
+        items.append(_item('region_pinned', 'refusal',
+                           f"The domain would keep {after} heartbeat region(s), and o2cb lets none go at {PIN_CUT} or "
+                           f"fewer while anything is mounted. Region(s) {', '.join(stuck)} failed, and no heartbeat LUN "
+                           f"is added while a region is failed: bring its LUN back (the region writes again and clears "
+                           f"its failed bit by itself), or run Repair regions with Take the domain down for it, after "
+                           f"every guest on the domain's datastores is shut down."))
+    elif remove and mounted_after and after < PIN_CUT:
         need = PIN_CUT - after
         items.append(_item('region_pinned', 'refusal',
                            f'The domain would keep {after} heartbeat region(s), and o2cb lets none go at {PIN_CUT} or '
@@ -484,12 +493,14 @@ def feasible(change, facts, *, mounted_after):
     return items
 
 
-def failed_after(f, steps):
-    """(failed bits before, failed bits after, the bits a new region clears) of a running node
-    with facts `f` through `steps` ([('remove', [uuid]) or ('add', count)], in the order the
-    job takes them), or None where a region number cannot be read. o2hb gives a new region
-    the lowest number no region runs under, and that region clears its failed bit once it
-    writes; a removed region frees its number and leaves its failed bit (ocfs2_eval.failed_bits)."""
+def walk_numbers(f, steps):
+    """What o2hb does on a running node with facts `f` through `steps` ([('remove', [uuid]) or
+    ('add', count or [key])], in the order the job takes them): {'nums' {uuid or key: o2hb
+    number} afterwards, 'before' and 'after' (the failed bits), 'cleared' (the bits a new
+    region clears), 'stale' (the bits afterwards no region runs under)}, or None where a
+    region number cannot be read. o2hb gives a new region the lowest number no region runs
+    under, and that region clears its failed bit once it writes; a removed region frees its
+    number and leaves its failed bit (ocfs2_eval.failed_bits)."""
     nums = dict(f.get('nums') or {})
     if any(k is None for k in nums.values()):
         return None
@@ -500,38 +511,97 @@ def failed_after(f, steps):
             for u in what:
                 nums.pop(u, None)
             continue
-        for _k in range(what):
+        for key in (list(what) if isinstance(what, (list, tuple)) else [None] * what):
             free = sorted(set(range(O2HB_NUMBERS)) - set(nums.values()))
             if not free:
                 break
-            nums[('new', len(nums), free[0])] = free[0]
+            nums[('new', len(nums), free[0]) if key is None else key] = free[0]
             if free[0] in bits:
                 cleared.append(free[0])
                 bits.discard(free[0])
-    return before, sorted(bits), cleared
+    return {'nums': nums, 'before': before, 'after': sorted(bits), 'cleared': cleared,
+            'stale': sorted(b for b in bits if b not in nums.values())}
 
 
-def _bit_items(p, bits, count, spare):
+def failed_after(f, steps):
+    """(failed bits before, failed bits after, the bits a new region clears): walk_numbers()
+    of a running node, or None where a region number cannot be read."""
+    w = walk_numbers(f, steps)
+    return None if w is None else (w['before'], w['after'], w['cleared'])
+
+
+def _bit_items(p, walks, count, spare):
     """What a plan says of the failed bits removed regions leave: the ones a new region of the
-    change clears, and the ones that stay with the way to clear them."""
-    gone = {n: b[2] for n, b in bits.items() if b[2] and not b[1]}
+    change clears, and the ones that stay with the way to clear them. The bit of a failed
+    region that still runs afterwards is that region's own failure, not one of these."""
+    gone = {n: w['cleared'] for n, w in walks.items() if w['cleared'] and not w['stale']}
     if gone:
         p.add(_item('failed_bit_cleared', 'info',
                     'A new region takes the o2hb number a removed failed region left counted as failed ('
                     + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in sorted(gone.items()))
                     + '): afterwards no node counts a failed region it does not run.'))
-    stay = {n: b[1] for n, b in bits.items() if b[1]}
+    stay = {n: w['stale'] for n, w in walks.items() if w['stale']}
     if stay:
-        worst = max(len(k) for k in stay.values())
+        worst = max(len(walks[n]['after']) for n in stay)
+        lose, design = max(ocfs2_eval.margin(count, worst), 0), ocfs2_eval.tolerance(count)
+        cost = (f"with {count} regions they may lose {lose} more before they fence, not {design}" if lose < design else
+                f"with {count} regions they may lose {lose} more before they fence either way, but the bit counts "
+                f"again once the domain has more regions")
         way = ('Add heartbeat LUN with a free LUN, or with the LUN of the removed region once it is back'
                + (f', or Rebalance regions with region target {count + 1}, which adds {spare[0]}'
                   if spare and count + 1 in ocfs2_state.REGION_TARGETS else ''))
         p.add(_item('failed_bit_stays', 'warning',
                     f"{', '.join(sorted(stay))} still count a removed region as failed after this change (o2hb "
                     f"number(s) " + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in sorted(stay.items()))
-                    + f"): with {count} regions they may lose {max(ocfs2_eval.margin(count, worst), 0)} more before "
-                      f"they fence, not {ocfs2_eval.tolerance(count)}. A region added afterwards takes the lowest "
-                      f"free number and clears its bit: {way}. A reboot of the node clears it too."))
+                    + f"): {cost}. A region added afterwards takes the lowest free number and clears its bit: "
+                      f"{way}. A reboot of the node clears it too."))
+
+
+# ---------------------------------------------------------------------------
+# o2hb numbers: every node numbers its regions itself
+# ---------------------------------------------------------------------------
+
+def number_order(want, nums_of, current=None):
+    """The order of the regions `want` (UUIDs) in which a node that starts o2cb gets the o2hb
+    numbers running nodes use, or None. o2cb start-heartbeat starts the regions in the order
+    of the heartbeat stanzas of cluster.conf and o2hb gives each the lowest free number, so
+    such a node runs them as 0 to n-1 in that order. nums_of {node: {uuid: number}} of the
+    running nodes: the numbering most of them share among those that run exactly `want` as 0
+    to n-1, on a tie `current` where it is one of them. None where no node does (numbers
+    with holes, or one not read)."""
+    dense = {}
+    for n, nums in sorted(nums_of.items()):
+        if set(nums) != set(want) or any(type(v) is not int for v in nums.values()) or \
+                sorted(nums.values()) != list(range(len(want))):
+            continue
+        dense.setdefault(tuple(sorted(want, key=lambda u: nums[u])), []).append(n)
+    if not dense:
+        return None
+    return list(min(dense.items(), key=lambda kv: (-len(kv[1]), list(kv[0]) != list(current or ()), kv[1][0]))[0])
+
+
+def numbers_apart(want, nums_of):
+    """{uuid: {node: number}} of the regions of `want` the running nodes of `nums_of` run
+    under more than one o2hb number."""
+    out = {}
+    for u in want:
+        got = {n: nums[u] for n, nums in nums_of.items() if type(nums.get(u)) is int}
+        if len(set(got.values())) > 1:
+            out[u] = dict(sorted(got.items()))
+    return out
+
+
+def _numbers_words(name, apart):
+    """'region X runs as 1 on a, b and as 3 on c; ...' of numbers_apart(), each region as
+    name(key) words it."""
+    parts = []
+    for u, by in sorted(apart.items()):
+        groups = {}
+        for n, k in by.items():
+            groups.setdefault(k, []).append(n)
+        parts.append(f"{name(u)} runs as "
+                     + ' and as '.join(f"{k} on {', '.join(sorted(ns))}" for k, ns in sorted(groups.items())))
+    return '; '.join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -900,11 +970,43 @@ def apply_change(run, trail, shells, d, ch, left, takeover=None):
         nxt = without_regions(cur, [u])
         _transition(run, trail, shells, running, cur, nxt, targets)
         cur, _gen = _remove(run, trail, shells, running, cur, u, dead=u in failing, step='regions-remove')
+    cur = _number_order(run, trail, shells, cur, running, targets)
     stale = _settle_nodes(run, shells, cur, running, down, targets, wrote_down)
     if stale:
         trail.notes.append(stale)
     ocfs2_state.clear_pending(name, run.cluster_id, run.id)
     return _fresh(run, name)
+
+
+def ordered(d, uuids):
+    """A copy of the domain dict `d` with its regions in the order of `uuids`."""
+    place = {u: k for k, u in enumerate(uuids, 1)}
+    return dict(d, regions=[dict(r, position=place[r['uuid']]) for r in d['regions']])
+
+
+def _number_order(run, trail, shells, cur, running, targets):
+    """The regions of `cur` in the order in which a node that starts o2cb gets the o2hb
+    numbers the running nodes use (number_order), in the database and in a domain.conf that
+    takes both orders; regions-order then writes cluster.conf that way. `cur` as it is where
+    the nodes have that order already or allow none."""
+    if not running:
+        return cur
+    step = 'regions-order'
+    run.check(step)
+    res = FL._on(shells, running, ocfs2_steps.verify(cur['name']))
+    nums_of = {n: f['nums'] for n, f in ((n, facts_from_verify(r)) for n, r in sorted(res.items()))
+               if f is not None and f['running']}
+    want = _uuids(cur)
+    best = number_order(want, nums_of, want)
+    if best is None or best == want:
+        return cur
+    nxt = ordered(cur, best)
+    _transition(run, trail, shells, running, cur, nxt, targets)
+    ocfs2_state.order_regions(cur['name'], run.cluster_id, best, expect_generation=ocfs2_files.generation(nxt))
+    alike = sorted(n for n, v in nums_of.items() if v == {u: k for k, u in enumerate(best)})
+    run.log(step, 'ok', f"The regions take the order {', '.join(alike)} number(s) them in ({', '.join(best)}): a "
+                        f"node that starts o2cb gets the same o2hb numbers")
+    return _fresh(run, cur['name'])
 
 
 def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
@@ -1149,37 +1251,48 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
             p.add(_item('region_not_fit', 'refusal', f'{w} cannot carry a region: '
                                                      + ', '.join(WHY_TEXT[x] for x in by[w]['why']) + '.'))
     moves = bool(rp['add'] or remove_u or align)
+    # the o2hb numbers each running node gives the regions once the change is done, a new
+    # region by its UUID where the plan knows it, else by its LUN
+    key_of = {c['wwid']: c.get('uuid') or c['wwid'] for c in cands}
+    walks = {}
+    for n in running:
+        fix = align.get(n) or {}
+        w = walk_numbers(facts[n], [('remove', dead_u + first), ('remove', fix.get('remove') or ()),
+                                    ('add', [key_of.get(x, x) for x in fix.get('add') or ()]),
+                                    ('add', [key_of.get(x, x) for x in rp['add']]), ('remove', rest)])
+        if w is not None:
+            walks[n] = w
+    keys = [key_of.get(w, w) for w in rp['chosen']]
+    best = number_order(keys, {n: w['nums'] for n, w in walks.items()}, keys)
+    renumber = best if best and best != keys else None
     # nothing to move, but files a change left behind: the order o2cb appended in, or a
-    # domain.conf with both states; the steps after the moves write them as the rows have it
-    resettle = [] if moves or not repair else [n for n in running if _files_off(d, facts[n], probes.get(n))]
+    # domain.conf with both states; the steps after the moves write them as the rows have it.
+    # Or the regions in another order than the running nodes number them: a node that starts
+    # o2cb would get other numbers
+    off = [] if moves or not repair else [n for n in running if _files_off(d, facts[n], probes.get(n))]
+    resettle = off or (list(running) if renumber and repair and not moves else [])
     touches = moves or bool(resettle)
     if moves and running and not _switch_on():
         p.add(_item('switched_off_regions', 'refusal', SWITCH_TEXT))
     if touches:
         FL.scripts_refusals(p, probes, list(facts), 'a region change')
-    if resettle:
+    _numbers_plan(p, d, rp, keys, walks, renumber if touches else None, moves)
+    if off:
         p.add(_item('region_files_rewritten', 'info',
                     f"cluster.conf or domain.conf on {', '.join(resettle)} lists the regions otherwise than the "
                     f"database (the order o2cb appended them in, or both states of a change that did not end): "
                     f"they are written again; no region moves."))
+    bits = {n: w for n, w in walks.items() if w['before'] or w['after']}
     before = sorted(d['regions'], key=lambda r: r['position'])
     after_regs = [dict(by[w], position=None) for w in rp['chosen']]
-    bits = {}
-    for n in running:
-        fix = align.get(n) or {}
-        got = failed_after(facts[n], [('remove', dead_u + first), ('remove', fix.get('remove') or ()),
-                                      ('add', len(fix.get('add') or ())), ('add', len(rp['add'])),
-                                      ('remove', rest)])
-        if got and (got[0] or got[1]):
-            bits[n] = got
     spare = [c['wwid'] for c in cands if c['wwid'] not in rp['chosen'] and c['role'] == 'datastore'
              and c['eligible'] and c['pref'] != 'exclude']
     _bit_items(p, bits, rp['count'], spare)
     p.facts['regions'] = region_facts(rp, before, after_regs, cands, arrays, primary=primary, acked=acked,
                                       outcome=outcome if moves else 'none',
-                                      bits_before=max([len(b[0]) for b in bits.values()] or [0]),
-                                      bits_after=max([len(b[1]) for b in bits.values()] or [0]))
-    p.facts['regions']['failed_bits'] = {n: {'before': b[0], 'after': b[1], 'cleared': b[2]}
+                                      bits_before=max([len(b['before']) for b in bits.values()] or [0]),
+                                      bits_after=max([len(b['after']) for b in bits.values()] or [0]))
+    p.facts['regions']['failed_bits'] = {n: {'before': b['before'], 'after': b['after'], 'cleared': b['cleared']}
                                          for n, b in sorted(bits.items())}
     adds = [_entry_for(by[w]) for w in rp['add']]
     p.ctx['region_change'] = {'dead': dead_u, 'failed': first, 'add': adds, 'remove': rest, 'running': running,
@@ -1191,8 +1304,37 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     p.basis['regions'] = {'plan': [rp['chosen'], rp['add'], rp['remove']], 'dead': sorted(dead_u), 'first': first,
                           'align': align, 'facts': {n: _shape(facts[n]) for n in sorted(facts)},
                           'arrays': {w: [a['key'], a['source']] for w, a in sorted(arrays.items())},
-                          'switch': _switch_on(), 'absent': absent, 'acked': bool(acked), 'resettle': resettle}
+                          'switch': _switch_on(), 'absent': absent, 'acked': bool(acked), 'resettle': resettle,
+                          'renumber': renumber if touches else None}
     return rp
+
+
+def _numbers_plan(p, d, rp, keys, walks, renumber, moves):
+    """What a region plan says of the o2hb numbers: the order cluster.conf takes so that a
+    node that starts o2cb gets the numbers of the running nodes (the job's regions-order step
+    writes it), and the regions that still run under different numbers afterwards. A region
+    keeps its number while it runs; only a node that starts o2cb numbers them anew."""
+    new = set(rp['add'])
+
+    def name(k):
+        return f'the new region on {k}' if k in new else ocfs2_eval.region_words(d, k)
+    nums_after = {n: w['nums'] for n, w in walks.items()}
+    if renumber:
+        alike = sorted(n for n, v in nums_after.items() if v == {u: k for k, u in enumerate(renumber)})
+        p.add(_item('region_order_numbers', 'info',
+                    f"cluster.conf lists the regions in another order than {', '.join(alike)} number them"
+                    + (' after this change' if moves else '') + f": it is written in their order "
+                    f"({', '.join(name(k) for k in renumber)}), so that a node that starts o2cb gets the same o2hb "
+                    f"numbers." + ('' if moves else ' No region moves.')))
+    apart = numbers_apart(keys, nums_after)
+    if apart:
+        p.add(_item('region_numbers_differ', 'warning',
+                    f"{len(apart)} of {len(keys)} regions run under different o2hb numbers on the nodes "
+                    + ('after this change' if moves else 'and keep them') + f": {_numbers_words(name, apart)}. "
+                    f"A region keeps its number while it runs; a node that starts o2cb numbers the regions in "
+                    f"cluster.conf order, so a reboot of the nodes that differ, one node at a time, brings them in "
+                    f"line. Until then these regions get no timeout extension when their writes hang on every node "
+                    f"at once: they fail after the dead time."))
 
 
 def _files_off(d, f, probe):
@@ -1282,7 +1424,9 @@ def change_steps(p, ch):
     for u in ch['remove']:
         p.step('regions-remove', f'Remove the region {u}, one node at a time, each only while it holds more than '
                                  f'{PIN_CUT}')
-    p.step('regions-order', 'Write cluster.conf in the order of the regions where only its order differs')
+    p.step('regions-order', 'Write cluster.conf in the order of the regions where only its order differs; where the '
+                            'running nodes number the regions 0 to n-1, in the order of those numbers, so that a '
+                            'node that starts o2cb gets the same ones')
     if ch['down']:
         p.step('regions-offline', f"Write cluster.conf and domain.conf on {', '.join(ch['down'])}, where o2cb is "
                                   f"stopped")
@@ -1373,7 +1517,8 @@ FORMER_ACCEPTS = frozenset(('lun_has_ocfs2', 'deep_head_not_zero', 'deep_tail_no
 
 def former_region(d, probes, wwid):
     """{'uuid', 'label'} of the region `wwid` carried for the domain `d` before it left it
-    (Repair regions drops a dead region's LUN from the domain), None for anything else: every
+    (Repair regions drops a dead region's LUN from the domain, Release heartbeat LUNs gives one
+    back with its filesystem), None for anything else: every
     node that has its map reads one global heartbeat filesystem of the domain's cluster on it,
     labelled <cluster>-hbN as PegaProx formats a heartbeat LUN, under a UUID that is no region,
     LUN or datastore of the domain, and no node runs that region or names it in cluster.conf.
@@ -1559,6 +1704,46 @@ def _adopt_plan(p, d, nodes, probes):
     return {'nodes': rows, 'regions': out}
 
 
+def _held_items(p, d, held, ch):
+    """A node only a failed region keeps live (heartbeat_node_held) lets Repair regions run
+    when the change removes every such region: o2hb drops the node once no region has it. A
+    change that keeps one of them is refused with the status text."""
+    gone = set((ch or {}).get('dead') or ()) | set((ch or {}).get('failed') or ()) | set((ch or {}).get('remove') or ())
+    for it in held:
+        keep = [u for u in it.get('regions') or () if u not in gone]
+        if keep or not it.get('regions'):
+            p.add(_item('heartbeat_node_held', 'refusal', it['message'], it.get('node')))
+            continue
+        who = ', '.join(f'node {k}' for k in it.get('numbers') or ())
+        words = ', '.join(ocfs2_eval.region_words(d, u) for u in it['regions'])
+        p.add(_item('region_frees_held_node', 'info',
+                    f"Removing {words} on {it['node']} lets o2hb there report {who} down: the DLM evicts it and "
+                    f"OCFS2 recovers its journal where it did not unmount cleanly.", it.get('node')))
+
+
+def _hung_text(d, probes):
+    """What a plan that changes nothing says of a region whose heartbeat write hangs on a node
+    and that is not failed yet: '' for none."""
+    if type(d.get('threshold')) is not int:
+        return ''
+    dead_ms = ocfs2_eval.dead_time(d['threshold']) * 1000
+    mine, hung = {r['uuid'] for r in d['regions']}, {}
+    for n, pr in sorted(probes.items()):
+        hb = (pr or {}).get('o2hb') or {}
+        if not (pr or {}).get('readable') or hb.get('state') != 'ok':
+            continue
+        failed = set(hb.get('failed_regions') or ())
+        for u, r in (hb.get('regions') or {}).items():
+            ms = r.get('elapsed_ms')
+            if u in mine and r.get('num') not in failed and isinstance(ms, int) and ms * 2 >= dead_ms:
+                hung.setdefault(u, []).append(f'{n} {ms // 1000} s')
+    if not hung:
+        return ''
+    words = '; '.join(f"{ocfs2_eval.region_words(d, u)} on {', '.join(v)}" for u, v in sorted(hung.items()))
+    return (f" A heartbeat write hangs ({words}; the dead time is {dead_ms // 1000} s): the region is not failed, "
+            f"so nothing changes now; once it fails, Repair regions removes it.")
+
+
 def _plan_regions_apply(p, reaches):
     pend = None
     got = FL._plan_on_domain(p, True, pending_ok=True)
@@ -1606,8 +1791,9 @@ def _plan_regions_apply(p, reaches):
     allow = {'heartbeat_region_set_differs', 'heartbeat_conf_stale', 'heartbeat_region_failed', 'heartbeat_lun_missing',
              'heartbeat_lun_paths_failed', 'heartbeat_region_missing', 'heartbeat_quorum_lost', 'region_conf_stale',
              'cluster_conf_differs', 'cluster_conf_drift', 'domain_change_pending', 'heartbeat_region_wrong_lun',
-             'o2cb_not_running', 'heartbeat_node_missing'}
-    FL._domain_sound(p, d, probes, storages, cnodes, allow=allow)
+             'o2cb_not_running', 'heartbeat_node_missing', 'heartbeat_node_held'}
+    sound = FL._domain_sound(p, d, probes, storages, cnodes, allow=allow)
+    held = [i for i in sound['items'] if i['code'] == 'heartbeat_node_held']
     if p.params['absent_ok']:
         # a node Proxmox VE has offline is the one absent_ok leaves out (it keeps its old list)
         p.items = [i for i in p.items if not (i.get('code') == 'node_unreadable' and i.get('node')
@@ -1626,13 +1812,14 @@ def _plan_regions_apply(p, reaches):
                      absent_ok=p.params['absent_ok'], outcome='changed')
     if rp is None:
         return
+    _held_items(p, d, held, p.ctx.get('region_change'))
     if not p.ctx.get('region_change'):
         out = sorted(n for n, f in readable.items() if not f['running'])
         p.add(_item('regions_as_planned', 'info',
-                    'Every node runs the regions PegaProx picks; nothing changes on the nodes.' if not out else
-                    f"Every node that runs o2cb runs the regions PegaProx picks; nothing changes on the nodes. "
-                    f"{', '.join(out)} run(s) no o2cb: once its region LUNs are there, the retry timer brings it "
-                    f"in, or Mount missing does."))
+                    ('Every node runs the regions PegaProx picks; nothing changes on the nodes.' if not out else
+                     f"Every node that runs o2cb runs the regions PegaProx picks; nothing changes on the nodes. "
+                     f"{', '.join(out)} run(s) no o2cb: once its region LUNs are there, the retry timer brings it "
+                     f"in, or Mount missing does.") + _hung_text(d, probes)))
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database'
            + (f", and end the unfinished change of job {p.ctx['takeover']}" if p.ctx.get('takeover') else ''))
@@ -1649,6 +1836,13 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False):
     gone = set()
     for f in readable.values():
         gone |= {r['wwid'] for r in d['regions'] if r['wwid'] not in (f['maps'] or {})}
+    # a map without an active path (an array that unmapped the LUN keeps the map on a node
+    # that ran it) brings no heartbeat up either: o2cb could not start the region
+    for n in nodes:
+        mp = (probes.get(n) or {}).get('multipath') or {}
+        if mp.get('state') == 'ok':
+            gone |= {x['wwid'] for x in mp['devices'] if x.get('active_paths') == 0
+                     and x['wwid'] in {r['wwid'] for r in d['regions']}}
     arrays, rd = _arrays_for(d, probes, nodes)
     cands = [c for c in candidates(d, probes, nodes, d['threshold'], arrays=arrays, readable=rd)
              if c['wwid'] not in gone]
@@ -1783,6 +1977,8 @@ def run_heartbeat_add(run, plan):
         if bad:
             raise nodejobs.StepFailed(step[0], f"The {'region' if former else 'new heartbeat LUN'} reads otherwise on "
                                                f"{', '.join(bad)}")
+        run.log(step[0], 'ok', f"{', '.join(sorted(sbs))} read{'s' if len(sbs) == 1 else ''} the region {uuid} on "
+                               f"{wwid}")
         ch = dict(plan.ctx['region_change'])
         ch['add'] = [dict(e, uuid=uuid) if e['wwid'] == wwid else e for e in ch['add']]
         step[0] = 'regions'
@@ -2094,6 +2290,7 @@ TITLES = {
     'placement_half_on_one_array': 'one array carries half or more of the heartbeat regions',
     'region_conf_stale': 'domain.conf of a node names other heartbeat region LUNs',
     'heartbeat_conf_wide': 'domain.conf still names two region sets',
+    'heartbeat_region_numbers_differ': 'a heartbeat region runs under different o2hb numbers on the nodes',
 }
 INFO_TITLES = {
     'heartbeat_regions_not_as_planned': 'the heartbeat regions differ from what PegaProx would pick',
@@ -2131,7 +2328,7 @@ def items(look):
     wset = set(want)
     wwid_of = {r['uuid']: r['wwid'] for r in regions}
     between = _between(look)
-    out, unknown, nodes_view, tols = [], [], {}, []
+    out, unknown, nodes_view, tols, nums_of = [], [], {}, [], {}
     for n, p in sorted(look.readable.items()):
         f = facts_from_probe(name, p)
         if f is None:
@@ -2158,6 +2355,8 @@ def items(look):
                         f"a single path.", node=n, uuid=u))
             # a failed bit counts whether or not its region still runs here
             tols.append(ocfs2_eval.margin(len(quorum), len(set(hb.get('failed_regions') or ()))))
+            if hb.get('state') == 'ok':
+                nums_of[n] = dict(f['nums'])
         conf = f['conf']
         if conf is not None and set(conf) != wset:
             out.append(ocfs2_eval.item('heartbeat_conf_stale', _sev(between, set(conf), 'critical'),
@@ -2165,17 +2364,56 @@ def items(look):
                                        f'does not rejoin until it is repaired.', node=n))
         elif conf is not None and conf != want:
             out.append(ocfs2_eval.item('cluster_conf_order', 'warning',
-                                       f'cluster.conf on {n} lists the regions in another order; Rebalance regions '
-                                       f'writes it in the order o2cb has them.', node=n))
+                                       f'cluster.conf on {n} lists the regions in another order; Repair regions '
+                                       f'writes it in the order PegaProx keeps.', node=n))
         out.extend(_domain_conf_items(n, p, regions, between))
         missing = {u for u in want if wwid_of[u] not in (f['maps'] or {})}
         nodes_view[n] = {u: {'state': ('failed' if u in f['failed'] else 'live' if u in f['configfs'] else
                                        'missing' if u in missing else 'not_started' if f['running'] else 'stopped'),
                              'quorum': (hbr.get(u) or {}).get('num') in quorum if u in hbr else None,
                              'pinned': (hbr.get(u) or {}).get('pinned'),
-                             'elapsed_ms': (hbr.get(u) or {}).get('elapsed_ms')} for u in want}
+                             'elapsed_ms': (hbr.get(u) or {}).get('elapsed_ms'),
+                             'num': (hbr.get(u) or {}).get('num')} for u in want}
+    out.extend(_numbers_items(dom, want, nums_of, between))
     view = _region_view(look, regions, nodes_view, tols, out)
     return out, unknown, view, None
+
+
+def _numbers_items(d, want, nums_of, between):
+    """heartbeat_region_numbers_differ: a region the running nodes run under different o2hb
+    numbers. o2hb keys the messages of its timeout negotiation by the region's number
+    (crc32 of the name seeded with the number), so a node that numbers the region otherwise
+    never reaches the handler of the others: none of them gets the extension. Critical where
+    those regions are half or more of all: hanging writes on all of them fence every node."""
+    apart = numbers_apart(want, {n: {u: k for u, k in v.items() if u in want} for n, v in nums_of.items()})
+    if not apart:
+        return []
+    r = len(want)
+    best = number_order(want, nums_of, want)
+    if best is None:
+        way = (f"No node runs them as 0 to {r - 1}, the numbers a node that starts o2cb gives them in cluster.conf "
+               f"order: they line up once every node rebooted, one node at a time.")
+    else:
+        alike = sorted(n for n, v in nums_of.items() if v == {u: k for k, u in enumerate(best)})
+        odd = sorted(n for n in nums_of if n not in alike)
+        way = (f"A node that starts o2cb numbers the regions in cluster.conf order, as {', '.join(alike)} run them: "
+               f"reboot {', '.join(odd)}, one node at a time." if best == want else
+               f"cluster.conf lists the regions in another order than {', '.join(alike)} number them, so a node that "
+               f"starts o2cb now gets numbers no running node has: Repair regions writes it in their order, then "
+               f"reboot {', '.join(odd)}, one node at a time.")
+    crit = 2 * len(apart) >= r
+    text = (f"The o2hb numbers of {len(apart)} of {r} heartbeat regions differ between the nodes: "
+            f"{_numbers_words(lambda u: ocfs2_eval.region_words(d, u), apart)}. The kernel keys its timeout negotiation by that number, so these regions "
+            f"get no extension when their writes hang on every node at once: they fail after the dead time on every "
+            f"node instead of waiting for their array, and after one dead time, not about one and a half, when their "
+            f"LUN is gone."
+            + (f" That is half or more of the regions: writes that hang on all of them together without an I/O error "
+               f"(one array that carries them, or the SAN) fence every node, where equal numbers would let the nodes "
+               f"wait." if crit else '')
+            + f" {way}")
+    return [ocfs2_eval.item('heartbeat_region_numbers_differ', 'info' if between else 'critical' if crit else 'warning',
+                            text, regions=[{'uuid': u, 'numbers': by} for u, by in sorted(apart.items())],
+                            repair=best is not None and best != want)]
 
 
 def _domain_conf_items(n, p, regions, between):

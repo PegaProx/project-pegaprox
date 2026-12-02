@@ -1,8 +1,10 @@
 """What the status loop (background/ocfs2_health.py) keeps besides the items: per datastore the
 nodes that have it mounted and its size from df, per node the version of the node scripts it
 runs - and a warning for a node of a managed domain whose node scripts are not the ones
-this PegaProx ships, which "Update node scripts" puts right. A node that could not be read
-is none of these: left out of the versions, never counted as mounted.
+this PegaProx ships, which "Update node scripts" puts right; one of the same version with
+other content is named as another build, not by two equal numbers. A node that could not be
+read is none of these: left out of the versions, never counted as mounted. A job that ends on
+a domain has the loop look at it at its next tick, and until then the status says so.
 
 MK Nov 2026
 """
@@ -116,3 +118,54 @@ def test_one_whole_mount_list_without_the_datastore_tells_it_is_not_mounted_ther
                                                           3: {'override': {'mounts': cut}}})
     ds = _look(loop, answers)['datastores'][0]
     assert ds['mounted_on'] == [] and ds['mounts_unread'] == ['node1', 'node3']
+
+
+def test_another_build_of_the_same_version_says_so_and_not_two_equal_numbers(loop):
+    v = N.SHIPPED['version']
+    other = [ln.replace(f"SHA256={N.SHIPPED['sha256']}", 'SHA256=' + 'e' * 64) for ln in N.bodies(1)['pp_conf']]
+    answers = health_answers(fw=N.cluster_fw(), per_node={2: {'override': {'pp_conf': other}}})
+    (it,) = [i for i in _look(loop, answers)['items'] if i['code'] == 'scripts_outdated']
+    assert it['node'] == 'node2'
+    assert it['message'] == (f'node2 runs another build of node scripts version {v} than this PegaProx ships (sha256 '
+                             f"eeeeeeeeeeee, shipped {N.SHIPPED['sha256'][:12]}): \"Update node scripts\" brings them "
+                             f'in line.')
+    assert f'ships version {v}' not in it['message']
+
+
+# --- the look after a job ----------------------------------------------------------------------
+
+def test_a_job_that_ends_brings_a_look_of_its_domain_before_the_next_cycle(loop):
+    from pegaprox.core import ha, ocfs2_jobs as J, ocfs2_state
+    loop.setattr(H, '_due', {})
+    loop.setattr(ha, 'is_active', lambda: True)
+    clock = [5000.0]
+    loop.setattr(H, '_now', lambda: clock[0])
+    answers = health_answers(fw=N.cluster_fw(), per_node={2: {'mounted': False}})
+    v = _look(loop, answers)
+    assert 'datastore_not_mounted' in {i['code'] for i in v['items']} and not v.get('refreshing')
+    # a job on the domain ends: the status says a look is due until one is stored
+    run = J.Run(CID, 'scripts-update', domain=N.CLUSTER, user='root')
+    run.start()
+    clock[0] += 30
+    run.finish('done')
+    assert (CID, N.CLUSTER) in H._due
+    v = H.status(CID)['domains'][0]
+    assert v['refreshing'] is True and H.public_view(v)['refreshing'] is True
+    # the nodes mount again; the loop's next tick looks at that domain alone
+    loop.setattr(H, '_opener', Logins(health_answers(fw=N.cluster_fw())))
+    clock[0] += 5
+    H._look_due()
+    v = H.status(CID)['domains'][0]
+    assert 'datastore_not_mounted' not in {i['code'] for i in v['items']} and not v.get('refreshing')
+    assert (CID, N.CLUSTER) not in H._due or H._cache[(CID, N.CLUSTER)]['checked_at'] >= H._due[(CID, N.CLUSTER)]
+    H._look_due()
+    assert H._due == {}
+    # a job without a domain asks for nothing; one on a domain the database lost is dropped
+    run = J.Run(CID, 'domain-create', user='root')
+    run.start()
+    run.finish('failed', 'x')
+    assert H._due == {}
+    H.look_soon(CID, 'ppgone0000001')
+    H._look_due()
+    assert H._due == {}
+    assert ocfs2_state.list_domains(CID)

@@ -89,7 +89,7 @@ def test_a_node_whose_units_or_files_did_not_follow_is_named(env):
 
 def test_newer_node_scripts_on_a_node_are_not_written_over(env):
     ahead = env.c.nodes['node2']
-    ahead.files[F.BUNDLE_CONF] = ahead.files[F.BUNDLE_CONF].replace('VERSION=02', 'VERSION=9')
+    ahead.files[F.BUNDLE_CONF] = ahead.files[F.BUNDLE_CONF].replace(f"VERSION=0{F.bundle()['version']}", 'VERSION=9')
     p = plan(env, 'scripts-update', {}).public()
     assert [(r['code'], r['node']) for r in p['refusals']] == [('scripts_newer_on_node', 'node2')]
     ship = H.shipped()
