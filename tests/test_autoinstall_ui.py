@@ -11,8 +11,10 @@ Visibility runs off the server-computed `autoinstall_access`, not can('autoinsta
 the routes also turn away tenant- and cluster-confined callers, and can() cannot see that.
 LW
 """
+import json
 import os
 import re
+import time
 
 import pytest
 
@@ -315,3 +317,320 @@ def test_open_in_editor_needs_an_answer_to_open(modal):
     n = modal.count('disabled={!compose || !compose.answer || stale || busy}')
     assert n == 2, n
     assert '{compose && compose.answer && (' in modal
+
+
+# --- a bond and a VLAN tag for the management port (PVE 9.3-1) ---------------------
+
+BOND_KEYS = ['autoInstallMgmtPort', 'autoInstallPortSingle', 'autoInstallPortSingleHint', 'autoInstallPortSingleDhcpHint',
+             'autoInstallPortBond', 'autoInstallPortBondHint', 'autoInstallBondMode', 'autoInstallBondLacpHint',
+             'autoInstallBondHash', 'autoInstallBondPrimary', 'autoInstallBondAlbWarn', 'autoInstallBondPorts',
+             'autoInstallBondMacsHint', 'autoInstallBondNameHint', 'autoInstallVlanHint', 'autoInstallVlanDhcpHint',
+             'autoInstallBondVlanIso', 'autoInstallErrBondTwo', 'autoInstallErrBondDup', 'autoInstallErrVlan']
+LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
+
+
+def _js_list(src, name):
+    m = re.search(r'const ' + name + r' = (\[[^\]]*\]);', src)
+    assert m, name
+    return json.loads(m.group(1).replace("'", '"'))
+
+
+def _wizard_src(modal):
+    start = modal.index('function AutoInstallWizard(')
+    return modal[start:modal.index('// PegaProx - Settings Modal', start)]
+
+
+def test_the_wizard_bond_lists_are_the_server_lists(modal):
+    import pegaprox.api.auto_install as ai
+    assert _js_list(modal, 'AUTOINSTALL_BOND_MODES') == list(ai._BOND_MODES)
+    assert _js_list(modal, 'AUTOINSTALL_BOND_HASHED') == list(ai._BOND_HASHED_MODES)
+    assert _js_list(modal, 'AUTOINSTALL_BOND_HASH_POLICIES') == list(ai._BOND_HASH_POLICIES)
+    assert _js_list(modal, 'AUTOINSTALL_BOND_GUEST_UNSAFE') == list(ai._BOND_GUEST_UNSAFE)
+    m = re.search(r'const AUTOINSTALL_VLAN_MIN = (\d+), AUTOINSTALL_VLAN_MAX = (\d+);', modal)
+    assert m and (int(m.group(1)), int(m.group(2))) == (ai._VLAN_MIN, ai._VLAN_MAX)
+
+
+def test_the_wizard_sends_only_what_compose_takes(modal):
+    import pegaprox.api.auto_install as ai
+    src = _wizard_src(modal)
+    body = src[src.index('const buildFields = (d) => {'):src.index('const validateStep')]
+    assert 'const bond = { mode: d.bond_mode };' in body
+    sent = set(re.findall(r'\bbond\.(\w+) = ', body)) | {'mode'}
+    assert sent == set(ai._BOND_SHAPE), sent
+    assert 'network.vlan = { vid: Number(vlanOf(d)) }' in body
+    assert set(re.findall(r'\bnetwork\.(\w+) = ', body)) == {'bond', 'filter', 'vlan'}
+    # a tag never goes with DHCP: the installer refuses [network.vlan] there
+    assert "const vlanOf = (d) => d.net_mode === 'static' ?" in src
+
+
+def test_every_bond_field_error_of_compose_has_a_place_in_the_wizard(modal):
+    """A field error compose sends back has to lead somewhere, or Fix does nothing."""
+    import inspect
+    import pegaprox.api.auto_install as ai
+    keys = set(re.findall(r"(?:errs\[|one_filter\()'(network\.(?:bond|vlan)[\w.]*)'", inspect.getsource(ai.build_answer)))
+    assert len(keys) == 6, keys
+    src = _wizard_src(modal)
+    targets = src[src.index('const fieldTarget = (key) => ({'):src.index('})[key] || null;')]
+    for key in keys:
+        assert f"'{key}': [3, " in targets, key
+
+
+def test_the_installer_version_is_said_where_a_bond_or_tag_is_picked(modal):
+    src = _wizard_src(modal)
+    net = src[src.index('case 3: {'):src.index('case 4: {')]
+    assert "{bondVlan(draft) && (" in net and "{t('autoInstallBondVlanIso')}" in net
+    review = src[src.index('const renderReview = () => {'):src.index('const renderResult = () => (')]
+    assert "{bondVlan(draft) ? t('autoInstallBondVlanIso') : t('autoInstallIsoMin')}" in review
+    assert "const bondVlan = (d) => d.port_mode === 'bond' || !!vlanOf(d);" in src
+
+
+@pytest.mark.parametrize('lang', LANGS)
+def test_the_bond_texts_are_in_every_language_ahead_of_the_banners(lang, modal):
+    src = _read(os.path.join(ROOT, 'web', 'src', 'translations.js'))
+    starts = sorted((m.start(), m.group(1)) for m in re.finditer(r'^ {12}([a-z]{2}): \{$', src, re.M))
+    assert [l for _, l in starts] == LANGS
+    i = [l for _, l in starts].index(lang)
+    block = src[starts[i][0]:starts[i + 1][0] if i + 1 < len(starts) else len(src)]
+    banner = block.index('// LW Oct 2026 (#625) - the banners of a group that fails over automatically')
+    en_start = [p for p, l in starts if l == 'en'][0]
+    en = src[en_start:starts[[l for _, l in starts].index('en') + 1][0]]
+    for key in BOND_KEYS:
+        assert f"t('{key}')" in modal, f'{key} is not used'
+        found = re.findall(r"^ {16}%s: '((?:[^'\\]|\\.)*)',$" % key, block, re.M)
+        assert len(found) == 1, (lang, key)
+        assert block.index(f'                {key}: ') < banner, (lang, key)
+        assert '\u2014' not in found[0], (lang, key)
+        en_value = re.search(r"^ {16}%s: '((?:[^'\\]|\\.)*)',$" % key, en, re.M).group(1)
+        assert re.findall(r'\{\w+\}', found[0]) == re.findall(r'\{\w+\}', en_value), (lang, key)
+        if lang != 'en' and key not in ('autoInstallPortBond',):
+            assert found[0] != en_value, f'{key} is not translated to {lang}'
+    assert '9.3-1' in re.search(r"^ {16}autoInstallBondVlanIso: '(.*)',$", block, re.M).group(1), lang
+
+
+def test_the_new_code_has_no_em_dash_and_every_class_ships(modal):
+    src = _wizard_src(modal)
+    net = src[src.index('case 3: {'):src.index('case 4: {')]
+    assert '\u2014' not in net
+    css = _read(os.path.join(ROOT, 'static', 'css', 'tailwind.min.css')) + _read(os.path.join(ROOT, 'web', 'index.html.original'))
+    have = {m.group(1).replace('\\', '') for m in re.finditer(r'\.((?:\\.|[A-Za-z0-9_-])+)', css)}
+    used = set()
+    for cls in re.findall(r'className="([^"]+)"', net):
+        used.update(cls.split())
+    assert used and not (used - have), sorted(used - have)
+
+
+def test_the_bundle_carries_the_bond_fields():
+    bundle = _read(os.path.join(ROOT, 'web', 'index.html'))
+    for needle in ('aiw-bond-mode', 'aiw-bond-macs', 'aiw-vlan', 'autoInstallBondVlanIso', 'AUTOINSTALL_BOND_MODES'):
+        assert needle in bundle, f'web/index.html was not rebuilt ({needle})'
+
+
+def test_mac_spellings_become_what_the_server_takes(modal):
+    """Run the shipped aiMacList: dashes, no separators and upper case all come out as
+    the lower-case colon form, which is what compose and the installer take."""
+    import shutil
+    import subprocess
+    import pegaprox.api.auto_install as ai
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is needed to run the shipped helper')
+    m = re.search(r'(        const aiMacList = \(txt\) => .*?\n        \}\);)', modal, re.S)
+    assert m
+    script = m.group(1) + """
+        const out = aiMacList('E4-3D-1A-FA-37-9A, e43d1afa379b\\n e4:3d:1a:fa:37:9c ;eno1');
+        process.stdout.write(JSON.stringify(out));
+    """
+    out = json.loads(subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=30, check=True).stdout)
+    assert out == ['e4:3d:1a:fa:37:9a', 'e4:3d:1a:fa:37:9b', 'e4:3d:1a:fa:37:9c', 'eno1']
+    assert all(ai._MAC_RE.fullmatch(x) for x in out[:3]) and not ai._MAC_RE.fullmatch(out[3])
+    js_mac = re.search(r'const AUTOINSTALL_MAC_RE = /\^(.*?)\$/;', modal).group(1)
+    assert re.fullmatch(js_mac, out[0]) and not re.fullmatch(js_mac, 'E4:3D:1A:FA:37:9A')
+
+
+# runtime: the wizard in headless Chromium, against the fake server of test_ha_ui.
+# Skips where Playwright or its Chromium is missing.
+
+from test_ha_ui import _App, _FakeServer, browser  # noqa: E402,F401 (browser is a fixture)
+
+AI_READS = {
+    ('GET', '/api/auto-install/profiles'): (200, {'profiles': [], 'can_manage': True}),
+    ('GET', '/api/auto-install/runs'): (200, []),
+    ('POST', '/api/auto-install/compose'): (200, {'answer': '[global]\n', 'valid': True, 'errors': [],
+                                                   'warnings': [], 'field_errors': {}}),
+}
+ISO_NOTE = 'A bond or VLAN tag needs a Proxmox VE ISO 9.3-1 or newer.'
+# the wiki example "Management Bond With a VLAN Tag"
+WIKI_BOND_VLAN = ('[network]\nsource = "from-answer"\ncidr = "10.10.10.10/24"\ndns = "10.10.10.1"\n'
+                  'gateway = "10.10.10.1"\n\n[network.bond]\nmembers = ["e4:3d:1a:fa:37:9a", "e4:3d:1a:fa:37:9b"]\n'
+                  'mode = "802.3ad"\nhash-policy = "layer3+4"\n\n[network.vlan]\nvid = 10\n\n')
+
+
+@pytest.fixture
+def wizard(browser):
+    apps = []
+
+    def _open(layout):
+        server = _FakeServer(role='standalone', layout=layout, clusters=[], autoinstall='manage', extra=AI_READS)
+        app = _App(browser, server)
+        apps.append(app)
+        page = app.page
+        page.get_by_text('No Proxmox VE yet? Install it automatically').first.click()
+        dlg = page.locator('[role="dialog"][aria-labelledby="aiw-title"]')
+        dlg.locator('#aiw-name').wait_for(timeout=10000)
+        return app, dlg
+    yield _open
+    for app in apps:
+        app.ctx.close()
+
+
+def _next(dlg):
+    dlg.get_by_role('button', name='Next', exact=True).click()
+
+
+def _to_network(dlg):
+    from pegaprox.utils.sha512_crypt import sha512_crypt
+    dlg.locator('#aiw-name').fill('rack-a')
+    _next(dlg)
+    dlg.locator('#aiw-country').select_option('de')
+    dlg.locator('#aiw-fqdn').fill('pve01.example.com')
+    dlg.locator('#aiw-mail').fill('root@example.com')
+    _next(dlg)
+    dlg.locator('button[aria-pressed]', has_text='Paste an existing hash').click()
+    dlg.locator('#aiw-hash').fill(sha512_crypt('S3cr3t-Pa55-9f2c', 'rackseven0123456'))
+    _next(dlg)
+    dlg.locator('button[aria-pressed]', has_text='Two or more ports as bond0').wait_for(timeout=5000)
+
+
+def _to_review(app, dlg, disk=True):
+    """Disks and on to the summary; returns the fields the wizard composed from."""
+    before = len(app.server.bodies.get('/api/auto-install/compose', []))
+    _next(dlg)
+    if disk:
+        dlg.locator('#aiw-disk').fill('sda')
+        dlg.locator('#aiw-disk').press('Enter')
+    _next(dlg)
+    deadline = time.time() + 10
+    while len(app.server.bodies.get('/api/auto-install/compose', [])) == before and time.time() < deadline:
+        app.page.wait_for_timeout(100)
+    sent = app.server.bodies.get('/api/auto-install/compose', [])
+    assert len(sent) == before + 1, 'the summary did not compose'
+    return sent[-1]['fields']
+
+
+def _network_text(fields):
+    import pegaprox.api.auto_install as ai
+    text, errs = ai.build_answer(fields)
+    assert errs == {}, errs
+    return text[text.index('[network]'):text.index('[disk-setup]')]
+
+
+def _edit_network(dlg):
+    # the summary lists one row per step, each with its Edit button; Network is the fourth
+    dlg.locator('dl button').nth(3).click()
+    dlg.locator('button[aria-pressed]', has_text='Two or more ports as bond0').wait_for(timeout=5000)
+
+
+@pytest.mark.parametrize('layout', ['corporate-redesigned', 'modern'])
+def test_runtime_a_static_bond_with_a_vlan_tag(wizard, layout):
+    app, dlg = wizard(layout)
+    page = app.page
+    _to_network(dlg)
+    dlg.locator('button[aria-pressed]', has_text='Static').click()
+    dlg.locator('#aiw-cidr').fill('10.10.10.10/24')
+    dlg.locator('#aiw-gw').fill('10.10.10.1')
+    dlg.locator('#aiw-dns').fill('10.10.10.1')
+
+    # one port and no tag first: what the wizard sent before bonds existed, unchanged
+    assert dlg.get_by_text(ISO_NOTE).count() == 0
+    dlg.locator('#aiw-mac').fill('E4:3D:1A:FA:37:9A')
+    fields = _to_review(app, dlg)
+    assert fields['network'] == {'source': 'from-answer', 'cidr': '10.10.10.10/24', 'gateway': '10.10.10.1',
+                                 'dns': '10.10.10.1', 'filter': {'ID_NET_NAME_MAC': '*e43d1afa379a'}}
+    assert dlg.get_by_text('Needs a Proxmox VE ISO 8.4 or newer.').count() == 1
+    assert dlg.get_by_text(ISO_NOTE).count() == 0
+
+    # now a bond of two ports with LACP and VLAN 10
+    _edit_network(dlg)
+    dlg.locator('button[aria-pressed]', has_text='Two or more ports as bond0').click()
+    assert dlg.locator('#aiw-mac').count() == 0, 'bond0 is the port, the NIC picker goes away'
+    dlg.get_by_text(ISO_NOTE).wait_for(timeout=3000)
+    dlg.locator('#aiw-bond-mode').select_option('802.3ad')
+    dlg.get_by_text('The switch ports need LACP configured.').wait_for(timeout=3000)
+    dlg.locator('#aiw-bond-hash').select_option('layer3+4')
+    assert dlg.locator('#aiw-bond-primary').count() == 0, 'a preferred port is for active-backup only'
+
+    # what the installer would refuse stops at Next, at its field
+    dlg.locator('#aiw-bond-macs').fill('E4-3D-1A-FA-37-9A')
+    dlg.locator('#aiw-vlan').fill('1')
+    _next(dlg)
+    dlg.get_by_text('At least two ports').wait_for(timeout=3000)
+    dlg.get_by_text('A number from 2 to 4094').wait_for(timeout=3000)
+    assert dlg.locator('#aiw-bond-macs').get_attribute('aria-invalid') == 'true'
+    dlg.locator('#aiw-bond-macs').fill('E4-3D-1A-FA-37-9A\ne4:3d:1a:fa:37:9a')
+    _next(dlg)
+    dlg.get_by_text('Listed twice: e4:3d:1a:fa:37:9a').wait_for(timeout=3000)
+    dlg.locator('#aiw-bond-macs').fill('E4-3D-1A-FA-37-9A\neno1')
+    _next(dlg)
+    dlg.get_by_text('eno1: 12 hex digits, such as 3c:ec:ef:12:34:56').wait_for(timeout=3000)
+    assert len(app.server.bodies.get('/api/auto-install/compose', [])) == 1, 'nothing composed past an error'
+
+    dlg.locator('#aiw-bond-macs').fill('E4-3D-1A-FA-37-9A\ne43d1afa379b')
+    dlg.locator('#aiw-vlan').fill('10')
+    fields = _to_review(app, dlg, disk=False)
+    assert fields['network'] == {'source': 'from-answer', 'cidr': '10.10.10.10/24', 'gateway': '10.10.10.1',
+                                 'dns': '10.10.10.1',
+                                 'bond': {'mode': '802.3ad', 'members': ['e4:3d:1a:fa:37:9a', 'e4:3d:1a:fa:37:9b'],
+                                          'hash_policy': 'layer3+4'},
+                                 'vlan': {'vid': 10}}
+    # and the server writes exactly the wiki's example from it
+    assert _network_text(fields) == WIKI_BOND_VLAN
+    dlg.get_by_text(ISO_NOTE).wait_for(timeout=3000)
+    assert dlg.get_by_text('Needs a Proxmox VE ISO 8.4 or newer.').count() == 0
+    row = dlg.locator('dl > div').nth(3).inner_text()
+    assert 'Bond 802.3ad: e4:3d:1a:fa:37:9a, e4:3d:1a:fa:37:9b' in row and 'VLAN 10' in row, row
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['corporate-redesigned', 'modern'])
+def test_runtime_a_dhcp_bond_has_no_tag_field(wizard, layout):
+    app, dlg = wizard(layout)
+    _to_network(dlg)
+    dlg.locator('button[aria-pressed]', has_text='Two or more ports as bond0').click()
+    # DHCP: no tag in the answer, the host keeps the one the installer booted with
+    assert dlg.locator('#aiw-vlan').count() == 0
+    dlg.get_by_text('VLAN tag: with DHCP the installed host keeps the tag').wait_for(timeout=3000)
+    dlg.get_by_text(ISO_NOTE).wait_for(timeout=3000)
+
+    dlg.locator('#aiw-bond-mode').select_option('balance-alb')
+    dlg.get_by_text('balance-tlb and balance-alb rewrite the source MAC').wait_for(timeout=3000)
+    assert dlg.locator('#aiw-bond-hash').count() == 0
+    dlg.locator('#aiw-bond-mode').select_option('active-backup')
+    assert dlg.get_by_text('balance-tlb and balance-alb rewrite the source MAC').count() == 0
+
+    dlg.locator('#aiw-bond-macs').fill('24:8a:07:1e:05:bc\n24:8a:07:1e:05:bd')
+    primary = dlg.locator('#aiw-bond-primary')
+    assert primary.locator('option').all_inner_texts() == ['-', '24:8a:07:1e:05:bc', '24:8a:07:1e:05:bd']
+    primary.select_option('24:8a:07:1e:05:bc')
+    fields = _to_review(app, dlg)
+    assert fields['network'] == {'source': 'from-dhcp',
+                                 'bond': {'mode': 'active-backup', 'members': ['24:8a:07:1e:05:bc', '24:8a:07:1e:05:bd'],
+                                          'primary_interface': '24:8a:07:1e:05:bc'}}
+    assert _network_text(fields) == (
+        '[network]\nsource = "from-dhcp"\n\n[network.bond]\n'
+        'members = ["24:8a:07:1e:05:bc", "24:8a:07:1e:05:bd"]\nmode = "active-backup"\n'
+        'primary-interface = "24:8a:07:1e:05:bc"\n\n')
+
+    # ports by a name pattern: no preferred port, it cannot be one of a list nobody typed
+    _edit_network(dlg)
+    dlg.locator('button[aria-pressed]', has_text='By interface name').click()
+    assert dlg.locator('#aiw-bond-primary').count() == 0
+    _next(dlg)
+    dlg.get_by_text('Required').first.wait_for(timeout=3000)
+    dlg.locator('#aiw-bond-name').fill('enp 65s0f*')
+    _next(dlg)
+    dlg.get_by_text('Only letters, digits and * ? _ . : + - / [ ] !').wait_for(timeout=3000)
+    dlg.locator('#aiw-bond-name').fill('enp65s0f*')
+    fields = _to_review(app, dlg, disk=False)
+    assert fields['network'] == {'source': 'from-dhcp',
+                                 'bond': {'mode': 'active-backup', 'filter': {'ID_NET_NAME': 'enp65s0f*'}}}
+    assert not app.errors, app.errors

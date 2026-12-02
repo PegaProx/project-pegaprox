@@ -645,6 +645,21 @@
         // disk-list wants the installer's raw names; a by-id path never matches (_is_disk_path)
         const aiDiskNameOk = (n) => AUTOINSTALL_DISK_NAME_RE.test(n) && !n.startsWith('disk/');
 
+        // LW Dec 2026 - a bond and a VLAN tag for the management port ([network.bond],
+        // [network.vlan]). Same lists and bounds as the backend; both need a 9.3-1 or
+        // newer ISO, an older installer refuses the file.
+        const AUTOINSTALL_BOND_MODES = ['balance-rr', 'active-backup', 'balance-xor', 'broadcast', '802.3ad', 'balance-tlb', 'balance-alb'];
+        const AUTOINSTALL_BOND_HASHED = ['802.3ad', 'balance-xor'];
+        const AUTOINSTALL_BOND_HASH_POLICIES = ['layer2', 'layer2+3', 'layer3+4'];
+        const AUTOINSTALL_BOND_GUEST_UNSAFE = ['balance-tlb', 'balance-alb'];
+        const AUTOINSTALL_VLAN_MIN = 2, AUTOINSTALL_VLAN_MAX = 4094;
+        const AUTOINSTALL_MAC_RE = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
+        // one per line or comma separated, any of the usual spellings, written the way Linux shows them
+        const aiMacList = (txt) => String(txt || '').split(/[\s,;]+/).filter(Boolean).map(m => {
+            const hex = m.replace(/[:.\-]/g, '').toLowerCase();
+            return /^[0-9a-f]{12}$/.test(hex) ? hex.match(/../g).join(':') : m;
+        });
+
         const aiCryptOk = (v) => AUTOINSTALL_CRYPT_RE.some(re => re.test(v || ''));
 
         // returns a translation key, '' when fine. domainOnly = the DHCP fallback domain
@@ -1379,6 +1394,8 @@
                     host_mode: 'fixed', host_touched: false, fqdn: '', dhcp_domain: '', mailto: '',
                     pw_mode: 'set', root_password_hashed: '', pasted_hash: '', ssh_keys: '',
                     net_mode: 'dhcp', cidr: '', gateway: '', dns: '', nic_by: 'mac', nic_mac: '', nic_name: '',
+                    port_mode: 'single', bond_mode: 'active-backup', bond_by: 'mac', bond_macs: '', bond_name: '',
+                    bond_hash: '', bond_primary: '', vlan: '',
                     filesystem: 'ext4', raid: '', disk_by: 'name', disks: [], filter_key: 'ID_SERIAL', filter_glob: '',
                     wipe_ack: false, enabled: true, callback_url: ''
                 };
@@ -1415,6 +1432,9 @@
             const maxUses = (d) => d.servers === 'one' ? 1 : (d.servers === 'unlimited' ? 0 : (parseInt(d.several, 10) || 0));
             const sshLines = (txt) => String(txt || '').split('\n').map(s => s.trim()).filter(Boolean);
             const macHex = (v) => String(v || '').trim().replace(/[:\-]/g, '').toLowerCase();
+            // a tag only goes with a static address; with DHCP the host keeps the one the installer booted with
+            const vlanOf = (d) => d.net_mode === 'static' ? String(d.vlan || '').trim() : '';
+            const bondVlan = (d) => d.port_mode === 'bond' || !!vlanOf(d);
 
             const set = (patch) => {
                 setDraft(d => ({ ...d, ...patch }));
@@ -1439,11 +1459,26 @@
                 };
                 const keys = sshLines(d.ssh_keys);
                 if (keys.length) g.root_ssh_keys = keys;
-                // from-dhcp must carry nothing else, the installer refuses unknown fields there
+                // from-dhcp carries nothing but a bond, the installer refuses unknown fields there
                 const network = d.net_mode === 'dhcp' ? { source: 'from-dhcp' } : {
-                    source: 'from-answer', cidr: d.cidr.trim(), gateway: d.gateway.trim(), dns: d.dns.trim(),
-                    filter: d.nic_by === 'mac' ? { ID_NET_NAME_MAC: '*' + macHex(d.nic_mac) } : { ID_NET_NAME: d.nic_name.trim() }
+                    source: 'from-answer', cidr: d.cidr.trim(), gateway: d.gateway.trim(), dns: d.dns.trim()
                 };
+                if (d.port_mode === 'bond') {
+                    // bond0 is the management port then, a NIC filter would only be ignored
+                    const macs = aiMacList(d.bond_macs);
+                    const bond = { mode: d.bond_mode };
+                    if (d.bond_by === 'mac') bond.members = macs;
+                    else bond.filter = { ID_NET_NAME: d.bond_name.trim() };
+                    if (AUTOINSTALL_BOND_HASHED.includes(d.bond_mode) && d.bond_hash) bond.hash_policy = d.bond_hash;
+                    // the select only offers members, so one that left the list is not sent
+                    if (d.bond_mode === 'active-backup' && d.bond_by === 'mac' && macs.includes(d.bond_primary)) {
+                        bond.primary_interface = d.bond_primary;
+                    }
+                    network.bond = bond;
+                } else if (d.net_mode !== 'dhcp') {
+                    network.filter = d.nic_by === 'mac' ? { ID_NET_NAME_MAC: '*' + macHex(d.nic_mac) } : { ID_NET_NAME: d.nic_name.trim() };
+                }
+                if (vlanOf(d)) network.vlan = { vid: Number(vlanOf(d)) };
                 const disk = { filesystem: d.filesystem };
                 if (d.filesystem === 'zfs' || d.filesystem === 'btrfs') disk.raid = d.raid;
                 if (d.disk_by === 'name') disk.disk_list = d.disks;
@@ -1517,13 +1552,35 @@
                     };
                     ipCheck('gateway', d.gateway.trim());
                     ipCheck('dns', d.dns.trim());
-                    if (d.nic_by === 'mac') {
+                    if (d.port_mode === 'bond') {
+                        // bond0 is the port, its members are checked below
+                    } else if (d.nic_by === 'mac') {
                         if (!d.nic_mac.trim()) errs.nic_mac = t('required');
                         else if (!/^[0-9a-f]{12}$/.test(macHex(d.nic_mac))) errs.nic_mac = t('autoInstallErrMac');
                     } else {
                         const g = d.nic_name.trim();
                         if (!g) errs.nic_name = t('required');
                         else if (!AUTOINSTALL_GLOB_RE.test(g)) errs.nic_name = t('autoInstallErrPattern');
+                    }
+                    const vid = vlanOf(d);
+                    if (vid && (!/^[0-9]{1,4}$/.test(vid) || Number(vid) < AUTOINSTALL_VLAN_MIN || Number(vid) > AUTOINSTALL_VLAN_MAX)) {
+                        errs.vlan = t('autoInstallErrVlan');
+                    }
+                }
+                if (step === 3 && d.port_mode === 'bond') {
+                    if (!AUTOINSTALL_BOND_MODES.includes(d.bond_mode)) errs.bond_mode = t('required');
+                    if (d.bond_by === 'mac') {
+                        const macs = aiMacList(d.bond_macs);
+                        const bad = macs.find(m => !AUTOINSTALL_MAC_RE.test(m));
+                        const dup = macs.find((m, i) => macs.indexOf(m) !== i);
+                        if (!macs.length) errs.bond_macs = t('required');
+                        else if (bad) errs.bond_macs = `${bad}: ${t('autoInstallErrMac')}`;
+                        else if (dup) errs.bond_macs = t('autoInstallErrBondDup').replace('{mac}', dup);
+                        else if (macs.length < 2) errs.bond_macs = t('autoInstallErrBondTwo');
+                    } else {
+                        const g = d.bond_name.trim();
+                        if (!g) errs.bond_name = t('required');
+                        else if (!AUTOINSTALL_GLOB_RE.test(g)) errs.bond_name = t('autoInstallErrPattern');
                     }
                 }
                 if (step === 4) {
@@ -1646,6 +1703,9 @@
                 'global.root_ssh_keys': [2, 'ssh_keys'],
                 'network.source': [3, 'net_mode'], 'network.cidr': [3, 'cidr'], 'network.gateway': [3, 'gateway'],
                 'network.dns': [3, 'dns'], 'network.filter': [3, draft.nic_by === 'mac' ? 'nic_mac' : 'nic_name'],
+                'network.bond.mode': [3, 'bond_mode'], 'network.bond.members': [3, draft.bond_by === 'mac' ? 'bond_macs' : 'bond_name'],
+                'network.bond.filter': [3, 'bond_name'], 'network.bond.hash_policy': [3, 'bond_hash'],
+                'network.bond.primary_interface': [3, 'bond_primary'], 'network.vlan': [3, 'vlan'],
                 'disk.filesystem': [4, 'filesystem'], 'disk.raid': [4, 'raid'], 'disk.disk_list': [4, 'disks'],
                 'disk.filter': [4, 'filter_glob']
             })[key] || null;
@@ -1952,6 +2012,10 @@
                         const cidr = draft.cidr.trim(), gw = draft.gateway.trim();
                         const fam = cidr && !aiCidrError(cidr) ? aiIpFamily(cidr.split('/')[0]) : 0;
                         const gwOutside = fam && aiIpFamily(gw) === fam && !aiSameNet(cidr, gw);
+                        const isStatic = draft.net_mode === 'static';
+                        const bonded = draft.port_mode === 'bond';
+                        // the preferred port is one of the members typed so far
+                        const members = aiMacList(draft.bond_macs).filter(m => AUTOINSTALL_MAC_RE.test(m));
                         return (
                             <div className="space-y-4">
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1959,7 +2023,7 @@
                                     {choice(draft.net_mode === 'static', () => pick({ net_mode: 'static' }), t('autoInstallNetStatic'), t('autoInstallNetStaticHint'))}
                                 </div>
                                 {errLine('net_mode')}
-                                {draft.net_mode === 'static' && (
+                                {isStatic && (
                                     <>
                                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                             <div>
@@ -1982,33 +2046,123 @@
                                             </div>
                                         </div>
                                         {gwOutside && warn(t('autoInstallGatewayOutside'))}
+                                    </>
+                                )}
+                                <div>
+                                    <div className={labelCls}>{t('autoInstallMgmtPort')}</div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                        {choice(!bonded, () => pick({ port_mode: 'single' }), t('autoInstallPortSingle'),
+                                            isStatic ? t('autoInstallPortSingleHint') : t('autoInstallPortSingleDhcpHint'))}
+                                        {choice(bonded, () => pick({ port_mode: 'bond' }), t('autoInstallPortBond'), t('autoInstallPortBondHint'))}
+                                    </div>
+                                </div>
+                                {isStatic && !bonded && (
+                                    <div>
+                                        <div className={labelCls}>{t('autoInstallNic')}</div>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            {choice(draft.nic_by === 'mac', () => pick({ nic_by: 'mac' }), t('autoInstallNicByMac'))}
+                                            {choice(draft.nic_by === 'name', () => pick({ nic_by: 'name' }), t('autoInstallNicByName'))}
+                                        </div>
+                                        <div className="mt-2">
+                                            {draft.nic_by === 'mac' ? (
+                                                <>
+                                                    <input id="aiw-mac" value={draft.nic_mac} placeholder="3c:ec:ef:12:34:56" aria-label={t('autoInstallNicByMac')}
+                                                        onChange={e => set({ nic_mac: e.target.value })}
+                                                        className={`${inputCls('nic_mac')} font-mono`} {...aria('nic_mac')} />
+                                                    {errLine('nic_mac')}
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <input id="aiw-nic" value={draft.nic_name} placeholder="enp1s0*" aria-label={t('autoInstallNicByName')}
+                                                        onChange={e => set({ nic_name: e.target.value })}
+                                                        className={`${inputCls('nic_name')} font-mono`} {...aria('nic_name')} />
+                                                    {errLine('nic_name') || hint(t('autoInstallNicNameHint'))}
+                                                </>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                                {bonded && (
+                                    <div className="space-y-4">
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            <div>
+                                                <label htmlFor="aiw-bond-mode" className={labelCls}>{t('autoInstallBondMode')}</label>
+                                                <select id="aiw-bond-mode" value={draft.bond_mode} onChange={e => set({ bond_mode: e.target.value })}
+                                                    className={inputCls('bond_mode')} {...aria('bond_mode')}>
+                                                    {AUTOINSTALL_BOND_MODES.map(m => <option key={m} value={m}>{m === '802.3ad' ? '802.3ad (LACP)' : m}</option>)}
+                                                </select>
+                                                {errLine('bond_mode') || (draft.bond_mode === '802.3ad' ? hint(t('autoInstallBondLacpHint')) : null)}
+                                            </div>
+                                            {AUTOINSTALL_BOND_HASHED.includes(draft.bond_mode) && (
+                                                <div>
+                                                    <label htmlFor="aiw-bond-hash" className={labelCls}>{t('autoInstallBondHash')}</label>
+                                                    <select id="aiw-bond-hash" value={draft.bond_hash} onChange={e => set({ bond_hash: e.target.value })}
+                                                        className={inputCls('bond_hash')} {...aria('bond_hash')}>
+                                                        {AUTOINSTALL_BOND_HASH_POLICIES.map(h => (
+                                                            <option key={h} value={h === 'layer2' ? '' : h}>{h === 'layer2' ? `${h} (${t('default')})` : h}</option>
+                                                        ))}
+                                                    </select>
+                                                    {errLine('bond_hash')}
+                                                </div>
+                                            )}
+                                            {draft.bond_mode === 'active-backup' && draft.bond_by === 'mac' && (
+                                                <div>
+                                                    <label htmlFor="aiw-bond-primary" className={labelCls}>{t('autoInstallBondPrimary')}</label>
+                                                    <select id="aiw-bond-primary" value={members.includes(draft.bond_primary) ? draft.bond_primary : ''}
+                                                        onChange={e => set({ bond_primary: e.target.value })}
+                                                        className={`${inputCls('bond_primary')} font-mono`} {...aria('bond_primary')}>
+                                                        <option value="">-</option>
+                                                        {members.map(m => <option key={m} value={m}>{m}</option>)}
+                                                    </select>
+                                                    {errLine('bond_primary')}
+                                                </div>
+                                            )}
+                                        </div>
+                                        {AUTOINSTALL_BOND_GUEST_UNSAFE.includes(draft.bond_mode) && warn(t('autoInstallBondAlbWarn'))}
                                         <div>
-                                            <div className={labelCls}>{t('autoInstallNic')}</div>
+                                            <div className={labelCls}>{t('autoInstallBondPorts')}</div>
                                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                                {choice(draft.nic_by === 'mac', () => pick({ nic_by: 'mac' }), t('autoInstallNicByMac'))}
-                                                {choice(draft.nic_by === 'name', () => pick({ nic_by: 'name' }), t('autoInstallNicByName'))}
+                                                {choice(draft.bond_by === 'mac', () => pick({ bond_by: 'mac' }), t('autoInstallNicByMac'))}
+                                                {choice(draft.bond_by === 'name', () => pick({ bond_by: 'name' }), t('autoInstallNicByName'))}
                                             </div>
                                             <div className="mt-2">
-                                                {draft.nic_by === 'mac' ? (
+                                                {draft.bond_by === 'mac' ? (
                                                     <>
-                                                        <input id="aiw-mac" value={draft.nic_mac} placeholder="3c:ec:ef:12:34:56" aria-label={t('autoInstallNicByMac')}
-                                                            onChange={e => set({ nic_mac: e.target.value })}
-                                                            className={`${inputCls('nic_mac')} font-mono`} {...aria('nic_mac')} />
-                                                        {errLine('nic_mac')}
+                                                        <textarea id="aiw-bond-macs" rows={2} spellCheck={false} value={draft.bond_macs}
+                                                            placeholder={'3c:ec:ef:12:34:56\n3c:ec:ef:12:34:57'} aria-label={t('autoInstallNicByMac')}
+                                                            onChange={e => set({ bond_macs: e.target.value })}
+                                                            className={`${inputCls('bond_macs')} font-mono text-xs`} {...aria('bond_macs')} />
+                                                        {errLine('bond_macs') || hint(t('autoInstallBondMacsHint'))}
                                                     </>
                                                 ) : (
                                                     <>
-                                                        <input id="aiw-nic" value={draft.nic_name} placeholder="enp1s0*" aria-label={t('autoInstallNicByName')}
-                                                            onChange={e => set({ nic_name: e.target.value })}
-                                                            className={`${inputCls('nic_name')} font-mono`} {...aria('nic_name')} />
-                                                        {errLine('nic_name') || hint(t('autoInstallNicNameHint'))}
+                                                        <input id="aiw-bond-name" value={draft.bond_name} placeholder="enp65s0f*" aria-label={t('autoInstallNicByName')}
+                                                            onChange={e => set({ bond_name: e.target.value })}
+                                                            className={`${inputCls('bond_name')} font-mono`} {...aria('bond_name')} />
+                                                        {errLine('bond_name') || hint(t('autoInstallBondNameHint'))}
                                                     </>
                                                 )}
                                             </div>
                                         </div>
-                                        {multi && warn(t('autoInstallSameIpWarn'), t('autoInstallSwitchDhcp'), () => pick({ net_mode: 'dhcp' }))}
-                                    </>
+                                    </div>
                                 )}
+                                {isStatic ? (
+                                    <div>
+                                        <label htmlFor="aiw-vlan" className={labelCls}>{t('vlanTag')}</label>
+                                        <div className="max-w-xs">
+                                            <input id="aiw-vlan" inputMode="numeric" value={draft.vlan} placeholder="10"
+                                                onChange={e => set({ vlan: e.target.value })} className={`${inputCls('vlan')} font-mono`} {...aria('vlan')} />
+                                        </div>
+                                        {errLine('vlan') || hint(t('autoInstallVlanHint'))}
+                                    </div>
+                                ) : hint(t('autoInstallVlanDhcpHint'))}
+                                {bondVlan(draft) && (
+                                    <p className="flex items-center gap-2 text-xs text-gray-500">
+                                        <Icons.Info />
+                                        {t('autoInstallBondVlanIso')}
+                                    </p>
+                                )}
+                                {isStatic && multi && warn(t('autoInstallSameIpWarn'), t('autoInstallSwitchDhcp'), () => pick({ net_mode: 'dhcp' }))}
                             </div>
                         );
                     }
@@ -2123,6 +2277,8 @@
                     : (d.servers === 'unlimited' ? t('autoInstallUnlimitedServers') : `${t('autoInstallServerCount')}: ${d.several}`);
                 const kb = (AUTOINSTALL_KEYBOARDS.find(k => k[0] === d.keyboard) || [d.keyboard, d.keyboard])[1];
                 const keys = sshLines(d.ssh_keys).length;
+                const bond = d.port_mode !== 'bond' ? '' : `${t('autoInstallPortBond')} ${d.bond_mode}: `
+                    + (d.bond_by === 'mac' ? aiMacList(d.bond_macs).join(', ') : d.bond_name.trim());
                 return [
                     [0, [d.name.trim(), servers, cl ? (cl.display_name || cl.name || cl.id) : d.target_cluster_id,
                          d.expires_local ? `${t('autoInstallExpires')} ${new Date(d.expires_local).toLocaleString()}` : '']],
@@ -2131,9 +2287,10 @@
                          d.mailto.trim()]],
                     [2, [d.pw_mode === 'paste' ? t('autoInstallPasteHash') : t('autoInstallPwSet'),
                          keys ? t('autoInstallSshKeyCount').replace('{n}', String(keys)) : '']],
-                    [3, d.net_mode === 'dhcp' ? [t('autoInstallNetDhcp')]
+                    [3, d.net_mode === 'dhcp' ? [t('autoInstallNetDhcp'), bond]
                         : [d.cidr.trim(), `${t('gateway')} ${d.gateway.trim()}`, `${t('dnsServer')} ${d.dns.trim()}`,
-                           d.nic_by === 'mac' ? `MAC ${d.nic_mac.trim()}` : d.nic_name.trim()]],
+                           bond || (d.nic_by === 'mac' ? `MAC ${d.nic_mac.trim()}` : d.nic_name.trim()),
+                           vlanOf(d) ? `VLAN ${vlanOf(d)}` : '']],
                     [4, [({ ext4: 'ext4', xfs: 'xfs', zfs: 'ZFS', btrfs: 'Btrfs' })[d.filesystem] + (zfsLike ? ` ${d.raid}` : ''),
                          d.disk_by === 'name' ? d.disks.join(', ') : `${d.filter_key} = ${d.filter_glob.trim()}`]]
                 ];
@@ -2226,7 +2383,7 @@
 
                         <p className="flex items-center gap-2 text-xs text-gray-500">
                             <Icons.Info />
-                            {t('autoInstallIsoMin')}
+                            {bondVlan(draft) ? t('autoInstallBondVlanIso') : t('autoInstallIsoMin')}
                         </p>
 
                         {createError && (
