@@ -2,6 +2,10 @@
 """OCFS2 shared datastores: the routes (core/ocfs2_*.py, background/ocfs2_*.py) - MK Nov 2026
 
   GET .../ocfs2/status              what the background looks found, from the cache only
+  GET .../ocfs2/datastores/<storeid>/volumes
+                                    the volumes of one datastore as the look last read them,
+                                    the ones that take the most space first, from the cache
+                                    only (core/ocfs2_provision.py)
   GET .../ocfs2/discover            OCFS2 domains on the nodes that PegaProx does not manage
   GET .../ocfs2/luns                the multipath LUNs of some nodes and what keeps each one
                                     from becoming a datastore or heartbeat LUN
@@ -60,10 +64,11 @@ Leaving maintenance on a domain node answers 202 while its rejoin job runs (api/
 
 The data path (core/ocfs2_datapath.py, core/ocfs2_clone.py, background/ocfs2_drive_fix.py):
 
-  PUT .../ocfs2/datastores/<storeid>/options    fill limit (with the switch off too), how new
-                                                disks allocate, guest TRIM, the daily trim
-                                                (a job), whether PegaProx makes new qcow2 disks
-                                                there itself with subclusters (database only;
+  PUT .../ocfs2/datastores/<storeid>/options    fill limit and overcommit warning (both with
+                                                the switch off too), how new disks allocate,
+                                                guest TRIM, the daily trim (a job), whether
+                                                PegaProx makes new qcow2 disks there itself
+                                                with subclusters (database only;
                                                 core/ocfs2_subclusters.py); cluster.admin and
                                                 storage.config
   POST .../ocfs2/drive-fix                      discard and the error policy on the listed
@@ -95,7 +100,8 @@ with the switch off as well; kept one hour on the active instance:
 The status is storage.view on the whole cluster (require_unconfined: a pool or guest grant
 covers no SAN). WWIDs, UUIDs, paths, errors and kernel lines are for a caller with
 cluster.admin; anybody else gets the codes, nodes, storages and fixed texts
-(ocfs2_health.public_view).
+(ocfs2_health.public_view). The volume list of a datastore is the status' as well; without
+cluster.admin it holds the volumes of the guests the caller may see.
 
 Everything else is cluster.admin (the domain and the node scripts: the Admin role, as the
 QDevice setup) on the whole cluster. The ops other modules bring (ocfs2_flows.ops()) plan
@@ -152,13 +158,13 @@ from flask import Blueprint, jsonify, request, send_file
 from pegaprox.globals import cluster_managers
 from pegaprox.core import (
     ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_deadtime, ocfs2_eval, ocfs2_flows, ocfs2_guest_timeouts, ocfs2_kq,
-    ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_state, ocfs2_watch,
+    ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_provision, ocfs2_state, ocfs2_watch,
 )
 from pegaprox.background import ocfs2_aio, ocfs2_drive_fix, ocfs2_health
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.audit import get_client_ip, log_audit
 from pegaprox.utils.auth import require_auth, build_authz_user, load_users, verify_password
-from pegaprox.utils.rbac import has_permission, user_can_access_vm
+from pegaprox.utils.rbac import has_permission, user_can_access_vm, user_vm_access
 from pegaprox.utils.ssh import check_auth_action_rate_limit
 from pegaprox.api.helpers import (check_cluster_access, require_unconfined, caller_is_scoped,
                                   get_connected_manager)
@@ -432,7 +438,7 @@ def _status_more(cluster_id, views, vmid_ok):
             row = kept.get(ds.get('storeid')) or {}
             ds['snapshot_mode'] = row.get('snapshot_mode')
             ds['options'] = {k: row.get(k) for k in ('preallocation', 'guest_trim', 'space_reclaim', 'fill_limit',
-                                                     'subclusters')} if row else None
+                                                     'subclusters', 'overcommit_warn')} if row else None
             if vmid_ok is None:
                 # the LUN under it, cluster.admin only: the array an admin named, its place among
                 # the heartbeat regions (None: it carries none) and whether it may carry one
@@ -457,10 +463,48 @@ def _status_more(cluster_id, views, vmid_ok):
         v['scripts'] = {'shipped': ship[0] if ship else None,
                         'nodes': {n: have.get(n) for n in sorted(set(v.get('nodes') or {}) | set(have))}}
         v['job_id'] = running.get(ocfs2_jobs.claim_of(cluster_id, v['domain'])) if d else None
-    # the fill level as the lock counts it, and the LUN under each datastore
+    # the fill level as the lock counts it, the LUN under each datastore and what its disks
+    # are promised
     from pegaprox.core import ocfs2_grow
     ocfs2_grow.status_fields(cluster_id, views)
+    ocfs2_provision.status_fields(views)
     return running.get(ocfs2_jobs.claim_of(cluster_id))
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/volumes', methods=['GET'])
+@require_auth(perms=['storage.view'])
+def ocfs2_datastore_volumes(cluster_id, storeid):
+    """The volumes of one datastore as the status look last read them, the ones that take the most space first; from the cache only"""
+    if _one(storeid, ocfs2_state.STOREID_RE) is None:
+        return _bad('This is not a storage id')
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    user = _caller()
+    # the SAN of the hosts, as the status
+    cerr = require_unconfined(cluster_id, user=user)
+    if cerr:
+        return cerr
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
+    refusal = plan_consent.standby_refusal('This is a standby instance: the OCFS2 status is kept on the active one')
+    if refusal:
+        return refusal
+    try:
+        got = ocfs2_provision.volumes(cluster_id, storeid)
+    except Exception as e:
+        log.warning(f"[OCFS2] volumes of {storeid} on {cluster_id}: {e}")
+        return jsonify({'error': 'The OCFS2 domains could not be read'}), 500
+    if got is None:
+        return jsonify({'error': f'{storeid} is no datastore of an OCFS2 domain of this cluster'}), 404
+    got['hidden'] = 0
+    if not has_permission(user, 'cluster.admin'):
+        # the guests behind the volumes, as the status names them: only those the caller may see
+        allowed = user_vm_access(user, cluster_id)
+        rows = [r for r in got['volumes'] if r['vmid'] is not None and allowed(r['vmid'])]
+        got['hidden'] = len(got['volumes']) - len(rows)
+        got['volumes'] = rows
+    return jsonify(got)
 
 
 @bp.route('/api/clusters/<cluster_id>/ocfs2/discover', methods=['GET'])
@@ -1615,7 +1659,10 @@ def ocfs2_kernels_remove(kernel):
 # the data path: datastore options, the drive fix, guest recovery, fast clones
 # ---------------------------------------------------------------------------
 
-_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters')
+_DS_OPTIONS = ('fill_limit', 'preallocation', 'guest_trim', 'space_reclaim', 'subclusters', 'overcommit_warn')
+# what only keeps PegaProx's own operations off a datastore or makes its status warn, and writes
+# nothing anywhere else: taken with the switch off
+_DS_DB_ONLY = frozenset(('fill_limit', 'overcommit_warn'))
 
 
 def _ds_view(ds):
@@ -1625,10 +1672,16 @@ def _ds_view(ds):
 def _ds_options_bad(data):
     """None when every option of the body is one this route takes, else the 400 text."""
     if data is None or not data or not set(data) <= set(_DS_OPTIONS):
-        return 'fill_limit, preallocation, guest_trim, space_reclaim and subclusters, at least one of them'
+        return ('fill_limit, preallocation, guest_trim, space_reclaim, subclusters and overcommit_warn, at least one '
+                'of them')
     fl = data.get('fill_limit', ocfs2_state.FILL_LIMIT_DEFAULT)
     if type(fl) is not int or not ocfs2_state.FILL_LIMIT_MIN <= fl <= ocfs2_state.FILL_LIMIT_MAX:
         return f'fill_limit: a whole number from {ocfs2_state.FILL_LIMIT_MIN} to {ocfs2_state.FILL_LIMIT_MAX}'
+    ow = data.get('overcommit_warn')
+    if ow is not None and (type(ow) is not int
+                           or not ocfs2_state.OVERCOMMIT_WARN_MIN <= ow <= ocfs2_state.OVERCOMMIT_WARN_MAX):
+        return (f'overcommit_warn: null for off, or a whole number from {ocfs2_state.OVERCOMMIT_WARN_MIN} to '
+                f'{ocfs2_state.OVERCOMMIT_WARN_MAX}')
     if 'preallocation' in data and data['preallocation'] not in ocfs2_state.PREALLOC_MODES:
         return f"preallocation: one of {', '.join(ocfs2_state.PREALLOC_MODES)}"
     for flag in ('guest_trim', 'subclusters'):
@@ -1642,7 +1695,7 @@ def _ds_options_bad(data):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/options', methods=['PUT'])
 @require_auth(perms=['cluster.admin', 'storage.config'])
 def ocfs2_datastore_options(cluster_id, storeid):
-    """The options of a datastore: fill limit (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks"""
+    """The options of a datastore: fill limit and overcommit warning (also while OCFS2 changes are off), how new disks allocate, guest TRIM, the daily trim, subcluster disks"""
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
         return _bad('This is not a storage id')
     data = _body()
@@ -1655,9 +1708,9 @@ def ocfs2_datastore_options(cluster_id, storeid):
     cerr = require_unconfined(cluster_id)
     if cerr:
         return cerr
-    # the fill limit only keeps PegaProx's own disk operations off a full datastore and
-    # writes nothing anywhere else: it is taken with the switch off
-    if set(data) - {'fill_limit'} and not ocfs2_state.datastores_enabled():
+    # the fill limit only keeps PegaProx's own disk operations off a full datastore, the
+    # overcommit warning is one of the status: both are taken with the switch off
+    if set(data) - _DS_DB_ONLY and not ocfs2_state.datastores_enabled():
         return jsonify({'error': ocfs2_jobs.SWITCHED_OFF, 'code': 'switched_off'}), 403
     refusal = plan_consent.standby_refusal(ocfs2_jobs.STANDBY)
     if refusal:
@@ -1701,7 +1754,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     try:
         if 'preallocation' in changed:
             ocfs2_datapath.set_preallocation(mgr, cluster_id, ds, changed['preallocation'], user, ip)
-        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim', 'subclusters') if k in changed}
+        rest = {k: changed[k] for k in ('fill_limit', 'guest_trim', 'subclusters', 'overcommit_warn') if k in changed}
         if rest and not ocfs2_state.update_datastore(cluster_id, storeid, **rest):
             return jsonify({'error': f'{storeid} is gone from the database'}), 404
     except ocfs2_datapath.OptionRefused as e:
@@ -1712,7 +1765,8 @@ def ocfs2_datastore_options(cluster_id, storeid):
     said = {k: v for k, v in changed.items() if k != 'space_reclaim'}
     if said:
         log_audit(user, 'ocfs2.datastore.options',
-                  f'OCFS2 datastore {storeid}: ' + ', '.join(f'{k} {v}' for k, v in sorted(said.items())),
+                  f'OCFS2 datastore {storeid}: ' + ', '.join(f"{k} {'off' if v is None else v}"
+                                                             for k, v in sorted(said.items())),
                   ip_address=ip, cluster=label, cluster_id=cluster_id)
     fresh = next((s for s in (ocfs2_state.get_domain(d['name'], cluster_id) or d)['datastores']
                   if s['storeid'] == storeid), ds)

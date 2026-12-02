@@ -1122,6 +1122,8 @@ LEADER_VIEWS = {
     '/api/timeline': f'/api/timeline?cluster={CID}',
     '/api/timeline/evidence': f'/api/timeline/evidence?clusters={CID}',
     '/api/clusters/<cluster_id>/ocfs2/status': f'/api/clusters/{CID}/ocfs2/status',
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/volumes':
+        f'/api/clusters/{CID}/ocfs2/datastores/ocfsdata/volumes',
     '/api/clusters/<cluster_id>/ocfs2/plan': f'/api/clusters/{CID}/ocfs2/plan?op=scripts-update',
     '/api/clusters/<cluster_id>/ocfs2/jobs': f'/api/clusters/{CID}/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>': f'/api/clusters/{CID}/ocfs2/jobs/0123456789abcdef',

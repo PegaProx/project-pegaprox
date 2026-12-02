@@ -94,6 +94,9 @@ SLOTS_MAX = 255
 CLUSTER_SIZES = tuple(4096 << i for i in range(9))      # 4 KiB - 1 MiB
 LOCALALLOC_MAX_MB = 32768
 FILL_LIMIT_MIN, FILL_LIMIT_MAX, FILL_LIMIT_DEFAULT = 80, 95, 90
+# the share of its size the virtual disks of a datastore may add up to before the status warns
+# (core/ocfs2_provision.py); None, the default, never warns
+OVERCOMMIT_WARN_MIN, OVERCOMMIT_WARN_MAX = 100, 1000
 SNAPSHOT_MODES = ('internal', 'volume-chain')
 PREALLOC_MODES = ('off', 'metadata', 'falloc', 'full')
 RECLAIM_MODES = ('daily', 'off')
@@ -625,6 +628,8 @@ def _check_datastore(f):
         'fs_features': _match(f.get('fs_features', ''), FEATURES_RE, 'fs_features',
                               'feature names in lowercase, separated by spaces'),
         'subclusters': _flag(f, 'subclusters', SUBCLUSTERS_DEFAULT),
+        'overcommit_warn': (None if f.get('overcommit_warn') is None else
+                            _int(f['overcommit_warn'], 'overcommit_warn', OVERCOMMIT_WARN_MIN, OVERCOMMIT_WARN_MAX)),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -808,7 +813,7 @@ _DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
                    'fill_limit', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'fs_features',
-                   'subclusters', 'created_by', 'created_at', 'updated_at')
+                   'subclusters', 'overcommit_warn', 'created_by', 'created_at', 'updated_at')
 _LUN_COLS = ('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'array_source', 'region_pref',
              'added_at', 'updated_at')
 # what d['regions'] holds of each region, in o2cb's order
@@ -1374,14 +1379,14 @@ def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, siz
 
 
 _DS_UPDATABLE = ('fill_limit', 'size_bytes', 'slots', 'localalloc_mb', 'preallocation', 'guest_trim',
-                 'space_reclaim', 'fs_features', 'subclusters')
+                 'space_reclaim', 'fs_features', 'subclusters', 'overcommit_warn')
 
 
 def update_datastore(cluster_id, storeid, **fields):
-    """Change what a job or an option may change of a datastore: its fill limit, the size,
-    slots and local alloc window a grow or slot change leaves, and the allocation, discard,
-    trim, feature and subcluster facts. Checked as a whole row before the write. False when
-    there is no such datastore."""
+    """Change what a job or an option may change of a datastore: its fill limit and overcommit
+    warning, the size, slots and local alloc window a grow or slot change leaves, and the
+    allocation, discard, trim, feature and subcluster facts. Checked as a whole row before the
+    write. False when there is no such datastore."""
     odd = sorted(set(fields) - set(_DS_UPDATABLE))
     if odd:
         raise Ocfs2StateError(f"{', '.join(odd)} cannot be changed this way", odd[0])

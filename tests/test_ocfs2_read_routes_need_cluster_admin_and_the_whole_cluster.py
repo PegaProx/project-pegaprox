@@ -140,10 +140,14 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
                                 'snapshot_mode': 'internal', 'offline': None,
                                 'options': {'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
-                                            'fill_limit': 90, 'subclusters': False},
+                                            'fill_limit': 90, 'subclusters': False, 'overcommit_warn': None},
                                 # no figure the lock could go by yet, and no look at the LUN
                                 'fill_limit': 90, 'effective_pct': None, 'locked': None, 'reserve_bytes': None,
-                                'lun_size_bytes': None, 'can_grow': False}]
+                                'lun_size_bytes': None, 'can_grow': False,
+                                # nor at the volumes on it: not known, never 0
+                                'provisioned_bytes': None, 'allocated_bytes': None, 'volume_count': None,
+                                'provisioned_pct': None, 'provisioned_at': None, 'provisioned_stale': False,
+                                'provisioned_why': 'not read yet'}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 

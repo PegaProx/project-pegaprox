@@ -1833,6 +1833,7 @@ _ITEM_MODULES = (
     'pegaprox.core.ocfs2_deadtime',
     'pegaprox.core.ocfs2_guest_timeouts',
     'pegaprox.core.ocfs2_kq',
+    'pegaprox.core.ocfs2_provision',
 )
 
 

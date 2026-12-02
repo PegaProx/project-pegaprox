@@ -238,8 +238,10 @@ LEADER_ONLY_READS = frozenset((
     '/api/timeline',
     '/api/timeline/evidence',
     # the OCFS2 status is the cache of the active's own looks (background/ocfs2_health.py):
-    # a standby has none, and its empty one would read as domains without trouble
+    # a standby has none, and its empty one would read as domains without trouble. The
+    # volumes of a datastore come from the same looks
     '/api/clusters/<cluster_id>/ocfs2/status',
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/volumes',
     # a plan's digest is held to the claim of the instance that runs the job, and the jobs
     # (their claims and leases) are the active's: a standby's would be stale rows
     '/api/clusters/<cluster_id>/ocfs2/plan',

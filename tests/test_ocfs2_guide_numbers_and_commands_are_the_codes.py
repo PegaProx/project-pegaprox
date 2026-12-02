@@ -12,7 +12,7 @@ import pytest
 from pegaprox.background import ocfs2_health
 from pegaprox.core import (ocfs2_bundle, ocfs2_datapath, ocfs2_eval as E, ocfs2_files as F, ocfs2_flows as FL,
                            ocfs2_guest_timeouts as GT, ocfs2_kernels, ocfs2_kq as Q, ocfs2_maint, ocfs2_offline,
-                           ocfs2_regions, ocfs2_state as S, ocfs2_watch)
+                           ocfs2_provision as P, ocfs2_regions, ocfs2_state as S, ocfs2_watch)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GIB = 1024 ** 3
@@ -114,6 +114,12 @@ def expected():
         ('guest defaults', f'after {GT.LINUX_DEFAULT_S} s and Windows after {GT.WINDOWS_DEFAULT_S} s'),
         ('guest call', f'at most {GT.GUESTS_MAX} guests per call'),
         ('udev rule', GT.RULE_FILE),
+        ('provisioned read', f'in the status look, at most every {P.EVERY_S // 60} minutes'),
+        ('provisioned kept', f'after {P.KEEP_S // 60} minutes without a good read'),
+        ('provisioned rows', f'the most space, {P.ROWS_MAX} at most'),
+        ('overcommit range', f'(`overcommit_warn`, {S.OVERCOMMIT_WARN_MIN} to {S.OVERCOMMIT_WARN_MAX} %, off by default)'),
+        ('overcommit limits', f'An overcommit warning of {S.OVERCOMMIT_WARN_MIN} to {S.OVERCOMMIT_WARN_MAX} %, off by '
+                              f'default; the provisioned space is read at most every {P.EVERY_S // 60} minutes'),
     ]
     out += [(f'switch {s}', f'`{s}`') for s in S.SWITCHES]
     out += [(f'package {p}', p) for p in E.REQUIRED_PACKAGES]

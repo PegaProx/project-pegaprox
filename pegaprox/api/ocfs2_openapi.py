@@ -161,11 +161,27 @@ def parts():
 
 
 def _reads():
+    from pegaprox.core import ocfs2_provision as P
     nodes = _q('nodes', 'The node names, comma separated; the online nodes of the cluster when left out')
     return {
         (f'{BASE}/status', 'get'): {'responses': {
             '403': _DENIED_403,
             '404': _NOT_FOUND_404,
+            '500': 'The OCFS2 domains could not be read',
+            '503': 'This is a standby instance: the OCFS2 status is kept on the active one',
+        }},
+        (f'{BASE}/datastores/{{storeid}}/volumes', 'get'): {'responses': {
+            '200': f'{{storeid, domain, provisioned_bytes, allocated_bytes, volume_count, provisioned_pct, '
+                   f'provisioned_at, provisioned_stale, provisioned_why, limit, hidden, volumes [{{vmid, volid, format, '
+                   f'size_bytes, allocated_bytes}}]}}: the volumes the status look read last (every '
+                   f'{P.EVERY_S // 60} min), the ones that take the most space first, at most limit ({P.ROWS_MAX}); '
+                   f'volume_count tells how many there are. A figure is null while it is not known: not read yet, '
+                   f'its read more than {P.KEEP_S // 60} min old, or a volume listed without it. provisioned_stale: '
+                   f'the last read failed and the figures are those of the one before. Without cluster.admin only '
+                   f'the volumes of the guests the caller may see; hidden counts the others',
+            '400': 'Bad request: not a storage id',
+            '403': _DENIED_403,
+            '404': 'Cluster not found, or no OCFS2 domain of this cluster has a datastore under this id',
             '500': 'The OCFS2 domains could not be read',
             '503': 'This is a standby instance: the OCFS2 status is kept on the active one',
         }},
@@ -679,16 +695,23 @@ def _datapath():
                                 'description': 'PegaProx makes the new qcow2 disks it creates there itself, with '
                                                '128 KiB clusters and subclusters (default false); a disk that cannot '
                                                'be made that way is allocated by Proxmox VE as before'},
+                'overcommit_warn': {'type': ['integer', 'null'], 'minimum': ocfs2_state.OVERCOMMIT_WARN_MIN,
+                                    'maximum': ocfs2_state.OVERCOMMIT_WARN_MAX,
+                                    'description': 'from this share of the datastore size (in %) the virtual sizes '
+                                                   'of its volumes make the status warn (overcommit_high); null, the '
+                                                   'default, never warns; taken while OCFS2 changes are off too'},
             }),
             'responses': {
                 '200': 'Saved: {success, datastore {storeid, fill_limit, preallocation, guest_trim, space_reclaim, '
-                       'subclusters}, affects ("new disks only" after a preallocation or subclusters change)}',
+                       'subclusters, overcommit_warn}, affects ("new disks only" after a preallocation or '
+                       'subclusters change)}',
                 '202': 'The daily trim changes through a job that writes the reclaim file on every node: '
                        '{success, datastore, job_id, job}',
-                '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim and '
-                       'subclusters of the values listed, at least one of them',
+                '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim, '
+                       'subclusters and overcommit_warn of the values listed, at least one of them',
                 '403': 'Insufficient permissions (cluster.admin and storage.config), the caller does not reach the '
-                       'whole cluster, or code switched_off for anything but fill_limit while OCFS2 changes are off',
+                       'whole cluster, or code switched_off for anything but fill_limit and overcommit_warn while '
+                       'OCFS2 changes are off',
                 '404': 'Cluster not found, or no OCFS2 datastore PegaProx manages under this id',
                 '409': 'Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad; the '
                        'datastore is held offline or under fsck (datastore_offline, fsck_running, '

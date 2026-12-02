@@ -319,7 +319,8 @@ def _contents(seen, nodes, on_mounts, end):
     """{vmid} with a volume on the storages of on_mounts, or (None, why). The storages are
     shared: one list each, through the first domain node that answers, the nodes a storage
     is offered on first. A disabled storage lists nothing in Proxmox VE at all; storage_items
-    tells that its disks wait until it is enabled again."""
+    tells that its disks wait until it is enabled again. The lists stay with the cycle: the
+    provisioned space of the same look (core/ocfs2_provision.py) adds them up from there."""
     vmids = set()
     for sid in sorted(on_mounts):
         entry = on_mounts[sid].get('entry') or {}
@@ -331,7 +332,7 @@ def _contents(seen, nodes, on_mounts, end):
         for n in order[:3]:
             if _mono() >= end:
                 return None, 'no time left for the storage contents'
-            got = pve_list(seen.mgr, f"/nodes/{quote(n, safe='')}/storage/{quote(str(sid), safe='')}/content")
+            got = seen.list(f"/nodes/{quote(n, safe='')}/storage/{quote(str(sid), safe='')}/content")
             if got is not None:
                 break
         if got is None:
@@ -475,7 +476,8 @@ def _managed_target(d, running=None):
                             'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
                             'preallocation': s.get('preallocation', 'off'), 'guest_trim': s.get('guest_trim', False),
                             'space_reclaim': s.get('space_reclaim', 'daily'), 'fs_features': s.get('fs_features', ''),
-                            'subclusters': s.get('subclusters', False), 'created_at': s.get('created_at')}
+                            'subclusters': s.get('subclusters', False), 'overcommit_warn': s.get('overcommit_warn'),
+                            'created_at': s.get('created_at')}
                            for s in d['datastores']],
         },
     }

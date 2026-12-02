@@ -471,13 +471,13 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
         '/api/ocfs2/kernels': {'GET', 'POST'}, '/api/ocfs2/kernels/<kernel>': {'DELETE'},
         f'{p}/datastores/<storeid>/options': {'PUT'}, f'{p}/drive-fix': {'POST'}, f'{p}/guests-recover': {'POST'},
         f'{p}/fast-clone': {'GET'}, f'{p}/fast-clone/<job_id>': {'GET'},
-        f'{p}/datastores/<storeid>/locks': {'GET'},
+        f'{p}/datastores/<storeid>/locks': {'GET'}, f'{p}/datastores/<storeid>/volumes': {'GET'},
         f'{p}/datastores/<storeid>/fsck': {'POST'}, f'{p}/datastores/<storeid>/slots': {'POST'},
         f'{p}/support-bundles': {'POST'}, f'{p}/support-bundles/<bundle_id>': {'GET'},
         f'{p}/support-bundles/<bundle_id>/download': {'GET'}, f'{p}/domain/dead-time': {'POST'},
         f'{p}/guest-timeouts': {'GET', 'POST'}, f'{p}/kernel-qualify': {'POST'},
         f'{p}/domain/kernel-pin-guard': {'POST'}}
-    for rule in (f'{p}/plan', f'{p}/jobs', f'{p}/jobs/<job_id>', f'{p}/status'):
+    for rule in (f'{p}/plan', f'{p}/jobs', f'{p}/jobs/<job_id>', f'{p}/status', f'{p}/datastores/<storeid>/volumes'):
         assert rule in ha.LEADER_ONLY_READS and rule in ha.FORWARDED_READS
     # the tested kernels are kept where the database is written
     assert '/api/ocfs2/kernels' in ha.LEADER_ONLY_READS
@@ -505,6 +505,9 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
     assert auth[f'{p}/luns/<wwid> PUT'] == {'roles': [], 'perms': ['cluster.admin', 'storage.config']}
     # the live read of who holds a lock: a read like the LUN list, the active's through a forwarding standby
     assert auth[f'{p}/datastores/<storeid>/locks GET'] == {'roles': [], 'perms': ['cluster.admin']}
+    # the volumes of a datastore come from the status cache, and want what the status wants
+    assert auth[f'{p}/datastores/<storeid>/volumes GET'] == auth[f'{p}/status GET'] == {'roles': [],
+                                                                                         'perms': ['storage.view']}
     assert f'{p}/datastores/<storeid>/locks' in ha.FORWARDED_READS
     for rule in ('plan GET', 'jobs GET', 'jobs/<job_id> GET', 'datastores/<storeid>/mount POST',
                  'domain/options PUT', 'aio-fix POST', 'support-bundles POST', 'support-bundles/<bundle_id> GET',
