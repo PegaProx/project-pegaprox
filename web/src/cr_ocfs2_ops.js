@@ -20,6 +20,8 @@
 
         const CR_OCS_TARGETS = [3, 4, 5];
         const CR_OCS_TARGET_WORD = { 3: 'ocfs2RegionTarget3', 4: 'ocfs2RegionTarget4', 5: 'ocfs2RegionTarget5' };
+        // on two arrays an even count gets one region more or one fewer (ocfs2_regions.region_plan)
+        const crOcsTargetWord = (n, arrays) => (arrays === 2 && n === 4 ? 'ocfs2RegionTarget4Two' : CR_OCS_TARGET_WORD[n]);
         const CR_OCS_TARGET_DEFAULT = 4;
         const CR_OCS_RELEASE_MAX = 5;
         const CR_OCS_FIX_MAX = 100;
@@ -154,19 +156,22 @@
                 count: crOcsNum(r.count) !== null ? r.count : list.length, max: crOcsNum(r.max) || 32,
                 target: CR_OCS_TARGETS.includes(r.target) ? r.target : null,
                 tolerance: crOcsNum(r.tolerance), design: crOcsNum(r.tolerance_design), perArray: per, arrays, verdict,
-                halfOn: verdict.startsWith('half_on:') ? verdict.slice(8) : verdict === 'half_on' ? crOcsHalfOn(per, primary) : '',
+                halves: verdict.startsWith('half_on:') ? [verdict.slice(8)] : verdict === 'half_on' ? crOcsHalves(r.half_on, per, primary) : [],
                 primary, acked: r.acked === true, asPlanned: r.as_planned !== false,
                 list, candidates,
             };
         }
 
-        // the array a half_on verdict names: the view says only the verdict, so the array is the
-        // one with the most regions, the primary one first on a tie, as ocfs2_regions picks it
-        function crOcsHalfOn(per, primary) {
-            const keys = Object.keys(per).filter(a => Number.isFinite(per[a]));
-            if (!keys.length) return '';
-            const top = Math.max(...keys.map(a => per[a]));
-            return keys.filter(a => per[a] === top).sort((a, b) => ((a !== primary) - (b !== primary)) || (a < b ? -1 : a > b ? 1 : 0))[0];
+        // the arrays a half_on verdict names: the view's half_on list, both arrays of an even split
+        // over two. A view without it says only the verdict, so they come from the counts as
+        // ocfs2_regions works them out: each array at half or more, the primary one first
+        function crOcsHalves(listed, per, primary) {
+            const own = (Array.isArray(listed) ? listed : []).filter(a => crOcsStr(a));
+            if (own.length) return own.slice(0, 2);
+            const keys = Object.keys(per).filter(a => Number.isFinite(per[a]) && per[a] > 0);
+            const total = keys.reduce((n, a) => n + per[a], 0);
+            if (keys.length < 2) return [];
+            return keys.filter(a => 2 * per[a] >= total).sort((a, b) => ((a !== primary) - (b !== primary)) || crCompare(a, b));
         }
 
         function crOcsRepair(d) {
@@ -174,9 +179,9 @@
             return { repair: items.some(i => CR_OCS_REPAIR.includes(i.code)), differs: items.some(i => i.code === 'heartbeat_region_set_differs') };
         }
 
-        // the array whose outage an acknowledgement accepts: the one the look found at half or more,
-        // else the primary one picked
-        const crOcsAckArray = (r, primary) => (r && r.halfOn) || primary || (r && r.primary) || '';
+        // the arrays whose outage an acknowledgement accepts: the ones the look found at half or
+        // more (both of an even split), else the primary one picked
+        const crOcsAckArrays = (r, primary) => (r && r.halves.length ? r.halves : [primary || (r && r.primary) || ''].filter(Boolean));
 
         function crOcsRole(t, x) {
             if (x.role === 'datastore') return crFill(t('ocfs2RegionRoleDatastore'), { storeid: crOcsStr(x.storeid) || '?' });
@@ -577,13 +582,14 @@
             );
         }
 
-        // the acknowledgement that an outage of one array fences every node, and the way around it
-        function CrOcsAck({ array, checked, onChange, twoArrays }) {
+        // the acknowledgement that an outage of one array, or of either array of an even split,
+        // fences every node, and the way around it
+        function CrOcsAck({ arrays, checked, onChange, twoArrays }) {
             const { t } = useTranslation();
             return (
                 <div className="cr-oc-stack" data-cr-oc-ack="">
                     <CrOcsCheck id="placement_ack" checked={checked} onChange={onChange}
-                        word={crFill(t('ocfs2PlacementAck'), { array: array || t('ocfs2StateUnknown') })} />
+                        word={crOcAckWord(t, arrays, t('ocfs2StateUnknown'))} />
                     {twoArrays && <p className="cr-muted">{t('ocfs2PlacementTieBreaker')}</p>}
                 </div>
             );
@@ -692,7 +698,7 @@
                             </CrNcField>
                         </div>
                     )}
-                    {lun && arrays.size >= 2 && <CrOcsAck array={crOcsAckArray(r, '')} checked={ack} onChange={setAck} twoArrays={false} />}
+                    {lun && arrays.size >= 2 && <CrOcsAck arrays={crOcsAckArrays(r, '')} checked={ack} onChange={setAck} twoArrays={false} />}
                 </CrOcsPlanned>
             );
         }
@@ -726,7 +732,7 @@
                             ))}
                         </div>
                     )}
-                    {r && r.arrays.length >= 2 && <CrOcsAck array={crOcsAckArray(r, '')} checked={ack} onChange={setAck} twoArrays={r.arrays.length === 2} />}
+                    {r && r.arrays.length >= 2 && <CrOcsAck arrays={crOcsAckArrays(r, '')} checked={ack} onChange={setAck} twoArrays={r.arrays.length === 2} />}
                 </CrOcsPlanned>
             );
         }
@@ -746,6 +752,8 @@
             const [absentOk, setAbsentOk] = useState(false);
             const [offline, setOffline] = useState(false);
             const arrays = r ? r.arrays : [];
+            // half on each of two arrays: naming one of them does not cover the outage of the other
+            const even = !!r && r.halves.length === 2;
             const ready = CR_OCS_TARGETS.includes(target) && (primary === '' || arrays.includes(primary));
             return (
                 <CrOcsPlanned clusterId={clusterId} op="regions-apply"
@@ -762,11 +770,12 @@
                             <CrNcField id="oc-region-target" label={t('ocfs2RegionTarget')}>
                                 <select id="cr-nc-oc-region-target" className="cr-input" value={target} onChange={e => setTarget(parseInt(e.target.value, 10))}
                                     data-cr-oc-field="region_target">
-                                    {CR_OCS_TARGETS.map(n => <option key={n} value={n}>{t(CR_OCS_TARGET_WORD[n])}</option>)}
+                                    {CR_OCS_TARGETS.map(n => <option key={n} value={n}>{t(crOcsTargetWord(n, arrays.length))}</option>)}
                                 </select>
                             </CrNcField>
                             {arrays.length >= 2 && (
-                                <CrNcField id="oc-primary-array" label={t('ocfs2PrimaryArray')}>
+                                <CrNcField id="oc-primary-array" label={t(even ? 'ocfs2PrimaryArrayLarger' : 'ocfs2PrimaryArray')}
+                                    hint={even ? t('ocfs2PrimaryArrayEvenHint') : ''}>
                                     <select id="cr-nc-oc-primary-array" className="cr-input" value={primary} onChange={e => setPrimary(e.target.value)}
                                         data-cr-oc-field="primary_array">
                                         <option value="">{t('ocfs2PrimaryArrayNone')}</option>
@@ -777,7 +786,7 @@
                         </div>
                     )}
                     {!adopt && arrays.length >= 2 && (
-                        <CrOcsAck array={crOcsAckArray(r, primary)} checked={ack} onChange={setAck} twoArrays={arrays.length === 2} />
+                        <CrOcsAck arrays={crOcsAckArrays(r, primary)} checked={ack} onChange={setAck} twoArrays={arrays.length === 2} />
                     )}
                     {repair && absent.length > 0 && (
                         <CrOcsCheck id="absent_ok" checked={absentOk} onChange={setAbsentOk} word={t('ocfs2RegionsAbsentOk')}
@@ -813,6 +822,9 @@
             }
             const heartbeats = r.list.filter(x => x.role === 'heartbeat');
             const nodes = Object.keys(d.nodes || {}).sort(crCompare);
+            // the regions per array; the verdict under them names both arrays of an even split
+            const placement = Object.keys(r.perArray).filter(a => Number.isFinite(r.perArray[a])).sort(crCompare)
+                .map(a => `${a} ${r.perArray[a]}`).join(', ');
             const arrayCell = (x) => (
                 <span className="cr-oc-row">
                     {crOcsStr(x.array) ? <span>{x.array}</span> : <CrNcMissing text={t('ocfs2StateUnknown')} />}
@@ -855,7 +867,11 @@
                         {crFill(t('ocfs2RegionsSummary'), { count: r.count, max: r.max, arrays: r.arrays.length || '?',
                                                             tolerance: r.tolerance !== null ? r.tolerance : '?' })}
                     </p>
-                    <p className="cr-muted">{t('ocfs2RegionsIntro')}</p>
+                    {placement && (
+                        <CrNcKv id={`oc-regions-placement-${d.domain}`} rows={[{ k: 'placement', label: t('ocfs2Placement'), value: placement, wide: true,
+                                                                                  note: crOcVerdict(t, r.verdict, r.halves) }]} />
+                    )}
+                    <p className="cr-muted">{t(r.arrays.length === 2 ? 'ocfs2RegionsIntroTwo' : 'ocfs2RegionsIntro')}</p>
                     {r.count === 1 && <CrNcState id={`oc-regions-single-${d.domain}`} kind="warning">{t('ocfs2RegionsSingle')}</CrNcState>}
                     {gate && gate.regions === false && <CrNcState id={`oc-regions-off-${d.domain}`} kind="info">{t('ocfs2SwitchRegionsOff')}</CrNcState>}
                     {r.list.length > 0 && (

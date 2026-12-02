@@ -4,8 +4,9 @@ The domain options save only the flag the admin changed and show every other fla
 latest status read has it, also right after a save. A LUN pick only counts while the last LUN
 read offers it; the wizard starts with two small free LUNs ticked for the heartbeat beside the
 datastore LUN, never the datastore LUN itself, and a domain on one region waits for the admin's
-word and a check that carries it. An answer for the nodes picked before never lands under the
-nodes picked now. A response body that stalls
+word and a check that carries it; the acknowledgement of the placement names both arrays where
+the last check left half of the regions on each of two. An answer for the nodes picked before
+never lands under the nodes picked now. A response body that stalls
 until the request timer aborts it is a timeout. A node whose mounts the look did not read is
 not shown as "not mounted". The panel needs storage.view, the route of the status, even for an
 account with cluster.admin, and with cluster.admin it reads the job list on its timer, so an
@@ -241,10 +242,10 @@ async function scenario() {
     assert got == {'state': 'ok', 'key': 'node1,node2,node4', 'rows': [OTHER], 'fresh': True}
 
 
-def _wizard(mod, scenario, luns):
+def _wizard(mod, scenario, luns, more=()):
     logic = _logic(mod, 'CrOcWizard', '\n            return (',
                    ['step', 'next', 'lun', 'hb', 'few', 'checkKey', 'set', 'setLunArray', 'setStep', 'setPick', 'setName', 'setSingle',
-                    'setAck', 'toggleHb', 'labelHb', 'pickLun', 'runPre', 'runCheck', 'go'])
+                    'setAck', 'toggleHb', 'labelHb', 'pickLun', 'runPre', 'runCheck', 'go', *more])
     plan = {'op': 'domain-create', 'ok': True, 'digest': DIGEST, 'refusals': [], 'warnings': [], 'infos': [], 'steps': [],
             'facts': {}, 'confirm': {'password': True, 'type_text': []}}
     return _run(HOOKS + _head(mod) + _fn(mod, 'useCrOcLuns') + _store_ok(mod) + "const CR_OC_WIZARD = [];\n" + logic + """
@@ -350,6 +351,45 @@ def test_one_region_needs_the_admins_word_and_a_new_check(mod):
     assert got['without'] == [True, False]
     assert not got['stale'] and got['key']['single_region_ack'] == 1 and got['acked'] == 'kernel'
     assert got['two'] == [True, 'kernel', 1]
+
+
+def test_the_acknowledgement_of_the_wizard_names_both_arrays_of_an_even_split(mod):
+    arrays = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+              'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
+
+    def regions(halves, **kw):
+        return dict({'verdict_after': 'half_on', 'half_on_array': halves[0] if halves else '', 'half_on_arrays': halves,
+                     'primary_array': '', 'arrays': arrays, 'ack_needed': True}, **kw)
+    checks = [regions(['array-a', 'array-b']), regions(['array-a']),
+              # a server without the list names the one array; nothing at half names the primary one
+              {k: v for k, v in regions(['array-b']).items() if k != 'half_on_arrays'},
+              regions([], verdict_after='spread', primary_array='array-b', ack_needed=False)]
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    w.setLunArray('array-a');
+    again();
+    w.go('options');
+    again();
+    w.set('storeid', 'san-ds1');
+    again();
+    w.go('domain');
+    again();
+    w.hb.forEach((h, n) => w.labelHb(h.wwid, n ? 'array-b' : 'array-a'));
+    w.setName('SAN one');
+    again();
+    const seen = [[w.ackNames, w.even, w.arrayKeys]];
+    for (const regions of %s) {
+        w.runCheck();
+        await answer('/plan', 200, Object.assign({}, PLAN, { facts: { regions } }));
+        again();
+        seen.push([w.ackNames, w.even, w.arrayKeys]);
+    }
+    return seen;
+""" % json.dumps(checks), [_lun(HB[0]), _lun(HB[1]), _big(DATA)], more=('ackNames', 'even', 'arrayKeys'))
+    both = ['array-a', 'array-b']
+    assert got == [[[], False, []], [['SAN A', 'SAN B'], True, both], [['SAN A'], False, both], [['SAN B'], False, both],
+                   [['SAN B'], False, both]]
 
 
 def test_a_heartbeat_lun_picked_for_the_datastore_leaves_the_heartbeat_set(mod):

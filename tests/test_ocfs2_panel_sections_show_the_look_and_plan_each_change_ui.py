@@ -8,10 +8,14 @@ Nothing reads on a timer but a support bundle while it is collected, and that st
 bundle ended or the dialog closed. The lock waits are read live on Explain only; the LUNs, the
 cluster nodes, the guests and the kernel list when their dialog or section opens. Every change of
 the nodes goes through CrOcFlow with a form that carries exactly the fields of its route; the
-array of a LUN and the tested kernels are written directly, the kernels with the password.
+array of a LUN and the tested kernels are written directly, the kernels with the password. The
+regions say how many sit on each array; where each of two arrays carries half, the section, the
+acknowledgement and the plan name both, and on two arrays the default target says it turns into 5
+or 3.
 
 Source checks read web/src and the bundle; the pure part of the module runs in node on top of the
-pure part of cr_ocfs2.js. LW Dec 2026
+pure part of cr_ocfs2.js. The runtime tests drive the built bundle in headless Chromium and skip
+where Playwright is not installed. LW Dec 2026
 """
 import json
 import os
@@ -237,16 +241,16 @@ def test_a_part_of_the_look_is_found_where_the_status_puts_it(mod, core):
 def test_the_regions_read_in_o2cb_order_with_every_array_named(mod, core):
     got = _js(mod, core, '''[crOcsRegions({ views: { ocfs2_regions: %s } }), crOcsRegions({}),
         crOcsRepair({ items: [{ code: 'heartbeat_region_set_differs' }] }), crOcsRepair({ items: [{ code: 'heartbeat_lun_missing' }] }),
-        crOcsRepair({ items: [{ code: 'placement_one_array' }] }), crOcsAckArray(null, 'array-b')]''' % json.dumps(REGIONS))
+        crOcsRepair({ items: [{ code: 'placement_one_array' }] }), crOcsAckArrays(null, 'array-b')]''' % json.dumps(REGIONS))
     r = got[0]
     # the entry without a WWID is left out; the rest goes by position
     assert [x['position'] for x in r['list']] == [1, 2, 7]
     assert r['arrays'] == ['array-a', 'array-b', 'array-c']
-    # the view says half_on alone: the array is the one with the most regions
-    assert (r['halfOn'], r['asPlanned'], r['target'], r['tolerance'], r['count']) == ('array-a', False, 4, 1, 4)
+    # the view says half_on alone: the array is the one at half or more
+    assert (r['halves'], r['asPlanned'], r['target'], r['tolerance'], r['count']) == (['array-a'], False, 4, 1, 4)
     assert got[1] is None
     assert got[2] == {'repair': True, 'differs': True} and got[3] == {'repair': True, 'differs': False}
-    assert got[4] == {'repair': False, 'differs': False} and got[5] == 'array-b'
+    assert got[4] == {'repair': False, 'differs': False} and got[5] == ['array-b']
 
 
 DOMAIN = {'domain': 'ppexample012', 'managed': True,
@@ -566,6 +570,11 @@ def test_the_words_say_what_the_specs_promise(mod):
     assert '-fn' in value('ocfs2FsckModeCheck') and '-fy' in value('ocfs2FsckModeRepair')
     assert 'one hour' in value('ocfs2BundleIntro') and 'removed' in value('ocfs2BundleIntro')
     assert 'werror=stop' in value('ocfs2ErrorPolicyFixIntro')
+    # an even split over two arrays: the outage of either one fences, and two arrays get an odd count
+    assert 'either {a} or {b}' in value('ocfs2PlacementAckBoth') and 'either one' in value('ocfs2VerdictHalfOnBoth')
+    assert 'default' in value('ocfs2RegionTarget4Two') and ' 5 ' in value('ocfs2RegionTarget4Two') and ' 3,' in value('ocfs2RegionTarget4Two')
+    assert 'odd' in value('ocfs2RegionsIntroTwo') and 'the outage of either array fences every node' in value('ocfs2RegionsIntroTwo')
+    assert 'does not acknowledge the outage of the other one' in value('ocfs2PrimaryArrayEvenHint')
 
 
 def test_the_o2cb_numbers_come_from_the_members_view(mod, core):
@@ -575,3 +584,177 @@ def test_the_o2cb_numbers_come_from_the_members_view(mod, core):
     got = _js(mod, core, '''[%s, %s].map(d => crOcsMembers(d).map(m => [m.node, m.number]))'''
               % (json.dumps(DOMAIN), json.dumps(viewed)))
     assert got[0] == got[1] == [['node3', 1], ['node1', 2], ['node2', 3], ['node4', None]]
+
+
+# --- the placement over two arrays ---------------------------------------------------------------
+
+def test_an_even_split_over_two_arrays_names_both_and_a_larger_share_one(mod, core):
+    views = [
+        # the status names both arrays of an even split, or the one at half or more
+        dict(REGIONS, per_array={'array-a': 2, 'array-b': 2}, half_on=['array-a', 'array-b']),
+        dict(REGIONS, per_array={'array-a': 3, 'array-b': 2}, half_on=['array-a']),
+        # the list counts, also where the counts are not there
+        dict(REGIONS, per_array={}, half_on=['array-a', 'array-b']),
+        # a status without the list: they come from the counts, the primary one first
+        dict(REGIONS, per_array={'array-a': 2, 'array-b': 2}),
+        dict(REGIONS, per_array={'array-a': 2, 'array-b': 2}, primary_array='array-b'),
+        dict(REGIONS, per_array={'array-a': 1, 'array-b': 2, 'array-c': 1}),
+        dict(REGIONS, verdict='spread', per_array={'array-a': 1, 'array-b': 1, 'array-c': 1}, half_on=[]),
+    ]
+    got = _js(mod, core, '''%s.map(v => crOcsRegions({ views: { ocfs2_regions: v } }))
+        .map(r => [r.halves, crOcsAckArrays(r, ''), crOcsAckArrays(r, 'array-c')])''' % json.dumps(views))
+    assert got == [
+        [['array-a', 'array-b'], ['array-a', 'array-b'], ['array-a', 'array-b']],
+        [['array-a'], ['array-a'], ['array-a']],
+        [['array-a', 'array-b'], ['array-a', 'array-b'], ['array-a', 'array-b']],
+        [['array-a', 'array-b'], ['array-a', 'array-b'], ['array-a', 'array-b']],
+        [['array-b', 'array-a'], ['array-b', 'array-a'], ['array-b', 'array-a']],
+        [['array-b'], ['array-b'], ['array-b']],
+        # nothing at half: the acknowledgement names the primary array picked in the dialog
+        [[], [], ['array-c']],
+    ]
+    # on two arrays the default target of 4 says it becomes 5 or 3; an odd target stays as it is
+    got = _js(mod, core, '[[3, 4, 5].map(n => crOcsTargetWord(n, 2)), [3, 4, 5].map(n => crOcsTargetWord(n, 3)), crOcsTargetWord(4, 1)]')
+    assert got == [['ocfs2RegionTarget3', 'ocfs2RegionTarget4Two', 'ocfs2RegionTarget5'],
+                   ['ocfs2RegionTarget3', 'ocfs2RegionTarget4', 'ocfs2RegionTarget5'], 'ocfs2RegionTarget4']
+    # every dialog with the acknowledgement hands it the arrays of the look, both of an even split
+    assert mod.count('<CrOcsAck ') == 3
+    assert mod.count("<CrOcsAck arrays={crOcsAckArrays(r, '')} ") == 2 and mod.count('<CrOcsAck arrays={crOcsAckArrays(r, primary)} ') == 1
+
+
+def test_a_plan_names_both_arrays_of_an_even_split_in_its_verdict_and_its_acknowledgement(mod, core):
+    got = _js(mod, core, '''(() => {
+        const t = (k) => ({ ocfs2VerdictHalfOn: 'one {array}', ocfs2VerdictHalfOnBoth: 'either {a} or {b}',
+                            ocfs2PlacementAck: 'ack {array}', ocfs2PlacementAckBoth: 'ack {a} and {b}' }[k] || k);
+        const plans = [{ half_on_array: 'array-a', half_on_arrays: ['array-a', 'array-b'], primary_array: '' },
+                       { half_on_array: 'array-a', half_on_arrays: ['array-a'], primary_array: 'array-b' },
+                       { half_on_array: 'array-a' }, { half_on_array: '', half_on_arrays: [], primary_array: 'array-b' },
+                       { half_on_arrays: ['', 7] }, null];
+        return [plans.map(crOcHalves),
+                [crOcVerdict(t, 'half_on', ['A', 'B']), crOcVerdict(t, 'half_on', ['A']), crOcVerdict(t, 'half_on', []),
+                 crOcVerdict(t, 'spread', ['A', 'B']), crOcVerdict(t, 'one_array', ['A']), crOcVerdict(t, '', [])],
+                [crOcAckWord(t, ['A', 'B']), crOcAckWord(t, ['A']), crOcAckWord(t, [], 'unknown'), crOcAckWord(t, [])],
+                crOcCodeKey('regions_odd_for_two_arrays')]; })()''')
+    # both arrays of an even split, else the one at half or more, else the primary one picked
+    assert got[0] == [['array-a', 'array-b'], ['array-a'], ['array-a'], ['array-b'], [], []]
+    assert got[1] == ['either A or B', 'one A', 'one ?', 'ocfs2VerdictSpread', 'ocfs2VerdictOneArray', None]
+    assert got[2] == ['ack A and B', 'ack A', 'ack unknown', 'ack ?']
+    # one region more or one fewer gets a headline in the UI's language
+    assert got[3] == 'ocfs2CodeRegionsOddForTwo'
+
+
+# --- runtime -------------------------------------------------------------------------------------
+
+from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: E402,F401
+    DIGEST, JOB_ID, OC, _domain, _job, _open_storage, _plan, _reads, _status, browser, open_app)
+
+LABELS = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+          'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
+
+
+def _look(per, half_on):
+    """The regions of the look, one heartbeat LUN per region, as many per array as per says."""
+    arrays = [a for a in sorted(per) for _ in range(per[a])]
+    return {'count': len(arrays), 'target': 4, 'max': 32, 'tolerance': 1, 'tolerance_design': 1, 'per_array': per,
+            'verdict': 'half_on', 'half_on': half_on, 'primary_array': '', 'acked': False, 'as_planned': False,
+            'list': [{'position': n + 1, 'wwid': wwid(n + 1), 'uuid': f'{n + 1:032x}', 'role': 'heartbeat', 'array': a,
+                      'array_source': 'admin', 'nodes': {}} for n, a in enumerate(arrays)],
+            'candidates': [], 'suggested': {'add': [], 'remove': []}}
+
+
+def _moves(per, halves, **kw):
+    """facts.regions of a plan that leaves per regions on each array."""
+    arrays = [a for a in sorted(per) for _ in range(per[a])]
+    after = [{'wwid': wwid(n + 1), 'uuid': f'{n + 1:032x}', 'role': 'heartbeat', 'array': a, 'position': n + 1}
+             for n, a in enumerate(arrays)]
+    r = {'before': after[:4], 'after': after, 'add': [x['wwid'] for x in after[4:]], 'remove': [], 'count_before': 4,
+         'count_after': len(after), 'tolerance_before': 1, 'tolerance_after': (len(after) + 1) // 2 - 1,
+         'per_array_after': per, 'verdict_after': 'half_on', 'half_on_array': halves[0], 'half_on_arrays': halves,
+         'primary_array': '', 'arrays': LABELS, 'ack_needed': True, 'acked': False, 'pinned': False, 'spares_needed': 0,
+         'outcome': 'changed'}
+    r.update(kw)
+    return r
+
+
+def _regions_of(page):
+    sec = page.locator('[data-cr-oc-regions="ppexample012"]')
+    sec.wait_for(timeout=8000)
+    return sec
+
+
+def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgement_and_the_plan(open_app):
+    even = _plan('regions-apply', ok=False, facts={'regions': _moves({'array-a': 2, 'array-b': 2}, ['array-a', 'array-b'])},
+                 refusals=[{'code': 'placement_needs_ack', 'severity': 'refusal', 'node': None,
+                            'message': 'SAN A and SAN B would each carry 2 of 4 regions.'}])
+    odd = _plan('regions-apply', facts={'regions': _moves({'array-a': 3, 'array-b': 2}, ['array-a'], acked=True)},
+                infos=[{'code': 'regions_odd_for_two_arrays', 'severity': 'info', 'node': None,
+                        'message': '5 regions rather than 4: with 4, SAN A and SAN B would each carry half of them.'}])
+    done = dict(_job('done', 2), kind='regions-apply')
+    app = open_app(extra=_reads(_status([_domain(views={'ocfs2_regions': _look({'array-a': 2, 'array-b': 2}, ['array-a', 'array-b'])})]), {
+        ('GET', f'{OC}/plan'): (200, even),
+        ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    assert sec.get_attribute('data-cr-oc-regions-state') == 'half_on'
+    # the section says the share of each array and that the outage of either one fences
+    placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
+    assert 'array-a 2, array-b 2' in placement
+    assert 'half on array-a and half on array-b: the outage of either one fences every node' in placement
+    assert 'On two arrays it keeps the count odd' in sec.inner_text()
+    # releasing a heartbeat LUN asks for the same word
+    sec.locator('[data-cr-oc-hb-release]').click()
+    rel = page.locator('[data-cr-upd-dialog="oc-heartbeat-release"]')
+    assert rel.locator('[data-cr-oc-check="placement_ack"]').inner_text().strip() == \
+        'I understand: an outage of either array-a or array-b fences every node of the domain'
+    rel.locator('[data-cr-oc-dialog-close="heartbeat-release"]').click()
+    rel.wait_for(state='detached', timeout=5000)
+    sec.locator('[data-cr-oc-regions-apply]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
+    dlg.wait_for(timeout=8000)
+    # the default target turns into 5 or 3 on two arrays; the primary array is the one with the larger share
+    assert dlg.locator('[data-cr-oc-field="region_target"] option[value="4"]').inner_text().startswith('4 (the default): on two arrays 5')
+    field = dlg.locator('[data-cr-nc-field="oc-primary-array"]')
+    assert field.locator('.cr-nc-label').inner_text() == 'Array that gets the larger share of the regions'
+    assert 'naming it does not acknowledge the outage of the other one' in field.locator('[data-cr-nc-hint]').inner_text()
+    ack = dlg.locator('[data-cr-oc-check="placement_ack"]')
+    assert ack.inner_text().strip() == 'I understand: an outage of either array-a or array-b fences every node of the domain'
+    dlg.locator('[data-cr-oc-next="regions-apply"]').click()
+    # the plan names both arrays by their labels, and wants the acknowledgement
+    moves = dlg.locator('[data-cr-nc-kv="oc-region-moves"]')
+    moves.wait_for(timeout=8000)
+    assert 'half on SAN A and half on SAN B: the outage of either one fences every node' in moves.inner_text()
+    assert dlg.locator('[data-cr-oc-start="regions-apply"]').is_disabled()
+    assert 'placement_ack=1' not in [u for u in app.server.urls if '/plan' in u][-1]
+    # ticked, the plan is asked again with it: one region more, one array at half or more
+    app.server.extra[('GET', f'{OC}/plan')] = (200, odd)
+    dlg.locator('[data-cr-oc-back="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-check="placement_ack"] input').check()
+    dlg.locator('[data-cr-oc-next="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-password-input]').wait_for(timeout=8000)
+    assert 'placement_ack=1' in [u for u in app.server.urls if '/plan' in u][-1]
+    assert 'half or more on SAN A: its outage fences every node' in dlg.locator('[data-cr-nc-kv="oc-region-moves"]').inner_text()
+    head = dlg.locator('[data-cr-oc-item="regions_odd_for_two_arrays"] [data-cr-oc-item-head]')
+    assert head.inner_text() == 'An odd region count for two arrays'
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    dlg.locator('[data-cr-oc-start="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    body = app.server.bodies[f'{OC}/regions'][-1]
+    assert body['placement_ack'] is True and body['digest'] == DIGEST and body['password'] == 'secret'
+    assert not app.errors, app.errors
+
+
+def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
+    app = open_app(extra=_reads(_status([_domain(views={'ocfs2_regions': _look({'array-a': 3, 'array-b': 2}, ['array-a'])})])))
+    page = _open_storage(app)
+    sec = _regions_of(page)
+    placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
+    assert 'array-a 3, array-b 2' in placement and 'half or more on array-a: its outage fences every node' in placement
+    sec.locator('[data-cr-oc-regions-apply]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
+    dlg.wait_for(timeout=8000)
+    assert dlg.locator('[data-cr-nc-field="oc-primary-array"] .cr-nc-label').inner_text() == 'Array whose outage the domain does not survive'
+    assert dlg.locator('[data-cr-nc-field="oc-primary-array"] [data-cr-nc-hint]').count() == 0
+    ack = dlg.locator('[data-cr-oc-check="placement_ack"]')
+    assert ack.inner_text().strip() == 'I understand: an outage of array-a fences every node of the domain'
+    assert not app.errors, app.errors

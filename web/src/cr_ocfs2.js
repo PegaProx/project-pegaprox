@@ -86,6 +86,8 @@
             guest_permission: 'ocfs2CodeGuestPermission',
             regions_pending_taken: 'ocfs2CodeRegionsPendingTaken',
             region_files_rewritten: 'ocfs2CodeRegionFilesRewritten',
+            // one region more or one fewer, so that only one of two arrays carries half
+            regions_odd_for_two_arrays: 'ocfs2CodeRegionsOddForTwo',
             dead_time_fast_refused: 'ocfs2CodeDeadFastRefused',
             dead_time_fast_possible: 'ocfs2CodeDeadFastPossible',
             dead_time_fast_unbacked: 'ocfs2CodeDeadFastUnbacked',
@@ -526,6 +528,37 @@
             const c = crOcConfirm(op, f, plan);
             if (!c.same || !c.asked.every((x, i) => String((typed || [])[i] || '').trim() === x)) return false;
             return !c.password || (typeof password === 'string' && password !== '');
+        }
+
+        // the arrays a plan's regions name at half or more: both of an even split over two arrays
+        // (half_on_arrays), else the one (half_on_array), else the primary one picked
+        function crOcHalves(r) {
+            const o = r && typeof r === 'object' ? r : {};
+            const both = (Array.isArray(o.half_on_arrays) ? o.half_on_arrays : []).filter(a => typeof a === 'string' && a !== '');
+            if (both.length) return both.slice(0, 2);
+            const one = [o.half_on_array, o.primary_array].find(a => typeof a === 'string' && a !== '');
+            return one ? [one] : [];
+        }
+
+        // the word of a placement verdict: spread, one array, half or more on one array or half on
+        // each of two, a single region. arrays: what crOcHalves gives, by the names the UI shows
+        function crOcVerdict(t, verdict, arrays) {
+            const v = String(verdict || '');
+            const names = (Array.isArray(arrays) ? arrays : []).filter(Boolean);
+            if (v === 'spread') return t('ocfs2VerdictSpread');
+            if (v === 'one_array') return t('ocfs2VerdictOneArray');
+            if (v === 'single') return t('ocfs2VerdictSingle');
+            if (v.startsWith('half_on') && names.length === 2) return crFill(t('ocfs2VerdictHalfOnBoth'), { a: names[0], b: names[1] });
+            if (v.startsWith('half_on')) return crFill(t('ocfs2VerdictHalfOn'), { array: names[0] || v.slice(8) || '?' });
+            return null;
+        }
+
+        // what the placement acknowledgement accepts: the outage of one array, or of either array of
+        // an even split. The box sends a plain yes, the server keeps it for the arrays of its plan
+        function crOcAckWord(t, arrays, none) {
+            const names = (Array.isArray(arrays) ? arrays : []).filter(Boolean);
+            if (names.length === 2) return crFill(t('ocfs2PlacementAckBoth'), { a: names[0], b: names[1] });
+            return crFill(t('ocfs2PlacementAck'), { array: names[0] || none || '?' });
         }
 
         // --- what the status says -----------------------------------------------------------------
@@ -1000,16 +1033,6 @@
             return <CrNcKv id={`oc-facts-${op}`} rows={rows} />;
         }
 
-        // the word of a placement verdict: spread, one array, half or more on one, a single region
-        function crOcVerdict(t, verdict, array) {
-            const v = String(verdict || '');
-            if (v === 'spread') return t('ocfs2VerdictSpread');
-            if (v === 'one_array') return t('ocfs2VerdictOneArray');
-            if (v === 'single') return t('ocfs2VerdictSingle');
-            if (v.startsWith('half_on')) return crFill(t('ocfs2VerdictHalfOn'), { array: array || v.slice(8) || '?' });
-            return null;
-        }
-
         // the heartbeat regions of a plan: how many before and after and how many may stall, the
         // arrays, and each region with what it is and whether the plan adds or removes it
         function CrOcRegionMoves({ regions }) {
@@ -1029,7 +1052,7 @@
                 { k: 'before', label: t('ocfs2RegionsBefore'), value: before.length > 0 || r.count_before > 0 ? count(r.count_before, r.tolerance_before) : null },
                 { k: 'after', label: t('ocfs2RegionsAfter'), value: count(r.count_after, r.tolerance_after) },
                 { k: 'arrays', label: t('ocfs2Placement'), value: per || null, wide: true,
-                  note: crOcVerdict(t, r.verdict_after, arrayName(r.half_on_array || r.primary_array)) },
+                  note: crOcVerdict(t, r.verdict_after, crOcHalves(r).map(arrayName)) },
             ].filter(x => x.value != null && x.value !== '');
             // nothing is marked added on a new domain: every region is new there
             const list = [...after.map(x => ({ x, change: before.length && !before.some(b => id(b) === id(x)) ? 'add' : '' })),
@@ -1103,18 +1126,18 @@
         }
 
         // the acknowledgement a placement asks for when half or more of the regions would sit on
-        // one array; ticking it changes the plan, so the dialog around it plans again
+        // one array, or half on each of two; ticking it changes the plan, so the dialog around it
+        // plans again
         function CrOcAck({ plan, on, busy, onChange }) {
             const { t } = useTranslation();
             const r = plan && plan.facts && plan.facts.regions && typeof plan.facts.regions === 'object' ? plan.facts.regions : null;
             if (!on && !(r && r.ack_needed === true)) return null;
             const arrays = r && r.arrays && typeof r.arrays === 'object' ? r.arrays : {};
-            const key = r ? String(r.half_on_array || r.primary_array || '') : '';
-            const array = (arrays[key] && typeof arrays[key].label === 'string' && arrays[key].label) || key || '?';
+            const name = (k) => (arrays[k] && typeof arrays[k].label === 'string' && arrays[k].label) || k;
             return (
                 <label className="cr-nn-ack cr-oc-ack" data-cr-oc-ack="">
                     <input type="checkbox" checked={!!on} disabled={busy} onChange={e => onChange(e.target.checked)} />
-                    <span>{crFill(t('ocfs2PlacementAck'), { array })}</span>
+                    <span>{crOcAckWord(t, crOcHalves(r).map(name))}</span>
                 </label>
             );
         }
@@ -1709,6 +1732,10 @@
             const arrayName = (k) => (arrays[k] && typeof arrays[k].label === 'string' && arrays[k].label) || k;
             const askPrimary = primary !== '' || (!!regions && (String(regions.verdict_after || '').startsWith('half_on') || arrayKeys.length === 2));
             const askAck = ack || (!!regions && regions.ack_needed === true);
+            // the arrays the acknowledgement names: both where the check left an even split over two
+            const halves = crOcHalves(regions);
+            const ackNames = (halves.length ? halves : primary ? [primary] : []).map(arrayName);
+            const even = halves.length === 2;
             // suggested_hb is how many more heartbeat LUNs the plan wants: the smallest free ones
             // join those ticked already
             const more = seen && Number.isInteger(seen.suggested_hb) && seen.suggested_hb > 0 ? seen.suggested_hb : 0;
@@ -1905,14 +1932,16 @@
                                     </div>
                                 )}
                                 <div className="cr-nc-form">
-                                    <CrNcField id="oc-target" label={t('ocfs2RegionTarget')} hint={t('ocfs2RegionTargetHint')}>
+                                    <CrNcField id="oc-target" label={t('ocfs2RegionTarget')}
+                                        hint={t(arrayKeys.length === 2 ? 'ocfs2RegionTargetHintTwo' : 'ocfs2RegionTargetHint')}>
                                         <select id="cr-nc-oc-target" className="cr-select" value={target} onChange={e => setTarget(parseInt(e.target.value, 10))}
                                             data-cr-oc-field="region_target">
                                             {dflt.region_targets.map(n => <option key={n} value={n}>{crFill(t('ocfs2RegionTargetN'), { n, k: crOcTolerance(n) })}</option>)}
                                         </select>
                                     </CrNcField>
                                     {askPrimary && (
-                                        <CrNcField id="oc-primary" label={t('ocfs2PrimaryArray')} hint={t('ocfs2PlacementTieBreaker')}>
+                                        <CrNcField id="oc-primary" label={t(even ? 'ocfs2PrimaryArrayLarger' : 'ocfs2PrimaryArray')}
+                                            hint={t(even ? 'ocfs2PrimaryArrayEvenHint' : 'ocfs2PlacementTieBreaker')}>
                                             <select id="cr-nc-oc-primary" className="cr-select" value={primary} onChange={e => setPrimary(e.target.value)}
                                                 data-cr-oc-field="primary_array">
                                                 <option value="">{t('ocfs2PrimaryArrayAuto')}</option>
@@ -1925,7 +1954,7 @@
                                 {askAck && (
                                     <label className="cr-nn-ack cr-oc-ack" data-cr-oc-ack="">
                                         <input type="checkbox" checked={ack} onChange={e => setAck(e.target.checked)} />
-                                        <span>{crFill(t('ocfs2PlacementAck'), { array: arrayName(String((regions && (regions.half_on_array || regions.primary_array)) || primary || '?')) })}</span>
+                                        <span>{crOcAckWord(t, ackNames)}</span>
                                     </label>
                                 )}
                                 {/* the dead time is part of the o2net handshake: fixed while any node runs the domain */}

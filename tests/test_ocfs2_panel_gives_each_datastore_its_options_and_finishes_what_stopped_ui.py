@@ -6,7 +6,8 @@ region, its space allocation and guest TRIM. Its actions sit behind one menu on 
 The options dialog sends only what was changed: the fill limit also with the server switch off
 (a value PegaProx keeps alone), the allocation, guest TRIM and the reclamation with it on, and
 the heartbeat preference of the LUN through its own route. A datastore whose LUN o2cb holds as
-a region can stay as a heartbeat LUN, which plans the removal again with that. A change of the
+a region can stay as a heartbeat LUN, which plans the removal again with that; one that leaves
+half of the regions on each of two arrays asks to acknowledge the outage of either. A change of the
 domain that stopped half way offers Finish and, for a node being added, Take back, and nothing
 while its job still runs. The gates follow the routes: grow and rescan want their own switch,
 the region routes the Admin role, the fill limit no switch. The sections and dialogs of
@@ -503,6 +504,48 @@ def test_runtime_a_region_lun_o2cb_holds_can_stay_as_a_heartbeat_lun(open_app):
     dlg.locator('[data-cr-oc-start="datastore-delete"]').click()
     dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
     assert app.server.bodies[f'{OC}/datastores/san-ds1'][-1] == {'digest': DIGEST, 'password': 'secret', 'keep_as_heartbeat': True}
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_removal_that_leaves_half_on_each_of_two_arrays_asks_to_acknowledge_both(open_app):
+    arrays = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+              'array-b': {'label': 'SAN B', 'source': 'probe', 'evidence': []}}
+
+    def regions(halves, acked):
+        return {'count_before': 5, 'count_after': 4, 'per_array_after': {'array-a': 2, 'array-b': 2}, 'verdict_after': 'half_on',
+                'half_on_array': halves[0], 'half_on_arrays': halves, 'primary_array': '', 'arrays': arrays,
+                'ack_needed': True, 'acked': acked, 'outcome': 'removed'}
+    even = _plan('datastore-delete', ok=False, facts={'region_outcome': 'removed', 'regions': regions(['array-a', 'array-b'], False)},
+                 refusals=[{'code': 'placement_needs_ack', 'severity': 'refusal', 'node': None,
+                            'message': 'SAN A and SAN B would each carry half of the regions.'}])
+    acked = _plan('datastore-delete', facts={'region_outcome': 'removed', 'regions': regions(['array-a', 'array-b'], True)})
+    done = dict(_job('done', 2), kind='datastore-delete')
+    app = open_app(extra=_reads(_status([_domain()]), {
+        ('GET', f'{OC}/plan'): (200, even),
+        ('DELETE', f'{OC}/datastores/san-ds1'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
+    page = _open_storage(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'remove')
+    dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
+    ack = dlg.locator('[data-cr-oc-ack]')
+    ack.wait_for(timeout=8000)
+    # both arrays by their labels: the outage of either one fences every node
+    assert ack.inner_text().strip() == 'I understand: an outage of either SAN A or SAN B fences every node of the domain'
+    assert 'half on SAN A and half on SAN B: the outage of either one fences every node' in \
+        dlg.locator('[data-cr-nc-kv="oc-region-moves"]').inner_text()
+    assert dlg.locator('[data-cr-oc-start="datastore-delete"]').is_disabled()
+    # ticked, the plan is asked again with it, and the removal sends it along
+    app.server.extra[('GET', f'{OC}/plan')] = (200, acked)
+    ack.locator('input').check()
+    dlg.locator('[data-cr-oc-password-input]').wait_for(timeout=8000)
+    assert [u for u in app.server.urls if '/plan' in u][-1].endswith('/plan?op=datastore-delete&storeid=san-ds1&placement_ack=1')
+    assert dlg.locator('[data-cr-oc-ack] input').is_checked()
+    assert 'either SAN A or SAN B' in dlg.locator('[data-cr-oc-ack]').inner_text()
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    dlg.locator('[data-cr-oc-start="datastore-delete"]').click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1'][-1] == {'digest': DIGEST, 'password': 'secret', 'placement_ack': True}
     assert not app.errors, app.errors
 
 

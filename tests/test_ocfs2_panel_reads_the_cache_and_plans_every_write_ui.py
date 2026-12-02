@@ -9,7 +9,8 @@ what its plan was asked with. What a plan wants typed comes from its confirm.typ
 formats LUNs wants the last 8 characters of each WWID, exactly the LUNs picked on screen and in
 their order; the routes that ask for it want the password again; Start stays off until both are
 there. A job is read every two seconds until it ends and never after; with cluster.admin the job
-list is read along with the status, so a job another admin started shows too. The wizard only
+list is read along with the status, so a job another admin started shows too. A check of the
+wizard that leaves half of the regions on each of two arrays has it name both. The wizard only
 shows with the server switch on, for an administrator with cluster.admin on an instance that acts;
 a caller with storage.view only gets the status, and one without it gets no panel. The other
 layouts show one line that says where the datastores live.
@@ -1131,6 +1132,63 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     page.wait_for_timeout(5000)
     assert len(_gets(app, f'/jobs/{JOB_ID}')) == seen
     assert wiz.locator('[data-cr-oc-log-step]').count() == 3
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_wizard_names_both_arrays_of_an_even_split_and_the_odd_count_of_two_arrays(open_app):
+    arrays = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+              'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
+    regions = {'before': [], 'after': [], 'count_before': 0, 'count_after': 4, 'tolerance_before': 0, 'tolerance_after': 1,
+               'per_array_after': {'array-a': 2, 'array-b': 2}, 'verdict_after': 'half_on', 'half_on_array': 'array-a',
+               'half_on_arrays': ['array-a', 'array-b'], 'primary_array': '', 'arrays': arrays, 'ack_needed': True,
+               'acked': False, 'outcome': 'none'}
+    even = _plan('domain-create', ok=False, facts=dict(DOMAIN_PLAN['facts'], regions=regions),
+                 refusals=[{'code': 'placement_needs_ack', 'severity': 'refusal', 'node': None,
+                            'message': 'SAN A and SAN B would each carry half of the regions.'}])
+    app = open_app(extra=_reads(_status([]), {
+        ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS),
+        ('GET', f'{OC}/plan'): (200, even)}))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-wizard-open]').click()
+    wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
+    wiz.wait_for(timeout=8000)
+    for n in ('node1', 'node2', 'node3'):
+        wiz.locator(f'[data-cr-oc-node="{n}"] input').check()
+    wiz.locator('[data-cr-oc-preflight]').click()
+    wiz.locator('[data-cr-oc-items="preflight"]').wait_for(timeout=8000)
+    wiz.locator('[data-cr-oc-packages] input').check()
+    wiz.locator('[data-cr-oc-next="pre"]').click()
+    wiz.locator('[data-cr-oc-luns="data"]').wait_for(timeout=8000)
+    wiz.locator(f'[data-cr-oc-pick="{DATA}"]').check()
+    wiz.locator(f'[data-cr-oc-array-input="{DATA}"]').fill('array-a')
+    wiz.locator('[data-cr-oc-next="lun"]').click()
+    wiz.locator('[data-cr-oc-field="storeid"]').fill('san-ds1')
+    wiz.locator('[data-cr-oc-next="options"]').click()
+    wiz.locator('[data-cr-oc-luns="hb"]').wait_for(timeout=8000)
+    wiz.locator('[data-cr-oc-field="name"]').fill('SAN one')
+    for w, label in zip(HB[:2], ('array-a', 'array-b')):
+        wiz.locator(f'[data-cr-oc-array-input="{w}"]').fill(label)
+    # before a check nothing says how many arrays there are
+    target = wiz.locator('[data-cr-nc-field="oc-target"] [data-cr-nc-hint]')
+    assert target.inner_text().startswith('Where the LUNs exist. With 4')
+    wiz.locator('[data-cr-oc-check]').click()
+    wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
+    # two arrays: the default target turns into 5 or 3, and an even split names both arrays
+    assert target.inner_text().startswith('Where the LUNs exist. On two arrays an even count')
+    assert 'half on SAN A and half on SAN B: the outage of either one fences every node' in \
+        wiz.locator('[data-cr-nc-kv="oc-region-moves"]').inner_text()
+    field = wiz.locator('[data-cr-nc-field="oc-primary"]')
+    assert field.locator('.cr-nc-label').inner_text() == 'Array that gets the larger share of the regions'
+    assert 'naming it does not acknowledge the outage of the other one' in field.locator('[data-cr-nc-hint]').inner_text()
+    ack = wiz.locator('[data-cr-oc-ack]')
+    assert ack.inner_text().strip() == 'I understand: an outage of either SAN A or SAN B fences every node of the domain'
+    # ticked, the next check carries it
+    ack.locator('input').check()
+    asked = len([u for u in app.server.urls if '/plan' in u])
+    wiz.locator('[data-cr-oc-check]').click()
+    wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
+    plans = [u for u in app.server.urls if '/plan' in u]
+    assert len(plans) == asked + 1 and 'placement_ack=1' in plans[-1]
     assert not app.errors, app.errors
 
 
