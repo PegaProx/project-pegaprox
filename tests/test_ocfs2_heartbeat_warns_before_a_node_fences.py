@@ -64,12 +64,27 @@ def test_the_watch_tells_a_stall_the_point_sample_missed():
     assert node2['source'] == 'watch' and node2['worst_pct'] == 34
     row = next(r for r in node2['regions'] if r['uuid'] == REGIONS[1])
     assert (row['peak_1h_ms'], row['last_slow_at'], row['wwid'], row['position']) == (41000, NOW - 120, N.HB[1], 2)
-    # half the dead time within the window: the negotiation starts
-    hung = dict(stalled['regions'][REGIONS[1]], p1h=65000, t50=NOW - 60)
+    # half the dead time within the window and still pending: the negotiation starts
+    hung = dict(stalled['regions'][REGIONS[1]], p1h=65000, t50=NOW - 60, cur=65000)
     its, _u, _v, _c = watch(look(per_node={2: {'hbwatch': {'regions': {REGIONS[1]: hung}}}}))
     assert [(i['code'], i['severity']) for i in of(its, 'heartbeat_write_hung')] == [('heartbeat_write_hung',
                                                                                      'critical')]
     assert 'timeout negotiation' in of(its, 'heartbeat_write_hung')[0]['message']
+
+
+def test_a_stall_that_is_over_by_the_look_is_a_warning_and_no_fence_risk():
+    # the region hung 445 s within the window and writes in 1.3 s again now
+    back = {'p1h': 445000, 'p24h': 445000, 't25': NOW - 60, 't50': NOW - 60, 'n25': 1, 'n50': 1, 'cur': 1300}
+    its, _u, view, _c = watch(look(per_node={n: {'hbwatch': {'regions': {REGIONS[1]: back}}} for n in (1, 2, 3)}))
+    (hung,) = of(its, 'heartbeat_write_hung')
+    assert hung['severity'] == 'warning' and hung['nodes'] == ['node1', 'node2', 'node3']
+    assert 'were pending up to 445 s' in hung['message'] and 'writes in time again (1.3 s now)' in hung['message']
+    assert not of(its, 'heartbeat_fence_risk')
+    # still pending on one node: that one stays critical
+    its, _u, _v, _c = watch(look(per_node={1: {'hbwatch': {'regions': {REGIONS[1]: dict(back, cur=70000)}}},
+                                           2: {'hbwatch': {'regions': {REGIONS[1]: back}}},
+                                           3: {'hbwatch': {'regions': {REGIONS[1]: back}}}}))
+    assert ('heartbeat_write_hung', 'critical') in {(i['code'], i['severity']) for i in its}
 
 
 def test_a_stall_before_the_last_look_is_a_note_of_the_day():

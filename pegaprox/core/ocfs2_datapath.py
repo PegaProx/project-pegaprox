@@ -334,8 +334,13 @@ def apd_items(domain, readable):
                                 f"and HA does not move them. Set no_path_retry to a number in the overrides section "
                                 f"(a device entry beats defaults).", node=n, wwids=forever))
             poll = _polling(mpx)
-            short = [w for w in wwids if (q.get(w) or {}).get('kind') == 'fail' or
-                     ((q.get(w) or {}).get('kind') == 'retry' and (q[w].get('checks') or 0) * poll < APD_QUEUE_MIN_S)]
+            # a map without a working path has used up its retries: it says what happens now, not
+            # what is set, and the LUN's own codes tell that it is gone
+            mp = p.get('multipath') or {}
+            here = {d['wwid'] for d in mp.get('devices') or () if d.get('active_paths')} \
+                if mp.get('state') == 'ok' else set(wwids)
+            short = [w for w in wwids if w in here and ((q.get(w) or {}).get('kind') == 'fail' or
+                     ((q.get(w) or {}).get('kind') == 'retry' and (q[w].get('checks') or 0) * poll < APD_QUEUE_MIN_S))]
             if short:
                 out.append(item('apd_queue_short', 'warning',
                                 f'On {n}, {len(short)} LUN(s) turn a path loss of more than {APD_QUEUE_MIN_S} s into '

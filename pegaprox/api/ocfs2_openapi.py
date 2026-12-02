@@ -192,6 +192,10 @@ def _reads():
         }},
         (f'{BASE}/luns', 'get'): {'query': [nodes], 'responses': {
             **_LIVE_READ,
+            '200': '{luns [{wwid, ..., refusals, eligible, former_region}], nodes, unread_clusters, '
+                   'unread_other_clusters}; former_region {uuid, label, domain} names a heartbeat LUN that domain had '
+                   'before, which Add heartbeat LUN takes back without mkfs although it is not eligible, else null',
+
             '500': 'The LUNs could not be listed',
             '502': 'Proxmox VE did not list the nodes or the storages of this cluster, or no node as online',
         }},
@@ -485,7 +489,12 @@ def _regions():
     ack = {'type': 'boolean', 'description': 'accept that one array carries half or more of the heartbeat regions'}
     return {
         (f'{BASE}/heartbeat-luns', 'post'): {
-            'requestBody': _json({'wwid': wwid, 'array': {'type': 'string'}, 'placement_ack': ack,
+            'requestBody': _json({'wwid': dict(wwid, description='an empty LUN, formatted as <cluster>-hbN; or one '
+                                                                 'that carried a region of this domain before (an '
+                                                                 'OCFS2 of the domain labelled <cluster>-hbN that no '
+                                                                 'node runs), which becomes a region again without '
+                                                                 'mkfs'),
+                                  'array': {'type': 'string'}, 'placement_ack': ack,
                                   'digest': _DIGEST, 'password': _PASSWORD, 'typed': _typed()},
                                  required=('wwid', 'digest', 'password', 'typed')),
             'responses': dict(_PASSWORD_WRITE),
@@ -497,6 +506,12 @@ def _regions():
             'responses': dict(_PASSWORD_WRITE),
         },
         (f'{BASE}/regions', 'post'): {
+            'description': "Rebalance or repair the heartbeat regions of the domain, take the nodes' state into the "
+                           'database, or rewrite stopped nodes. A region whose LUN is gone or that failed leaves '
+                           'first, then the additions: a new region '
+                           'takes the lowest free o2hb number, so it clears the failed bit a removed failed region '
+                           'leaves on a node. The plan names that bit (failed_bit_cleared, failed_bit_stays) and '
+                           'counts it in tolerance_before and tolerance_after.',
             'requestBody': _json({
                 'region_target': {'type': 'integer', 'enum': list(ocfs2_state.REGION_TARGETS)},
                 'primary_array': {'type': 'string'},

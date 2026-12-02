@@ -33,7 +33,8 @@ The heartbeat regions (core/ocfs2_regions.py): the domain is prepared with its f
 datastore, whose LUN may carry a region, and up to 5 heartbeat LUNs; datastore create,
 import and delete move the regions they need to. On their own:
 
-  POST .../ocfs2/heartbeat-luns                 format a small LUN as a heartbeat region (Admin)
+  POST .../ocfs2/heartbeat-luns                 format a small LUN as a heartbeat region, or take
+                                                back a former region of the domain (Admin)
   POST .../ocfs2/heartbeat-luns/release         heartbeat LUNs stop being regions (Admin)
   POST .../ocfs2/regions                        rebalance or repair the regions, take the
                                                 nodes' state, rewrite stopped nodes (Admin)
@@ -158,7 +159,7 @@ from flask import Blueprint, jsonify, request, send_file
 from pegaprox.globals import cluster_managers
 from pegaprox.core import (
     ocfs2_bundle, ocfs2_clone, ocfs2_datapath, ocfs2_deadtime, ocfs2_eval, ocfs2_flows, ocfs2_guest_timeouts, ocfs2_kq,
-    ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_provision, ocfs2_state, ocfs2_watch,
+    ocfs2_jobs, ocfs2_members, ocfs2_offline, ocfs2_probe, ocfs2_provision, ocfs2_regions, ocfs2_state, ocfs2_watch,
 )
 from pegaprox.background import ocfs2_aio, ocfs2_drive_fix, ocfs2_health
 from pegaprox.models.permissions import ROLE_ADMIN
@@ -571,9 +572,14 @@ def ocfs2_luns(cluster_id):
                 if p.get('readable') and p['blockdev']['state'] == 'ok':
                     wwids.update(p['blockdev']['maps'])
             foreign, unread, hidden = _foreign(cluster_id, sorted(wwids), reaches)
-            named = {lun['wwid']: lun['array_key'] for d in ocfs2_state.list_domains(cluster_id)
+            domains = ocfs2_state.list_domains(cluster_id)
+            named = {lun['wwid']: lun['array_key'] for d in domains
                      for lun in d['luns'] if lun['array_source'] == 'admin' and lun['array_key']}
             luns = ocfs2_eval.lun_candidates(nodes, probes, storages=storages, foreign=foreign, labels=named)
+            # a heartbeat LUN a domain had before: Add heartbeat LUN takes it back as it is
+            for lun in luns:
+                lun['former_region'] = next((dict(f, domain=d['name']) for d in domains
+                                             for f in [ocfs2_regions.former_region(d, probes, lun['wwid'])] if f), None)
     except _Busy:
         return _busy_answer()
     except Exception as e:
@@ -1349,7 +1355,7 @@ def _region_start(cluster_id, op, data, action):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/heartbeat-luns', methods=['POST'])
 @require_auth(roles=[ROLE_ADMIN])
 def ocfs2_heartbeat_add(cluster_id):
-    """Format a LUN every node sees as a heartbeat LUN of the domain and make it a region on every node"""
+    """Format a LUN every node sees as a heartbeat LUN of the domain and make it a region on every node; one that carried a region of this domain before becomes one again without mkfs"""
     data = _body()
     return _region_start(cluster_id, 'heartbeat-add', data,
                          f"formatting {(data or {}).get('wwid')} as a heartbeat LUN")

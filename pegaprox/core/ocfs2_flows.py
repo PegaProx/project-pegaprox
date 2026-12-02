@@ -1719,6 +1719,8 @@ class _Trail:
         self.maybe = []
         # what a failure says instead of "nothing changed" once the job emptied its undo list
         self.settled = None
+        # what a job that ends done adds to its summary
+        self.notes = []
 
     def add(self, what, fn):
         self.undo.append((what, fn))
@@ -1789,9 +1791,10 @@ def _audit(run, action, text):
         log.warning(f"[OCFS2] audit of job {run.id} not written: {e}")
 
 
-def _recheck(run, plan, mgr, nodes, wwid):
+def _recheck(run, plan, mgr, nodes, wwid, keep=list):
     """The LUN checks of the plan again, under the claim, right before mkfs: every refusal
-    and every difference to what the plan found stops the job."""
+    and every difference to what the plan found stops the job. keep: what the plan let pass
+    of the items, the same way."""
     run.log('recheck', 'running', f'Checking {wwid} again on {len(nodes)} node(s)')
     reads = _Reads(mgr)
     online, storages = reads.online(), reads.list('/storage')
@@ -1799,7 +1802,7 @@ def _recheck(run, plan, mgr, nodes, wwid):
         raise nodejobs.StepFailed('recheck', 'Proxmox VE did not list the nodes and storages of the cluster')
     evidence, _probes = lun_evidence(mgr, run.cluster_id, nodes, [wwid], storages, online)
     ev = evidence[wwid]
-    refused = [i for i in ev['items'] if i.get('severity') == 'refusal']
+    refused = [i for i in keep(ev['items']) if i.get('severity') == 'refusal']
     if refused:
         raise nodejobs.StepFailed('recheck', f"{wwid} is refused now: " + '; '.join(i['message'] for i in refused[:4]))
     if ev['fingerprint'] != plan.basis['evidence'][wwid]:
@@ -2011,8 +2014,14 @@ def _verified(res, d, gen, o2sha, cfs, numbers, own=None):
     hb = res.get('heartbeat')
     if not hb:
         return 'the heartbeat cannot be read'
-    if hb['failed_regions']:
-        return 'a heartbeat region failed'
+    # the failed bit a removed region left has no region here: it is no failure of this node
+    nums = {u: (res.get('hbinfo') or {}).get(u, {}).get('num') for u in set(res.get('hbregions') or {})
+            | set(res.get('hbinfo') or {})}
+    failed, _stale = ocfs2_eval.failed_bits(hb['failed_regions'], nums.values())
+    if failed:
+        named = [u[:8] for u, k in sorted(nums.items()) if k in failed]
+        return f"heartbeat region {', '.join(named)} failed" if len(named) == len(failed) else \
+            f"heartbeat region(s) failed (o2hb number(s) {' '.join(map(str, failed))})"
     regions = ocfs2_files.regions_of(d)
     if len(hb['live_regions']) != len(regions) or len(hb['quorum_regions']) != len(regions):
         return f"{len(hb['live_regions'])} of {len(regions)} heartbeat regions live"

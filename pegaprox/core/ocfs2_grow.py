@@ -373,7 +373,11 @@ def _heartbeat_sound(res, regions):
     hb = res.get('heartbeat') or {}
     if not hb:
         return False
-    return not hb.get('failed_regions') and len(hb.get('quorum_regions') or ()) * 2 > regions
+    # the failed bit a removed region left fails no region of this node
+    info = res.get('hbinfo') or {}
+    nums = [(info.get(u) or {}).get('num') for u in set(res.get('hbregions') or {}) | set(info)]
+    failed, _stale = ocfs2_eval.failed_bits(hb.get('failed_regions'), nums)
+    return not failed and len(hb.get('quorum_regions') or ()) * 2 > regions
 
 
 def _recheck_grow(run, plan, shells, d, ds):

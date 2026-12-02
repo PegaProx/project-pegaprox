@@ -105,9 +105,10 @@ KMSG_WATCH = (
     ('hb_all_hung', 'kmsg_hb_all_hung', 'critical', 'heartbeat write(s) hung for every node',
      'a region LUN stalled for every node: look at that LUN and its array'),
     ('hb_write_timeout', 'kmsg_hb_write_timeout', 'critical', 'heartbeat write timeout(s)',
-     'the kernel gave up on a region after the dead time'),
+     'the kernel gave up on a region: after the dead time, or about one and a half when every node lost it'),
     ('hb_io_error', 'kmsg_hb_io_error', 'critical', 'heartbeat I/O error(s)',
-     'a region LUN fails its writes; it is marked failed once the dead time is over'),
+     'a region LUN fails its writes; it is marked failed after the dead time, or about one and a half dead times '
+     'when every node lost it'),
     ('hb_other_node', 'heartbeat_slot_collision', 'day', "line(s) saying another node writes its heartbeat slot",
      'two nodes run with one o2cb number, or another cluster heartbeats on the LUN'),
     ('o2net_idle', 'kmsg_o2net_idle', 'critical', 'o2net connection timeout(s)',
@@ -314,16 +315,20 @@ def _heartbeat(look, names, since, unknown):
             # past the dead time and not failed: the kernel has not counted it, or not yet
             row['over'] = now_ms is not None and now_ms > dead and not row['failed']
             row['level'] = None if row['failed'] else 'hung' if (is_hung or row['over']) else 'slow' if is_slow else None
+            # the watch saw it stall since the look before, and it writes in time again now
+            row['back'] = bool(w) and now_ms is not None and now_ms * 100 < HB_SLOW_PCT * dead and not row['failed']
             rows.append(row)
             seen.setdefault(u, []).append(n)
             if row['level']:
                 slow.setdefault(u, {})[n] = dict(row, dead=dead)
-        q, f = len(quorum), len(failed & quorum)
-        margin = E.tolerance(q) + 1 - f if q else None
+        # every failed bit counts, the one a removed region left as well
+        q = len(quorum)
+        margin = E.margin(q, len(failed)) + 1 if q else None
         worst = max([_pct(r['peak_ms'], dead) or 0 for r in rows] or [0])
         nodes[n] = {'source': 'watch' if watch else 'sample', 'dead_ms': dead, 'quorum': q, 'failed': sorted(failed),
                     'margin': margin, 'worst_pct': worst,
-                    'regions': [{k: v for k, v in r.items() if k not in ('peak_ms', 'over', 'level')} for r in rows]}
+                    'regions': [{k: v for k, v in r.items() if k not in ('peak_ms', 'over', 'level', 'back')}
+                                for r in rows]}
         items.extend(_node_heartbeat(n, rows, dead, margin, q, names, recent))
     items.extend(_slow_items(slow, seen, names))
     return items, {'nodes': nodes}
@@ -331,7 +336,7 @@ def _heartbeat(look, names, since, unknown):
 
 def _node_heartbeat(n, rows, dead, margin, q, names, recent):
     out = []
-    risky = [r for r in rows if r['level'] and r['quorum']]
+    risky = [r for r in rows if r['level'] and r['quorum'] and not r.get('back')]
     if risky and margin is not None and margin >= 1 and len(risky) >= margin:
         out.append(E.item('heartbeat_fence_risk', 'critical',
                           f"{n} fences itself if {margin} more of its {q} quorum regions fail; slow now: "
@@ -368,23 +373,28 @@ def _slow_items(slow, seen, names):
         for group in groups:
             rows = [by[n] for n in group]
             hung = any(r['level'] == 'hung' for r in rows)
+            # over by now: a warning until the next look, not an alarm that reads as current
+            back = all(r.get('back') for r in rows)
             top = max(rows, key=lambda r: (r['peak_ms'] or 0) * 1000 // r['dead'])
             where = 'on every node: look at the LUN and its array' if everywhere else \
                 f'only on {group[0]}: look at its paths'
-            text = (f"{label}: heartbeat writes pending up to {(top['peak_ms'] or 0) / 1000:.0f} s "
-                    f"({_pct(top['peak_ms'], top['dead'])} % of the dead time of {top['dead'] // 1000} s) {where}.")
+            text = (f"{label}: heartbeat writes {'were ' if back else ''}pending up to "
+                    f"{(top['peak_ms'] or 0) / 1000:.0f} s ({_pct(top['peak_ms'], top['dead'])} % of the dead time of "
+                    f"{top['dead'] // 1000} s) {where}.")
             over = [r for r in rows if r['over']]
             if over:
                 r = over[0]
                 text += (f" It has not written for {r['now_ms'] / 1000:.0f} s, past the dead time, and is not marked "
                          f"failed: " + ('the kernel fails it any moment.' if r['quorum'] else
                                         'it is not yet a quorum device, its timeout does not count.'))
+            elif back:
+                text += f" It writes in time again ({max(r['now_ms'] for r in rows) / 1000:.1f} s now)."
             elif hung:
                 text += ' The kernel starts its timeout negotiation from half the dead time.'
             where_kw = {'nodes': group} if everywhere else {'node': group[0]}
             where_kw.update(region=u, wwid=names.get(u, (None, None))[1])
             if hung:
-                out.append(E.item('heartbeat_write_hung', 'critical', text, **where_kw))
+                out.append(E.item('heartbeat_write_hung', 'warning' if back else 'critical', text, **where_kw))
             else:
                 out.append(E.item('heartbeat_write_slow', 'warning', text, **where_kw))
     return out

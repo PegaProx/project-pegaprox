@@ -287,6 +287,21 @@ def test_the_lun_list_reads_full_probes_and_refuses_what_is_in_use(world):
     assert all(s.scripts[0][0] == ocfs2_probe.FULL_SCRIPT for s in world.logins.shells)
 
 
+def test_the_lun_list_names_a_heartbeat_lun_the_domain_had_before(world, monkeypatch):
+    from pegaprox.core import ocfs2_regions
+    seed_domain()
+    seen = []
+
+    def former(d, probes, wwid):
+        seen.append((d['name'], sorted(probes), wwid))
+        return {'uuid': 'C' * 32, 'label': f'{N.CLUSTER}-hb4'} if wwid == N.FREE else None
+    monkeypatch.setattr(ocfs2_regions, 'former_region', former)
+    luns = {x['wwid']: x for x in world.as_['admin'].get(LIVE['luns'] + '?nodes=node1,node2,node3').get_json()['luns']}
+    assert luns[N.FREE]['former_region'] == {'uuid': 'C' * 32, 'label': f'{N.CLUSTER}-hb4', 'domain': N.CLUSTER}
+    assert luns[N.DATA]['former_region'] is None
+    assert (N.CLUSTER, ['node1', 'node2', 'node3'], N.FREE) in seen
+
+
 def test_a_lun_named_in_the_storages_of_another_cluster_is_refused(world):
     other = Pve(storages=[{'storage': 'veeam', 'type': 'lvm', 'vgname': 'veeamvg',
                            'base': f'iscsi0:0.0.4.scsi-{N.FREE}', 'content': 'images'}])

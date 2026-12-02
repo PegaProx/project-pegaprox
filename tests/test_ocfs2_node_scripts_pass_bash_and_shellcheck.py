@@ -88,7 +88,8 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert san['Before'] == ['o2cb.service'] and 'multipathd.service' in san['After'][0]
     assert san['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-san'] and san['Type'] == ['oneshot']
     o2cb = _unit('o2cb.service.d-50-pegaprox.conf')
-    assert o2cb == {'Requires': ['pegaprox-ocfs2-san.service'], 'After': ['pegaprox-ocfs2-san.service'],
+    assert o2cb == {'Requires': ['pegaprox-ocfs2-san.service'],
+                    'After': ['pegaprox-ocfs2-san.service blk-availability.service'],
                     'RefuseManualStop': ['yes'], 'ExecStartPost': ['/usr/lib/pegaprox/ocfs2-san live'],
                     'TimeoutStartSec': ['300']}
     ds = _unit('pegaprox-ocfs2@.service')
@@ -100,6 +101,11 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert 'Requires' not in gate and 'BindsTo' not in gate and 'Requisite' not in gate
     assert {'pegaprox-ocfs2-san.service', 'o2cb.service'} <= set(gate['After'][0].split())
     assert set(gate['Before'][0].split()) == {'pve-ha-lrm.service', 'pve-guests.service'}
+    # at shutdown lvm2's blk-availability runs blkdeactivate -u, which unmounts whatever it
+    # finds: everything of the domain stops before it, the mounts after the guests
+    for u in ('pegaprox-ocfs2-san.service', 'o2cb.service.d-50-pegaprox.conf', 'pegaprox-ocfs2@.service'):
+        assert 'blk-availability.service' in _unit(u)['After'][0].split(), u
+        assert 'blk-availability.service' not in ' '.join(_unit(u).get('Before') or ()), u
     timer = _unit('pegaprox-ocfs2-retry.timer')
     assert timer['OnBootSec'] == ['3min'] and timer['OnUnitInactiveSec'] == ['2min']
     assert _unit('ocfs2.service.d-50-pegaprox.conf') == {'ExecStop': ['', '/bin/true']}
@@ -164,6 +170,12 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
     # the session list, the logins (the last one may start just before the budget ends), the
     # region LUNs, the superblocks
     assert sorted(bounded) == [15, 30, 60]
+    # a rescan inside the region wait takes from it what it is given, half its interval at the
+    # most, and starts only while a whole interval is left: it never draws the wait out
+    every, budget_r = _consts('ocfs2-san', 'RESCAN_EVERY', 'RESCAN_BUDGET')
+    assert 'rescan $((SECONDS + RESCAN_EVERY / 2)) "${missing[@]}"' in text
+    assert '[ $((deadline - SECONDS)) -ge "$RESCAN_EVERY" ]' in text and every <= wait
+    assert re.findall(r'_bounded "\$left" ', text) == ['_bounded "$left" '] * 2 and budget_r <= 60
     slots = luns * 2 * read + gap
     assert slots <= 30
     assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots
@@ -172,10 +184,11 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
 
 
 def test_a_retry_run_has_time_for_every_unit_it_waits_on():
-    # the SAN unit once, o2cb with its live check, then the datastore units side by side,
-    # then the gate
+    # the SAN unit once, o2cb with its live check, the rescan for the datastores whose LUN is
+    # missing, then the datastore units side by side, then the gate
     need = (_seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec')
             + _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec')
+            + _consts('ocfs2-san', 'RESCAN_BUDGET')[0]
             + _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec')
             + _seconds('pegaprox-ocfs2-gate.service', 'TimeoutStartSec'))
     assert _seconds('pegaprox-ocfs2-retry.service', 'TimeoutStartSec') > need

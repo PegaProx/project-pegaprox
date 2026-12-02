@@ -45,6 +45,7 @@ OPS = ('heartbeat-add', 'heartbeat-release', 'regions-apply')
 NO_PASSWORD = ()
 REGIONS_MAX = ocfs2_state.REGIONS_MAX
 PIN_CUT = 3                          # o2cb keeps every region while a node has a mount and this many or fewer
+O2HB_NUMBERS = 32                    # the region numbers o2hb hands out, lowest free first
 RELEASE_MAX = 5
 HB_SIZE_MIN = 32 * 1024 ** 2         # what mkfs of a heartbeat LUN takes at least
 SWITCH_TEXT = ('Online heartbeat changes are off on this server (Settings, OCFS2 datastores): the regions stay as '
@@ -383,7 +384,8 @@ def region_plan(luns, current, *, target=ocfs2_state.REGION_TARGET_DEFAULT, prim
 def facts_from_probe(name, p):
     """What one probe says of the domain's regions on that node, or None when it cannot be
     read: {'running', 'configfs' [uuid] (with device and writer), 'devs' {uuid: dev},
-    'conf' [uuid in cluster.conf order] | None, 'mounts', 'failed' {uuid}, 'quorum',
+    'conf' [uuid in cluster.conf order] | None, 'mounts', 'failed' {uuid}, 'stale' [the failed
+    bits no running region has, ocfs2_eval.failed_bits()], 'nums' {uuid: o2hb number}, 'quorum',
     'pinned' {uuid: 0|1|None}, 'maps' {wwid: dm}}."""
     if not p or not p.get('readable'):
         return None
@@ -402,7 +404,8 @@ def facts_from_probe(name, p):
     failed = {u for u, k in num_of.items() if k is not None and k in (hb.get('failed_regions') or ())}
     return {'running': c is not None, 'configfs': sorted(u for u, r in regions.items() if r.get('dev') and r.get('pid')),
             'devs': {u: r.get('dev') for u, r in regions.items()}, 'conf': conf,
-            'mounts': len(mt['mounts']), 'failed': failed,
+            'mounts': len(mt['mounts']), 'failed': failed, 'nums': num_of,
+            'stale': ocfs2_eval.failed_bits(hb.get('failed_regions'), num_of.values())[1],
             'quorum': len(hb['quorum_regions']) if hb.get('state') == 'ok' and hb.get('quorum_regions') is not None
             else None,
             'pinned': {u: (v or {}).get('pinned') for u, v in hbr.items()},
@@ -414,13 +417,15 @@ def facts_from_verify(res):
     if not res or not res.get('ok'):
         return None
     hb = res.get('heartbeat') or {}
-    num_of = {u: v.get('num') for u, v in (res.get('hbinfo') or {}).items()}
+    info = res.get('hbinfo') or {}
+    num_of = {u: (info.get(u) or {}).get('num') for u in set(res.get('hbregions') or {}) | set(info)}
     failed = {u for u, k in num_of.items() if k is not None and k in (hb.get('failed_regions') or ())}
     cfg = res.get('cfg') or {}
     return {'running': bool(res.get('online')),
             'configfs': sorted(u for u, v in cfg.items() if v.get('dev') and v.get('pid') is not None),
             'devs': {u: v.get('dev') for u, v in cfg.items()}, 'conf': list(res.get('confregions') or []),
-            'mounts': res.get('mounts'), 'failed': failed,
+            'mounts': res.get('mounts'), 'failed': failed, 'nums': num_of,
+            'stale': ocfs2_eval.failed_bits(hb.get('failed_regions'), num_of.values())[1],
             'quorum': len(hb['quorum_regions']) if hb.get('quorum_regions') is not None else None,
             'pinned': {u: v.get('pinned') for u, v in (res.get('hbinfo') or {}).items()}, 'maps': None}
 
@@ -432,7 +437,7 @@ def _shape(f):
     if f is None:
         return None
     return [f['running'], sorted(f['configfs']), list(f['conf'] or []) if f['conf'] is not None else None,
-            sorted(f['failed'])]
+            sorted(f['failed']), sorted(f.get('stale') or ())]
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +482,56 @@ def feasible(change, facts, *, mounted_after):
     if after > REGIONS_MAX:
         items.append(_item('regions_cap', 'refusal', f'o2cb takes {REGIONS_MAX} regions, the change needs {after}.'))
     return items
+
+
+def failed_after(f, steps):
+    """(failed bits before, failed bits after, the bits a new region clears) of a running node
+    with facts `f` through `steps` ([('remove', [uuid]) or ('add', count)], in the order the
+    job takes them), or None where a region number cannot be read. o2hb gives a new region
+    the lowest number no region runs under, and that region clears its failed bit once it
+    writes; a removed region frees its number and leaves its failed bit (ocfs2_eval.failed_bits)."""
+    nums = dict(f.get('nums') or {})
+    if any(k is None for k in nums.values()):
+        return None
+    bits = set(f.get('stale') or ()) | {nums[u] for u in f.get('failed') or () if u in nums}
+    before, cleared = sorted(bits), []
+    for kind, what in steps:
+        if kind == 'remove':
+            for u in what:
+                nums.pop(u, None)
+            continue
+        for _k in range(what):
+            free = sorted(set(range(O2HB_NUMBERS)) - set(nums.values()))
+            if not free:
+                break
+            nums[('new', len(nums), free[0])] = free[0]
+            if free[0] in bits:
+                cleared.append(free[0])
+                bits.discard(free[0])
+    return before, sorted(bits), cleared
+
+
+def _bit_items(p, bits, count, spare):
+    """What a plan says of the failed bits removed regions leave: the ones a new region of the
+    change clears, and the ones that stay with the way to clear them."""
+    gone = {n: b[2] for n, b in bits.items() if b[2] and not b[1]}
+    if gone:
+        p.add(_item('failed_bit_cleared', 'info',
+                    'A new region takes the o2hb number a removed failed region left counted as failed ('
+                    + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in sorted(gone.items()))
+                    + '): afterwards no node counts a failed region it does not run.'))
+    stay = {n: b[1] for n, b in bits.items() if b[1]}
+    if stay:
+        worst = max(len(k) for k in stay.values())
+        way = ('Add heartbeat LUN with a free LUN, or with the LUN of the removed region once it is back'
+               + (f', or Rebalance regions with region target {count + 1}, which adds {spare[0]}'
+                  if spare and count + 1 in ocfs2_state.REGION_TARGETS else ''))
+        p.add(_item('failed_bit_stays', 'warning',
+                    f"{', '.join(sorted(stay))} still count a removed region as failed after this change (o2hb "
+                    f"number(s) " + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in sorted(stay.items()))
+                    + f"): with {count} regions they may lose {max(ocfs2_eval.margin(count, worst), 0)} more before "
+                      f"they fence, not {ocfs2_eval.tolerance(count)}. A region added afterwards takes the lowest "
+                      f"free number and clears its bit: {way}. A reboot of the node clears it too."))
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +883,13 @@ def apply_change(run, trail, shells, d, ch, left, takeover=None):
         nxt = without_regions(cur, [u])
         _transition(run, trail, shells, running, cur, nxt, targets)
         cur, _gen = _remove(run, trail, shells, running, cur, u, dead=True, step='regions-dead')
+    # failed ones next, so that an addition takes the number each leaves; none comes back
+    # on a rollback: its LUN fails the heartbeat it would get
+    failing = set(ch.get('failing') or ())
+    for u in ch.get('failed') or ():
+        nxt = without_regions(cur, [u])
+        _transition(run, trail, shells, running, cur, nxt, targets)
+        cur, _gen = _remove(run, trail, shells, running, cur, u, dead=True, step='regions-failed')
     for node, fix in sorted((ch.get('align') or {}).items()):
         _align(run, trail, shells, d, node, fix, left)
     if ch['add']:
@@ -837,8 +899,10 @@ def apply_change(run, trail, shells, d, ch, left, takeover=None):
     for u in ch['remove']:
         nxt = without_regions(cur, [u])
         _transition(run, trail, shells, running, cur, nxt, targets)
-        cur, _gen = _remove(run, trail, shells, running, cur, u, dead=False, step='regions-remove')
-    _settle_nodes(run, shells, cur, running, down, targets, wrote_down)
+        cur, _gen = _remove(run, trail, shells, running, cur, u, dead=u in failing, step='regions-remove')
+    stale = _settle_nodes(run, shells, cur, running, down, targets, wrote_down)
+    if stale:
+        trail.notes.append(stale)
     ocfs2_state.clear_pending(name, run.cluster_id, run.id)
     return _fresh(run, name)
 
@@ -846,7 +910,7 @@ def apply_change(run, trail, shells, d, ch, left, takeover=None):
 def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
     """regions-order, -offline, -final and -verify: the canonical cluster.conf where only its
     order differs, the stopped nodes rewritten, domain.conf with one state, then every running
-    node checked whole."""
+    node checked whole. Returns what to say of the failed bits removed regions left, '' for none."""
     name = cur['name']
     files = ocfs2_files.domain_files(cur, targets, ha_maintenance=cur.get('ha_maintenance', True),
                                      held=cur.get('held') or [], fmt=2)
@@ -896,6 +960,16 @@ def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
         FL._sleep(FL.VERIFY_EVERY)
     run.log(step, 'ok', f"{len(cur['regions'])} region(s) on {', '.join(running) or 'no running node'}, "
                         f"cluster.conf and configfs as the database has them")
+    # the bit a removed failed region left is no fault of the change, but the node counts it
+    stale = {n: f['stale'] for n, f in ((n, facts_from_verify(r)) for n, r in sorted(res.items())) if f and f['stale']}
+    if not stale:
+        return ''
+    text = (f"{', '.join(stale)} still count a removed region as failed (o2hb number(s) "
+            + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in stale.items())
+            + '): a region added to the domain takes the lowest free number and clears it, Add heartbeat LUN or '
+              'Rebalance regions with one region more')
+    run.log(step, 'warning', text)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -910,15 +984,19 @@ def _public_region(r, luns, arrays):
             'array': a.get('key', lun.get('array', '')), 'position': r.get('position')}
 
 
-def region_facts(rp, before, after, cands, arrays, *, primary='', acked=False, outcome='none'):
-    """facts['regions'] of a plan that touches the regions."""
+def region_facts(rp, before, after, cands, arrays, *, primary='', acked=False, outcome='none', bits_before=0,
+                 bits_after=0):
+    """facts['regions'] of a plan that touches the regions. bits_before and bits_after: the
+    most failed bits a running node counts before and after the change (failed_after()),
+    which the tolerance takes off."""
     by = {c['wwid']: c for c in cands}
     return {
         'before': [_public_region(r, by, arrays) for r in before],
         'after': [_public_region(r, by, arrays) for r in after],
         'add': list(rp['add']), 'remove': list(rp['remove']),
         'count_before': len(before), 'count_after': len(after),
-        'tolerance_before': ocfs2_eval.tolerance(len(before)), 'tolerance_after': ocfs2_eval.tolerance(len(after)),
+        'tolerance_before': ocfs2_eval.tolerance(len(before)) - bits_before,
+        'tolerance_after': ocfs2_eval.tolerance(len(after)) - bits_after,
         'per_array_after': rp['per_array'], 'verdict_after': rp['verdict'],
         # only where an array carries half: on one array the verdict says it all
         'half_on_array': rp['half_on'] if rp['verdict'] == 'half_on' else '',
@@ -1024,6 +1102,14 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     remove_u = [uuid_of[w] for w in rp['remove'] if w in uuid_of]
     dead_u = [u for u in remove_u if u in dead]
     rest = sorted((u for u in remove_u if u not in dead), key=lambda u: (u not in failed, current.index(wwid_of[u])))
+    # a failed region leaves before the additions where o2cb lets it go: a new region takes
+    # the lowest free number, its number, and clears the failed bit it leaves behind
+    first, left_n = [], len(current) - len(dead_u)
+    for u in [u for u in rest if u in failed]:
+        if not (mounted_after and running) or left_n > PIN_CUT:
+            first.append(u)
+            left_n -= 1
+    rest = [u for u in rest if u not in first]
     align = {}
     if repair:
         want = set(_uuids(d))
@@ -1040,7 +1126,7 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                 align[n] = {'remove': sorted(extra_u), 'add': lack}
     else:
         _set_items(p, d, facts)
-    p.add(feasible({'count': len(current), 'dead': dead_u, 'remove': rest, 'after': rp['count']},
+    p.add(feasible({'count': len(current), 'dead': dead_u, 'remove': first + rest, 'after': rp['count']},
                    {n: facts[n] for n in running}, mounted_after=mounted_after and bool(running)))
     if rp['verdict'] == 'half_on' and not acked and len(rp['halves']) == 2:
         p.add(_item('placement_needs_ack', 'refusal',
@@ -1078,15 +1164,31 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                     f"they are written again; no region moves."))
     before = sorted(d['regions'], key=lambda r: r['position'])
     after_regs = [dict(by[w], position=None) for w in rp['chosen']]
+    bits = {}
+    for n in running:
+        fix = align.get(n) or {}
+        got = failed_after(facts[n], [('remove', dead_u + first), ('remove', fix.get('remove') or ()),
+                                      ('add', len(fix.get('add') or ())), ('add', len(rp['add'])),
+                                      ('remove', rest)])
+        if got and (got[0] or got[1]):
+            bits[n] = got
+    spare = [c['wwid'] for c in cands if c['wwid'] not in rp['chosen'] and c['role'] == 'datastore'
+             and c['eligible'] and c['pref'] != 'exclude']
+    _bit_items(p, bits, rp['count'], spare)
     p.facts['regions'] = region_facts(rp, before, after_regs, cands, arrays, primary=primary, acked=acked,
-                                      outcome=outcome if moves else 'none')
+                                      outcome=outcome if moves else 'none',
+                                      bits_before=max([len(b[0]) for b in bits.values()] or [0]),
+                                      bits_after=max([len(b[1]) for b in bits.values()] or [0]))
+    p.facts['regions']['failed_bits'] = {n: {'before': b[0], 'after': b[1], 'cleared': b[2]}
+                                         for n, b in sorted(bits.items())}
     adds = [_entry_for(by[w]) for w in rp['add']]
-    p.ctx['region_change'] = {'dead': dead_u, 'add': adds, 'remove': rest, 'running': running, 'down': down,
-                              'absent': absent, 'align': align, 'targets': [],
+    p.ctx['region_change'] = {'dead': dead_u, 'failed': first, 'add': adds, 'remove': rest, 'running': running,
+                              'down': down, 'absent': absent, 'align': align, 'targets': [],
+                              'failing': sorted(failed & set(remove_u)),
                               'shape': {n: _shape(facts[n]) for n in facts}} if touches else None
     p.ctx['region_plan'] = rp
     p.ctx['region_arrays'] = arrays
-    p.basis['regions'] = {'plan': [rp['chosen'], rp['add'], rp['remove']], 'dead': sorted(dead_u),
+    p.basis['regions'] = {'plan': [rp['chosen'], rp['add'], rp['remove']], 'dead': sorted(dead_u), 'first': first,
                           'align': align, 'facts': {n: _shape(facts[n]) for n in sorted(facts)},
                           'arrays': {w: [a['key'], a['source']] for w, a in sorted(arrays.items())},
                           'switch': _switch_on(), 'absent': absent, 'acked': bool(acked), 'resettle': resettle}
@@ -1169,6 +1271,8 @@ def change_steps(p, ch):
     p.step('regions-check', 'Read configfs, cluster.conf, mounts and failed regions on every node: exactly as now')
     for u in ch['dead']:
         p.step('regions-dead', f'Remove the region {u}, whose LUN is gone, one node at a time')
+    for u in ch.get('failed') or ():
+        p.step('regions-failed', f'Remove the region {u}, which failed, one node at a time, before anything is added')
     for n, fix in sorted(ch['align'].items()):
         p.step('regions-align', f"{n}: remove {', '.join(fix['remove']) or 'nothing'}, add "
                                 f"{', '.join(fix['add']) or 'nothing'}, then o2cb online on that node")
@@ -1262,6 +1366,62 @@ def _hb_index(d, probes):
     return None
 
 
+# what a LUN that carried a region of this domain shows of it, and is no reason to refuse it
+FORMER_ACCEPTS = frozenset(('lun_has_ocfs2', 'deep_head_not_zero', 'deep_tail_not_zero', 'deep_samples_not_zero',
+                            'deep_signature'))
+
+
+def former_region(d, probes, wwid):
+    """{'uuid', 'label'} of the region `wwid` carried for the domain `d` before it left it
+    (Repair regions drops a dead region's LUN from the domain), None for anything else: every
+    node that has its map reads one global heartbeat filesystem of the domain's cluster on it,
+    labelled <cluster>-hbN as PegaProx formats a heartbeat LUN, under a UUID that is no region,
+    LUN or datastore of the domain, and no node runs that region or names it in cluster.conf.
+    Such a LUN becomes a region again as it is, without mkfs."""
+    if wwid in {lun['wwid'] for lun in d.get('luns') or ()}:
+        return None
+    rows = []
+    for p in probes.values():
+        if not (p or {}).get('readable') or (p.get('blockdev') or {}).get('state') != 'ok':
+            return None
+        if wwid not in p['blockdev']['maps']:
+            continue
+        if (p.get('ocfs2_devs') or {}).get('state') != 'ok':
+            return None
+        mine = ocfs2_eval._ocfs2_rows_by_wwid(p).get(wwid) or []
+        if not mine:
+            return None
+        rows += mine
+    if not rows or len({r['uuid'] for r in rows}) != 1 or len({r['label'] for r in rows}) != 1:
+        return None
+    if any(r['stack'] != 'o2cb' or r['cluster'] != d['name'] or not r['global'] for r in rows):
+        return None
+    uuid, label = rows[0]['uuid'], rows[0]['label'] or ''
+    if not label.startswith(f"{d['name']}-hb") or not label[len(d['name']) + 3:].isdigit():
+        return None
+    known = {r['uuid'] for r in d.get('regions') or ()} | {lun['uuid'] for lun in d.get('luns') or ()} | \
+        {s.get('fs_uuid') for s in d.get('datastores') or ()}
+    if uuid in known:
+        return None
+    for p in probes.values():
+        for c in ((p.get('configfs') or {}).get('clusters') or {}).values():
+            if uuid in (c.get('regions') or {}):
+                return None
+        f = facts_from_probe(d['name'], p)
+        if f is None or uuid in (f['conf'] or ()):
+            return None
+    return {'uuid': uuid, 'label': label}
+
+
+def _former_items(items, former):
+    """The LUN items of a former region of the domain without what only says it carries that
+    region: its OCFS2 and the data the deep check finds where its heartbeat was written."""
+    if not former:
+        return list(items)
+    return [i for i in items if not (i['code'] in FORMER_ACCEPTS and (i['code'] != 'deep_signature'
+                                                                       or i.get('types') == ['ocfs2']))]
+
+
 def _plan_heartbeat_add(p, reaches):
     got = FL._plan_on_domain(p, True)
     if got is None:
@@ -1269,7 +1429,8 @@ def _plan_heartbeat_add(p, reaches):
     d, online, storages, cnodes, nodes = got
     wwid = p.params['wwid']
     evidence, probes = FL.lun_evidence(p.ctx['mgr'], p.cid, nodes, [wwid], storages, online, reaches)
-    p.add(evidence[wwid]['items'])
+    former = former_region(d, probes, wwid)
+    p.add(_former_items(evidence[wwid]['items'], former))
     FL._domain_sound(p, d, probes, storages, cnodes)
     size = evidence[wwid]['size_bytes']
     if isinstance(size, int) and size < HB_SIZE_MIN:
@@ -1280,7 +1441,8 @@ def _plan_heartbeat_add(p, reaches):
         return
     if not _switch_on():
         p.add(_item('switched_off_regions', 'refusal', SWITCH_TEXT))
-    extra = [{'wwid': wwid, 'uuid': None, 'role': 'heartbeat', 'origin': 'formatted', 'region_pref': 'auto'}]
+    extra = [{'wwid': wwid, 'uuid': former['uuid'] if former else None, 'role': 'heartbeat', 'origin': 'formatted',
+              'region_pref': 'auto'}]
     labels = {wwid: p.params['array']} if p.params['array'] else {}
     facts = {n: facts_from_probe(d['name'], probes.get(n)) for n in nodes}
     rp = plan_change(p, d, nodes, probes, online, mode='best', extra=extra, extra_labels=labels,
@@ -1289,18 +1451,26 @@ def _plan_heartbeat_add(p, reaches):
     if rp is None:
         return
     FL._targets_plan(p, d, probes, wwid)
-    p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, hb_index=index)
+    p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, hb_index=index, former=former)
     if p.ctx.get('region_change'):
         p.ctx['region_change']['targets'] = p.ctx['targets']
-    p.facts.update(wwid=wwid, label=f"{d['name']}-hb{index}", size_bytes=size)
-    p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']}, hb_index=index)
+    p.facts.update(wwid=wwid, label=former['label'] if former else f"{d['name']}-hb{index}", size_bytes=size,
+                   former_region=former['uuid'] if former else None)
+    p.basis.update(evidence={wwid: evidence[wwid]['fingerprint']}, hb_index=index, former=former)
     p.type_text = [wwid[-FL.TYPE_LAST:]]
-    p.add(_item('heartbeat_lun_planned', 'info',
-                f"{wwid} is formatted as {d['name']}-hb{index} and becomes a heartbeat region of every node. A thick "
-                f"LUN or a pool that is not overcommitted: a region fails when its pool runs full."))
-    p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
-    p.step('mkfs_heartbeat', f"Format {wwid} as the heartbeat LUN {d['name']}-hb{index}")
-    p.step('superblock', 'Read the new filesystem back on every node')
+    if former:
+        p.add(_item('heartbeat_lun_former_region', 'info',
+                    f"{wwid} carries {former['label']}, the region {former['uuid']} this domain had before: it "
+                    f"becomes a heartbeat region of every node again as it is, nothing is formatted."))
+        p.step('recheck', f'Check {wwid} again on every node of the domain, right before it becomes a region')
+        p.step('superblock', f"Read the region {former['uuid']} on it on every node")
+    else:
+        p.add(_item('heartbeat_lun_planned', 'info',
+                    f"{wwid} is formatted as {d['name']}-hb{index} and becomes a heartbeat region of every node. A "
+                    f"thick LUN or a pool that is not overcommitted: a region fails when its pool runs full."))
+        p.step('recheck', f'Check {wwid} again on every node of the domain, right before formatting')
+        p.step('mkfs_heartbeat', f"Format {wwid} as the heartbeat LUN {d['name']}-hb{index}")
+        p.step('superblock', 'Read the new filesystem back on every node')
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database')
 
@@ -1457,8 +1627,12 @@ def _plan_regions_apply(p, reaches):
     if rp is None:
         return
     if not p.ctx.get('region_change'):
-        p.add(_item('regions_as_planned', 'info', 'Every node runs the regions PegaProx picks; nothing changes on '
-                                                  'the nodes.'))
+        out = sorted(n for n, f in readable.items() if not f['running'])
+        p.add(_item('regions_as_planned', 'info',
+                    'Every node runs the regions PegaProx picks; nothing changes on the nodes.' if not out else
+                    f"Every node that runs o2cb runs the regions PegaProx picks; nothing changes on the nodes. "
+                    f"{', '.join(out)} run(s) no o2cb: once its region LUNs are there, the retry timer brings it "
+                    f"in, or Mount missing does."))
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database'
            + (f", and end the unfinished change of job {p.ctx['takeover']}" if p.ctx.get('takeover') else ''))
@@ -1538,6 +1712,8 @@ def _job(run, plan, action, what, body):
         done = body(shells, trail, left, step)
         # a body that took the domain down says what did not come back up
         done, short = done if isinstance(done, tuple) else (done, None)
+        if trail.notes:
+            done = '; '.join([done] + trail.notes)
         FL._audit(run, action, f'{what}: {done}' + (f'; not back yet: {nodejobs.short(short, 300)}' if short else ''))
         if short:
             run.finish('partial', nodejobs.short(f'{done}; not back yet: {short}', ocfs2_state.MESSAGE_MAX))
@@ -1580,26 +1756,33 @@ def run_heartbeat_add(run, plan):
     wwid, index = plan.facts['wwid'], plan.ctx['hb_index']
     plan.ctx['login_too'] = plan.ctx['nodes']
 
+    former = plan.ctx.get('former')
+
     def body(shells, trail, left, step):
         nodes = plan.ctx['nodes']
-        step[0] = 'mkfs_heartbeat'
+        step[0] = 'recheck' if former else 'mkfs_heartbeat'
         run.check(step[0])
-        FL._recheck(run, plan, plan.ctx['mgr'], nodes, wwid)
-        run.check(step[0])
-        FL._confirm(step[0], f'OCFS2 mkfs of heartbeat LUN {wwid}')
-        r = FL._mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(wwid, d['name'], index, plan.facts['size_bytes']))
-        if r.get('formatted') is True:
-            trail.formatted.append(wwid)
-        elif r.get('formatted') is None:
-            trail.maybe.append(wwid)
-        if not r.get('ok'):
-            raise nodejobs.StepFailed(step[0], f"{nodes[0]}: {r.get('error') or 'mkfs failed'}")
-        uuid = r['sb']['uuid']
+        FL._recheck(run, plan, plan.ctx['mgr'], nodes, wwid, keep=lambda items: _former_items(items, former))
+        if former:
+            uuid = former['uuid']
+        else:
+            run.check(step[0])
+            FL._confirm(step[0], f'OCFS2 mkfs of heartbeat LUN {wwid}')
+            r = FL._mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(wwid, d['name'], index,
+                                                                         plan.facts['size_bytes']))
+            if r.get('formatted') is True:
+                trail.formatted.append(wwid)
+            elif r.get('formatted') is None:
+                trail.maybe.append(wwid)
+            if not r.get('ok'):
+                raise nodejobs.StepFailed(step[0], f"{nodes[0]}: {r.get('error') or 'mkfs failed'}")
+            uuid = r['sb']['uuid']
         step[0] = 'superblock'
         sbs = FL._on(shells, nodes, ocfs2_steps.superblock(wwid))
         bad = sorted(n for n, x in sbs.items() if not x.get('ok') or (x.get('fs') or {}).get('uuid') != uuid)
         if bad:
-            raise nodejobs.StepFailed(step[0], f"The new heartbeat LUN reads otherwise on {', '.join(bad)}")
+            raise nodejobs.StepFailed(step[0], f"The {'region' if former else 'new heartbeat LUN'} reads otherwise on "
+                                               f"{', '.join(bad)}")
         ch = dict(plan.ctx['region_change'])
         ch['add'] = [dict(e, uuid=uuid) if e['wwid'] == wwid else e for e in ch['add']]
         step[0] = 'regions'
@@ -1608,7 +1791,7 @@ def run_heartbeat_add(run, plan):
             ocfs2_state.update_domain(d['name'], run.cluster_id, targets=plan.ctx['targets'])
         _save_policy(run, d, plan)
         run.log('database', 'ok', f"{len(after['regions'])} region(s) kept")
-        return f"heartbeat LUN {wwid} ({d['name']}-hb{index}, region {uuid}) added; {len(after['regions'])} regions"
+        return f"heartbeat LUN {wwid} ({plan.facts['label']}, region {uuid}) added; {len(after['regions'])} regions"
     _job(run, plan, 'ocfs2.heartbeat.add', f"OCFS2 domain {d['name']}: heartbeat LUN {wwid}", body)
 
 
@@ -1973,8 +2156,8 @@ def items(look):
                         'heartbeat_region_wrong_lun', 'critical',
                         f"Region {u} runs on {dev} on {n}, which is not the map of {wwid_of[u]}: a copy of the LUN, or "
                         f"a single path.", node=n, uuid=u))
-            q, k = len(quorum), len({hbr.get(u, {}).get('num') for u in f['failed']} & quorum)
-            tols.append(ocfs2_eval.tolerance(q) - k if q else -1)
+            # a failed bit counts whether or not its region still runs here
+            tols.append(ocfs2_eval.margin(len(quorum), len(set(hb.get('failed_regions') or ()))))
         conf = f['conf']
         if conf is not None and set(conf) != wset:
             out.append(ocfs2_eval.item('heartbeat_conf_stale', _sev(between, set(conf), 'critical'),

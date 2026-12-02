@@ -1632,6 +1632,36 @@ def tolerance(count):
     return math.ceil(count / 2) - 1
 
 
+def failed_bits(failed, nums):
+    """(running, stale) of the failed region numbers o2hb shows on a node: the ones a region
+    the node runs has (nums: the number of each of them), and the others. o2hb clears the
+    failed bit of a region when that region writes again, not when it is removed, and fences
+    on every bit of its failed bitmap: a removed failed region leaves its bit, and the node
+    counts one failed region more than it runs until a new region takes that number. A
+    region whose number cannot be read makes every bit a running one."""
+    failed = sorted(set(failed or ()))
+    nums = list(nums or ())
+    if any(k is None for k in nums):
+        return failed, []
+    return [k for k in failed if k in nums], [k for k in failed if k not in nums]
+
+
+def margin(quorum, failed):
+    """How many more regions a node with `quorum` quorum regions and `failed` failed bits may
+    lose and keep running: o2hb fences at a write timeout once twice the failed bits reach
+    the quorum regions, the bits of regions it no longer runs among them. -1 without quorum."""
+    return tolerance(quorum) - failed if quorum else -1
+
+
+def region_words(domain, uuid):
+    """How a message names a region: the start of its UUID and the LUN that carries it."""
+    w = next((r['wwid'] for r in domain.get('regions') or () if r.get('uuid') == uuid), None)
+    if w is None:
+        return f'region {uuid[:8]}'
+    sid = next((s['storeid'] for s in domain.get('datastores') or () if s.get('wwid') == w), None)
+    return f'region {uuid[:8]} (datastore {sid}, {w})' if sid else f'region {uuid[:8]} (heartbeat LUN {w})'
+
+
 def _stamp_pair(stamp):
     """(version, sha256) of a node scripts stamp: a (version, sha256) pair, a dict with
     'version' and 'sha256', or the VERSION and SHA256 keys of bundle.conf. None for anything
@@ -2087,9 +2117,10 @@ def _regions_moving(look):
 def heartbeat_set_items(look):
     """The heartbeat of every node: failed and missing regions, the nodes it sees heartbeat,
     and how many regions it may still lose. o2hb fences a node once half or more of its quorum
-    regions failed, so a node with q quorum regions and f of them failed tolerates
-    ceil(q/2) - 1 - f more; below what the domain's region count tolerates (tolerance()) it
-    has lost quorum margin."""
+    regions failed, so a node with q quorum regions and f failed bits tolerates
+    ceil(q/2) - 1 - f more (margin()); below what the domain's region count tolerates
+    (tolerance()) it has lost quorum margin. A failed bit no running region has is the one a
+    removed failed region left (failed_bits()): it counts all the same, and has its own code."""
     domain, name, items = look.domain, look.domain['cluster_name'], []
     numbers = {v.get('number') for v in domain['nodes'].values() if v.get('number') is not None}
     moving = 'info' if _regions_moving(look) else None
@@ -2101,23 +2132,38 @@ def heartbeat_set_items(look):
                 look.unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
             continue
         regions = (p['configfs']['clusters'].get(name) or {}).get('regions', {}) if p['configfs']['state'] == 'ok' else {}
-        if hb['failed_regions']:
-            items.append(item('heartbeat_region_failed', 'critical',
-                              f"{n} reports failed heartbeat region(s) {', '.join(map(str, hb['failed_regions']))}.",
-                              node=n, regions=hb['failed_regions']))
+        num_of = {v.get('num'): u for u, v in (hb.get('regions') or {}).items() if v.get('num') is not None}
+        running, stale = failed_bits(hb['failed_regions'], [v.get('num') for v in (hb.get('regions') or {}).values()])
+        if running:
+            named = [region_words(domain, num_of[k]) if k in num_of else f'o2hb number {k}' for k in running]
+            items.append(item('heartbeat_region_failed', 'critical', f"{n} reports {', '.join(named)} failed.",
+                              node=n, regions=[num_of.get(k) for k in running], numbers=running))
         if regions and hb['live_regions'] is not None and len(hb['live_regions']) < len(regions):
             items.append(item('heartbeat_region_missing', moving or 'warning',
                               f"{n} heartbeats on {len(hb['live_regions'])} of {len(regions)} regions.", node=n))
+        q = len(hb['quorum_regions']) if hb['quorum_regions'] is not None else None
+        have = margin(q, len(hb['failed_regions'] or ())) if q is not None else None
         want = planned if planned else len(regions)
-        if want and hb['quorum_regions'] is not None:
-            q = len(hb['quorum_regions'])
-            f = len(set(hb['failed_regions'] or ()) & set(hb['quorum_regions']))
-            have = tolerance(q) - f if q else -1
-            if have < tolerance(want):
+        if want and q is not None:
+            f = len(set(running) & set(hb['quorum_regions']))
+            # the bits of removed regions have their own code below; this one is for the regions that run
+            if margin(q, f) < tolerance(want):
                 items.append(item('heartbeat_quorum_lost', moving or 'critical',
-                                  f"{n} has {q} quorum region(s), {f} of them failed: it may lose "
-                                  f"{max(have, 0)} more before it fences, the domain's {want} regions are meant to "
-                                  f"allow {tolerance(want)}.", node=n, tolerance=have, design=tolerance(want)))
+                                  f"{n} has {q} quorum region(s), {f} of them failed"
+                                  + (f", and counts {len(stale)} removed one(s) as failed" if stale else '')
+                                  + f": it may lose {max(have, 0)} more before it fences, the domain's {want} regions "
+                                    f"are meant to allow {tolerance(want)}.", node=n, tolerance=have,
+                                  design=tolerance(want)))
+        if stale:
+            items.append(item('heartbeat_failed_bit_stale', moving or 'critical',
+                              f"{n} still counts {len(stale)} removed heartbeat region(s) as failed (o2hb number(s) "
+                              f"{', '.join(map(str, stale))}): "
+                              + (f"it may lose {max(have, 0)} more region(s) before it fences, not {tolerance(q)}. "
+                                 if have is not None else '')
+                              + f"A region added to the domain takes the lowest free number and clears its bit: Add "
+                                f"heartbeat LUN, or Rebalance regions with one region more, and the plan says whether "
+                                f"it reaches this one; a reboot of {n} clears it too.",
+                              node=n, numbers=stale, tolerance=have))
         if hb['livenodes'] is not None and numbers:
             gone = sorted(numbers - set(hb['livenodes']))
             if gone:
@@ -2463,7 +2509,7 @@ def _path_health(look):
             continue
         hb = p.get('o2hb') or {}
         q = hb.get('quorum_regions') if hb.get('state') == 'ok' else None
-        margin = (tolerance(len(q)) - len(set(hb.get('failed_regions') or ()) & set(q))) if q else None
+        left = margin(len(q), len(hb.get('failed_regions') or ())) if q else None
         devs = {d['wwid']: d for d in mp['devices']}
         for w in wwids:
             d = devs.get(w)
@@ -2477,7 +2523,7 @@ def _path_health(look):
                 out.append(item('heartbeat_lun_paths_failed' if hbl else 'paths_failed', 'critical',
                                 f'{w} has no active path on {n}.', node=n, wwid=w))
             elif d['active_paths'] < 2:
-                sev = 'critical' if hbl and margin is not None and margin <= 0 else 'warning'
+                sev = 'critical' if hbl and left is not None and left <= 0 else 'warning'
                 out.append(item('heartbeat_lun_degraded' if hbl else 'paths_degraded', sev,
                                 f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}"
                                 + (', and the node may not lose a region.' if sev == 'critical' else '.'),

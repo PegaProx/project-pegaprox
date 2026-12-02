@@ -135,10 +135,17 @@ def expected():
     boot, every = _unit_value('pegaprox-ocfs2-retry.timer', 'OnBootSec'), \
         _unit_value('pegaprox-ocfs2-retry.timer', 'OnUnitInactiveSec')
     assert boot.endswith('min') and every.endswith('min')
-    out.append(('retry boot', f'fires {boot[:-3]} minutes after boot and then every {every[:-3]} minutes'))
+    # OnUnitInactiveSec counts from the end of a run, not from its start
+    out.append(('retry boot', f'fires {boot[:-3]} minutes after boot and then {every[:-3]} minutes after the end of '
+                              f'each run'))
+    out.append(('retry wait', f"takes the SAN unit's {_script_value('ocfs2-san', 'WAIT')} s itself, so the runs start "
+                              f"about every {int(every[:-3]) + _script_value('ocfs2-san', 'WAIT') // 60} minutes"))
     out.append(('retry slow', f'every {_minutes(_script_value("ocfs2-retry", "SLOW_EVERY"))} once the node is up for '
                               f'{_minutes(_script_value("ocfs2-retry", "SLOW_AFTER"))}'))
     out.append(('san wait', f'waits up to {_script_value("ocfs2-san", "WAIT")} s for every region LUN'))
+    every_scan = _script_value('ocfs2-san', 'RESCAN_EVERY')
+    out.append(('san rescan', f'{_script_value("ocfs2-san", "RESCAN_AFTER")} s into the wait and then every '
+                              f'{every_scan} s while {every_scan} s are left'))
     cal = _unit_value('pegaprox-ocfs2-trim.timer', 'OnCalendar')
     spread = _unit_value('pegaprox-ocfs2-trim.timer', 'RandomizedDelaySec')
     start = int(re.search(r'([0-9]{2}):00:00$', cal).group(1))

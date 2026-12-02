@@ -89,6 +89,7 @@ TITLES = {
     'configfs_nodes_differ': 'the nodes run with different o2cb node lists',
     'threshold_drift': 'the heartbeat threshold drifted',
     'heartbeat_region_failed': 'a heartbeat region failed',
+    'heartbeat_failed_bit_stale': 'a node counts a removed heartbeat region as failed',
     'heartbeat_region_missing': 'a node heartbeats on fewer regions than configured',
     'heartbeat_quorum_lost': 'a node is short of heartbeat quorum regions',
     'heartbeat_node_missing': 'a node does not see another one heartbeat',
