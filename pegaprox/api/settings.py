@@ -3845,14 +3845,21 @@ def restore_config():
         if 'cluster_groups' in data:
             group_count = 0
             cursor = database.conn.cursor()
+            # MK Dec 2026 - only five columns went back, so colour, order and the cross-cluster
+            # balancing of every group were lost. Now all the backup has that the table knows;
+            # an older backup leaves the rest to the table's defaults
+            cursor.execute('PRAGMA table_info(cluster_groups)')
+            group_cols = [r[1] for r in cursor.fetchall()]
             for group in data['cluster_groups']:
                 try:
+                    if not isinstance(group, dict) or not group.get('id'):
+                        raise ValueError('not a group record')
                     if not dry_run:
-                        cursor.execute('''
-                            INSERT OR REPLACE INTO cluster_groups (id, name, tenant_id, description, created_at)
-                            VALUES (?, ?, ?, ?, ?)
-                        ''', (group.get('id'), group.get('name'), group.get('tenant_id'), 
-                              group.get('description'), group.get('created_at', datetime.now().isoformat())))
+                        row = {c: group[c] for c in group_cols if c in group}
+                        row.setdefault('created_at', datetime.now().isoformat())
+                        cursor.execute(
+                            f"INSERT OR REPLACE INTO cluster_groups ({', '.join(row)}) "
+                            f"VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
                     group_count += 1
                 except Exception as e:
                     results['errors'].append(f"Cluster group: {str(e)}")

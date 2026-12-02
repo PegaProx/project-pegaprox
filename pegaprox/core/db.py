@@ -1852,6 +1852,20 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error adding cross-cluster LB columns: {e}")
 
+        # MK Dec 2026 - the group routes no longer give a group the default tenant. One that has
+        # it from before keeps it, so who sees what stays as it was: the default tenant's accounts
+        # without a cluster list of their own see only such a group's clusters, not all of them
+        # (rbac._role_clusters). The admin who set it may not know that, so every start says it
+        try:
+            cursor.execute('SELECT name FROM cluster_groups WHERE tenant_id = ?', (DEFAULT_TENANT_ID,))
+            _dflt_groups = [repr(r[0]) for r in cursor.fetchall()]
+            if _dflt_groups:
+                logging.warning(f"Cluster groups of the default tenant: {', '.join(_dflt_groups)}. Its accounts "
+                                f"without clusters of their own see only the clusters of these groups. Give the "
+                                f"groups no tenant or another one under Cluster Groups to change that")
+        except Exception as e:
+            logging.debug(f"default tenant group check skipped: {e}")
+
         # MK: Feb 2026 - cross-cluster replication jobs (snapshot-based DR)
         # native Proxmox replication only works within a cluster, this bridges clusters
         try:
