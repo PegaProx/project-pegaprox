@@ -6231,6 +6231,11 @@
                                                             {tenants.filter(t => t.id !== 'default').map(t => (
                                                                 <option key={t.id} value={t.id}>{t.name}</option>
                                                             ))}
+                                                            {/* LW Dec 2026 - a group that has the default tenant from before shows it here,
+                                                                the list said "No tenant" for it and a save kept it all the same */}
+                                                            {editingGroup?.tenant_id === 'default' && (
+                                                                <option value="default" disabled>{(tenants.find(t => t.id === 'default') || {}).name || 'default'}</option>
+                                                            )}
                                                         </select>
                                                         <p className="text-xs text-gray-500 mt-1">If assigned, only this tenant can see clusters in this group</p>
                                                     </div>

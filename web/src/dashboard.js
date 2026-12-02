@@ -1468,7 +1468,7 @@
         }
 
         // Cluster Sidebar Item Component - NS Jan 2026
-        function ClusterSidebarItem({ cluster, idx, selectedCluster, setSelectedCluster, nodeAlerts, clusterGroups, isAdmin, handleDeleteCluster, setShowAssignGroup, setRenamingCluster, setRenameValue, setReconfigureCluster, t, getAuthHeaders, fetchClusters, addToast, isCorporate, expandedSidebarClusters, toggleSidebarCluster, onContextMenu, hwHealth, onCheckConnection, treeItem }) {
+        function ClusterSidebarItem({ cluster, idx, selectedCluster, setSelectedCluster, nodeAlerts, clusterGroups, isAdmin, canAssignGroup, handleDeleteCluster, setShowAssignGroup, setRenamingCluster, setRenameValue, setReconfigureCluster, t, getAuthHeaders, fetchClusters, addToast, isCorporate, expandedSidebarClusters, toggleSidebarCluster, onContextMenu, hwHealth, onCheckConnection, treeItem }) {
             const offlineNodesCount = Object.values(nodeAlerts || {})
                 .filter(alert => alert.cluster_id === cluster.id && alert.status === 'offline')
                 .length;
@@ -1587,7 +1587,8 @@
                             >
                                 <Icons.Trash className="w-3.5 h-3.5" />
                             </button>
-                            {isAdmin && (
+                            {/* LW Dec 2026 - what PUT /clusters/<id>/group asks for, admin.groups */}
+                            {canAssignGroup && (
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
@@ -22057,7 +22058,7 @@
                         ] : []),
                         { separator: true },
                         { perm: 'cluster.config', label: t('renameCluster') || 'Rename', icon: <Icons.Edit className="w-3.5 h-3.5" />, onClick: () => { setRenamingCluster(cluster); setRenameValue(cluster.display_name || cluster.name || ''); } },
-                        { perm: 'cluster.config', label: t('assignToGroup') || 'Assign to Group', icon: <Icons.FolderPlus className="w-3.5 h-3.5" />, onClick: () => setShowAssignGroup(cluster) },
+                        { perm: 'admin.groups', label: t('assignToGroup') || 'Assign to Group', icon: <Icons.FolderPlus className="w-3.5 h-3.5" />, onClick: () => setShowAssignGroup(cluster) },
                         { perm: 'vm.migrate', label: t('bulkMigration') || 'Bulk Migration', icon: <Icons.ArrowRight className="w-3.5 h-3.5" />, onClick: () => { setSelectedCluster(cluster); setActiveTab('resources'); setResourcesSubTab('management'); } },
                         { separator: true },
                         ...favMenuItems(isFavorite('cluster', cluster.id), () => toggleFavorite('cluster', cluster.id)),
@@ -23670,6 +23671,7 @@
                                                                             nodeAlerts={nodeAlerts}
                                                                             clusterGroups={clusterGroups}
                                                                             isAdmin={isAdmin}
+                                                                            canAssignGroup={can('admin.groups')}
                                                                             handleDeleteCluster={handleDeleteCluster}
                                                                             setShowAssignGroup={setShowAssignGroup}
                                                                             setRenamingCluster={setRenamingCluster}
@@ -23722,6 +23724,7 @@
                                                                     nodeAlerts={nodeAlerts}
                                                                     clusterGroups={clusterGroups}
                                                                     isAdmin={isAdmin}
+                                                                    canAssignGroup={can('admin.groups')}
                                                                     handleDeleteCluster={handleDeleteCluster}
                                                                     setShowAssignGroup={setShowAssignGroup}
                                                                     setRenamingCluster={setRenamingCluster}

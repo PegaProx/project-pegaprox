@@ -80,6 +80,7 @@ def test_the_permissions_used_actually_exist(menu_src):
     ('deleteCluster', 'cluster.delete'),
     ('reconfigureCluster', 'cluster.config'),
     ('repinHostKeys', 'cluster.config'),
+    ('assignToGroup', 'admin.groups'),
     ('sshConsole', 'node.shell'),
     ('console', 'vm.console'),
     ('spiceConsole', 'vm.console'),
