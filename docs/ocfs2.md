@@ -620,13 +620,15 @@ its result, and the pin a failed check kept.
    back, and on plain GRUB the default entry the pin sets. When they do not read as asked,
    or the answer never came, the pins go back as they were, and the node rejoins and leaves
    maintenance. Where the pins do not go back, it stays in maintenance.
-4. **Reboot.** PegaProx reboots the node the way a node update does, waits up to 20 minutes
-   for it and reads the kernel it runs. A reboot that did not go out is taken back like a
-   pin that did not read back. Once it went out, nothing is taken back any more: a node
-   that cannot be logged in to afterwards stays in maintenance with the pins the check
-   set, and the status says so (`kq_interrupted`). Back on another kernel than the one to
-   check, the check ends without an entry (`did_not_boot`): the pins go back as they were,
-   the node rejoins and leaves maintenance. Not back in time:
+4. **Reboot.** PegaProx counts the guests on the node once more: one that moved there since
+   the maintenance step stops the check before the reboot, and it is taken back like a pin
+   that did not read back. Then PegaProx reboots the node the way a node update does, waits
+   up to 20 minutes for it and reads the kernel it runs and the boot it came up in. A reboot
+   that did not go out is taken back the same way. Once it went out, nothing is taken back
+   any more: a node that cannot be logged in to afterwards stays in maintenance with the
+   pins the check set, and the status says so (`kq_interrupted`). Back on another kernel
+   than the one to check, the check ends without an entry (`did_not_boot`): the pins go back
+   as they were, the node rejoins and leaves maintenance. Not back in time:
    [A node that does not come back](#a-node-that-does-not-come-back).
 5. **Checks.** The marker lives in `/run` and went with the reboot, so the node's own units
    bring it back into the domain; the job waits up to 10 minutes for o2cb and every
@@ -652,15 +654,26 @@ its result, and the pin a failed check kept.
    The I/O checks run on the datastore whose id sorts first, with the first other healthy
    member by name. Their files live in `/mnt/pve/<storeid>/.pegaprox/kq-<job>/` and are
    removed once these checks are through, also when one fails.
+
+   Only an answer of the node's script rates the kernel. When a check gets no answer, or
+   the job's lease held its command back, PegaProx waits up to 10 minutes for the node to
+   be read again. Read in another boot than it came up in, or on another kernel, the node
+   went down with the kernel: that check failed. Read in the same boot, the answer was
+   lost, not the kernel: the job stops without an entry, and so it does when the node
+   cannot be read for those 10 minutes. The node then stays in maintenance, pinned for good
+   to the kernel it ran before, and the status says so (`kq_interrupted`).
 6. **Soak.** The node stays a member without guests for the soak time. Every 2 minutes
    PegaProx reads the domain, and the soak fails on a critical `heartbeat_write_hung`,
    `heartbeat_fence_risk`, `heartbeat_region_failed`, `o2cb_not_running`,
    `kmsg_hb_write_hung`, `kmsg_hb_all_hung`, `kmsg_hb_write_timeout`, `kmsg_hb_io_error`,
-   `kmsg_o2net_idle` or `kmsg_o2net_no_conn` of that node, or when the node cannot be read
-   3 times in a row. It fails as well when a look finds the node on another kernel or in
-   another boot than the checks ran in: a node that crashed and came back runs the pinned
-   kernel, or its boot id changed. The soak ends only with a look that read the node, and
-   right before the entry is written PegaProx reads the kernel the node runs once more.
+   `kmsg_o2net_idle` or `kmsg_o2net_no_conn` of that node. It fails as well when a look
+   finds the node on another kernel or in another boot than it came up in: a node that
+   crashed and came back runs the pinned kernel, or its boot id changed. A look that cannot
+   read the node rates nothing: PegaProx keeps looking, and the soak goes on once the node
+   reads again in the same boot. A node that cannot be read for 10 minutes stops the job
+   without an entry, in maintenance and pinned as after a missing answer. The soak ends only
+   with a look that read the node, and right before the entry is written PegaProx reads the
+   kernel the node runs once more.
 7. **Passed.** The kernel is rated tested for this cluster, with the checks it passed, the
    node, the soak and who started it. The pins go back as they were (none at all on a node
    that had none, so it boots the newest kernel again), the node leaves maintenance, and
@@ -668,15 +681,21 @@ its result, and the pin a failed check kept.
    status (`kq_interrupted`) until it is gone; with the kernel pin guard on, the guard lifts
    it, since the kernel the node would boot without it is tested now.
 8. **Failed after it booted.** The kernel is rated bad for this cluster, with the check that
-   failed. The node leaves the domain again and reboots: the one-time pin went with the
-   boot, so it starts the pinned kernel. The reboot goes ahead when the kernel that failed
-   does not let go of the domain (a datastore that does not unmount, an o2cb that does not
-   stop): the node then leaves the domain with the reboot, and the other members may wait
-   out the dead time for it. Back on the pinned kernel, it rejoins, leaves maintenance and
-   keeps the pin, or an unplanned reboot would start the kernel that failed. The panel says
-   "Pinned to X because Y failed", the status `kernel_pin_failed`. Scratch files the kernel
-   that failed did not let go are removed once the node is back; files that stay even then
-   are named in the job's message. The guests stay where the maintenance moved them.
+   failed, by a job that still holds its lease; one that lost it rates nothing. The node
+   leaves the domain again and reboots: the one-time pin went with the boot, so it starts
+   the pinned kernel. The reboot goes ahead when the kernel that failed does not let go of
+   the domain (a datastore that does not unmount, an o2cb that does not stop): the node then
+   leaves the domain with the reboot, and the other members may wait out the dead time for
+   it. Back on the pinned kernel, it rejoins, leaves maintenance and keeps the pin, or an
+   unplanned reboot would start the kernel that failed. A one-time pin still on the node
+   goes first, and the pin stays; where it does not go, the node is not rebooted, stays in
+   maintenance, and the status names the one-time pin (`kq_interrupted`). A node the kernel
+   reset, and that runs the pinned kernel again already, is not rebooted a second time: it
+   rejoins as it is.
+   The panel says "Pinned to X because Y failed", the status `kernel_pin_failed`. Scratch
+   files the kernel that failed did not let go are removed once the node is back; files that
+   stay even then are named in the job's message. The guests stay where the maintenance
+   moved them.
 
 Checking the kernel a node runs is the same, with a plain reboot into it: only that kernel
 is pinned. When it fails, there is no kernel to go back to. The node rejoins on it, its pins
@@ -780,10 +799,12 @@ section. Where a node runs a kernel that is not tested on this cluster it asks:
   not tested here, at its next look, in the name of whoever created the domain. It needs
   three nodes. It starts on its own only within 2 hours of the setup, only on that node
   with that kernel, and only while whoever created the domain is still an enabled
-  administrator who reaches the cluster. A check that cannot start says why
-  (`kernel_check_pending`, with the refusal) and is not tried again on its own: start it
-  from the panel. Where no node can take it, the domain is set up without one, and going on
-  needs the acknowledgement box as for later.
+  administrator who reaches the cluster. A check held back by another OCFS2 job on the
+  domain, or by a node or a list that could not be read, is tried again at the next look
+  within those 2 hours. One refused for anything else says why (`kernel_check_pending`,
+  with the refusal) and is not tried again on its own: start it from the panel. Where no
+  node can take it, the domain is set up without one, and going on needs the
+  acknowledgement box as for later.
 - **Later**: the status keeps calling the kernel untested until a check ran. Going on needs
   the acknowledgement box.
 
@@ -803,10 +824,12 @@ without it is tested on this cluster. So **it changes the boot configuration of 
 member**: one member per status look, only while OCFS2 changes are switched on, never a
 member in maintenance or under a check. It never touches a pin it did not set: an
 administrator's pin is reported (`kernel_pin_admin`) and left as it is, and so is a one-time
-pin. It notes its pin as its own before it writes it; a note whose pin someone lifted by
-hand goes at the next look, so a later pin of the same kernel stays the administrator's. Where a node's own boot default does not start the newest kernel, PegaProx keeps its pin
-until you lift it by hand (`kernel_pin_guard_pinned` says so). Switching the guard off
-leaves the pins it set.
+pin. That holds for one set between the guard's look and its job too: the node refuses the
+pin, and lifting the guard's own pin leaves a one-time pin where it is. It notes its pin as
+its own before it writes it; a note whose pin someone lifted by hand goes at the next look,
+so a later pin of the same kernel stays the administrator's. Where a node's own boot default
+does not start the newest kernel, PegaProx keeps its pin until you lift it by hand
+(`kernel_pin_guard_pinned` says so). Switching the guard off leaves the pins it set.
 
 A member whose running kernel is not tested either has nothing to pin
 (`kernel_pin_guard_nothing`). Right after setup, before any check ran and with no kernel
@@ -1320,7 +1343,7 @@ critical links to its runbook.
 | `heartbeat_write_hung` | critical | Heartbeat writes of a region stay pending for half the dead time or more. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
 | `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
-| `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One that could not start is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
+| `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
 | `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
 | `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
 | `kernel_next_untested` | info | The next boot of a node starts a kernel that is neither on the tested list nor checked on this cluster. | Check it before the node reboots: [Kernel checks](#kernel-checks) |
@@ -1346,7 +1369,7 @@ critical links to its runbook.
 | `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
 | `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
 | `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
-| `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
+| `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
 | `kq_not_back` | critical | A node did not come back after the reboot of its kernel check. | [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
 | `kq_running` | info | A kernel check runs on a node. | Nothing. |
 | `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended. | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
