@@ -143,6 +143,7 @@
     "pegaprox/background/cross_cluster_replication.py",
     "pegaprox/background/guest_index.py",
     "pegaprox/background/metrics.py",
+    "pegaprox/background/metrics_gaps.py",
     "pegaprox/background/metrics_store.py",
     "pegaprox/background/ocfs2_aio.py",
     "pegaprox/background/ocfs2_health.py",
