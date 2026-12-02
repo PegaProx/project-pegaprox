@@ -714,11 +714,13 @@ def generate_multipath_conf(vendor: str, policy: str) -> str:
     if vendor not in _MP_VENDORS or policy not in _MP_POLICIES:
         raise ValueError('unknown multipath vendor or policy')
 
-    # Common defaults section
+    # Common defaults section. group_by_prio with detect_prio (on by default)
+    # orders ALUA arrays and gives a symmetric one a single active group; failover left all
+    # but one path idle on every array without a device entry of its own
     defaults = f'''defaults {{
     user_friendly_names yes
     find_multipaths yes
-    path_grouping_policy failover
+    path_grouping_policy group_by_prio
     path_selector "{policy} 0"
     failback immediate
     no_path_retry 5

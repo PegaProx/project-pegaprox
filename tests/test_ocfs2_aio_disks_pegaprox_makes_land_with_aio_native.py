@@ -12,7 +12,9 @@ OCFS2 over multipath once the qcow2 grows.
 
 Which storages are on OCFS2 comes from the database (each managed datastore's storage) and the
 status cache (storages a look found on a mount, those of a discovered domain), never from a
-login. Elsewhere nothing changes, and a drive that names native or threads keeps it.
+login. Elsewhere nothing changes, and a drive that names native or threads keeps it. An
+imported volume also gets the guest TRIM and the error policy of its datastore, each only
+where the import does not write that key itself.
 
 MK Nov 2026
 """
@@ -32,6 +34,15 @@ from pegaprox.globals import cluster_managers
 from test_storage_balancing_members import _Pve, _cycles, _group, _guest, _store, pve, storage  # noqa: F401
 
 DISK = 'ocfsdata:{v}/vm-{v}-disk-0.qcow2,iothread=1,size=32G'
+
+
+@pytest.fixture(autouse=True)
+def _room(monkeypatch):
+    # every datastore has room here: the fill lock (core/ocfs2_fill.py) has tests of its own
+    from pegaprox.core import ocfs2_fill
+    for name in ('refusal', 'config_refusal', 'clone_refusal', 'drives_refusal', 'migrate_refusal',
+                 'snapshot_refusal', 'restore_refusal'):
+        monkeypatch.setattr(ocfs2_fill, name, lambda *a, **kw: None)
 
 
 @pytest.fixture
@@ -197,6 +208,29 @@ def test_an_esxi_import_attaches_with_aio_on_ocfs2(rig, cfg, vol, want):
     assert _v2p_task(**cfg)._disk_attach_opts(vol=vol) == want
 
 
+def _trim_and_pause():
+    ocfs2_state.update_datastore(CID, 'ocfsdata', guest_trim=True)
+    ocfs2_state.update_domain(N.CLUSTER, CID, pause_on_error=True)
+
+
+POLICY = ',discard=on,werror=stop,rerror=stop'
+
+
+@pytest.mark.parametrize('cfg,vol,want', [
+    ({}, 'ocfsdata:150/vm-150-disk-0.qcow2', ',aio=native' + POLICY),
+    # a key the import writes itself is not named twice
+    ({'disk_discard': 'on'}, 'ocfsdata:150/vm-150-disk-0.qcow2', ',discard=on,aio=native,werror=stop,rerror=stop'),
+    ({'aio_mode': 'threads'}, 'ocfsdata:150/vm-150-disk-0.qcow2', ',aio=threads' + POLICY),
+    ({'aio_mode': 'native', 'disk_cache': 'writeback'}, 'ocfsdata:150/vm-150-disk-0.qcow2',
+     ',cache=writeback,aio=native' + POLICY),
+    ({}, 'local-lvm:vm-150-disk-0', ''),
+    ({'aio_mode': 'threads'}, 'local-lvm:vm-150-disk-0', ',aio=threads'),
+])
+def test_an_esxi_import_takes_the_trim_and_error_policy_of_its_datastore(rig, cfg, vol, want):
+    _trim_and_pause()
+    assert _v2p_task(**cfg)._disk_attach_opts(vol=vol) == want
+
+
 def test_the_two_stage_boot_attaches_with_aio_on_ocfs2(rig, monkeypatch):
     import pegaprox.core.v2p_twostage as ts
     sent = []
@@ -209,8 +243,11 @@ def test_the_two_stage_boot_attaches_with_aio_on_ocfs2(rig, monkeypatch):
                     'set 150 --sata0 local-lvm:vm-150-disk-0 --boot order=sata0']
 
 
-def test_an_xcpng_import_attaches_with_aio_on_ocfs2(rig):
+@pytest.mark.parametrize('policy', ['', POLICY])
+def test_an_xcpng_import_attaches_with_aio_on_ocfs2(rig, policy):
     import pegaprox.core.xhm as xhm
+    if policy:
+        _trim_and_pause()
     sent = []
     mgr = types.SimpleNamespace(host='192.0.2.200', api_port=8006,
                                 _api_put=lambda url, data=None, **kw: sent.append(data) or
@@ -219,14 +256,18 @@ def test_an_xcpng_import_attaches_with_aio_on_ocfs2(rig):
                                  set_phase=lambda *a: None)
     vols = [{'index': 0, 'vol_id': 'ocfsdata:200/vm-200-disk-0.raw'}, {'index': 1, 'vol_id': 'local-lvm:vm-200-disk-1'}]
     assert xhm._attach_pve_volumes(mgr, task, 200, vols) is True
-    assert sent == [{'scsi0': 'ocfsdata:200/vm-200-disk-0.raw,aio=native'}, {'scsi1': 'local-lvm:vm-200-disk-1'}]
+    assert sent == [{'scsi0': 'ocfsdata:200/vm-200-disk-0.raw,aio=native' + policy},
+                    {'scsi1': 'local-lvm:vm-200-disk-1'}]
 
 
-def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch):
+@pytest.mark.parametrize('policy', ['', POLICY])
+def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch, policy):
     import pegaprox.api.templates_lib as tpl
     import pegaprox.utils.url_security as us
     from tests.conftest import make_fake_manager
 
+    if policy:
+        _trim_and_pause()
     cmds = []
 
     class Out:
@@ -244,7 +285,7 @@ def test_a_cloud_image_template_attaches_with_aio_on_ocfs2(rig, monkeypatch):
     tpl._run_deploy('d1', CID, 'node1', 'debian-13', 'ocfsdata', 9101, 'tpl-debian-13')
     tpl._run_deploy('d2', CID, 'node1', 'debian-13', 'local-lvm', 9102, 'tpl-debian-13')
     sets = [c for c in cmds if c.startswith('qm set')]
-    assert '--scsi0 ocfsdata:vm-9101-disk-0,aio=native ' in sets[0]
+    assert f'--scsi0 ocfsdata:vm-9101-disk-0,aio=native{policy} ' in sets[0]
     assert '--scsi0 local-lvm:vm-9102-disk-0 ' in sets[1]
 
 

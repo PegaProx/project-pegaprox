@@ -12,11 +12,19 @@ only), key as calls lists it:
   install, mkfs, superblock, region, units:<action>, mount:<storeid>, unmount:<storeid>,
   probe, verify, apt:<action>, login
 
+answer_lost holds (node, key) of a call the node carries out and whose answer gets lost on the
+way back (exit 124, nothing read), once each.
+
 With retry_fires the retry timer of a node runs right after every unmount, as it may on a
-real one. FakePve is the PVE API of the cluster with the storage list and the firewall
+real one, and mounts again unless the node holds the maintenance marker. FakePve is the PVE API of the cluster with the storage list and the firewall
 IPSets and rules as state; fail_writes holds (method, path) that answer 500, a rule delete
 with a digest the rule list no longer has is refused as Proxmox VE refuses it, and
 before_write(method, path) lets a test change the state between a read and a write.
+
+A step this fake does not answer itself gets its answer from register_answer(step, fn): a
+fake module of its own (tests/_ocfs2_fake_<topic>.py) registers fn(shell, doc) once, shell
+being the FakeShell (shell.n its Node, shell.c the Cluster, shell._frame to answer) and doc
+the step's document as a dict.
 """
 import base64
 import hashlib
@@ -37,6 +45,25 @@ UNITS_BASE = {'o2cb.service': ['disabled', 'inactive'], 'ocfs2.service': ['enabl
 O2CB_PACKAGE_DEFAULT = '# from the package\nO2CB_ENABLED=false\nO2CB_BOOTCLUSTER=ocfs2\n'
 KERNEL_OWN = {'panic_on_oops': 0, 'panic': 0}
 KERNEL_OCFS2 = {'panic_on_oops': 1, 'panic': 30}
+# the three heartbeat LUNs as d['regions'] holds them
+REGION_ROWS = [{'wwid': w, 'uuid': r, 'role': 'heartbeat', 'position': i} for i, (w, r) in
+               enumerate(zip(N.HB, N.REGIONS), 1)]
+# what mkfs.ocfs2 -T vmstore sets, as the superblock step names it
+MKFS_FEATURES = ('sparse extended-slotmap inline-data xattr indexed-dirs refcount discontig-bg clusterinfo '
+                 'append-dio unwritten')
+EPOCH = 1764590400
+# step -> fn(shell, doc): the answers later fake modules bring
+ANSWERS = {}
+
+
+def register_answer(step, fn):
+    """FakeShell answers `step` with fn(shell, doc) from now on. A step the fake answers
+    itself, or one another fake registered, is refused: two fakes never answer one step."""
+    if step not in ocfs2_steps.SCRIPTS:
+        raise ValueError(f'{step!r} is no step of ocfs2_steps')
+    if callable(getattr(FakeShell, f'_{step}', None)) or step in ANSWERS:
+        raise ValueError(f'the step {step} has its answer already')
+    ANSWERS[step] = fn
 
 
 def sha(text):
@@ -74,6 +101,8 @@ class Node:
         self.online = False
         self.mounts = {}               # storeid -> wwid
         self.held, self.held_aside = set(), False
+        # what an older PegaProx's stop left in /run, for a node that still has it
+        self.held_aside_text = '[Unit]\n'
         self.packages = {'ocfs2-tools': PKG_VERSION}
         self.busy = set()
         self.section_rc = {}           # probe section -> exit code it ends with
@@ -82,6 +111,11 @@ class Node:
         self.units_kept = None         # {'o2cb': unit file state, 'ocfs2': masked|unmasked} of units-keep
         self.fstab_lines = ['/dev/pve/root / ext4 errors=remount-ro 0 1']
         self.fstab_orig = None
+        self.maint_marker = None       # the time leave-hold wrote, None without the marker
+        self.kernel_threshold = None   # the threshold o2cb took when it came up, where not what the files say
+        self.ha_marker = False         # the gate asked HA for maintenance of this node
+        self.fsck_units = {}           # storeid -> active state of its pegaprox-ocfs2-fsck@ unit
+        self.results = {}              # storeid -> {KEY: value} of its last fsck run here
 
     # --- what the node runs -----------------------------------------------------------------
 
@@ -95,7 +129,7 @@ class Node:
 
     def configfs_text(self):
         name, nodes, regions = self.conf()
-        return F.configfs_text(name, self.threshold(), nodes, regions)
+        return F.configfs_text(name, self.kernel_threshold or self.threshold(), nodes, regions)
 
     def unit_known(self, unit):
         if unit in UNITS_BASE:
@@ -145,6 +179,9 @@ class Node:
             st = self.units.get(unit)
             if st:
                 units.append(f"inst {unit} loaded {'active' if sid in self.mounts else 'inactive'} exited {st[0]}")
+        units += [f'fsckinst pegaprox-ocfs2-fsck@{sid}.service loaded {act} '
+                  f"{'running' if act == 'active' else 'dead'}" for sid, act in sorted(self.fsck_units.items())]
+        units += ['fsckinst_rc 0', f"hold {self.maint_marker or '-'}"]
         units += ['inst_rc 0', f"dropin o2cb {int('/etc/systemd/system/o2cb.service.d/50-pegaprox.conf' in self.files)}",
                   f"dropin ocfs2 {int('/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf' in self.files)}",
                   'sysctl panic_on_oops 1', 'sysctl panic 30', 'fstrim_last Sat 2026-11-28 15:42:35 CET']
@@ -167,6 +204,8 @@ class Node:
         for f in pp:
             o['pp_conf'].append(f'file {f.rsplit("/", 1)[1]}')
             o['pp_conf'] += [f'kv {ln}' for ln in self.files[f].splitlines() if re.match(r'^[A-Z][A-Z0-9_]*=', ln)]
+        for sid, kv in sorted(self.results.items()):
+            o['pp_conf'] += [f'result {sid}'] + [f'kv {k}={v}' for k, v in kv.items()]
         base = N.bodies(self.i, mounted=False, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name))
         bd = [ln for ln in base['blockdev'] if ln != 'done' and not ln.startswith('mnt 0:25')]
         bd += [f"mnt 252:{N.dm_of(self.i, w).split('-')[1]}" for w in self.mounts.values()] + ['done']
@@ -285,6 +324,7 @@ class Cluster:
         self.nodes = {n: Node(n, self) for n in NODES}
         self.formatted = {}            # wwid -> {'uuid', 'label', 'cluster', 'kind', 'slots'}
         self.fail = {}
+        self.answer_lost = set()       # (node, key): carried out, the answer lost, once each
         self.calls = []
         self.missing = dict(missing or {})
         self.pve = dict(pve or {})
@@ -307,8 +347,7 @@ class Cluster:
             self.formatted[w] = {'uuid': r, 'label': f'{N.CLUSTER}-hb{k}', 'cluster': N.CLUSTER, 'kind': 'heartbeat',
                                  'slots': 0}
         rows = [{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in N.NODES.items()]
-        drow = {'name': N.CLUSTER, 'threshold': 61, 'nodes': rows,
-                'hb_luns': [{'wwid': w, 'array': 'array-a', 'region': r} for w, r in zip(N.HB, N.REGIONS)]}
+        drow = {'name': N.CLUSTER, 'threshold': 61, 'nodes': rows, 'regions': REGION_ROWS}
         files = F.bundle_files()
         files.update(F.domain_files(drow, [f'{N.TARGET}@{N.PORTALS[0]}:3260', f'{N.TARGET}@{N.PORTALS[1]}:3260'],
                                     held=['ocfs2-tools']))
@@ -389,6 +428,16 @@ class FakeShell:
         return why
 
     def run(self, script, data=None, timeout=None, limit=None):
+        before = len(self.c.calls)
+        got = self._answer(script, data)
+        lost = getattr(self.c, 'answer_lost', None)
+        hit = {(self.node, c[1]) for c in self.c.calls[before:] if c[0] == self.node} & lost if lost else None
+        if hit:
+            lost -= hit
+            return 124, '', ''
+        return got
+
+    def _answer(self, script, data):
         if self.c.on_call:
             self.c.on_call(self.node, script)
         if script in (ocfs2_probe.HEALTH_SCRIPT, ocfs2_probe.FULL_SCRIPT):
@@ -406,6 +455,8 @@ class FakeShell:
         head, *rest = data.rstrip('\n').split('\n')
         assert head == f'pegaprox-ocfs2-step {step} 1' and rest[-1] == 'end', data
         doc = dict(ln.split('=', 1) for ln in rest[:-1])
+        if step in ANSWERS:
+            return ANSWERS[step](self, doc)
         return getattr(self, f'_{step}')(doc)
 
     # --- answers ----------------------------------------------------------------------------
@@ -427,7 +478,7 @@ class FakeShell:
             return self._frame('mkfs', lines + ['mkfs start', 'mkfs rc 1', f'failed {why}'], 'failed')
         uuid = next(self.c.uuids)
         self.c.formatted[w] = {'uuid': uuid, 'label': doc['LABEL'], 'cluster': doc['CLUSTER'],
-                               'kind': doc['KIND'], 'slots': int(doc.get('SLOTS', 0))}
+                               'kind': doc['KIND'], 'slots': int(doc.get('SLOTS', 0)), 'features': MKFS_FEATURES}
         return self._frame('mkfs', lines + ['mkfs start', 'mkfs rc 0',
                                             f"sb o2cb {doc['CLUSTER']} G {uuid} {doc['LABEL']}"])
 
@@ -448,8 +499,11 @@ class FakeShell:
         slots = f"mountedon {','.join(on) if on else '-'}"
         if self.node in self.c.slotmap_unread:
             slots = 'unknown mountedon'
+        feats = g.get('features', MKFS_FEATURES)
         return self._frame('superblock', lines + [f"sb o2cb {g['cluster']} {flag} {g['uuid']} {g['label']}", slots,
-                                                  f"geometry 4096 1048576 {g['slots'] or 1}", f'clusters {size}'])
+                                                  f"geometry 4096 1048576 {g['slots'] or 1}",
+                                                  f'features {feats}' if feats else 'unknown features',
+                                                  f'clusters {size}'])
 
     def _region(self, doc):
         self.c.calls.append((self.node, 'region', doc['WWIDS']))
@@ -532,10 +586,8 @@ class FakeShell:
         if a == 'o2cb-stop':
             if n.mounts:
                 return 'an OCFS2 filesystem is mounted'
-            if dropin in n.files:
-                n.held_aside_text = n.files.pop(dropin)
-                n.held_aside = True
-            n.online = False
+            # the drop-in in /etc stays; only a runtime one in /run lets the stop through
+            n.online, n.kernel_threshold = False, None
             n.units['o2cb.service'][1] = 'inactive'
             if F.O2CB_DEFAULTS in n.files:
                 n.files[F.O2CB_DEFAULTS] = n.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=true', 'O2CB_ENABLED=false')
@@ -551,7 +603,21 @@ class FakeShell:
         if a == 'o2cb-dropin-discard':
             n.held_aside = False
             return None
+        if a == 'leave-hold':
+            n.maint_marker = n.maint_marker or EPOCH
+            self.said = str(n.maint_marker)
+            return None
+        if a == 'leave-release':
+            n.maint_marker = None
+            self.said = 'released'
+            return None
+        if a == 'ha-maint-release':
+            self.said = 'lifted' if n.ha_marker else 'no marker'
+            n.ha_marker = False
+            return None
         verb, unit = a.split(':', 1)
+        if unit == 'pegaprox-ocfs2-san.service' and verb in ('stop', 'restart') and n.online:
+            return f'o2cb is active: a {verb} of the SAN unit would take o2cb down with it'
         if not n.unit_known(unit) and verb not in ('stop', 'disable'):
             # stop and disable of a unit without its file pass, as the step answers them
             return f'{unit} does not exist'
@@ -622,7 +688,7 @@ class FakeShell:
         w = n.mounts.pop(sid)
         if self.c.retry_fires and n.units.get('pegaprox-ocfs2-retry.timer', ['', ''])[1] == 'active' and \
                 n.units.get(f'pegaprox-ocfs2@{sid}.service', [''])[0] == 'enabled' and \
-                F.datastore_conf_path(sid) in n.files:
+                F.datastore_conf_path(sid) in n.files and n.maint_marker is None:
             # ocfs2-retry runs right then: an enabled unit with its conf and no mount gets a restart
             n.mounts[sid] = w
         return self._frame('mount', [f'unmounted {sid}'])
@@ -648,14 +714,27 @@ class FakeShell:
         for key, path in (('cluster.conf', F.CLUSTER_CONF), ('o2cb', F.O2CB_DEFAULTS)):
             lines.append(f'file {key} {sha(n.files[path]) if path in n.files else "absent"}')
         name, members, regions = n.conf()
-        if n.online and name == doc['CLUSTER']:
+        online = n.online and name == doc['CLUSTER']
+        if online:
             lines += [f'configfs {sha(n.configfs_text())}', 'o2cb active']
             nums = ' '.join(str(x) for x in self.c.live_numbers(name))
             live = ' '.join(str(k) for k in range(len(regions)))
             lines += [f'hb livenodes {nums}', f'hb live_regions {live}', f'hb quorum_regions {live}',
                       'hb failed_regions'] + [f'hbregion {r} {nums}' for r in regions]
+            lines += [f'hbinfo {r} {k} 0 1004' for k, r in enumerate(regions)]
+            for k, r in enumerate(regions):
+                w = self.c.wwid_of(r)
+                lines.append(f"cfg {r} {N.dm_of(n.i, w) if w else '-'} {4221 + k}")
         else:
             lines += ['configfs offline', 'o2cb inactive', 'hb unknown']
+        lines += [f'confregion {r}' for r in regions]
+        stamp = dict(ln.split('=', 1) for ln in n.files.get(F.BUNDLE_CONF, '').splitlines() if '=' in ln)
+        ver, digest = stamp.get('VERSION', ''), stamp.get('SHA256', '')
+        lines.append(f'bundle {ver} {digest}' if ver.isdigit() and len(digest) == 64 else 'bundle -')
+        lines.append(f'mounts {len(n.mounts)}')
+        own = next((m['number'] for m in members if m['node'] == self.node), None)
+        lines.append('net ' + ' '.join(str(x) for x in self.c.live_numbers(name) if x != own) if online
+                     else 'net unknown')
         edit = self.c.verify_edit.get(self.node)
         return self._frame('verify', edit(lines) if edit else lines)
 
@@ -746,8 +825,8 @@ class FakePve(Pve):
             self.data['/storage'].append({k: v for k, v in d.items()})
         elif method == 'PUT' and path.startswith('/storage/'):
             e = next(e for e in self.data['/storage'] if e.get('storage') == path.split('/')[2])
-            if d.get('delete') == 'disable':
-                e.pop('disable', None)
+            for key in str(d.get('delete') or '').split(','):
+                e.pop(key.strip(), None)
             e.update({k: v for k, v in d.items() if k != 'delete'})
         elif method == 'DELETE' and path.startswith('/storage/'):
             self.data['/storage'] = [e for e in self.data['/storage'] if e.get('storage') != path.split('/')[2]]
@@ -781,12 +860,11 @@ class FakePve(Pve):
 def db_domain(cid=CID, datastore=True):
     """The domain of Cluster.seed_domain in the database, as a job would have written it."""
     ocfs2_state.insert_domain(cid, N.CLUSTER, threshold=61, display_name='san one',
-                              hb_luns=[{'wwid': w, 'array': 'array-a', 'region': r} for w, r in zip(N.HB, N.REGIONS)],
+                              nodes=[{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in N.NODES.items()],
+                              luns=[{'wwid': w, 'uuid': r, 'role': 'heartbeat', 'array_key': 'array-a',
+                                     'array_source': 'admin'} for w, r in zip(N.HB, N.REGIONS)],
                               targets=[f'{N.TARGET}@{N.PORTALS[0]}:3260', f'{N.TARGET}@{N.PORTALS[1]}:3260'],
-                              held=['ocfs2-tools'],
-                              generation=sha(F.cluster_conf(N.CLUSTER, [{'node': n, 'number': num, 'ip': ip}
-                                                                         for n, (ip, num) in N.NODES.items()], N.REGIONS)),
-                              nodes=[{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in N.NODES.items()])
+                              held=['ocfs2-tools'])
     if datastore:
         ocfs2_state.insert_datastore(N.CLUSTER, storeid='ocfsdata', wwid=N.DATA, fs_uuid=N.DATA_UUID, slots=8,
                                      cluster_size=1048576, size_bytes=100 * N.GIB, localalloc_mb=4096,
@@ -833,7 +911,7 @@ def run_job(env, op, params, before=None):
     domain = (p.ctx.get('domain') or {}).get('name', '')
     run = J.Run(CID, op, domain=domain, digest=p.digest(), user='root')
     run.start()
-    FL.RUNNERS[op](run, p)
+    FL.runners()[op](run, p)
     return run.row()
 
 

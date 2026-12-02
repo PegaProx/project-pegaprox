@@ -14,8 +14,14 @@ The answer is framed so that a node cannot fake its shape:
     |<line>                     every line a command printed, with '|' in front
     ~~cut                       the section ran over its byte cap and was cut
     ~~e <section> <rc>          the section ended; 0 ran, 69 tool not installed,
-                                124/137 its deadline passed, anything else failed
+                                124/137 its deadline passed, 75 the script had no
+                                time left for it, anything else failed
     ~~end pp-ocfs2-probe        the script came to its end
+
+The sections share one clock: each runs at most until BUDGET_MARGIN seconds before the
+deadline of the whole call, and one that comes after that is skipped. A node that hangs
+somewhere loses the sections at the end of the list, never the whole answer - the slow and
+newer sections run last for that reason.
 
 An answer without the end line, a section without its end line, one that was cut, or one
 whose lines cannot be read is unknown: never healthy and never "nothing there". Commands
@@ -32,6 +38,7 @@ script of its own with its own deadline: DEEP_SCRIPT, run_deep_check(), parse_de
 """
 
 import copy
+import datetime
 import ipaddress
 import re
 
@@ -53,6 +60,11 @@ DEEP_TIMEOUT = 150
 
 RC_ABSENT = 69          # EX_UNAVAILABLE: the section's tool is not installed
 RC_TIMEOUT = (124, 137)
+RC_SKIPPED = 75         # EX_TEMPFAIL: no time was left for the section
+# the sections stop this long before the deadline of the call: room for the end line, the
+# kill timeout(1) sends 2 s after its TERM, and the way back over SSH
+BUDGET_MARGIN = 10
+SECTION_MIN = 2         # seconds a section needs at least to be worth starting
 
 # (name, seconds, byte cap, function) in the order the script runs them
 _HEALTH_SECTIONS = (
@@ -78,7 +90,16 @@ _HEALTH_SECTIONS = (
     ('cluster_fw', 10, 262144, '_cluster_fw'),
     ('host_fw', 10, 65536, '_host_fw'),
     ('net', 10, 65536, '_net'),
-    ('pp_conf', 10, 65536, '_pp_conf'),
+    ('pp_conf', 10, 128 * 1024, '_pp_conf'),
+    # from here on what is newer or may take long: on a slow node these are what the
+    # budget drops, not the mounts and paths above
+    ('hbwatch', 5, 65536, '_hbwatch'),
+    ('trim_state', 10, 65536, '_trim_state'),
+    ('dmstat', 10, 256 * 1024, '_dmstat'),
+    ('boot', 15, 16384, '_boot'),
+    ('mp_policy', 15, 1024 * 1024, '_mp_policy'),
+    ('mtu', 15, 32768, '_mtu'),
+    ('locks', 15, 256 * 1024, '_locks'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -131,7 +152,8 @@ _CONF_VALUES = (
 PACKAGES = ('pve-manager', 'qemu-server', 'pve-qemu-kvm', 'libpve-storage-perl',
             'ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service',
-         'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.timer', 'fstrim.timer')
+         'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.timer', 'fstrim.timer',
+         'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer')
 O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_THRESHOLD',
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
 KMSG_KINDS = (
@@ -142,12 +164,161 @@ KMSG_KINDS = (
     ('beyond_end', re.compile(r'beyond end of device')),
     ('no_free_slots', re.compile(r'no free slots', re.I)),
     ('read_only', re.compile(r'OCFS2: File system is now read-only')),
+    # what a thin array says through the SCSI sense data (ASC/ASCQ 27/07, 38/07, 25/00), in
+    # the words of the kernel's sense table or as numbers where it was built without it
+    ('thin_space_exhausted', re.compile(r'Space allocation failed write protect|critical space allocation error'
+                                        r'|ASC=0x27 ASCQ=0x7\b')),
+    ('thin_soft_threshold', re.compile(r'[Tt]hin provisioning soft threshold|ASC=0x38 ASCQ=0x7\b')),
+    ('lun_lost_permanently', re.compile(r'Logical unit not supported|ASC=0x25 ASCQ=0x0\b')),
     ('dm_io_error', re.compile(r'I/O error, dev dm-[0-9]+|Buffer I/O error on dev dm-[0-9]+')),
     ('ocfs2_error', re.compile(r'OCFS2: ERROR|\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR')),
+    # heartbeat.c says all three when two nodes write one slot: a doubled node number or a
+    # foreign cluster on the LUN
+    ('hb_other_node', re.compile(r'Another node is heartbeating on device|Heartbeat (generation|sequence) mismatch on device')),
+    ('hb_all_hung', re.compile(r'o2hb: all nodes hb write hung')),
+    ('hb_write_hung', re.compile(r'o2hb: node [0-9]+ hb write hung for [0-9]+s on region')),
+    ('hb_write_timeout', re.compile(r'Heartbeat write timeout to device')),
+    # a region whose LUN is gone: both lines every 2 s per node, long before failed_regions
+    # flips at the dead time
+    ('hb_io_error', re.compile(r'o2hb_bio_end_io:[0-9]* ?ERROR: IO Error|o2hb_do_disk_heartbeat:[0-9]* ?ERROR: '
+                               r'status = -[0-9]+|o2hb[a-z_]*:[0-9]* ?ERROR: Write error')),
+    ('o2net_idle', re.compile(r'o2net: Connection to node .* has been idle for')),
+    ('o2net_no_conn', re.compile(r'o2net: No connection established with node')),
     ('o2hb', re.compile(r'\bo2hb\b')),
     ('o2net', re.compile(r'\bo2net\b')),
     ('o2dlm', re.compile(r'\bo2dlm\b')),
 )
+# the device a kernel line is about: "[sdc]" of a SCSI line, "dev dm-7," of the block layer
+_KMSG_DEV = re.compile(r'\[(sd[a-z]{1,4})\]|\bdev (sd[a-z]{1,4}|dm-[0-9]{1,6})\b|\((dm-[0-9]{1,6})\)')
+
+# /etc/pegaprox/ocfs2/*.conf: a region list of 32 WWIDs or UUIDs, or two hashes, is longer
+# than any other value. Longer than this is no value PegaProx wrote, and is read as unknown
+PP_VALUE_MAX = 4096
+PP_FILE_MAX = 32768
+PP_KEYS_MAX = 64
+RESULT_FILE_MAX = 4096          # an fsck result, a trim state
+RESULT_KEYS_MAX = 16
+
+# what the next boot of a node needs of OCFS2 (modinfo resolves them through modules.dep)
+BOOT_MODULES = ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm',
+                'ocfs2_dlmfs')
+BOOT_KERNELS_MAX = 32
+
+# fs_state "Features => Compat: 0x3  Incompat: 0xF750  ROcompat: 0x1"
+INCOMPAT_REFCOUNT = 0x1000
+ROCOMPAT_UNWRITTEN = 0x1
+
+# locking_state, as dlmglue.c prints it in version 4: tab separated, positions from 1, the
+# 64 bytes of the LVB in 11-74. Without CONFIG_OCFS2_FS_STATS fields 75-86 are all 0
+LOCKSTATE_VERSION = '0x4'
+LOCKSTATE_FIELDS = {
+    'version': 1, 'name': 2, 'level': 3, 'flags': 4, 'action': 5, 'unlock_action': 6, 'ro': 7, 'ex': 8,
+    'requested': 9, 'blocking': 10, 'gets_pr': 75, 'gets_ex': 76, 'fail_pr': 77, 'fail_ex': 78,
+    'total_pr': 79, 'total_ex': 80, 'max_pr': 81, 'max_ex': 82, 'refresh': 83, 'last_pr': 84,
+    'last_ex': 85, 'wait': 86,
+}
+LOCKSTATE_MIN_NF = max(LOCKSTATE_FIELDS.values())
+LOCK_BUSY = 0x2                 # OCFS2_LOCK_BUSY in l_flags: a dlm_lock call is under way
+# a node with thousands of guests has as many lock resources per datastore; the health look
+# reads at most this much of all locking_state files together
+LOCKS_READ_MAX = 8 * 1024 * 1024
+LOCK_WAITERS_MAX = 10
+LOCK_SLOW_MAX = 5
+LOCK_NAME = re.compile(r'^[A-Z][0-9A-Fa-f]{6,40}\Z')
+DLM_LEVELS = {-1: 'IV', 0: 'NL', 1: 'CR', 2: 'CW', 3: 'PR', 4: 'PW', 5: 'EX'}
+LOCK_TYPES = {'M': 'inode', 'W': 'read/write', 'O': 'open', 'D': 'data', 'N': 'dentry', 'S': 'superblock',
+              'P': 'orphan scan', 'Q': 'quota', 'R': 'rename', 'F': 'flock', 'T': 'refcount',
+              'Y': 'nfs sync', 'I': 'trim'}
+# lock names that carry a block number: type, 6 pad, 16 hex block, 8 hex generation
+_LOCK_BLOCK_TYPES = 'MWODTF'
+
+# One locking_state through awk -v now=<us since the epoch, 0 unknown> -v lim=<bytes>
+# -v top=<waiters> -v tops=<slow locks>. It prints
+#   count <lockres> <waiting> <busy> <odd> <cut 0|1>
+#   tot <gets_pr> <gets_ex> <fail_pr> <fail_ex> <ns_pr> <ns_ex>
+#   wait <name> <age_us|-1> <level> <requested> <blocking> <ro> <ex>     oldest first
+#   slow <name> <max_pr_us> <max_ex_us>                                 longest first
+#   end <bytes read>
+# A line of another version or short of fields is counted as odd, never read as "no
+# waiter". POSIX awk only: mawk has no strtonum, no asort and, before 2020, no {n,m}.
+# Numbers go out through %.0f, as mawk prints big integers in %g otherwise
+_LOCKSTATE_AWK = r'''function hex(s,   i, c, v) {
+  s = tolower(s)
+  if (substr(s, 1, 2) != "0x" || length(s) < 3) return -1
+  v = 0
+  for (i = 3; i <= length(s); i++) {
+    c = index("0123456789abcdef", substr(s, i, 1))
+    if (c == 0) return -1
+    v = v * 16 + c - 1
+  }
+  return v
+}
+function keep(age, nm, lv, rq, bl, ro, ex,   i) {
+  if (nw < top) nw++
+  else if (age <= wa[nw]) return
+  for (i = nw; i > 1 && wa[i - 1] < age; i--) {
+    wa[i] = wa[i - 1]; wn[i] = wn[i - 1]; wl[i] = wl[i - 1]; wr[i] = wr[i - 1]
+    wb[i] = wb[i - 1]; wo[i] = wo[i - 1]; we[i] = we[i - 1]
+  }
+  wa[i] = age; wn[i] = nm; wl[i] = lv; wr[i] = rq; wb[i] = bl; wo[i] = ro; we[i] = ex
+}
+function slow(m, nm, pr, ex,   i) {
+  if (ns < tops) ns++
+  else if (m <= sm[ns]) return
+  for (i = ns; i > 1 && sm[i - 1] < m; i--) {
+    sm[i] = sm[i - 1]; sn[i] = sn[i - 1]; sp[i] = sp[i - 1]; se[i] = se[i - 1]
+  }
+  sm[i] = m; sn[i] = nm; sp[i] = pr; se[i] = ex
+}
+BEGIN { FS = "\t" }
+{
+  n += length($0) + 1
+  if (n > lim) { cut = 1; exit }
+  f = hex($%%flags%%)
+  if ($%%version%% != "%%VERSION%%" || NF < %%MIN_NF%% || f < 0) { odd++; next }
+  res++
+  if (int(f / %%BUSY%%) % 2) busy++
+  nm = $%%name%%
+  gsub(/[^A-Za-z0-9]/, "?", nm)
+  gp += $%%gets_pr%%; ge += $%%gets_ex%%; fp += $%%fail_pr%%; fe += $%%fail_ex%%
+  tp += $%%total_pr%%; te += $%%total_ex%%
+  w = $%%wait%% + 0
+  if (w > 0) {
+    waiting++
+    age = now > 0 ? now - w : -1
+    if (now > 0 && age < 0) age = 0
+    keep(age, nm, $%%level%% + 0, $%%requested%% + 0, $%%blocking%% + 0, $%%ro%% + 0, $%%ex%% + 0)
+  }
+  mp = $%%max_pr%% + 0; mx = $%%max_ex%% + 0
+  if (mp > 0 || mx > 0) slow(mp > mx ? mp : mx, nm, mp, mx)
+}
+END {
+  printf "count %d %d %d %d %d\n", res, waiting, busy, odd, cut
+  printf "tot %.0f %.0f %.0f %.0f %.0f %.0f\n", gp, ge, fp, fe, tp, te
+  for (i = 1; i <= nw; i++)
+    printf "wait %s %.0f %.0f %.0f %.0f %.0f %.0f\n", wn[i], wa[i], wl[i], wr[i], wb[i], wo[i], we[i]
+  for (i = 1; i <= ns; i++)
+    printf "slow %s %.0f %.0f\n", sn[i], sp[i], se[i]
+  printf "end %.0f\n", n
+}
+'''
+
+
+def _lockstate_awk():
+    text = _LOCKSTATE_AWK
+    for name, pos in LOCKSTATE_FIELDS.items():
+        text = text.replace(f'%%{name}%%', str(pos))
+    text = text.replace('%%VERSION%%', LOCKSTATE_VERSION).replace('%%MIN_NF%%', str(LOCKSTATE_MIN_NF)) \
+        .replace('%%BUSY%%', str(LOCK_BUSY))
+    # it goes between single quotes, in the probe and in the steps that read locks
+    if "'" in text or re.search(r'%%[a-zA-Z_]+%%', text):
+        raise ValueError('the locking_state program cannot be quoted as it is')
+    return text
+
+
+LOCKSTATE_AWK = _lockstate_awk()
+
+MTU_DESTS_MAX = 64
 
 
 # ---------------------------------------------------------------------------
@@ -164,9 +335,17 @@ umask 077
 _cap() {
   head -c $(($1 + 1)) | awk -v max="$1" '{ n += length($0) + 2; if (n > max) { print "~~cut"; exit } print "|" $0 }'
 }
+# PP_STOP is the second of the script after which no section may run: a section gets what
+# is left of it at most, and none at all once less than PP_MIN is left
 _sec() {
+  local t=$2 left=$((PP_STOP - SECONDS))
   printf '~~s %s\n' "$1"
-  timeout -k 2 "$2" bash -c "$4" 2>/dev/null </dev/null | _cap "$3"
+  if [ "$left" -lt "$PP_MIN" ]; then
+    printf '~~e %s 75\n' "$1"
+    return 0
+  fi
+  [ "$t" -le "$left" ] || t=$left
+  timeout -k 2 "$t" bash -c "$4" 2>/dev/null </dev/null | _cap "$3"
   printf '~~e %s %s\n' "$1" "${PIPESTATUS[0]}"
 }
 _v() { v=; [ -r "$1" ] && IFS= read -r v < "$1"; v=${v//[![:graph:]]/?}; v=${v:--}; }
@@ -291,6 +470,14 @@ _o2hb() {
       printf '%s ?\n' "$f"
     fi
   done
+  # a node can heartbeat without an o2net connection to a peer; o2quo then fences one side
+  f=/sys/kernel/debug/o2net/connected_nodes
+  if [ -r "$f" ]; then
+    l=$(head -c 4096 "$f" | tr -s '\n\t ' '   ')
+    printf 'connected = %s\n' "${l//[![:print:]]/?}"
+  else
+    echo 'connected ?'
+  fi
   for r in "$d"/*/; do
     [ -d "$r" ] || continue
     ru=${r%/}; ru=${ru##*/}; ru=${ru//[![:graph:]]/?}
@@ -302,7 +489,7 @@ _o2hb() {
 }
 _units() {
   local u e a l s x out rc
-  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer; do
+  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.timer; do
     e=$(systemctl is-enabled "$u" 2>/dev/null); a=$(systemctl is-active "$u" 2>/dev/null)
     e=${e//[![:graph:]]/?}; a=${a//[![:graph:]]/?}
     printf 'unit %s %s %s\n' "$u" "${e:--}" "${a:--}"
@@ -314,6 +501,22 @@ _units() {
     printf 'inst %s %s %s %s %s\n' "${u//[![:graph:]]/?}" "${l//[![:graph:]]/?}" "${a//[![:graph:]]/?}" "${s//[![:graph:]]/?}" "${e:--}"
   done <<< "$out"
   printf 'inst_rc %s\n' "$rc"
+  out=$(systemctl list-units --all --no-legend --plain 'pegaprox-ocfs2-fsck@*' 2>/dev/null); rc=$?
+  while read -r u l a s x; do
+    case $u in pegaprox-ocfs2-fsck@*.service) ;; *) continue ;; esac
+    printf 'fsckinst %s %s %s %s\n' "${u//[![:graph:]]/?}" "${l//[![:graph:]]/?}" "${a//[![:graph:]]/?}" "${s//[![:graph:]]/?}"
+  done <<< "$out"
+  printf 'fsckinst_rc %s\n' "$rc"
+  # the maintenance marker is in /run, so a reboot clears it; '?' is a marker whose time
+  # cannot be read
+  x=-
+  if [ -e /run/pegaprox/ocfs2-maint ]; then
+    x=
+    IFS= read -r x < /run/pegaprox/ocfs2-maint
+    case $x in ''|*[!0-9]*) x='?' ;; esac
+    [ "${#x}" -le 12 ] || x='?'
+  fi
+  printf 'hold %s\n' "$x"
   for x in o2cb ocfs2; do
     if [ -e "/etc/systemd/system/$x.service.d/50-pegaprox.conf" ]; then printf 'dropin %s 1\n' "$x"; else printf 'dropin %s 0\n' "$x"; fi
   done
@@ -352,7 +555,7 @@ _fs_state() {
     [ -r "${d}fs_state" ] || continue
     u=${d%/}; u=${u##*/}
     printf 'fs %s\n' "${u//[![:graph:]]/?}"
-    head -c 16384 "${d}fs_state" | grep -E '^ *(Device|Volume|Sizes|Cluster|Recovery|Journal|Stats|LocalAlloc|Mount) =>' | head -n 20 | sed 's/^ */= /'
+    head -c 16384 "${d}fs_state" | grep -E '^ *(Device|Volume|Sizes|Features|Cluster|Recovery|Journal|Stats|LocalAlloc|Mount) =>' | head -n 20 | sed 's/^ */= /'
   done
 }
 _iscsi() {
@@ -385,6 +588,7 @@ _iscsi_sys() {
     done
   done
 }
+# the remote port and node names tell which array a path leads to
 _fc() {
   local r n x d
   [ -d /sys/class/fc_remote_ports ] || { echo 'fc 0'; return 0; }
@@ -393,8 +597,8 @@ _fc() {
     [ -d "$r" ] || continue
     n=${r##*/}; n=${n//[![:graph:]]/?}
     set --
-    for x in port_state fast_io_fail_tmo dev_loss_tmo; do _v "$r/$x"; set -- "$@" "$v"; done
-    printf 'rport %s %s %s %s\n' "$n" "$@"
+    for x in port_state fast_io_fail_tmo dev_loss_tmo port_name node_name; do _v "$r/$x"; set -- "$@" "$v"; done
+    printf 'rport %s %s %s %s %s %s\n' "$n" "$@"
     for d in "$r"/device/target*/*/block/*; do
       [ -e "$d" ] || continue
       d=${d##*/}; printf 'dev %s %s\n' "$n" "${d//[![:graph:]]/?}"
@@ -427,7 +631,7 @@ _mp_extra() {
 }
 # every multipath map from sysfs: no command touches the device
 _blockdev() {
-  local b n u dev sz dm h s st pm p sd ser l x mm
+  local b n u dev sz dm h s st pm p sd ser l x mm dh ac pr
   for b in /sys/block/dm-*; do
     _v "$b/dm/uuid"; u=$v
     case $u in mpath-*) ;; *) continue ;; esac
@@ -458,6 +662,11 @@ _blockdev() {
       _t "/sys/block/$s/device/vendor"; printf 'vendor %s %s %s\n' "$n" "$s" "$v"
       _t "/sys/block/$s/device/model"; printf 'model %s %s %s\n' "$n" "$s" "$v"
       printf 'serial %s %s %s\n' "$n" "$s" "${ser:--}"
+      # what scsi_dh made of the path: ALUA state and the array's preferred path
+      _v "/sys/block/$s/device/dh_state"; dh=$v
+      _v "/sys/block/$s/device/access_state"; ac=$v
+      _v "/sys/block/$s/device/preferred_path"; pr=$v
+      printf 'alua %s %s %s %s %s %s\n' "$n" "$s" "$sd" "$dh" "$ac" "$pr"
     done
   done
   while read -r _ _ mm _; do printf 'mnt %s\n' "${mm//[![:graph:]]/?}"; done < /proc/self/mountinfo
@@ -467,8 +676,14 @@ _blockdev() {
 # the ring buffer, not the journal: a node that logs its firewall to the kernel has a
 # journal of millions of kernel lines, and this runs every five minutes
 _kmsg() {
+  # the kernel stamps its lines with cpu_clk, while dmesg dates them from the monotonic clock:
+  # on a long-running VM the two drift apart by seconds, so the probe says by how much
+  { head -n 12 /sys/kernel/debug/sched/debug 2>/dev/null || true; } |
+    awk -F': *' '$1 ~ /^ktime/ { k = $2 } $1 ~ /^cpu_clk/ { c = $2 } END { if (k != "" && c != "") printf "~~kclock %s %s\n", k, c }'
   { dmesg --time-format iso 2>/dev/null; printf '~~klog %s\n' "$?"; } |
-    grep -E -e '^~~klog ' -e 'o2hb|o2net|o2dlm|o2cb|o2quo|ocfs2|OCFS2|Direct IO failed|beyond end of device|no free slots|I/O error, dev dm-|Buffer I/O error on dev dm-' |
+    grep -E -e '^~~klog ' -e 'o2hb|o2net|o2dlm|o2cb|o2quo|ocfs2|OCFS2|Direct IO failed|beyond end of device|no free slots|I/O error, dev dm-|Buffer I/O error on dev dm-' \
+      -e '[Tt]hin provisioning soft threshold|Space allocation failed write protect|critical space allocation error|Logical unit not supported|ASC=0x(25|27|38) ASCQ=' |
+    grep -v -F 'buggy .next function' |
     tail -n 301 | cut -c1-400
 }
 # its exit code differs between a stopped and a running firewall: the Status line says it
@@ -506,14 +721,299 @@ _net() {
     echo 'listen7777 -'
   fi
 }
+# The KEY=value lines of file $1, at most $3 of them. A file over $2 bytes or with more keys
+# says "cut" rather than hand over a part that reads like the whole file
+_kv() {
+  head -c $(($2 + 1)) -- "$1" | awk -v max="$2" -v keys="$3" '
+    { n += length($0) + 1; if (n > max) { print "cut"; exit } }
+    /^[A-Z][A-Z0-9_]*=/ { if (++k > keys) { print "cut"; exit } print "kv " $0 }'
+}
 _pp_conf() {
   local f n
-  [ -d /etc/pegaprox/ocfs2 ] || { echo 'dir 0'; return 0; }
+  if [ -d /etc/pegaprox/ocfs2 ]; then
+    echo 'dir 1'
+    for f in /etc/pegaprox/ocfs2/*.conf; do
+      [ -f "$f" ] || continue
+      n=${f##*/}; printf 'file %s\n' "${n//[![:graph:]]/?}"
+      _kv "$f" %%PP_FILE_MAX%% %%PP_KEYS_MAX%%
+    done
+  else
+    echo 'dir 0'
+  fi
+  # what the fsck unit left of its last run
+  for f in /var/lib/pegaprox/ocfs2-fsck-*.result; do
+    [ -f "$f" ] || continue
+    n=${f##*/ocfs2-fsck-}; n=${n%.result}
+    printf 'result %s\n' "${n//[![:graph:]]/?}"
+    _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+  done
+}
+# the state file of the heartbeat watch, as it is; the clock is the node's own, to tell a
+# watch that stopped writing. A file larger than the section cap is cut, so unknown
+_hbwatch() {
+  local f=/run/pegaprox-ocfs2/hbwatch
+  printf 'clock %s\n' "${EPOCHSECONDS:--}"
+  if [ ! -e "$f" ]; then echo 'file 0'; return 0; fi
+  echo 'file 1'
+  head -c 65536 -- "$f" | sed 's/^/w /'
+}
+_trim_state() {
+  local f n d=/var/lib/pegaprox/ocfs2-trim
+  [ -d "$d" ] || { echo 'dir 0'; return 0; }
   echo 'dir 1'
-  for f in /etc/pegaprox/ocfs2/*.conf; do
+  for f in "$d"/*.state; do
     [ -f "$f" ] || continue
     n=${f##*/}; printf 'file %s\n' "${n//[![:graph:]]/?}"
-    head -c 8192 -- "$f" | grep -E '^[A-Z][A-Z0-9_]{0,31}=' | head -n 64 | sed 's/^/kv /'
+    _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+  done
+}
+# the I/O counters of every multipath map: the latency of a map is the change between two
+# looks, so boot id and uptime come along to tell a reset counter
+_dmstat() {
+  local b u n x
+  _v /proc/uptime; printf 'up %s\n' "${v%%\?*}"
+  _v /proc/sys/kernel/random/boot_id; printf 'boot %s\n' "$v"
+  for b in /sys/block/dm-*; do
+    _v "$b/dm/uuid"; u=$v
+    case $u in mpath-*) ;; *) continue ;; esac
+    n=${b##*/}
+    x=
+    [ -r "$b/stat" ] && read -r x < "$b/stat"
+    x=${x//[![:print:]]/?}
+    printf 'stat %s %s %s\n' "${n//[![:graph:]]/?}" "${u#mpath-}" "${x:--}"
+  done
+  echo 'done'
+}
+# What the next boot starts and whether OCFS2 comes up with it: the pins of
+# proxmox-boot-tool, GRUB's default and its environment, and per installed kernel its
+# initrd and the OCFS2 modules modinfo resolves
+_boot() {
+  local r f x g sv nx k n=0 i miss o rc m hit
+  r=$(uname -r 2>/dev/null); printf 'running %s\n' "${r//[![:graph:]]/?}"
+  for f in next-boot-pin proxmox-boot-pin; do
+    x=
+    [ -r "/etc/kernel/$f" ] && IFS= read -r x < "/etc/kernel/$f"
+    x=${x//[![:graph:]]/?}
+    if [ "$f" = next-boot-pin ]; then printf 'nextpin %s\n' "${x:--}"; else printf 'pin %s\n' "${x:--}"; fi
+  done
+  g=
+  for f in /etc/default/grub /etc/default/grub.d/*.cfg; do
+    [ -r "$f" ] || continue
+    while IFS= read -r x || [ -n "$x" ]; do
+      case $x in GRUB_DEFAULT=*) g=${x#GRUB_DEFAULT=} ;; esac
+    done < "$f"
+  done
+  g=${g%"${g##*[![:space:]]}"}
+  case $g in
+    '"'*'"'|"'"*"'") g=${g:1:${#g}-2} ;;
+  esac
+  printf 'grubdefault %s\n' "${g:--}"
+  sv=; nx=
+  if command -v grub-editenv >/dev/null 2>&1 && [ -e /boot/grub/grubenv ]; then
+    while IFS= read -r x; do
+      case $x in saved_entry=*) sv=${x#saved_entry=} ;; next_entry=*) nx=${x#next_entry=} ;; esac
+    done < <(timeout 5 grub-editenv /boot/grub/grubenv list 2>/dev/null)
+  fi
+  sv=${sv//[![:graph:]]/?}; nx=${nx//[![:graph:]]/?}
+  printf 'grubenv %s %s\n' "${sv:--}" "${nx:--}"
+  for f in /boot/vmlinuz-*; do
+    [ -e "$f" ] || continue
+    n=$((n + 1))
+    if [ "$n" -gt %%BOOT_KERNELS_MAX%% ]; then echo 'more'; break; fi
+    k=${f##*/vmlinuz-}
+    case $k in [0-9]*) ;; *) echo 'oddkernel'; continue ;; esac
+    case $k in *[!A-Za-z0-9.+_~-]*) echo 'oddkernel'; continue ;; esac
+    [ "${#k}" -le 64 ] || { echo 'oddkernel'; continue; }
+    i=0
+    [ -e "/boot/initrd.img-$k" ] && i=1
+    miss='?'
+    if command -v modinfo >/dev/null 2>&1; then
+      o=$(timeout 3 modinfo -k "$k" -F filename %%BOOT_MODULES%% 2>/dev/null)
+      rc=$?
+      # 1 is some module missing; 124 and up the deadline or no modinfo
+      if [ "$rc" -lt 124 ]; then
+        miss=
+        for m in %%BOOT_MODULES%%; do
+          hit=0
+          while IFS= read -r x; do
+            x=${x##*/}; x=${x%%.ko*}
+            [ "$x" = "$m" ] && hit=1
+          done <<< "$o"
+          [ "$hit" = 1 ] || miss="$miss,$m"
+        done
+        miss=${miss#,}
+        miss=${miss:--}
+      fi
+    fi
+    printf 'kernel %s %s %s\n' "$k" "$i" "$miss"
+  done
+  echo 'done'
+}
+# What dm-multipath runs, as the kernel table has it, next to what multipathd says of maps,
+# paths and the device entries that apply to them
+_mp_policy() {
+  command -v multipathd >/dev/null 2>&1 || return 69
+  command -v dmsetup >/dev/null 2>&1 || return 69
+  if [ "$(systemctl is-active multipathd 2>/dev/null)" != active ]; then echo 'running 0'; return 0; fi
+  echo 'running 1'
+  dmsetup table --target multipath 2>/dev/null | sed 's/^/t /'
+  printf 't_rc %s\n' "${PIPESTATUS[0]}"
+  multipathd show maps raw format '%n|%w|%F|%1|%h' 2>/dev/null | sed 's/^/m /'
+  printf 'm_rc %s\n' "${PIPESTATUS[0]}"
+  multipathd show paths raw format '%w|%d|%D|%p|%c|%t' 2>/dev/null | sed 's/^/p /'
+  printf 'p_rc %s\n' "${PIPESTATUS[0]}"
+  { multipathd show config local 2>/dev/null || multipathd show config 2>/dev/null; } | awk '
+    /^devices[ \t]*\{/ { s = "d"; next }
+    /^multipaths[ \t]*\{/ { s = "w"; next }
+    s != "" && /^\}/ { s = ""; next }
+    s != "" && /^\t(device|multipath)[ \t]*\{/ { n++; next }
+    s != "" && /^\t\}/ { next }
+    s != "" && /^\t\t[a-z_]+[ \t]/ { k = $1; sub(/^\t\t[a-z_]+[ \t]+/, ""); print "c", s, n, k, $0 }'
+  printf 'c_rc %s\n' "${PIPESTATUS[0]}"
+}
+_ip4() {
+  [[ $1 =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+}
+# the smallest MTU below an interface: bridge ports, bond slaves, a VLAN's parent
+_mtu_low() {
+  local todo=$1 next d l k min=-
+  for k in 1 2 3; do
+    next=
+    for d in $todo; do
+      for l in /sys/class/net/"$d"/lower_*; do
+        [ -e "$l" ] || continue
+        l=${l##*/lower_}
+        case $l in ''|*[!A-Za-z0-9._@:-]*) continue ;; esac
+        _v "/sys/class/net/$l/mtu"
+        case $v in *[!0-9]*) continue ;; esac
+        if [ "$min" = - ] || [ "$v" -lt "$min" ]; then min=$v; fi
+        next="$next $l"
+      done
+    done
+    [ -n "$next" ] || break
+    todo=$next
+  done
+  echo "$min"
+}
+# one small ping, one of the full size with fragmentation forbidden
+_ping2() {
+  local a b=-
+  ping -n -q -c 1 -W 1 -s 56 "$1" >/dev/null 2>&1
+  a=$?
+  if [ "$2" -gt 28 ]; then
+    ping -n -q -c 1 -W 1 -M 'do' -s $(($2 - 28)) "$1" >/dev/null 2>&1
+    b=$?
+  fi
+  printf 'ping %s %s %s\n' "$1" "$a" "$b"
+}
+# The MTU towards every iSCSI portal and every o2net peer: what the route and the
+# interfaces below it allow, and whether a frame of that size gets through
+_mtu() {
+  command -v ip >/dev/null 2>&1 || return 69
+  local c s a l dsts=' ' n=0 r k dev src route mtu low eff x j=0
+  local -a w ips effs
+  for c in /sys/class/iscsi_connection/connection*; do
+    [ -d "$c" ] || continue
+    s=${c##*/connection}; s=${s%%:*}
+    case $s in ''|*[!0-9]*) continue ;; esac
+    _v "$c/persistent_address"; a=$v
+    _ip4 "$a" || continue
+    printf 'conn session%s %s\n' "$s" "$a"
+    case $dsts in *" $a "*) continue ;; esac
+    if [ "$n" -ge %%MTU_DESTS_MAX%% ]; then echo 'more'; continue; fi
+    dsts="$dsts$a "; n=$((n + 1))
+  done
+  for c in /sys/kernel/config/cluster/*/node/*/; do
+    [ -d "$c" ] || continue
+    _v "${c}ipv4_address"; a=$v
+    _v "${c}local"; l=$v
+    _ip4 "$a" || continue
+    printf 'o2net %s %s\n' "$a" "$l"
+    [ "$l" = 1 ] && continue
+    case $dsts in *" $a "*) continue ;; esac
+    if [ "$n" -ge %%MTU_DESTS_MAX%% ]; then echo 'more'; continue; fi
+    dsts="$dsts$a "; n=$((n + 1))
+  done
+  for a in $dsts; do
+    r=$(timeout 2 ip -o -4 route get "$a" 2>/dev/null)
+    read -r -a w <<< "$r"
+    dev=-; src=-; route=-; k=0
+    while [ "$k" -lt "${#w[@]}" ]; do
+      case ${w[$k]} in
+        dev) dev=${w[$((k + 1))]:--} ;;
+        src) src=${w[$((k + 1))]:--} ;;
+        mtu) if [ "${w[$((k + 1))]:-}" = lock ]; then k=$((k + 1)); fi
+             route=${w[$((k + 1))]:--} ;;
+      esac
+      k=$((k + 1))
+    done
+    case $dev in -|*[!A-Za-z0-9._@:-]*) printf 'dst %s none\n' "$a"; continue ;; esac
+    if [ "${#dev}" -gt 15 ]; then printf 'dst %s none\n' "$a"; continue; fi
+    case $route in ''|*[!0-9]*) route=- ;; esac
+    _ip4 "$src" || src=-
+    _v "/sys/class/net/$dev/mtu"; mtu=$v
+    case $mtu in *[!0-9]*) mtu=- ;; esac
+    low=$(_mtu_low "$dev")
+    printf 'dst %s dev %s mtu %s route %s lower %s src %s\n' "$a" "$dev" "$mtu" "$route" "$low" "$src"
+    eff=-
+    for x in "$mtu" "$route" "$low"; do
+      case $x in -|*[!0-9]*) continue ;; esac
+      if [ "$eff" = - ] || [ "$x" -lt "$eff" ]; then eff=$x; fi
+    done
+    if [ "$eff" != - ]; then ips+=("$a"); effs+=("$eff"); fi
+  done
+  if ! command -v ping >/dev/null 2>&1; then echo 'ping -'; return 0; fi
+  for k in "${!ips[@]}"; do
+    _ping2 "${ips[$k]}" "${effs[$k]}" &
+    j=$((j + 1))
+    if [ "$j" -ge 16 ]; then wait; j=0; fi
+  done
+  wait
+}
+# Lock waits of every OCFS2 on the node (locking_state, read by LOCKSTATE_AWK up to a byte
+# budget for all of them together) and the state of each DLM domain
+_locks() {
+  local d u f k fs=- now left used=0 line
+  if grep -qs ' /sys/kernel/debug debugfs ' /proc/self/mounts; then echo 'debugfs 1'; else echo 'debugfs 0'; fi
+  # without CONFIG_OCFS2_FS_STATS every wait reads 0, which is no "nobody waits"
+  k=$(uname -r 2>/dev/null)
+  case $k in
+    ''|*[!A-Za-z0-9.+_~-]*) ;;
+    *) if [ -r "/boot/config-$k" ]; then
+         if grep -qs '^CONFIG_OCFS2_FS_STATS=y' "/boot/config-$k"; then fs=1; else fs=0; fi
+       fi ;;
+  esac
+  printf 'fs_stats %s\n' "$fs"
+  now=${EPOCHREALTIME//[!0-9]/}
+  printf 'now %s\n' "${now:--}"
+  if [ -d /sys/kernel/debug/ocfs2 ]; then
+    echo 'ocfs2 1'
+    for d in /sys/kernel/debug/ocfs2/*/; do
+      f=${d}locking_state
+      [ -r "$f" ] || continue
+      u=${d%/}; u=${u##*/}
+      printf 'fs %s\n' "${u//[![:graph:]]/?}"
+      left=$((%%LOCKS_READ_MAX%% - used))
+      if [ "$left" -le 0 ]; then echo 'over'; continue; fi
+      while IFS= read -r line; do
+        case $line in
+          'end '*) k=${line#end }
+                   case $k in ''|*[!0-9]*) ;; *) used=$((used + k)) ;; esac ;;
+        esac
+        printf '%s\n' "$line"
+      done < <(head -c $((left + 1)) -- "$f" | awk -v now="${now:-0}" -v lim="$left" -v top=%%LOCK_WAITERS_MAX%% -v tops=%%LOCK_SLOW_MAX%% '%%LOCKSTATE_AWK%%')
+    done
+  else
+    echo 'ocfs2 0'
+  fi
+  [ -d /sys/kernel/debug/o2dlm ] || return 0
+  for d in /sys/kernel/debug/o2dlm/*/; do
+    u=${d%/}; u=${u##*/}
+    case $u in *[!0-9A-Fa-f]*) continue ;; esac
+    [ "${#u}" -eq 32 ] || continue
+    [ -r "${d}dlm_state" ] || continue
+    printf 'dlm %s\n' "$u"
+    head -c 16384 "${d}dlm_state" | grep -E '^(Domain|Thread Pid|Domain Map|Live Map|Lock Resources|Lists|Dead Node|Recovery Pid|Recovery Map):' | sed 's/^/= /'
   done
 }
 '''
@@ -555,22 +1055,41 @@ _ocfs2_devs() {
 '''
 
 
+def _filled(text):
+    """The script text with its constants in: the bash reads the same numbers as the parser."""
+    for key, val in (('PP_FILE_MAX', PP_FILE_MAX), ('PP_KEYS_MAX', PP_KEYS_MAX),
+                     ('RESULT_FILE_MAX', RESULT_FILE_MAX), ('RESULT_KEYS_MAX', RESULT_KEYS_MAX),
+                     ('BOOT_KERNELS_MAX', BOOT_KERNELS_MAX), ('BOOT_MODULES', ' '.join(BOOT_MODULES)),
+                     ('MTU_DESTS_MAX', MTU_DESTS_MAX), ('LOCKS_READ_MAX', LOCKS_READ_MAX),
+                     ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
+                     ('LOCKSTATE_AWK', LOCKSTATE_AWK)):
+        text = text.replace(f'%%{key}%%', str(val))
+    left = re.search(r'%%[A-Z_]+%%', text)
+    if left:
+        raise ValueError(f'{left.group(0)} has no value in the probe script')
+    return text
+
+
+_HEALTH_FUNCS = _filled(_HEALTH_FUNCS)
+
+
 def _functions(text):
     return re.findall(r'^(_[a-z0-9_]+)\(\) \{', text, re.M)
 
 
-def _script(sections, funcs, header, sentinel):
+def _script(sections, funcs, header, sentinel, timeout):
     names = _functions(_FRAME) + _functions(funcs)
     body = [_FRAME, funcs, 'export -f ' + ' '.join(n for n in names if n not in ('_cap', '_sec')),
-            f"echo '{header}'"]
+            f'PP_STOP={timeout - BUDGET_MARGIN}', f'PP_MIN={SECTION_MIN}', f"echo '{header}'"]
     for name, secs, cap, fn in sections:
         body.append(f'_sec {name} {secs} {cap} {fn}')
     body.append(f"echo '{sentinel}'")
     return '\n'.join(body) + '\n'
 
 
-HEALTH_SCRIPT = _script(_HEALTH_SECTIONS, _HEALTH_FUNCS, HEADER, SENTINEL)
-FULL_SCRIPT = _script(_HEALTH_SECTIONS + _FULL_SECTIONS, _HEALTH_FUNCS + _FULL_FUNCS, HEADER, SENTINEL)
+HEALTH_SCRIPT = _script(_HEALTH_SECTIONS, _HEALTH_FUNCS, HEADER, SENTINEL, HEALTH_TIMEOUT)
+FULL_SCRIPT = _script(_HEALTH_SECTIONS + _FULL_SECTIONS, _HEALTH_FUNCS + _FULL_FUNCS, HEADER, SENTINEL,
+                      FULL_TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
@@ -579,8 +1098,8 @@ FULL_SCRIPT = _script(_HEALTH_SECTIONS + _FULL_SECTIONS, _HEALTH_FUNCS + _FULL_F
 
 def split_answer(out, header=HEADER, sentinel=SENTINEL):
     """(sections, error) of a framed answer. sections: {name: {'state', 'rc', 'lines'}} with
-    state 'ok', 'absent', 'timeout', 'failed' or 'cut'; error is None, or why the answer as
-    a whole cannot be read (then sections is empty).
+    state 'ok', 'absent', 'timeout', 'skipped', 'failed' or 'cut'; error is None, or why the
+    answer as a whole cannot be read (then sections is empty).
 
     Parsing starts at the last header line: whatever a login printed before the script ran
     (a banner of ~/.bashrc) cannot pose as part of the answer. A line outside the frame, or
@@ -634,7 +1153,8 @@ def split_answer(out, header=HEADER, sentinel=SENTINEL):
             cur['rc'] = rc
             if cur['state'] == 'open':
                 cur['state'] = ('ok' if rc == 0 else 'absent' if rc == RC_ABSENT
-                                else 'timeout' if rc in RC_TIMEOUT else 'failed')
+                                else 'timeout' if rc in RC_TIMEOUT
+                                else 'skipped' if rc == RC_SKIPPED else 'failed')
             cur = None
             continue
         return {}, 'a line of the answer stands outside the frame'
@@ -651,6 +1171,7 @@ def _why(sec):
         return 'the node did not answer this part'
     return {'cut': 'the answer of this part was cut short',
             'timeout': 'this part did not finish in time',
+            'skipped': 'the probe had no time left for this part',
             'failed': f"this part failed (exit code {sec.get('rc')})"}.get(sec['state'], 'not readable')
 
 
@@ -691,6 +1212,13 @@ def _int(text, lo=None, hi=None):
 
 def _opt_int(text, lo=None, hi=None):
     return None if text == '-' else _int(text, lo, hi)
+
+
+def _big(text):
+    # counters that run for the uptime of a node: nanoseconds of lock time, a clock in us
+    if not isinstance(text, str) or not re.match(r'^[0-9]{1,20}\Z', text):
+        raise _Odd(f'not a counter: {str(text)[:40]!r}')
+    return int(text)
 
 
 def _ipv4(text):
@@ -986,12 +1514,18 @@ def _int_list(text, hi):
 
 
 @_defaults(debugfs=None, available=None, live_regions=None, quorum_regions=None, failed_regions=None,
-           livenodes=None, regions={})
+           livenodes=None, connected=None, regions={})
 def parse_o2hb(sec):
     """debugfs (bool, mounted), available (bool, the o2hb directory is there), live_regions,
     quorum_regions, failed_regions (sorted region numbers, None when the file could not be
-    read), livenodes (o2cb node numbers), regions {UUID: {'num' int|None, 'elapsed_ms'
-    int|None, 'pinned' int|None, 'livenodes' [int]}}."""
+    read), livenodes (o2cb node numbers), connected (the node numbers o2net has a connection
+    to, None when not readable: older kernels lack the file), regions {UUID: {'num' int|None,
+    'elapsed_ms' int|None, 'pinned' int|None, 'livenodes' [int]}}.
+
+    A region number is the node's own: the same region can have another number on the next
+    node, so regions are matched by UUID and mapped through regions[UUID]['num']. pinned 1 is
+    a region the kernel keeps while there are mounts and 3 or fewer quorum regions; o2cb's
+    remove-heartbeat then exits 0 and changes nothing in the kernel."""
     lines, bad = _body(sec, parse_o2hb.defaults)
     if bad:
         return bad
@@ -1010,6 +1544,12 @@ def parse_o2hb(sec):
             hi = 31 if m.group(1) != 'livenodes' else 254
             got[m.group(1)] = None if m.group(3) is None else _int_list(m.group(3), hi)
             continue
+        m = re.match(r'^connected( = (.*)| \?)\Z', line)
+        if m:
+            if 'connected' in got:
+                raise _Odd('twice')
+            got['connected'] = None if m.group(2) is None else _int_list(m.group(2), 254)
+            continue
         m = re.match(r'^hbregion (\S+) (\S+) (\S+) (\S+) = (.*)\Z', line)
         if m and _UUID32.match(m.group(1)):
             got['regions'][m.group(1).upper()] = {
@@ -1027,17 +1567,25 @@ def parse_o2hb(sec):
     return out
 
 
-@_defaults(units={}, instances={}, instances_known=False, dropins={}, sysctl={}, fstrim_last=None)
+@_defaults(units={}, instances={}, instances_known=False, fsck_units={}, fsck_known=False, dropins={}, sysctl={},
+           fstrim_last=None, hold=None, hold_marker=None)
 def parse_units(sec):
     """units {unit: {'enabled' str|None, 'active' str|None}} for every unit in UNITS (None:
     systemctl gave no answer, the unit file most likely does not exist), instances
     {storeid: {'unit', 'load', 'active', 'sub', 'enabled'}} of pegaprox-ocfs2@, instances_known
-    (bool: systemctl listed them), dropins {'o2cb' bool, 'ocfs2' bool}, sysctl
-    {'panic_on_oops' int|None, 'panic' int|None}, fstrim_last (str|None)."""
+    (bool: systemctl listed them), fsck_units {storeid: {'unit', 'load', 'active', 'sub'}} of
+    pegaprox-ocfs2-fsck@ and fsck_known the same way, dropins {'o2cb' bool, 'ocfs2' bool},
+    sysctl {'panic_on_oops' int|None, 'panic' int|None}, fstrim_last (str|None).
+
+    hold_marker: True while the node holds the maintenance marker /run/pegaprox/ocfs2-maint
+    (it left its domain), False without it, None when the answer did not say - unknown, as
+    it is for an answer of an older probe. hold: the epoch the marker carries, None for no
+    marker or one whose time cannot be read."""
     lines, bad = _body(sec, parse_units.defaults)
     if bad:
         return bad
-    units, inst, drop, sysctl, fstrim, inst_rc = {}, {}, {}, {}, None, None
+    units, inst, fsck, drop, sysctl, fstrim, inst_rc, fsck_rc = {}, {}, {}, {}, {}, None, None, None
+    hold, marker = None, None
     for line in lines:
         parts = line.split(' ')
         if parts[0] == 'unit' and len(parts) == 4 and parts[1] in UNITS:
@@ -1051,6 +1599,17 @@ def parse_units(sec):
                                 'sub': parts[4][:32], 'enabled': None if parts[5] == '-' else parts[5][:32]}
         elif parts[0] == 'inst_rc' and len(parts) == 2:
             inst_rc = _int(parts[1])
+        elif parts[0] == 'fsckinst' and len(parts) == 5:
+            m = re.match(r'^pegaprox-ocfs2-fsck@(.+)\.service\Z', parts[1])
+            if not m or not _STOREID.match(m.group(1)):
+                raise _Odd('fsck unit')
+            fsck[m.group(1)] = {'unit': parts[1], 'load': parts[2][:32], 'active': parts[3][:32],
+                                'sub': parts[4][:32]}
+        elif parts[0] == 'fsckinst_rc' and len(parts) == 2 and fsck_rc is None:
+            fsck_rc = _int(parts[1])
+        elif parts[0] == 'hold' and len(parts) == 2 and marker is None:
+            marker = parts[1] != '-'
+            hold = None if parts[1] in ('-', '?') else _int(parts[1], 0, 10 ** 12)
         elif parts[0] == 'dropin' and len(parts) == 3 and parts[1] in ('o2cb', 'ocfs2') and parts[2] in '01':
             drop[parts[1]] = parts[2] == '1'
         elif parts[0] == 'sysctl' and len(parts) == 3 and parts[1] in ('panic_on_oops', 'panic'):
@@ -1062,8 +1621,9 @@ def parse_units(sec):
     if set(units) != set(UNITS) or set(drop) != {'o2cb', 'ocfs2'} or set(sysctl) != {'panic_on_oops', 'panic'} \
             or inst_rc is None:
         raise _Odd('a line is missing')
-    return _blank('ok', units=units, instances=inst, instances_known=inst_rc == 0, dropins=drop,
-                  sysctl=sysctl, fstrim_last=fstrim)
+    return _blank('ok', units=units, instances=inst, instances_known=inst_rc == 0, fsck_units=fsck,
+                  fsck_known=fsck_rc == 0, dropins=drop, sysctl=sysctl, fstrim_last=fstrim, hold=hold,
+                  hold_marker=marker)
 
 
 def mount_options(opts):
@@ -1153,12 +1713,27 @@ def _fs_fields(text):
     return dict(re.findall(r'([A-Za-z]+): (\S+)', text))
 
 
+def _features(fields):
+    """{'compat', 'incompat', 'ro_compat' int|None, 'refcount', 'unwritten' bool|None} of the
+    fs_state Features line; a value that is no hex number stays None, and so does what
+    follows from it."""
+    def num(key):
+        v = fields.get(key)
+        return int(v, 16) if v and re.match(r'^0x[0-9A-Fa-f]{1,8}\Z', v) else None
+    inc, ro = num('Incompat'), num('ROcompat')
+    return {'compat': num('Compat'), 'incompat': inc, 'ro_compat': ro,
+            'refcount': None if inc is None else bool(inc & INCOMPAT_REFCOUNT),
+            'unwritten': None if ro is None else bool(ro & ROCOMPAT_UNWRITTEN)}
+
+
 @_defaults(debugfs=None, available=None, volumes={})
 def parse_fs_state(sec):
     """debugfs (bool), available (bool: OCFS2 has a debugfs directory, it is loaded),
     volumes {UUID: {'device' maj:min, 'label', 'block_size', 'cluster_size',
     'recovery_nodes' [int] (nodes being recovered, [] for none), 'la_state', 'la_size_bits',
-    'la_default_bits', 'la_win_moves', 'local_allocs', 'global_allocs' int|None}}."""
+    'la_default_bits', 'la_win_moves', 'local_allocs', 'global_allocs' int|None, 'features'
+    (see _features; None when the line was not there)}}. reflink needs refcount, fallocate
+    without written zeros needs unwritten."""
     lines, bad = _body(sec, parse_fs_state.defaults)
     if bad:
         return bad
@@ -1176,7 +1751,8 @@ def parse_fs_state(sec):
             cur = vols[uuid.upper()] = {'device': None, 'label': None, 'block_size': None,
                                         'cluster_size': None, 'recovery_nodes': None, 'la_state': None,
                                         'la_size_bits': None, 'la_default_bits': None,
-                                        'la_win_moves': None, 'local_allocs': None, 'global_allocs': None}
+                                        'la_win_moves': None, 'local_allocs': None, 'global_allocs': None,
+                                        'features': None}
         elif line.startswith('= ') and cur is not None and ' => ' in line:
             key, _sep, rest = line[2:].partition(' => ')
             f = _fs_fields(rest)
@@ -1187,6 +1763,8 @@ def parse_fs_state(sec):
             elif key == 'Sizes':
                 cur['block_size'] = _opt_int(f.get('Block', '-'))
                 cur['cluster_size'] = _opt_int(f.get('Cluster', '-'))
+            elif key == 'Features':
+                cur['features'] = _features(f)
             elif key == 'Recovery':
                 nodes = rest.partition('Nodes:')[2].strip()
                 cur['recovery_nodes'] = [] if nodes in ('', 'None') else _int_list(nodes, 254)
@@ -1283,10 +1861,15 @@ def _tmo(text):
     return _int(text, 0, 2 ** 31)
 
 
+_WWN = re.compile(r'^0x[0-9a-f]{16}\Z')
+
+
 @_defaults(available=None, rports={})
 def parse_fc(sec):
     """available (bool, the FC transport class is loaded), rports {name: {'port_state',
-    'fast_io_fail_tmo' int|None ('off'), 'dev_loss_tmo' int|None, 'devices' [sdX]}}."""
+    'fast_io_fail_tmo' int|None ('off'), 'dev_loss_tmo' int|None, 'port_name', 'node_name'
+    (0x and 16 hex digits, None when it is not that), 'devices' [sdX]}}. Paths whose remote
+    ports share a node name lead to one array."""
     lines, bad = _body(sec, parse_fc.defaults)
     if bad:
         return bad
@@ -1295,9 +1878,11 @@ def parse_fc(sec):
         parts = line.split(' ')
         if parts[0] == 'fc' and len(parts) == 2 and parts[1] in '01' and available is None:
             available = parts[1] == '1'
-        elif parts[0] == 'rport' and len(parts) == 5 and _RPORT.match(parts[1]):
+        elif parts[0] == 'rport' and len(parts) == 7 and _RPORT.match(parts[1]):
             rports[parts[1]] = {'port_state': parts[2].replace('?', ' ')[:32],
                                 'fast_io_fail_tmo': _tmo(parts[3]), 'dev_loss_tmo': _tmo(parts[4]),
+                                'port_name': parts[5] if _WWN.match(parts[5]) else None,
+                                'node_name': parts[6] if _WWN.match(parts[6]) else None,
                                 'devices': []}
         elif parts[0] == 'dev' and len(parts) == 3 and parts[1] in rports and _BLK.match(parts[2]):
             rports[parts[1]]['devices'].append(parts[2])
@@ -1386,12 +1971,18 @@ def parse_mp_extra(sec):
     return _blank('ok', running=running, queueing=q, config=cfg, pve_wwids=sorted(set(pve)))
 
 
+_ACCESS = re.compile(r'^[a-z/-]{1,32}\Z')
+
+
 @_defaults(maps={}, mounted=[], swaps=[])
 def parse_blockdev(sec):
     """maps {wwid: {'dm' dm-N, 'maj_min', 'size_bytes' int|None, 'discard_max_bytes' int|None,
     'holders' [name], 'slaves' [{'name', 'state', 'provisioning_mode', 'vendor', 'model',
-    'serial'}]}} of every multipath map, read from sysfs; mounted [maj:min] of every mount;
-    swaps [device]."""
+    'serial', 'dev_t', 'dh_state', 'access_state', 'preferred'}]}} of every multipath map,
+    read from sysfs; mounted [maj:min] of every mount; swaps [device]. dh_state is the
+    device handler ('alua', 'rdac', 'detached'), access_state the ALUA state of the path
+    ('active/optimized', 'active/non-optimized', 'standby', ...), preferred the array's
+    preferred path bit; all None where sysfs has no such file."""
     lines, bad = _body(sec, parse_blockdev.defaults)
     if bad:
         return bad
@@ -1416,13 +2007,24 @@ def parse_blockdev(sec):
             by_dm[parts[1]]['slaves'].append({
                 'name': parts[2], 'state': None if parts[3] == '-' else parts[3][:32],
                 'provisioning_mode': None if parts[4] == '-' else parts[4][:32],
-                'vendor': None, 'model': None, 'serial': None})
+                'vendor': None, 'model': None, 'serial': None, 'dev_t': None, 'dh_state': None,
+                'access_state': None, 'preferred': None})
         elif kind in ('vendor', 'model', 'serial') and len(parts) >= 4 and parts[1] in by_dm:
             slave = next((s for s in by_dm[parts[1]]['slaves'] if s['name'] == parts[2]), None)
             if slave is None:
                 raise _Odd(kind)
             val = ' '.join(parts[3:]).strip()
             slave[kind] = None if val in ('', '-') else val[:64]
+        elif kind == 'alua' and len(parts) == 7 and parts[1] in by_dm:
+            slave = next((s for s in by_dm[parts[1]]['slaves'] if s['name'] == parts[2]), None)
+            if slave is None or not (parts[3] == '-' or _MAJMIN.match(parts[3])):
+                raise _Odd('alua')
+            if parts[5] != '-' and not _ACCESS.match(parts[5]):
+                raise _Odd('access state')
+            slave['dev_t'] = None if parts[3] == '-' else parts[3]
+            slave['dh_state'] = None if parts[4] == '-' else parts[4][:16]
+            slave['access_state'] = None if parts[5] == '-' else parts[5]
+            slave['preferred'] = None if parts[6] == '-' else _int(parts[6], 0, 1)
         elif kind == 'mnt' and len(parts) == 2:
             if _MAJMIN.match(parts[1]):
                 mounted.add(parts[1])
@@ -1437,25 +2039,64 @@ def parse_blockdev(sec):
     return _blank('ok', maps=maps, mounted=sorted(mounted), swaps=swaps)
 
 
-@_defaults(lines=[], counts={}, last={})
+_KCLOCK = re.compile(r'^~~kclock ([0-9]{1,15}(?:\.[0-9]{1,9})?) ([0-9]{1,15}(?:\.[0-9]{1,9})?)\Z')
+_ISO_HEAD = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})(?= |\Z)')
+# drift below this is left alone: a line keeps the time dmesg gave it
+_KCLOCK_MIN_S = 0.5
+
+
+def _shifted(line, secs):
+    """`line` with the dmesg time at its start moved by `secs`, in the same form; as it is
+    when it starts with no time."""
+    m = _ISO_HEAD.match(line)
+    if not m:
+        return line
+    try:
+        at = datetime.datetime.strptime(m.group(1) + m.group(3).replace(':', ''), '%Y-%m-%dT%H:%M:%S%z')
+    except ValueError:
+        return line
+    frac = int((m.group(2) or ',0')[1:7].ljust(6, '0')) / 1e6
+    t = at + datetime.timedelta(seconds=frac + secs)
+    stamp = t.strftime('%Y-%m-%dT%H:%M:%S') + f',{t.microsecond:06d}' + m.group(3)
+    return stamp + line[m.end():]
+
+
+@_defaults(lines=[], counts={}, last={}, clock_drift_s=None)
 def parse_kmsg(sec):
     """lines [str] (the filtered kernel messages, oldest first, at most 300), counts {kind:
-    int} and last {kind: line} for every kind of KMSG_KINDS."""
+    int} and last {kind: line} for every kind of KMSG_KINDS. clock_drift_s: how far dmesg's
+    times run early (ktime minus cpu_clk), None where the node did not say; from half a second
+    on, the times of the lines are put right by it."""
     lines, bad = _body(sec, parse_kmsg.defaults)
     if bad:
         return bad
+    drift = None
+    if lines:
+        m = _KCLOCK.match(lines[0])
+        if m:
+            drift = round((float(m.group(1)) - float(m.group(2))) / 1000.0, 3)
+            lines = lines[1:]
     if not lines or not re.match(r'^~~klog 0\Z', lines[-1]):
         raise _Odd('the kernel log could not be read')
     kept = [ln for ln in lines[:-1] if ln.strip()]
+    if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
+        kept = [_shifted(ln, drift) for ln in kept]
+    counts, last = kmsg_counts(kept)
+    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
+
+
+def kmsg_counts(lines):
+    """counts {kind: int} and last {kind: line} of kernel lines: each line counts for the first
+    kind of KMSG_KINDS that matches it."""
     counts = {k: 0 for k, _p in KMSG_KINDS}
     last = {}
-    for ln in kept:
+    for ln in lines:
         for kind, pat in KMSG_KINDS:
             if pat.search(ln):
                 counts[kind] += 1
                 last[kind] = ln[:400]
                 break
-    return _blank('ok', lines=kept, counts=counts, last=last)
+    return counts, last
 
 
 @_defaults(enabled=None, running=None, status=None)
@@ -1558,26 +2199,595 @@ def parse_net(sec):
     return _blank('ok', addrs=addrs, ifaces=ifaces, listen_7777=listen)
 
 
-@_defaults(files={})
+def _kv_files(lines, heads):
+    """{(head, name): {KEY: value}} of the blocks _kv in the script prints, each opened by a
+    line '<head> <name>' with a head of `heads`. A value over PP_VALUE_MAX characters is None,
+    never the start of it. A file the script had to cut makes the whole section unknown:
+    what is missing could be any key."""
+    out, cur = {}, None
+    for line in lines:
+        head, sp, rest = line.partition(' ')
+        if head in heads and sp:
+            cur = out.setdefault((head, rest[:64]), {})
+        elif head == 'kv' and sp and cur is not None:
+            k, _sep, v = rest.partition('=')
+            if _KEY.match(k):
+                v = v.strip()
+                cur[k] = v if len(v) <= PP_VALUE_MAX else None
+        elif line == 'cut':
+            raise _Odd('a file is larger than the probe reads')
+        else:
+            raise _Odd(line[:20])
+    return out
+
+
+@_defaults(files={}, results={})
 def parse_pp_conf(sec):
     """files {name: {KEY: value}} of /etc/pegaprox/ocfs2/*.conf ({} when the directory is not
-    there)."""
+    there), results {storeid: {KEY: value}} of what the fsck unit left of its last run
+    (/var/lib/pegaprox/ocfs2-fsck-<storeid>.result). A value longer than PP_VALUE_MAX is None
+    (unknown), never cut short; a file over PP_FILE_MAX bytes or PP_KEYS_MAX keys makes the
+    section unknown."""
     lines, bad = _body(sec, parse_pp_conf.defaults)
     if bad:
         return bad
     if not lines or lines[0] not in ('dir 0', 'dir 1'):
         raise _Odd('first line')
-    files, cur = {}, None
-    for line in lines[1:]:
-        if line.startswith('file '):
-            cur = files.setdefault(line[5:][:64], {})
-        elif line.startswith('kv ') and cur is not None:
-            k, _sep, v = line[3:].partition('=')
-            if _KEY.match(k):
-                cur[k] = v.strip()[:512]
+    got = _kv_files(lines[1:], ('file', 'result') if lines[0] == 'dir 1' else ('result',))
+    files, results = {}, {}
+    for (head, name), kv in got.items():
+        if head == 'file':
+            files[name] = kv
+        elif not _STOREID.match(name):
+            raise _Odd('result file')
         else:
-            raise _Odd(line[:20])
-    return _blank('ok', files=files)
+            results[name] = kv
+    return _blank('ok', files=files, results=results)
+
+
+@_defaults(present=None, states={})
+def parse_trim_state(sec):
+    """present (bool: /var/lib/pegaprox/ocfs2-trim is there), states {storeid: {KEY: value}}
+    of the <storeid>.state files the node's trim run leaves (FORMAT, STOREID, AT, RESULT,
+    LAST_AT, LAST_BY, LAST_BYTES, ERROR), read the way parse_pp_conf reads its files."""
+    lines, bad = _body(sec, parse_trim_state.defaults)
+    if bad:
+        return bad
+    if not lines or lines[0] not in ('dir 0', 'dir 1'):
+        raise _Odd('first line')
+    states = {}
+    for (_head, name), kv in _kv_files(lines[1:], ('file',) if lines[0] == 'dir 1' else ()).items():
+        sid = name[:-len('.state')] if name.endswith('.state') else ''
+        if not _STOREID.match(sid):
+            raise _Odd('state file')
+        states[sid] = kv
+    return _blank('ok', present=lines[0] == 'dir 1', states=states)
+
+
+_HBW_REGION = re.compile(r'^region ([0-9A-Fa-f]{32}) num ([0-9]{1,2}) cur ([0-9]{1,12}) p1h ([0-9]{1,12}) '
+                         r'p24h ([0-9]{1,12}) t25 ([0-9]{1,12}) t50 ([0-9]{1,12}) n25 ([0-9]{1,9}) '
+                         r'n50 ([0-9]{1,9})\Z')
+_HBW_KEYS = ('started', 'now', 'step', 'dead_ms', 'o2hb', 'failed')
+
+
+@_defaults(present=None, clock=None, started=None, now=None, step=None, dead_ms=None, o2hb=None, regions={},
+           failed_last=None, failed_max=None)
+def parse_hbwatch(sec):
+    """What the heartbeat watch of the node keeps in /run/pegaprox-ocfs2/hbwatch: present
+    (bool), clock (the node's epoch at this look, to tell a watch that stopped writing),
+    started, now (epoch of its last write), step (seconds between samples), dead_ms (the dead
+    time it works with, None when it could not read one), o2hb (bool: the heartbeat was
+    there), regions {UUID: {'num', 'cur', 'p1h', 'p24h' (ms: last sample, peak of the last
+    hour and day), 't25', 't50' (epoch of the last sample at 25 and 50 % of the dead time,
+    0 never), 'n25', 'n50' (how often since it started)}}, failed_last (epoch, 0 never) and
+    failed_max. The watch replaces the file whole: one of another version, without its end
+    line or with a line it does not write is unknown."""
+    lines, bad = _body(sec, parse_hbwatch.defaults)
+    if bad:
+        return bad
+    if len(lines) < 2 or not lines[0].startswith('clock ') or lines[1] not in ('file 0', 'file 1'):
+        raise _Odd('first lines')
+    clock = _opt_int(lines[0][6:])
+    out = _blank('ok', **_fresh(parse_hbwatch.defaults))
+    out.update(present=lines[1] == 'file 1', clock=clock)
+    if not out['present']:
+        if len(lines) > 2:
+            raise _Odd('lines without a file')
+        return out
+    body = []
+    for ln in lines[2:]:
+        if not ln.startswith('w '):
+            raise _Odd(ln[:20])
+        body.append(ln[2:])
+    if not body or body[0] != 'hbwatch 1':
+        raise _Odd('a heartbeat watch file of another version')
+    if body[-1] != 'end' or body.count('end') != 1:
+        raise _Odd('the heartbeat watch file did not end')
+    got, regions = {}, {}
+    for ln in body[1:-1]:
+        parts = ln.split(' ')
+        key = parts[0]
+        if key in got:
+            raise _Odd('twice')
+        if key in ('started', 'now', 'step') and len(parts) == 2:
+            got[key] = _int(parts[1])
+        elif key == 'dead_ms' and len(parts) == 2:
+            got[key] = _opt_int(parts[1], 0, 10 ** 6)
+        elif key == 'o2hb' and len(parts) == 2 and parts[1] in ('0', '1'):
+            got[key] = parts[1] == '1'
+        elif key == 'failed' and len(parts) == 3:
+            got[key] = (_int(parts[1]), _int(parts[2]))
+        elif key == 'region':
+            m = _HBW_REGION.match(ln)
+            if not m or m.group(1).upper() in regions:
+                raise _Odd('region')
+            regions[m.group(1).upper()] = dict(zip(('num', 'cur', 'p1h', 'p24h', 't25', 't50', 'n25', 'n50'),
+                                                   (int(x) for x in m.groups()[1:])))
+        else:
+            raise _Odd(key[:20])
+    if set(got) != set(_HBW_KEYS):
+        raise _Odd('a line is missing')
+    out.update(started=got['started'], now=got['now'], step=got['step'], dead_ms=got['dead_ms'],
+               o2hb=got['o2hb'], regions=regions, failed_last=got['failed'][0], failed_max=got['failed'][1])
+    return out
+
+
+DMSTAT_FIELDS = ('reads', 'read_merges', 'read_sectors', 'read_ms', 'writes', 'write_merges', 'write_sectors',
+                 'write_ms', 'in_flight', 'io_ms', 'queue_ms', 'discards', 'discard_merges', 'discard_sectors',
+                 'discard_ms', 'flushes', 'flush_ms')
+
+
+@_defaults(uptime_ms=None, boot_id=None, maps={})
+def parse_dmstat(sec):
+    """uptime_ms and boot_id (a reboot changes it and every counter starts again), maps
+    {wwid: {'dm', and per DMSTAT_FIELDS the counter of /sys/block/dm-N/stat}}: 11, 15 or 17 of
+    them as the kernel has them, the rest None, all None when the file could not be read.
+    A map's latency is the change of write_ms (read_ms) over the change of writes (reads)
+    between two looks of the same boot."""
+    lines, bad = _body(sec, parse_dmstat.defaults)
+    if bad:
+        return bad
+    if not lines or lines[-1] != 'done' or lines.count('done') != 1:
+        raise _Odd('the list did not end')
+    up = boot = None
+    maps, seen = {}, set()
+    for line in lines[:-1]:
+        parts = line.split()
+        if not parts:
+            raise _Odd('empty line')
+        if parts[0] in seen and parts[0] in ('up', 'boot'):
+            raise _Odd('twice')
+        if parts[0] == 'up' and len(parts) == 2:
+            seen.add('up')
+            if parts[1] != '-':
+                if not re.match(r'^[0-9]{1,10}(\.[0-9]{1,3})?\Z', parts[1]):
+                    raise _Odd('uptime')
+                up = int(float(parts[1]) * 1000 + 0.5)
+        elif parts[0] == 'boot' and len(parts) == 2:
+            seen.add('boot')
+            if parts[1] != '-':
+                if not re.match(r'^[0-9a-f-]{36}\Z', parts[1]):
+                    raise _Odd('boot id')
+                boot = parts[1]
+        elif parts[0] == 'stat' and len(parts) >= 4:
+            dm, wwid, vals = parts[1], parts[2], parts[3:]
+            if not _DM.match(dm) or not _WWID.match(wwid) or wwid in maps:
+                raise _Odd('map')
+            row = dict.fromkeys(DMSTAT_FIELDS)
+            if vals != ['-']:
+                if len(vals) not in (11, 15, 17):
+                    raise _Odd('counters')
+                row.update(zip(DMSTAT_FIELDS, (_big(v) for v in vals)))
+            row['dm'] = dm
+            maps[wwid] = row
+        else:
+            raise _Odd(parts[0][:20])
+    if seen != {'up', 'boot'}:
+        raise _Odd('a line is missing')
+    return _blank('ok', uptime_ms=up, boot_id=boot, maps=maps)
+
+
+_PIN = re.compile(r'^[\x21-\x7e]{1,128}\Z')
+
+
+@_defaults(running=None, nextpin=None, pin=None, grubdefault=None, grubenv=None, kernels={}, more=False, odd=0)
+def parse_boot(sec):
+    """What decides the next boot of a node, raw; ocfs2_kernels.next_boot() reads it.
+    running (uname -r), nextpin and pin (what /etc/kernel/next-boot-pin and
+    /etc/kernel/proxmox-boot-pin name, None without a pin), grubdefault (the last GRUB_DEFAULT
+    of /etc/default/grub and grub.d, quotes off, '?' for anything not printable), grubenv
+    {'saved_entry', 'next_entry'} (None each when unset), kernels {release: {'initrd' bool,
+    'missing' [module] of BOOT_MODULES, None when modinfo could not tell}} of every
+    /boot/vmlinuz-*, more (over BOOT_KERNELS_MAX, the list is cut), odd (vmlinuz files whose
+    name is no kernel release). Without its end line the section is unknown."""
+    lines, bad = _body(sec, parse_boot.defaults)
+    if bad:
+        return bad
+    if not lines or lines[-1] != 'done' or lines.count('done') != 1:
+        raise _Odd('the boot list did not end')
+    got, kernels, more, odd = {}, {}, False, 0
+    for line in lines[:-1]:
+        parts = line.split(' ')
+        key = parts[0]
+        if key in ('running', 'nextpin', 'pin', 'grubdefault', 'grubenv') and key in got:
+            raise _Odd('twice')
+        if key == 'running' and len(parts) == 2:
+            if not _KVER.match(parts[1]):
+                raise _Odd('running kernel')
+            got[key] = parts[1]
+        elif key in ('nextpin', 'pin') and len(parts) == 2:
+            if not _PIN.match(parts[1]):
+                raise _Odd(key)
+            got[key] = None if parts[1] == '-' else parts[1]
+        elif key == 'grubdefault' and len(parts) == 2:
+            if len(parts[1]) > 512 or not re.match(r'^[\x21-\x7e]+\Z', parts[1]):
+                raise _Odd(key)
+            got[key] = None if parts[1] == '-' else parts[1]
+        elif key == 'grubenv' and len(parts) == 3:
+            if not all(_PIN.match(p) or (len(p) <= 512 and re.match(r'^[\x21-\x7e]+\Z', p)) for p in parts[1:]):
+                raise _Odd(key)
+            got[key] = {'saved_entry': None if parts[1] == '-' else parts[1],
+                        'next_entry': None if parts[2] == '-' else parts[2]}
+        elif key == 'kernel' and len(parts) == 4 and parts[2] in ('0', '1'):
+            if not _KVER.match(parts[1]) or parts[1] in kernels:
+                raise _Odd('kernel release')
+            if parts[3] == '?':
+                missing = None
+            elif parts[3] == '-':
+                missing = []
+            else:
+                missing = parts[3].split(',')
+                if not all(m in BOOT_MODULES for m in missing) or len(set(missing)) != len(missing):
+                    raise _Odd('module')
+            kernels[parts[1]] = {'initrd': parts[2] == '1', 'missing': missing}
+        elif line == 'more':
+            more = True
+        elif line == 'oddkernel':
+            odd += 1
+        else:
+            raise _Odd(key[:20])
+    if set(got) != {'running', 'nextpin', 'pin', 'grubdefault', 'grubenv'}:
+        raise _Odd('a line is missing')
+    return _blank('ok', kernels=kernels, more=more, odd=odd, **got)
+
+
+def parse_mpath_table(text):
+    """{'features' [str], 'hwhandler' str|None, 'hw_args' [str], 'init_pg' int, 'groups'
+    [{'selector', 'selector_args' [str], 'paths' [maj:min]}]} of one dm-multipath table as
+    `dmsetup table` prints it: <start> <len> multipath <#features> <features...> <#hw>
+    <handler...> <#groups> <first group> then per group <selector> <#args> <args...> <#paths>
+    <#path args> and per path <maj:min> <args...>. Counts that do not add up to the words of
+    the line raise _Odd: a table read halfway would show groups that are not there."""
+    w = text.split()
+
+    def num(i):
+        if i >= len(w) or not _INT.match(w[i]):
+            raise _Odd('a count of the multipath table')
+        return int(w[i])
+
+    if len(w) < 3 or w[2] != 'multipath':
+        raise _Odd('not a multipath table')
+    num(0)
+    num(1)
+
+    def take(i):
+        n = num(i)
+        part = w[i + 1:i + 1 + n]
+        if len(part) != n:
+            raise _Odd('the multipath table ends early')
+        return part, i + 1 + n
+
+    feats, i = take(3)
+    hw, i = take(i)
+    npg, init = num(i), num(i + 1)
+    i += 2
+    groups = []
+    for _g in range(npg):
+        if i >= len(w):
+            raise _Odd('the multipath table ends early')
+        sel = w[i]
+        args, i = take(i + 1)
+        npath, nargs = num(i), num(i + 1)
+        i += 2
+        paths = []
+        for _p in range(npath):
+            if i >= len(w) or not _MAJMIN.match(w[i]):
+                raise _Odd('a path of the multipath table')
+            paths.append(w[i])
+            i += 1 + nargs
+        groups.append({'selector': sel, 'selector_args': args, 'paths': paths})
+    if i != len(w):
+        raise _Odd('the multipath table has more than it counts')
+    return {'features': feats, 'hwhandler': hw[0] if hw else None, 'hw_args': hw[1:], 'init_pg': init,
+            'groups': groups}
+
+
+_MP_NAME = re.compile(r'^[A-Za-z0-9_.:-]{1,128}\Z')
+_MP_WORD = re.compile(r'^[A-Za-z0-9_.-]{1,32}\Z')
+
+
+def _unquote(v):
+    v = v.strip()
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] == '"' else v
+
+
+@_defaults(running=None, maps={}, paths={}, devices=[], multipaths=[])
+def parse_mp_policy(sec):
+    """What dm-multipath runs, per map and path. running (bool: multipathd runs), maps
+    {wwid: {'name', 'features' [str], 'hwhandler' str|None, 'groups' [{'selector',
+    'selector_args', 'paths' [maj:min]}] in the kernel's order, 'failback' str|None,
+    'switch_grp' int|None (multipathd's count of path group switches)}} - features and groups
+    None for a map the kernel table did not list -, paths {maj:min: {'wwid', 'dev', 'prio'
+    int|None, 'checker', 'dm_state'}}, devices and multipaths [{key: value}]: the entries of
+    multipathd's configuration that apply here, in its order (a later one wins key by key).
+    One of the four reads failing, or a table whose counts do not add up, is unknown."""
+    lines, bad = _body(sec, parse_mp_policy.defaults)
+    if bad:
+        return bad
+    running, tables, rows, paths, cfg, rcs = None, {}, {}, {}, {}, {}
+    for line in lines:
+        if line in ('running 0', 'running 1') and running is None:
+            running = line.endswith('1')
+            continue
+        m = re.match(r'^(t_rc|m_rc|p_rc|c_rc) ([0-9]{1,3})\Z', line)
+        if m and m.group(1) not in rcs:
+            rcs[m.group(1)] = int(m.group(2))
+            continue
+        tag, _sp, rest = line.partition(' ')
+        if tag == 't':
+            if rest.strip() == 'No devices found':
+                continue
+            name, sep, table = rest.partition(': ')
+            if not sep or not _MP_NAME.match(name) or name in tables:
+                raise _Odd('table')
+            tables[name] = parse_mpath_table(table)
+        elif tag == 'm':
+            if rest == 'ok':
+                continue
+            f = rest.split('|')
+            if len(f) != 5 or not _MP_NAME.match(f[0]) or not _WWID.match(f[1]) or f[1] in rows:
+                raise _Odd('map')
+            hw = f[4].split()
+            rows[f[1]] = {'name': f[0], 'failback': f[2] if _MP_WORD.match(f[2]) else None,
+                          'switch_grp': int(f[3]) if _INT.match(f[3]) else None,
+                          'hwhandler': hw[1][:32] if len(hw) > 1 else None}
+        elif tag == 'p':
+            if rest == 'ok':
+                continue
+            f = rest.split('|')
+            if len(f) != 6 or not _MAJMIN.match(f[2]) or not _BLK.match(f[1]) or f[2] in paths:
+                raise _Odd('path')
+            paths[f[2]] = {'wwid': f[0] if _WWID.match(f[0]) else None, 'dev': f[1],
+                           'prio': int(f[3]) if _SINT.match(f[3]) else None,
+                           'checker': f[4] if _MP_WORD.match(f[4]) else None,
+                           'dm_state': f[5] if _MP_WORD.match(f[5]) else None}
+        elif tag == 'c':
+            parts = line.split(' ', 4)
+            if len(parts) < 4 or parts[1] not in ('d', 'w') or not _INT.match(parts[2]) \
+                    or not re.match(r'^[a-z_]{1,40}\Z', parts[3]):
+                raise _Odd('configuration')
+            entry = cfg.setdefault((parts[1], int(parts[2])), {})
+            entry[parts[3]] = _unquote(parts[4] if len(parts) == 5 else '')[:256]
+        else:
+            raise _Odd(tag[:20])
+    if running is None:
+        raise _Odd('a line is missing')
+    if running and any(rcs.get(k) != 0 for k in ('t_rc', 'm_rc', 'p_rc', 'c_rc')):
+        raise _Odd('dmsetup or multipathd did not answer')
+    maps = {}
+    for wwid, r in rows.items():
+        t = tables.get(r['name'])
+        maps[wwid] = {'name': r['name'], 'features': t['features'] if t else None,
+                      'hwhandler': t['hwhandler'] if t else r['hwhandler'], 'groups': t['groups'] if t else None,
+                      'failback': r['failback'], 'switch_grp': r['switch_grp']}
+    return _blank('ok', running=running, maps=maps, paths=paths,
+                  devices=[v for (s, _n), v in cfg.items() if s == 'd'],
+                  multipaths=[v for (s, _n), v in cfg.items() if s == 'w'])
+
+
+_NETDEV = re.compile(r'^[A-Za-z0-9._@:-]{1,15}\Z')
+
+
+@_defaults(conns={}, o2net={}, dst={}, ping={}, ping_tool=None, more=False)
+def parse_mtu(sec):
+    """conns {sessionN: portal} of the iSCSI connections, o2net {IPv4: local bool|None} of the
+    o2cb nodes in configfs, dst {IPv4: {'dev', 'mtu', 'route', 'lower', 'src', 'eff'} or None
+    when no route came back}: mtu of the interface, route the MTU of the route itself (a
+    locked one too), lower the smallest below the interface, eff the smallest of the three
+    (int|None each). ping {IPv4: {'small', 'large'}}: exit codes of a 56-byte ping and of one
+    of eff bytes that must not fragment (0 reached; large None when not sent). ping_tool is
+    False when the node has no ping; more: over MTU_DESTS_MAX destinations, the rest untested."""
+    lines, bad = _body(sec, parse_mtu.defaults)
+    if bad:
+        return bad
+    conns, o2net, dst, ping, tool, more = {}, {}, {}, {}, True, False
+
+    def opt(v):
+        return None if v == '-' else _int(v, 0, 1 << 20)
+    for line in lines:
+        parts = line.split(' ')
+        if parts[0] == 'conn' and len(parts) == 3 and _SID.match(parts[1]):
+            conns[parts[1]] = _ipv4(parts[2])
+        elif parts[0] == 'o2net' and len(parts) == 3:
+            o2net[_ipv4(parts[1])] = {'1': True, '0': False}.get(parts[2])
+        elif parts[0] == 'dst' and len(parts) == 3 and parts[2] == 'none':
+            dst[_ipv4(parts[1])] = None
+        elif parts[0] == 'dst' and len(parts) == 12 and parts[2::2] == ['dev', 'mtu', 'route', 'lower', 'src']:
+            ip = _ipv4(parts[1])
+            if not _NETDEV.match(parts[3]) or ip in dst:
+                raise _Odd('route')
+            vals = [opt(parts[5]), opt(parts[7]), opt(parts[9])]
+            known = [v for v in vals if v]
+            dst[ip] = {'dev': parts[3], 'mtu': vals[0], 'route': vals[1], 'lower': vals[2],
+                       'src': None if parts[11] == '-' else _ipv4(parts[11]), 'eff': min(known) if known else None}
+        elif parts[0] == 'ping' and len(parts) == 4:
+            ping[_ipv4(parts[1])] = {'small': _int(parts[2], 0, 255),
+                                     'large': None if parts[3] == '-' else _int(parts[3], 0, 255)}
+        elif line == 'ping -':
+            tool = False
+        elif line == 'more':
+            more = True
+        else:
+            raise _Odd(parts[0][:20])
+    if any(ip not in dst or dst[ip] is None for ip in ping):
+        raise _Odd('a ping without its route')
+    return _blank('ok', conns=conns, o2net=o2net, dst=dst, ping=ping, ping_tool=tool, more=more)
+
+
+def lock_type(name):
+    """What an OCFS2 lock name locks ('inode', 'read/write', 'open', ...), None for no lock name."""
+    return LOCK_TYPES.get(name[0]) if isinstance(name, str) and LOCK_NAME.match(name) else None
+
+
+def lock_inode(name):
+    """The inode (block) number in a lock name of an inode, data, open, read/write, flock or
+    refcount lock: type, 6 pad, 16 hex digits of the block, 8 of the generation. None for
+    other names: a dentry lock names its parent, a superblock lock no inode."""
+    if not (isinstance(name, str) and LOCK_NAME.match(name)) or name[0] not in _LOCK_BLOCK_TYPES \
+            or len(name) < 23:
+        return None
+    return int(name[7:23], 16)
+
+
+def _level(text):
+    v = int(text) if _SINT.match(text) else None
+    if v not in DLM_LEVELS:
+        raise _Odd('lock level')
+    return DLM_LEVELS[v]
+
+
+def _nums(text):
+    return [int(t) for t in text.split() if _INT.match(t) and int(t) <= 254]
+
+
+# dlm_state is read for what it says; a line whose layout is not this keeps None in its
+# fields rather than making every lock of the node unknown
+_DLM_FIELDS = (
+    ('Domain', re.compile(r'^Domain: (\S+)'), ('domain',)),
+    ('Thread Pid', re.compile(r'^Thread Pid: -?[0-9]+\s+Node: ([0-9]{1,3})\s+State: ([A-Z_]+)'), ('node', 'state')),
+    ('Domain Map', re.compile(r'^Domain Map:(.*)\Z'), ('domain_map',)),
+    ('Live Map', re.compile(r'^Live Map:(.*)\Z'), ('live_map',)),
+    ('Lock Resources', re.compile(r'^Lock Resources: ([0-9]+) \(([0-9]+)\)'), ('lockres', 'lockres_total')),
+    ('Lists', re.compile(r'^Lists:(.*)\Z'), ('lists',)),
+    ('Dead Node', re.compile(r'^Dead Node: ([0-9]{1,3})'), ('dead_node',)),
+    ('Recovery Pid', re.compile(r'^Recovery Pid: -?[0-9]+\s+Master: ([0-9]{1,3})\s+State: ([A-Z_]+)'),
+     ('reco_master', 'reco_state')),
+    ('Recovery Map', re.compile(r'^Recovery Map:(.*)\Z'), ('reco_map',)),
+)
+_DLM_KEYS = ('domain', 'node', 'state', 'domain_map', 'live_map', 'lockres', 'lockres_total', 'lists',
+             'dead_node', 'reco_master', 'reco_state', 'reco_map')
+
+
+def _dlm_line(d, text):
+    for head, rx, keys in _DLM_FIELDS:
+        if not text.startswith(head + ':'):
+            continue
+        m = rx.match(text)
+        if not m:
+            return
+        for k, v in zip(keys, m.groups()):
+            if k in ('domain_map', 'live_map', 'reco_map'):
+                d[k] = _nums(v)
+            elif k == 'lists':
+                d[k] = dict(re.findall(r'([A-Za-z]+)=([A-Za-z]+)', v))
+            elif k in ('domain', 'state', 'reco_state'):
+                d[k] = v[:64]
+            else:
+                d[k] = int(v)
+        return
+    raise _Odd('dlm_state line')
+
+
+def _vol():
+    return {'read': True, 'cut': False, 'lockres': None, 'waiting': None, 'busy': None, 'odd': None,
+            'totals': None, 'waiters': [], 'slow': [], 'bytes': None}
+
+
+@_defaults(debugfs=None, available=None, fs_stats=None, now_us=None, volumes={}, dlm={})
+def parse_locks(sec):
+    """Lock waits per OCFS2 volume of the node (UUID as debugfs names it). debugfs (bool),
+    available (bool: OCFS2 has its debugfs directory), fs_stats (True/False from the kernel
+    config: without CONFIG_OCFS2_FS_STATS every wait reads 0; None when /boot holds no
+    config), now_us (the node's clock), volumes {UUID: {'read' (False: the look's byte budget
+    was used up before this volume), 'cut' (only part of it was read), 'lockres', 'waiting',
+    'busy', 'odd' (lines of another layout), 'totals' {'gets_pr', 'gets_ex', 'fail_pr',
+    'fail_ex', 'ns_pr', 'ns_ex'}, 'waiters' [{'name', 'type', 'inode', 'age_us' (None
+    without a clock), 'level', 'requested', 'blocking', 'ro', 'ex'}] oldest first, 'slow'
+    [{'name', 'type', 'inode', 'max_pr_us', 'max_ex_us'}], 'bytes'}}, dlm {UUID: {'domain',
+    'node', 'state', 'domain_map', 'live_map', 'lockres', 'lockres_total', 'lists', 'dead_node',
+    'reco_master', 'reco_state' ('ACTIVE' while it recovers a node), 'reco_map'}}.
+    A volume without its end line, a lock name that is none, or a line the script does not
+    print makes the section unknown."""
+    lines, bad = _body(sec, parse_locks.defaults)
+    if bad:
+        return bad
+    head, vols, dlm = {}, {}, {}
+    cur = dcur = None
+    for line in lines:
+        parts = line.split(' ')
+        key = parts[0]
+        if cur is not None and key not in ('count', 'tot', 'wait', 'slow', 'end', 'over'):
+            raise _Odd('a volume without its end')
+        if key in ('debugfs', 'ocfs2') and len(parts) == 2 and parts[1] in ('0', '1') and key not in head:
+            head[key] = parts[1] == '1'
+        elif key == 'fs_stats' and len(parts) == 2 and parts[1] in ('0', '1', '-') and key not in head:
+            head[key] = None if parts[1] == '-' else parts[1] == '1'
+        elif key == 'now' and len(parts) == 2 and key not in head:
+            head[key] = None if parts[1] == '-' else _big(parts[1])
+        elif key == 'fs' and len(parts) == 2:
+            if not _UUID32.match(parts[1]) or parts[1].upper() in vols:
+                raise _Odd('volume')
+            cur = vols[parts[1].upper()] = _vol()
+            dcur = None
+        elif key == 'over' and len(parts) == 1 and cur is not None and cur['lockres'] is None:
+            cur['read'], cur['cut'] = False, True
+            cur = None
+        elif key == 'count' and len(parts) == 6 and cur is not None and cur['lockres'] is None:
+            cur['lockres'], cur['waiting'], cur['busy'], cur['odd'] = (_int(p) for p in parts[1:5])
+            if parts[5] not in ('0', '1'):
+                raise _Odd('cut')
+            cur['cut'] = parts[5] == '1'
+        elif key == 'tot' and len(parts) == 7 and cur is not None and cur['lockres'] is not None:
+            cur['totals'] = dict(zip(('gets_pr', 'gets_ex', 'fail_pr', 'fail_ex', 'ns_pr', 'ns_ex'),
+                                     (_big(p) for p in parts[1:])))
+        elif key == 'wait' and len(parts) == 8 and cur is not None and cur['totals'] is not None:
+            if not LOCK_NAME.match(parts[1]):
+                raise _Odd('lock name')
+            age = -1 if parts[2] == '-1' else _big(parts[2])
+            cur['waiters'].append({'name': parts[1], 'type': lock_type(parts[1]), 'inode': lock_inode(parts[1]),
+                                   'age_us': None if age < 0 else age, 'level': _level(parts[3]),
+                                   'requested': _level(parts[4]), 'blocking': _level(parts[5]),
+                                   'ro': _int(parts[6]), 'ex': _int(parts[7])})
+        elif key == 'slow' and len(parts) == 4 and cur is not None and cur['totals'] is not None:
+            if not LOCK_NAME.match(parts[1]):
+                raise _Odd('lock name')
+            cur['slow'].append({'name': parts[1], 'type': lock_type(parts[1]), 'inode': lock_inode(parts[1]),
+                                'max_pr_us': _big(parts[2]), 'max_ex_us': _big(parts[3])})
+        elif key == 'end' and len(parts) == 2 and cur is not None and cur['totals'] is not None:
+            cur['bytes'] = _int(parts[1])
+            cur = None
+        elif key == 'dlm' and len(parts) == 2:
+            if not _UUID32.match(parts[1]) or parts[1].upper() in dlm:
+                raise _Odd('dlm domain')
+            dcur = dlm[parts[1].upper()] = dict.fromkeys(_DLM_KEYS)
+        elif line.startswith('= ') and dcur is not None:
+            _dlm_line(dcur, line[2:])
+        else:
+            raise _Odd(key[:20])
+    if cur is not None:
+        raise _Odd('a volume without its end')
+    if set(head) != {'debugfs', 'fs_stats', 'now', 'ocfs2'}:
+        raise _Odd('a line is missing')
+    return _blank('ok', debugfs=head['debugfs'], available=head['ocfs2'], fs_stats=head['fs_stats'],
+                  now_us=head['now'], volumes=vols, dlm=dlm)
+
+
+def kmsg_device(line):
+    """The device a kernel line is about (sdX of a SCSI line, sdX or dm-N of the block
+    layer), None when it names none. A sense code counts for a domain only on a path of a
+    domain map."""
+    m = _KMSG_DEV.search(line or '')
+    return next((g for g in m.groups() if g), None) if m else None
 
 
 def _bnd_lines(lines, tag):
@@ -1750,8 +2960,9 @@ PARSERS = {
     'iscsi': parse_iscsi, 'iscsi_sys': parse_iscsi_sys, 'fc': parse_fc, 'multipath': parse_multipath,
     'mp_extra': parse_mp_extra, 'blockdev': parse_blockdev, 'kmsg': parse_kmsg,
     'fw_status': parse_fw_status, 'cluster_fw': parse_cluster_fw, 'host_fw': parse_host_fw,
-    'net': parse_net, 'pp_conf': parse_pp_conf, 'signatures': parse_signatures, 'pvs': parse_pvs,
-    'ocfs2_devs': parse_ocfs2_devs,
+    'net': parse_net, 'pp_conf': parse_pp_conf, 'hbwatch': parse_hbwatch, 'trim_state': parse_trim_state,
+    'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
+    'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
 }
 
 
@@ -1889,11 +3100,11 @@ _map() {
   done
 }
 _deep_edges() {
-  [ -n "$PP_DM" ] && [ -n "$PP_SIZE" ] || { echo skipped; return 0; }
+  if [ -z "$PP_DM" ] || [ -z "$PP_SIZE" ]; then echo skipped; return 0; fi
   _bnd edges 30 _edges "$PP_SIZE"
 }
 _deep_samples() {
-  [ -n "$PP_DM" ] && [ -n "$PP_SIZE" ] || { echo skipped; return 0; }
+  if [ -z "$PP_DM" ] || [ -z "$PP_SIZE" ]; then echo skipped; return 0; fi
   _bnd samples 15 _samples "$PP_SIZE"
 }
 _deep_pr() {
@@ -1915,7 +3126,7 @@ IFS= read -r PP_WWID || true
 case $PP_WWID in
   *[!0-9A-Za-z_.:-]*|'') echo "~~bad-wwid"; exit 3 ;;
 esac
-[ ${#PP_WWID} -ge 4 ] && [ ${#PP_WWID} -le 96 ] || { echo "~~bad-wwid"; exit 3; }
+if [ ${#PP_WWID} -lt 4 ] || [ ${#PP_WWID} -gt 96 ]; then echo "~~bad-wwid"; exit 3; fi
 PP_DM=
 for b in /sys/block/dm-*; do
   _v "$b/dm/uuid"
@@ -1945,7 +3156,7 @@ def _deep_script():
     names = _functions(_FRAME) + _functions(_DEEP_FUNCS)
     body = [_FRAME, _DEEP_FUNCS, _DEEP_MAIN,
             'export -f ' + ' '.join(n for n in names if n not in ('_cap', '_sec')),
-            f"echo '{DEEP_HEADER}'"]
+            f'PP_STOP={DEEP_TIMEOUT - BUDGET_MARGIN}', f'PP_MIN={SECTION_MIN}', f"echo '{DEEP_HEADER}'"]
     for name, secs, cap, fn in _DEEP_SECTIONS:
         body.append(f'_sec {name} {secs} {cap} {fn}')
     body.append(f"echo '{DEEP_SENTINEL}'")

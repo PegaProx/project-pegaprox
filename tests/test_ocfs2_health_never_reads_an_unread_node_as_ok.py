@@ -2,7 +2,8 @@
 endangers guests (a datastore not mounted, read-only or hanging, cluster.conf that differs,
 failed heartbeat regions, Direct IO errors, a LUN without a path), warnings for what makes
 the next failure worse. A node or a part of it that could not be read is unknown, which no
-warning hides and no 'ok' covers; a known critical is never hidden behind an unknown.
+warning hides and no 'ok' covers; a known critical is never hidden behind an unknown. What
+the kernel logged before the domain was created is not about it.
 
 The local alloc window, LAWinMoves between two runs, and returning freed space to the array
 (fstrim.timer when the LUN takes unmap) are checked here too.
@@ -137,6 +138,22 @@ def test_direct_io_failed_in_the_kernel_log_is_critical():
     assert 'kmsg_beyond_end' in codes(res, 'warning')
 
 
+def test_kernel_lines_from_before_the_domain_was_created_are_not_about_it():
+    lines = ['2026-11-28T22:10:01,0+01:00 (kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5',
+             '2026-11-28T22:10:02,0+01:00 dm-10: attempt to access beyond end of device',
+             '2026-11-28T22:10:03,0+01:00 (mount.ocfs2,4712,1):ocfs2_find_slot:440 ERROR: no free slots available',
+             '2026-11-28T22:10:04,0+01:00 OCFS2: ERROR (device dm-10): ocfs2_validate_inode_block: bad inode',
+             '2026-11-28T22:10:05,0+01:00 I/O error, dev dm-11, sector 2185 op 0x1:(WRITE) flags 0x800']
+    kinds = {'kmsg_direct_io_failed', 'kmsg_beyond_end', 'kmsg_no_free_slots', 'kmsg_ocfs2_error', 'kmsg_dm_io_error'}
+    probes = domain(per_node={2: {'kmsg_extra': lines}}, **GOOD)
+    # a test cluster on the node logged them at 21:10 UTC, twenty minutes before the domain was made
+    assert not kinds & codes(check(probes, dict(DOMAIN, created_at='2026-11-28T21:30:00+00:00')))
+    res = check(probes, dict(DOMAIN, created_at='2026-11-28T21:00:00+00:00'))
+    assert kinds <= codes(res)
+    item = next(i for i in res['items'] if i['code'] == 'kmsg_dm_io_error')
+    assert item['count'] == 1 and 'dev dm-11' in item['message']
+
+
 
 def test_the_io_uring_probe_of_a_datastore_job_raises_no_alarm():
     probe = '2026-11-28T22:10:01,0+01:00 (qemu-io,596806,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
@@ -146,10 +163,12 @@ def test_the_io_uring_probe_of_a_datastore_job_raises_no_alarm():
 
 def test_paths_degraded_gone_or_a_lun_missing():
     res = check(domain(paths=1, **GOOD))
-    assert {i['wwid'] for i in res['items'] if i['code'] == 'paths_degraded'} == {DATA} | set(HB)
+    # a region LUN has codes of its own: without it the node does not rejoin the domain
+    assert {i['wwid'] for i in res['items'] if i['code'] == 'paths_degraded'} == {DATA}
+    assert {i['wwid'] for i in res['items'] if i['code'] == 'heartbeat_lun_degraded'} == set(HB)
     probes = domain(**GOOD)
     probes['node1']['multipath']['devices'] = [d for d in probes['node1']['multipath']['devices'] if d['wwid'] != HB[1]]
-    assert any(i['code'] == 'lun_missing' and i['wwid'] == HB[1] for i in check(probes)['items'])
+    assert any(i['code'] == 'heartbeat_lun_missing' and i['wwid'] == HB[1] for i in check(probes)['items'])
     probes = domain(**GOOD)
     next(d for d in probes['node1']['multipath']['devices'] if d['wwid'] == DATA)['active_paths'] = 0
     assert 'paths_failed' in codes(check(probes), 'critical')
@@ -160,7 +179,9 @@ def test_mixed_versions_threshold_drift_and_units():
     res = check(domain(per_node={3: {'threshold': 31}}, **GOOD))
     assert 'threshold_drift' in codes(res, 'warning')
     res = check(domain(per_node={2: {'ocfs2_unit': 'enabled', 'dropins': (1, 0), 'panic': ('0', '0')}}, **GOOD))
-    assert {'ocfs2_service_not_masked', 'dropin_missing', 'panic_sysctl'} <= codes(res, 'warning')
+    assert {'ocfs2_service_not_masked', 'dropin_missing'} <= codes(res, 'warning')
+    # a fence without the panic settings halts the node for good
+    assert 'panic_sysctl' in codes(res, 'critical')
 
 
 def test_paths_that_now_need_a_higher_threshold_draw_a_warning():
@@ -195,15 +216,16 @@ def test_a_rule_that_is_switched_off_or_for_another_port_does_not_count():
 
 
 def test_the_fill_level():
+    # the local alloc windows of the three nodes count (core/ocfs2_fill.py): 12 GiB on 100
     probes = domain(**GOOD)
     for p in probes.values():
         p['mounts']['mounts'][0].update(used_bytes=int(102 * 1024 ** 3 * 0.96 / 1.02), size_bytes=100 * 1024 ** 3)
-    item = next(i for i in check(probes)['items'] if i['code'] == 'fill_level')
+    item = next(i for i in check(probes)['items'] if i['code'] == 'fill_locked')
     assert item['severity'] == 'critical' and item['percent'] >= 95
     for p in probes.values():
-        p['mounts']['mounts'][0].update(used_bytes=85 * 1024 ** 3)
-    items = [i for i in check(probes)['items'] if i['code'] == 'fill_level']
-    assert len(items) == 1 and items[0]['severity'] == 'warning'
+        p['mounts']['mounts'][0].update(used_bytes=70 * 1024 ** 3)
+    items = [i for i in check(probes)['items'] if i['code'] in ('fill_level', 'fill_locked')]
+    assert len(items) == 1 and items[0]['code'] == 'fill_level' and items[0]['severity'] == 'warning'
 
 
 def test_a_recovery_in_progress():
@@ -321,12 +343,21 @@ def test_a_timeout_the_node_did_not_tell_is_unknown_not_a_warning(spoil, why):
     assert 'threshold_budget_unknown' not in codes(res)
 
 
-@pytest.mark.parametrize('queueing,why', [('on', 'queues forever'), ('12 sec', 'counts down')])
-def test_a_lun_that_queues_forever_or_counts_down_is_a_warning_not_silence(queueing, why):
-    res = check(domain(per_node={3: {'queueing': queueing}}, **GOOD))
+def test_a_lun_that_counts_down_is_a_warning_not_silence():
+    res = check(domain(per_node={3: {'queueing': '12 sec'}}, **GOOD))
     item = next(i for i in res['items'] if i['code'] == 'threshold_budget_unknown')
-    assert item['severity'] == 'warning' and why in item['message'] and res['unknown'] == []
+    assert item['severity'] == 'warning' and 'counts down' in item['message'] and res['unknown'] == []
     assert res['state'] == 'warning'
+
+
+def test_a_lun_that_queues_forever_is_critical_and_named_once():
+    """No budget covers it, and a node that loses only that LUN never fences: the data path
+    part says so as critical, the budget does not repeat it as a warning."""
+    res = check(domain(per_node={3: {'queueing': 'on'}}, **GOOD))
+    forever = [i for i in res['items'] if i['code'] == 'apd_queue_forever']
+    assert [(i['node'], i['severity']) for i in forever] == [('node3', 'critical')]
+    assert 'threshold_budget_unknown' not in codes(res) and res['unknown'] == []
+    assert res['state'] == 'critical'
 
 
 def test_an_unread_filesystem_state_is_unknown_and_hides_no_window_moves():
@@ -365,8 +396,9 @@ def test_the_fill_level_comes_from_a_node_that_has_the_datastore_mounted(kw):
     probes = domain(per_node={1: kw}, **GOOD)
     for n in ('node2', 'node3'):
         probes[n]['mounts']['mounts'][0].update(used_bytes=97 * 1024 ** 3, size_bytes=100 * 1024 ** 3)
-    items = [i for i in check(probes)['items'] if i['code'] == 'fill_level']
-    assert len(items) == 1 and items[0]['severity'] == 'critical' and items[0]['percent'] == 97.0
+    items = [i for i in check(probes)['items'] if i['code'] in ('fill_level', 'fill_locked')]
+    # 97 GiB used and the 12 GiB of windows: past the limit
+    assert len(items) == 1 and items[0]['severity'] == 'critical' and items[0]['percent'] == 109.0
 
 
 def test_a_mount_df_gave_no_size_for_is_an_unknown_fill_level():

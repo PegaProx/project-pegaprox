@@ -54,14 +54,45 @@ mean "no authentication". Three values:
 - `public` - genuinely reachable without credentials (login, health, the OIDC
   redirect legs, the SPA shell, the opt-in public status page)
 
+## Hand-written parts
+
+The route table does not say what a route reads from the query string or the
+body, or which answers it can give. Where that is written down, it lives in
+Python next to the routes, not in the JSON:
+
+| Module | Routes |
+|---|---|
+| `pegaprox/api/ocfs2_openapi.py` | the OCFS2 datastores (`/api/clusters/{cluster_id}/ocfs2/...`), plus the answers an OCFS2 domain adds to storage delete and the firewall options |
+
+Each module has a `parts()` function that returns, per path and method, up to
+four things: the query parameters, the request body, the answers (status and
+text) and a description. The generator puts them on the operation it derives
+from the route, so `docs/openapi.json` and the document an instance serves
+under `GET /api/pegaprox/openapi.json` are the same. Who may call a route and
+how it authenticates always comes from the route itself; the generator refuses
+a part that tries to set it.
+
+To change one, edit the module and run the generator again:
+
+```
+venv/bin/python -m pegaprox.cli.gen_openapi -o docs/openapi.json
+```
+
+Do not edit those paths in the JSON by hand. The next run would wipe the edit,
+and `tests/test_openapi_regeneration_keeps_the_hand_written_parts.py` turns red
+before that. `tests/test_openapi_ocfs2_routes_name_their_query_and_their_answers.py`
+reads the handlers and fails when an OCFS2 route can answer a status that its
+part leaves out.
+
 ## What is NOT in it yet
 
-**Request and response body schemas.** Flask does not carry them, and a guessed
-schema is worse than an absent one, so bodies are described as generic JSON
-objects. These are being filled in per resource group by hand. If you are
-building against a specific endpoint and need its shape pinned down, open an
-issue and say which one; that is a much better use of the effort than
-speculatively documenting all 839 operations.
+**Request and response body schemas for most routes.** Flask does not carry
+them, and a guessed schema is worse than an absent one, so bodies are described
+as generic JSON objects outside the hand-written parts above, and what a
+successful call answers is described in words at most. If you are building
+against a specific endpoint and need its shape pinned down, open an issue and
+say which one; that is a much better use of the effort than speculatively
+documenting all 1100-odd operations.
 
 ## Authentication
 

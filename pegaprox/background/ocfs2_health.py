@@ -89,6 +89,7 @@ TITLES = {
     'configfs_nodes_differ': 'the nodes run with different o2cb node lists',
     'threshold_drift': 'the heartbeat threshold drifted',
     'heartbeat_region_failed': 'a heartbeat region failed',
+    'heartbeat_failed_bit_stale': 'a node counts a removed heartbeat region as failed',
     'heartbeat_region_missing': 'a node heartbeats on fewer regions than configured',
     'heartbeat_quorum_lost': 'a node is short of heartbeat quorum regions',
     'heartbeat_node_missing': 'a node does not see another one heartbeat',
@@ -119,19 +120,25 @@ TITLES = {
     'storage_path_unclear': 'a storage path walks up with ..',
     'storage_not_mountpoint': 'a storage has no is_mountpoint',
     'storage_mountpoint_wrong_path': 'a storage waits for the wrong mountpoint',
-    'storage_preallocation': 'a storage preallocates',
+    'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
+    # a warning for the modes that make new space slow on OCFS2, information for the others
+    'storage_preallocation_mode': 'how a storage allocates new disks',
     'storage_not_shared': 'a storage is not marked shared',
     'storage_content_unsupported': 'a storage takes more than images',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
     'volume_chain_needs_pve9': 'volume chain snapshots need Proxmox VE 9 on every node',
     'container_on_ocfs2': 'a container lives on OCFS2',
     'disk_io_uring': 'a guest disk runs with io_uring',
-    'disk_discard_on': 'a guest disk has discard=on',
+    'disk_cache_unsafe': 'a guest disk uses cache=unsafe',
     'localalloc_below_recommendation': 'a local alloc window is below the recommendation',
     'localalloc_throttled': 'a local alloc window is throttled',
     'localalloc_window_moves': 'a local alloc window keeps moving',
     'trim_not_scheduled': 'freed space is not returned to the array',
     'scripts_outdated': 'a node runs other node scripts than this PegaProx ships',
+    'domain_change_pending': 'a node or region change of the domain is not finished',
+    'datastore_offline': 'a datastore is held offline',
+    'fsck_errors_left': 'fsck left errors on a datastore',
+    'ha_timing_invariant': 'HA may restart a guest before its locks are recovered',
 }
 # only shown, never alerted on
 INFO_TITLES = {
@@ -143,12 +150,40 @@ INFO_TITLES = {
     'volumes_without_guest': 'volumes on the datastore belong to no guest',
     'threshold_planned': 'the planned heartbeat threshold',
     'domain_unmanaged': 'the domain is not managed by PegaProx',
+    'fsck_running': 'fsck runs on a datastore',
 }
-ALERT_CODES = tuple(sorted(TITLES))
+
+
+def _merged(attr):
+    """TITLES or INFO_TITLES with those of the item modules (ocfs2_eval._ITEM_MODULES), read
+    when asked: a module that names a code twice keeps the first text and is logged."""
+    out = dict(TITLES if attr == 'TITLES' else INFO_TITLES)
+    for key, mod in ocfs2_eval.item_modules():
+        for code, text in (getattr(mod, attr, None) or {}).items():
+            if code in TITLES or code in INFO_TITLES or code in out:
+                log.error(f"[OCFS2] the status part {key} names the code {code} a second time; its text is not used")
+                continue
+            out[code] = text
+    return out
+
+
+def titles():
+    return _merged('TITLES')
+
+
+def info_titles():
+    return _merged('INFO_TITLES')
+
+
+def __getattr__(name):
+    # the alert rule reads ALERT_CODES: the codes of the item modules count as soon as one is listed
+    if name == 'ALERT_CODES':
+        return tuple(sorted(titles()))
+    raise AttributeError(name)
 
 
 def title(code):
-    return TITLES.get(code) or INFO_TITLES.get(code) or 'see the domain status as a cluster administrator'
+    return titles().get(code) or info_titles().get(code) or 'see the domain status as a cluster administrator'
 
 
 def public_item(it, vmid_ok=None):
@@ -168,7 +203,16 @@ def public_item(it, vmid_ok=None):
 
 
 def public_view(view, vmid_ok=None):
-    """A domain view without WWIDs, UUIDs, paths, addresses, errors or kernel lines."""
+    """A domain view without WWIDs, UUIDs, paths, addresses, errors or kernel lines; what an
+    item module adds goes through its own public()."""
+    mods = dict(ocfs2_eval.item_modules())
+    views = {}
+    for key, v in (view.get('views') or {}).items():
+        if key in mods:
+            try:
+                views[key] = mods[key].public(v)
+            except Exception as e:
+                log.warning(f"[OCFS2] the public view of {key} failed: {type(e).__name__}")
     return {
         'domain': view['domain'], 'managed': view['managed'], 'display_name': view.get('display_name') or '',
         'state': view['state'], 'checked_at': view.get('checked_at'), 'age_s': view.get('age_s'),
@@ -177,10 +221,16 @@ def public_view(view, vmid_ok=None):
         'nodes': {n: {'readable': bool(v.get('readable'))} for n, v in (view.get('nodes') or {}).items()},
         'datastores': [{'storeid': d.get('storeid'), 'storages': list(d.get('storages') or []),
                         'mounted_on': d.get('mounted_on'), 'mounts_unread': list(d.get('mounts_unread') or []),
-                        'size_bytes': d.get('size_bytes'), 'used_bytes': d.get('used_bytes')}
+                        'size_bytes': d.get('size_bytes'), 'used_bytes': d.get('used_bytes'),
+                        'offline': _public_offline(d.get('offline'))}
                        for d in view.get('datastores') or []],
         'scripts': dict(view.get('scripts') or {}),
+        'views': views,
     }
+
+
+def _public_offline(off):
+    return None if not off else {'reason': off.get('reason'), 'running': bool(off.get('running')), 'rc': off.get('rc')}
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +285,7 @@ class _Seen:
         self.cid, self.mgr = cid, mgr
         self.probes = {}
         self._lists = {}
+        self._once = {}
 
     def list(self, path):
         if path not in self._lists:
@@ -245,12 +296,32 @@ class _Seen:
         listed = self.list('/nodes')
         return None if listed is None else online_nodes(listed)
 
+    def jobs(self):
+        """The ids of the jobs running on the cluster, None when the database did not say."""
+        if 'jobs' not in self._once:
+            try:
+                self._once['jobs'] = frozenset(r['id'] for r in ocfs2_state.running_jobs(self.cid))
+            except Exception as e:
+                log.debug(f"[OCFS2] running jobs of {self.cid} unreadable: {e}")
+                self._once['jobs'] = None
+        return self._once['jobs']
+
+    def kernels(self):
+        if 'kernels' not in self._once:
+            try:
+                self._once['kernels'] = ocfs2_state.kernel_entries(self.cid)
+            except Exception as e:
+                log.debug(f"[OCFS2] kernel list unreadable: {e}")
+                self._once['kernels'] = None
+        return self._once['kernels']
+
 
 def _contents(seen, nodes, on_mounts, end):
     """{vmid} with a volume on the storages of on_mounts, or (None, why). The storages are
     shared: one list each, through the first domain node that answers, the nodes a storage
     is offered on first. A disabled storage lists nothing in Proxmox VE at all; storage_items
-    tells that its disks wait until it is enabled again."""
+    tells that its disks wait until it is enabled again. The lists stay with the cycle: the
+    provisioned space of the same look (core/ocfs2_provision.py) adds them up from there."""
     vmids = set()
     for sid in sorted(on_mounts):
         entry = on_mounts[sid].get('entry') or {}
@@ -262,7 +333,7 @@ def _contents(seen, nodes, on_mounts, end):
         for n in order[:3]:
             if _mono() >= end:
                 return None, 'no time left for the storage contents'
-            got = pve_list(seen.mgr, f"/nodes/{quote(n, safe='')}/storage/{quote(str(sid), safe='')}/content")
+            got = seen.list(f"/nodes/{quote(n, safe='')}/storage/{quote(str(sid), safe='')}/content")
             if got is not None:
                 break
         if got is None:
@@ -294,10 +365,11 @@ def _guest(seen, where, vmid):
 
 def guests_on(seen, nodes, on_mounts, end):
     """(guests, unknown, notes, held) for the disk scan: the guests with a volume on these
-    storages, each with its config and pending changes. guests is None when the list itself
-    could not be read; unknown names what was left out, notes are info items (volumes no guest
-    owns). held the ids of every guest with a volume there, read or not; None when the
-    contents could not be listed."""
+    storages, each with its config and pending changes, and the 'status' (None where the
+    guest list says none) and 'template' the guest list gives it. guests is None when the
+    list itself could not be read; unknown names what was left out, notes are info items
+    (volumes no guest owns). held the ids of every guest with a volume there, read or not;
+    None when the contents could not be listed."""
     if not on_mounts:
         return [], [], [], set()
     vmids, why = _contents(seen, nodes, on_mounts, end)
@@ -309,13 +381,18 @@ def guests_on(seen, nodes, on_mounts, end):
     if res is None:
         # every owner of a volume counts, gone or not
         return None, [{'node': None, 'what': 'guest disks', 'why': 'the guest list could not be read'}], [], vmids
-    where, listed = {}, set()
+    where, listed, state = {}, set(), {}
     for r in res:
         v = _vmid(r.get('vmid'))
         listed.add(v)
         if v in vmids and r.get('type') in ('qemu', 'lxc') and isinstance(r.get('node'), str) \
                 and ocfs2_state.NODE_RE.fullmatch(r['node']):
             where[v] = (r['node'], r['type'])
+            # whether HA has to restart it and whether it is a template: the HA coverage
+            # of the datastores counts what runs, never a template
+            st = r.get('status')
+            state[v] = {'status': st if isinstance(st, str) and len(st) <= 16 else None,
+                        'template': str(r.get('template') or '0') in ('1', 'True', 'true')}
     unknown, notes = [], []
     # the guest list holds every guest config of the cluster: an owner it does not hold is
     # gone, and its volume (left by a destroy, a failed restore, a copy) is no guest's disk
@@ -344,7 +421,7 @@ def guests_on(seen, nodes, on_mounts, end):
         from pegaprox.utils.concurrent import run_per_node
         got = run_per_node({v: (lambda vv: _guest(seen, where[vv], vv)) for v in todo},
                            max_concurrent=GUEST_FANOUT, timeout=left, whole=True)
-    guests = [got[v] for v in todo if isinstance(got.get(v), dict)]
+    guests = [dict(got[v], **state[v]) for v in todo if isinstance(got.get(v), dict)]
     if len(guests) < len(todo):
         unknown.append({'node': None, 'what': 'guest disks',
                         'why': f'the configs of {len(todo) - len(guests)} guest(s) could not be read'})
@@ -355,18 +432,53 @@ def guests_on(seen, nodes, on_mounts, end):
 # the domains to look at
 # ---------------------------------------------------------------------------
 
-def _managed_target(d):
+def pending_of(d, running=None):
+    """The unfinished change of a domain row for the health check, or None: the row's
+    pending, whether its job still runs (running: the ids of the running jobs, None when they
+    could not be read) and the o2cb node lists of the state before and after it."""
+    pend = d.get('pending')
+    if not pend:
+        return None
+    old = [(n['node'], n['number'], n['ip']) for n in d['nodes']]
+    new = old
+    if pend.get('kind') == 'add':
+        new = old + [(pend.get('node'), pend.get('number'), pend.get('ip'))]
+    elif pend.get('kind') in ('remove', 'dead'):
+        new = [r for r in old if r[0] != pend.get('node')]
+    return dict(pend, job_running=None if running is None else pend.get('job_id') in running,
+                old_set=tuple(sorted(old)), new_set=tuple(sorted(set(new))))
+
+
+def _managed_target(d, running=None):
     nodes = sorted(n['node'] for n in d['nodes'])
     return {
         'cluster_id': d['cluster_id'], 'name': d['name'], 'managed': True,
         'display_name': d.get('display_name') or '', 'nodes': nodes,
         'domain': {
             'cluster_name': d['name'], 'threshold': d['threshold'], 'generation': d.get('generation') or None,
+            'managed': True, 'cluster_id': d['cluster_id'],
             'nodes': {n['node']: {'number': n['number'], 'ip': n['ip']} for n in d['nodes']},
-            'hb_wwids': [h['wwid'] for h in d['hb_luns']],
+            # the region LUNs in o2cb's order, a datastore's among them where it is one
+            'hb_wwids': [r['wwid'] for r in d.get('regions') or []],
+            'regions': [dict(r) for r in d.get('regions') or []],
+            'luns': [dict(lun) for lun in d.get('luns') or []],
+            'region_target': d.get('region_target'), 'primary_array': d.get('primary_array') or '',
+            'placement_ack': d.get('placement_ack') or '',
+            'pending': pending_of(d, running),
+            'ha_expected': d.get('ha_expected', True), 'pause_on_error': d.get('pause_on_error', False),
+            'dead_time': d.get('dead_time') or 'standard', 'dead_time_basis': d.get('dead_time_basis') or '',
+            'plan_nodes': d.get('plan_nodes') or 0,
+            'kernel_pin_guard': d.get('kernel_pin_guard', False), 'kernel_check': d.get('kernel_check') or 'later',
+            'kernel_check_node': d.get('kernel_check_node') or '',
+            'kernel_check_kernel': d.get('kernel_check_kernel') or '',
+            'kernel_check_why': d.get('kernel_check_why') or '', 'created_at': d.get('created_at') or '',
             'datastores': [{'storeid': s['storeid'], 'wwid': s['wwid'], 'uuid': s['fs_uuid'],
                             'size_bytes': s['size_bytes'], 'slots': s['slots'],
-                            'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit']}
+                            'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
+                            'preallocation': s.get('preallocation', 'off'), 'guest_trim': s.get('guest_trim', False),
+                            'space_reclaim': s.get('space_reclaim', 'daily'), 'fs_features': s.get('fs_features', ''),
+                            'subclusters': s.get('subclusters', False), 'overcommit_warn': s.get('overcommit_warn'),
+                            'created_at': s.get('created_at')}
                            for s in d['datastores']],
         },
     }
@@ -576,11 +688,13 @@ def _refresh_discovered(t, probes, storages, cluster_nodes):
 # ---------------------------------------------------------------------------
 
 def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, storages_on=None, mounts=None,
-           scripts=None, guests_read=(), guests_whole=False, guests_unread=None):
+           scripts=None, guests_read=(), guests_whole=False, guests_unread=None, views=None, carry=None,
+           offline=None):
     """guests_read the guests whose config the look read, guests_whole whether that is every
     guest with a volume on the datastores. guests_unread the guests with a volume there whose
     config it did not read, None when not every storage was listed: a guest in neither list
-    has no volume there."""
+    has no volume there. views and carry {module key: ...} of the item modules, offline
+    {storeid: ocfs2_eval.offline_view()}."""
     ds = []
     storages_on = dict(storages_on or {})
     for d in t['domain'].get('datastores') or []:
@@ -589,14 +703,16 @@ def _entry(t, state, items, unknown, nodes, started, deadline, moves=None, stora
         ds.append({'storeid': d.get('storeid'), 'wwid': d.get('wwid'), 'uuid': d.get('uuid'), 'mountpoint': mp,
                    'storages': list(d.get('storages') or sorted(s for s, at in storages_on.items() if at == mp)),
                    'mounted_on': m.get('mounted_on'), 'mounts_unread': list(m.get('mounts_unread') or []),
-                   'size_bytes': m.get('size_bytes'), 'used_bytes': m.get('used_bytes')})
+                   'size_bytes': m.get('size_bytes'), 'used_bytes': m.get('used_bytes'),
+                   'offline': (offline or {}).get(d.get('storeid'))})
     return {'cluster_id': t['cluster_id'], 'domain': t['name'], 'managed': t['managed'],
             'display_name': t.get('display_name') or '', 'state': state, 'items': items, 'unknown': unknown,
             'nodes': nodes, 'datastores': ds, 'checked_at': _now(),
             'duration_s': round(_mono() - started, 2), 'deadline_s': deadline, 'lawinmoves': moves or {},
             'storages_on': storages_on, 'scripts': dict(scripts or {}),
             'guests_read': sorted(guests_read), 'guests_whole': bool(guests_whole),
-            'guests_unread': None if guests_unread is None else sorted(guests_unread)}
+            'guests_unread': None if guests_unread is None else sorted(guests_unread),
+            'views': dict(views or {}), 'carry': dict(carry or {})}
 
 
 _shipped_lock = threading.Lock()
@@ -677,11 +793,17 @@ def _script_items(t, stamps):
         return []
     out = []
     for n, st in sorted(stamps.items()):
-        if st != ship:
+        if ocfs2_eval.stamp_current(st, ship):
+            continue
+        if st and st[0] > ship[0]:
+            # an older PegaProx would write scripts that cannot read the files the newer ones left
+            text = (f'{n} runs node scripts version {st[0]}, newer than the version {ship[0]} this PegaProx ships: '
+                    f'update PegaProx; it does not write older node scripts over them.')
+        else:
             have = f'version {st[0]}' if st else 'none'
-            out.append(ocfs2_eval.item('scripts_outdated', 'warning',
-                                       f'{n} runs node scripts {have}, this PegaProx ships version {ship[0]}: '
-                                       f'"Update node scripts" brings them in line.', node=n))
+            text = f'{n} runs node scripts {have}, this PegaProx ships version {ship[0]}: "Update node scripts" brings ' \
+                   f'them in line.'
+        out.append(ocfs2_eval.item('scripts_outdated', 'warning', text, node=n))
     return out
 
 
@@ -691,9 +813,13 @@ def _store(entry):
 
 
 def _look(t, seen):
+    from pegaprox.core import ocfs2_members       # it imports this module
     started = _mono()
     nodes = list(t['nodes'])
-    deadline = look_deadline(len(nodes))
+    # a node taken out as dead is looked at again while Proxmox VE lists it online: one that
+    # runs the domain again with its old files is no member, yet it writes on the regions
+    watch = [n for n in ocfs2_members.watch_nodes(t) if n not in nodes]
+    deadline = look_deadline(len(nodes) + len(watch))
     end = started + deadline
     mgr = seen.mgr
     if not nodes:
@@ -710,7 +836,8 @@ def _look(t, seen):
     for n in nodes:
         if n not in seen.probes and online is not None and not online.get(n):
             seen.probes[n] = ocfs2_probe.unreadable(f'{n} is not online in Proxmox VE', node=n)
-    todo = [n for n in nodes if n not in seen.probes]
+    watch = [n for n in watch if online and online.get(n)]
+    todo = [n for n in nodes + watch if n not in seen.probes]
     if todo:
         # the probe reads and writes nothing; in an automatic group a plain thread's SSH
         # command is refused unless it says so
@@ -740,19 +867,29 @@ def _look(t, seen):
             held = None
     unread = None if held is None else set(held) - {g['vmid'] for g in guests or ()}
     with _lock:
-        prev = (_cache.get((t['cluster_id'], t['name'])) or {}).get('lawinmoves')
-    res = ocfs2_eval.health(t['domain'], probes, storages=storages, guests=guests, previous=prev,
-                            cluster_nodes=cluster_nodes)
+        before = _cache.get((t['cluster_id'], t['name'])) or {}
+    domain = t['domain']
+    if domain.get('pending'):
+        running = seen.jobs()
+        domain = dict(domain, pending=dict(domain['pending'], job_running=None if running is None
+                                           else domain['pending'].get('job_id') in running))
+    in_maint = getattr(mgr, 'nodes_in_maintenance', None)
+    res = ocfs2_eval.health(domain, probes, storages=storages, guests=guests, previous=before.get('lawinmoves'),
+                            cluster_nodes=cluster_nodes, carry=before.get('carry'), since=before.get('checked_at'),
+                            lists=seen.list, maintenance=sorted(in_maint) if isinstance(in_maint, dict) else (),
+                            kernels=seen.kernels() if t['managed'] else None)
     stamps = _stamps(probes)
     unknown = res['unknown'] + extra
-    items = res['items'] + notes + _script_items(t, stamps)
+    items = res['items'] + notes + _script_items(t, stamps) + \
+        ocfs2_members.back_items(t['name'], {n: seen.probes[n] for n in watch})
     state = ocfs2_eval.summarize(items, unknown)
-    node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error')} for n, p in probes.items()}
+    node_view = {n: {'readable': bool(p.get('readable')), 'error': p.get('error'),
+                     'online': None if online is None else bool(online.get(n))} for n, p in probes.items()}
     _store(_entry(t, state, items, unknown, node_view, started, deadline, res['lawinmoves'],
                   {sid: o['mountpoint'] for sid, o in on.items()}, _mounts(t, probes),
                   {n: (st[0] if st else None) for n, st in stamps.items()},
                   guests_read=[g['vmid'] for g in guests or ()], guests_whole=guests_whole,
-                  guests_unread=unread))
+                  guests_unread=unread, views=res['views'], carry=res['carry'], offline=res['offline']))
     if not t['managed']:
         names = [e.get('node') or e.get('name') for e in cluster_nodes or ()]
         _refresh_discovered(t, probes, storages, [n for n in names if isinstance(n, str)])
@@ -851,7 +988,7 @@ def _view(e, now):
     v = dict(e)
     # the status route adds its own fields to each datastore; they stay out of the cache
     v['datastores'] = [dict(ds) for ds in e.get('datastores') or []]
-    for k in ('lawinmoves', 'storages_on', 'guests_read', 'guests_whole', 'guests_unread'):
+    for k in ('lawinmoves', 'storages_on', 'guests_read', 'guests_whole', 'guests_unread', 'carry'):
         v.pop(k, None)
     age = max(0, int(now - e['checked_at']))
     v['age_s'] = age
@@ -996,6 +1133,60 @@ def alert_view(cid, now=None):
 # the loop
 # ---------------------------------------------------------------------------
 
+def _follow():
+    """After a cycle: the mount of each datastore whose check went on past its job and has
+    ended clean since (core/ocfs2_offline.py follow), at most one start per cluster. Only
+    with OCFS2 changes switched on; what breaks is logged and the next cycle tries again."""
+    if not ocfs2_state.datastores_enabled():
+        return
+    from pegaprox.core import ocfs2_offline
+    with _lock:
+        entries = sorted(((cid, dict(e)) for (cid, _n), e in _cache.items() if e.get('managed')),
+                         key=lambda x: (x[0], x[1]['domain']))
+    asked = set()
+    for cid, e in entries:
+        if cid in asked or _stop.is_set() or not ha.is_active():
+            continue
+        try:
+            due, started = ocfs2_offline.follow(cid, e, now=_now())
+        except Exception as exc:
+            log.error(f"[OCFS2] mount after a check on {cid} failed: {type(exc).__name__}: {exc}")
+            continue
+        if due:
+            asked.add(cid)
+            if started:
+                log.info(f"[OCFS2] mount job {started.get('id')} started on {cid} after a clean check")
+
+
+def _kernels():
+    """After a cycle: what the kernel part of each look asks for (core/ocfs2_kq.py), the
+    guard's pin or the check chosen at setup, at most one start per cluster. Only with OCFS2
+    changes switched on; the notes of pins someone lifted by hand go either way."""
+    from pegaprox.core import ocfs2_kq
+    with _lock:
+        entries = sorted(((cid, dict(e)) for (cid, _n), e in _cache.items() if e.get('managed')),
+                         key=lambda x: (x[0], x[1]['domain']))
+    for cid, e in entries:
+        ocfs2_kq.forget_stale(cid, e)
+    if not ocfs2_state.datastores_enabled():
+        return
+    asked = set()
+    for cid, e in entries:
+        if cid in asked or _stop.is_set() or not ha.is_active():
+            continue
+        mgr = cluster_managers.get(cid)
+        if mgr is None or not getattr(mgr, 'is_connected', False) or ocfs2_kq.due(e) is None:
+            continue
+        asked.add(cid)
+        try:
+            started = ocfs2_kq.start_due(cid, mgr, e)
+        except Exception as exc:
+            log.error(f"[OCFS2] kernel guard on {cid} failed: {type(exc).__name__}: {exc}")
+            continue
+        if started:
+            log.info(f"[OCFS2] job {started.get('id')} ({started.get('kind')}) started on {cid} for the kernels")
+
+
 def _loop():
     while not _stop.is_set():
         began = _mono()
@@ -1009,6 +1200,8 @@ def _loop():
                 from pegaprox.core import ocfs2_jobs
                 ocfs2_jobs.sweep()
                 run_cycle()
+                _follow()
+                _kernels()
                 _prune()
             else:
                 _active_since[0] = None
@@ -1016,6 +1209,13 @@ def _loop():
                 _domain_clusters[0] = None
         except Exception as e:
             log.error(f"[OCFS2] status cycle failed: {e}")
+        # support bundles live in this process: on a standby, or after a restart, the files
+        # of the directory belong to no bundle any more and go
+        try:
+            from pegaprox.core import ocfs2_bundle
+            ocfs2_bundle.sweep()
+        except Exception as e:
+            log.error(f"[OCFS2] support bundles not swept: {e}")
         while not _stop.is_set() and _mono() - began < INTERVAL:
             _stop.wait(min(TICK, max(0.0, INTERVAL - (_mono() - began))))
 

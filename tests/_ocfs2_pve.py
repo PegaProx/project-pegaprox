@@ -16,6 +16,7 @@ import gevent
 
 import _ocfs2_node as N
 from pegaprox.core import ocfs2_state
+from pegaprox.core.db import get_db
 
 CID = 'cluster_1'
 GUEST = 101
@@ -141,13 +142,16 @@ def health_answers(full=False, per_node=None, **kw):
 
 
 def seed_domain(cid=CID, name=N.CLUSTER, nodes=None, threshold=61, datastore=True):
-    ocfs2_state.insert_domain(cid, name, threshold=threshold, display_name='san one',
-                              hb_luns=[{'wwid': w, 'array': 'array-a'} for w in N.HB],
-                              generation=N.CLUSTER_CONF_SHA)
-    for n, (ip, num) in (N.NODES if nodes is None else nodes).items():
-        ocfs2_state.insert_domain_node(name, n, num, ip)
+    rows = [{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in (N.NODES if nodes is None else nodes).items()]
+    ocfs2_state.insert_domain(cid, name, threshold=threshold, display_name='san one', nodes=rows,
+                              luns=[{'wwid': w, 'uuid': r, 'role': 'heartbeat', 'array_key': 'array-a',
+                                     'array_source': 'admin'} for w, r in zip(N.HB, N.REGIONS)])
     if datastore:
         ocfs2_state.insert_datastore(name, storeid='ocfsdata', wwid=N.DATA, fs_uuid=N.DATA_UUID, slots=8,
                                      cluster_size=1048576, size_bytes=100 * N.GIB, localalloc_mb=4096,
                                      snapshot_mode='internal')
+    # the made-up nodes report this hash of their cluster.conf, not the one the rows make
+    conn = get_db().conn
+    conn.execute('UPDATE ocfs2_domains SET generation = ? WHERE name = ?', (N.CLUSTER_CONF_SHA, name))
+    conn.commit()
     return name

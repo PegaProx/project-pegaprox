@@ -1,11 +1,34 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 2
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
-# and waits for every heartbeat LUN by its WWID, because o2cb needs all of them the
-# moment it starts the global heartbeat. One that is still missing after the wait fails
-# this unit, and o2cb with it (its drop-in requires this unit): the node stays out of the
-# domain instead of joining it short of a region. pegaprox-ocfs2-retry.timer tries again.
+# and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
+# starts the global heartbeat. A region LUN may be a datastore LUN as well as a small
+# heartbeat LUN. One that is still missing after the wait fails this unit, and o2cb with it
+# (its drop-in requires this unit): the node stays out of the domain instead of joining it
+# short of a region. pegaprox-ocfs2-retry.timer tries again.
+#
+# While a change of regions runs, domain.conf (format 2) names the LUNs of both states with
+# their UUIDs. o2cb starts only what cluster.conf names, so only those LUNs are waited for
+# and read: a region the change drops because its LUN died does not keep the node out.
+#
+# Then it reads the superblocks of every device once and stops the node on what o2cb would
+# take the wrong way: a region LUN of another cluster or (domain.conf format 2) with another
+# UUID than PegaProx formatted, the same region on a device that is no path of its LUN (a
+# copy of the LUN presented to this node; o2cb finds regions by UUID), and a region in
+# cluster.conf that no LUN of domain.conf carries. Last, while this node does not heartbeat
+# yet, its own slot on up to three region LUNs is sampled twice: when it moves, another
+# host runs with this node's o2cb number.
+#
+# "ocfs2-san live" runs as o2cb's ExecStartPost: o2cb.init exits 0 when a region could not
+# be started, so this waits until every region of cluster.conf has its device and its
+# heartbeat thread in configfs, or fails o2cb.
+#
+# A LUN the array maps (again) after the node logged in shows up only after a rescan of the
+# sessions: nothing else tells the node. While region LUNs are missing, the sessions to the
+# domain's targets are rescanned 10 s into the wait and then every 30 s, as long as 30 s are
+# left for udev and multipathd to build the map. "ocfs2-san rescan <wwid>..." does that once
+# for pegaprox-ocfs2-retry when a datastore LUN has no map. Fibre Channel is not rescanned.
 #
 # Reads /etc/pegaprox/ocfs2/domain.conf, which PegaProx renders; nothing of it is sourced.
 # Logs out of nothing: open-iscsi does that at shutdown, after o2cb has stopped.
@@ -19,26 +42,43 @@ ROOT=${PEGAPROX_OCFS2_ROOT:-}
 PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 WAIT=120
-case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)) ;; esac
+LIVE_WAIT=60
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); LIVE_WAIT=$WAIT ;; esac
 LOGIN_BUDGET=60
+# a rescan inside the region wait takes half its interval at most, the other half is udev's
+# and multipathd's; one for pegaprox-ocfs2-retry takes RESCAN_BUDGET at most
+RESCAN_AFTER=10
+RESCAN_EVERY=30
+RESCAN_BUDGET=40
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) RESCAN_AFTER=0; RESCAN_EVERY=$WAIT ;; esac
+# the slot guard: three LUNs, two reads of at most 4 s each and 5 s between them stay
+# inside 30 s, whatever the domain's region count
+SLOT_LUNS=3
+SLOT_READ=4
+SLOT_GAP=5
 CONF=$ROOT/etc/pegaprox/ocfs2/domain.conf
+CCONF=$ROOT/etc/ocfs2/cluster.conf
 
 WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
 PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
+UUID_RX='^[0-9A-F]{32}$'
 
+MODE=${1:-}
 log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
 die() { log "$*"; exit 1; }
+case $MODE in ''|live|rescan) ;; *) echo "usage: ocfs2-san [live | rescan <wwid>...]"; exit 2 ;; esac
 
 # One pattern per key; a list key names its bounds and the pattern of each element
 domain_key() {
     case $1 in
-        FORMAT) echo '^1$' ;;
+        FORMAT) echo '^[12]$' ;;
         CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
         HB_WWIDS) echo "list:1:32:$WWID_RX" ;;
+        REGION_UUIDS) echo "list:1:32:$UUID_RX" ;;
         TARGETS) echo "list:0:16:$TARGET_RX" ;;
         HA_MAINTENANCE) echo '^[01]$' ;;
-        CONF_SHA256|CONFIGFS_SHA256) echo '^[0-9a-f]{64}$' ;;
+        CONF_SHA256|CONFIGFS_SHA256) echo 'list:1:2:^[0-9a-f]{64}$' ;;
         HELD) echo "list:0:64:$PKG_RX" ;;
         *) return 1 ;;
     esac
@@ -83,7 +123,24 @@ read_conf() {
         if ! _fits "$v" "$rx"; then CONF_ERR="$f has a value for $k that is not one"; return 1; fi
         C[$k]=$v
     done < "$f"
-    if [ "${C[FORMAT]:-}" != 1 ]; then CONF_ERR="$f is not in a format this version reads"; return 1; fi
+    case ${C[FORMAT]:-} in 1|2) ;; *) CONF_ERR="$f is not in a format this version reads"; return 1 ;; esac
+}
+
+# Format 2 brought the region UUIDs, one for each LUN of HB_WWIDS in the same order, and a
+# second hash for the time a change of regions or nodes runs; format 1 has neither
+domain_format() {
+    local -a luns ids
+    if [ "${C[FORMAT]}" = 1 ]; then
+        if [ -n "${C[REGION_UUIDS]+x}" ] || [[ ${C[CONF_SHA256]:-}${C[CONFIGFS_SHA256]:-} == *,* ]]; then
+            CONF_ERR="$1 is in format 1 and has keys of format 2"
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "${C[REGION_UUIDS]:-}" ] || { CONF_ERR="$1 names no region UUIDs"; return 1; }
+    IFS=, read -r -a luns <<< "${C[HB_WWIDS]:-}"
+    IFS=, read -r -a ids <<< "${C[REGION_UUIDS]}"
+    [ "${#luns[@]}" = "${#ids[@]}" ] || { CONF_ERR="$1 names ${#luns[@]} region LUNs and ${#ids[@]} region UUIDs"; return 1; }
 }
 
 # OUT and RC of a command that may hang in the kernel (a read of a dead LUN does), given
@@ -147,13 +204,168 @@ logged_in() {
     return 1
 }
 
+# Every session to a target of the domain rescans its LUNs, until SECONDS reaches $1; the
+# rest are the LUNs missing, for the log. The session list is read anew: the logins may have
+# added sessions since
+rescan() {
+    local end=$1 line sid t n=0 list left
+    local -a f
+    shift
+    [ "${#targets[@]}" -gt 0 ] || { log "no iSCSI target in domain.conf to rescan for $*"; return 0; }
+    left=$((end - SECONDS)); [ "$left" -le 15 ] || left=15
+    [ "$left" -ge 1 ] || { log "no time left to rescan for $*"; return 0; }
+    _bounded "$left" iscsiadm -m session
+    case $RC in
+        0) list=$OUT ;;
+        21) log "no iSCSI session to rescan for $*"; return 0 ;;
+        *) log "the iSCSI sessions could not be listed for a rescan (exit $RC)"; return 0 ;;
+    esac
+    while IFS= read -r line; do
+        read -r -a f <<< "$line"
+        [ "${#f[@]}" -ge 4 ] || continue
+        sid=${f[1]#[}; sid=${sid%]}
+        [[ $sid =~ ^[0-9]{1,6}$ ]] || continue
+        for t in "${targets[@]}"; do
+            if [ "${f[3]}" != "${t%@*}" ] || [ "${f[2]%,*}" != "${t##*@}" ]; then continue; fi
+            left=$((end - SECONDS)); [ "$left" -le 10 ] || left=10
+            if [ "$left" -lt 1 ]; then
+                log "no time left to rescan session $sid"
+            else
+                _bounded "$left" iscsiadm -m session -r "$sid" --rescan
+                if [ "$RC" = 0 ]; then n=$((n + 1)); else log "the rescan of session $sid failed (exit $RC)"; fi
+            fi
+            break
+        done
+    done <<< "$list"
+    log "rescanned $n iSCSI session(s) of the domain's targets for $*"
+}
+
+# The regions of $CLUSTER in cluster.conf in file order, into CREG, and the o2cb number of
+# the node named $1, into CNUM (empty when it has no stanza). The layout is o2cb's: a
+# "name:" line opens a stanza, its keys follow as "<tab>key = value"
+CREG=()
+CNUM=
+read_cluster_conf() {
+    local line k v n=0 nodes=0 st='' cl='' val='' num='' name=''
+    CREG=(); CNUM=
+    if [ -L "$CCONF" ] || [ ! -f "$CCONF" ]; then CONF_ERR="/etc/ocfs2/cluster.conf cannot be read"; return 1; fi
+    # a stanza counts once the next one opens, or the file ends
+    _stanza_done() {
+        [ "$cl" = "$CLUSTER" ] || return 0
+        case $st in
+            heartbeat) [ -z "$val" ] || CREG+=("$val") ;;
+            node) [ -z "$1" ] || [ "$name" != "$1" ] || CNUM=$num ;;
+        esac
+    }
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [ "$n" -le 8192 ] || { CONF_ERR="/etc/ocfs2/cluster.conf is longer than o2cb writes it"; return 1; }
+        if [[ $line =~ ^([a-z]+):[[:space:]]*$ ]]; then
+            _stanza_done "$1"
+            st=${BASH_REMATCH[1]}; cl=; val=; num=; name=
+            [ "$st" != node ] || nodes=$((nodes + 1))
+            continue
+        fi
+        [[ $line =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || continue
+        k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+        case $st:$k in
+            heartbeat:cluster|node:cluster) cl=$v ;;
+            heartbeat:region)
+                [[ $v =~ $UUID_RX ]] || { CONF_ERR="/etc/ocfs2/cluster.conf has a region that is no UUID"; return 1; }
+                val=$v ;;
+            node:number) if [[ $v =~ ^([0-9]|[1-9][0-9]{1,2})$ ]] && [ "$v" -le 254 ]; then num=$v; fi ;;
+            node:name) name=$v ;;
+        esac
+    done < "$CCONF"
+    _stanza_done "$1"
+    [ "$nodes" -le 255 ] || { CONF_ERR="/etc/ocfs2/cluster.conf has more nodes than o2cb takes"; return 1; }
+}
+
 read_conf "$CONF" domain_key || die "$CONF_ERR"
+domain_format "$CONF" || die "$CONF_ERR"
 CLUSTER=${C[CLUSTER]:-}
 HB=${C[HB_WWIDS]:-}
-[[ -n $CLUSTER && -n $HB ]] || die "$CONF names no cluster or no heartbeat LUN"
+[[ -n $CLUSTER && -n $HB ]] || die "$CONF names no cluster or no region LUN"
+
+# --- o2cb's ExecStartPost: every region of cluster.conf heartbeats, or o2cb is not up ----
+if [ "$MODE" = live ]; then
+    read_cluster_conf '' || die "$CONF_ERR"
+    [ "${#CREG[@]}" -gt 0 ] || die "cluster.conf names no region of $CLUSTER, o2cb has no heartbeat to run"
+    deadline=$((SECONDS + LIVE_WAIT))
+    while :; do
+        down=()
+        for u in "${CREG[@]}"; do
+            r=$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat/$u
+            dev=; pid=
+            IFS= read -r dev 2>/dev/null < "$r/dev" || true
+            IFS= read -r pid 2>/dev/null < "$r/pid" || true
+            [[ $dev =~ ^[A-Za-z0-9_.!-]{1,64}$ && $pid =~ ^[1-9][0-9]{0,9}$ ]] || down+=("$u")
+        done
+        [ "${#down[@]}" -eq 0 ] && break
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            die "o2cb came up, but after ${LIVE_WAIT}s the heartbeat of $CLUSTER does not run on ${down[*]}; the node stays out of the domain"
+        fi
+        sleep 2
+    done
+    log "the heartbeat of $CLUSTER runs on all ${#CREG[@]} regions"
+    exit 0
+fi
+
 IFS=, read -r -a hbs <<< "$HB"
+uuids=()
+[ "${C[FORMAT]}" = 1 ] || IFS=, read -r -a uuids <<< "${C[REGION_UUIDS]}"
 targets=()
 [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
+
+# --- pegaprox-ocfs2-retry: the LUNs of datastores that did not mount -----------------------
+if [ "$MODE" = rescan ]; then
+    shift
+    missing=()
+    for w in "$@" "${hbs[@]}"; do
+        [[ $w =~ $WWID_RX ]] || { log "${w//[![:graph:]]/?} is no WWID, it is not looked for"; continue; }
+        if ! dm_of "$w" || [ "$(sectors_of "$DM")" -eq 0 ]; then missing+=("$w"); fi
+    done
+    [ "${#missing[@]}" -eq 0 ] || rescan $((SECONDS + RESCAN_BUDGET)) "${missing[@]}"
+    exit 0
+fi
+
+# A node that heartbeats already moves its own slot; one that does not must find it still
+host=$(hostname -s 2>/dev/null || true)
+[[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "the short host name of this node is not one Proxmox VE takes"
+read_cluster_conf "$host" || die "$CONF_ERR"
+
+# format 2 ties each LUN to its region: the ones cluster.conf does not name are no business
+# of this o2cb start (format 1 cannot tell, every LUN counts there)
+if [ "${#uuids[@]}" -gt 0 ]; then
+    keep=(); keepu=()
+    for i in "${!hbs[@]}"; do
+        named=0
+        for u in "${CREG[@]}"; do
+            if [ "$u" = "${uuids[i]}" ]; then named=1; break; fi
+        done
+        if [ "$named" = 1 ]; then
+            keep+=("${hbs[i]}"); keepu+=("${uuids[i]}")
+        else
+            log "region LUN ${hbs[i]} carries ${uuids[i]}, which cluster.conf does not name: not waited for"
+        fi
+    done
+    [ "${#keep[@]}" -gt 0 ] || die "cluster.conf names no region of $CLUSTER that a LUN of domain.conf carries"
+    hbs=("${keep[@]}"); uuids=("${keepu[@]}")
+fi
+
+GUARD=
+running=0
+for r in "$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat"/*/; do
+    [ -d "$r" ] || continue
+    pid=; IFS= read -r pid 2>/dev/null < "${r}pid" || true
+    [ -z "$pid" ] || running=1
+done
+if [ "$running" = 1 ]; then
+    log "this node heartbeats in $CLUSTER already, its slot moves with it"
+else
+    [ -n "$CNUM" ] || die "this node is not in cluster.conf of $CLUSTER"
+    GUARD=$CNUM
+fi
 
 # node.startup stays manual: only the domain's own targets are logged in, here
 stop=$((SECONDS + LOGIN_BUDGET))
@@ -180,25 +392,115 @@ for t in "${targets[@]}"; do
 done
 
 deadline=$((SECONDS + WAIT))
+scan=$((SECONDS + RESCAN_AFTER))
 while :; do
     missing=()
     for w in "${hbs[@]}"; do
         if ! dm_of "$w" || [ "$(sectors_of "$DM")" -eq 0 ]; then missing+=("$w"); fi
     done
     [ "${#missing[@]}" -eq 0 ] && break
-    [ "$SECONDS" -lt "$deadline" ] || die "heartbeat LUNs still missing after ${WAIT}s: ${missing[*]}"
+    [ "$SECONDS" -lt "$deadline" ] || die "region LUNs still missing after ${WAIT}s: ${missing[*]}"
+    if [ "$SECONDS" -ge "$scan" ] && [ $((deadline - SECONDS)) -ge "$RESCAN_EVERY" ]; then
+        rescan $((SECONDS + RESCAN_EVERY / 2)) "${missing[@]}"
+        scan=$((SECONDS + RESCAN_EVERY))
+    fi
     sleep 2
 done
 
+# One read of every superblock this node has: mounted.ocfs2 -d lists each device, the map
+# as /dev/mapper/<map> and every path of it on its own
+_bounded 60 mounted.ocfs2 -d
+[ "$RC" = 0 ] || die "the OCFS2 superblocks of this node could not be read (exit $RC)"
+rdev=(); rname=(); rstack=(); rcl=(); rflag=(); ruuid=()
+while read -r -a f; do
+    [ "${#f[@]}" -ge 2 ] || continue
+    case ${f[0]} in /dev/*) ;; *) continue ;; esac
+    # the flag column is empty without global heartbeat: the UUID is the first field of its form
+    j=1
+    while [ "$j" -lt "${#f[@]}" ] && ! [[ ${f[j]} =~ $UUID_RX ]]; do j=$((j + 1)); done
+    [ "$j" -lt "${#f[@]}" ] || continue
+    t=$(readlink -f -- "$ROOT${f[0]}" 2>/dev/null) || t=${f[0]}
+    rdev+=("${f[0]}"); rname+=("${t##*/}"); ruuid+=("${f[j]}")
+    if [ "$j" -gt 1 ]; then rstack+=("${f[1]}"); else rstack+=(''); fi
+    if [ "$j" -gt 2 ]; then rcl+=("${f[2]}"); else rcl+=(''); fi
+    if [ "$j" -gt 3 ]; then rflag+=("${f[3]}"); else rflag+=(''); fi
+done <<< "$OUT"
+
 # mkfs wrote the cluster name into each region: a LUN of another cluster here is a hard stop
-for w in "${hbs[@]}"; do
-    dm_of "$w" || die "heartbeat LUN $w went away"
-    _bounded 20 mounted.ocfs2 -d "/dev/disk/by-id/dm-uuid-mpath-$w"
-    [ "$RC" = 0 ] || die "the superblock of heartbeat LUN $w could not be read (exit $RC)"
-    row=$(printf '%s' "$OUT" | sed -n '2p')
-    read -r -a f <<< "$row"
-    if [ "${#f[@]}" -lt 5 ] || [ "${f[1]}" != o2cb ] || [ "${f[2]}" != "$CLUSTER" ] || [ "${f[3]}" != G ]; then
-        die "heartbeat LUN $w is no global heartbeat region of $CLUSTER"
+declare -A carrier=()
+dms=()
+for i in "${!hbs[@]}"; do
+    w=${hbs[i]}
+    dm_of "$w" || die "region LUN $w went away"
+    dms[i]=$DM
+    k=-1
+    for j in "${!rname[@]}"; do
+        if [ "${rname[j]}" = "$DM" ]; then k=$j; break; fi
+    done
+    if [ "$k" -lt 0 ] || [ "${rstack[k]}" != o2cb ] || [ "${rcl[k]}" != "$CLUSTER" ] || [ "${rflag[k]}" != G ]; then
+        die "region LUN $w is no global heartbeat region of $CLUSTER"
+    fi
+    u=${ruuid[k]}
+    if [ "${#uuids[@]}" -gt 0 ] && [ "$u" != "${uuids[i]}" ]; then
+        die "region LUN $w carries $u, expected ${uuids[i]}"
+    fi
+    [ -z "${carrier[$u]+x}" ] || die "region LUNs ${hbs[${carrier[$u]}]} and $w carry the same region $u"
+    carrier[$u]=$i
+done
+
+# o2cb looks a region up by its UUID on whatever device carries it
+for j in "${!ruuid[@]}"; do
+    u=${ruuid[j]}
+    [ -n "${carrier[$u]+x}" ] || continue
+    i=${carrier[$u]}
+    n=${rname[j]}
+    if [ "$n" != "${dms[i]}" ] && { ! [[ $n =~ ^[A-Za-z0-9_.!-]{1,64}$ ]] || [ ! -e "$ROOT/sys/block/${dms[i]}/slaves/$n" ]; }; then
+        die "region $u also sits on ${rdev[j]//[![:graph:]]/?}, which is no path of ${hbs[i]}: a copy of the LUN is presented to this node"
     fi
 done
-log "all ${#hbs[@]} heartbeat LUNs of $CLUSTER are there"
+
+for u in "${CREG[@]}"; do
+    [ -n "${carrier[$u]+x}" ] || die "cluster.conf names region $u, which no LUN of domain.conf carries"
+done
+
+# The slot of this node's number on a region LUN: debugfs.ocfs2 prints one row per slot ever
+# written, "<slot>: <node> <seq> <generation> <checksum>", and only for 512-byte blocks. SEQ
+# is the sequence, - for a slot never written; WHY says what kept the read from an answer
+SEQ=
+WHY=
+slot_seq() {
+    local a b c
+    _bounded "$SLOT_READ" debugfs.ocfs2 -R hb "/dev/disk/by-id/dm-uuid-mpath-$1"
+    [ "$RC" = 0 ] || { WHY="exit $RC"; return 1; }
+    SEQ=-
+    while read -r a b c _; do
+        [ "$a" = "$GUARD:" ] || continue
+        [[ $b =~ ^[0-9]{1,3}$ && $c =~ ^[0-9a-fA-F]{1,16}$ ]] || { WHY="a row it does not know"; return 1; }
+        SEQ=$c
+    done <<< "$OUT"
+}
+if [ -n "$GUARD" ]; then
+    picks=()
+    for w in "${hbs[@]}"; do
+        [ "${#picks[@]}" -lt "$SLOT_LUNS" ] || break
+        dm_of "$w" || continue
+        bs=; IFS= read -r bs 2>/dev/null < "$ROOT/sys/block/$DM/queue/logical_block_size" || true
+        if [ "$bs" = 512 ]; then picks+=("$w"); else log "region LUN $w has blocks of ${bs:-unknown} bytes, its slots are not sampled"; fi
+    done
+    first=()
+    for i in "${!picks[@]}"; do
+        if slot_seq "${picks[i]}"; then first[i]=$SEQ; else first[i]="?$WHY"; fi
+    done
+    [ "${#picks[@]}" -eq 0 ] || sleep "$SLOT_GAP"
+    for i in "${!picks[@]}"; do
+        w=${picks[i]}
+        # a tool that fails here never keeps the node from booting
+        if [ "${first[i]#\?}" = "${first[i]}" ] && ! slot_seq "$w"; then first[i]="?$WHY"; fi
+        if [ "${first[i]#\?}" != "${first[i]}" ]; then
+            log "debugfs.ocfs2 could not read the slots on $w (${first[i]#\?}); not sampled"
+            continue
+        fi
+        [ "$SEQ" = "${first[i]}" ] || die "o2cb node number $GUARD is heartbeating on $w already: another host runs with this node's number"
+    done
+fi
+log "all ${#hbs[@]} region LUNs of $CLUSTER are there"

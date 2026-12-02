@@ -1,0 +1,15 @@
+# PegaProx OCFS2 node bundle 2
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# Started by its timer on every node; the first node of the night trims each datastore, the
+# others find its stamp. Idle IO, so the guests come first.
+[Unit]
+Description=PegaProx OCFS2 return of free space to the array
+After=pegaprox-ocfs2-gate.service
+ConditionPathExists=/etc/pegaprox/ocfs2/domain.conf
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+ExecStart=/usr/lib/pegaprox/ocfs2-trim

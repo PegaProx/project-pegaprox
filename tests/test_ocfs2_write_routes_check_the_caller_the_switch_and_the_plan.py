@@ -35,9 +35,9 @@ NEW = {'wwid': N.FREE, 'storeid': 'ocfsnew', 'slots': 0, 'snapshot_mode': 'inter
 
 # name: (method, path, body, who may: 'admin' role or the permissions it takes)
 WRITES = {
-    'domain_create': ('post', '/domain', {'nodes': ['node1', 'node2', 'node3'],
+    'domain_create': ('post', '/domain', {'nodes': ['node1', 'node2', 'node3'], 'wwid': N.FREE, 'storeid': 'ocfsnew',
                                           'hb': [{'wwid': w, 'array': 'a'} for w in N.HB], 'name': 'x',
-                                          'typed': [w[-8:] for w in N.HB]}, 'admin'),
+                                          'typed': [w[-8:] for w in [N.FREE] + N.HB]}, 'admin'),
     'domain_delete': ('delete', '/domain', {}, 'admin'),
     'datastore_create': ('post', '/datastores', dict(NEW, typed=[N.FREE[-8:]]), 'storage.create'),
     'datastore_import': ('post', '/datastores/import', {'wwid': N.DATA, 'storeid': 'ocfsdata'}, 'storage.create'),
@@ -269,12 +269,12 @@ def test_password_guesses_run_out_before_the_right_one_tells(world, name):
     assert r.status_code == 429
 
 
-@pytest.mark.parametrize('arrays', [['a,b', 'c', 'd'], ['', 'b', 'c'], ['x' * 65, 'b', 'c']])
+@pytest.mark.parametrize('arrays', [['a,b', 'c', 'd'], ['a\x01', 'b', 'c'], ['x' * 65, 'b', 'c']])
 def test_an_array_label_the_plan_could_not_read_back_is_refused(world, arrays):
     hb = [{'wwid': w, 'array': a} for w, a in zip(N.HB, arrays)]
     r = _send(world.as_['admin'], 'domain_create', {'hb': hb}, digest=DIGEST, password=PASSWORD)
     assert r.status_code == 400 and 'arrays' in r.get_json()['error']
-    q = f"op=domain-create&nodes=node1,node2,node3&hb={','.join(N.HB)}&arrays=a%2Cb,c,d"
+    q = f"op=domain-create&nodes=node1,node2,node3&wwid={N.FREE}&storeid=ocfsnew&hb={','.join(N.HB)}&arrays=a%2Cb,c,d"
     assert world.as_['admin'].get(f'{BASE}/plan?{q}').status_code == 400
     assert world.c.calls == []
 
@@ -322,13 +322,14 @@ def test_the_domain_plan_reads_its_parameters_like_the_post(world):
     ocfs2_state.get_db().conn.execute('DELETE FROM ocfs2_domain_nodes WHERE domain = ?', (d['name'],))
     ocfs2_state.get_db().conn.execute('DELETE FROM ocfs2_domains')
     ocfs2_state.get_db().conn.commit()
-    q = f"op=domain-create&nodes=node1,node2,node3&hb={','.join(N.HB)}&arrays=a,b,c&name=san"
+    q = f"op=domain-create&nodes=node1,node2,node3&wwid={N.FREE}&storeid=ocfsnew&hb={','.join(N.HB)}&arrays=a,b,c&name=san"
     plan = world.as_['admin'].get(f'{BASE}/plan?{q}').get_json()
-    assert set(plan['confirm']['type_text']) == {w[-8:] for w in N.HB}
+    assert plan['confirm']['type_text'] == [w[-8:] for w in [N.FREE] + N.HB]
     # the nodes of the fake run the old domain: refused, and the POST of the same values
     # reads the same digest (409 plan_refused, not plan_changed)
     r = _send(world.as_['admin'], 'domain_create', {'hb': [{'wwid': w, 'array': a} for w, a in zip(N.HB, 'abc')],
-                                                     'name': 'san'}, digest=plan['digest'], password=PASSWORD)
+                                                     'name': 'san', 'wwid': N.FREE, 'storeid': 'ocfsnew'},
+              digest=plan['digest'], password=PASSWORD)
     assert r.status_code == 409 and r.get_json()['code'] == 'plan_refused'
 
 
@@ -337,7 +338,8 @@ def test_the_domain_plan_reads_its_parameters_like_the_post(world):
 def test_the_aio_option_is_the_databases_and_answers_the_domain(world):
     r = world.as_['cluster_admin'].put(f'{BASE}/domain/options', json={'aio_autofix': False})
     assert r.status_code == 200, r.get_json()
-    assert r.get_json()['domain']['options'] == {'aio_autofix': False, 'ha_maintenance': True}
+    assert r.get_json()['domain']['options'] == {'aio_autofix': False, 'ha_maintenance': True, 'ha_expected': True,
+                                                 'pause_on_error': False}
     assert ocfs2_state.list_domains(CID)[0]['aio_autofix'] is False
     _nothing_reached_a_node(world)
 
@@ -391,7 +393,8 @@ def test_the_status_carries_options_datastores_scripts_aio_and_the_job(world):
     jid = ocfs2_state.start_job(CID, 'scripts-update', f'domain:{N.CLUSTER}', 'h:1', 600, domain=N.CLUSTER)
     body = world.as_['admin'].get(f'{BASE}/status').get_json()
     d = body['domains'][0]
-    assert d['managed'] is True and d['options'] == {'aio_autofix': True, 'ha_maintenance': True}
+    assert d['managed'] is True and d['options'] == {'aio_autofix': True, 'ha_maintenance': True,
+                                                     'ha_expected': True, 'pause_on_error': False}
     ds = d['datastores'][0]
     assert (ds['storeid'], ds['snapshot_mode'], ds['mounted_on'], ds['size_bytes'], ds['used_bytes']) == \
         ('ocfsdata', 'internal', ['node1', 'node2'], 107374182400, 14600372224)
@@ -459,10 +462,30 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
         f'{p}/preflight': {'GET'}, f'{p}/plan': {'GET'}, f'{p}/jobs': {'GET'}, f'{p}/jobs/<job_id>': {'GET'},
         f'{p}/domain': {'POST', 'DELETE'}, f'{p}/domain/options': {'PUT'}, f'{p}/datastores': {'POST'},
         f'{p}/datastores/import': {'POST'}, f'{p}/datastores/<storeid>': {'DELETE'},
-        f'{p}/datastores/<storeid>/mount': {'POST'}, f'{p}/scripts': {'POST'}, f'{p}/aio-fix': {'POST'}}
-    for rule in (f'{p}/plan', f'{p}/jobs', f'{p}/jobs/<job_id>', f'{p}/status'):
+        f'{p}/datastores/<storeid>/mount': {'POST'}, f'{p}/scripts': {'POST'}, f'{p}/aio-fix': {'POST'},
+        f'{p}/heartbeat-luns': {'POST'}, f'{p}/heartbeat-luns/release': {'POST'}, f'{p}/regions': {'POST'},
+        f'{p}/luns/<wwid>': {'PUT'},
+        f'{p}/domain/nodes': {'POST'}, f'{p}/domain/nodes/<node>': {'DELETE'}, f'{p}/domain/nodes/<node>/dead': {'POST'},
+        f'{p}/datastores/<storeid>/rescan': {'POST'}, f'{p}/datastores/<storeid>/grow': {'POST'},
+        f'{p}/datastores/<storeid>/evacuate': {'POST'}, f'{p}/domain/nodes/<node>/rejoin': {'POST'},
+        '/api/ocfs2/kernels': {'GET', 'POST'}, '/api/ocfs2/kernels/<kernel>': {'DELETE'},
+        f'{p}/datastores/<storeid>/options': {'PUT'}, f'{p}/drive-fix': {'POST'}, f'{p}/guests-recover': {'POST'},
+        f'{p}/fast-clone': {'GET'}, f'{p}/fast-clone/<job_id>': {'GET'},
+        f'{p}/datastores/<storeid>/locks': {'GET'}, f'{p}/datastores/<storeid>/volumes': {'GET'},
+        f'{p}/datastores/<storeid>/fsck': {'POST'}, f'{p}/datastores/<storeid>/slots': {'POST'},
+        f'{p}/support-bundles': {'POST'}, f'{p}/support-bundles/<bundle_id>': {'GET'},
+        f'{p}/support-bundles/<bundle_id>/download': {'GET'}, f'{p}/domain/dead-time': {'POST'},
+        f'{p}/guest-timeouts': {'GET', 'POST'}, f'{p}/kernel-qualify': {'POST'},
+        f'{p}/domain/kernel-pin-guard': {'POST'}}
+    for rule in (f'{p}/plan', f'{p}/jobs', f'{p}/jobs/<job_id>', f'{p}/status', f'{p}/datastores/<storeid>/volumes'):
         assert rule in ha.LEADER_ONLY_READS and rule in ha.FORWARDED_READS
-    writes = {rule for rule, methods in served.items() if methods - {'GET'}}
+    # the tested kernels are kept where the database is written
+    assert '/api/ocfs2/kernels' in ha.LEADER_ONLY_READS
+    # a bundle lives in the process of the active that collected it: a standby hands the read on
+    for rule in (f'{p}/support-bundles/<bundle_id>', f'{p}/support-bundles/<bundle_id>/download'):
+        assert rule in ha.LEADER_ONLY_READS and rule in ha.FORWARDED_READS
+    # a rule that also reads (the kernel list) is handed on for its GET only (app.py)
+    writes = {rule for rule, methods in served.items() if 'GET' not in methods}
     assert not writes & ha.FORWARDED_READS
     from pegaprox.utils.auth import PORTAL_ONLY_ENDPOINTS
     assert not {e for e in PORTAL_ONLY_ENDPOINTS if 'ocfs2' in str(e)}
@@ -471,15 +494,41 @@ def test_every_ocfs2_route_has_the_ha_rule_and_the_permissions_it_documents(worl
     assert auth[f'{p}/domain POST'] == {'roles': ['admin'], 'perms': []}
     assert auth[f'{p}/domain DELETE'] == {'roles': ['admin'], 'perms': []}
     assert auth[f'{p}/scripts POST'] == {'roles': ['admin'], 'perms': []}
+    for rule in ('domain/nodes POST', 'domain/nodes/<node> DELETE', 'domain/nodes/<node>/dead POST'):
+        assert auth[f'{p}/{rule}'] == {'roles': ['admin'], 'perms': []}, rule
     assert auth[f'{p}/datastores POST'] == {'roles': [], 'perms': ['cluster.admin', 'storage.create']}
     assert auth[f'{p}/datastores/import POST'] == {'roles': [], 'perms': ['cluster.admin', 'storage.create']}
     assert auth[f'{p}/datastores/<storeid> DELETE'] == {'roles': [], 'perms': ['cluster.admin', 'storage.delete']}
+    for rule in ('heartbeat-luns POST', 'heartbeat-luns/release POST', 'regions POST', 'domain/dead-time POST',
+                 'kernel-qualify POST', 'domain/kernel-pin-guard POST'):
+        assert auth[f'{p}/{rule}'] == {'roles': ['admin'], 'perms': []}, rule
+    assert auth[f'{p}/luns/<wwid> PUT'] == {'roles': [], 'perms': ['cluster.admin', 'storage.config']}
+    # the live read of who holds a lock: a read like the LUN list, the active's through a forwarding standby
+    assert auth[f'{p}/datastores/<storeid>/locks GET'] == {'roles': [], 'perms': ['cluster.admin']}
+    # the volumes of a datastore come from the status cache, and want what the status wants
+    assert auth[f'{p}/datastores/<storeid>/volumes GET'] == auth[f'{p}/status GET'] == {'roles': [],
+                                                                                         'perms': ['storage.view']}
+    assert f'{p}/datastores/<storeid>/locks' in ha.FORWARDED_READS
     for rule in ('plan GET', 'jobs GET', 'jobs/<job_id> GET', 'datastores/<storeid>/mount POST',
-                 'domain/options PUT', 'aio-fix POST'):
+                 'domain/options PUT', 'aio-fix POST', 'support-bundles POST', 'support-bundles/<bundle_id> GET',
+                 'support-bundles/<bundle_id>/download GET'):
         assert auth[f'{p}/{rule}'] == {'roles': [], 'perms': ['cluster.admin']}, rule
+    assert auth[f'{p}/datastores/<storeid>/options PUT'] == {'roles': [], 'perms': ['cluster.admin', 'storage.config']}
+    assert auth[f'{p}/drive-fix POST'] == {'roles': [], 'perms': ['cluster.admin']}
+    assert auth[f'{p}/guests-recover POST'] == {'roles': [], 'perms': ['cluster.admin', 'vm.migrate']}
+    for rule in ('fast-clone GET', 'fast-clone/<job_id> GET'):
+        assert auth[f'{p}/{rule}'] == {'roles': [], 'perms': ['vm.clone']}, rule
+        assert f"{p}/{rule.split(' ')[0]}" in ha.LEADER_ONLY_READS
+    for rule in ('datastores/<storeid>/fsck POST', 'datastores/<storeid>/slots POST'):
+        assert auth[f'{p}/{rule}'] == {'roles': [], 'perms': ['cluster.admin', 'storage.config']}, rule
+    # the guest agent reads like the file read (vm.config) and writes as root like the console
+    assert auth[f'{p}/guest-timeouts GET'] == {'roles': [], 'perms': ['cluster.admin', 'vm.config']}
+    assert auth[f'{p}/guest-timeouts POST'] == {'roles': [], 'perms': ['cluster.admin', 'vm.config', 'vm.console']}
+    assert f'{p}/guest-timeouts' in ha.FORWARDED_READS and f'{p}/guest-timeouts' not in ha.LEADER_ONLY_READS
 
 
-@pytest.mark.parametrize('typed', [[], [w[-8:] for w in reversed(N.HB)], [w[-7:] for w in N.HB]])
+@pytest.mark.parametrize('typed', [[], [w[-8:] for w in N.HB], [w[-8:] for w in reversed([N.FREE] + N.HB)],
+                                   [w[-7:] for w in [N.FREE] + N.HB]])
 def test_a_domain_starts_only_with_every_heartbeat_lun_typed_in_its_order(world, typed):
     r = _send(world.as_['admin'], 'domain_create', {'typed': typed}, digest=DIGEST, password=PASSWORD)
     assert r.status_code == 400 and 'typed' in r.get_json()['error']

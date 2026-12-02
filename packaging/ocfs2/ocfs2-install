@@ -29,6 +29,11 @@
 # symbolic link is never written through, nor a directory on the way. "mode check" only
 # compares.
 #
+# /etc/ocfs2/cluster.conf of a cluster whose heartbeat runs on this node is written only
+# with the regions that run: the region set of a running cluster changes through o2cb
+# add-heartbeat and remove-heartbeat, one region at a time and checked, never with a file.
+# The order of the regions and the nodes are free to change.
+#
 # The answer: ~~pp-ocfs2-install 1, one line per record, then
 # ~~end pp-ocfs2-install ok|refused|failed <changed>. The same manifest a second time
 # changes nothing and answers "unchanged" for each record and 0 at the end. An fstab line
@@ -53,7 +58,7 @@ MAX_TOTAL=$((8 * 1024 * 1024))
 
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
 WWID_RX='[0-9A-Za-z][0-9A-Za-z._:-]{1,127}'
-OPTS_RX='^_netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=[1-9][0-9]{0,4},x-systemd\.requires=o2cb\.service,x-systemd\.after=o2cb\.service,x-systemd\.before=pve-guests\.service,x-systemd\.before=pve-ha-lrm\.service$'
+OPTS_RX='^_netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=[1-9][0-9]{0,4},x-systemd\.requires=o2cb\.service,x-systemd\.after=o2cb\.service,x-systemd\.before=pve-guests\.service,x-systemd\.before=pve-ha-lrm\.service,X-fstrim\.notrim$'
 MARK='PegaProx OCFS2 node bundle|Managed by PegaProx'
 
 printf '~~pp-ocfs2-install 1\n'
@@ -66,14 +71,18 @@ mode_of() {
     local id
     case $1 in
         /usr/lib/pegaprox/ocfs2-san|/usr/lib/pegaprox/ocfs2-mount|/usr/lib/pegaprox/ocfs2-gate|\
-        /usr/lib/pegaprox/ocfs2-retry|/usr/lib/pegaprox/ocfs2-apt-hook)
+        /usr/lib/pegaprox/ocfs2-retry|/usr/lib/pegaprox/ocfs2-apt-hook|/usr/lib/pegaprox/ocfs2-hbwatch|\
+        /usr/lib/pegaprox/ocfs2-fsck|/usr/lib/pegaprox/ocfs2-trim)
             echo 0755 ;;
         /etc/ocfs2/cluster.conf|/etc/default/o2cb|/etc/pegaprox/ocfs2/domain.conf|/etc/pegaprox/ocfs2/bundle.conf|\
+        /etc/pegaprox/ocfs2/reclaim|\
         /etc/sysctl.d/90-pegaprox-ocfs2.conf|/etc/apt/apt.conf.d/90-pegaprox-ocfs2|\
         /etc/systemd/system/o2cb.service.d/50-pegaprox.conf|/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf|\
         /etc/systemd/system/pegaprox-ocfs2-san.service|/etc/systemd/system/pegaprox-ocfs2@.service|\
         /etc/systemd/system/pegaprox-ocfs2-gate.service|/etc/systemd/system/pegaprox-ocfs2-retry.service|\
-        /etc/systemd/system/pegaprox-ocfs2-retry.timer)
+        /etc/systemd/system/pegaprox-ocfs2-retry.timer|/etc/systemd/system/pegaprox-ocfs2-hbwatch.service|\
+        /etc/systemd/system/pegaprox-ocfs2-fsck@.service|/etc/systemd/system/pegaprox-ocfs2-trim.service|\
+        /etc/systemd/system/pegaprox-ocfs2-trim.timer)
             echo 0644 ;;
         /etc/pegaprox/ocfs2/*.conf)
             id=${1#/etc/pegaprox/ocfs2/}
@@ -166,6 +175,36 @@ ledger() {
 
 stat_of() { stat -c '%u %a' -- "$1" 2>/dev/null; }
 
+# The region UUIDs a new cluster.conf ($1, its text) gives the cluster that runs here under
+# its name, against the region directories of that cluster in configfs. Equal sets pass in
+# any order; so does a cluster that is not running, or one with no region up (o2cb never
+# got its heartbeat going, nothing can be mounted from it)
+same_regions() {
+    local line st='' name='' cl='' want='' have='' r
+    local -a regs=()
+    while IFS= read -r line; do
+        if [[ $line =~ ^([a-z]+):[[:space:]]*$ ]]; then st=${BASH_REMATCH[1]}; cl=; continue; fi
+        [[ $line =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || continue
+        case $st:${BASH_REMATCH[1]} in
+            cluster:name) [ -n "$name" ] || name=${BASH_REMATCH[2]} ;;
+            heartbeat:cluster) cl=${BASH_REMATCH[2]} ;;
+            heartbeat:region) regs+=("$cl ${BASH_REMATCH[2]}") ;;
+        esac
+    done <<< "$1"
+    [[ $name =~ ^[A-Za-z0-9_-]{1,64}$ ]] || return 0
+    for r in "$ROOT/sys/kernel/config/cluster/$name/heartbeat"/*/; do
+        [ -d "$r" ] || continue
+        r=${r%/}
+        have+="${r##*/}"$'\n'
+    done
+    [ -n "$have" ] || return 0
+    for r in "${regs[@]}"; do
+        # a heartbeat stanza without its cluster line counts for the file's cluster
+        case ${r%% *} in ''|"$name") want+="${r#* }"$'\n' ;; esac
+    done
+    [ "$(printf '%s' "$want" | sort -u)" = "$(printf '%s' "$have" | sort -u)" ]
+}
+
 # --- the manifest, read whole and checked before anything is applied ----------------------
 IFS= read -r head || refuse "- there is no manifest on stdin"
 [ "$head" = 'pegaprox-ocfs2-manifest 1' ] || refuse "- this is no manifest of a version it reads"
@@ -208,6 +247,10 @@ for r in "${records[@]}"; do
             # the apply after the first one is in place
             got=$(printf '%s' "$b" | base64 -d | sha256sum) || refuse "$p has content that does not decode"
             [ "${got%% *}" = "${fld[3]}" ] || refuse "the content of $p does not match its sha256"
+            if [ "$p" = /etc/ocfs2/cluster.conf ] && [ "$CHECK" = 0 ]; then
+                same_regions "$(printf '%s' "$b" | base64 -d)" ||
+                    refuse "$p would change the regions of the cluster that runs here; that goes through o2cb only"
+            fi
             ;;
         remove|release)
             [ "${#fld[@]}" -eq 2 ] || refuse "- a ${fld[0]} record has the wrong number of fields"

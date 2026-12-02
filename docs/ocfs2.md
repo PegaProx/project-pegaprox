@@ -1,0 +1,2216 @@
+# OCFS2 shared datastores for Proxmox VE
+
+An OCFS2 datastore is a cluster filesystem on a whole shared LUN that every node of a
+domain mounts at the same time. Proxmox VE uses it as a shared directory storage: qcow2
+disks that stay thin on the array, snapshots, live migration and HA between the nodes of
+the domain. A **domain** is one o2cb cluster: 3 to 8 nodes of one Proxmox VE cluster that
+see the same LUNs over iSCSI or Fibre Channel through dm-multipath.
+
+PegaProx sets a domain up, adds and removes its datastores, nodes and heartbeat regions,
+grows and checks its filesystems, takes nodes through maintenance and watches all of it.
+Every change is planned first: PegaProx reads the nodes, shows what it would do and where,
+and runs the change as a job only after you agreed to exactly that plan. What a node needs
+at boot lives on the node itself: units that log in to the SAN, start o2cb, mount the
+datastores before HA and the guests start, and keep HA away from a node whose datastores
+are missing. A node boots and runs its datastores without PegaProx.
+
+It is **off by default**. Nothing is written to a node and no LUN is formatted until an
+administrator turns the switch on ([Switch it on](#switch-it-on)). Reading and watching
+work with the switch off.
+
+**Support.** Proxmox VE neither ships nor documents OCFS2. The Proxmox VE repositories
+carry no OCFS2 packages; ocfs2-tools comes from Debian. Ask your Proxmox support whether it
+covers nodes that run OCFS2.
+
+**Where.** The panel is in the Corporate Redesigned layout under **Datacenter > Storage**,
+below the multipath setup. The other layouts show a line that says where it is. The
+switches are in **Settings > Server**, in the OCFS2 block.
+
+**Never do these by hand** on a domain node. Each one is a way to lose data or fence nodes,
+and PegaProx has a planned way for all of them:
+
+- no `mount` of a datastore before its fstab line and units exist (the shutdown order is
+  then wrong), no `umount -l` or `-f`, no `fuser -k`, no `systemctl stop o2cb`;
+- no edits of `/etc/ocfs2/cluster.conf`, `/etc/default/o2cb`, the files in
+  `/etc/pegaprox/ocfs2/` or the fstab line of a datastore (putting back an identical copy
+  of cluster.conf from a healthy node is the one exception,
+  [A node does not mount](#a-node-does-not-mount));
+- no `o2cb add-heartbeat`, `o2cb remove-heartbeat` or `o2cb.init`: they exit 0 even when
+  nothing happened;
+- no `fsck.ocfs2 -F`, no `mkfs.ocfs2 --force`, no `tunefs.ocfs2`;
+- no extra iSCSI interfaces;
+- no start of a guest on another node without a confirmed stop or fence of the node it ran
+  on.
+
+## Contents
+
+- [Before you start](#before-you-start)
+- [Tested versions](#tested-versions)
+- [What the lab covered](#what-the-lab-covered)
+- [How it works](#how-it-works)
+- [Heartbeat regions](#heartbeat-regions)
+- [The dead time](#the-dead-time)
+- [Kernel checks](#kernel-checks)
+- [Switch it on](#switch-it-on)
+- [Install and update](#install-and-update)
+- [Set up a domain](#set-up-a-domain)
+- [Datastores](#datastores)
+- [Day-to-day operation](#day-to-day-operation)
+- [Permissions](#permissions)
+- [Status codes](#status-codes)
+- [Why a LUN is refused](#why-a-lun-is-refused)
+- [Messages of the node units](#messages-of-the-node-units)
+- [Runbooks](#runbooks)
+- [Limits](#limits)
+- [Compared with VMFS](#compared-with-vmfs)
+- [Known Proxmox VE issues](#known-proxmox-ve-issues)
+- [Downgrading or removing PegaProx](#downgrading-or-removing-pegaprox)
+- [API](#api)
+
+## Before you start
+
+### Proxmox VE and the nodes
+
+- **Proxmox VE 9.0 or later** on every domain node. An older or unknown version is refused
+  (`pve_version_too_old`, `pve_version_unknown`).
+- **A kernel with the OCFS2 modules** (ocfs2, ocfs2_stack_o2cb and the modules they load).
+  A node without them is refused (`kernel_module_missing`); a newest installed kernel
+  without them is a warning (`newest_kernel_module_missing`), because the node could not
+  mount after a reboot into it.
+- **`hostname -s` is the node name** Proxmox VE uses (`hostname_mismatch`).
+- **No other o2cb cluster** on the node: no `/etc/sysconfig/o2cb`
+  (`sysconfig_o2cb_present`), no running o2cb cluster (`o2cb_cluster_active`), no
+  cluster.conf of another cluster (`cluster_conf_other_cluster`), and TCP port 7777 free
+  (`port_7777_in_use`).
+- **3 to 8 nodes per domain**, and in this version one domain per Proxmox VE cluster. Two
+  nodes are refused: a split fences both sides. Four are the better start, because with
+  three the maintenance of one node leaves no room for a failure (`domain_three_nodes`).
+  An even count is a warning (`domain_even_size`): when half of the nodes lose the other
+  half, the half with the lowest o2cb number keeps running.
+
+### SAN, LUNs and multipath
+
+- **Whole LUNs only.** No partition table, no LVM, no filesystem. PegaProx formats only an
+  empty LUN and has no override: a LUN that held something is cleared on the array first.
+  Before it formats, PegaProx reads the first and last 16 MiB and 256 samples of 1 MiB,
+  the signatures, the holders and the SCSI-3 registrations, on every node and again in the
+  same node step right before `mkfs`. `mkfs.ocfs2` overwrites an LVM physical volume
+  without asking, so these checks are the guard, not its prompt.
+- **Every LUN is a dm-multipath map** on every domain node, with at least 2 active paths
+  when a datastore is created (`lun_single_path`), the same size and the same vendor,
+  model and serial everywhere (`lun_size_differs`, `lun_identity_differs`).
+- **Map names do not matter.** PegaProx finds every LUN by its WWID
+  (`/dev/disk/by-id/dm-uuid-mpath-<wwid>`), so `user_friendly_names yes` works as well as
+  `no`.
+- **LUN masking** on the array to exactly the domain nodes is the only sure protection
+  against another host writing to a LUN. The checks catch most foreign use, not all of it
+  (`deep_masking` says so in every deep check).
+- **multipath.conf**: blacklist everything and list the WWIDs of the domain as
+  exceptions. Write it before installing multipath-tools: its first start then never
+  touches other LUNs. When Proxmox VE manages multipath.conf itself, PegaProx warns
+  (`multipath_managed_by_pve`) and names the LUNs missing from its list
+  (`wwid_not_in_pve_allowlist`, `heartbeat_lun_not_in_pve_allowlist`).
+- **iSCSI**: never create extra iSCSI interfaces on a node (`iscsi_extra_iface` refuses).
+  Proxmox VE's own iSCSI storage logs in over every interface record after a reboot, so
+  LUNs it uses without multipath suddenly have two paths; in the lab a shared volume group
+  vanished from a node that way. Create node records with the portal group
+  (`iscsiadm -m node -p <ip>:<port>,1 ...`): a record without it is one file, and the
+  record for a second path silently replaces the first. Several sessions to one target
+  whose LUNs are no multipath maps are refused (`iscsi_multi_session_without_multipath`).
+- **Fibre Channel and NVMe over Fabrics** through dm-multipath are allowed and not tested
+  in the lab.
+- **Path timeouts** decide the dead time ([The dead time](#the-dead-time)). The plan shows
+  the path budget it worked out.
+
+### Network
+
+- o2net, the cluster network of OCFS2, runs on **Corosync link 0**, IPv4, and listens on
+  **TCP port 7777** between the domain nodes. A missing, non-IPv4 or foreign link 0
+  address is refused (`link0_missing`, `link0_not_ipv4`, `link0_not_on_node`). A link 0
+  on a single NIC is a warning (`link0_single_nic`): one NIC failure fences that node. A
+  second Corosync link is a warning too (`corosync_second_link`): o2net does not use it,
+  so a failure of link 0 fences the node while Corosync stays up.
+- PegaProx keeps an IPSet `pegaprox-ocfs2-<cluster>` with the o2net address of every
+  domain node and a cluster firewall rule that lets TCP 7777 in from it, also while the
+  firewall is off. Switching the firewall on without that rule would cut o2net and fence
+  every node. PegaProx refuses to switch the cluster firewall on while the rule is
+  missing (`OCFS2_FIREWALL_RULE_MISSING`); the Proxmox VE GUI does not stop you.
+- Never change the link 0 address or the name of a domain node.
+
+### PegaProx
+
+- The switch `ocfs2_enabled` is set by an administrator whom no tenant and no cluster list
+  limit ([Switch it on](#switch-it-on)).
+- Every OCFS2 route needs the whole cluster: a grant on a pool or a guest is not enough,
+  and portal-only users are refused ([Permissions](#permissions)).
+- In a PegaProx HA group, writes run on the active instance only. A standby forwards the
+  reads and refuses every write.
+
+## Tested versions
+
+Measured on three nested Proxmox VE nodes with a virtualized iSCSI array that compresses
+zeros. Real hardware differs. Times of behaviour (pauses, fences, evictions) are given as
+measured; speed figures only as ratios between two setups on the same lab.
+
+<!-- tested-matrix -->
+| Part | Needed | Ran in the lab |
+|---|---|---|
+| Proxmox VE | 9.0 or later | 9.2.2, 9.2.25 and 9.3.1, mixed in one domain |
+| Kernel | a Proxmox VE kernel with the OCFS2 modules | 7.0.2-6, 7.0.6-2 and 7.0.14-26, mixed in one domain, crash and journal replay included; PegaProx ships no tested kernel in this version |
+| ocfs2-tools | from Debian | 1.8.8-3 |
+| multipath-tools | | 0.11.1-2 |
+| sg3-utils | | 1.48-3+pmx3 |
+| open-iscsi | | the version of the Proxmox VE nodes above |
+| QEMU | | pve-qemu-kvm 11.0 and 11.1.3-4 |
+| Array | whole LUNs, a stable WWID, 2 or more paths; an array that does not answer SCSI-3 registration queries is taken with a warning (`deep_pr_unsupported`) | a virtualized iSCSI target, two portals |
+| Fibre Channel, NVMe over Fabrics | through dm-multipath | not tested |
+<!-- /tested-matrix -->
+
+PegaProx keeps a list of kernels OCFS2 ran on, which an administrator extends
+([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)),
+and a kernel check rates a kernel for your own cluster ([Kernel checks](#kernel-checks)).
+The kernels above ran in the lab by hand, so they are not on the list PegaProx ships.
+
+## What the lab covered
+
+Two kinds of lab runs stand behind this guide: runs with the units PegaProx ships, and runs
+by hand on the same nodes that measured how OCFS2 itself behaves. Everything else is
+covered by tests with simulated nodes only.
+
+| Covered | How |
+|---|---|
+| Discovery, LUN list, deep check, preflight and the status loop | against the lab nodes |
+| Losing one path of two, a planned reboot, a node crash with an HA guest | with the shipped units |
+| Heartbeat on the data LUNs, adding and removing regions while o2cb runs | by hand |
+| One region LUN of four gone, and coming back | by hand |
+| A node crash: which writers on the other nodes wait, and how long | by hand |
+| All paths of one node down | by hand |
+| Space allocation modes, the cost of writing new space, reflink, discard and fstrim | by hand |
+| Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
+| io_uring failing on OCFS2 over multipath | with QEMU |
+| Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
+
+**Not run in the lab yet** with this version of PegaProx: creating a domain whose
+heartbeat sits on the data LUNs, the region jobs, adding and removing nodes, grow and
+rescan, evacuate, the filesystem check and slot jobs, maintenance with leave and rejoin,
+the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
+the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
+trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
+and the kernel pin guard. The sections on them say so again.
+
+## How it works
+
+### The domain
+
+A domain is one o2cb cluster. Its name is `pp` and 10 random lowercase letters or digits;
+you can give it a display name. Each node gets an o2cb number: its Corosync node id when
+that is free, at most 254 and never held by a node that left the domain, else the smallest
+number that is free and never left. A removed node's number is not handed out again, so a
+new host never takes over an old node's heartbeat slot; when only such numbers are left, an
+add is refused (`o2cb_numbers_retired`). Every node holds the same
+`/etc/ocfs2/cluster.conf`, byte for byte, and `/etc/pegaprox/ocfs2/domain.conf`, which
+names the region LUNs, the iSCSI targets to log in and the sha256 of cluster.conf and of
+the o2cb configuration the node has to run before it may mount.
+
+### Heartbeat, dead time and fencing
+
+Every node writes a heartbeat to each **heartbeat region** every 2 s. The regions are
+global: one set for the whole domain, on LUNs PegaProx chooses
+([Heartbeat regions](#heartbeat-regions)). A node that stops writing counts as dead after
+the **dead time**, (threshold - 1) x 2 s, and the other nodes evict it: they recover its
+locks and replay its journal. The threshold is worked out from the path timeouts
+([The dead time](#the-dead-time)).
+
+A node fences itself, that is it reboots at once, when half or more of its quorum
+regions stop taking its heartbeat for longer than the dead time, or when the cluster
+network leaves it on the smaller side. The kernel decides the second case in
+`fs/ocfs2/cluster/quorum.c`, after the o2net idle timeout of 60 s. A fence has to end
+in a reboot: PegaProx ships `/etc/sysctl.d/90-pegaprox-ocfs2.conf` with
+`kernel.panic_on_oops = 1` and `kernel.panic = 30`. A lab node without them fenced
+itself and stayed halted until it was reset by hand, so the status calls a node that
+lacks them critical (`panic_sysctl`).
+
+### Locks, journals and the local alloc window
+
+Locks are held by the o2dlm lock manager over o2net. Each node that mounts a datastore
+uses one **slot**, with a journal of its own. The number of slots is fixed when the
+datastore is formatted ([Growth and node slots](#growth-and-node-slots)).
+
+Each mounted node keeps a **local alloc window**: space it allocates from without asking
+the others. It is set on the fstab line (`localalloc=<mb>`): min(4096 MB, volume size / (4
+x nodes)), rounded down to a power of two, never below the kernel's own 256 MB unless the
+volume is too small for that. The windows of all mounted nodes count as used space in the
+fill level. In the lab a writer that allocates new space stalled for the whole dead time
+after a node crash when it had to refill a small window; with a 4096 MB window the same
+writers saw one pause of 10.8 to 12.1 s. `localalloc_window_moves` says when a window is
+too small for the load.
+
+That does not remove every stall. Once one metadata change on a node waits for a lock the
+dead node held, the journal of that node waits too, and every other metadata change on
+that volume waits with it: appends, writes into thin or reserved space, new files. In
+the lab these waited 64 to 70 s with a dead time of 60 s. Writes into blocks that are
+already written (overwrites) do not wait; they see one pause at the eviction, 6.5 s in
+the lab. That is why the space allocation mode matters
+([Space allocation](#space-allocation)).
+
+Each datastore mounts with `errors=remount-ro`: an OCFS2 error turns that mount read-only
+on that node ([Read-only after an error](#read-only-after-an-error)).
+
+### Boot and shutdown
+
+At boot, in this order:
+
+1. `pegaprox-ocfs2-san.service` logs in to the iSCSI targets of domain.conf and waits up
+   to 120 s for every region LUN that cluster.conf names. While one is missing it rescans
+   the sessions to the domain's targets (`iscsiadm -m session -r <sid> --rescan`), 10 s
+   into the wait and then every 30 s while 30 s are left: a LUN the array maps after the
+   node logged in shows up only after a rescan. It refuses a region LUN of
+   another cluster, a region on a device that is no path of its LUN (a copy of the LUN),
+   and a second host heartbeating with this node's number. A failure stops the node from
+   joining instead of letting it join short of a region.
+2. `o2cb.service` starts the cluster and the heartbeat. A PegaProx drop-in makes it
+   require the SAN unit and checks afterwards that every region of cluster.conf really
+   runs: `o2cb.init` exits 0 even when a region did not start.
+3. `pegaprox-ocfs2@<storeid>.service` mounts each datastore after checking the map, the
+   superblock, cluster.conf and the running o2cb configuration against domain.conf.
+4. `pegaprox-ocfs2-gate.service` runs before `pve-ha-lrm` and `pve-guests`, whatever
+   became of the units before it. When a datastore is not mounted, it puts the node into
+   HA maintenance with a marker, so HA does not start a guest there that cannot run (a
+   domain option, on by default). When everything is mounted and passes an O_DIRECT
+   probe, it lifts only the maintenance it set.
+5. `pegaprox-ocfs2-retry.timer` fires 3 minutes after boot and then 2 minutes after the
+   end of each run, every 10 minutes once the node is up for half an hour. A run that
+   waits for a missing region LUN takes the SAN unit's 120 s itself, so the runs start
+   about every 4 minutes then (measured 4:04). It starts what did not come up (a SAN that
+   came later than the node, a region LUN that was away), rescans the sessions first for
+   a datastore whose LUN has no map, and runs the gate again, which then lifts its HA
+   maintenance. Fibre Channel is not rescanned: after mapping a LUN back to an FC node
+   that booted without it, run `echo '- - -' > /sys/class/scsi_host/hostN/scan` for its
+   HBAs (not `issue_lip`, which resets the link under the other LUNs).
+
+`o2cb.service` refuses a manual stop, and `ocfs2.service` is masked, because its stop runs
+`umount -a` and `fuser -km`. Where a job has to stop o2cb itself (a kernel check, taking the
+domain down, removing a node or the domain, taking back a node add or a domain create), it
+does so only with nothing OCFS2 mounted, through a second drop-in in `/run` that lifts the
+refusal for that one stop and goes again right after it. The drop-in in `/etc` stays where
+it is, so a node that reboots before o2cb starts again still has the SAN order and the
+region check. At shutdown systemd stops the guests first, then the mounts, then o2cb, then
+the SAN. All of them are ordered after lvm2's `blk-availability.service`, so they stop
+before it: its stop runs `blkdeactivate -u`, which unmounts every mount it finds on a
+device-mapper map (only `/`, `/usr`, `/var` and the like are spared, no option skips
+OCFS2) without waiting for the guests, and then takes the maps down. In the lab, before
+that ordering, it unmounted a datastore while its guests still ran and raced o2cb's stop,
+which then failed ("Heartbeat region in use") and left the heartbeat running until the
+reset. A datastore that stays busy at its stop is still mounted when `blkdeactivate` comes.
+
+Measured on a lab node with the shipped units, in seconds after boot: multipathd 32,
+open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate 72.6, the HA
+LRM 94, and an HA guest started at 101.
+
+### What PegaProx writes on a node
+
+The files PegaProx renders carry a header that says so, and the shipped scripts and
+units carry the line `PegaProx OCFS2 node bundle 2`. A file that existed before is kept as
+`<file>.pegaprox-orig` and comes back when the domain is removed.
+
+| Path | What it is |
+|---|---|
+| `/etc/ocfs2/cluster.conf` | the o2cb cluster: nodes and heartbeat regions |
+| `/etc/default/o2cb` | o2cb settings: the threshold, idle 60000 ms, keepalive and reconnect 2000 ms |
+| `/etc/pegaprox/ocfs2/domain.conf` | region LUNs, iSCSI targets, the expected hashes |
+| `/etc/pegaprox/ocfs2/bundle.conf` | the version of the node scripts |
+| `/etc/pegaprox/ocfs2/reclaim` | the datastores whose daily trim is off |
+| `/etc/pegaprox/ocfs2/<storeid>.conf` | one per datastore: WWID, UUID, mountpoint, size, an offline hold |
+| `/usr/lib/pegaprox/ocfs2-san`, `/usr/lib/pegaprox/ocfs2-mount`, `/usr/lib/pegaprox/ocfs2-gate`, `/usr/lib/pegaprox/ocfs2-retry` | the boot scripts |
+| `/usr/lib/pegaprox/ocfs2-hbwatch`, `/usr/lib/pegaprox/ocfs2-fsck`, `/usr/lib/pegaprox/ocfs2-trim`, `/usr/lib/pegaprox/ocfs2-apt-hook` | heartbeat watch, filesystem check, daily trim, apt guard |
+| `/etc/systemd/system/pegaprox-ocfs2-san.service`, `/etc/systemd/system/pegaprox-ocfs2@.service`, `/etc/systemd/system/pegaprox-ocfs2-gate.service` | the boot units |
+| `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
+| `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, check and trim units |
+| `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, checks its regions |
+| `/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf` | only while a job stops o2cb: lifts the refusal, removed right after the stop |
+| `/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf` | an empty stop, in case ocfs2.service is unmasked |
+| `/etc/sysctl.d/90-pegaprox-ocfs2.conf` | `kernel.panic_on_oops = 1`, `kernel.panic = 30` |
+| `/etc/apt/apt.conf.d/90-pegaprox-ocfs2` | the apt hook: no dpkg on the OCFS2 packages while anything is mounted |
+| `/etc/fstab` | one line per datastore; the first one keeps the original as `/etc/fstab.pegaprox-orig` |
+
+The fstab line of a datastore, as PegaProx writes it:
+
+```
+/dev/disk/by-id/dm-uuid-mpath-<wwid> /mnt/pve/<storeid> ocfs2 _netdev,noauto,noatime,nointr,errors=remount-ro,localalloc=<mb>,x-systemd.requires=o2cb.service,x-systemd.after=o2cb.service,x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service,X-fstrim.notrim 0 0
+```
+
+`noauto` leaves the mount to its unit, the `before=` options order it ahead of the guests
+at boot and behind them at shutdown, and `X-fstrim.notrim` keeps the node's own fstrim
+timer off the volume ([Discard and the daily trim](#discard-and-the-daily-trim)).
+
+On top of the files: `ocfs2.service` masked, `o2cb.service` enabled, ocfs2-tools held with
+apt, and the units enabled. PegaProx notes what was enabled and masked before the first
+domain, so a teardown sets it back.
+
+A kernel check and the kernel pin guard change the boot configuration through
+`proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
+`/etc/kernel/next-boot-pin` and, on plain GRUB,
+`/etc/default/grub.d/proxmox-kernel-pin.cfg` ([Kernel checks](#kernel-checks)). A check
+writes its scratch files under `/mnt/pve/<storeid>/.pegaprox/` and removes them again.
+
+## Heartbeat regions
+
+### Which LUNs carry a region
+
+A region is a LUN in the heartbeat list of cluster.conf. Both kinds of LUN of a domain can
+carry one: a **datastore LUN** heartbeats and holds guest disks at the same time, and a
+**heartbeat LUN** is a small LUN that only heartbeats (32 MiB at least; the wizard ticks
+free LUNs of up to 16 GiB). In the lab a data volume heartbeated and mounted normally, and
+writers on every node saw no error while regions were added and removed.
+
+The regions use the same paths, HBAs and portals as the data. A node that loses its data
+paths therefore loses its regions too and fences itself, instead of hanging with its
+guests frozen ([All paths of one node lost](#all-paths-of-one-node-lost)).
+
+Each region is a boot dependency of every node: o2cb comes up only with all of them
+there. A datastore LUN that should not carry a region gets the heartbeat preference
+**Never** (`region_pref exclude`); **Prefer** puts it first in line.
+
+### How many regions
+
+A node fences itself once half or more of its regions have failed for longer than the
+dead time, so a domain of R regions tolerates ceil(R / 2) - 1 lost regions:
+
+<!-- region-tolerance -->
+| Regions | A node may lose |
+|---|---|
+| 1 | 0 |
+| 2 | 0 |
+| 3 | 1 |
+| 4 | 1 |
+| 5 | 2 |
+| 6 | 2 |
+| 7 | 3 |
+<!-- /region-tolerance -->
+
+Each domain has a region target of 3, 4 or 5, default 4. PegaProx gives the domain
+the target once that many LUNs can carry a region, else 4 or 3 when there are that many,
+else 1. Never 2: two regions fence on one failure like one, with twice the boot
+dependencies. Heartbeat LUNs always carry a region. A domain has 1 to 32 regions. The
+arrays the LUNs sit on can move the count by one ([Placement over arrays](#placement-over-arrays)).
+
+Why 4 rather than 3: with mounts on a node, o2cb keeps every region while there are 3 or
+fewer (the kernel pins them). At exactly 3 a region whose LUN died for good cannot leave
+while anything is mounted, and a node that reboots meanwhile cannot come back: o2cb trips
+on the missing device, and a node that skipped the region on its own failed its mount in
+the lab ("Internal logic failure ... error 22"). With 4, the dead region is removed online
+and the nodes come back. The status says so at 3 when 4 LUNs could carry one
+(`heartbeat_regions_few`).
+
+### Placement over arrays
+
+PegaProx tells which LUNs share an array from the iSCSI target and portal, the Fibre
+Channel node and port names and the vendor part of the WWID; you can name the array of a
+LUN yourself, which wins. A LUN whose array cannot be told carries no region.
+
+- **One array:** every array outage fences every node at once, and the guests on other
+  storages of those nodes restart too. At least 3 regions keep a single stalled LUN or
+  path from fencing anything (`placement_one_array`).
+- **Two arrays:** one of them always carries half or more of the regions, and its outage
+  fences every node. With an even count both carry exactly half, and the outage of
+  either one fences every node. So with two arrays PegaProx picks an odd count: one region
+  more than the rule gives where the LUNs allow it and that stays at most one past the
+  target, else one fewer. Target 4 then gives 5 regions (3 and 2), or 3 (2 and 1) with
+  only four LUNs. Only the array with the larger share fences every node, the outage of
+  the other one does not. PegaProx asks you to acknowledge that array as the **primary
+  array** (`placement_ack`), and warns until you do (`placement_half_on_one_array`).
+  Where an even split stays (heartbeat LUNs always carry a region, and a release or a
+  datastore change keeps every other region and may find no LUN to add), the plan, the
+  acknowledgement and the warning name both arrays. A small heartbeat LUN on a third
+  failure domain (a third array, a separate controller pair) makes a spread placement
+  possible.
+- **Three or more arrays:** the regions are spread so that no array carries half of them.
+  Losing any one array fences nobody; its datastores hang or turn read-only on the nodes,
+  and the status says what to move.
+
+The acknowledgement is kept with the domain by the change you gave it to: the domain
+create, Rebalance, a heartbeat LUN added or released, a datastore created, imported or
+removed. It holds for the arrays it names, one array or both of an even split, and the
+status then lists `placement_half_on_one_array` as info. Naming one of two arrays at half
+each as the primary array does not acknowledge the outage of the other one.
+
+In the lab one region LUN of four vanished: the region was marked failed, no node fenced,
+and writers on the other datastores saw no error (at most 8 ms). When the LUN came back,
+the region recovered by itself within 8 to 40 s. A region that every node loses at once is
+marked failed after about one and a half dead times, not after one: at half the dead time
+the nodes find that all of them hang on it and the kernel starts the timeout once more, and
+only the I/O errors that follow stop that. Measured 92 to 95 s with a dead time of 60 s. A
+region that only some nodes lose fails on them after the dead time.
+
+### One or two LUNs
+
+A new domain wants 3 LUNs that can carry a region. With only one or two data LUNs, add
+small heartbeat LUNs: the wizard ticks the two smallest free ones of up to 16 GiB. If you
+cannot, tick **Set the domain up with one heartbeat region anyway**
+(`single_region_ack`): the domain then runs on one region, and a stall of that LUN longer
+than the dead time fences every node.
+
+### Changing the regions
+
+The regions move with the datastores: creating a datastore can add its LUN as a region,
+removing one moves its region elsewhere first, and the plan shows the regions before and
+after with what each array carries. On their own:
+
+- **Add a heartbeat LUN** (`POST .../heartbeat-luns`, the Admin role, the last 8
+  characters of its WWID typed): an empty LUN is formatted; a heartbeat LUN this domain
+  had before, which Repair regions dropped, carries its region still and becomes one again
+  without mkfs, once no node runs it or names it in cluster.conf,
+- **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`),
+- **Rebalance or Repair regions** (`POST .../regions`): picks the regions again, removes
+  a dead one, takes the regions the nodes run into the database (`adopt`), and rewrites
+  cluster.conf of a node that was down during a change. With **Take the domain down for
+  it** (`offline`) the job takes the domain down on every node first and brings it back
+  at its end ([The domain down for a job](#the-domain-down-for-a-job)): the way out when a
+  region LUN is gone for good at 3 regions.
+
+A change runs in this order: regions whose LUN is gone on a running node leave first, one
+node at a time, then failed regions while o2cb lets them go; then the additions on every
+node; then the other removals, one region and one node at a time. Neither
+`o2cb remove-heartbeat` nor `o2cb.init online` tells by its exit code what happened, so
+PegaProx compares what runs before and after on every node. The database holds the change
+as pending until it ended
+([A change of the domain did not finish](#a-change-of-the-domain-did-not-finish)).
+
+**A removed failed region still counts.** The kernel numbers the regions of a node and
+fences once twice its failed region numbers reach its quorum regions. It clears the failed
+mark of a number when a region under that number writes again, but not when the region is
+removed (`fs/ocfs2/cluster/heartbeat.c`, in every kernel up to at least 7.0).
+So a node that removed a failed region counts one failed region more than it runs: with 3
+regions left it fences on the next region failure, not the second. The status calls that
+`heartbeat_failed_bit_stale` and takes it off every tolerance it shows; the plans do the
+same before and after the change. A new region gets the lowest number no region of that
+node runs under and clears its mark once it writes. That is why failed regions leave
+before the additions: the replacement takes their number, and the plan says so
+(`failed_bit_cleared`). Where nothing is added, the plan warns (`failed_bit_stays`) and
+names the ways out: **Add heartbeat LUN** with a free LUN, or with the LUN that was removed
+once it is back (it carries its old region, which comes back without mkfs), or
+**Rebalance regions** with a region target one higher where a datastore LUN is free. A
+restart of o2cb keeps the marks, as the module stays loaded; it numbers the regions from 0
+again, which clears only a mark below the region count. A reboot of the node clears them
+all.
+
+While o2cb runs, region changes need the switch `ocfs2_online_regions` on top of
+`ocfs2_enabled`; without it the regions stay as they are until o2cb is stopped on every
+node. Measured by hand in the lab: adding a region while o2cb ran took 5 to 7 s per node,
+removing one 0.6 to 1.1 s, and writers on every node saw no error (at most 28 ms). The
+region jobs of PegaProx have not run in the lab yet.
+
+## The dead time
+
+### Standard and fast
+
+The dead time is how long the other nodes wait for a silent node before they evict it:
+(threshold - 1) x 2 s. It has to cover how long the paths of a LUN may hold I/O, or a path
+failover fences a node. PegaProx works out that **path budget** from what each node runs
+now: per map the longest transport timeout of its paths (the iSCSI `replacement_timeout`,
+the Fibre Channel `fast_io_fail_tmo` or `dev_loss_tmo`), plus one multipathd
+`polling_interval` to notice it, plus `no_path_retry` x `polling_interval` of queueing.
+The threshold is then budget / 2 + 1, rounded up. That makes the dead time the budget
+rounded up to an even number of seconds: as long as the budget, with no margin past it.
+
+- **Standard** (the default): never below threshold 31 (60 s), o2cb's own default, which
+  leaves room for an array that fails over its controllers more slowly than any timeout on
+  the node says.
+- **Fast**: down to what the paths need, never below threshold 11 (20 s). It is offered
+  only where it gives a shorter time than standard, and it always needs every node to have
+  told the timeout of every path and its polling interval: a path failover on one node
+  stalls every region on that node and has to end within the dead time, whatever the
+  arrays do. On top of that it is allowed where the regions sit so that losing any one
+  array leaves more than half of them (that array may then stall as long as it likes
+  without fencing anyone), or else with the acknowledgement you type, `dead time <seconds> s`.
+  A budget with an assumed value in it refuses fast (`budget_assumed`). Without the spread,
+  fast leaves no margin: an array that holds I/O even a heartbeat longer than its paths say
+  fences every node.
+- No domain goes above threshold 61 (120 s): a budget that needs more is refused
+  (`threshold_budget_exceeded`). A budget that cannot be worked out refuses as well.
+
+An example: `replacement_timeout` 15 s, `polling_interval` 5 s and `no_path_retry` 6 give
+15 + 5 + 30 = 50 s. Standard is threshold 31 (60 s); fast is threshold 26 (50 s).
+
+A shorter dead time shortens the stall on the other nodes after a crash
+([A node crashed](#a-node-crashed)). It does not change what overwrites see. The fast dead
+time has not run in the lab yet; the standard one is what the lab measured with.
+
+### Why it is chosen at creation
+
+o2net puts the heartbeat timeout into its handshake and drops a peer whose timeout differs
+(`fs/ocfs2/cluster/tcp.c`), and the kernel takes a new threshold only while no region
+heartbeats (`fs/ocfs2/cluster/heartbeat.c`). Nodes with different dead times therefore
+cannot run one domain together. The dead time is chosen in the wizard, and changes later
+only with the domain down on every node (`POST .../domain/dead-time`, the Admin role and
+the password). The job takes the domain down itself
+([The domain down for a job](#the-domain-down-for-a-job)), writes `/etc/default/o2cb` and
+domain.conf on every node, reads back what each node runs, keeps the new dead time and
+brings the domain back. A node that came up meanwhile with the old threshold, after a
+reboot for example, makes the job put the old files back everywhere; one that came up with
+the new one is part of the change. When the job fails after that, such a node goes down
+again and comes back with the old files, so every node ends on one threshold.
+
+The status says when a shorter one is possible (`dead_time_fast_possible`). It warns when
+a domain runs the fast one while neither its regions nor its paths allow it any more, and
+when the spread of the regions allowed it and is gone, even where the paths are measured:
+the measured paths alone allow it only with the typed acknowledgement
+(`dead_time_fast_unbacked`). The domain keeps what allowed its fast dead time (the status
+field `dead_time.basis`: `spread` or `measured`), and a plan that would end the spread it
+rests on is refused (`dead_time_fast_spread_lost`; a warning for Repair regions, which
+cannot wait). Changing the dead time to fast again asks for the acknowledgement.
+
+### The domain down for a job
+
+Two changes need the domain down on every node: the dead time, and removing a region whose
+LUN is gone for good at 3 regions (o2cb lets none go while anything is mounted). The job
+does it itself, and its plan refuses while:
+
+- a guest with a disk on the domain's datastores is not stopped (`window_guests_running`),
+  or its HA resource wants it started (`window_ha_started`): shut them down first;
+- a node is out for maintenance (`window_node_in_maintenance`), cannot be read, or its
+  o2cb.service is starting or stopping;
+- a node has an OCFS2 mounted that is none of the domain's datastores
+  (`window_foreign_mount`): o2cb stops only with nothing mounted;
+- a filesystem check runs (`fsck_running`);
+- a Proxmox VE storage on a datastore has no `is_mountpoint`
+  (`window_storage_not_mountpoint`): with the datastore unmounted Proxmox VE would write
+  into the empty directory.
+
+A backup job that would back up such a guest meanwhile is a warning. The job writes the
+maintenance marker on every node first, so the retry timer starts nothing, the mount units
+refuse and the gate leaves HA alone; then it unmounts every datastore through its unit and
+stops o2cb. At its end it starts o2cb where it stopped it, checks each node against the
+domain, removes the marker and mounts the datastores where they were. A failure before the
+change is kept takes all of it back, on every node a step went to (one whose answer got lost
+may have done it); Repair regions puts the old region files back on every node before o2cb
+starts again, and its database step is kept whole or not at all. After that the job goes
+forward, also when it may no longer write (its lease, the switch, the HA role), ends as
+partial and names what did not come back; the retry timer mounts the rest once o2cb runs. A
+node that still holds the marker shows as `maint_marker_stale`: rejoin it. Proxmox VE shows
+the storages on the datastores as unavailable meanwhile. This has not run in the lab yet.
+
+PegaProx also checks it against HA: Proxmox VE HA restarts the guests of a dead node about
+120 s after it went, and the other nodes need about 30 s past the dead time to recover its
+locks. A dead time where both reach 120 s is a warning (`ha_timing_invariant`).
+
+### Guest disk timeouts
+
+When a node of the domain crashes, guests on the other nodes may wait for their disks
+until that node is evicted: the dead time plus what the paths take. By default a Linux
+guest gives a SCSI command up after 30 s and Windows after 60 s. A guest whose timeout runs
+out first may see I/O errors, and a Linux filesystem that gets one turns read-only. The lab
+saw no such error: a database guest with the Linux default stood still for about 70 s and
+then went on, with no SCSI timeout in its kernel and no failed transaction
+([A node crashed](#a-node-crashed)). How a guest fares depends on how QEMU holds its I/O,
+which the lab did not measure further. The raised timeout is a margin for that, the same
+one the guest tools of ESXi set inside the guest.
+
+PegaProx recommends max(180 s, dead time + path budget + 60 s margin), capped at one
+hour; with the path budget unknown, the dead time stands in for it. It reads and sets the
+timeouts through the QEMU guest agent, on demand:
+
+- **Check** (`GET .../guest-timeouts?domain=<name>`, `cluster.admin` and `vm.config`):
+  reads the running guests on the domain's datastores, at most 50 guests per call. Linux:
+  the timeout of each virtual SCSI and SATA disk (virtio-blk disks have no command
+  timeout); Windows: `TimeOutValue` of the Disk service. A guest without an agent that
+  answers is listed as unchecked with the reason.
+- **Set** (`POST .../guest-timeouts`, also `vm.console` on each guest, since it writes in
+  the guest as root, and the password): on Linux a udev rule
+  `/etc/udev/rules.d/60-pegaprox-disk-timeout.rules` that raises the timeout of a virtual
+  disk only while it is below the recommendation, plus the disks there now that are below
+  it; on Windows `TimeOutValue`, which the disk driver reads at its next start. A longer
+  timeout, set by hand or by another rule, is never lowered, and a guest that already
+  waits long enough is left alone. Only what reads back counts as done. No command goes
+  into a guest after the call has answered; a change that was sent and did not report
+  back as set (no answer in time, or an agent error or an answer PegaProx cannot read
+  once Proxmox VE took it) is listed as `unconfirmed`, so check that guest again. Every
+  guest is audited.
+
+The status shows `guest_timeouts_unchecked` until this PegaProx checked the domain (the
+result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
+guests below the recommendation. Check and set have not run in the lab yet.
+
+## Kernel checks
+
+OCFS2 is part of the mainline Linux kernel and gets fixes, but no new features. Proxmox does
+not support it. PegaProx lets a node boot a new kernel only after checking OCFS2 on it.
+
+That holds for the reboots PegaProx makes: the reboot gate holds a domain node whose next
+kernel is neither rated tested nor a release of a listed series, which passes as a canary
+([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)).
+PegaProx ships no tested kernel in this version, so a kernel is checked on your own
+cluster. One node goes through maintenance, boots the kernel once, runs the checks below
+and stays under watch. A kernel that passes is rated tested for this cluster, one that
+fails is rated bad for it.
+
+**Not run in the lab yet:** the kernel check, the check after setup and the kernel pin
+guard. The pin sequence they rest on ran by hand on one node with plain GRUB: the running
+kernel pinned, an older one pinned for the next boot, a reboot into that one (up after
+about 2 minutes), `proxmox-boot-cleanup.service` dropping the one-time pin about 20 s after
+boot, a second reboot back into the pinned kernel without anything done, and
+`proxmox-boot-tool kernel unpin` leaving the newest kernel as the default. A node that
+boots through `/etc/kernel/proxmox-boot-uuids` and a kernel that never reaches userspace
+were not tried.
+
+Start a check with **Check this kernel** in the **Kernel** section of the OCFS2 panel. It is
+offered for the kernel a node runs and the one it boots next, while that kernel is
+untested or a release of a listed series. Through the API, plan it with
+`GET .../ocfs2/plan?op=kernel-qualify&node=<node>` and start it with
+`POST .../ocfs2/kernel-qualify` (the Admin role, the switch, the digest and your password).
+`kernel=` names the kernel to check, by default the one the node boots next;
+`soak_minutes=` sets the soak, 60 minutes by default, 15 to 1440; `return_guests=0` leaves
+the guests where the maintenance moved them. The job view (`GET .../ocfs2/jobs/<id>`)
+carries `kq`: the node, the kernel, the step it is at, when the soak ends, each check with
+its result, and the pin a failed check kept.
+
+### What a check does
+
+1. **Maintenance.** The node goes into maintenance the usual way and its guests move to the
+   other nodes; the job waits up to 4 hours until none runs there. The other members carry
+   the domain meanwhile, so the check needs 2 other healthy members.
+2. **Leave.** The maintenance marker goes on, every datastore is unmounted on the node and
+   o2cb stops there, so the others do not wait out the dead time for it.
+3. **Pin.** The pins of the node are read first, and the pin about to be set is noted as
+   PegaProx's before it is written, so the way back is known even when the answer of the
+   pin goes missing. The kernel the node runs is pinned for good
+   (`proxmox-boot-tool kernel pin`), then the kernel to check for the next boot only
+   (`--next-boot`), with `proxmox-boot-tool refresh` where
+   `/etc/kernel/proxmox-boot-uuids` exists. Before anything reboots, the pin files are read
+   back, and on plain GRUB the default entry the pin sets. When they do not read as asked,
+   or the answer never came, the pins go back as they were, and the node rejoins and leaves
+   maintenance. Where the pins do not go back, it stays in maintenance. A pin someone set
+   on the node after PegaProx read them stops the check before anything is written: the
+   step pins only while the pin it read is still the node's, so that pin stays, and the
+   node rejoins and leaves maintenance.
+4. **Reboot.** PegaProx counts the guests on the node once more: one that moved there since
+   the maintenance step stops the check before the reboot, and it is taken back like a pin
+   that did not read back. Then PegaProx reboots the node the way a node update does, waits
+   up to 20 minutes for it and reads the kernel it runs and the boot it came up in. A reboot
+   that did not go out is taken back the same way. Once it went out, nothing is taken back
+   any more: a node that cannot be logged in to afterwards stays in maintenance with the
+   pins the check set, and the status says so (`kq_interrupted`). Back on another kernel
+   than the one to check, the check ends without an entry (`did_not_boot`): the pins go back
+   as they were, the node rejoins and leaves maintenance. Not back in time:
+   [A node that does not come back](#a-node-that-does-not-come-back).
+5. **Checks.** The marker lives in `/run` and went with the reboot, so the node's own units
+   bring it back into the domain; the job waits up to 10 minutes for o2cb and every
+   datastore. Then, in this order:
+   - `modules`: the OCFS2 modules are loaded;
+   - `o2cb`: o2cb runs the domain with the cluster.conf and configfs PegaProx has;
+   - `regions`: every region of cluster.conf is live and none failed;
+   - `mount`: every datastore mounts;
+   - `mixed_kernels`: those mounts joined the DLM next to the kernels the other members
+     run, which the check names;
+   - `odirect`: the O_DIRECT probe on every datastore;
+   - `cross_io`: 8 MiB written on the node and read back by checksum on another member, and
+     the same from that member to the node;
+   - `lock_pingpong`: 8 turns of 32 creates and renames from each side in one directory;
+   - `reflink`: `cp --reflink=always` of the node's file, the clone read back on the other
+     member;
+   - `punch_hole`: a hole of 16 MiB punched into a file of 64 MiB has to free blocks (the
+     discard path);
+   - `kmsg`: no ERROR line of o2hb, o2net, o2cb, the DLM or OCFS2 in the kernel log since
+     boot;
+   - `remount`: every datastore unmounted, mounted again and probed.
+
+   The I/O checks run on the datastore whose id sorts first, with the first other healthy
+   member by name. Their files live in `/mnt/pve/<storeid>/.pegaprox/kq-<job>/` and are
+   removed once these checks are through, also when one fails.
+
+   Only an answer of the node's script rates the kernel. When a check gets no answer, or
+   the job's lease held its command back, PegaProx waits up to 10 minutes for the node to
+   be read again. Read in another boot than it came up in, or on another kernel, the node
+   went down with the kernel: that check failed. Read in the same boot, the answer was
+   lost, not the kernel: the job stops without an entry, and so it does when the node
+   cannot be read for those 10 minutes. The node then stays in maintenance, pinned for good
+   to the kernel it ran before, and the status says so (`kq_interrupted`).
+6. **Soak.** The node stays a member without guests for the soak time. Every 2 minutes
+   PegaProx reads the domain, and the soak fails on a critical `heartbeat_write_hung`,
+   `heartbeat_fence_risk`, `heartbeat_region_failed`, `o2cb_not_running`,
+   `kmsg_hb_write_hung`, `kmsg_hb_all_hung`, `kmsg_hb_write_timeout`, `kmsg_hb_io_error`,
+   `kmsg_o2net_idle` or `kmsg_o2net_no_conn` of that node. It fails as well when a look
+   finds the node on another kernel or in another boot than it came up in: a node that
+   crashed and came back runs the pinned kernel, or its boot id changed. A look that cannot
+   read the node rates nothing: PegaProx keeps looking, and the soak goes on once the node
+   reads again in the same boot. A node that cannot be read for 10 minutes stops the job
+   without an entry, in maintenance and pinned as after a missing answer. The soak ends only
+   with a look that read the node, and right before the entry is written PegaProx reads the
+   kernel the node runs once more.
+7. **Passed.** The kernel is rated tested for this cluster, with the checks it passed, the
+   node, the soak and who started it. The pins go back as they were (none at all on a node
+   that had none, so it boots the newest kernel again), the node leaves maintenance, and
+   its guests move back where asked. A pin that does not go back keeps the check in the
+   status (`kq_interrupted`) until it is gone; with the kernel pin guard on, the guard lifts
+   it, since the kernel the node would boot without it is tested now.
+8. **Failed after it booted.** The kernel is rated bad for this cluster, with the check that
+   failed, by a job that still holds its lease; one that lost it rates nothing. The node
+   leaves the domain again and reboots: the one-time pin went with the boot, so it starts
+   the pinned kernel. The reboot goes ahead when the kernel that failed does not let go of
+   the domain (a datastore that does not unmount, an o2cb that does not stop): the node then
+   leaves the domain with the reboot, and the other members may wait out the dead time for
+   it. Back on the pinned kernel, it rejoins, leaves maintenance and keeps the pin, or an
+   unplanned reboot would start the kernel that failed. A one-time pin still on the node
+   goes first, and the pin stays; where it does not go, the node is not rebooted, stays in
+   maintenance, and the status names the one-time pin (`kq_interrupted`). A node the kernel
+   reset, and that runs the pinned kernel again already, is not rebooted a second time: it
+   rejoins as it is.
+   The panel says "Pinned to X because Y failed", the status `kernel_pin_failed`. Scratch
+   files the kernel that failed did not let go are removed once the node is back; files that
+   stay even then are named in the job's message. The guests stay where the maintenance
+   moved them.
+
+Checking the kernel a node runs is the same, with a plain reboot into it: only that kernel
+is pinned. When it fails, there is no kernel to go back to. The node rejoins on it, its pins
+go back as they were, it leaves maintenance, and the status calls it critical
+(`kernel_known_bad`) until it runs another kernel or the entry is cleared.
+
+**How long it takes.** The evacuation, one reboot, the wait for the domain, the checks and
+the soak: with the default soak, more than an hour per node. A failed check adds a second
+reboot. The check holds the domain the whole time: no other OCFS2 job starts, and the
+maintenance and reboot gates hold every other node of the domain while this one is out.
+
+### What a check does not cover
+
+A check never crashes a node, takes its paths away or fences it: on a cluster that carries
+guests those stay with lab runs, and an entry of a check on your cluster never claims them.
+The panel says so wherever a check on this cluster rates a kernel. A check rates its exact
+release for this cluster only; another release of the same series is not rated by it, and
+neither is the same release on another cluster.
+
+### The plan refuses
+
+<!-- kq-refusals -->
+| Code | Why | What to do |
+|---|---|---|
+| `not_a_member` | The node is no member of the domain. | Pick a node of the domain. |
+| `node_unreadable` | The node is not online, cannot be logged in to or read, or its kernels cannot be listed. | Bring it up, then plan again. |
+| `kq_node_not_healthy` | The node is not a healthy member: a check starts from one. | [A node does not mount](#a-node-does-not-mount) |
+| `kq_too_few_members` | The domain has fewer than 2 other healthy members to carry it while the node is away. | Bring the others back first. A domain of 3 nodes needs all three. |
+| `kq_node_in_maintenance` | The node is in maintenance already. | Take it out; the check goes in and out itself. |
+| `kq_job_running` | Another job works on the domain. | Wait until it is done. |
+| `jobs_unreadable` | The running OCFS2 jobs could not be read. | Plan again. |
+| `ocfs2_region_lun_missing` | A region LUN of the node has no map or fewer than 2 active paths: o2cb would not come up after the reboot. | [One path lost](#one-path-lost) |
+| `kernels_unreadable` | The list of tested kernels could not be read. | Plan again. |
+| `kq_kernel_unknown` | What the node boots next cannot be told. | Name the kernel with `kernel=`. |
+| `kq_kernel_not_installed` | `proxmox-boot-tool kernel list` on the node does not list the kernel. | Install it first. |
+| `kq_kernel_not_ready` | The kernel lacks its initrd or an OCFS2 module. | Install what is missing. |
+| `kq_kernel_bad` | The kernel is rated bad. | Clear its entry first if it should be checked again. |
+| `kq_kernel_tested` | The kernel is rated tested already: nothing to check. | Nothing. |
+| `kq_next_boot_pinned` | The node has a one-time pin for its next boot. | `proxmox-boot-tool kernel unpin --next-boot` |
+| `kq_pin_unreadable` | `/etc/kernel/proxmox-boot-pin` names no kernel release. | Pin a release with `proxmox-boot-tool kernel pin`, or unpin. |
+| `kernel_pin_admin` | The node carries a permanent pin PegaProx did not set. A check pins on its own and keeps a pin when the kernel fails; yours would then look like PegaProx's. | Remove it with `proxmox-boot-tool kernel unpin`, or check the kernel on another node. |
+| `refs_unreadable` | The guests of the cluster could not be listed. | Plan again. |
+| `kq_no_target` | No other node can take the guests of the node: the others are offline, in maintenance or kept out of balancing. | Bring a node back or take it into balancing again. |
+| `kq_capacity` | A warning only: moving the guests takes other nodes past the memory threshold of maintenance. | Make room first, or go on. |
+<!-- /kq-refusals -->
+
+The plan also refuses what every change of the domain refuses: node scripts other than
+this PegaProx ships (`scripts_outdated`), a domain blocker in the status, an unfinished
+change (`domain_change_pending`), and what the maintenance gate refuses: another node of the
+domain out (`ocfs2_second_node`), a filesystem check (`ocfs2_fsck_running`), a member that
+cannot be read (`ocfs2_unreadable`).
+
+### Entries, pins and clearing
+
+The entries are in **Tested kernels** in the panel and in `GET /api/ocfs2/kernels`: source
+`cluster`, with `cluster_id`, `node`, `soak_minutes`, the checks it passed and, for a bad
+one, why. A later check of the same release on the same cluster replaces its entry. A bad
+entry stays until an administrator clears it: **Clear** in the list, or
+`DELETE /api/ocfs2/kernels/<kernel>?cluster=<cluster id>` with the password.
+
+Clearing does not lift the pin a failed check kept. That pin goes once the kernel the node
+would boot without it is tested on this cluster, and only with the kernel pin guard on: check
+that kernel again (name it with `kernel=`, since with the pin the node's next boot is the
+kernel it runs), or install a newer one and check that. With the guard off, lift the pin by
+hand with `proxmox-boot-tool kernel unpin`.
+
+### A node that does not come back
+
+A kernel that never reaches userspace (an early panic, a hang) stays the boot default:
+only `proxmox-boot-cleanup.service` drops the one-time pin, and it runs once a kernel
+reached userspace. So the node stays down or loops. After 20 minutes the job ends failed,
+and the status raises `kq_not_back` (critical) while the node cannot be read. PegaProx
+touches nothing else, and the rest of the domain runs on, since the node left it cleanly.
+
+Before it gives up, PegaProx reads the node once more. One that answers from the boot it
+had when the reboot was sent never rebooted (a `sudo` that asked for a password, say): its
+pins go back as they were, it rejoins and leaves maintenance, and no entry is written. After
+a failed check it stays out of the domain and in maintenance, pinned to the kernel it ran
+before: reboot it, then rejoin it from the OCFS2 panel.
+The way out is on the console of the node: pick the previous kernel in its boot menu, under
+"Advanced options" with GRUB
+([A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check)).
+No entry is written: the kernel stays untested, and the reboot gate keeps holding reboots
+into it.
+
+**PegaProx restarts during a check**, or another instance takes over. The job is marked
+interrupted once its lease runs out, and nothing picks it up again. `kq_interrupted` names the step it stopped at, whether
+the node is in maintenance and in the domain, and the pins it carries. Rejoin the node from
+the OCFS2 panel if it is out of the domain, take it out of maintenance, and lift a pin the
+check set with `proxmox-boot-tool kernel unpin` (`kernel unpin --next-boot` for a one-time
+pin); then the check can run again.
+
+### Setup and the kernel pin guard
+
+The wizard's **Kernel** step shows each node's running kernel and the one it boots next,
+each rated for OCFS2 with where the rating comes from, under the notice at the top of this
+section. Where a node runs a kernel that is not tested on this cluster it asks:
+
+- **Check after setup** (the default in the wizard): once the domain is set up, the status
+  loop starts a check of the running kernel on the node the plan named, one whose kernel is
+  not tested here, at its next look, in the name of whoever created the domain. It needs
+  three nodes. It starts on its own only within 2 hours of the setup, only on that node
+  with that kernel, and only while whoever created the domain is still an enabled
+  administrator who reaches the cluster. A check held back by another OCFS2 job on the
+  domain, or by a node or a list that could not be read, is tried again at the next look
+  within those 2 hours. One refused for anything else says why (`kernel_check_pending`,
+  with the refusal) and is not tried again on its own: start it from the panel. Where no
+  node can take it, the domain is set up without one, and going on needs the
+  acknowledgement box as for later.
+- **Later**: the status keeps calling the kernel untested until a check ran. Going on needs
+  the acknowledgement box.
+
+Through the API this is `kernel_check` (`after` or `later`) on the domain create, and
+`kernel_pin_guard` for the guard. A create that does not say `kernel_check=after` sets up
+no check: a node reboots only where it was asked for.
+
+The gate covers the reboots PegaProx makes; a crash or a power cut boots the newest kernel
+anyway. The **kernel pin guard** covers those. It is on by default for a new domain, chosen
+in the wizard and switched in the panel or with `POST .../ocfs2/domain/kernel-pin-guard`
+(`enabled`, the Admin role and your password, audited). A domain set up before this
+version, or restored from a backup that does not know the guard, has it off until an
+administrator switches it on. While a member would boot an untested, unknown, bad
+or not ready kernel next, the guard pins the tested kernel the member runs
+(`proxmox-boot-tool kernel pin`), and lifts that pin once the kernel the member would boot
+without it is tested on this cluster. So **it changes the boot configuration of every
+member**: one member per status look, only while OCFS2 changes are switched on, never a
+member in maintenance or under a check. It never touches a pin it did not set: an
+administrator's pin is reported (`kernel_pin_admin`) and left as it is, and so is a one-time
+pin. That holds for one set between the guard's look and its job too: the node refuses the
+pin, and lifting the guard's own pin leaves a one-time pin where it is. It notes its pin as
+its own before it writes it; a note whose pin someone lifted by hand goes at the next look,
+so a later pin of the same kernel stays the administrator's. Where a node's own boot default
+does not start the newest kernel, PegaProx keeps its pin until you lift it by hand
+(`kernel_pin_guard_pinned` says so). Switching the guard off leaves the pins it set.
+
+A member whose running kernel is not tested either has nothing to pin
+(`kernel_pin_guard_nothing`). Right after setup, before any check ran and with no kernel
+marked as tested, that is every member: the guard starts to work once a check rated the
+kernel the members run.
+
+## Switch it on
+
+An administrator whom no tenant and no cluster list limit turns it on in **Settings >
+Server**, OCFS2 block, or through the API:
+
+```sh
+curl -X POST https://<pegaprox>/api/settings/server \
+     -H 'Content-Type: application/json' -H 'Authorization: Bearer <api token>' \
+     -d '{"ocfs2_enabled": true}'
+```
+
+Anyone else gets 403 `OCFS2_ADMIN_ONLY`. A save that does not name a switch leaves it as
+it is. The switches hold for every cluster of the installation:
+
+| Switch | What it allows |
+|---|---|
+| `ocfs2_enabled` | every write: domains, datastores, nodes, regions, jobs, fixes |
+| `ocfs2_online_grow` | rescan and grow of a mounted datastore, on top of `ocfs2_enabled` |
+| `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled` |
+| `ocfs2_fast_clone` | clones by reflink, on top of `ocfs2_enabled` |
+
+With `ocfs2_enabled` off, PegaProx writes nothing to the nodes for OCFS2 and formats
+nothing. Mounted datastores stay mounted, the nodes keep booting with them, and the status,
+discovery, LUN list, plans, lock explanations and support bundles still work. The fill
+limit of a datastore can be set with the switch off, since it only stops PegaProx's own
+disk operations.
+
+## Install and update
+
+### The node packages
+
+PegaProx needs ocfs2-tools, multipath-tools, sg3-utils and open-iscsi on every domain
+node. They come from Debian. The domain job installs missing ones only when you agree to
+it in the first step of the wizard, after a dry run with `apt-get -s` that must remove and
+upgrade nothing else; adding a node asks the same. Afterwards ocfs2-tools is held with apt,
+and the apt hook stops dpkg from touching the held packages while anything OCFS2 is
+mounted: their maintainer scripts stop o2cb, rewrite its configuration or unmask
+`ocfs2.service`.
+
+To install them yourself, write multipath.conf first
+([SAN, LUNs and multipath](#san-luns-and-multipath)), then
+`apt install ocfs2-tools multipath-tools sg3-utils open-iscsi`. The package installs
+multipath-tools into the initramfs as well.
+
+A rolling update can update the held packages too (**Also update the held OCFS2
+packages**, off by default): only on a node that has left its domain, unhold, install,
+hold again, then the o2cb defaults, the drop-ins and the mask are checked.
+
+### The node scripts
+
+The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
+
+| Install | Where the scripts are | How they are updated |
+|---|---|---|
+| git | `packaging/ocfs2/`, copied by deploy.sh | the in-app update (version.json lists every file) |
+| apt (deb, appliance) | `/usr/lib/pegaprox/packaging/ocfs2` | the package update |
+| rpm | next to the code | the package update |
+| Docker | in the image | pull the image and recreate the container |
+
+Each file carries the line `PegaProx OCFS2 node bundle 2`. When a node runs other scripts
+than this PegaProx ships, the status says `scripts_outdated`. **Update node scripts**
+(`POST .../scripts`, the Admin role) writes them to every domain node that answers,
+without unmounting anything; nodes that are off stay listed. A node whose scripts are
+newer than the ones of this PegaProx is refused (`scripts_newer_on_node`): update PegaProx
+first. Region, node, fsck and slot changes and leaving a domain for maintenance refuse
+while a node runs other scripts.
+
+## Set up a domain
+
+### The wizard
+
+**Set up an OCFS2 domain** has seven steps:
+
+1. **Prerequisites**: the nodes, read live (`/preflight`): versions, modules, packages
+   (with your consent to install missing ones), multipath, iSCSI, network, firewall, and
+   the support note.
+2. **Datastore LUN**: the LUN of the first datastore, from the LUNs every chosen node sees
+   (`/luns`, with a deep check per LUN). Its array name is asked for.
+3. **Options**: storage id, the nodes the domain will grow to, snapshot mode, space
+   allocation, guest TRIM, the daily trim, the aio auto-fix and HA maintenance on a
+   missing mount.
+4. **Domain**: the display name, up to 5 heartbeat LUNs (the two smallest free ones of up
+   to 16 GiB ticked), the region target, the primary array where one carries half, the
+   single region acknowledgement where it applies, and the dead time.
+5. **Kernel**: the kernel each node runs and boots next with its rating, the note that
+   Proxmox does not support OCFS2, the kernel check after setup or later, and the kernel
+   pin guard ([Setup and the kernel pin guard](#setup-and-the-kernel-pin-guard)).
+6. **Plan**: every refusal, warning and step, the regions before and after, the threshold
+   and dead time, the slots and sizes.
+7. **Job**: its steps as they run.
+
+To start it you type the last 8 characters of each LUN it formats, in the order of the
+plan, plus the dead time acknowledgement when a fast one asks for it, and your password.
+The job then writes the firewall IPSet and rule, installs packages where you agreed, holds
+ocfs2-tools, writes the node files and units, formats the LUNs, adds the regions, starts
+the SAN unit and o2cb, checks that every node heartbeats on every region, mounts the
+datastore on every node with an O_DIRECT and an io_uring probe, creates the Proxmox VE
+storage and keeps the domain in the database.
+
+Jobs are `running`, `done`, `failed`, `partial` or `interrupted`, and kept 90 days. A job
+holds a lease; when PegaProx restarts or another instance takes over, the job is marked
+`interrupted` and nothing resumes it: make a new plan. `partial` means the job could
+neither finish nor take everything back, and its log names what is left. A failed job
+takes back what it did where it can: packages stay installed, and a LUN it formatted is
+named, never wiped.
+
+### Growth and node slots
+
+Every node that mounts a datastore needs a slot, and the slots are fixed when it is
+formatted: raising them later takes the datastore offline on every node
+([Check the filesystem](#check-the-filesystem) uses the same offline hold). So the wizard
+asks how many nodes the domain will grow to, up to 32, and every datastore it formats gets
+a slot for each of them plus 8 spare, at least twice the nodes it has now, at most 255
+slots. The setting only sizes the slots: a domain takes 3 to 8 nodes in this version.
+
+Each slot keeps a journal of up to 128 MiB; the journals may take 5 % of the LUN, and the
+allocator wants 1 GiB on top. That gives the smallest LUN:
+
+<!-- slot-sizes -->
+| Nodes now | Planned for | Slots | Journals | Smallest LUN |
+|---|---|---|---|---|
+| 3 | 3 | 11 | 1.4 GiB | 28.5 GiB |
+| 4 | 4 | 12 | 1.5 GiB | 31 GiB |
+| 8 | 8 | 16 | 2 GiB | 41 GiB |
+| 4 | 16 | 24 | 3 GiB | 61 GiB |
+| 4 | 24 | 32 | 4 GiB | 81 GiB |
+| 4 | 32 | 40 | 5 GiB | 101 GiB |
+<!-- /slot-sizes -->
+
+A smaller LUN is refused (`lun_too_small`). The status warns when a datastore has no spare
+slot (`slots_no_spare`) and raises a critical when it has fewer slots than the domain has
+nodes (`slots_too_few`). **Raise slots** (`POST .../datastores/<storeid>/slots`) takes the
+datastore offline on every node, runs `tunefs.ocfs2 -N`, checks the filesystem and mounts
+it again; guests with disks there must be stopped first, or stopped by the job on request.
+
+### What a job leaves behind
+
+Every node step is a fixed script that reads its values from a checked document, never
+from the command line. A step that gives no whole answer counts as failed, never as
+"nothing found". The job log names every node and step. When a job ends `failed` or
+`partial`, read its log before you plan again: the next plan reads the nodes afresh and
+says what it found.
+
+## Datastores
+
+### Add
+
+**Add datastore** (`POST .../datastores`, `cluster.admin` and `storage.create`) formats an
+empty LUN of every domain node:
+
+```
+mkfs.ocfs2 -b 4K -C 1M -T vmstore -J block64 -N <slots> -L <storeid> --cluster-stack=o2cb --cluster-name=<cluster> --global-heartbeat <device>
+```
+
+`-T vmstore` turns on refcount (for reflink) and unwritten extents (for falloc), among
+others. The datastore is mounted at `/mnt/pve/<storeid>` on every node, probed with
+O_DIRECT and io_uring, and becomes a Proxmox VE directory storage with `content images`,
+`is_mountpoint yes`, `shared 1`, its preallocation and its nodes limited to the domain.
+Content is images only: containers on OCFS2 are not supported (`container_on_ocfs2`). The
+plan says whether the LUN becomes a region as well.
+
+### Snapshots inside the qcow2 or as a volume chain
+
+Chosen per datastore when it is created, and fixed once the Proxmox VE storage exists:
+
+- **Inside the qcow2** (the default, what Proxmox VE does): taking a snapshot of a running
+  VM stops it for a moment, measured 2.0 s with 200 GiB allocated; deleting one stops the
+  I/O of all its disks, 1.75 s there. Both grow with the allocated size.
+- **As a volume chain** (opt-in): taking a snapshot stops the VM for about 0.3 s whatever
+  its size, and deleting one does not stop it. A technology preview on Directory storages
+  in Proxmox VE 9.3, and it needs Proxmox VE 9 on every node
+  (`volume_chain_needs_pve9`).
+
+Both stay thin on the array. The pauses were measured from outside the guest, by ping,
+because a guest cannot see its own stop.
+
+### Space allocation
+
+How a new disk takes its space, per datastore (`preallocation`). The choice reaches new
+disks only. Measured in the lab, 4 KiB writes each into new space, relative to thin:
+
+| Mode | What it does | Small first writes | After a node crash |
+|---|---|---|---|
+| `off`, thin (default) | the disk grows as the guest writes, at the end of the image | 1 | writes into new space wait the whole dead time |
+| `metadata` | the qcow2 tables are written at creation, the data stays thin | 8.2 times slower | as thin |
+| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 6.1 times slower | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s |
+| `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 6.5 s in the lab |
+
+- Overwrites of written blocks cost the same in every mode, and the same as on ext4 on
+  the same array. Sequential first writes of thin reached 93 % of ext4.
+- `metadata` and `falloc` write into scattered holes, the slowest pattern on OCFS2;
+  `metadata` is what Proxmox VE uses for Directory storages by default. The status warns
+  for both (`storage_preallocation_mode`).
+- `falloc` keeps the datastore from running full under a guest, and that is all it gives.
+  It needs unwritten extents in the filesystem (`falloc_needs_unwritten`).
+- `full` is the choice for latency-critical guests. It costs time at creation, since the
+  whole size is written once at the write speed of the array (the lab array compresses
+  zeros, so its time says nothing about other arrays), and the whole size on arrays that do
+  not detect zeros. Guest TRIM would make such a disk thin again, so the plan warns about the
+  two together (`guest_trim_full`).
+- `falloc` and `full` are refused with volume chains: every snapshot would reserve the
+  whole size again (`falloc_with_chain`). The fill level counts their virtual size.
+
+Every guest on a datastore shares its stall after a node crash. Several smaller datastores
+keep that stall to fewer guests; put the guests that cannot wait on `full`.
+
+### Subcluster disks
+
+Proxmox VE makes a new qcow2 disk with 64 KiB clusters, and its API takes no qcow2 option.
+With the datastore option **Subclusters** (`subclusters`, off by default) PegaProx makes
+the new qcow2 disks of its own calls (create VM, add disk, a config change that adds one)
+on the node itself, with 128 KiB clusters split into subclusters (`extended_l2`), and
+then attaches them. That avoids the zero fill around a first write: in the lab small first
+writes on thin got 1.8 times faster, level with thin on ext4. Whatever refuses or fails on
+the way falls back to Proxmox VE's own allocation of the same drive, and the answer says
+so. A call that gets no answer, or an answer that does not say how it ended (a proxy that
+lost the node behind it, such as 596 from pveproxy), may still be carried out: PegaProx
+deletes no disk it made then and names each one in the answer. Disks made in the Proxmox
+VE GUI keep 64 KiB; on a volume-chain storage Proxmox VE 9.3 gives every snapshot overlay
+this layout by itself. Subcluster disks made by PegaProx have not run in the lab yet.
+
+### Discard and the daily trim
+
+Space freed inside a guest goes back to the array in two steps:
+
+1. **Guest TRIM** (`guest_trim`, per datastore, off by default): new disks PegaProx makes
+   there get `discard=on`, and the drive fix (`POST .../drive-fix`) sets it on existing
+   ones (`datastore_disks_without_discard` lists them). QEMU then punches holes into the
+   qcow2. In the lab a qcow2 with 2.1 GiB of data shrank to 5 MiB that way. Recommended
+   for thin and reserved datastores, not for `full`.
+2. **The daily trim**: OCFS2 does not discard online, so `pegaprox-ocfs2-trim.timer` runs
+   on every node once a night at a random time from 02:00 to 06:00. The first node that
+   takes the cluster-wide lock of a datastore runs `fstrim` on it, and the others skip it
+   when it was trimmed within 20 hours: one `fstrim` trims the whole shared volume. It
+   runs at idle I/O priority. In the lab `fstrim` returned 85.4 GiB in 0.6 s, and an
+   appending writer on another node saw at most 3 ms meanwhile. Per datastore it can be
+   off (`space_reclaim`).
+
+The status shows the last trim (`trim_last`), a failed one (`trim_failed`), and warns
+when a datastore was not trimmed for more than three days (`trim_overdue`) or no node runs
+the timer (`trim_timer_missing`). The trim unit has not run in the lab yet; `fstrim` by
+hand has.
+
+### Fast clone
+
+With `ocfs2_fast_clone` on, a stopped VM whose disks all sit on one datastore is cloned by
+reflink: the clone shares the blocks of its source until either writes them. In the lab a
+reflink took 5 to 35 ms for 1 to 20 GiB, the source stayed unchanged when the clone was
+written, and the other node read the clone byte for byte. The first write to a shared
+block copies one cluster (1 MiB), so a clone that rewrites much of its disk is slower at
+first.
+
+Choose **Fast clone** in the clone dialog (`method reflink`; `GET .../fast-clone` says
+whether a VM qualifies and why not). The job creates the empty VM first, so the new id
+belongs to it before a byte is written, then reflinks the images under the source's config
+lock, then attaches them. A failure removes only what the job made. Refused, among others:
+a running or locked VM, a VM with snapshots, a linked clone source, disks on two
+datastores, a target storage outside the datastore, a datastore without refcount
+(`datastore_no_refcount`), a datastore that is unhealthy, full or busy. There is no fall
+back to a full copy: clone normally instead. The fast clone job has not run in the lab yet.
+
+### Import
+
+**Import datastore** (`POST .../datastores/import`) takes over an OCFS2 of this domain on
+a LUN as a datastore without formatting: after a datastore was removed, or when the
+database lost its row. It refuses a filesystem of another cluster, one with local
+heartbeat, one whose UUID belongs to a domain already, one mounted outside the domain, and
+one with fewer slots than nodes. An existing Proxmox VE directory storage on its
+mountpoint is taken over, with its snapshot mode, which cannot change.
+
+### Mount missing
+
+**Mount missing** (`POST .../datastores/<storeid>/mount`) starts the SAN unit, o2cb and the
+datastore unit where the datastore is not mounted. It never formats and never writes the
+filesystem. It also brings a datastore back from an offline hold (**Mount again**); one
+whose check was not clean comes back only as a **release**, with `storage.config` and
+your password.
+
+### Remove
+
+**Remove** (`DELETE .../datastores/<storeid>`) disables the storage, unmounts the datastore
+on every node (a busy mount stops the job, nothing is killed), removes its files and the
+fstab line, deletes the storage and forgets the datastore. It refuses while a guest disk, a
+backup job, an HA resource or another storage inside the mountpoint uses it, and while it
+is held offline. Its region is removed or moved first, unless you keep the LUN as a
+heartbeat LUN (`keep_as_heartbeat`). The LUN keeps its filesystem; wiping it is up to the
+array.
+
+### The aio mode of guest disks
+
+io_uring on OCFS2 over dm-multipath fails the writes that grow a qcow2
+([Known Proxmox VE issues](#known-proxmox-ve-issues)), and Proxmox VE gives a disk on a
+directory storage io_uring whenever the drive names no aio of its own. PegaProx gives
+every disk it creates, imports, clones or moves onto a datastore `aio=native` (`threads`
+where the cache mode is not direct). For disks made elsewhere:
+
+- the **aio auto-fix** (domain option, on by default) switches a stopped guest's disk
+  before its next start and keeps every other drive option byte for byte; a running guest
+  gets the change as pending and stays listed;
+- the **one-click fix** (`POST .../aio-fix`) does the same for the guests you pick.
+
+A pending aio change needs a stop and start of the guest. A reboot inside the guest
+applies nothing, and neither does a live migration. Every change is audited per drive.
+
+## Day-to-day operation
+
+### The status and its alarms
+
+PegaProx looks at every managed domain every 5 minutes, one login per node that only
+reads, and keeps the result; the panel and `GET .../status` read that cache and log in
+nowhere. A part that could not be read is **unknown**, never ok. An alert rule on the
+metric `ocfs2_health` raises an alarm for the critical codes, or for the warnings as well
+([Status codes](#status-codes)). Callers without `cluster.admin` see the codes, nodes and
+storages, not the WWIDs, paths or kernel lines.
+
+### Fill level
+
+The fill level counts the local alloc windows of the nodes as used. From 80 % a datastore
+is a warning; at its fill limit (80 to 95, default 90 %) PegaProx refuses its own
+operations that put a disk there: create, add, clone, migrate, move, restore, snapshot and
+the balancer. At 95 % it is critical. A domain PegaProx only discovered is locked at 95 %.
+The Proxmox VE GUI and CLI do not know the lock
+([A datastore runs full](#a-datastore-runs-full)).
+
+### Provisioned space
+
+Thin disks take space as their guests write, so the disks on a datastore can be promised
+more space than it has. The datastore row shows how much: **provisioned** is the sum of the
+virtual sizes of every volume on it (disks attached or not, templates, container volumes,
+saved VM states), **allocated** what those volumes take, with the number of disks and the
+provisioned space as a share of the datastore size. Above 100 % the datastore is
+overcommitted, and the row marks it so. **Disks** lists the volumes that take the most
+space, 500 at most, with their VM, format, size and allocated space
+(`GET .../datastores/<storeid>/volumes`, `storage.view`; without `cluster.admin` only the
+volumes of the guests you may see).
+
+The figures come from the content list Proxmox VE gives of each storage on the datastore,
+read on one node of the domain in the status look, at most every 15 minutes: for that list
+Proxmox VE runs `qemu-img info` on every file. The look reads the same list for its disk
+checks, and the figures are added up from that read, so they cost no request of their own.
+When a read fails the row keeps the last figures and says when they were read; after
+45 minutes without a good read they are not known, shown empty and never as 0. They are not
+known either while a storage on the datastore is disabled (Proxmox VE lists no volume of a
+disabled storage), and the provisioned or allocated sum is not known where Proxmox VE lists
+a volume without its size or its used space.
+
+The datastore option **Warn when provisioned above** (`overcommit_warn`, 100 to 1000 %, off
+by default) turns a provisioned share above it into the warning `overcommit_high`. While it
+is set, figures that are not known make the domain unknown, except while PegaProx holds the
+datastore offline for a check or a slot change. Like the fill limit it is a value of
+PegaProx alone, taken with the switch off. Without it nothing warns: running past 100 % is
+what thin disks are for, and the fill level is what keeps PegaProx from filling a datastore
+([Fill level](#fill-level)).
+
+### All paths down and guest recovery
+
+A node that loses every path to the SAN loses its regions too and fences itself
+([All paths of one node lost](#all-paths-of-one-node-lost)); HA restarts its guests
+elsewhere. A node that loses only some LUNs, fewer than half of the regions, does not
+fence: its guests on those datastores hang or get I/O errors. Two things help there:
+
+- the domain option **Pause a guest on a disk error instead of passing the error on**
+  (off by default) gives new disks `werror=stop,rerror=stop`, so a guest pauses instead of
+  seeing the error; the drive fix sets it on existing disks (`disk_error_policy`);
+- **Recover guests** (`POST .../guests-recover`, `cluster.admin` and `vm.migrate`, the
+  password, at most 20 VMs) stops each listed guest through Proxmox VE, moves it offline
+  to a healthy node of the domain and starts it there. A guest that is
+  not confirmed stopped stays where it is and is never started elsewhere. HA-managed
+  guests are refused: HA moves them.
+
+Guest recovery and pause on error have not run in the lab yet.
+
+### HA and the guests on a domain
+
+The status lists running guests on the datastores that are no HA resources
+(`guests_without_ha`; info when the domain option **Expect HA for guests on these
+datastores** is off), HA rules that let a guest start on a node outside the domain
+(`ha_rule_outside_domain`), and HA guests with `max_restart` below 2.
+
+### Lock waits
+
+The status shows the oldest lock waiter of each datastore on each node: 10 s warns, 30 s
+is critical, and while a dead node is recovered it is a warning at most, since every lock
+may wait for the dead time then. **Explain** (`GET .../datastores/<storeid>/locks?node=`)
+reads live which file and VM wait, who holds the lock and who else waits on it. The kernel
+keeps lock wait times only with `CONFIG_OCFS2_FS_STATS` (`lock_stats_unavailable`
+otherwise). The explanation has not run in the lab yet.
+
+## Permissions
+
+Every route needs the whole cluster: a grant on a pool or a guest is not enough. Writes
+need `ocfs2_enabled` and the active instance; portal-only users are refused. Writes that
+format, remove, take over or change the o2cb cluster want your password, with 5 tries per
+5 minutes. A plan is read again under the job's claim, and the job starts only when its
+digest is the one you agreed to.
+
+<!-- permissions -->
+| Operation | Needs | Password | Notes |
+|---|---|---|---|
+| `GET /api/clusters/{cluster_id}/ocfs2/status` | storage.view | no | From the cache only; WWIDs, paths and kernel lines for `cluster.admin` only |
+| `GET /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/volumes` | storage.view | no | From the cache only; without `cluster.admin` only the volumes of the guests you may see |
+| `GET /api/clusters/{cluster_id}/ocfs2/discover` | cluster.admin | no | Logs in to every node |
+| `GET /api/clusters/{cluster_id}/ocfs2/luns` | cluster.admin | no | Logs in to the nodes named |
+| `GET /api/clusters/{cluster_id}/ocfs2/luns/{wwid}/check` | cluster.admin | no | Reads 288 MiB of the LUN on each node |
+| `GET /api/clusters/{cluster_id}/ocfs2/preflight` | cluster.admin | no | Logs in to the nodes named |
+| `GET /api/clusters/{cluster_id}/ocfs2/plan` | cluster.admin | no | `?op=` one of the ops in [API](#api) |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain` | Admin role | yes | Switch; typed: last 8 characters of each LUN, and the dead time for a fast one where asked |
+| `DELETE /api/clusters/{cluster_id}/ocfs2/domain` | Admin role | yes | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores` | cluster.admin, storage.create | yes | Switch; typed: last 8 characters of the WWID |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/import` | cluster.admin, storage.create | yes | Switch |
+| `DELETE /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}` | cluster.admin, storage.delete | yes | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/mount` | cluster.admin | only with `release` | Switch; `release` needs `storage.config` as well |
+| `POST /api/clusters/{cluster_id}/ocfs2/scripts` | Admin role | no | Switch |
+| `PUT /api/clusters/{cluster_id}/ocfs2/domain/options` | cluster.admin | no | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/aio-fix` | cluster.admin | no | Switch |
+| `GET /api/clusters/{cluster_id}/ocfs2/jobs` | cluster.admin | no |  |
+| `GET /api/clusters/{cluster_id}/ocfs2/jobs/{job_id}` | cluster.admin | no |  |
+| `POST /api/clusters/{cluster_id}/ocfs2/heartbeat-luns` | Admin role | yes | Switch; typed: last 8 characters of the WWID |
+| `POST /api/clusters/{cluster_id}/ocfs2/heartbeat-luns/release` | Admin role | yes | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/regions` | Admin role | yes | Switch; moves need `ocfs2_online_regions` while o2cb runs |
+| `PUT /api/clusters/{cluster_id}/ocfs2/luns/{wwid}` | cluster.admin, storage.config | no | Database only |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/nodes` | Admin role | yes | Switch |
+| `DELETE /api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}` | Admin role | yes | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}/dead` | Admin role | yes | Switch; typed: the node name |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/rescan` | cluster.admin, storage.config | no | Switch and `ocfs2_online_grow` |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/grow` | cluster.admin, storage.config | yes | Switch and `ocfs2_online_grow` |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/evacuate` | cluster.admin, storage.config | no | Switch; the job checks `vm.config` on every guest it moves |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/nodes/{node}/rejoin` | cluster.admin | no | Switch |
+| `GET /api/ocfs2/kernels` | Admin role | no | No tenant and no cluster limit |
+| `POST /api/ocfs2/kernels` | Admin role | yes | No tenant and no cluster limit |
+| `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit; `?cluster=` removes the check entry of that cluster |
+| `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone |
+| `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
+| `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate` on every guest |
+| `GET /api/clusters/{cluster_id}/ocfs2/fast-clone` | vm.clone | no | `vm.clone` on the VM; answers `fast_clone_off` while that switch is off |
+| `GET /api/clusters/{cluster_id}/ocfs2/fast-clone/{job_id}` | vm.clone | no | Whoever started the job, or `cluster.admin` |
+| `GET /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/locks` | cluster.admin | no | `?node=`; logs in to that node and the lock masters |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/fsck` | cluster.admin, storage.config | yes | Switch; typed: the storeid for a repair |
+| `POST /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/slots` | cluster.admin, storage.config | yes | Switch; typed: the storeid; `vm.stop` and `vm.start` on every guest it stops |
+| `POST /api/clusters/{cluster_id}/ocfs2/support-bundles` | cluster.admin | no | Works with the switch off and for discovered domains |
+| `GET /api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}` | cluster.admin | no |  |
+| `GET /api/clusters/{cluster_id}/ocfs2/support-bundles/{bundle_id}/download` | cluster.admin | no |  |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/dead-time` | Admin role | yes | Switch; typed: the dead time for a fast one where asked |
+| `POST /api/clusters/{cluster_id}/ocfs2/kernel-qualify` | Admin role | yes | Switch; the plan of `op=kernel-qualify` |
+| `POST /api/clusters/{cluster_id}/ocfs2/domain/kernel-pin-guard` | Admin role | yes | Database only; the guard pins only with the switch on; audited |
+| `GET /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config | no | `vm.config` on every guest it reads |
+| `POST /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config, vm.console | yes | Switch; `vm.config` and `vm.console` on every guest |
+| `POST /api/settings/server` with an `ocfs2_*` key | Admin role, no tenant and no cluster limit | no | The four switches; refused with 403 `OCFS2_ADMIN_ONLY` otherwise |
+<!-- /permissions -->
+
+## Status codes
+
+The severity is what the status gives the code; where it varies, the meaning says when.
+The kernel line codes (`kmsg_hb_*`, `kmsg_o2net_*`, `kmsg_thin_*`,
+`kmsg_lun_lost_permanently`) are at their own weight while their last line is new since
+the look before, a warning for a day, then info until the node reboots;
+`heartbeat_slot_collision` stays critical for that whole day. Every code that can be
+critical links to its runbook.
+
+<!-- status-codes -->
+| Code | Severity | Meaning | What to do |
+|---|---|---|---|
+| `apd_partial_array` | info | Losing that array alone fences no node: it carries fewer than half of the regions. | Nothing. Its datastores hang or turn read-only on a node that loses it: [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
+| `apd_queue_forever` | critical | A LUN of the domain queues I/O forever (`no_path_retry queue`): a node that loses it never fences. | Set `no_path_retry` to a number in the `overrides` section of multipath.conf. [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `apd_queue_short` | warning | A path loss turns into I/O errors in less than 20 s: OCFS2 goes read-only during an ordinary controller failover. | Raise `no_path_retry` so that checks x `polling_interval` give 20 s or more. |
+| `apd_reaction` | info | What a node does when it loses every SAN path: it fences itself after about the dead time, and HA restarts its guests about 120 s later. | Nothing. [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `arrays_label_conflict` | info | A plan found two array names for LUNs the probes see as one array. | Give the LUNs of that array one name (`PUT .../luns/<wwid>`), or clear the names. |
+| `boot_kernel_not_ready` | warning | The kernel a node boots next lacks its initrd or the OCFS2 modules. | Install what is missing, or pin a ready kernel with `proxmox-boot-tool kernel pin` before the next reboot. |
+| `boot_kernel_unknown` | warning | Which kernel a node boots next cannot be told. | Look at `/boot` and the boot loader; the reboot gate holds the node until it can be told. |
+| `cluster_conf_differs` | critical | cluster.conf differs between the nodes. | [A node does not mount](#a-node-does-not-mount) |
+| `cluster_conf_drift` | warning | cluster.conf on the nodes is the same everywhere, but not the one PegaProx wrote. | PegaProx changes nothing until you decide: find out who changed it, and open a support bundle before you touch it. |
+| `cluster_conf_missing` | critical | A node has no /etc/ocfs2/cluster.conf. | [A node does not mount](#a-node-does-not-mount) |
+| `cluster_conf_order` | warning | cluster.conf of a node lists the regions in another order than the database. | Rebalance regions writes it in the order o2cb has them. |
+| `configfs_nodes_differ` | critical | The nodes run o2cb with different node lists: a node whose list differs cannot mount. | [A node does not mount](#a-node-does-not-mount) |
+| `container_on_ocfs2` | warning | A container has a volume on an OCFS2 datastore. | Move it to another storage: containers on OCFS2 are not supported. |
+| `datastore_disks_without_discard` | info | Guest disks on a datastore with guest TRIM pass no discards. | The drive fix sets `discard=on` ([Discard and the daily trim](#discard-and-the-daily-trim)). |
+| `datastore_hanging` | critical | A datastore does not answer on a node: `stat` and `df` hang. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `datastore_latency_high` | info | The I/O of a datastore took long on average since the last look. | Look at the paths and the array; a note only. |
+| `datastore_no_refcount` | info | A datastore was formatted without the refcount feature: no fast clone there. | Nothing; clone normally. |
+| `datastore_not_mounted` | critical | A datastore is not mounted on a node. | [A node does not mount](#a-node-does-not-mount) |
+| `datastore_offline` | warning or info | PegaProx holds a datastore offline for a filesystem check or a slot change; info while a clean result waits for the automatic mount. | Let the job end, or follow its log. [Check the filesystem](#check-the-filesystem) |
+| `datastore_read_only` | critical | OCFS2 hit an error and remounted a datastore read-only on a node. | [Read-only after an error](#read-only-after-an-error) |
+| `datastore_wrong_device` | critical | The mountpoint of a datastore holds another OCFS2 than the datastore. | [A node does not mount](#a-node-does-not-mount) |
+| `dead_node_back` | critical | A node removed as dead runs the domain again. | [Add or remove a node](#add-or-remove-a-node) |
+| `dead_time_fast_possible` | info | A shorter dead time is possible for the domain. | [The dead time](#the-dead-time). |
+| `dead_time_fast_unbacked` | warning | The domain runs the fast dead time, but its regions are no longer spread so that an array stall cannot fence, and its paths are not measured in full or nobody typed the acknowledgement for them; or its regions are spread, but the nodes no longer report the timeout of every path and their polling interval (the item lists what is missing). | Spread the regions again, set the fast dead time again with the acknowledgement, or go back to the standard dead time ([The dead time](#the-dead-time)). |
+| `disk_cache_buffered` | info | Guest disks use the host page cache (`cache=writeback` or `writethrough`). | Prefer `cache=none` on OCFS2. |
+| `disk_cache_unsafe` | warning | A guest disk uses `cache=unsafe`: a host crash loses writes the guest saw as done. | Set another cache mode. |
+| `disk_controller_shared` | info | SCSI disks sit on a controller other than VirtIO SCSI single: one lock wait reaches all of them. | Use VirtIO SCSI single. |
+| `disk_emulated_bus` | info | Guest disks use an emulated SATA or IDE bus. | Use VirtIO SCSI. |
+| `disk_error_policy` | info | Guest disks have no `werror`/`rerror` while the domain pauses guests on an I/O error. | The drive fix sets `werror=stop,rerror=stop`. |
+| `disk_io_uring` | critical | A guest disk runs with `aio=io_uring`, or with no aio key (which means io_uring on a directory storage). | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
+| `disk_no_aio_option` | info | A drive that takes no aio option (EFI disk, TPM state) sits on a datastore. | Nothing. |
+| `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
+| `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
+| `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
+| `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still runs. | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
+| `domain_unmanaged` | info | An OCFS2 domain runs on the nodes that PegaProx does not manage. | Nothing; it is watched read-only. [PegaProx lost its database](#pegaprox-lost-its-database) |
+| `dropin_missing` | warning | A PegaProx drop-in (o2cb or ocfs2.service) is missing on a node. | Update node scripts. |
+| `fence_method_not_reset` | warning | o2cb fences by panic instead of reset: the restart waits for `kernel.panic`. | o2cb's default is reset: find what changed it on that node. |
+| `fill_level` | critical or warning | A datastore is filling up: a warning from 80 % or 5 points below its limit, critical at 95 %. | [A datastore runs full](#a-datastore-runs-full) |
+| `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there. | [A datastore runs full](#a-datastore-runs-full) |
+| `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
+| `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
+| `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
+| `fsck_errors_left` | critical | A filesystem check ended with errors left, or a repair was stopped half way. | [Check the filesystem](#check-the-filesystem) |
+| `fsck_running` | info | fsck runs on a datastore. | Wait for it. [Check the filesystem](#check-the-filesystem) |
+| `guest_timeouts_short` | warning | Guests give up on a disk sooner than a node failure can hold it. | [Guest disk timeouts](#guest-disk-timeouts). |
+| `guest_timeouts_unchecked` | info | The disk timeouts in the guests have not been read by this PegaProx yet. | [Guest disk timeouts](#guest-disk-timeouts). |
+| `guests_stopped_without_ha` | info | Stopped guests on the datastores are no HA resources. | Add them to HA if they should come back after a fence. |
+| `guests_without_ha` | warning or info | Running guests on the datastores are no HA resources: after a fence they stay down. Info when the domain says it expects no HA. | Add them to HA, or turn the domain option "Expect HA for guests on these datastores" off. |
+| `ha_max_restart_low` | info | HA guests with `max_restart` below 2: a start that fails once during a recovery is not tried again. | Raise `max_restart`. |
+| `ha_rule_outside_domain` | warning | An HA rule lets a guest of the datastores start on a node outside the domain. | Limit the rule to domain nodes. |
+| `ha_timing_invariant` | warning | HA may restart a guest before the other nodes recovered the locks of its dead node (dead time plus 30 s reach 120 s). | Keep the dead time below that ([The dead time](#the-dead-time)). |
+| `hbwatch_not_running` | warning | The heartbeat watch of a node does not run: a stall between two looks goes unseen. | Restart `pegaprox-ocfs2-hbwatch.service`, or update node scripts. |
+| `heartbeat_conf_stale` | critical or info | cluster.conf of a node names other regions than the database; info while a region change runs. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_conf_wide` | warning | domain.conf of a node still takes the region sets of a change that did not finish there. | Repair regions. |
+| `heartbeat_failed_bit_stale` | critical or info | A node still counts a removed region as failed: o2hb keeps the failed bit of a region that is removed after it failed, so the node fences one region failure earlier than its regions allow. Info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_fence_risk` | critical | Slow regions alone could make a node fence itself. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `heartbeat_lun_degraded` | critical or warning | A region LUN runs on one path; critical when the node may not lose a region. | [One path lost](#one-path-lost) |
+| `heartbeat_lun_kept` | info | A former datastore LUN stays a heartbeat LUN; its files are still on it. | Release it when it is no longer needed. |
+| `heartbeat_lun_missing` | critical | A region LUN is no multipath map on a node: that node cannot rejoin. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `heartbeat_lun_not_in_pve_allowlist` | warning | A region LUN is not on Proxmox VE's multipath list while Proxmox VE manages multipath.conf. | Add its WWID to Proxmox VE's list. |
+| `heartbeat_lun_paths_failed` | critical | A region LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `heartbeat_mode` | critical | A node heartbeats in another mode than global. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_node_missing` | warning | A node does not see another node heartbeat. | [A node crashed](#a-node-crashed), [Network split](#network-split) |
+| `heartbeat_peak_24h` | info | Heartbeat writes were slow within the last day. | Look at that LUN and its array. |
+| `heartbeat_quorum_lost` | critical or info | A node has lost regions and may fence soon; info while a region change runs. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `heartbeat_region_failed` | critical | A node reports a region it runs as failed, named by the start of its UUID and its LUN. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_region_missing` | warning or info | A node heartbeats on fewer regions than configured; info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_region_on_path` | critical | A region runs on a single path instead of its multipath map. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_region_set_differs` | critical or info | A node runs other regions than the database; info while a region change runs. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_region_wrong_lun` | critical | A region runs on another device than its LUN: a copy of the LUN, or a single path. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_regions_few` | warning or info | The domain has few regions for the LUNs it could use. | [How many regions](#how-many-regions). |
+| `heartbeat_regions_not_as_planned` | info | Rebalance regions would pick other LUNs. | Run Rebalance regions when convenient. |
+| `heartbeat_slot_collision` | critical or info | Another host writes the heartbeat slot of a node: two hosts with one o2cb number, or another cluster on the LUN. Critical for a day, then a note. | [A node does not mount](#a-node-does-not-mount) |
+| `heartbeat_write_hung` | critical or warning | Heartbeat writes of a region stay pending for half the dead time or more; a warning when the region writes in time again by the look. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
+| `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
+| `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
+| `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
+| `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `kernel_next_untested` | info | The next boot of a node starts a kernel that is neither on the tested list nor checked on this cluster. | Check it before the node reboots: [Kernel checks](#kernel-checks) |
+| `kernel_patch_untested` | info | A node runs a release of a listed series that is not listed itself. | Check that release on this cluster: [Kernel checks](#kernel-checks) |
+| `kernel_pin_admin` | info | A node carries a kernel pin PegaProx did not note as its own; the guard leaves it as it is. | Nothing, or remove it with `proxmox-boot-tool kernel unpin` when it is not wanted. |
+| `kernel_pin_failed` | warning | A node is pinned to its old kernel because the kernel it would boot failed its check. | Leave the pin. It goes once the kernel the node would boot without it is tested on this cluster, with the kernel pin guard on. [Entries, pins and clearing](#entries-pins-and-clearing) |
+| `kernel_pin_guard_due` | warning | A node would boot an untested, unknown, bad or not ready kernel after an unplanned reboot; the guard pins its tested kernel at its next turn. | Nothing while OCFS2 changes are on; check the new kernel. [Kernel checks](#kernel-checks) |
+| `kernel_pin_guard_nothing` | info | A node would boot an untested, unknown, bad or not ready kernel, and the kernel it runs is not tested either: there is nothing to pin. | Check a kernel on it. [Kernel checks](#kernel-checks) |
+| `kernel_pin_guard_off` | info | A node would boot an untested, unknown, bad or not ready kernel after an unplanned reboot, and the kernel pin guard is off. | Check the kernel, pin one by hand, or switch the guard on. |
+| `kernel_pin_guard_pinned` | info | PegaProx pinned the tested kernel of a node while the one it would boot is not tested. | Nothing; the pin goes once that kernel is tested on this cluster. Where the node's own boot default holds it, the message says so: lift it by hand. |
+| `kernel_untested` | warning or info | A node runs a kernel series that is not on the tested list, in a release no check on this cluster rated. Info while PegaProx ships no tested kernel. | Check it on this cluster: [Kernel checks](#kernel-checks) |
+| `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
+| `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
+| `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
+| `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
+| `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
+| `kmsg_o2net_no_conn` | critical or warning or info | o2net could not connect to a node. | [Network split](#network-split) |
+| `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
+| `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
+| `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
+| `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
+| `kq_not_back` | critical | A node did not come back after the reboot of its kernel check. | [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
+| `kq_running` | info | A kernel check runs on a node. | Nothing. |
+| `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended. | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
+| `localalloc_throttled` | warning | The local alloc window of a datastore is throttled or off: the volume runs low on contiguous free space. | Free space on the datastore. |
+| `localalloc_window_moves` | warning | The local alloc window keeps moving: it is too small for this load. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
+| `lock_mean_slow` | info | Cluster locks of a datastore took long on average. | A note only. |
+| `lock_stats_unavailable` | info | The kernel keeps no OCFS2 lock statistics (`CONFIG_OCFS2_FS_STATS`). | Nothing; only busy locks are counted. |
+| `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
+| `lun_grown` | info | The LUN of a datastore is larger than its filesystem. | [Grow a datastore](#grow-a-datastore) |
+| `lun_missing` | critical | A datastore LUN is no multipath map on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `lun_size_differs` | warning | The nodes see the LUN of a datastore in different sizes. | Rescan it. [Grow a datastore](#grow-a-datastore) |
+| `lun_smaller_than_filesystem` | critical | A node sees a LUN smaller than its filesystem: it will not mount it again. | [Grow a datastore](#grow-a-datastore) |
+| `maint_marker_stale` | warning | A node holds the maintenance marker but is not in maintenance in PegaProx. | Rejoin it, or reboot it (the marker lives in /run). [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `maint_node_out` | info | A node is out of its domain for maintenance. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `min_size_drift` | warning | A node keeps another size of a datastore than PegaProx. | Grow puts it in line. [Grow a datastore](#grow-a-datastore) |
+| `mixed_kernel_series` | warning | The nodes run different kernel series. | Finish the update. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `mixed_pve_versions` | warning | The nodes run different Proxmox VE versions. | [Mixed Proxmox VE versions and HA](#mixed-proxmox-ve-versions-and-ha). |
+| `mp_alua_mixed_group` | warning | A path group mixes optimized and non-optimized paths. | Use the device entry of the array (`path_grouping_policy group_by_prio`). |
+| `mp_differs_from_array` | info | multipath runs otherwise than the array's device entry asks. | Compare multipath.conf with the device entry. |
+| `mp_failback_manual` | info | Path groups fail back by hand only. | Set `failback immediate` if the array allows it. |
+| `mp_group_switching` | warning | Path groups keep switching. | Look at the paths and the array controllers. |
+| `mp_no_device_entry` | info | No multipath device entry matches the array. | Add one, as the array vendor documents it. |
+| `mp_one_path_per_group` | warning | One path carries all I/O of a LUN. | Group the paths by priority. |
+| `mp_prio_flat` | warning | Path priorities do not follow the ALUA states. | Use `prio alua` for the array. |
+| `mp_queue_without_daemon` | warning | `queue_without_daemon yes`: while multipathd is stopped a lost path queues forever. | Set it to no. |
+| `mtu_differs` | warning | The MTU differs between the nodes (o2net or an iSCSI portal). | Set one MTU. |
+| `mtu_not_testable` | info | The path MTU could not be tested (no ping, or ICMP filtered). | Nothing. |
+| `mtu_path_blocked` | critical or warning | Full-size frames are dropped on a path between nodes or towards a portal. | [Network split](#network-split) |
+| `newest_kernel_module_missing` | warning | The newest installed kernel of a node has no OCFS2 modules. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
+| `node_identity_changed` | warning | A node runs under another o2cb number or address than PegaProx has. | The correction needs the domain stopped on every node; open a support bundle first. |
+| `node_left_cluster` | critical | A domain node is no node of the Proxmox VE cluster any more. | [Add or remove a node](#add-or-remove-a-node) |
+| `o2cb_not_running` | critical | o2cb does not run the domain on a node. | [A node does not mount](#a-node-does-not-mount) |
+| `o2cb_other_cluster` | critical | A node runs another o2cb cluster. | [A node does not mount](#a-node-does-not-mount) |
+| `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one. | [Network split](#network-split) |
+| `ocfs2_service_not_masked` | warning | ocfs2.service is not masked: its stop runs `umount -a` and kills what holds the mounts. | `systemctl mask ocfs2.service` on that node. |
+| `overcommit_high` | warning | The virtual sizes of the volumes on a datastore add up to a larger share of its size than its overcommit warning allows. | Grow the LUN, move disks to another datastore or raise the warning ([Provisioned space](#provisioned-space)). |
+| `panic_sysctl` | critical | `kernel.panic_on_oops` or `kernel.panic` do not let a fence end in a reboot: the node halts and stays down. | Update node scripts, remove what overrides `/etc/sysctl.d/90-pegaprox-ocfs2.conf`, then `sysctl --system`; [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `paths_degraded` | warning | A datastore LUN runs on fewer than two paths. | [One path lost](#one-path-lost) |
+| `paths_differ_between_nodes` | warning | The nodes see a LUN on different numbers of paths. | Fix the paths of the node with fewer. |
+| `paths_failed` | critical | A datastore LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
+| `placement_half_on_one_array` | warning or info | One array carries half or more of the regions: its outage fences every node. Two arrays at half each are both named: the outage of either one fences every node. Info once acknowledged, an even split only as such. | [Placement over arrays](#placement-over-arrays). Rebalance regions gives two arrays an odd count where the LUNs allow it. |
+| `placement_one_array` | info | Every region sits on one array. | [Placement over arrays](#placement-over-arrays). |
+| `recovery_running` | warning | A datastore recovers a dead node (journal replay). | [A node crashed](#a-node-crashed) |
+| `region_conf_stale` | critical | domain.conf of a node names other region LUNs: at its next boot the SAN unit waits for the wrong ones. | [A node does not mount](#a-node-does-not-mount) |
+| `scripts_outdated` | warning | A node runs other node scripts than this PegaProx ships. | Update node scripts ([The node scripts](#the-node-scripts)). |
+| `slots_no_spare` | warning | A datastore has as many slots as the domain has nodes. | Raise its slots before adding a node ([Growth and node slots](#growth-and-node-slots)). |
+| `slots_too_few` | critical | A datastore has fewer slots than the domain has nodes. | [Add or remove a node](#add-or-remove-a-node) |
+| `snapshots_internal` | info | A storage keeps snapshots inside the qcow2. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
+| `snapshots_volume_chain` | info | A storage keeps snapshots as volume chains. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
+| `storage_content_unsupported` | warning | A storage on a datastore takes more than images. | Set its content to images. |
+| `storage_disabled` | info | A storage on a datastore is disabled; its disks are checked once it is enabled. | Nothing. |
+| `storage_falloc_chain` | warning | A storage preallocates and keeps snapshots as volume chains: each snapshot can reserve the whole size again. | Set preallocation off on it. |
+| `storage_mountpoint_wrong_path` | warning | A storage below a mount waits for the wrong mountpoint and never becomes active. | Set `is_mountpoint` to the datastore mount. |
+| `storage_nodes_outside_domain` | warning | A storage is offered on nodes outside the domain. | Limit its nodes to the domain. |
+| `storage_not_mountpoint` | critical | A storage has no `is_mountpoint`: with the datastore unmounted Proxmox VE writes into the empty directory. | [A storage setting was changed in Proxmox VE](#a-storage-setting-was-changed-in-proxmox-ve) |
+| `storage_not_shared` | warning | A storage is not marked shared. | [A storage setting was changed in Proxmox VE](#a-storage-setting-was-changed-in-proxmox-ve) |
+| `storage_path_unclear` | warning | A storage path walks up with '..'. | Write the path without it. |
+| `storage_preallocation_changed` | warning | A storage preallocates otherwise than its datastore was set to. | Set it again in the datastore options. |
+| `storage_preallocation_mode` | warning or info | How a storage allocates new disks; a warning for metadata and falloc, which make new space slow on OCFS2. | [Space allocation](#space-allocation). |
+| `storages_share_mount` | info | Several storages live on one datastore mount. | Nothing. |
+| `threshold_budget_exceeded` | warning | The path timeouts need more than threshold 61. | Lower `replacement_timeout` or `no_path_retry` ([The dead time](#the-dead-time)). |
+| `threshold_budget_unknown` | warning or info | The path budget cannot be worked out (a node unread, a map queueing forever); info in a plan before the LUNs are chosen. | [The dead time](#the-dead-time). |
+| `threshold_drift` | warning | The paths now need more than the threshold the domain runs, or the nodes run different thresholds. | [The dead time](#the-dead-time). |
+| `threshold_planned` | info | The planned heartbeat threshold. | Nothing. |
+| `trim_failed` | warning | The daily trim of a datastore failed on a node. | Read the reason in the item; [Discard and the daily trim](#discard-and-the-daily-trim). |
+| `trim_last` | info | When freed space of a datastore last went back to the array. | Nothing. |
+| `trim_not_scheduled` | warning | A domain PegaProx only discovered has LUNs that take UNMAP, but no node runs fstrim. | Enable `fstrim.timer`, or manage the domain. |
+| `trim_off` | info | The daily trim of a datastore is off. | Nothing. |
+| `trim_overdue` | warning | Freed space of a datastore was not returned to the array for more than three days. | [Discard and the daily trim](#discard-and-the-daily-trim). |
+| `trim_timer_missing` | warning | No domain node has `pegaprox-ocfs2-trim.timer` enabled. | Update node scripts. |
+| `trim_unsupported` | info | The LUN takes no UNMAP: the array keeps what is freed. | Nothing. |
+| `volume_chain_needs_pve9` | warning | A storage with volume chains is offered on a node below Proxmox VE 9. | Update that node, or limit the storage. |
+| `volumes_without_guest` | info | Volumes on the datastores belong to no guest. | Delete them if nobody needs them. |
+<!-- /status-codes -->
+
+## Why a LUN is refused
+
+The LUN list (`/luns`) and the deep check (`/luns/<wwid>/check`) give these reasons. Every
+one is a refusal unless the meaning says otherwise.
+
+<!-- lun-refusals -->
+| Code | Meaning | What to do |
+|---|---|---|
+| `deep_edges_unread` | The first or last 16 MiB could not be read on a node. | Look at the paths of that node and check again. |
+| `deep_head_not_zero` | The first 16 MiB of the LUN hold data. | Clear the LUN on the array if it is really free. |
+| `deep_holders` | Something on a node holds the map (LVM, another map). | Find the holder under `/sys/block/dm-N/holders`. |
+| `deep_masking` | Info only: the checks find data where they read; only LUN masking on the array rules out use by another host. | Mask the LUN to exactly the domain nodes. |
+| `deep_no_map` | The LUN is no multipath map on a node. | [SAN, LUNs and multipath](#san-luns-and-multipath). |
+| `deep_pr_registrations` | The LUN has SCSI-3 registrations: another host uses it. | Find that host; never take the LUN. |
+| `deep_pr_reservation` | The LUN has a SCSI-3 reservation: another host holds it. | Find that host; never take the LUN. |
+| `deep_pr_unknown` | The SCSI-3 registrations could not be read (sg3-utils missing, or no answer). | Install sg3-utils, check again. |
+| `deep_pr_unsupported` | Warning only: the LUN does not answer SCSI-3 queries, so registrations cannot be checked. | Make sure by masking that no other host sees it. |
+| `deep_samples_not_zero` | Some of the 256 samples of 1 MiB hold data. | Clear the LUN on the array if it is really free. |
+| `deep_samples_unread` | Not every sample could be read on a node. | Look at the paths and check again. |
+| `deep_signature` | `wipefs` or `blkid` find a signature (filesystem, LVM, RAID, partition table). | Clear the LUN on the array if it is really free. |
+| `deep_signature_unread` | The signatures could not be read on a node. | Check again. |
+| `deep_size_differs` | The LUN has another size than the LUN list showed. | Rescan the LUN on every node. |
+| `deep_size_unknown` | The size could not be read on a node. | Check again. |
+| `deep_tail_not_zero` | The last 16 MiB of the LUN hold data. | Clear the LUN on the array if it is really free. |
+| `deep_unreadable` | The deep check got no answer from a node. | Check the node, then again. |
+| `lun_has_holders` | Something on a node holds the map. | Find the holder. |
+| `lun_has_ocfs2` | The LUN holds an OCFS2 already. | Import it if it belongs to this domain; otherwise clear it on the array. A heartbeat LUN this domain had before (its cluster name, labelled `<cluster>-hbN`, run by no node) is no refusal for Add heartbeat LUN: it becomes a region again as it is. |
+| `lun_has_partition_table` | The LUN has a partition table. | Whole LUNs only: clear it on the array. |
+| `lun_has_signature` | The LUN carries a signature (filesystem, RAID). | Clear it on the array if it is really free. |
+| `lun_identity_differs` | The paths or the nodes report different vendors, models or serials. | A copy or a wrong mapping: fix it on the array. |
+| `lun_in_domain` | The LUN is a LUN of this domain already. | Nothing. |
+| `lun_in_storage_cfg` | A Proxmox VE storage uses the LUN. | Never take it. |
+| `lun_is_lvm_pv` | The LUN is an LVM physical volume. | Never take it: mkfs.ocfs2 would overwrite it without asking. |
+| `lun_is_region` | The LUN carries a heartbeat region of a cluster. | Never take it. |
+| `lun_keeps_filesystem` | Info of a datastore removal: the LUN keeps its filesystem. | Clear it on the array when it is free. |
+| `lun_missing` | The LUN is no multipath map on any node. | [SAN, LUNs and multipath](#san-luns-and-multipath). |
+| `lun_missing_on_node` | The LUN is no multipath map on a node, or multipathd does not list it. | Map it to that node and add its WWID to multipath. |
+| `lun_mounted` | The LUN is mounted, or swap, on a node. | Never take it. |
+| `lun_no_active_path` | The LUN has no active path on a node. | Fix the paths. |
+| `lun_ocfs2_clone` | Two LUNs carry the same OCFS2: a copy of a LUN. Mounting both corrupts them. | Remove the copy from the nodes. |
+| `lun_other_cluster_unreadable` | The storages of another PegaProx cluster could not be read, so whether it uses the LUN is unknown. | Make that cluster readable, then plan again. |
+| `lun_single_path` | The LUN has fewer than 2 active paths on a node. | A datastore needs 2: fix the second path. |
+| `lun_size_differs` | The nodes see the LUN in different sizes. | Rescan it on every node. |
+| `lun_size_unknown` | The size could not be read on every node. | Check again. |
+| `lun_target_in_pve_iscsi` | The LUN sits on the target of a Proxmox VE iSCSI storage: a refusal when that storage hands its LUNs to guests, else a warning. | [Extra iSCSI interfaces break Proxmox VE iSCSI storages](#extra-iscsi-interfaces-break-proxmox-ve-iscsi-storages). |
+| `lun_too_small` | The LUN is smaller than the slots need. | [Growth and node slots](#growth-and-node-slots). |
+| `lun_twice` | The same LUN was chosen as datastore and heartbeat LUN. | Pick another. |
+| `lun_unreadable` | A node or its multipath state could not be read. | Check the node, then plan again. |
+| `lun_used_elsewhere` | Another PegaProx cluster, or another domain, uses the LUN. | Never take it. |
+<!-- /lun-refusals -->
+
+## Messages of the node units
+
+What the SAN unit and the datastore units write to the journal when they stop. Read them
+with:
+
+```sh
+journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-ocfs2-gate
+```
+
+<!-- unit-messages -->
+| Message | Logged by | Meaning and what to do |
+|---|---|---|
+| `<file> names no cluster or no region LUN` | SAN unit | domain.conf is incomplete. Repair regions writes it again where cluster.conf is the domain's; otherwise open a support bundle. |
+| `cluster.conf names no region of <cluster>, o2cb has no heartbeat to run` | SAN unit | cluster.conf lacks the heartbeat stanzas. Restore it from a healthy domain node (the files are byte for byte the same on every node; compare the sha256 first). |
+| `o2cb came up, but after <seconds>s the heartbeat of <cluster> does not run on <regions>; the node stays out of the domain` | SAN unit (`live`, after o2cb) | o2cb.init said it started, but these regions have no heartbeat thread. Look at the region LUNs of that node; the retry timer tries again. |
+| `the short host name of this node is not one Proxmox VE takes` | SAN unit | `hostname -s` is no valid node name. Fix the host name. |
+| `cluster.conf names no region of <cluster> that a LUN of domain.conf carries` | SAN unit | During a region change the node holds the old cluster.conf and the new domain.conf. Run Repair regions; it rewrites a node that was down. |
+| `this node is not in cluster.conf of <cluster>` | SAN unit | The node is no member. Add it through the panel ([Add or remove a node](#add-or-remove-a-node)). |
+| `region LUNs still missing after <seconds>s: <wwids>` | SAN unit | A region LUN did not show up within 120 s, a rescan of the sessions to the domain's targets included (`rescanned <n> iSCSI session(s) ...` before it). The gate sets HA maintenance; the retry timer mounts once the LUN is back. [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
+| `the OCFS2 superblocks of this node could not be read (exit <rc>)` | SAN unit | `mounted.ocfs2` failed. Check ocfs2-tools and the paths. |
+| `region LUN <wwid> went away` | SAN unit | The map vanished while the unit read it. Look at the paths. |
+| `region LUN <wwid> is no global heartbeat region of <cluster>` | SAN unit | Another filesystem sits on a region LUN. Never format it by hand; open a support bundle. |
+| `region LUN <wwid> carries <uuid>, expected <uuid>` | SAN unit | The LUN carries another region than PegaProx formatted: a LUN swap on the array. Fix the mapping. |
+| `region LUNs <wwid> and <wwid> carry the same region <uuid>` | SAN unit | A copy of a LUN is presented to the node. Remove the copy. |
+| `region <uuid> also sits on <device>, which is no path of <wwid>: a copy of the LUN is presented to this node` | SAN unit | As above: o2cb finds regions by UUID and could pick the copy. Remove it. |
+| `cluster.conf names region <uuid>, which no LUN of domain.conf carries` | SAN unit | cluster.conf and domain.conf do not agree. Run Repair regions. |
+| `o2cb node number <number> is heartbeating on <wwid> already: another host runs with this node's number` | SAN unit | Two hosts with one o2cb number. Stop the other host before anything else. |
+| `this node left its OCFS2 domain for maintenance in PegaProx; leaving maintenance in PegaProx mounts it again` | datastore unit | Expected during maintenance ([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)). |
+| `<file> is the description of another datastore` | datastore unit | The `<storeid>.conf` belongs to another datastore. Open a support bundle: PegaProx writes this file only in its datastore jobs. |
+| `<file> names a mountpoint other than <mountpoint>` | datastore unit | As above. |
+| `<file> is incomplete` | datastore unit | As above. |
+| `the datastore belongs to cluster <cluster>, the domain of this node is <domain>` | datastore unit | The node runs another domain. Open a support bundle. |
+| `<file> holds no configuration hashes to check against` | datastore unit | domain.conf is incomplete. Repair regions writes it again where cluster.conf is the domain's. |
+| `/etc/fstab mounts something else at <mountpoint>` | datastore unit | Someone edited the fstab line. Remove the foreign line; the datastore line is written by PegaProx. |
+| `/etc/fstab has no single entry for <mountpoint>` | datastore unit | The fstab line is missing or doubled. Update node scripts writes it again. |
+| `<mountpoint> is mounted, but the multipath map of <wwid> is not there; it stays mounted` | datastore unit | The map vanished under a mount. [All paths of one node lost](#all-paths-of-one-node-lost). |
+| `<mountpoint> holds an OCFS2 filesystem that is not on <wwid>; it stays mounted` | datastore unit | Someone mounted another OCFS2 there by hand. Unmount it once nothing uses it. |
+| `the multipath map of <wwid> did not show up within <seconds>s` | datastore unit | The LUN did not come within 120 s. The retry timer tries again. |
+| `the size of <device> cannot be read` | datastore unit | Look at the map. |
+| `<wwid> has <bytes> bytes on this node, the filesystem needs <bytes>` | datastore unit | The node sees the LUN smaller than the filesystem. Rescan ([Grow a datastore](#grow-a-datastore)). |
+| `the superblock of <wwid> could not be read (exit <rc>)` | datastore unit | Look at the paths and ocfs2-tools. |
+| `<wwid> holds no OCFS2 with global heartbeat` | datastore unit | Another filesystem on the LUN. Never format it by hand; open a support bundle. |
+| `<wwid> is formatted for the <stack> stack` | datastore unit | As above. |
+| `<wwid> carries the filesystem <uuid>, expected <uuid>` | datastore unit | A LUN swap on the array. Fix the mapping. |
+| `<wwid> belongs to cluster <cluster>, expected <cluster>` | datastore unit | As above. |
+| `o2cb cluster <cluster> is not online` | datastore unit | o2cb did not start. Read the SAN unit and o2cb in the journal ([A node does not mount](#a-node-does-not-mount)). |
+| `/etc/ocfs2/cluster.conf cannot be read` | datastore unit | The file is missing. Restore it from a healthy domain node. |
+| `/etc/ocfs2/cluster.conf is not the one PegaProx wrote for <cluster>` | datastore unit | Someone edited it. Restore it from a healthy domain node; the node mounts with nothing else. |
+| `the configuration of <cluster> in configfs cannot be read` | datastore unit | Look at o2cb. |
+| `o2cb runs <cluster> with another configuration than PegaProx set up` | datastore unit | o2cb started with another file. Reboot the node once nothing of the domain is mounted there. |
+| `region <uuid> runs on <device> here, another device than <device>, the map of <wwid>` | datastore unit | The region runs on a path or a copy. Reboot the node once its maps are right. |
+| `mount <mountpoint> failed (exit <rc>): <output>` | datastore unit | Read the output and the kernel log. "Internal logic failure ... error 22" means the node runs another region set than the others ([A node does not mount](#a-node-does-not-mount)). |
+| `<mountpoint> is no OCFS2 mount after mounting` | datastore unit | Read the kernel log. |
+| `<mountpoint> is mounted, but not from <wwid>` | datastore unit | As above. |
+| `<file> is missing` | either unit | A file PegaProx renders is not there. Repair regions writes domain.conf again; for a datastore's `.conf` open a support bundle. |
+| `<file> has the key <key>, which this version does not know` | either unit | Node scripts and PegaProx differ. Update node scripts. |
+| `<file> is not in a format this version reads` | either unit | As above. |
+<!-- /unit-messages -->
+
+## Runbooks
+
+Each runbook says what you see, what happens by itself, what to do, what not to do and
+how to check. Numbers come from the lab ([Tested versions](#tested-versions)).
+
+### One path lost
+
+**Shows as:** `paths_degraded` (warning), or `heartbeat_lun_degraded` for a region LUN
+(critical when that node may not lose a region); `kmsg_dm_io_error`.
+
+**Happens by itself:** I/O waits for the iSCSI `replacement_timeout`, then multipath fails
+the path and goes on over the other one. In the lab one write waited 15.3 s (the timeout
+was 15 s), then I/O went on with no error and no heartbeat or o2net line; the guest kept
+running. The path came back by itself 5 to 12 s after it was reachable again. A clean
+logout of one path caused no pause at all.
+
+**Do:** fix the path. **Do not:** restart multipathd or log out the other path.
+**Check:** the warning clears in the next look; `multipath -ll` shows both paths active.
+
+### All paths of one node lost
+
+**Shows as:** `paths_failed`, `lun_missing`, `heartbeat_lun_paths_failed`,
+`heartbeat_lun_missing`, `heartbeat_quorum_lost`, `heartbeat_fence_risk` (critical), then
+the node unreadable.
+
+**Happens by itself:** I/O queues for `no_path_retry` x `polling_interval`, then fails.
+The node loses its regions and fences itself: in the lab after 40 to 50 s with a dead time
+of 60 s, with every region on the data LUNs. The other nodes evicted it at the dead time
+(63 s), recovered in 1 s, and their writers saw one pause of 1.1 s; only new files in a
+directory the lost node had used waited until the eviction (64 s). HA restarts the HA
+guests of the fenced node elsewhere. The node reboots, which needs the panic sysctl
+PegaProx ships (a node with `panic_sysctl` halts instead and stays down until it is reset
+by hand); at boot the SAN unit waits 120 s for its LUNs and fails, the gate puts the
+node into HA maintenance, and the retry timer mounts once the paths are back and lifts
+that maintenance.
+
+**Do:** fix the SAN side of that node. **Do not:** start its guests elsewhere by hand while
+it is not confirmed down, or set `no_path_retry queue`: a node that queues forever never
+fences, and its guests freeze (`apd_queue_forever`). **Check:** the node rejoins, every
+datastore mounted, HA maintenance lifted.
+
+### A region LUN or an array is gone
+
+**Shows as:** `heartbeat_region_failed` (it names the region by the start of its UUID and
+its LUN), `kmsg_hb_io_error`, `kmsg_hb_write_hung`, `kmsg_hb_write_timeout`,
+`kmsg_hb_all_hung`, `heartbeat_write_hung`, `kmsg_lun_lost_permanently`,
+`heartbeat_lun_paths_failed` while the map is still there, `heartbeat_lun_missing` on a node
+that booted without it (critical); `datastore_hanging` or `datastore_read_only` for
+datastores on it. After the region was removed: `heartbeat_failed_bit_stale` (critical).
+
+**Happens by itself:** while the lost LUNs carry fewer than half of the regions, no node
+fences. The kernel logs heartbeat I/O errors every 2 s and marks the region failed after
+the dead time, after about one and a half dead times when every node lost it (92 to 95 s
+with a dead time of 60 s in the lab). In the lab, with one region LUN of four gone, writers
+on the other datastores saw no error (at most 8 ms), and the region recovered by itself 8 to
+40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
+while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
+retry timer rescan while a LUN of the domain is missing. Datastores on a lost LUN hang, then
+turn read-only; their guests get I/O errors, or pause with pause on error.
+
+While a region is failed, the kernel cannot read the heartbeat of the other nodes on it, so
+it keeps every node that was alive there as alive: in the lab a node that shut down still
+counted as heartbeating for more than 3 minutes, until the region was back and its slot ran
+out. From the kernel code, not measured: a node that crashes in that time is not evicted,
+and its locks are not recovered, until the region is back or removed (removing a region
+drops what it saw of every node); the survivors' I/O that needs one of its locks waits that
+long. So remove a region whose LUN does not come back soon with Repair regions.
+
+**Do:** bring the LUN or the array back. Move the guests of the affected datastores with
+**Recover guests** if a node is cut off from some LUNs only. A LUN that is gone for good
+leaves as a region with Repair regions while at least 3 regions remain without it (4 or
+more before); at 3 with anything mounted it cannot (`region_dead_pinned`): the LUN must come
+back, or Repair regions runs with **Take the domain down for it**, after every guest on
+the domain's datastores is shut down
+([The domain down for a job](#the-domain-down-for-a-job)). Repair regions takes a free LUN
+in the same job where one can carry a region; it adds it after the failed region left, so
+the new region takes the number of the failed one
+([Changing the regions](#changing-the-regions)). At 3 regions with a mount o2cb lets the
+failed one go only after the addition, and its mark stays.
+
+Without a free LUN the nodes that removed the failed region still count it
+(`heartbeat_failed_bit_stale`, and the plan's `failed_bit_stays`): one more region failure
+fences them. Clear it as soon as you can: **Add heartbeat LUN** with a new small LUN, or with
+the removed LUN once it is mapped again. Repair regions forgets that LUN, but it still
+carries its region, and the heartbeat LUN add takes it back as it is, without mkfs and
+without a wipe; an OCFS2 of another cluster, or a datastore, is still refused
+(`lun_has_ocfs2`). A node that booted while the LUN was unmapped needs a rescan first
+(`iscsiadm -m session --rescan`), or the add refuses with `lun_missing_on_node`. Where a
+datastore LUN carries no region, **Rebalance regions** with a region target one higher
+adds it. The plan says which node's mark the new region clears (`failed_bit_cleared`); a
+node that keeps one, because a lower number was free, needs one more. A reboot of the node
+clears it as well; node maintenance counts a node with that mark as degraded.
+
+**Do not:** reboot a node while a region LUN is missing: it cannot rejoin until the LUN is
+back or the region is removed. **Check:** `failed_regions` empty on every node (`cat
+/sys/kernel/debug/o2hb/failed_regions`), then
+[Read-only after an error](#read-only-after-an-error) for datastores that went read-only.
+
+### The whole SAN is gone
+
+**Shows as:** everything critical, then the nodes unreadable.
+
+**Happens by itself:** when every region is gone, every node fences and reboots. Guests on
+other storages start again with the nodes; the gate keeps HA in maintenance on each node
+whose datastores are missing. When the SAN is back, the retry timer (about every 4 minutes
+while the SAN unit waits for its LUNs, every 10 minutes once a node is up for half an hour)
+rescans the sessions, mounts and lifts the maintenance. This has not run in the lab.
+
+**Do:** bring the SAN back, then watch the nodes mount. **Do not:** start OCFS2 guests by
+hand, or mount by hand. **Check:** every datastore mounted on every node, no HA maintenance
+left that the gate set.
+
+### A node crashed
+
+**Shows as:** `heartbeat_node_missing`, `recovery_running`, `dlm_recovery_running`,
+`lock_wait_long`.
+
+**Happens by itself:** the other nodes evict the dead node after the dead time; in the lab
+at 63 to 66 s with a dead time of 60 s, then lock recovery and journal replay within 1 to
+7 s. Until then writers on the other nodes that need something of the dead node wait: in
+the lab 64 to 70 s for appends, new files and writes into thin or reserved space, while
+overwrites of written blocks saw one pause of 6.5 s at the eviction. In an earlier run
+with a dead time of 120 s, a database guest stood still for about 70 s until the eviction
+and then went on with no failed transaction. HA restarts the HA guests of the dead node;
+in the lab the guest was back after 3:28, on the same node, because the node rebooted
+itself before HA had to fence it. While a heartbeat region is failed, the dead node is not
+evicted until that region is back or removed
+([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)).
+
+**Do:** nothing while it recovers. If the node stays dead, remove it as dead
+([Add or remove a node](#add-or-remove-a-node)). **Do not:** start its guests elsewhere
+by hand. **Check:** recovery items gone, lock waits gone. To keep the stall short: the
+dead time ([The dead time](#the-dead-time)) and `full` for latency-critical guests
+([Space allocation](#space-allocation)). Guest disk timeouts do not shorten it; they are a
+margin for guests that wait through it ([Guest disk timeouts](#guest-disk-timeouts)).
+
+### Network split
+
+**Shows as:** `o2net_not_connected`, `kmsg_o2net_idle`, `kmsg_o2net_no_conn`,
+`heartbeat_node_missing`, `mtu_path_blocked`, `firewall_rule_missing`.
+
+**Happens by itself:** the kernel decides (`fs/ocfs2/cluster/quorum.c`): after the o2net
+idle timeout of 60 s the side with fewer nodes fences; at an even split the half with the
+lowest o2cb number stays. With the firewall switched on without the o2net rule every node
+fences. This has not run in the lab.
+
+**Do:** fix the link 0 network. **Do not:** switch the firewall on while
+`firewall_rule_missing` shows. **Check:** `o2net_not_connected` gone, every node
+heartbeating.
+
+### A node does not mount
+
+**Shows as:** `datastore_not_mounted`, `o2cb_not_running`, `cluster_conf_missing`,
+`cluster_conf_differs`, `configfs_nodes_differ`, `heartbeat_mode`, `o2cb_other_cluster`,
+`datastore_wrong_device`, `heartbeat_region_set_differs`, `heartbeat_conf_stale`,
+`region_conf_stale`, `heartbeat_region_wrong_lun`, `heartbeat_region_on_path`,
+`heartbeat_slot_collision` (critical).
+
+**Happens by itself:** the gate keeps HA away from the node, and the retry timer tries
+again every few minutes.
+
+**Do:**
+
+1. Read the units: `systemctl status pegaprox-ocfs2-san o2cb 'pegaprox-ocfs2@*'` and the
+   journal command in [Messages of the node units](#messages-of-the-node-units), which
+   explains each message.
+2. **Mount missing** in the panel once the cause is gone.
+3. A cluster.conf edited by hand is restored from a healthy domain node: it is the same
+   byte for byte on every node, so compare `sha256sum /etc/ocfs2/cluster.conf` first.
+   A node that runs other regions than the database, or holds an old cluster.conf after a
+   change it missed, is put right by Repair regions.
+4. A node whose running o2cb configuration differs (`configfs_nodes_differ`) is put right
+   by a reboot once nothing of the domain is mounted there.
+5. `heartbeat_slot_collision`: another host writes with this node's o2cb number. Find and
+   stop it before anything else.
+
+**Do not:** mount by hand, or edit cluster.conf. **Check:** the datastore mounted, the gate
+lifted its HA maintenance.
+
+### A datastore runs full
+
+**Shows as:** `fill_level` (warning from 80 %, critical at 95 %), `fill_locked` (critical,
+at the fill limit), `kmsg_thin_space_exhausted` when the array runs out.
+
+**Happens by itself:** at the fill limit PegaProx refuses its own operations that add a
+disk there. When the filesystem is really full, QEMU pauses the guests that write, on every
+node at once (their default for an out-of-space error is to stop). The Proxmox VE GUI and
+CLI do not know the fill lock. A full datastore has not been tested in the lab.
+
+**Do:** free space: delete snapshots, move disks to another datastore (**Move all disks
+off**, `POST .../datastores/<storeid>/evacuate`, moves every disk of a datastore to the
+others of the domain, each held to the fill level of its target), or grow the LUN
+([Grow a datastore](#grow-a-datastore)). Then `qm resume <vmid>` for the paused guests.
+**Do not:** delete images under `/mnt/pve/<storeid>` before you know whose they are
+(`volumes_without_guest` lists those no guest names). **Check:** below the limit, guests
+running.
+
+### Read-only after an error
+
+**Shows as:** `datastore_read_only`, `kmsg_ocfs2_error`.
+
+**Happens by itself:** nothing more: the mount stays read-only on that node, the other nodes
+go on.
+
+**Do:** move the guests with disks there off that node (offline if live migration fails),
+fix the cause (paths, array), then restart the datastore unit on that node:
+
+```sh
+systemctl restart 'pegaprox-ocfs2@<storeid>.service'
+```
+
+Read the kernel log. If it names a filesystem error, run a check
+([Check the filesystem](#check-the-filesystem)). **Do not:** remount by hand.
+**Check:** the datastore mounted read-write, no new kernel lines.
+
+### Check the filesystem
+
+**Shows as:** `fsck_errors_left` (critical), `datastore_offline`, `fsck_running`.
+
+**Check filesystem** (`POST .../datastores/<storeid>/fsck`, `cluster.admin` and
+`storage.config`, the password; for a repair the storeid typed) takes the datastore
+offline on every node with a hold in its `.conf`, so no unit mounts it meanwhile, runs
+`fsck.ocfs2 -f -n` (check) or `fsck.ocfs2 -f -y` (repair) once, on one node, through
+`pegaprox-ocfs2-fsck@<storeid>.service`, and mounts it again when the result is clean.
+Every guest with disks there must be stopped first; its storage is disabled meanwhile. The
+job waits up to 10 minutes; a longer check goes on after it, and the status loop mounts
+the datastore when it ends clean. The log is `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`
+on that node. A run cut short by a shutdown never counts as clean. A datastore whose LUN
+carries a region is refused until its region moves (`offline_needs_region_move`): set its
+heartbeat preference to **Never** and run Rebalance regions first.
+
+**Do not:** run `fsck.ocfs2 -F`, or stop the fsck unit (it refuses a manual stop).
+**Check:** `datastore_offline` gone, the datastore mounted everywhere. The fsck job has not
+run in the lab yet.
+
+### Grow a datastore
+
+**Shows as:** `lun_grown` (info), `lun_size_differs`, `min_size_drift`,
+`lun_smaller_than_filesystem` (critical: a node sees the LUN smaller than its filesystem
+and will not mount it again).
+
+1. Grow the LUN on the array.
+2. **Rescan LUN** (`POST .../datastores/<storeid>/rescan`): every path reads its size
+   again, then each map is resized, one node after the other.
+3. **Grow** (`POST .../datastores/<storeid>/grow`, the password): every node, path, mount
+   and the heartbeat are measured again right before; then `tunefs.ocfs2 -S` on one node,
+   online, and df and the superblock checked on every node. A filesystem never shrinks:
+   this is the point of no return.
+
+Both need `ocfs2_online_grow` on top of `ocfs2_enabled`. A region LUN on a node that may
+not lose a region is not grown. **Do not:** run `tunefs.ocfs2` by hand. Rescan and grow
+have not run in the lab yet.
+
+### Add or remove a node
+
+**Shows as:** `node_left_cluster`, `domain_below_three`, `dead_node_back`,
+`slots_too_few`, `kmsg_no_free_slots`.
+
+- **Add** (`POST .../domain/nodes`, the Admin role, the password): a node of the cluster
+  outside the domain. Its iSCSI and multipath for the domain's LUNs, its node files, then
+  every member learns the new node set, one at a time, then o2cb starts on the new node
+  and every datastore mounts there; its storages come last. Refused beyond 8 nodes, when
+  a datastore has no free slot, and when every o2cb number still free once belonged to a
+  removed node (`o2cb_numbers_retired`): those are not handed out again
+  ([The domain](#the-domain)).
+- **Remove** (`DELETE .../domain/nodes/<node>`, the Admin role, the password): a node that
+  is up. Its storages leave it, its datastores are unmounted (a busy one stops the job),
+  o2cb stops there, and only then the members drop it. A domain keeps at least 3 nodes
+  this way. Remove a node from the domain before it leaves the Proxmox VE cluster:
+  PegaProx refuses to remove a domain member from the cluster (`OCFS2_DOMAIN_MEMBER`);
+  `pvecm delnode` on a node does not know that.
+- **Remove as dead** (`POST .../domain/nodes/<node>/dead`, the node name typed): a node
+  that is gone for good, out of the Corosync membership, silent on every region and with
+  its journals recovered. Only the members change. This can leave fewer than 3 nodes
+  (`domain_below_three`): add one.
+
+A cut-off job leaves the change pending; the same change run again finishes it, and Remove
+takes an unfinished add back. None of the node jobs has run in the lab yet.
+
+### Maintenance, reboots and rolling updates
+
+**Shows as:** `maint_node_out` (info), `maint_marker_stale`, `kernel_known_bad`,
+`kernel_untested`, `boot_kernel_not_ready`, `mixed_kernel_series`,
+`newest_kernel_module_missing`.
+
+**Maintenance.** Entering maintenance on a domain node goes through a gate first: no
+second node of the same domain out or on its way in at the same time, 2 other members
+healthy (a domain below three nodes only with the node name typed), every other member
+readable, no OCFS2 job on the domain, no fsck on this node. From the gate until the node
+is in maintenance the domain is held for it, for a maintenance started by hand, by a
+rolling update or by a kernel check alike, so two requests for two nodes of one domain
+cannot both pass (`ocfs2_second_node`). After the evacuation the node **leaves** its
+domain: a marker in `/run/pegaprox/ocfs2-maint`, then every datastore unmounted through
+its unit. o2cb keeps running, so the heartbeat does not change. A leave that was refused,
+failed or found a mount still busy leaves the node in maintenance with its datastores
+mounted and puts an error on the maintenance task; the node row of the Datacenter view
+shows its maintenance chip as a warning with that error. While the marker is there
+the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` of the
+maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
+cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
+HA maintenance lifted.
+
+**Reboots** through PegaProx pass the same gate plus a look at what the node boots next,
+its region LUNs (each with 2 active paths) and any unfinished change; a held reboot
+answers 409 `OCFS2_REBOOT_HELD` with the reason. **The kernel list:** the next kernel must
+be one OCFS2 ran on. PegaProx ships no tested kernel in this version, so a kernel is
+checked on the cluster ([Kernel checks](#kernel-checks)), or an administrator marks it as
+tested (**Tested kernels** in the panel, `POST /api/ocfs2/kernels`: an exact release such
+as `7.0.14-26-pve`, or a series such as `7.0`). An exact release lets in that release
+only; a series lets in each of its releases. A kernel checked on this cluster counts as
+tested here, and one that failed its check as bad; a check rates its exact release only.
+A release of a series on the list, as a series or through a release PegaProx ships, that is
+not listed itself passes as a canary: the first domain node on a new
+kernel goes, every further node waits until each node already running it is healthy and
+passes an O_DIRECT probe. A kernel without its OCFS2 modules or its initrd is held
+(`ocfs2_kernel_not_ready`). Pin another kernel with `proxmox-boot-tool kernel pin` when
+the next one is not wanted. The kernel check's own reboot does not go through this gate:
+its plan checks the node instead.
+
+**Rolling updates** take the domain nodes one at a time through the same gates and pause
+with reason `ocfs2` when a gate holds. `ocfs2_busy` (a busy mount) and
+`ocfs2_domain_small` (with the node name typed) can be accepted on resume; the others
+have to be solved. **Also update the held OCFS2 packages** is off by default.
+
+**Do not:** reboot a domain node outside PegaProx while another one is out. **Check:**
+every node back in, `mixed_kernel_series` gone. Maintenance, the gates and rolling updates
+with a domain have not run in the lab yet; a planned reboot with the shipped units has:
+the HA guest was stopped and frozen, the node left the domain cleanly with no recovery on
+the others, and the guest was back after 2:23.
+
+### A node does not come back from its kernel check
+
+**Shows as:** `kq_not_back` (critical) while the node cannot be read, the job failed with
+"did not come back within 20 minutes". Once the node answers again, `kq_interrupted` takes
+over.
+
+**Happens by itself:** nothing. The node left the domain cleanly before the reboot, so the
+other nodes run on without waiting for it. PegaProx touches nothing else and writes no
+entry: the kernel stays untested.
+
+**Do:** on the console of the node (the remote console of its BMC, or a screen and
+keyboard), pick the previous kernel in the boot menu, under "Advanced options" with GRUB.
+Once that kernel reached userspace, `proxmox-boot-cleanup.service` drops the one-time pin;
+if `/etc/kernel/next-boot-pin` is still there, remove it with
+`proxmox-boot-tool kernel unpin --next-boot`. Leave the permanent pin the check set on the
+old kernel (`/etc/kernel/proxmox-boot-pin`): without it the node boots the kernel that did
+not start. Rejoin the node from the OCFS2 panel if it is out of the domain, and take it out
+of maintenance. Remove the kernel that did not start with apt, or wait for a newer one, and
+only then lift the pin with `proxmox-boot-tool kernel unpin`.
+
+**This has not run in the lab:** it needs a kernel that never reaches userspace.
+
+**Check:** the node back in the domain and out of maintenance, every datastore mounted,
+`kq_not_back` gone. `kq_interrupted` stays as long as the pin the check set is there.
+
+### Guest disks with the wrong aio
+
+**Shows as:** `disk_io_uring`, `kmsg_direct_io_failed` (critical while the last
+"Direct IO failed" line is younger than 24 hours or a disk still runs io_uring, then a
+warning until the node reboots).
+
+**Do:** let the aio auto-fix switch the stopped guests, or use the one-click fix; then
+stop and start each running guest that is listed (a reboot inside it applies nothing,
+neither does a live migration). **Check:** `disk_io_uring` gone; `kmsg_direct_io_failed`
+turns into a warning after 24 hours without new lines.
+
+### A storage setting was changed in Proxmox VE
+
+**Shows as:** `storage_not_mountpoint` (critical), `storage_not_shared`,
+`storage_mountpoint_wrong_path`, `storage_content_unsupported`,
+`storage_nodes_outside_domain`, `storage_preallocation_changed`.
+
+Without `is_mountpoint` Proxmox VE writes into the empty directory under an unmounted
+datastore. **Do:** set back in Proxmox VE: `is_mountpoint yes`, `shared 1`,
+`content images`, the nodes of the domain, and the preallocation the datastore options
+say. **Check:** the items clear in the next look.
+
+### A change of the domain did not finish
+
+**Shows as:** `domain_change_pending`: info while the job named in it still runs,
+critical once that job ended without finishing.
+
+A node or region change notes itself in the database before it touches the first node and
+clears the note at its end. While the note is there, every other change of the domain is
+refused, because the nodes may stand between two states. **Do:** run the same change again
+(the panel offers **Finish**); for an add, **Take back** removes the node again. Repair
+regions takes over a region change whose job ended. **Check:** the item is gone.
+
+### PegaProx lost its database
+
+**Shows as:** the domain as discovered (`domain_unmanaged`).
+
+The nodes keep running and booting without PegaProx. **Do:** restore the config backup:
+the OCFS2 tables travel with it. Rows can be older than the nodes; the restore says so,
+and **Take the regions the nodes run into the database** (Repair regions, `adopt`) takes
+the node set, the numbers and the regions every reachable member agrees on; nothing
+changes on the nodes. A datastore without a row can be imported ([Import](#import)).
+Without a backup, the domain stays watched as discovered: this
+version does not take over a whole domain it did not create.
+
+### Remove everything
+
+1. Move every disk off the datastores.
+2. Remove each datastore ([Remove](#remove)).
+3. **Remove domain** (`DELETE .../domain`, the Admin role, the password): refused while it
+   has a datastore or anything OCFS2 is mounted. It stops the timers and the watch, stops
+   o2cb, removes what PegaProx wrote (originals come back), releases the apt hold, deletes
+   the firewall rule and the IPSet, and sets o2cb and `ocfs2.service` back to what they
+   were. Packages stay installed. The LUNs keep their filesystems and are named.
+4. Clear the LUNs on the array.
+5. Turn `ocfs2_enabled` off.
+
+### Collect data for support
+
+**Support bundle** (`POST .../support-bundles` with `{"domain": "<name>"}`,
+`cluster.admin`) collects from every domain node that Proxmox VE has online: the o2cb,
+heartbeat, lock, multipath, iSCSI and unit state, the configuration files, the kernel and
+unit logs of this boot and the kernel log of the boot before (a fence shows there), next to
+what PegaProx keeps of the domain, its last status look, its jobs and the OCFS2 lines of
+the PegaProx log that name this cluster. A node that does not answer is listed and the
+bundle is made all the same. It works with the switch off and for a discovered domain.
+
+Secrets are taken out twice, on the node and again in PegaProx; the bundle never reads the
+Proxmox VE private keys, the Corosync key, SSH keys or the iSCSI node records with their
+CHAP secrets. Look through it before you send it anyway. A bundle is kept one hour on the
+instance that made it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
+Fetch it with `GET .../support-bundles/<id>/download`. The bundle has not run in the lab
+yet.
+
+## Limits
+
+- 3 to 8 nodes per domain and one domain per Proxmox VE cluster in this version; a domain
+  may be planned for up to 32 nodes, which only sizes the slots.
+- 1 to 32 regions per domain; a region target of 3, 4 or 5; up to 5 heartbeat LUNs besides
+  the first datastore when the domain is created.
+- 255 slots per datastore at most, fixed at format time and raised offline.
+- A datastore is one whole LUN, up to 4 PiB (2^32 clusters of 1 MiB). It grows, it never
+  shrinks.
+- Images only: no containers, no ISO images, no backups on a datastore.
+- No LVM or partition below; NVMe namespaces only through dm-multipath; o2net on IPv4.
+- The dead time is 20 s to 120 s; the standard one is 60 s at least.
+- A fill limit of 80 to 95 %, default 90. The Proxmox VE GUI and CLI pass by the fill lock,
+  the aio rules and the discard setting.
+- An overcommit warning of 100 to 1000 %, off by default; the provisioned space is read at
+  most every 15 minutes.
+- Live migration and HA within a domain only.
+- With 3 regions or fewer and anything mounted, o2cb keeps every region (the kernel pins
+  them).
+- A node keeps counting a failed region after it was removed, until a new region takes its
+  number or the node reboots ([Changing the regions](#changing-the-regions)).
+- The node units rescan iSCSI sessions for a LUN that is missing, not Fibre Channel hosts.
+- A kernel check needs a domain of 3 nodes or more, takes one node at a time and rates one
+  exact kernel release for one cluster. It never tests a crash, the loss of every path or
+  a fence.
+
+## Compared with VMFS
+
+VMFS is the cluster filesystem of ESXi. The VMFS column holds established behaviour of
+ESXi; the OCFS2 column is what this version does. No benchmark against VMFS has been run:
+the speed figures in this guide come from a nested lab and are ratios only.
+
+| Topic | VMFS on ESXi | OCFS2 datastore with PegaProx |
+|---|---|---|
+| What it is | the cluster filesystem of ESXi on shared LUNs | the Linux kernel's cluster filesystem on whole shared LUNs, a Proxmox VE directory storage on top |
+| One volume | can span several LUNs (extents) | one whole LUN, no extents |
+| Locks | on disk, with SCSI COMPARE AND WRITE (ATS) where the array has it | the o2dlm lock manager over TCP 7777 on Corosync link 0; the disks carry the heartbeat |
+| Heartbeat | on each volume | global regions on 1 to 32 LUNs of the domain, datastore LUNs among them |
+| A host loses every path | the host stays up; All Paths Down and Permanent Device Loss handling, HA can restart its VMs elsewhere | the node fences itself (40 to 50 s in the lab) and HA restarts its guests elsewhere |
+| A host loses some LUNs | as above, per volume | no fence while the lost LUNs carry fewer than half of the regions; guests there hang or pause, and can be recovered on a healthy node |
+| A host loses only the network | storage locks unaffected | the smaller side fences after the o2net idle timeout |
+| A host crashes | its locks free once its heartbeat expires | writes that need a lock of the dead node wait until it is evicted (the dead time); overwrites see one short pause |
+| Disk files | the disk files of ESXi | qcow2 |
+| Thin, lazy zeroed, eager zeroed | thin, thick lazy zeroed, thick eager zeroed | `off`, `falloc`, `full` (and `metadata`) |
+| Provisioned space | shown per datastore next to its capacity | shown per datastore next to its size, read at most every 15 minutes, with a warning from a chosen share |
+| Space back to the array | automatic space reclamation | guest TRIM per datastore and a daily `fstrim` from one node |
+| Fast full copy | copy offload to the array where it has it | reflink inside the datastore |
+| Snapshots | delta disks | inside the qcow2 or as a volume chain, pauses measured |
+| Grow, shrink | grow online, no shrink | grow online behind `ocfs2_online_grow`, no shrink |
+| Hosts | as the ESXi limits say | 3 to 8 per domain, one domain per cluster |
+| Guests per volume | no fixed number of its own | no fixed number; all of them share the stall after a node crash, so several smaller datastores keep it smaller |
+| Out of space | a VM on a thin disk is paused with a question | PegaProx locks its own disk operations at the fill limit; at 100 % QEMU pauses the writing guests (not tested in the lab) |
+| Starting a VM twice | prevented by file locks | not prevented on disk: Proxmox VE config ownership and HA fencing only |
+| Disk timeout in the guest | raised by the guest tools | read and set through the QEMU guest agent |
+| Filesystem check | an offline check of the metadata | Check filesystem: offline on every node, `fsck.ocfs2` on one |
+| Boot without the manager | yes | yes, units on the nodes |
+| Supplier | the ESXi vendor | Debian packages; Proxmox VE does not ship it; PegaProx sets it up and watches it |
+
+## Known Proxmox VE issues
+
+### io-uring on OCFS2 over multipath
+
+Proxmox bug [5430](https://bugzilla.proxmox.com/show_bug.cgi?id=5430): io_uring on OCFS2.
+The read half was fixed in the kernel; the write half is open. In the lab, writes that grow
+a qcow2 with `aio=io_uring` failed with EIO on OCFS2 in cluster mode over dm-multipath, on
+all three kernels and both QEMU builds above. The kernel logs
+`ocfs2_dio_end_io ... Direct IO failed, bytes = -5`, and the guest sees write errors.
+`aio=native` and `aio=threads` work. ext4 and xfs on the same multipath device work with
+io_uring, and so does OCFS2 without multipath. Proxmox VE picks io_uring for directory
+storages unless a drive names its aio, so disks made in the Proxmox VE GUI get it
+([The aio mode of guest disks](#the-aio-mode-of-guest-disks)).
+
+### Snapshot pauses
+
+Proxmox VE stops a running VM for the whole snapshot create, whatever the mode, and a
+probe inside the guest cannot see that stop. Measured by ping from outside: inside the
+qcow2 the create stopped the VM 2.0 s with 200 GiB allocated, and the delete stopped the
+I/O of every disk 1.75 s; as a volume chain the create stopped it about 0.3 s and the
+delete not at all. Proxmox VE's own documentation warns that internal snapshots of large
+disks can take minutes.
+
+### No image locking
+
+QEMU on Proxmox VE does not lock a running VM's disk image, on any storage: in the lab a
+second writer opened the qcow2 of a running VM from the same node and from another node.
+Double starts are prevented only by Proxmox VE's config ownership and HA fencing, on OCFS2
+exactly as on other storages. `shared 1` is no lock.
+
+### Mixed Proxmox VE versions and HA
+
+With one node on an older Proxmox VE, HA moved a guest with a node preference back to that
+node in a loop: the migration was refused, the guest started where it was, and HA tried
+again. The status warns about mixed versions (`mixed_pve_versions`). Finish an update on
+every node.
+
+### Extra iSCSI interfaces break Proxmox VE iSCSI storages
+
+With iSCSI interface records on a node, Proxmox VE's iSCSI storage logged in over each of
+them after a reboot. A LUN used by LVM without multipath then had two paths, LVM ignored
+one as a duplicate, and the shared volume group vanished on that node. PegaProx never
+creates interface records and refuses nodes that have them.
+
+### What bypasses PegaProx
+
+The Proxmox VE GUI and CLI create disks with io_uring, ignore the fill lock, the discard
+setting and the error policy, and can create containers on a datastore. A datastore mounted
+by hand before its fstab line and units exist is unmounted at the very start of a
+shutdown, before the guests stop.
+
+## Downgrading or removing PegaProx
+
+The nodes keep mounting their datastores at boot without PegaProx. This version refuses
+a plain storage delete of a managed datastore (`OCFS2_DATASTORE`), because removing the
+storage entry alone leaves it mounted. An older PegaProx without OCFS2 neither watches the
+domain nor refuses that delete: do not delete the storage there. The OCFS2 tables travel
+in the config backup.
+
+## API
+
+Every change is a plan first: `GET /api/clusters/{cluster_id}/ocfs2/plan?op=<op>&...`
+answers what it would do and a digest. The write route takes that digest, the password
+where it asks, and what the plan wants typed, and answers 202 with the job. The jobs are
+under `GET .../ocfs2/jobs` and `GET .../ocfs2/jobs/<id>`. The ops:
+
+<!-- ops -->
+`domain-create`, `domain-delete`, `datastore-create`, `datastore-import`,
+`datastore-delete`, `datastore-mount`, `scripts-update`, `heartbeat-add`,
+`heartbeat-release`, `regions-apply`, `node-add`, `node-remove`, `node-dead`,
+`datastore-rescan`, `datastore-grow`, `datastore-evacuate`, `maint-leave`, `maint-rejoin`,
+`maint-packages`, `guests-recover`, `datastore-fsck`, `datastore-slots`, `dead-time`,
+`kernel-qualify`, `kernel-guard` (started by PegaProx itself)
+<!-- /ops -->
+
+The query and body of each route, and every answer it gives, are in the API reference
+([openapi.md](openapi.md)).

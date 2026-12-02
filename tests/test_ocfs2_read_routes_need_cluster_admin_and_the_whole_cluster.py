@@ -103,10 +103,38 @@ def test_the_admin_and_a_cluster_admin_read_the_whole_status(world, kind):
     r = world.as_[kind].get(STATUS)
     assert r.status_code == 200, r.get_data(as_text=True)[:300]
     body = r.get_json()
-    assert body['full'] is True and body['switches'] == {'enabled': False, 'online_grow': False}
+    assert body['full'] is True and body['switches'] == {'enabled': False, 'online_grow': False,
+                                                         'online_regions': False, 'fast_clone': False}
     d = body['domains'][0]
     assert d['datastores'][0]['wwid'] == N.DATA and d['unknown'][0]['why'].startswith('stat hung')
     assert world.logins.count == {}
+
+
+def test_a_cluster_admin_reads_the_array_region_and_preference_of_each_datastore_lun(world):
+    """The datastore entries carry the LUN's array, its place among the heartbeat regions and
+    whether it may carry one (the region badge and the heartbeat select of the panel)."""
+    from pegaprox.core import ocfs2_state
+    _status_entry(ITEMS, UNKNOWN)
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region'], ds['region_pref']) == (None, None, 'auto')
+    ocfs2_state.set_lun(CID, N.DATA, array_key='array-b', region_pref='prefer')
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region'], ds['region_pref']) == ('array-b', None, 'prefer')
+
+
+def test_a_datastore_lun_that_carries_no_region_has_the_array_the_look_found(world):
+    """A LUN without a region keeps no array in its row: the entry says what the look found,
+    as the regions view lists it among the candidates. An admin's name is meant at once."""
+    from pegaprox.core import ocfs2_state
+    _status_entry(ITEMS, UNKNOWN)
+    found = 'iqn:iqn.2005-10.org.example:san'
+    H._cache[(CID, N.CLUSTER)]['views'] = {'ocfs2_regions': {'list': [], 'candidates': [
+        {'wwid': N.DATA, 'storeid': 'ocfsdata', 'array': found, 'array_source': 'probe'}]}}
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert (ds['array'], ds['region']) == (found, None)
+    ocfs2_state.set_lun(CID, N.DATA, array_key='array-b')
+    ds = world.as_['cluster_admin'].get(STATUS).get_json()['domains'][0]['datastores'][0]
+    assert ds['array'] == 'array-b'
 
 
 def test_without_cluster_admin_the_status_carries_no_san_detail(world):
@@ -125,7 +153,16 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     # the size from the database row until a look read it with df
     assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata'], 'mounted_on': None,
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
-                                'snapshot_mode': 'internal'}]
+                                'snapshot_mode': 'internal', 'offline': None,
+                                'options': {'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
+                                            'fill_limit': 90, 'subclusters': False, 'overcommit_warn': None},
+                                # no figure the lock could go by yet, and no look at the LUN
+                                'fill_limit': 90, 'effective_pct': None, 'locked': None, 'reserve_bytes': None,
+                                'lun_size_bytes': None, 'can_grow': False,
+                                # nor at the volumes on it: not known, never 0
+                                'provisioned_bytes': None, 'allocated_bytes': None, 'volume_count': None,
+                                'provisioned_pct': None, 'provisioned_at': None, 'provisioned_stale': False,
+                                'provisioned_why': 'not read yet'}]
     assert d['nodes'] == {'node2': {'readable': False}}
 
 
@@ -248,6 +285,21 @@ def test_the_lun_list_reads_full_probes_and_refuses_what_is_in_use(world):
     hb = {i['code'] for i in luns[N.HB[0]]['refusals']}
     assert 'lun_used_elsewhere' in hb
     assert all(s.scripts[0][0] == ocfs2_probe.FULL_SCRIPT for s in world.logins.shells)
+
+
+def test_the_lun_list_names_a_heartbeat_lun_the_domain_had_before(world, monkeypatch):
+    from pegaprox.core import ocfs2_regions
+    seed_domain()
+    seen = []
+
+    def former(d, probes, wwid):
+        seen.append((d['name'], sorted(probes), wwid))
+        return {'uuid': 'C' * 32, 'label': f'{N.CLUSTER}-hb4'} if wwid == N.FREE else None
+    monkeypatch.setattr(ocfs2_regions, 'former_region', former)
+    luns = {x['wwid']: x for x in world.as_['admin'].get(LIVE['luns'] + '?nodes=node1,node2,node3').get_json()['luns']}
+    assert luns[N.FREE]['former_region'] == {'uuid': 'C' * 32, 'label': f'{N.CLUSTER}-hb4', 'domain': N.CLUSTER}
+    assert luns[N.DATA]['former_region'] is None
+    assert (N.CLUSTER, ['node1', 'node2', 'node3'], N.FREE) in seen
 
 
 def test_a_lun_named_in_the_storages_of_another_cluster_is_refused(world):

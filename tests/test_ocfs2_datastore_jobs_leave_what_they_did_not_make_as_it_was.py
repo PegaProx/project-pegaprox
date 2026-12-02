@@ -20,9 +20,13 @@ MK Nov 2026
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import (CID, DOMAIN_PARAMS, WITH_DATASTORE, Cluster, db_domain, make_env, plan,
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import (CID, WITH_DATASTORE, Cluster, db_domain, make_env, plan,
                           run_job)
 from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_state
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
 
 NEW = {'wwid': N.FREE, 'storeid': 'ocfsnew', 'slots': 0, 'snapshot_mode': 'internal'}
 OTHER = 'iqn.2005-10.org.example:other@192.0.2.60:3260'
@@ -223,7 +227,8 @@ def test_the_switch_turned_off_while_the_lun_is_checked_stops_mkfs_of_a_heartbea
     _off_after_recheck(monkeypatch)
     row = run_job(e, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'failed' and row['error'].startswith(J.SWITCHED_OFF), row
-    assert _failed_at(row) == 'mkfs_hb1'
+    # the datastore LUN of the domain is the first one checked and formatted
+    assert _failed_at(row) == 'mkfs'
     assert e.c.called('mkfs') == [] and not e.c.formatted
     assert ocfs2_state.list_domains(CID) == []
 

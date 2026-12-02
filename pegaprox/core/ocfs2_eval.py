@@ -47,6 +47,11 @@ O2NET_PORT = 7777
 # controllers takes longer than any timeout on the node says
 THRESHOLD_CAP = 61
 THRESHOLD_FLOOR = 31
+# the fast dead time goes down to what the paths need, never below 11 (20 s); allowed only
+# where a stalled array cannot fence a node or an admin vouches for the measured paths
+THRESHOLD_FAST_FLOOR = 11
+DEAD_TIME_MODES = ('standard', 'fast')
+DEAD_TIME_DEFAULT = 'standard'
 HB_INTERVAL_S = 2
 DEFAULT_POLLING = 5
 REQUIRED_PACKAGES = ('ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
@@ -56,6 +61,7 @@ LA_KERNEL_DEFAULT_MB = 256
 FILL_WARN_PCT = 80
 FILL_HARD_PCT = 95
 FILL_LIMIT_DEFAULT = 90
+REGION_TARGET = 4                # what a domain aims for unless its admin set 3 or 5 (ocfs2_state)
 DISK_KEY = re.compile(r'^(ide|sata|scsi|virtio)[0-9]{1,2}\Z')
 SPECIAL_DISK_KEY = re.compile(r'^(efidisk0|tpmstate0)\Z')
 CT_DISK_KEY = re.compile(r'^(rootfs|mp[0-9]{1,3})\Z')
@@ -65,6 +71,13 @@ PTTYPES = ('gpt', 'dos', 'PMBR', 'atari', 'bsd', 'mac', 'sun', 'sgi', 'solaris',
 # 'Direct IO failed' stays in dmesg until the node reboots: critical while the last one is
 # younger than this or a disk on the datastores still runs io_uring, a warning after that
 DIO_QUIET_S = 24 * 3600
+# HA restarts the guests of a dead node about HA_RECOVERY_S after it went; the other nodes
+# need about RECOVERY_MARGIN_S past the dead time to recover its locks and replay its journal
+HA_RECOVERY_S = 120
+RECOVERY_MARGIN_S = 30
+# guest discard stays off on a new datastore until it has been proven under load and through
+# a node crash
+GUEST_TRIM_DEFAULT = False
 # the time at the start of a `dmesg --time-format iso` line
 _KMSG_TIME = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})')
 
@@ -78,6 +91,28 @@ def kmsg_time(line):
         return datetime.strptime(m.group(1) + m.group(2), '%Y-%m-%dT%H:%M:%S%z').timestamp()
     except ValueError:
         return None
+
+
+def _born(domain):
+    """The Unix time the domain was created, None when it does not say."""
+    raw = (domain or {}).get('created_at')
+    if not isinstance(raw, str):
+        return None
+    try:
+        at = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def kmsg_lines(lines, domain):
+    """The kernel lines that can be about the domain: what a node logged before the domain
+    was created is about something else (another cluster, a test). A line without a time
+    stays."""
+    born = _born(domain)
+    if born is None:
+        return list(lines)
+    return [ln for ln in lines if kmsg_time(ln) is None or kmsg_time(ln) >= born]
 
 
 def item(code, severity, message, **where):
@@ -161,10 +196,13 @@ def _slaves_by_map(probe, wwids=None):
 # the heartbeat threshold
 # ---------------------------------------------------------------------------
 
-def threshold_for(budget_s):
+def threshold_for(budget_s, mode=DEAD_TIME_DEFAULT):
     """The o2cb threshold for a budget in seconds: budget/2 + 1, rounded up, never below
-    THRESHOLD_FLOOR."""
-    return max(THRESHOLD_FLOOR, math.ceil(budget_s / 2) + 1)
+    THRESHOLD_FLOOR, or THRESHOLD_FAST_FLOOR for the fast dead time."""
+    if mode not in DEAD_TIME_MODES:
+        raise ValueError(f'a dead time is one of {", ".join(DEAD_TIME_MODES)}')
+    floor = THRESHOLD_FAST_FLOOR if mode == 'fast' else THRESHOLD_FLOOR
+    return max(floor, math.ceil(budget_s / 2) + 1)
 
 
 def dead_time(threshold):
@@ -183,11 +221,17 @@ def effective_budget(probes, wwids=None):
     Returns {'known' bool, 'budget_s', 'needed' (budget/2 + 1), 'threshold' (needed, never
     below THRESHOLD_FLOOR), 'dead_time_s' (int|None), 'over_cap' bool, 'worst': {node, wwid,
     transport_s, transport, queue_s, polling_s}|None, 'parts': [{'node', 'kind', 'name',
-    'seconds'}], 'problems': [str], 'unread': [{'node', 'text'}]}. 'known' is False when a
-    node could not be read, a map's queueing could not be told, or a map queues forever
-    (no_path_retry queue: no budget covers it). 'unread' holds the problems that are a gap
-    in what came back rather than something the nodes run."""
+    'seconds'}], 'problems': [str], 'unread': [{'node', 'text'}], 'queue_forever': [{'node',
+    'wwid'}]}. 'known' is False when a node could not be read, a map's queueing could not be
+    told, or a map queues forever (no_path_retry queue: no budget covers it). 'unread' holds
+    the problems that are a gap in what came back rather than something the nodes run;
+    'queue_forever' the maps that queue forever, which the status names on their own.
+
+    'complete' is True only when nothing in the budget was assumed: known, every path of every
+    map counted carries a timeout the node told, and multipathd told its polling interval.
+    'loose' lists what kept it from that ([str]); the fast dead time goes by it."""
     problems, unread, parts, worst, best = [], [], [], None, -1
+    forever, loose = [], []
 
     def gap(node, text):
         problems.append(text)
@@ -213,6 +257,8 @@ def effective_budget(probes, wwids=None):
             continue
         poll_txt = mpx['config']['defaults'].get('polling_interval')
         polling = int(poll_txt) if poll_txt and poll_txt.isdigit() else DEFAULT_POLLING
+        if not (poll_txt and poll_txt.isdigit()):
+            loose.append(f'{node}: multipathd did not tell its polling_interval, {DEFAULT_POLLING} s assumed')
         transport = {}
         for sid, s in p['iscsi_sys']['sessions'].items():
             if s['recovery_tmo'] is None and s['devices']:
@@ -239,13 +285,17 @@ def effective_budget(probes, wwids=None):
                 gap(node, f'{node}: multipathd did not say how {wwid} queues')
                 continue
             if q['kind'] == 'queue':
-                problems.append(f'{node}: {wwid} queues forever (no_path_retry queue)')
+                problems.append(forever_text(node, wwid))
+                forever.append({'node': node, 'wwid': wwid})
                 continue
             if q['kind'] == 'counting':
                 problems.append(f'{node}: {wwid} has lost every path and counts down right now')
                 continue
             checks = q['checks'] or 0
             found = [transport[s['name']] for s in m['slaves'] if s['name'] in transport]
+            bare = sorted(s['name'] for s in m['slaves'] if s['name'] not in transport)
+            if found and bare:
+                loose.append(f"{node}: no timeout for the path(s) {', '.join(bare[:4])} of {wwid}")
             if not found:
                 # a datastore sits on iSCSI or FC; what else carries this map has no timeout here
                 problems.append(f'{node}: no iSCSI session or FC port carries the paths of {wwid}')
@@ -263,11 +313,121 @@ def effective_budget(probes, wwids=None):
     if not known:
         return {'known': False, 'budget_s': None, 'needed': None, 'threshold': None, 'dead_time_s': None,
                 'over_cap': False, 'worst': worst, 'parts': parts,
-                'problems': problems or ['no multipath map to measure'], 'unread': unread}
+                'problems': problems or ['no multipath map to measure'], 'unread': unread,
+                'queue_forever': forever, 'complete': False, 'loose': loose}
     needed = math.ceil(best / 2) + 1
     thr = threshold_for(best)
     return {'known': True, 'budget_s': best, 'needed': needed, 'threshold': thr, 'dead_time_s': dead_time(thr),
-            'over_cap': needed > THRESHOLD_CAP, 'worst': worst, 'parts': parts, 'problems': [], 'unread': []}
+            'over_cap': needed > THRESHOLD_CAP, 'worst': worst, 'parts': parts, 'problems': [], 'unread': [],
+            'queue_forever': [], 'complete': not loose, 'loose': loose}
+
+
+def forever_text(node, wwid):
+    return f'{node}: {wwid} queues forever (no_path_retry queue)'
+
+
+# ---------------------------------------------------------------------------
+# the dead time: standard (floor 31) or fast (down to what the paths need)
+# ---------------------------------------------------------------------------
+
+FAST_WHY = {
+    'spread': 'no array carries half or more of the heartbeat regions, so an array that stalls cannot fence a node',
+    'measured': 'every node told the timeout of every path; an array that stalls longer than they say would fence '
+                'the nodes, so it takes your typed acknowledgement',
+    'not_spread': 'an array carries half or more of the heartbeat regions (or the array of one cannot be told), and '
+                  'not every node told the timeout of every path',
+    'budget_assumed': 'not every node told the timeout of every path and its polling interval, and a path failover '
+                      'on a node stalls every heartbeat region there, however the regions are spread',
+    'no_gain': 'the paths need the standard dead time or more already',
+    'budget_unknown': 'the path timeouts cannot be worked out',
+    'budget_exceeded': 'the paths need more than the highest threshold',
+}
+FAST_ACK = 'dead time {seconds} s'
+
+
+def array_loss_tolerated(counts, total):
+    """Whether every node keeps running when any one array is lost: counts {array: regions}
+    as per_array gives them ('?' for a region whose array cannot be told), total the region
+    count. o2hb fences once half or more of its regions failed, so no array may carry more
+    than tolerance(total) of them; with one or two regions that is none, so they never do."""
+    if type(total) is not int or not counts or sum(counts.values()) != total:
+        return False
+    if any(not a or a == '?' for a in counts):
+        return False
+    return all(c <= tolerance(total) for c in counts.values())
+
+
+def budget_measured(budget, nodes, probes):
+    """The budget covers every one of `nodes`, each read, and assumed nothing (complete)."""
+    nodes = list(nodes or ())
+    return bool(budget.get('known') and budget.get('complete') and nodes
+                and all((probes.get(n) or {}).get('readable') for n in nodes))
+
+
+def fast_dead_time(budget, *, counts, total, nodes, probes):
+    """What the fast dead time gives and whether it may be chosen: only where every node
+    measured its whole path budget (budget_measured), since the fast one ends with it; then
+    where the regions sit so that no single array can fence a node, else only with the
+    admin's typed acknowledgement (ack). Never where it gives nothing over the standard one.
+
+    {'allowed', 'why' (a FAST_WHY key), 'ack', 'threshold', 'seconds' (of fast),
+    'standard_threshold', 'standard_seconds'}; the numbers are None without a budget."""
+    out = {'allowed': False, 'why': 'budget_unknown', 'ack': False, 'threshold': None, 'seconds': None,
+           'standard_threshold': None, 'standard_seconds': None}
+    if not budget.get('known'):
+        return out
+    std, fast = threshold_for(budget['budget_s']), threshold_for(budget['budget_s'], 'fast')
+    out.update(threshold=fast, seconds=dead_time(fast), standard_threshold=std, standard_seconds=dead_time(std))
+    if budget.get('over_cap') or fast > THRESHOLD_CAP:
+        return dict(out, why='budget_exceeded')
+    if fast >= std:
+        return dict(out, why='no_gain')
+    measured = budget_measured(budget, nodes, probes)
+    if array_loss_tolerated(counts, total):
+        # the spread covers an array that stalls, not a failover on a node: that one has to
+        # end within the dead time, so the paths are measured here as well
+        return dict(out, allowed=True, why='spread') if measured else dict(out, why='budget_assumed')
+    if measured:
+        return dict(out, allowed=True, why='measured', ack=True)
+    return dict(out, why='not_spread')
+
+
+def dead_time_view(mode, threshold, budget, fast):
+    """The dead time of a domain as the status and the plans show it."""
+    return {'mode': mode, 'threshold': threshold,
+            'seconds': dead_time(threshold) if type(threshold) is int else None,
+            'fast_allowed': fast['allowed'], 'fast_why': fast['why'], 'fast_ack': fast['ack'],
+            'budget_s': budget.get('budget_s') if budget.get('known') else None,
+            'fast_threshold': fast['threshold'], 'fast_seconds': fast['seconds'],
+            'standard_threshold': fast['standard_threshold'], 'standard_seconds': fast['standard_seconds']}
+
+
+def dead_time_basis(view):
+    """What a domain row keeps of the dead time view of a plan: why the fast one was allowed
+    (spread or measured), '' for the standard one."""
+    return (view.get('fast_why') or '') if view.get('mode') == 'fast' else ''
+
+
+def fast_refusal(fast):
+    """The refusal of a plan that asks for the fast dead time where it is not allowed."""
+    secs = f" ({fast['seconds']} s instead of {fast['standard_seconds']} s)" if fast['seconds'] else ''
+    fix = ('have every node tell the timeout of each path and its multipathd polling_interval'
+           if fast['why'] == 'budget_assumed' else 'spread the heartbeat regions over three arrays or more')
+    return item('dead_time_fast_refused', 'refusal',
+                f"The fast dead time{secs} is not possible here: {FAST_WHY[fast['why']]}. Keep the standard "
+                f"dead time, or {fix}.", why=fast['why'])
+
+
+def fast_planned(budget, fast):
+    """The info of a plan that sets the fast dead time; the threshold_planned of preflight
+    goes by the standard one."""
+    w = budget.get('worst') or {}
+    return item('threshold_planned', 'info',
+                f"Threshold {fast['threshold']}, the fast dead time: a node counts as dead after {fast['seconds']} s "
+                f"instead of {fast['standard_seconds']} s (paths hold I/O up to {budget['budget_s']} s on "
+                f"{w.get('node') or '?'}); {FAST_WHY[fast['why']]}.",
+                threshold=fast['threshold'], needed=budget.get('needed'), dead_time_s=fast['seconds'],
+                budget_s=budget['budget_s'], mode='fast')
 
 
 def budget_items(budget, *, preflight=True, configured=None, chosen=True):
@@ -479,6 +639,11 @@ def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_
         items.extend(firewall_items(cluster_name, readable, ips, preflight=True))
     if wwids:
         items.extend(_pve_allowlist_items(readable, wwids))
+        from pegaprox.core import ocfs2_regions
+        k = ocfs2_regions.want_count(len(set(wwids)), REGION_TARGET)
+        items.append(item('regions_planned', 'info',
+                          f'{k} of these {len(set(wwids))} LUN(s) would carry a heartbeat region; the domain then may '
+                          f'lose {max(tolerance(k), 0)} of them without fencing.', count=k, tolerance=tolerance(k)))
     return {'ok': not refused(items), 'items': items, 'budget': budget,
             'versions': {n: _vstr(v) for n, v in vers.items()}}
 
@@ -660,7 +825,7 @@ def _ocfs2_rows_by_wwid(p):
     return out
 
 
-def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=()):
+def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=(), labels=None):
     """Every LUN that is a multipath map on at least one of `nodes`, by WWID, with what keeps
     it from becoming a datastore or heartbeat LUN. Needs full probes (signatures, pvs,
     mounted.ocfs2); a health probe leaves the signature checks unknown, which refuses.
@@ -668,9 +833,12 @@ def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=())
     foreign: {wwid: 'where it is used'} - in storage.cfg of another PegaProx cluster or in
     another domain of the database; domain_wwids: LUNs this domain uses already.
 
+    labels: {wwid: array} an admin named.
+
     Returns [{'wwid', 'size_bytes', 'vendor', 'model', 'serial', 'eligible' bool,
     'nodes': {node: {'present', 'dm', 'size_bytes', 'active_paths', 'total_paths'}},
-    'refusals': [items]}], sorted by WWID."""
+    'region': {node: {'cluster', 'uuid'}} (where a heartbeat region runs on it), 'array'
+    {'key', 'label', 'evidence', 'source'}, 'refusals': [items]}], sorted by WWID."""
     nodes = sorted(set(nodes or []))
     wwids = set()
     for n in nodes:
@@ -686,10 +854,15 @@ def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=())
         for w, rows in _ocfs2_rows_by_wwid(probes.get(n)).items():
             for r in rows:
                 clone_uuids.setdefault(r['uuid'], set()).add(w)
+    from pegaprox.core import ocfs2_regions
+    arrays = ocfs2_regions.lun_arrays({n: probes[n] for n in nodes if _ok(probes.get(n), 'blockdev')},
+                                      sorted(wwids), labels)
     out = []
     for wwid in sorted(wwids):
+        a = arrays.get(wwid) or {}
         lun = {'wwid': wwid, 'size_bytes': None, 'vendor': None, 'model': None, 'serial': None,
-               'nodes': {}, 'refusals': []}
+               'nodes': {}, 'refusals': [], 'region': {},
+               'array': {k: a.get(k) for k in ('key', 'label', 'evidence', 'source')}}
         refs = lun['refusals']
         idents = {}
         for n in nodes:
@@ -712,7 +885,7 @@ def lun_candidates(nodes, probes, *, storages=(), foreign=None, domain_wwids=())
                                  f'The paths of {wwid} on {n} report different vendors, models or serials.',
                                  node=n, wwid=wwid))
             refs.extend(_lun_paths(n, p, wwid, entry))
-            refs.extend(_lun_node_refusals(n, p, wwid, m, used))
+            refs.extend(_lun_node_refusals(n, p, wwid, m, used, lun['region']))
         sizes = {e['size_bytes'] for e in lun['nodes'].values() if e['present']}
         if None in sizes:
             refs.append(item('lun_size_unknown', 'refusal', f'The size of {wwid} could not be read on every node.',
@@ -762,8 +935,20 @@ def _lun_paths(n, p, wwid, entry):
     return []
 
 
-def _lun_node_refusals(n, p, wwid, m, used):
+def _lun_node_refusals(n, p, wwid, m, used, region=None):
     out = []
+    # a heartbeat region runs on the map or one of its paths: whatever the signatures say (a
+    # data LUN carries an OCFS2 anyway), formatting it fences every node of that cluster
+    devs_of = {m['dm']} | {s['name'] for s in m['slaves']}
+    cf = p.get('configfs') or {}
+    for cname, c in sorted((cf.get('clusters') or {}).items() if cf.get('state') == 'ok' else ()):
+        for u, r in sorted((c.get('regions') or {}).items()):
+            if r.get('dev') in devs_of:
+                if region is not None:
+                    region[n] = {'cluster': cname, 'uuid': u}
+                out.append(item('lun_is_region', 'refusal',
+                                f'{wwid} carries the heartbeat region {u} of the cluster {cname} on {n}.',
+                                node=n, wwid=wwid, cluster=cname))
     if m['holders']:
         out.append(item('lun_has_holders', 'refusal', f"{wwid} is held by {', '.join(m['holders'])} on {n}.",
                         node=n, wwid=wwid))
@@ -967,6 +1152,31 @@ def storage_disabled(entry):
     return str(entry.get('disable', '0')).strip() in TRUE
 
 
+# PVE leaves the key out for its own default, which is metadata for qcow2 on a directory
+def storage_prealloc(entry):
+    return str(entry.get('preallocation') or '').strip()[:32] or 'metadata'
+
+
+# Measured on OCFS2 (small writes into new space): metadata and falloc leave holes spread over
+# the image, and filling a hole is what is slow there, 6-8 times thin, which appends new
+# clusters at the end of the image. Written (full) has no first write at all
+PREALLOC_SAID = {
+    'off': 'thin: they take space as their guests write, appended at the end of each image, the quickest way to '
+           'new space on OCFS2 and the recommended choice',
+    'metadata': 'with their qcow2 tables written and the data thin: on OCFS2 a write into new space is much slower '
+                'that way, measured 6 to 8 times slower than thin for small writes, and less of the space stays '
+                'thin. Thin (off) is the recommended choice',
+    'falloc': 'with their whole size reserved on the datastore while the array stays thin: on OCFS2 a write into '
+              'that reserved space is much slower, measured 6 to 8 times slower than thin for small writes, and '
+              'the reserved space is no longer thin on the datastore. Thin (off) is the recommended choice, written '
+              '(full) the one for guests that must not wait for new space',
+    'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
+            'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
+}
+# the modes that make a write into new space slow on OCFS2
+PREALLOC_SLOW = ('metadata', 'falloc')
+
+
 def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cluster_node_names=None):
     """Each PVE storage on an OCFS2 mount: snapshot mode, preallocation, is_mountpoint,
     shared, content, nodes, and PVE 9 for volume chains. on_mounts from storages_on_mounts();
@@ -1005,11 +1215,17 @@ def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cl
                 out.append(item('storage_not_mountpoint', 'critical',
                                 f'The storage {sid} ({path}) waits for {ism[:120]} instead of the OCFS2 mount {mp}: with '
                                 f'{mp} not mounted Proxmox VE writes into the empty directory.', storage=sid))
-        pre = str(e.get('preallocation') or '').strip()
-        if pre != 'off':
-            out.append(item('storage_preallocation', 'warning',
-                            f"The storage {sid} preallocates ({pre or 'metadata, the default'}): new disks are no longer "
-                            f"thin on the array.", storage=sid))
+        # a choice, not a fault: whether it is the one the datastore was given is told by
+        # the status part that knows the database (ocfs2_datapath)
+        pre = storage_prealloc(e)
+        if pre in ('falloc', 'full') and snapshot_mode(e) == 'volume-chain':
+            out.append(item('storage_falloc_chain', 'warning',
+                            f'The storage {sid} preallocates ({pre}) and keeps snapshots as volume chains: each '
+                            f'snapshot can reserve the whole size of the disk once more.', storage=sid, mode=pre))
+        else:
+            out.append(item('storage_preallocation_mode', 'warning' if pre in PREALLOC_SLOW else 'info',
+                            f"The storage {sid} makes new disks {PREALLOC_SAID.get(pre, f'with preallocation {pre}')}.",
+                            storage=sid, mode=pre))
         if str(e.get('shared', '0')).strip() not in TRUE:
             out.append(item('storage_not_shared', 'warning',
                             f'The storage {sid} is not marked shared: migration and HA copy or refuse its disks.',
@@ -1074,13 +1290,59 @@ def drive_options(value):
     return vol, opts
 
 
+HINT_VMIDS_MAX = 64
+SCSI_SINGLE = 'virtio-scsi-single'
+# what a disk setting costs on a shared filesystem, counted per storage: at 10k guests one
+# item per disk would bury everything else in the status
+HINT_TEXT = {
+    'disk_cache_buffered': '{n} guest disk(s) on {sid} use the host page cache (cache=writeback or writethrough): '
+                           'aio=native is not possible there, the aio fix gives them threads, and every node '
+                           'that runs one caches its image in RAM.',
+    'disk_controller_shared': '{n} SCSI disk(s) on {sid} sit on a controller other than VirtIO SCSI single (an '
+                              'unset scsihw is LSI): their disks share one I/O thread; VirtIO SCSI single gives '
+                              'each disk its own.',
+    'disk_no_iothread': '{n} guest disk(s) on {sid} run without iothread=1: their I/O runs in the QEMU main loop, '
+                        'and a write that waits for a cluster lock can hold the whole VM.',
+    'disk_emulated_bus': '{n} guest disk(s) on {sid} use an emulated SATA or IDE bus: slower, and no iothread.',
+}
+_ON = ('1', 'on', 'yes', 'true')
+
+
+def qemu_drives(guests, sids):
+    """(guest, key, volume, options, storage) of every VM disk drive on the storages `sids`:
+    a DISK_KEY that is no cdrom. efidisk0 and tpmstate0 take none of the disk options."""
+    for g in guests or ():
+        if not isinstance(g, dict) or not isinstance(g.get('config'), dict) or (g.get('type') or 'qemu') != 'qemu':
+            continue
+        for key, val in sorted(g['config'].items()):
+            if not isinstance(val, str) or not DISK_KEY.match(key):
+                continue
+            vol, opts = drive_options(val)
+            sid = vol.split(':', 1)[0] if ':' in vol else None
+            if sid in sids and opts.get('media') != 'cdrom':
+                yield g, key, vol, opts, sid
+
+
+def counted_items(found, texts, severity='info'):
+    """One item per (code, storage) of found {(code, storage): [vmid, ...]}, one vmid per disk:
+    the number of disks and at most HINT_VMIDS_MAX guest ids."""
+    out = []
+    for (code, sid), vmids in sorted(found.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+        out.append(item(code, severity, texts[code].format(n=len(vmids), sid=sid), storage=sid, count=len(vmids),
+                        vmids=sorted(set(vmids), key=str)[:HINT_VMIDS_MAX]))
+    return out
+
+
 def disk_scan(guests, on_mounts):
     """Guest disks on the PVE storages of on_mounts: io_uring or no aio (PVE's default for dir
-    storages, EIO on OCFS2 over multipath when the qcow2 grows) is critical, discard=on a
-    warning. A pending aio change counts as not applied until the guest is stopped and
-    started."""
+    storages, EIO on OCFS2 over multipath when the qcow2 grows) is critical, cache=unsafe a
+    warning per disk. A pending aio change counts as not applied until the guest is stopped
+    and started. What costs speed or makes a lock wait reach the whole VM (host page cache,
+    a shared SCSI controller, no iothread, an emulated bus) is counted per storage and comes
+    last."""
     sids = set(on_mounts)
     out = []
+    hints = {}
     for g in guests or ():
         if not isinstance(g, dict) or not isinstance(g.get('config'), dict):
             continue
@@ -1116,10 +1378,21 @@ def disk_scan(guests, on_mounts):
                                 + ('aio=native is pending: stop and start the VM (a reboot inside it is not enough).'
                                    if fixed else 'Set aio=native, then stop and start the VM.'),
                                 implicit=not aio, pending_fix=fixed, **where))
-            if opts.get('discard') == 'on':
-                out.append(item('disk_discard_on', 'warning',
-                                f'VM {vmid} {key} on {sid} has discard=on, untested on OCFS2.', **where))
-    return out
+            cache = opts.get('cache')
+            if cache == 'unsafe':
+                out.append(item('disk_cache_unsafe', 'warning',
+                                f'VM {vmid} {key} on {sid} uses cache=unsafe: a host crash loses writes the guest '
+                                f'saw as done, and after an HA restart the qcow2 can be inconsistent.', **where))
+            elif cache in ('writeback', 'writethrough'):
+                hints.setdefault(('disk_cache_buffered', sid), []).append(vmid)
+            bus = DISK_KEY.match(key).group(1)
+            if bus in ('sata', 'ide'):
+                hints.setdefault(('disk_emulated_bus', sid), []).append(vmid)
+            elif bus == 'scsi' and str(cfg.get('scsihw') or 'lsi') != SCSI_SINGLE:
+                hints.setdefault(('disk_controller_shared', sid), []).append(vmid)
+            elif str(opts.get('iothread') or '').lower() not in _ON:
+                hints.setdefault(('disk_no_iothread', sid), []).append(vmid)
+    return out + counted_items(hints, HINT_TEXT)
 
 
 # ---------------------------------------------------------------------------
@@ -1243,7 +1516,10 @@ def discover(probes, *, managed=(), storages=()):
     Returns [{'cluster_name', 'heartbeat_mode', 'dead_threshold', 'nodes' {node: {'online'
     bool, 'configured' bool, 'members' [names], 'local_number'}}, 'members' [names of the
     o2cb node list], 'regions' [UUID], 'datastores' [{'uuid', 'label', 'mountpoint',
-    'mounted_on' [node], 'wwid', 'storages' [storeid]}], 'unreadable' [node]}]."""
+    'mounted_on' [node], 'wwid', 'storages' [storeid], 'region' bool}], 'region_list' [{'uuid',
+    'wwid', 'role' datastore|heartbeat|unknown, 'label', 'nodes'}], 'unreadable' [node]}]. A
+    full probe (mounted.ocfs2) tells the LUN of a region; an unmounted data LUN that carries a
+    region stays listed as a datastore."""
     managed = set(managed or ())
     found = {}
     unreadable = sorted(n for n, p in probes.items() if not p or not p.get('readable'))
@@ -1251,7 +1527,7 @@ def discover(probes, *, managed=(), storages=()):
     def dom(name):
         return found.setdefault(name, {'cluster_name': name, 'heartbeat_mode': None, 'dead_threshold': None,
                                        'nodes': {}, 'members': set(), 'regions': set(), 'datastores': {},
-                                       'unreadable': list(unreadable)})
+                                       'region_luns': {}, 'unreadable': list(unreadable)})
     for node in sorted(probes):
         p = probes[node]
         if _ok(p, 'configfs'):
@@ -1306,8 +1582,14 @@ def discover(probes, *, managed=(), storages=()):
                                       ds['wwid'])
             for w, rows in _ocfs2_rows_by_wwid(p).items():
                 for r in rows:
-                    if r['cluster'] != name or r['uuid'] in {u for u in d['regions']}:
+                    if r['cluster'] != name:
                         continue
+                    if r['uuid'] in d['regions']:
+                        d['region_luns'].setdefault(r['uuid'], {'wwid': w, 'label': r['label'], 'nodes': set()})
+                        d['region_luns'][r['uuid']]['nodes'].add(node)
+                        # a heartbeat LUN is no datastore; a data LUN that heartbeats still is one
+                        if re.fullmatch(rf'{re.escape(name)}-hb[0-9]{{1,2}}', r['label'] or ''):
+                            continue
                     ds = d['datastores'].setdefault(r['uuid'], {'uuid': r['uuid'], 'label': r['label'], 'mountpoint': None,
                                                                 'mounted_on': [], 'wwid': w, 'storages': []})
                     ds['wwid'] = ds['wwid'] or w
@@ -1321,12 +1603,266 @@ def discover(probes, *, managed=(), storages=()):
         d = found[name]
         d['members'] = sorted(m for m in d['members'] if m)
         d['regions'] = sorted(r for r in d['regions'] if r)
+        lun_of = d.pop('region_luns')
+        for ds in d['datastores'].values():
+            ds['region'] = ds['uuid'] in d['regions']
         d['datastores'] = sorted(d['datastores'].values(), key=lambda x: (x['mountpoint'] or '', x['uuid'] or ''))
+        stores = {ds['uuid'] for ds in d['datastores'] if ds['uuid']}
+        d['region_list'] = [{'uuid': u, 'wwid': (lun_of.get(u) or {}).get('wwid'),
+                             'role': 'datastore' if u in stores else 'heartbeat' if u in lun_of else 'unknown',
+                             'label': (lun_of.get(u) or {}).get('label'),
+                             'nodes': sorted((lun_of.get(u) or {}).get('nodes') or ())} for u in d['regions']]
         d['items'] = [item('domain_unmanaged', 'info',
                            f"The OCFS2 domain {name} runs on {', '.join(sorted(d['nodes']))} and is not managed by "
                            f"PegaProx.", cluster=name)]
         out.append(d)
     return out
+
+
+# ---------------------------------------------------------------------------
+# rules the plans and the looks share
+# ---------------------------------------------------------------------------
+
+def tolerance(count):
+    """How many of `count` heartbeat regions a node may lose and keep running: o2hb fences a
+    node once half or more of its quorum regions failed, so ceil(R / 2) - 1. 1 and 2 regions
+    tolerate none, 3 and 4 one, 5 two; no region at all is -1."""
+    if type(count) is not int or count < 0:
+        raise ValueError('a region count is a whole number from 0')
+    return math.ceil(count / 2) - 1
+
+
+def failed_bits(failed, nums):
+    """(running, stale) of the failed region numbers o2hb shows on a node: the ones a region
+    the node runs has (nums: the number of each of them), and the others. o2hb clears the
+    failed bit of a region when that region writes again, not when it is removed, and fences
+    on every bit of its failed bitmap: a removed failed region leaves its bit, and the node
+    counts one failed region more than it runs until a new region takes that number. A
+    region whose number cannot be read makes every bit a running one."""
+    failed = sorted(set(failed or ()))
+    nums = list(nums or ())
+    if any(k is None for k in nums):
+        return failed, []
+    return [k for k in failed if k in nums], [k for k in failed if k not in nums]
+
+
+def margin(quorum, failed):
+    """How many more regions a node with `quorum` quorum regions and `failed` failed bits may
+    lose and keep running: o2hb fences at a write timeout once twice the failed bits reach
+    the quorum regions, the bits of regions it no longer runs among them. -1 without quorum."""
+    return tolerance(quorum) - failed if quorum else -1
+
+
+def region_words(domain, uuid):
+    """How a message names a region: the start of its UUID and the LUN that carries it."""
+    w = next((r['wwid'] for r in domain.get('regions') or () if r.get('uuid') == uuid), None)
+    if w is None:
+        return f'region {uuid[:8]}'
+    sid = next((s['storeid'] for s in domain.get('datastores') or () if s.get('wwid') == w), None)
+    return f'region {uuid[:8]} (datastore {sid}, {w})' if sid else f'region {uuid[:8]} (heartbeat LUN {w})'
+
+
+def _stamp_pair(stamp):
+    """(version, sha256) of a node scripts stamp: a (version, sha256) pair, a dict with
+    'version' and 'sha256', or the VERSION and SHA256 keys of bundle.conf. None for anything
+    that is none of them."""
+    if isinstance(stamp, (tuple, list)) and len(stamp) == 2:
+        v, sha = stamp
+    elif isinstance(stamp, dict):
+        v = stamp.get('version', stamp.get('VERSION'))
+        sha = stamp.get('sha256', stamp.get('SHA256'))
+    else:
+        return None
+    if isinstance(v, str) and v.isdigit() and len(v) <= 6:
+        v = int(v)
+    if type(v) is not int or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+        return None
+    return v, sha
+
+
+def stamp_current(stamp, shipped):
+    """Whether a node's stamp is exactly the shipped one; None when either cannot be read.
+    A higher version or another sha256 of the same version is not current either: a node
+    gets its features from what it runs, not from a number."""
+    want, have = _stamp_pair(shipped), _stamp_pair(stamp)
+    if want is None:
+        return None
+    if stamp is None:
+        return False
+    return None if have is None else have == want
+
+
+def scripts_current(probe, shipped):
+    """True when a node runs exactly the node scripts `shipped` (version and sha256 of the
+    bundle), False when it runs others or none, None when its probe did not tell. Every change
+    that needs the newer scripts on the node gates on this."""
+    if not probe or not probe.get('readable'):
+        return None
+    pp = probe.get('pp_conf') or {}
+    if pp.get('state') != 'ok':
+        return None
+    f = (pp.get('files') or {}).get('bundle.conf')
+    if not f:
+        return False if _stamp_pair(shipped) else None
+    return stamp_current(f, shipped)
+
+
+_HOLD_KEYS = ('OFFLINE', 'OFFLINE_ID', 'OFFLINE_SINCE', 'FSCK_MODE', 'FSCK_NODE', 'REMOUNT', 'REENABLE')
+_UNIT_BUSY = ('active', 'activating', 'deactivating', 'reloading')
+
+
+def _whole(value, high=10 ** 12):
+    return int(value) if isinstance(value, str) and value.isdigit() and len(value) <= 12 and int(value) < high \
+        else None
+
+
+def offline_of(ds, readable):
+    """What keeps a datastore offline, from the probes of the readable nodes: the hold its
+    <storeid>.conf carries, its fsck unit where that runs, and the result the fsck node keeps
+    of the last run. None while no node holds it, none runs fsck on it and every readable
+    node told both. Otherwise
+
+      {'held' bool, 'reason', 'id', 'since' int|None, 'mode', 'node', 'remount' bool|None,
+       'reenable' [storage], 'on' [nodes with the hold], 'without' [nodes without it],
+       'differs' bool, 'running' [nodes whose fsck unit runs], 'result' {KEY: value}|None (the
+       run of this hold only), 'clean' bool|None, 'rc' int|None, 'ended_at' int|None, 'log',
+       'unread' [nodes whose conf files or fsck units could not be read]}
+
+    clean: a check that found nothing (exit 0) or a repair that fixed what it found (0 or 1);
+    False for any other exit, for a run the node script refused and for one its unit was
+    stopped under (STATE=stopped: fsck.ocfs2 exits 1 when interrupted, too)."""
+    sid = ds.get('storeid')
+    holds, without, running, unread = {}, [], [], []
+    for n, p in sorted(readable.items()):
+        pp, units = p.get('pp_conf') or {}, p.get('units') or {}
+        if pp.get('state') != 'ok':
+            unread.append(n)
+        else:
+            conf = (pp.get('files') or {}).get(f'{sid}.conf') or {}
+            if conf.get('OFFLINE'):
+                holds[n] = tuple(conf.get(k) for k in _HOLD_KEYS)
+            else:
+                without.append(n)
+        if units.get('state') != 'ok' or not units.get('fsck_known'):
+            if n not in unread:
+                unread.append(n)
+        elif ((units.get('fsck_units') or {}).get(sid) or {}).get('active') in _UNIT_BUSY:
+            running.append(n)
+    if not holds and not running and not unread:
+        return None
+    reason, oid, since, mode, node, remount, reenable = holds[min(holds)] if holds else (None,) * len(_HOLD_KEYS)
+    out = {'held': bool(holds), 'reason': reason, 'id': oid, 'since': _whole(since), 'mode': mode, 'node': node,
+           'remount': {'1': True, '0': False}.get(remount),
+           'reenable': [s for s in (reenable or '').split(',') if s],
+           'on': sorted(holds), 'without': without,
+           'differs': len(set(holds.values())) > 1 or bool(holds and without),
+           'running': running, 'result': None, 'clean': None, 'rc': None, 'ended_at': None,
+           'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
+    at = readable.get(node) if node else None
+    if at is not None and (at.get('pp_conf') or {}).get('state') == 'ok':
+        res = (at['pp_conf'].get('results') or {}).get(sid)
+        # an older run's result says nothing about this hold
+        if res and oid and res.get('OFFLINE_ID') == oid:
+            out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')))
+            if res.get('STATE') in ('refused', 'stopped'):
+                out['clean'] = False
+            elif res.get('STATE') == 'done' and out['rc'] is not None:
+                out['clean'] = out['rc'] in ((0,) if res.get('MODE') == 'check' else (0, 1))
+    return out
+
+
+def offline_view(off):
+    """The status view of offline_of(), None for a datastore that is not offline."""
+    if off is None or not (off['held'] or off['running']):
+        return None
+    return {'reason': off['reason'], 'mode': off['mode'], 'node': off['node'], 'since': off['since'],
+            'running': bool(off['running']), 'rc': off['rc'], 'ended_at': off['ended_at'],
+            'remount': off['remount'], 'log': off['log'], 'clean': off['clean'], 'differs': off['differs'],
+            'id': off['id']}
+
+
+def datastore_held(d, readable, storeid):
+    """Refusals for a plan that touches the datastore `storeid` of the domain `d` while it is
+    held offline or fsck runs on it, from the probes of the readable nodes. A node that could
+    not tell refuses as well: an fsck it runs is not seen."""
+    ds = next((s for s in (d or {}).get('datastores') or () if s.get('storeid') == storeid), {'storeid': storeid})
+    off = offline_of(ds, readable)
+    if off is None:
+        return []
+    if off['running']:
+        return [item('fsck_running', 'refusal',
+                     f"fsck runs on {', '.join(off['running'])} for {storeid}; nothing else touches the datastore "
+                     f"until it has ended.", storage=storeid, nodes=off['running'])]
+    if off['held']:
+        return [item('datastore_offline', 'refusal',
+                     f"{storeid} is held offline for {off['reason']}: bring it back first (Mount, or Check "
+                     f"filesystem once more).", storage=storeid)]
+    return [item('offline_state_unknown', 'refusal',
+                 f"Whether {storeid} is held offline or checked by fsck cannot be told on {', '.join(off['unread'])}.",
+                 storage=storeid, nodes=off['unread'])]
+
+
+def node_busy(d, readable, node):
+    """Refusals for taking `node` away (maintenance, a reboot, its removal) while fsck runs
+    there: a shutdown stops fsck.ocfs2 -fy halfway. One whose units could not be read refuses
+    too."""
+    p = readable.get(node)
+    units = (p or {}).get('units') or {}
+    if p is None or units.get('state') != 'ok' or not units.get('fsck_known'):
+        return [item('offline_state_unknown', 'refusal', f'Whether fsck runs on {node} cannot be told.', node=node)]
+    busy = sorted(sid for sid, u in (units.get('fsck_units') or {}).items() if (u or {}).get('active') in _UNIT_BUSY)
+    if not busy:
+        return []
+    return [item('ocfs2_fsck_running', 'refusal',
+                 f"fsck runs on {node} for {', '.join(busy)}: {node} stays until it has ended.", node=node,
+                 storages=busy)]
+
+
+def _feature_names(features):
+    if features is None:
+        return None
+    if isinstance(features, str):
+        return set(features.split())
+    return {str(f) for f in features}
+
+
+def prealloc_refusals(mode, snapshot_mode, features):
+    """Refusals for preallocation `mode` on a datastore: a mode PegaProx does not know, falloc
+    or full with snapshots as volume chains (PVE makes each overlay with the storage's mode,
+    so every snapshot would reserve the whole virtual size again), and falloc on a filesystem
+    without unwritten extents, where fallocate and with it every disk create fails. features:
+    the superblock's feature names (a string or a set), None while they are not known."""
+    from pegaprox.core import ocfs2_state
+    if mode not in ocfs2_state.PREALLOC_MODES:
+        return [item('preallocation_bad', 'refusal',
+                     f"Preallocation is one of {', '.join(ocfs2_state.PREALLOC_MODES)}.")]
+    out = []
+    if mode in ('falloc', 'full') and snapshot_mode == 'volume-chain':
+        out.append(item('falloc_with_chain', 'refusal',
+                        f'Preallocation {mode} does not go with snapshots as volume chains: every snapshot would '
+                        f'reserve the whole size of the disk once more.'))
+    names = _feature_names(features)
+    if mode == 'falloc' and (names is None or 'unwritten' not in names):
+        out.append(item('falloc_needs_unwritten', 'refusal',
+                        'Preallocation falloc needs a filesystem with unwritten extents; '
+                        + ('which features this one has could not be read.' if names is None
+                           else 'this one was formatted without them.')))
+    return out
+
+
+def ha_timing_items(threshold):
+    """A warning when Proxmox VE HA could start a guest of a dead node elsewhere while the
+    other nodes still recover its locks: the dead time plus the DLM recovery reach the time HA
+    takes to restart it."""
+    if type(threshold) is not int:
+        return []
+    dead = dead_time(threshold)
+    if dead + RECOVERY_MARGIN_S < HA_RECOVERY_S:
+        return []
+    return [item('ha_timing_invariant', 'warning',
+                 f'A dead node is evicted after {dead} s and its locks recovered about {RECOVERY_MARGIN_S} s later; '
+                 f'HA restarts its guests after about {HA_RECOVERY_S} s, so a guest may start before its disk '
+                 f'is free.', dead_time_s=dead, threshold=threshold)]
 
 
 # ---------------------------------------------------------------------------
@@ -1337,30 +1873,170 @@ def _unknown(node, what, why=None):
     return {'node': node, 'what': what, 'why': why}
 
 
+# modules with items(look) -> (items, unknown, view, carry), TITLES, INFO_TITLES and
+# public(view); each adds its own line, the health check imports them when it runs
+_ITEM_MODULES = (
+    'pegaprox.core.ocfs2_regions',
+    'pegaprox.core.ocfs2_members',
+    'pegaprox.core.ocfs2_grow',
+    'pegaprox.core.ocfs2_maint',
+    'pegaprox.core.ocfs2_datapath',
+    'pegaprox.core.ocfs2_watch',
+    'pegaprox.core.ocfs2_deadtime',
+    'pegaprox.core.ocfs2_guest_timeouts',
+    'pegaprox.core.ocfs2_kq',
+    'pegaprox.core.ocfs2_provision',
+)
+
+
+def item_modules():
+    """[(key, module)] of _ITEM_MODULES, imported now; the key is the last part of the name."""
+    import importlib
+    return [(name.rsplit('.', 1)[-1], importlib.import_module(name)) for name in _ITEM_MODULES]
+
+
+class Look:
+    """What one look at a domain hands each part of the health check.
+
+    domain, probes, storages, guests, cluster_nodes and versions as health() takes them;
+    readable {node: probe} and unknown (the list every part adds to); carry {module key:
+    what that module kept from the last look}; now and since (the time of this and of the last
+    look, None for a first one); managed (a domain of the database, not one a discovery found);
+    maintenance_nodes (the nodes PegaProx has in maintenance). cluster_list(path) reads a list
+    of the cluster API once for every domain of the cycle; kernels_tested(kver) rates a kernel
+    with the admin's list and what the kernel checks rated on the domain's cluster."""
+
+    def __init__(self, domain, probes, *, storages=None, guests=None, carry=None, cluster_nodes=None,
+                 versions=None, now=None, since=None, lists=None, maintenance=(), kernels=None):
+        self.domain, self.probes = domain, probes
+        self.readable, self.unknown = {}, []
+        for n in sorted(domain.get('nodes') or {}):
+            p = probes.get(n)
+            if not p or not p.get('readable'):
+                self.unknown.append(_unknown(n, 'probe', (p or {}).get('error') or 'no answer'))
+            else:
+                self.readable[n] = p
+        self.storages, self.guests = storages, guests
+        self.carry = dict(carry or {})
+        self.cluster_nodes, self.versions = cluster_nodes, versions
+        self.now = time.time() if now is None else now
+        self.since = since
+        self.managed = domain.get('managed') is True
+        self.maintenance_nodes = frozenset(maintenance or ())
+        self._lists, self._read = lists, {}
+        self._kernels = kernels
+        # filled by health() for the parts after it: the storages on the datastores' mounts,
+        # the disk items (None without guests or storages), the Proxmox VE version of each node
+        self.on_mounts, self.disks, self.vers = {}, None, {}
+
+    def cluster_list(self, path):
+        """The list a GET of the cluster API answers, once per cycle; None when it was not read."""
+        if path not in self._read:
+            got = None
+            if self._lists is not None:
+                try:
+                    got = self._lists(path)
+                except Exception:
+                    got = None
+            self._read[path] = got
+        return self._read[path]
+
+    def kernels_tested(self, kver):
+        """ocfs2_kernels.status() of a kernel release with the admin's entries. Without them a
+        kernel the shipped list does not rate tested or bad is unknown, never untested."""
+        from pegaprox.core import ocfs2_kernels
+        got = ocfs2_kernels.status(kver, self._kernels or (), self.domain.get('cluster_id'))
+        if self._kernels is None and got['state'] in ('untested', 'patch'):
+            got = dict(got, state='unknown')
+        return got
+
+
 def health(domain, probes, *, storages=None, guests=None, previous=None, cluster_nodes=None, versions=None,
-           now=None):
+           now=None, carry=None, since=None, lists=None, maintenance=(), kernels=None):
     """The state of a managed (or discovered) domain from one probe per node.
 
     domain: {'cluster_name', 'threshold' int|None, 'generation' (sha256 of the expected
-    cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid],
+    cluster.conf) | None, 'nodes': {node: {'number', 'ip'}}, 'hb_wwids': [wwid] (the region
+    LUNs in o2cb's order, datastore LUNs that are regions among them), 'regions' and 'luns' as
+    the database keeps them (managed domains), 'managed' bool, 'pending' (an unfinished node or
+    region change with 'job_running', 'old_set', 'new_set') | None,
     'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
     'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}. now: the Unix time the age
     of a kernel message is told by, this host's clock by default (the nodes keep NTP time).
+    carry, since, lists, maintenance and kernels: see Look.
 
     Returns {'state': 'critical' | 'unknown' | 'warning' | 'ok', 'items' [...],
-    'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run}.
-    A node that could not be read, or a part of it, is unknown - never ok."""
-    name = domain['cluster_name']
-    nodes = sorted(domain.get('nodes') or {})
-    items, unknown = [], []
-    readable = {}
-    for n in nodes:
-        p = probes.get(n)
-        if not p or not p.get('readable'):
-            unknown.append(_unknown(n, 'probe', (p or {}).get('error') or 'no answer'))
-        else:
-            readable[n] = p
+    'unknown' [{'node', 'what', 'why'}], 'lawinmoves' {node: {UUID: n}} for the next run,
+    'offline' {storeid: offline_view()}, 'views' and 'carry' {module key: what the module of
+    _ITEM_MODULES returned}}. A node that could not be read, or a part of it, is unknown -
+    never ok."""
+    look = Look(domain, probes, storages=storages, guests=guests, carry=carry, cluster_nodes=cluster_nodes,
+                versions=versions, now=now, since=since, lists=lists, maintenance=maintenance, kernels=kernels)
+    items = _conf_items(look)
+    items.extend(heartbeat_set_items(look))
+    items.extend(_datastore_health(look))
+    items.extend(_path_health(look))
 
+    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
+    look.on_mounts = storages_on_mounts(storages, mps) if storages is not None else {}
+    look.disks = disk_scan(guests, look.on_mounts) if guests is not None else None
+    items.extend(kmsg_items(look))
+    items.extend(_unit_items(look))
+    items.extend(module_items(look))
+    items.extend(_version_items(look))
+    if look.readable:
+        items.extend(budget_health_items(look))
+        items.extend(firewall_items(domain['cluster_name'], look.readable,
+                                    {n: v.get('ip') for n, v in domain['nodes'].items()}))
+    if storages is not None:
+        items.extend(storage_items(look.on_mounts, look.vers, domain_nodes=sorted(domain.get('nodes') or {}),
+                                   cluster_node_names=[(e.get('node') or e.get('name'))
+                                                       for e in cluster_nodes or []] or None))
+    if look.disks is not None:
+        items.extend(look.disks)
+    la, moves = localalloc_items(domain.get('datastores') or [], look.readable, sorted(domain.get('nodes') or {}),
+                                 previous)
+    items.extend(la)
+    # managed domains trim with PegaProx's own timer, which their fstab lines leave fstrim.timer out of
+    if not look.managed:
+        items.extend(trim_items(look.readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
+    views, kept = {}, {}
+    for key, mod in item_modules():
+        got = _module_look(key, mod, look)
+        if got is None:
+            continue
+        its, unk, view, carry_out = got
+        items.extend(its)
+        look.unknown.extend(unk)
+        views[key], kept[key] = view, carry_out
+    items.extend(pending_items(look))
+    items = _not_explained(look, items)
+    offline = {d.get('storeid'): offline_view(offline_of(d, look.readable)) for d in domain.get('datastores') or []}
+    return {'state': summarize(items, look.unknown), 'items': items, 'unknown': look.unknown, 'lawinmoves': moves,
+            'offline': offline, 'views': views, 'carry': kept}
+
+
+def _module_look(key, mod, look):
+    """(items, unknown, view, carry) of one item module; a module that breaks or answers in
+    another shape makes its part unknown and takes nothing else down with it."""
+    try:
+        got = mod.items(look)
+        its, unk, view, carry = got
+        if not isinstance(its, list) or not isinstance(unk, list) or \
+                not all(isinstance(i, dict) and i.get('severity') in SEVERITIES for i in its):
+            raise ValueError('items and unknown are lists of dicts')
+    except Exception as e:
+        look.unknown.append(_unknown(None, key, f'that part of the check failed ({type(e).__name__})'))
+        return None
+    return its, unk, view, carry
+
+
+def _conf_items(look):
+    """cluster.conf on every node against the others and the generation, and the cluster
+    each node runs in configfs against the domain."""
+    domain, readable, unknown = look.domain, look.readable, look.unknown
+    name = domain['cluster_name']
+    items = []
     hashes = {}
     for n, p in readable.items():
         cc = p['cluster_conf']
@@ -1402,7 +2078,7 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             continue
         if units['state'] == 'ok' and not active:
             items.append(item('o2cb_not_running', 'critical', f'o2cb.service is not active on {n}.', node=n))
-        member_sets[n] = tuple(sorted((k, v['num'], v['ip']) for k, v in c['nodes'].items()))
+        member_sets[n] = _member_set(c)
         thresholds[n] = c['dead_threshold']
         if c['hb_mode'] != 'global':
             items.append(item('heartbeat_mode', 'critical',
@@ -1423,53 +2099,98 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
         items.append(item('threshold_drift', 'warning',
                           'The heartbeat threshold differs: ' + ', '.join(f'{n} {t}' for n, t in sorted(thresholds.items()))
                           + (f' (PegaProx set {configured})' if configured else '') + '.'))
+    return items
 
+
+def _member_set(c):
+    """The o2cb node list a node runs, as a set to compare: (name, number, address) sorted."""
+    return tuple(sorted((k, v['num'], v['ip']) for k, v in c['nodes'].items()))
+
+
+def _regions_moving(look):
+    """Whether a region change of this domain runs right now (its job holds its lease): the
+    regions a node counts then lag behind for seconds, which is no alarm."""
+    pend = look.domain.get('pending') or {}
+    return pend.get('kind') == 'regions' and bool(pend.get('job_running'))
+
+
+def heartbeat_set_items(look):
+    """The heartbeat of every node: failed and missing regions, the nodes it sees heartbeat,
+    and how many regions it may still lose. o2hb fences a node once half or more of its quorum
+    regions failed, so a node with q quorum regions and f failed bits tolerates
+    ceil(q/2) - 1 - f more (margin()); below what the domain's region count tolerates
+    (tolerance()) it has lost quorum margin. A failed bit no running region has is the one a
+    removed failed region left (failed_bits()): it counts all the same, and has its own code."""
+    domain, name, items = look.domain, look.domain['cluster_name'], []
     numbers = {v.get('number') for v in domain['nodes'].values() if v.get('number') is not None}
-    for n, p in readable.items():
+    moving = 'info' if _regions_moving(look) else None
+    planned = len(domain.get('regions') or ()) if domain.get('managed') else None
+    for n, p in look.readable.items():
         hb = p['o2hb']
         if hb['state'] != 'ok' or not hb['available']:
             if p['configfs']['state'] == 'ok' and name in p['configfs']['clusters']:
-                unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
+                look.unknown.append(_unknown(n, 'heartbeat', hb['error'] or 'debugfs shows no o2hb'))
             continue
         regions = (p['configfs']['clusters'].get(name) or {}).get('regions', {}) if p['configfs']['state'] == 'ok' else {}
-        if hb['failed_regions']:
-            items.append(item('heartbeat_region_failed', 'critical',
-                              f"{n} reports failed heartbeat region(s) {', '.join(map(str, hb['failed_regions']))}.",
-                              node=n, regions=hb['failed_regions']))
+        num_of = {v.get('num'): u for u, v in (hb.get('regions') or {}).items() if v.get('num') is not None}
+        running, stale = failed_bits(hb['failed_regions'], [v.get('num') for v in (hb.get('regions') or {}).values()])
+        if running:
+            named = [region_words(domain, num_of[k]) if k in num_of else f'o2hb number {k}' for k in running]
+            items.append(item('heartbeat_region_failed', 'critical', f"{n} reports {', '.join(named)} failed.",
+                              node=n, regions=[num_of.get(k) for k in running], numbers=running))
         if regions and hb['live_regions'] is not None and len(hb['live_regions']) < len(regions):
-            items.append(item('heartbeat_region_missing', 'warning',
+            items.append(item('heartbeat_region_missing', moving or 'warning',
                               f"{n} heartbeats on {len(hb['live_regions'])} of {len(regions)} regions.", node=n))
-        if regions and hb['quorum_regions'] is not None and len(hb['quorum_regions']) * 2 <= len(regions):
-            items.append(item('heartbeat_quorum_lost', 'critical',
-                              f"{n} has {len(hb['quorum_regions'])} of {len(regions)} heartbeat regions as quorum "
-                              f"devices: it fences itself when the next one goes.", node=n))
+        q = len(hb['quorum_regions']) if hb['quorum_regions'] is not None else None
+        have = margin(q, len(hb['failed_regions'] or ())) if q is not None else None
+        want = planned if planned else len(regions)
+        if want and q is not None:
+            f = len(set(running) & set(hb['quorum_regions']))
+            # the bits of removed regions have their own code below; this one is for the regions that run
+            if margin(q, f) < tolerance(want):
+                items.append(item('heartbeat_quorum_lost', moving or 'critical',
+                                  f"{n} has {q} quorum region(s), {f} of them failed"
+                                  + (f", and counts {len(stale)} removed one(s) as failed" if stale else '')
+                                  + f": it may lose {max(have, 0)} more before it fences, the domain's {want} regions "
+                                    f"are meant to allow {tolerance(want)}.", node=n, tolerance=have,
+                                  design=tolerance(want)))
+        if stale:
+            items.append(item('heartbeat_failed_bit_stale', moving or 'critical',
+                              f"{n} still counts {len(stale)} removed heartbeat region(s) as failed (o2hb number(s) "
+                              f"{', '.join(map(str, stale))}): "
+                              + (f"it may lose {max(have, 0)} more region(s) before it fences, not {tolerance(q)}. "
+                                 if have is not None else '')
+                              + f"A region added to the domain takes the lowest free number and clears its bit: Add "
+                                f"heartbeat LUN, or Rebalance regions with one region more, and the plan says whether "
+                                f"it reaches this one; a reboot of {n} clears it too.",
+                              node=n, numbers=stale, tolerance=have))
         if hb['livenodes'] is not None and numbers:
             gone = sorted(numbers - set(hb['livenodes']))
             if gone:
                 items.append(item('heartbeat_node_missing', 'warning',
                                   f"{n} does not see o2cb node(s) {', '.join(map(str, gone))} heartbeat.", node=n,
                                   numbers=gone))
+    return items
 
-    items.extend(_datastore_health(domain, readable, unknown))
-    items.extend(_path_health(domain, readable, unknown))
 
-    mps = [_mountpoint(d) for d in domain.get('datastores') or []]
-    on = storages_on_mounts(storages, mps) if storages is not None else {}
-    disks = disk_scan(guests, on) if guests is not None else None
+def kmsg_items(look):
+    """What the kernel logged on each node, with the age of 'Direct IO failed' told against
+    whether a disk on the datastores still runs io_uring. The heartbeat, o2net and thin array
+    lines age in ocfs2_watch. Lines from before the domain was created do not count."""
+    items = []
     # whether no disk on the datastores runs io_uring now; not known without the guests and storages
-    uring_gone = disks is not None and storages is not None and not any(i['code'] == 'disk_io_uring' for i in disks)
-    now = time.time() if now is None else now
-
-    for n, p in readable.items():
+    uring_gone = look.disks is not None and look.storages is not None and \
+        not any(i['code'] == 'disk_io_uring' for i in look.disks)
+    for n, p in look.readable.items():
         k = p['kmsg']
         if k['state'] != 'ok':
-            unknown.append(_unknown(n, 'kernel messages', k['error']))
+            look.unknown.append(_unknown(n, 'kernel messages', k['error']))
             continue
-        c = k['counts']
+        c, lasts = ocfs2_probe.kmsg_counts(kmsg_lines(k['lines'], look.domain))
         if c['direct_io_failed']:
-            last = k['last']['direct_io_failed']
+            last = lasts['direct_io_failed']
             at = kmsg_time(last)
-            if uring_gone and at is not None and now - at >= DIO_QUIET_S:
+            if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
                 items.append(item('kmsg_direct_io_failed', 'warning',
                                   f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s) since its last boot, "
                                   f"none in the last {DIO_QUIET_S // 3600} h, and no guest disk on these datastores "
@@ -1483,13 +2204,17 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
                                  ('dm_io_error', 'kmsg_dm_io_error', 'I/O errors on multipath maps')):
             if c[kind]:
-                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {k["last"][kind][:160]}',
+                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {lasts[kind][:160]}',
                                   node=n, count=c[kind]))
+    return items
 
-    for n, p in readable.items():
+
+def _unit_items(look):
+    items = []
+    for n, p in look.readable.items():
         u = p['units']
         if u['state'] != 'ok':
-            unknown.append(_unknown(n, 'units', u['error']))
+            look.unknown.append(_unknown(n, 'units', u['error']))
             continue
         if u['units']['ocfs2.service']['enabled'] != 'masked':
             items.append(item('ocfs2_service_not_masked', 'warning',
@@ -1499,71 +2224,187 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
             if not have:
                 items.append(item('dropin_missing', 'warning',
                                   f'The PegaProx drop-in for {d}.service is missing on {n}.', node=n, unit=f'{d}.service'))
+        # a fence ends in a panic: without these the node halts there and stays down
         if u['sysctl'].get('panic_on_oops') != 1 or not u['sysctl'].get('panic'):
-            items.append(item('panic_sysctl', 'warning',
+            items.append(item('panic_sysctl', 'critical',
                               f"{n} has kernel.panic_on_oops={u['sysctl'].get('panic_on_oops')} and "
-                              f"kernel.panic={u['sysctl'].get('panic')}; o2cb fencing needs 1 and a reboot delay.", node=n))
+                              f"kernel.panic={u['sysctl'].get('panic')}: a fence there halts the node until someone "
+                              f"resets it, instead of rebooting it. o2cb fencing needs 1 and a reboot delay.", node=n))
+    return items
 
-    for n, p in readable.items():
+
+def module_items(look):
+    """The OCFS2 modules of the newest installed kernel on each node. Where the probe read what
+    the node boots next, ocfs2_watch says whether that kernel brings OCFS2 up, which is the
+    better question: the newest one is not always what boots."""
+    items = []
+    for n, p in look.readable.items():
         m = p['modules']
         if m['state'] != 'ok':
-            unknown.append(_unknown(n, 'kernel modules', m['error']))
+            look.unknown.append(_unknown(n, 'kernel modules', m['error']))
+        elif (p.get('boot') or {}).get('state') == 'ok':
+            continue
         elif m['newest'] and m['newest_ok'] is False:
             items.append(item('newest_kernel_module_missing', 'warning',
                               f"The newest installed kernel {m['newest']} of {n} has no OCFS2 modules.", node=n))
+    return items
 
-    vers = pve_versions(readable, versions)
-    for n in sorted(readable):
+
+def _version_items(look):
+    look.vers = vers = pve_versions(look.readable, look.versions)
+    for n in sorted(look.readable):
         if vers.get(n) is None:
             # a node left out would make one version look like all of them
-            unknown.append(_unknown(n, 'Proxmox VE version', readable[n]['packages'].get('error')))
+            look.unknown.append(_unknown(n, 'Proxmox VE version', look.readable[n]['packages'].get('error')))
     known = {n: v for n, v in vers.items() if v}
     if len(set(known.values())) > 1:
-        items.append(item('mixed_pve_versions', 'warning',
-                          'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
-                          + '): live migration to the older ones is refused and HA can loop.'))
+        return [item('mixed_pve_versions', 'warning',
+                     'Mixed Proxmox VE versions (' + ', '.join(f'{n} {_vstr(v)}' for n, v in sorted(known.items()))
+                     + '): live migration to the older ones is refused and HA can loop.')]
+    return []
 
-    if readable:
-        budget = effective_budget(readable, set(domain.get('hb_wwids') or [])
-                                  | {d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')} or None)
-        gaps = set()
-        for u in budget['unread']:
-            gaps.add(u['text'])
-            unknown.append(_unknown(u['node'], 'path timeouts', u['text']))
-        if budget['known']:
-            items.extend(budget_items(budget, preflight=False, configured=configured))
-        else:
-            # what the nodes do run can keep the threshold from being worked out as well: a map
-            # that queues forever, one without paths, a node without multipathd
-            real = [t for t in budget['problems'] if t not in gaps]
-            if real:
-                items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
-        items.extend(firewall_items(name, readable, {n: v.get('ip') for n, v in domain['nodes'].items()}))
 
-    if storages is not None:
-        items.extend(storage_items(on, vers, domain_nodes=nodes,
-                                   cluster_node_names=[(e.get('node') or e.get('name'))
-                                                       for e in cluster_nodes or []] or None))
-    if disks is not None:
-        items.extend(disks)
-    la, moves = localalloc_items(domain.get('datastores') or [], readable, nodes, previous)
-    items.extend(la)
-    items.extend(trim_items(readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
-    return {'state': summarize(items, unknown), 'items': items, 'unknown': unknown, 'lawinmoves': moves}
+def budget_health_items(look):
+    """The path timeouts the nodes run now against the threshold of the domain."""
+    domain, configured, items = look.domain, look.domain.get('threshold'), []
+    budget = effective_budget(look.readable, set(domain.get('hb_wwids') or [])
+                              | {d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')} or None)
+    gaps = set()
+    for u in budget['unread']:
+        gaps.add(u['text'])
+        look.unknown.append(_unknown(u['node'], 'path timeouts', u['text']))
+    if budget['known']:
+        items.extend(budget_items(budget, preflight=False, configured=configured))
+    else:
+        # what the nodes do run can keep the threshold from being worked out as well: a map
+        # without paths, a node without multipathd. A map that queues forever has a critical
+        # item of its own (apd_queue_forever) and is not named here a second time
+        gaps |= {forever_text(q['node'], q['wwid']) for q in budget['queue_forever']}
+        real = [t for t in budget['problems'] if t not in gaps]
+        if real:
+            items.extend(budget_items(dict(budget, problems=real), preflight=False, configured=configured))
+    return items
+
+
+# what an unfinished change explains while the nodes stand between its two states
+PENDING_EXPLAINS = frozenset(('cluster_conf_differs', 'cluster_conf_drift', 'configfs_nodes_differ'))
+PENDING_WHAT = {'add': 'Adding {node} to the domain', 'remove': 'Removing {node} from the domain',
+                 'dead': 'Removing the dead node {node}', 'regions': 'The change of the heartbeat regions'}
+
+
+def pending_items(look):
+    """One item for a node or region change the database holds as not finished: info while
+    the job named in it still holds its lease, critical once that job has ended without
+    finishing (the nodes may stand half way). Whether the job runs comes with the domain."""
+    pend = look.domain.get('pending')
+    if not pend:
+        return []
+    kind, job = pend.get('kind'), pend.get('job_id') or '?'
+    what = PENDING_WHAT.get(kind, 'A change of the domain').format(node=pend.get('node') or '?')
+    running = pend.get('job_running')
+    if running:
+        return [item('domain_change_pending', 'info', f'{what} is under way (job {job}).', kind=kind, job_id=job)]
+    again = ' Run the same change again to finish it' + (', or remove the node to take the add back.'
+                                                          if kind == 'add' else '.')
+    if running is None:
+        said = f'{what} was started by job {job}; whether that job still runs cannot be read.{again}'
+    else:
+        said = f'{what} did not finish: job {job} ended and left the nodes between the old and the new state.{again}'
+    return [item('domain_change_pending', 'critical', said, kind=kind, job_id=job)]
+
+
+def _not_explained(look, items):
+    """items without those an unfinished change explains: the nodes hold cluster.conf of the
+    old or the new state, and run the old or the new node list. Anything outside both stays."""
+    pend = look.domain.get('pending')
+    if not pend:
+        return items
+    gens = {g for g in (pend.get('old_generation'), pend.get('new_generation')) if g}
+    sets = {tuple(map(tuple, s)) for s in (pend.get('old_set'), pend.get('new_set')) if s is not None}
+    name = look.domain['cluster_name']
+    hashes_inside, sets_inside = True, True
+    for p in look.readable.values():
+        cc, cf = p['cluster_conf'], p['configfs']
+        if cc['state'] == 'ok' and cc['present'] and cc['sha256'] not in gens:
+            hashes_inside = False
+        c = cf['clusters'].get(name) if cf['state'] == 'ok' else None
+        if c is not None and (not sets or _member_set(c) not in sets):
+            sets_inside = False
+    drop = set()
+    if hashes_inside and gens:
+        drop |= {'cluster_conf_differs', 'cluster_conf_drift'}
+    if sets_inside and sets:
+        drop.add('configfs_nodes_differ')
+    return [i for i in items if not (i['code'] in drop and i['code'] in PENDING_EXPLAINS)]
 
 
 def _mountpoint(ds):
     return ds.get('mountpoint') or f"/mnt/pve/{ds.get('storeid')}"
 
 
-def _datastore_health(domain, readable, unknown):
-    out = []
-    for ds in domain.get('datastores') or []:
+def _when(epoch):
+    return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(epoch)) if isinstance(epoch, int) else 'an unknown time'
+
+
+def _offline_items(sid, off):
+    """The one item of a datastore that is held offline or under fsck."""
+    if off is None or not (off['held'] or off['running']):
+        return []
+    where = {'storage': sid}
+    if off['running']:
+        how = f" ({off['mode']})" if off['mode'] else ''
+        return [item('fsck_running', 'info', f"fsck{how} runs on {', '.join(off['running'])} for {sid}; the "
+                                             f"datastore stays offline until it ends.", nodes=off['running'], **where)]
+    if off['differs']:
+        said = (f"{', '.join(off['on'])} hold it, {', '.join(off['without'])} do not" if off['without']
+                else f"{', '.join(off['on'])} hold it with different holds")
+        return [item('datastore_offline', 'warning', f'The nodes do not agree that {sid} is offline: {said}.',
+                     **where)]
+    since, node = _when(off['since']), off['node'] or 'the fsck node'
+    res = off['result'] or {}
+    if res.get('STATE') == 'refused':
+        return [item('datastore_offline', 'warning',
+                     f"{sid} is offline for {off['reason']} since {since}, and fsck refused to run on {node}: "
+                     f"{str(res.get('REASON') or 'see its log')[:160]}", **where)]
+    if res.get('STATE') == 'stopped':
+        if off['mode'] == 'check':
+            return [item('datastore_offline', 'warning',
+                         f"The check of {sid} on {node} was stopped before it ended (exit {off['rc']}): run it "
+                         f"again.", rc=off['rc'], **where)]
+        return [item('fsck_errors_left', 'critical',
+                     f"The repair of {sid} on {node} was stopped before it ended (exit {off['rc']}), a shutdown "
+                     f"or a stop of its unit: the filesystem may be half repaired. The datastore stays offline; "
+                     f"run the repair again.", rc=off['rc'], **where)]
+    if off['clean'] is False:
+        return [item('fsck_errors_left', 'critical',
+                     f"fsck {off['mode'] or ''} of {sid} on {node} ended with exit {off['rc']}: errors are left. The "
+                     f"datastore stays offline; " + ('run a repair.' if off['mode'] == 'check' else
+                                                     f"its log is {off['log']} on {node}; open a support bundle."),
+                     rc=off['rc'], **where)]
+    if off['clean'] and not off['remount']:
+        return [item('datastore_offline', 'warning',
+                     f'{sid} is offline on purpose since {since} and fsck ended clean; mount it again when done.',
+                     **where)]
+    if off['clean']:
+        return [item('datastore_offline', 'info', f'{sid} is offline since {since}; fsck ended clean and PegaProx '
+                                                  f'mounts it again.', **where)]
+    return [item('datastore_offline', 'warning',
+                 f"{sid} is held offline for {off['reason']} since {since}, and fsck did not end: check "
+                 f"{off['log']} on {node}.", **where)]
+
+
+def _datastore_health(look):
+    """Each datastore on each node: mounted, the filesystem it should be, writable, answering,
+    its fill level and a recovery under way; and a datastore held offline on purpose, whose
+    missing mounts are no fault."""
+    out, readable, unknown = [], look.readable, look.unknown
+    for ds in look.domain.get('datastores') or []:
         mp = _mountpoint(ds)
         sid = ds.get('storeid')
         uuid = str(ds.get('uuid') or '').replace('-', '').upper()
-        limit = ds.get('fill_limit_pct') or FILL_LIMIT_DEFAULT
-        filled = False
+        off = offline_of(ds, readable)
+        held = set(off['on']) if off and off['held'] else set()
+        filled, df, claimed = False, None, set()
         for n, p in sorted(readable.items()):
             mt = p['mounts']
             if mt['state'] != 'ok':
@@ -1571,6 +2412,8 @@ def _datastore_health(domain, readable, unknown):
                 continue
             m = next((x for x in mt['mounts'] if x['target'] == mp), None)
             if m is None:
+                if n in held:
+                    continue
                 if mt['more']:
                     unknown.append(_unknown(n, f'mount of {sid}', 'too many mounts to list'))
                 else:
@@ -1607,44 +2450,84 @@ def _datastore_health(domain, readable, unknown):
                 if not m['size_bytes']:
                     unknown.append(_unknown(n, f'fill level of {sid}', 'df gave no size'))
                 else:
-                    pct = 100.0 * m['used_bytes'] / m['size_bytes']
-                    if pct >= FILL_HARD_PCT:
-                        sev = 'critical'
-                    elif pct >= limit or pct >= FILL_WARN_PCT:
-                        sev = 'warning'
-                    else:
-                        sev = None
-                    if sev:
-                        out.append(item('fill_level', sev,
-                                        f"{sid} is {pct:.0f} % full ({_gib(m['avail_bytes'])} free); PegaProx refuses "
-                                        f"new disks, clones and snapshots on it from {limit} %.", storage=sid,
-                                        percent=round(pct, 1)))
+                    df = m
             vol = vols.get(vol_uuid) if vol_uuid else None
+            # a node with a window on this volume has it in df's used space already
+            if vol and isinstance(vol.get('la_win_moves'), int) and vol['la_win_moves'] >= 1:
+                claimed.add(n)
             if vol and vol['recovery_nodes']:
                 out.append(item('recovery_running', 'warning',
                                 f"{sid} on {n} is recovering node(s) {', '.join(map(str, vol['recovery_nodes']))}.",
                                 node=n, storage=sid))
+        if df is not None:
+            out.extend(_fill_items(look, ds, df, claimed))
+        out.extend(_offline_items(sid, off))
     return out
 
 
-def _path_health(domain, readable, unknown):
+def _fill_items(look, ds, df, claimed):
+    """fill_locked or fill_level of one datastore from one df, counting the local alloc
+    windows the nodes may still claim (core/ocfs2_fill.py, the same figure the lock uses). A
+    domain nobody gave limits locks at FILL_HARD_PCT, with the kernel's window where the mount
+    names none."""
+    from pegaprox.core import ocfs2_fill
+    sid = ds.get('storeid')
+    limit = ds.get('fill_limit_pct') or (FILL_LIMIT_DEFAULT if look.managed else FILL_HARD_PCT)
+    la = ds.get('localalloc_mb') or (df.get('options') or {}).get('localalloc_mb') or LA_KERNEL_DEFAULT_MB
+    st = ocfs2_fill.fill_state(df['size_bytes'], df['used_bytes'], la, sorted(look.domain.get('nodes') or {}),
+                               claimed, limit)
+    got = ocfs2_fill.severity(st)
+    if got is None:
+        return []
+    code, sev = got
+    pct, reserve = st['effective_pct'], _gib(st['reserve'])
+    if code == 'fill_locked':
+        text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for "
+                f"them, limit {limit} %): PegaProx puts no new disk, clone, copy, restore, import or snapshot on "
+                f"it. Grow the LUN or free space; the Proxmox VE GUI does not know this limit.")
+    else:
+        text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for them, "
+                f"{_gib(df.get('avail_bytes'))} free in df, limit {limit} %).")
+    return [item(code, sev, text, storage=sid, percent=pct, limit=limit, reserve_bytes=st['reserve'])]
+
+
+def _path_health(look):
+    """The paths of every LUN of the domain on every node, each LUN once: a region LUN gets
+    the heartbeat codes (it keeps a node out of the domain when it is gone), a datastore LUN
+    that is no region the plain ones. A region LUN down to one path is critical on a node that
+    may not lose another region."""
     out = []
-    wwids = list(domain.get('hb_wwids') or []) + [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]
-    for n, p in sorted(readable.items()):
+    domain = look.domain
+    regions = [r['wwid'] for r in sorted(domain.get('regions') or (), key=lambda r: r['position'])] \
+        if domain.get('regions') else list(domain.get('hb_wwids') or [])
+    wwids = list(dict.fromkeys(regions + [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
+    region = set(regions)
+    for n, p in sorted(look.readable.items()):
         mp = p['multipath']
         if mp['state'] != 'ok':
-            unknown.append(_unknown(n, 'multipath', mp['error']))
+            look.unknown.append(_unknown(n, 'multipath', mp['error']))
             continue
+        hb = p.get('o2hb') or {}
+        q = hb.get('quorum_regions') if hb.get('state') == 'ok' else None
+        left = margin(len(q), len(hb.get('failed_regions') or ())) if q else None
         devs = {d['wwid']: d for d in mp['devices']}
         for w in wwids:
             d = devs.get(w)
+            hbl = w in region
             if d is None:
-                out.append(item('lun_missing', 'critical', f'{w} is no multipath map on {n}.', node=n, wwid=w))
+                out.append(item('heartbeat_lun_missing' if hbl else 'lun_missing', 'critical',
+                                f'{w} is no multipath map on {n}'
+                                + (': the node cannot rejoin the domain until the LUN is back or the region moved.'
+                                   if hbl else '.'), node=n, wwid=w))
             elif d['active_paths'] < 1:
-                out.append(item('paths_failed', 'critical', f'{w} has no active path on {n}.', node=n, wwid=w))
+                out.append(item('heartbeat_lun_paths_failed' if hbl else 'paths_failed', 'critical',
+                                f'{w} has no active path on {n}.', node=n, wwid=w))
             elif d['active_paths'] < 2:
-                out.append(item('paths_degraded', 'warning',
-                                f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}.", node=n, wwid=w))
+                sev = 'critical' if hbl and left is not None and left <= 0 else 'warning'
+                out.append(item('heartbeat_lun_degraded' if hbl else 'paths_degraded', sev,
+                                f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}"
+                                + (', and the node may not lose a region.' if sev == 'critical' else '.'),
+                                node=n, wwid=w))
     return out
 
 

@@ -18,9 +18,15 @@ import re
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import (CID, DOMAIN_PARAMS, KERNEL_OCFS2, KERNEL_OWN, O2CB_PACKAGE_DEFAULT, Cluster, db_domain,
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import (CID, KERNEL_OCFS2, KERNEL_OWN, O2CB_PACKAGE_DEFAULT, Cluster, db_domain,
                           make_env, pegaprox_files, plan, run_job)
 from pegaprox.core import ha, ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_state, ocfs2_steps
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
+# what a domain create formats: its first datastore, then the heartbeat LUNs
+MADE = (N.DATA,) + tuple(N.HB)
 
 
 @pytest.fixture
@@ -56,7 +62,12 @@ def test_a_prepared_domain_is_on_every_node_and_in_the_database_last(env):
     name = d['name']
     assert re.fullmatch(r'pp[a-z0-9]{10}', name) and d['display_name'] == 'san one'
     assert d['threshold'] == 31 and [n['number'] for n in d['nodes']] == [1, 2, 3]
-    assert [lun['wwid'] for lun in d['hb_luns']] == N.HB and all(lun['region'] for lun in d['hb_luns'])
+    assert [(r['wwid'], r['role'], r['position']) for r in d['regions']] == \
+        [(w, 'heartbeat', i) for i, w in enumerate(N.HB, 1)] + [(N.DATA, 'datastore', 4)] \
+        and all(r['uuid'] for r in d['regions'])
+    assert [(r['array_key'], r['array_source']) for r in d['regions']] == \
+        [('array-a', 'admin'), ('array-b', 'admin'), ('array-c', 'admin'),
+         (f'iqn:{N.TARGET}', 'probe')]
     assert d['targets'] == [f'{N.TARGET}@{N.PORTALS[0]}:3260', f'{N.TARGET}@{N.PORTALS[1]}:3260']
     assert d['held'] == ['ocfs2-tools'] and d['ha_maintenance'] is True and d['aio_autofix'] is True
     shipped = set(F.bundle_files())
@@ -75,9 +86,10 @@ def test_a_prepared_domain_is_on_every_node_and_in_the_database_last(env):
     # one node formats, by WWID, each heartbeat LUN once, each right after its check
     mkfs = env.c.called('mkfs')
     assert [(c[0], c[2]['KIND'], c[2]['WWID'], c[2]['LABEL']) for c in mkfs] == \
-        [('node1', 'heartbeat', w, f'{name}-hb{k}') for k, w in enumerate(N.HB, 1)]
+        [('node1', 'data', N.DATA, 'ocfsdata')] + [('node1', 'heartbeat', w, f'{name}-hb{k}')
+                                                   for k, w in enumerate(N.HB, 1)]
     order = [c[1] for c in env.c.calls]
-    for k, _w in enumerate(N.HB):
+    for k, _w in enumerate(MADE):
         at = order.index('mkfs') if k == 0 else [i for i, x in enumerate(order) if x == 'mkfs'][k]
         assert 'probe-full' in order[at - 6:at], 'every mkfs right after the full probe of the check'
     # the firewall before anything on a node
@@ -94,6 +106,10 @@ def test_the_san_unit_starts_once_every_heartbeat_lun_carries_its_region(env):
     order = [c[1] for c in env.c.calls]
     starts = [i for i, x in enumerate(order) if x == 'units:start:pegaprox-ocfs2-san.service']
     assert len(starts) == 3 and max(i for i, x in enumerate(order) if x == 'mkfs') < min(starts)
+    # the datastore mounts only once o2cb runs everywhere
+    mounts = [i for i, x in enumerate(order) if x == 'mount:ocfsdata']
+    enables = [i for i, x in enumerate(order) if x == 'units:enable-now:o2cb.service']
+    assert len(mounts) == 3 and max(enables) < min(mounts)
     assert max(i for i, x in enumerate(order) if x == 'region') < min(starts)
     steps = [s['id'] for s in plan(env, 'domain-create', DOMAIN_PARAMS).steps]
     assert steps.index('regions') < steps.index('san') < steps.index('o2cb')
@@ -114,25 +130,31 @@ def test_mkfs_reads_dev_null_never_forces_and_names_the_lun_by_wwid_only(env):
 
 
 def test_the_plan_tells_the_threshold_numbers_placement_and_what_to_type(env):
-    p = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-a', 'array-b'])).public()
+    p = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-b', 'array-c'])).public()
     assert p['ok'] and re.fullmatch(r'[0-9a-f]{64}', p['digest'])
     f = p['facts']
     assert (f['threshold'], f['dead_time_s'], f['budget_s']) == (31, 60, 40)
-    assert f['numbers'] == {'node1': 1, 'node2': 2, 'node3': 3} and f['placement'] == {'array-a': 2, 'array-b': 1}
-    assert 'placement_half_on_one' in {w['code'] for w in p['warnings']}
-    assert p['confirm'] == {'password': True, 'type_text': [w[-8:] for w in N.HB]}
+    assert f['numbers'] == {'node1': 1, 'node2': 2, 'node3': 3}
+    assert f['placement'] == {'array-a': 1, 'array-b': 1, 'array-c': 1, f'iqn:{N.TARGET}': 1}
+    assert p['confirm'] == {'password': True, 'type_text': [w[-8:] for w in MADE]}
     assert set(p) == {'op', 'ok', 'digest', 'refusals', 'warnings', 'infos', 'steps', 'facts', 'confirm'}
     for it in p['warnings'] + p['infos'] + p['refusals']:
         assert set(it) == {'code', 'severity', 'message', 'node'}
-    one = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['x', 'x', 'x'])).public()
+    # half of the regions on one array: the admin names it the primary array, or adds a tiebreaker
+    half = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-a', 'array-b'])).public()
+    assert 'placement_needs_ack' in {r['code'] for r in half['refusals']}
+    half = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-a', 'array-b'],
+                                           placement_ack=True)).public()
+    assert half['ok'] and 'placement_primary_array' in {w['code'] for w in half['warnings']}
+    one = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['x', 'x', 'x'], array='x')).public()
     assert 'placement_one_array' in {w['code'] for w in one['warnings']} and one['ok']
     # the same request plans the same cluster name and digest; the name is held for it
-    again = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-a', 'array-b'])).public()
+    again = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-b', 'array-c'])).public()
     assert again['digest'] == p['digest'] and again['facts']['cluster_name'] == f['cluster_name']
 
 
 @pytest.mark.parametrize('change,code', [
-    ({'hb': N.HB[:2], 'arrays': ['a', 'b']}, 'hb_count'),
+    ({'hb': N.HB[:1], 'arrays': ['a']}, 'regions_too_few'),
     ({'hb': N.HB + [N.FREE, N.THICK, N.DATA], 'arrays': list('abcdef')}, 'hb_count'),
     ({'hb': [N.HB[0], N.HB[1], N.THICK]}, 'lun_is_lvm_pv'),
     ({'nodes': ['node1', 'node2']}, 'domain_too_small'),
@@ -201,14 +223,16 @@ FAILS = [
     ('hold', {('node2', 'apt:hold'): 'dpkg is locked'}, (), ()),
     ('files', {('node3', 'install'): ['no space left']}, (), ()),
     ('units', {('node2', 'units:mask:ocfs2.service'): 'masking failed'}, (), ()),
-    ('mkfs_hb1', {('node1', 'mkfs'): 'mkfs.ocfs2 ended with exit 1'}, (), (N.HB[0],)),
-    ('regions', {('node2', 'region'): 'o2cb add-heartbeat ended with exit 1'}, tuple(N.HB), tuple(N.HB)),
-    ('san', {('node3', 'units:start:pegaprox-ocfs2-san.service'): 'a heartbeat LUN is missing'}, tuple(N.HB),
-     tuple(N.HB)),
-    ('o2cb', {('node3', 'units:enable-now:o2cb.service'): 'o2cb did not come online'}, tuple(N.HB), tuple(N.HB)),
-    ('verify', {('node2', 'verify'): 'configfs cannot be read'}, tuple(N.HB), tuple(N.HB)),
-    ('retry', {('node1', 'units:enable-now:pegaprox-ocfs2-retry.timer'): 'timer refused'}, tuple(N.HB), tuple(N.HB)),
-    ('database', 'db', tuple(N.HB), tuple(N.HB)),
+    ('mkfs', {('node1', 'mkfs'): 'mkfs.ocfs2 ended with exit 1'}, (), (N.DATA,)),
+    ('mkfs_hb1', {('node1', 'mkfs'): ['', 'mkfs.ocfs2 ended with exit 1']}, (N.DATA,), (N.DATA, N.HB[0])),
+    ('regions', {('node2', 'region'): 'o2cb add-heartbeat ended with exit 1'}, MADE, MADE),
+    ('san', {('node3', 'units:start:pegaprox-ocfs2-san.service'): 'a heartbeat LUN is missing'}, MADE, MADE),
+    ('o2cb', {('node3', 'units:enable-now:o2cb.service'): 'o2cb did not come online'}, MADE, MADE),
+    ('verify', {('node2', 'verify'): 'configfs cannot be read'}, MADE, MADE),
+    ('mount', {('node3', 'mount:ocfsdata'): 'the mount failed'}, MADE, MADE),
+    ('storage', lambda env: env.pve.fail_writes.add(('POST', '/storage')), MADE, MADE),
+    ('retry', {('node1', 'units:enable-now:pegaprox-ocfs2-retry.timer'): 'timer refused'}, MADE, MADE),
+    ('database', 'db', MADE, MADE),
 ]
 
 
@@ -234,11 +258,11 @@ def test_a_failed_step_leaves_nothing_but_the_filesystems_it_made(env, monkeypat
 
 def test_a_lun_that_changed_since_the_plan_is_not_formatted(env):
     def change(_plan):
-        env.c.deep_over[('node3', N.HB[0])] = {'samples': {'count': 256, 'read': 256, 'nonzero': [7 << 20],
-                                                            'failed': []}}
+        env.c.deep_over[('node3', N.DATA)] = {'samples': {'count': 256, 'read': 256, 'nonzero': [7 << 20],
+                                                           'failed': []}}
     row = run_job(env, 'domain-create', DOMAIN_PARAMS, before=change)
     assert row['state'] == 'failed' and env.c.called('mkfs') == []
-    assert any(s['step'] == 'recheck' or s['step'] == 'mkfs_hb1' for s in row['steps'] if s['state'] == 'failed')
+    assert any(s['step'] == 'recheck' or s['step'] == 'mkfs' for s in row['steps'] if s['state'] == 'failed')
     _clean(env)
 
 
@@ -255,8 +279,8 @@ def test_a_path_lost_since_the_plan_stops_the_second_heartbeat_lun(env):
     env.c.nodes['node2'].bodies = one_path
     row = run_job(env, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'failed'
-    assert [c[2]['WWID'] for c in env.c.called('mkfs')] == [N.HB[0]]
-    _clean(env, (N.HB[0],))
+    assert [c[2]['WWID'] for c in env.c.called('mkfs')] == [N.DATA, N.HB[0]]
+    _clean(env, (N.DATA, N.HB[0]))
 
 
 def test_with_the_switch_off_since_the_plan_nothing_is_written(env):
@@ -469,7 +493,7 @@ def test_a_node_that_does_not_agree_once_o2cb_runs_fails_the_verification(env, w
     assert row['state'] == 'failed', row
     assert [s for s in row['steps'] if s['state'] == 'failed'][0]['step'] == 'verify'
     assert 'node2' in row['error']
-    _clean(env, tuple(N.HB))
+    _clean(env, MADE)
 
 
 def test_a_cluster_conf_o2cb_wrote_otherwise_than_computed_stops_before_o2cb(env):
@@ -477,7 +501,7 @@ def test_a_cluster_conf_o2cb_wrote_otherwise_than_computed_stops_before_o2cb(env
     row = run_job(env, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'failed' and [s for s in row['steps'] if s['state'] == 'failed'][0]['step'] == 'regions'
     assert not env.c.called('units:enable-now:o2cb.service')
-    _clean(env, tuple(N.HB))
+    _clean(env, MADE)
 
 
 def test_a_job_that_loses_its_lease_half_way_takes_nothing_back(env):

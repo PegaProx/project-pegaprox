@@ -1,6 +1,7 @@
 """The answers of the superblock and verify steps (ocfs2_steps.parse) hold each fact once:
 
-  * superblock: one line each for where the LUN is mounted, its geometry and its clusters,
+  * superblock: one line each for where the LUN is mounted, its geometry, its features and
+    its clusters,
     "unknown <fact>" standing only for its own fact; a fact told twice or not at all is no
     whole answer
   * verify: the heartbeat is "hb unknown" alone or all four of its facts; none of it, both
@@ -18,7 +19,8 @@ U = 'F0000000000000000000000000000001'
 SHA = 'a' * 64
 SB = ['dev dm-7 107374182400', f'sb o2cb {CLUSTER} G {U} ocfsdata']
 HB = ['hb livenodes 1 2 3', 'hb live_regions 0 1 2', 'hb quorum_regions 0 1 2', 'hb failed_regions ']
-STATE = [f'file cluster.conf {SHA}', f'file o2cb {SHA}', f'configfs {SHA}', 'o2cb active']
+STATE = [f'file cluster.conf {SHA}', f'file o2cb {SHA}', f'configfs {SHA}', 'o2cb active', 'bundle -',
+         'mounts 1', 'net 2 3']
 
 
 def answer(step, lines):
@@ -26,9 +28,9 @@ def answer(step, lines):
 
 
 @pytest.mark.parametrize('facts', [
-    ['mountedon -', 'geometry 4096 1048576 8', 'clusters 102400'],
-    ['unknown mountedon', 'unknown geometry', 'unknown clusters'],
-    ['mountedon node1,node2', 'unknown geometry', 'clusters 102400'],
+    ['mountedon -', 'geometry 4096 1048576 8', 'features refcount unwritten', 'clusters 102400'],
+    ['unknown mountedon', 'unknown geometry', 'unknown features', 'unknown clusters'],
+    ['mountedon node1,node2', 'unknown geometry', 'unknown features', 'clusters 102400'],
 ])
 def test_a_superblock_answer_with_each_fact_once_is_whole(facts):
     res = T.parse(T.superblock(DATA), 0, answer('superblock', SB + facts))
@@ -42,6 +44,8 @@ def test_a_superblock_answer_with_each_fact_once_is_whole(facts):
     ['mountedon -', 'unknown mountedon', 'geometry 4096 1048576 8', 'clusters 102400'],
     ['geometry 4096 1048576 8', 'mountedon -', 'clusters 102400'],
     ['mountedon -', 'geometry 4096 1048576 8'],
+    ['mountedon -', 'geometry 4096 1048576 8', 'clusters 102400'],
+    ['mountedon -', 'geometry 4096 1048576 8', 'features unwritten', 'unknown features', 'clusters 102400'],
 ])
 def test_a_superblock_answer_with_a_fact_twice_or_missing_is_no_answer(facts):
     res = T.parse(T.superblock(DATA), 0, answer('superblock', SB + facts))

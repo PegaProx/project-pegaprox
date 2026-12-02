@@ -4,11 +4,13 @@ The panel reads GET .../ocfs2/status, the background's cache, when it opens and 
 after; it asks GET .../ocfs2/discover, which logs in to every node, once when it opens and
 otherwise only on a click. The reads that log in for the wizard and the dialogs (/preflight,
 /luns, /plan) go out on clicks as well, never on a timer. Every write is planned first and sends
-exactly the fields of its route, the digest of the plan on screen among them. A plan that formats
-LUNs wants the last 8 characters of each WWID typed, exactly the LUNs picked on screen and in
+exactly the fields of its route, the digest of the plan on screen among them, and the write carries
+what its plan was asked with. What a plan wants typed comes from its confirm.type_text; one that
+formats LUNs wants the last 8 characters of each WWID, exactly the LUNs picked on screen and in
 their order; the routes that ask for it want the password again; Start stays off until both are
 there. A job is read every two seconds until it ends and never after; with cluster.admin the job
-list is read along with the status, so a job another admin started shows too. The wizard only
+list is read along with the status, so a job another admin started shows too. A check of the
+wizard that leaves half of the regions on each of two arrays has it name both. The wizard only
 shows with the server switch on, for an administrator with cluster.admin on an instance that acts;
 a caller with storage.view only gets the status, and one without it gets no panel. The other
 layouts show one line that says where the datastores live.
@@ -18,7 +20,6 @@ The runtime tests drive the built bundle in headless Chromium against the fake s
 Corporate Redesigned datacenter tests and skip where Playwright is not installed.
 LW Nov 2026
 """
-import copy
 import json
 import os
 import re
@@ -77,42 +78,135 @@ def wwid(n):
 
 HB = [wwid(0xa1), wwid(0xa2), wwid(0xa3)]
 DATA = wwid(0xd1)
+HBX = wwid(0xa9)
 DIGEST = 'ab' * 32
-DOMAIN_FORM = {'nodes': ['node1', 'node2', 'node3'], 'name': 'SAN one ',
+# a new domain is its first datastore plus the heartbeat LUNs picked
+DOMAIN_FORM = {'nodes': ['node1', 'node2', 'node3'], 'name': 'SAN one ', 'wwid': DATA, 'array': 'array-c ', 'storeid': 'san-ds1',
+               'slots': 8, 'snapshot_mode': 'internal', 'preallocation': 'full', 'guest_trim': False, 'space_reclaim': 'daily',
                'hb': [{'wwid': HB[0], 'array': 'array-a '}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}],
-               'packages': True, 'aio_autofix': True, 'ha_maintenance': False}
-STORE_FORM = {'wwid': DATA, 'storeid': 'san-ds1', 'slots': 8, 'snapshot_mode': 'volume-chain'}
+               'region_target': 4, 'primary_array': '', 'placement_ack': False, 'single_region_ack': False,
+               'packages': True, 'aio_autofix': True, 'ha_maintenance': False, 'plan_nodes': 3, 'dead_time': 'standard',
+               'kernel_check': 'later', 'kernel_pin_guard': False}
+STORE_FORM = {'wwid': DATA, 'storeid': 'san-ds1', 'slots': 8, 'snapshot_mode': 'volume-chain', 'preallocation': 'off', 'guest_trim': True,
+              'space_reclaim': 'off', 'array': '', 'region_pref': 'prefer', 'placement_ack': False, 'plan_nodes': 5}
+FORMS = {
+    'domain-create': DOMAIN_FORM,
+    'domain-delete': {},
+    'datastore-create': STORE_FORM,
+    # an import that leaves the allocation as the storage it takes over has it
+    'datastore-import': {k: v for k, v in dict(STORE_FORM, preallocation='').items() if k != 'slots'},
+    'datastore-delete': {'storeid': 'san-ds1', 'keep_as_heartbeat': False, 'placement_ack': False},
+    'datastore-mount': {'storeid': 'san-ds1'},
+    'scripts-update': {},
+    'heartbeat-add': {'wwid': HBX, 'array': 'array-c', 'placement_ack': False},
+    'heartbeat-release': {'wwids': [HB[0], HB[1]], 'placement_ack': False},
+    'regions-apply': {},
+    'node-add': {'node': 'node4', 'packages': False},
+    'node-remove': {'node': 'node3'},
+    'node-dead': {'node': 'node3'},
+    'maint-leave': {'node': 'node2'},
+    'maint-rejoin': {'node': 'node2'},
+    'datastore-rescan': {'storeid': 'san-ds1'},
+    'datastore-grow': {'storeid': 'san-ds1'},
+    'datastore-slots': {'storeid': 'san-ds1', 'slots': 12, 'stop_guests': True},
+    'datastore-fsck': {'storeid': 'san-ds1', 'mode': 'repair', 'node': '', 'remount': True},
+    'datastore-evacuate': {'storeid': 'san-ds1'},
+    'guests-recover': {'guests': [101, 102], 'target': 'node3'},
+    'dead-time': {'dead_time': 'fast'},
+    'kernel-qualify': {'node': 'node2', 'kernel': '7.0.14-26-pve', 'soak_minutes': 90, 'return_guests': False},
+}
+STORE_BODY = {'wwid', 'storeid', 'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'region_pref', 'plan_nodes'}
 
-# the write each planned op sends: method, route and the exact fields of its body
+# the write each planned op sends: method, route and the exact fields of its body; an optional
+# field left empty on screen stays out, so the server takes its default for plan and write alike
 WRITES = {
-    'domain-create': ('POST', '/domain', {'nodes', 'hb', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'digest', 'password', 'typed'}),
+    'domain-create': ('POST', '/domain', {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots',
+                                          'snapshot_mode', 'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'region_target',
+                                          'plan_nodes', 'dead_time', 'kernel_check', 'kernel_pin_guard', 'digest', 'password', 'typed'}),
     'domain-delete': ('DELETE', '/domain', {'digest', 'password'}),
-    'datastore-create': ('POST', '/datastores', {'wwid', 'storeid', 'slots', 'snapshot_mode', 'digest', 'password', 'typed'}),
-    'datastore-import': ('POST', '/datastores/import', {'wwid', 'storeid', 'snapshot_mode', 'digest', 'password'}),
+    'datastore-create': ('POST', '/datastores', STORE_BODY | {'slots', 'digest', 'password', 'typed'}),
+    'datastore-import': ('POST', '/datastores/import', STORE_BODY - {'preallocation'} | {'digest', 'password'}),
     'datastore-delete': ('DELETE', '/datastores/san-ds1', {'digest', 'password'}),
     'datastore-mount': ('POST', '/datastores/san-ds1/mount', {'digest'}),
     'scripts-update': ('POST', '/scripts', {'digest'}),
+    'heartbeat-add': ('POST', '/heartbeat-luns', {'wwid', 'array', 'digest', 'password', 'typed'}),
+    'heartbeat-release': ('POST', '/heartbeat-luns/release', {'wwids', 'digest', 'password'}),
+    'regions-apply': ('POST', '/regions', {'digest', 'password'}),
+    'node-add': ('POST', '/domain/nodes', {'node', 'packages', 'digest', 'password'}),
+    'node-remove': ('DELETE', '/domain/nodes/node3', {'digest', 'password'}),
+    'node-dead': ('POST', '/domain/nodes/node3/dead', {'digest', 'password', 'typed'}),
+    'maint-rejoin': ('POST', '/domain/nodes/node2/rejoin', {'digest'}),
+    'datastore-rescan': ('POST', '/datastores/san-ds1/rescan', {'digest'}),
+    'datastore-grow': ('POST', '/datastores/san-ds1/grow', {'digest', 'password'}),
+    'datastore-slots': ('POST', '/datastores/san-ds1/slots', {'slots', 'stop_guests', 'digest', 'password', 'typed'}),
+    'datastore-fsck': ('POST', '/datastores/san-ds1/fsck', {'mode', 'remount', 'digest', 'password', 'typed'}),
+    # moving the disks off takes no password (NO_PASSWORD of ocfs2_grow)
+    'datastore-evacuate': ('POST', '/datastores/san-ds1/evacuate', {'digest'}),
+    'guests-recover': ('POST', '/guests-recover', {'guests', 'target', 'digest', 'password'}),
+    # the fast one may want its word typed: the list goes along, empty where nothing was asked
+    'dead-time': ('POST', '/domain/dead-time', {'dead_time', 'digest', 'password', 'typed'}),
+    'kernel-qualify': ('POST', '/kernel-qualify', {'node', 'kernel', 'soak_minutes', 'return_guests', 'digest', 'password'}),
 }
 PLAN_PARAMS = {
-    'domain-create': {'nodes', 'hb', 'arrays', 'name', 'packages', 'aio_autofix', 'ha_maintenance'},
+    'domain-create': {'nodes', 'name', 'packages', 'aio_autofix', 'ha_maintenance', 'wwid', 'array', 'storeid', 'slots', 'snapshot_mode',
+                      'preallocation', 'guest_trim', 'space_reclaim', 'hb', 'arrays', 'region_target', 'plan_nodes', 'dead_time',
+                      'kernel_check', 'kernel_pin_guard'},
     'domain-delete': set(),
-    'datastore-create': {'wwid', 'storeid', 'slots', 'snapshot_mode'},
-    'datastore-import': {'wwid', 'storeid', 'snapshot_mode'},
+    'datastore-create': STORE_BODY | {'slots'},
+    'datastore-import': STORE_BODY - {'preallocation'},
     'datastore-delete': {'storeid'},
     'datastore-mount': {'storeid'},
     'scripts-update': set(),
+    'heartbeat-add': {'wwid', 'array'},
+    'heartbeat-release': {'wwids'},
+    'regions-apply': set(),
+    'node-add': {'node', 'packages'},
+    'node-remove': {'node'},
+    'node-dead': {'node'},
+    'maint-leave': {'node'},
+    'maint-rejoin': {'node'},
+    'datastore-rescan': {'storeid'},
+    'datastore-grow': {'storeid'},
+    'datastore-slots': {'storeid', 'slots', 'stop_guests'},
+    'datastore-fsck': {'storeid', 'mode', 'remount'},
+    'datastore-evacuate': {'storeid'},
+    'guests-recover': {'guests', 'target'},
+    'dead-time': {'dead_time'},
+    'kernel-qualify': {'node', 'kernel', 'soak_minutes', 'return_guests'},
 }
+# the optional fields once they say something
+OPTIONAL = {
+    'domain-create': dict(DOMAIN_FORM, hb=[], primary_array='array-a', placement_ack=True, single_region_ack=True, array=''),
+    'datastore-create': dict(STORE_FORM, array=' array-b ', placement_ack=True),
+    'datastore-delete': {'storeid': 'san-ds1', 'keep_as_heartbeat': True, 'placement_ack': True},
+    'datastore-mount': {'storeid': 'san-ds1', 'release': True},
+    'regions-apply': {'region_target': 5, 'primary_array': 'array-a', 'placement_ack': True, 'adopt': True, 'absent_ok': True,
+                      'offline': True},
+    'datastore-fsck': {'storeid': 'san-ds1', 'mode': 'check', 'node': 'node2', 'remount': False},
+    # the node the guests are stuck on is the dialog's title, never a field of the route
+    'guests-recover': {'guests': [101], 'node': 'node1', 'target': 'node3'},
+}
+WRITE_JS = ("Object.fromEntries(Object.entries(%s).filter(([op]) => op in CR_OC_WRITES).map(([op, f]) => [op, "
+            "CR_OC_WRITES[op](f, { digest: '%s', password: 'pw', typed: ['x'] })]))")
+QUERY_JS = "Object.fromEntries(Object.entries(%s).map(([op, f]) => [op, crOcPlanQuery(op, crOcPlanParams(op, f))]))"
 
 
-def _form(op):
-    return DOMAIN_FORM if op == 'domain-create' else dict(STORE_FORM)
+def _writes(mod, forms):
+    return _js(mod, WRITE_JS % (json.dumps(forms), DIGEST))
+
+
+def _queries(mod, forms):
+    out = {}
+    for op, q in _js(mod, QUERY_JS % json.dumps(forms)).items():
+        assert q.startswith(f'?op={op}'), q
+        out[op] = dict(p.split('=', 1) for p in q[1:].split('&')[1:])
+    return out
 
 
 def test_every_write_sends_exactly_the_fields_of_its_route(mod):
-    got = _js(mod, '''Object.fromEntries(Object.keys(CR_OC_WRITES).map(op => [op,
-        CR_OC_WRITES[op](op === 'domain-create' ? %s : %s, { digest: '%s', password: 'pw', typed: ['x'] })]))'''
-              % (json.dumps(DOMAIN_FORM), json.dumps(STORE_FORM), DIGEST))
-    assert set(got) == set(WRITES)
+    got = _writes(mod, FORMS)
+    # the leave runs inside the maintenance of the node: its plan is read, it has no write here
+    assert set(got) == set(WRITES) == set(FORMS) - {'maint-leave'}
     for op, (method, path, fields) in WRITES.items():
         req = got[op]
         assert (req['method'], req['path']) == (method, path), op
@@ -121,53 +215,120 @@ def test_every_write_sends_exactly_the_fields_of_its_route(mod):
     dom = got['domain-create']['body']
     # the heartbeat LUNs in the order picked, each {wwid, array}; texts trimmed, flags as booleans
     assert dom['hb'] == [{'wwid': HB[0], 'array': 'array-a'}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}]
-    assert dom['name'] == 'SAN one' and dom['nodes'] == ['node1', 'node2', 'node3']
-    assert (dom['packages'], dom['aio_autofix'], dom['ha_maintenance']) == (True, True, False)
-    assert got['datastore-create']['body']['slots'] == 8
+    assert dom['name'] == 'SAN one' and dom['nodes'] == ['node1', 'node2', 'node3'] and dom['array'] == 'array-c'
+    assert (dom['packages'], dom['aio_autofix'], dom['ha_maintenance'], dom['guest_trim']) == (True, True, False, False)
+    assert (dom['wwid'], dom['storeid'], dom['slots'], dom['preallocation'], dom['region_target']) == (DATA, 'san-ds1', 8, 'full', 4)
+    # the nodes the domain grows to and its dead time always go along: left out, the server takes its own
+    assert (dom['plan_nodes'], dom['dead_time']) == (3, 'standard')
+    assert got['datastore-create']['body']['slots'] == 8 and got['datastore-create']['body']['guest_trim'] is True
+    assert got['datastore-create']['body']['plan_nodes'] == 5 and got['datastore-import']['body']['plan_nodes'] == 5
+    assert got['datastore-slots']['body']['stop_guests'] is True and got['datastore-fsck']['body']['remount'] is True
+    # a path names its datastore or node encoded
+    odd = _writes(mod, {'node-remove': {'node': 'a b'}, 'datastore-grow': {'storeid': 'x/y'}})
+    assert (odd['node-remove']['path'], odd['datastore-grow']['path']) == ('/domain/nodes/a%20b', '/datastores/x%2Fy/grow')
+
+
+def test_the_optional_fields_go_out_once_they_say_something(mod):
+    got = _writes(mod, OPTIONAL)
+    dom = got['domain-create']['body']
+    # no heartbeat LUN picked and no array named: both stay out, the acknowledgements go along
+    assert 'hb' not in dom and 'array' not in dom
+    assert (dom['primary_array'], dom['placement_ack'], dom['single_region_ack']) == ('array-a', True, True)
+    assert got['datastore-create']['body']['array'] == 'array-b' and got['datastore-create']['body']['placement_ack'] is True
+    assert got['datastore-delete']['body'] == {'digest': DIGEST, 'password': 'pw', 'keep_as_heartbeat': True, 'placement_ack': True}
+    # a release of a datastore whose last check was not clean takes the password; a plain mount does not
+    assert got['datastore-mount']['body'] == {'digest': DIGEST, 'release': True, 'password': 'pw'}
+    assert got['regions-apply']['body'] == {'digest': DIGEST, 'password': 'pw', 'region_target': 5, 'primary_array': 'array-a',
+                                            'placement_ack': True, 'adopt': True, 'absent_ok': True, 'offline': True}
+    assert got['datastore-fsck']['body'] == {'mode': 'check', 'remount': False, 'digest': DIGEST, 'password': 'pw', 'typed': ['x'],
+                                             'node': 'node2'}
+    q = _queries(mod, OPTIONAL)
+    assert 'hb' not in q['domain-create'] and 'arrays' not in q['domain-create'] and 'array' not in q['domain-create']
+    assert (q['domain-create']['placement_ack'], q['domain-create']['single_region_ack'], q['domain-create']['primary_array']) == \
+        ('1', '1', 'array-a')
+    assert q['datastore-delete'] == {'storeid': 'san-ds1', 'keep_as_heartbeat': '1', 'placement_ack': '1'}
+    assert q['datastore-mount'] == {'storeid': 'san-ds1', 'release': '1'}
+    assert q['regions-apply'] == {'region_target': '5', 'primary_array': 'array-a', 'placement_ack': '1', 'adopt': '1', 'absent_ok': '1',
+                                  'offline': '1'}
+    assert q['datastore-fsck'] == {'storeid': 'san-ds1', 'mode': 'check', 'remount': '0', 'node': 'node2'}
+    assert q['guests-recover'] == {'guests': '101', 'target': 'node3'}
+    assert got['guests-recover']['body'] == {'guests': [101], 'target': 'node3', 'digest': DIGEST, 'password': 'pw'}
 
 
 def test_every_plan_is_asked_with_the_params_of_its_op(mod):
-    got = _js(mod, '''Object.fromEntries(%s.map(op => [op, crOcPlanQuery(op, crOcPlanParams(op, op === 'domain-create' ? %s : %s))]))'''
-              % (json.dumps(list(PLAN_PARAMS)), json.dumps(DOMAIN_FORM), json.dumps(STORE_FORM)))
+    got = _queries(mod, FORMS)
+    assert set(got) == set(PLAN_PARAMS) == set(FORMS)
     for op, params in PLAN_PARAMS.items():
-        q = got[op]
-        assert q.startswith(f'?op={op}'), q
-        keys = [p.split('=')[0] for p in q[1:].split('&')][1:]
-        assert set(keys) == params, (op, keys)
-    q = dict(p.split('=', 1) for p in got['domain-create'][1:].split('&'))
+        assert set(got[op]) == params, (op, sorted(got[op]))
+    q = got['domain-create']
     # lists comma separated, every value encoded on its own, the flags as 0 and 1
     assert q['nodes'] == 'node1,node2,node3' and q['hb'] == ','.join(HB)
-    assert q['arrays'] == 'array-a,array-b,array-a' and q['name'] == 'SAN%20one'
-    assert (q['packages'], q['aio_autofix'], q['ha_maintenance']) == ('1', '1', '0')
-    q = dict(p.split('=', 1) for p in got['datastore-create'][1:].split('&'))
-    assert q == {'op': 'datastore-create', 'wwid': DATA, 'storeid': 'san-ds1', 'slots': '8', 'snapshot_mode': 'volume-chain'}
+    assert q['arrays'] == 'array-a,array-b,array-a' and q['name'] == 'SAN%20one' and q['array'] == 'array-c'
+    assert (q['packages'], q['aio_autofix'], q['ha_maintenance'], q['guest_trim']) == ('1', '1', '0', '0')
+    assert (q['wwid'], q['storeid'], q['slots'], q['preallocation'], q['region_target']) == (DATA, 'san-ds1', '8', 'full', '4')
+    assert (q['plan_nodes'], q['dead_time']) == ('3', 'standard')
+    assert got['datastore-create'] == {'wwid': DATA, 'storeid': 'san-ds1', 'slots': '8', 'snapshot_mode': 'volume-chain',
+                                       'preallocation': 'off', 'guest_trim': '1', 'space_reclaim': 'off', 'region_pref': 'prefer',
+                                       'plan_nodes': '5'}
+    assert got['heartbeat-release'] == {'wwids': ','.join(HB[:2])} and got['guests-recover'] == {'guests': '101,102', 'target': 'node3'}
+    assert got['datastore-slots'] == {'storeid': 'san-ds1', 'slots': '12', 'stop_guests': '1'}
+
+
+def test_the_write_carries_what_its_plan_was_asked_with(mod):
+    """The digest a write agrees to is the one of the plan read with the same params: every value
+    of the query is in the write, a datastore or node in its path, the flags as booleans."""
+    for forms in (FORMS, OPTIONAL):
+        queries, writes = _queries(mod, forms), _writes(mod, forms)
+        for op, q in queries.items():
+            if op not in writes:
+                continue
+            req = writes[op]
+            body = {k: v for k, v in req['body'].items() if k not in ('digest', 'password', 'typed')}
+            if op == 'domain-create' and 'hb' in body:
+                # the heartbeat LUNs go as {wwid, array}; the query lists both comma separated
+                body['arrays'] = [h['array'] for h in body['hb']]
+                body['hb'] = [h['wwid'] for h in body['hb']]
+            for key in ('storeid', 'node'):
+                if key in q and key not in body:
+                    assert f'/{q[key]}' in req['path'], (op, key)
+                    body[key] = q[key]
+            text = {k: ','.join(map(str, v)) if isinstance(v, list) else ('1' if v is True else '0' if v is False else str(v))
+                    for k, v in body.items()}
+            text = {k: v.replace(' ', '%20') for k, v in text.items()}
+            assert text == q, (op, sorted(set(text.items()) ^ set(q.items())))
 
 
 def _plan(which, **kw):
+    typed = {'domain-create': [DATA[-8:]] + [w[-8:] for w in HB], 'datastore-create': [DATA[-8:]], 'heartbeat-add': [HBX[-8:]],
+             'node-dead': ['node3'], 'datastore-slots': ['san-ds1'], 'datastore-fsck': ['san-ds1']}
     p = {'op': which, 'ok': True, 'digest': DIGEST, 'refusals': [], 'warnings': [], 'infos': [], 'steps': [], 'facts': {},
-         'confirm': {'password': which in ('domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete'),
-                     'type_text': [w[-8:] for w in HB] if which == 'domain-create' else [DATA[-8:]] if which == 'datastore-create' else []}}
+         'confirm': {'password': which not in ('datastore-mount', 'scripts-update', 'maint-rejoin', 'maint-leave', 'datastore-rescan',
+                                               'datastore-evacuate'),
+                     'type_text': typed.get(which, [])}}
     p.update(kw)
     return p
 
 
+DOM_TYPED = [DATA[-8:]] + [w[-8:] for w in HB]
 ARMED_CASES = [
     # (op, plan changes, typed, password, armed)
-    ('domain-create', {}, [w[-8:] for w in HB], 'pw', True),
+    ('domain-create', {}, DOM_TYPED, 'pw', True),
     ('domain-create', {}, [], 'pw', False),                                         # nothing typed
-    ('domain-create', {}, [w[-8:] for w in HB[:2]], 'pw', False),                  # one LUN not confirmed
-    ('domain-create', {}, [HB[1][-8:], HB[0][-8:], HB[2][-8:]], 'pw', False),       # out of order
-    ('domain-create', {}, [w[-8:] for w in HB], '', False),                        # no password
-    ('domain-create', {}, [f' {w[-8:]} ' for w in HB], 'pw', True),                # spaces around are no other text
-    ('domain-create', {'ok': False}, [w[-8:] for w in HB], 'pw', False),
-    ('domain-create', {'refusals': [{'code': 'x', 'severity': 'refusal', 'message': 'no', 'node': None}]}, [w[-8:] for w in HB], 'pw', False),
-    ('domain-create', {'digest': ''}, [w[-8:] for w in HB], 'pw', False),
-    ('domain-create', {'digest': 'AB' * 32}, [w[-8:] for w in HB], 'pw', False),
-    ('domain-create', {'op': 'datastore-create'}, [w[-8:] for w in HB], 'pw', False),
+    ('domain-create', {}, DOM_TYPED[:3], 'pw', False),                             # one LUN not confirmed
+    ('domain-create', {}, [DOM_TYPED[1], DOM_TYPED[0]] + DOM_TYPED[2:], 'pw', False),  # out of order
+    ('domain-create', {}, DOM_TYPED, '', False),                                   # no password
+    ('domain-create', {}, [f' {w} ' for w in DOM_TYPED], 'pw', True),              # spaces around are no other text
+    ('domain-create', {'ok': False}, DOM_TYPED, 'pw', False),
+    ('domain-create', {'refusals': [{'code': 'x', 'severity': 'refusal', 'message': 'no', 'node': None}]}, DOM_TYPED, 'pw', False),
+    ('domain-create', {'digest': ''}, DOM_TYPED, 'pw', False),
+    ('domain-create', {'digest': 'AB' * 32}, DOM_TYPED, 'pw', False),
+    ('domain-create', {'op': 'datastore-create'}, DOM_TYPED, 'pw', False),
     # a plan that formats other LUNs than the ones on screen, or asks for none to be typed
-    ('domain-create', {'confirm': {'password': True, 'type_text': [wwid(0xee)[-8:], HB[1][-8:], HB[2][-8:]]}},
-     [wwid(0xee)[-8:], HB[1][-8:], HB[2][-8:]], 'pw', False),
+    ('domain-create', {'confirm': {'password': True, 'type_text': [wwid(0xee)[-8:]] + DOM_TYPED[1:]}},
+     [wwid(0xee)[-8:]] + DOM_TYPED[1:], 'pw', False),
     ('domain-create', {'confirm': {'password': True, 'type_text': []}}, [], 'pw', False),
+    # the heartbeat LUNs alone, as a plan of the old model asked: the datastore LUN is formatted too
+    ('domain-create', {'confirm': {'password': True, 'type_text': DOM_TYPED[1:]}}, DOM_TYPED[1:], 'pw', False),
     ('datastore-create', {}, [DATA[-8:]], 'pw', True),
     ('datastore-create', {}, [DATA[-8:].upper()], 'pw', False),
     ('datastore-create', {'confirm': {'password': True}}, [], 'pw', False),
@@ -180,13 +341,55 @@ ARMED_CASES = [
     ('datastore-mount', {}, [], '', True),
     ('scripts-update', {}, [], '', True),
     ('scripts-update', {'confirm': {'password': True, 'type_text': []}}, [], '', False),
+    ('heartbeat-add', {}, [HBX[-8:]], 'pw', True),
+    ('heartbeat-add', {'confirm': {'password': True, 'type_text': [HB[0][-8:]]}}, [HB[0][-8:]], 'pw', False),
+    # what is no LUN is typed as the plan has it: a node, a datastore, whole
+    ('node-dead', {}, ['node3'], 'pw', True),
+    ('node-dead', {}, ['node'], 'pw', False),
+    ('node-dead', {}, ['node3'], '', False),
+    ('node-dead', {'confirm': {'password': True}}, [], 'pw', False),
+    ('node-remove', {}, [], 'pw', True),
+    ('node-remove', {'confirm': {'password': False, 'type_text': []}}, [], '', False),
+    ('datastore-slots', {}, ['san-ds1'], 'pw', True),
+    ('datastore-slots', {}, ['san-ds'], 'pw', False),
+    ('datastore-fsck', {'confirm': {'password': True, 'type_text': []}}, [], 'pw', True),
+    ('datastore-fsck', {}, ['san-ds1'], 'pw', True),
+    ('datastore-fsck', {}, [], 'pw', False),
+    ('maint-rejoin', {}, [], '', True),
+    ('datastore-rescan', {}, [], '', True),
+    ('datastore-grow', {}, [], '', False),
+    ('datastore-evacuate', {'confirm': {'password': False, 'type_text': []}}, [], '', True),
+    ('datastore-evacuate', {'confirm': {'password': True, 'type_text': []}}, [], '', False),
 ]
 
 
-def test_start_wants_the_typed_wwids_of_exactly_the_luns_picked_and_the_password(mod):
-    cases = [{'op': op, 'form': _form(op), 'plan': _plan(op, **chg), 'typed': typed, 'pw': pw} for op, chg, typed, pw, _a in ARMED_CASES]
+def test_start_wants_the_typed_texts_of_the_plan_and_the_password(mod):
+    cases = [{'op': op, 'form': FORMS[op], 'plan': _plan(op, **chg), 'typed': typed, 'pw': pw} for op, chg, typed, pw, _a in ARMED_CASES]
     got = _js(mod, '%s.map(c => crOcArmed(c.op, c.form, c.plan, c.typed, c.pw))' % json.dumps(cases))
-    assert got == [a for *_x, a in ARMED_CASES], [(c[0], c[1], g) for c, g in zip(ARMED_CASES, got) if g != c[4]]
+    assert got == [a for *_x, a in ARMED_CASES], [(c[0], c[1], c[2], g) for c, g in zip(ARMED_CASES, got) if g != c[4]]
+
+
+def test_the_typed_texts_come_from_the_plan_and_say_what_they_stand_for(mod):
+    cases = [['domain-create', DOMAIN_FORM, _plan('domain-create')], ['node-dead', FORMS['node-dead'], _plan('node-dead')],
+             ['datastore-slots', FORMS['datastore-slots'], _plan('datastore-slots')],
+             ['regions-apply', {}, {'op': 'regions-apply', 'confirm': {'password': False}}]]
+    got = _js(mod, '%s.map(([op, f, plan]) => crOcConfirm(op, f, plan))' % json.dumps(cases))
+    # a LUN that gets formatted is named whole beside the characters to type
+    assert got[0]['lun'] is True and got[0]['of'] == [DATA] + HB and got[0]['asked'] == DOM_TYPED
+    assert (got[1]['lun'], got[1]['of'], got[1]['asked']) == (False, ['node3'], ['node3'])
+    assert (got[2]['lun'], got[2]['of'], got[2]['same']) == (False, ['san-ds1'], True)
+    # an answer without the list asks for nothing it could be armed with; the route still wants the password
+    assert (got[3]['same'], got[3]['asked'], got[3]['password']) == (False, [], True)
+    flow = _fn(mod, 'CrOcFlow')
+    assert "if (c.lun && i < c.of.length) return crFill(t('ocfs2TypeLast8'), { wwid: c.of[i] || '' });" in flow
+    # a text past the LUNs is the word for the fast dead time
+    assert "if (c.lun) return crFill(t('ocfs2DeadFastTyped'), { text: c.asked[i] });" in flow
+    assert "const w = CR_OC_TYPE_WORD[op];" in flow
+    # the plan's list is read in one place; anywhere else the module only speaks of it
+    typed = _fn(mod, 'crOcTyped')
+    assert 'c && Array.isArray(c.type_text) ? c.type_text.map(String) : null' in typed
+    rest = mod.replace(typed, '')
+    assert all(ln.strip().startswith('//') for ln in rest.split('\n') if 'type_text' in ln)
 
 
 def test_the_flow_sends_nothing_before_it_is_armed(mod):
@@ -197,9 +400,12 @@ def test_the_flow_sends_nothing_before_it_is_armed(mod):
     assert 'CR_OC_WRITES[op](form, { digest: p.digest, password, typed:' in start
     assert "setPassword('');" in start
     assert 'disabled={!armed || sending} data-cr-oc-start={op}' in flow
-    # the only writes of the module: the planned ones, the aio fix and the domain options
+    # the only writes of the module: the planned ones, the aio fix, the domain options and the
+    # options of a datastore with the heartbeat preference of its LUN
     writes = re.findall(r"crOcCall\(getAuthHeaders, '(POST|PUT|DELETE)', `([^`]+)`", mod)
-    assert sorted(writes) == sorted([('POST', '${crOcBase(clusterId)}/aio-fix'), ('PUT', '${crOcBase(clusterId)}/domain/options')])
+    assert sorted(writes) == sorted([('POST', '${crOcBase(clusterId)}/aio-fix'), ('PUT', '${crOcBase(clusterId)}/domain/options'),
+                                     ('PUT', '${crOcBase(clusterId)}/datastores/${encodeURIComponent(ds.storeid)}/options'),
+                                     ('PUT', '${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}')])
     assert mod.count('crOcCall(getAuthHeaders, req.method,') == 1
     assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(edits, stored));" in _fn(mod, 'CrOcOptions')
     aio = _fn(mod, 'CrOcAioDialog')
@@ -440,7 +646,8 @@ def test_the_timer_asks_the_job_list_for_an_admin_until_a_job_seen_running_ended
 
 
 GATE_CASES = [
-    # (role, permissions, standby, switch) -> the wizard (setting up a domain), any write
+    # (role, permissions, standby, switch) -> the wizard (setting up a domain), any write. The switch
+    # comes as the status sends its switches
     (('admin', [], False, True), (True, True)),
     (('admin', [], False, False), (False, False)),           # switch off
     (('admin', [], True, True), (False, False)),             # a standby
@@ -453,12 +660,12 @@ GATE_CASES = [
 
 
 def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod):
-    users = [{'user': {'role': r, 'permissions': p}, 'standby': s, 'on': o} for (r, p, s, o), _w in GATE_CASES]
+    users = [{'user': {'role': r, 'permissions': p}, 'standby': s, 'on': {'enabled': o}} for (r, p, s, o), _w in GATE_CASES]
     got = _js(mod, '%s.map(c => crOcGate(c.user, c.standby, c.on))' % json.dumps(users))
     assert [(g['domain'], g['write']) for g in got] == [w for _c, w in GATE_CASES]
     assert [g['view'] for g in got] == [True, True, True, True, False, True, False, False]
     # the datastore buttons take storage.create and storage.delete on top of cluster.admin
-    mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view', 'storage.create'] }, false, true)")
+    mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view', 'storage.create'] }, false, { enabled: true })")
     assert (mixed['create'], mixed['remove'], mixed['scripts']) == (True, False, False)
     panel = _fn(mod, 'CrOcfs2')
     button = _between(panel, '{body && full && !managed.length && gate.domain && !job && (', 'data-cr-oc-wizard-open')
@@ -528,9 +735,11 @@ def _value(block, key):
 
 
 def _used_keys():
+    # every file of web/src that names one: the panel, its sections and the views beside it
     keys = set()
-    for name in ('cr_ocfs2.js', 'datacenter.js', 'storage.js'):
-        keys |= set(re.findall(r"'(ocfs2[A-Z][A-Za-z0-9]*)'", _read('web', 'src', name)))
+    for name in sorted(os.listdir(os.path.join(ROOT, 'web', 'src'))):
+        if name.endswith('.js') and name != 'translations.js':
+            keys |= set(re.findall(r"'(ocfs2[A-Z][A-Za-z0-9]*)'", _read('web', 'src', name)))
     return keys
 
 
@@ -804,24 +1013,27 @@ def test_runtime_with_storage_view_only_the_status_shows_and_no_node_is_asked(op
     assert not app.errors, app.errors
 
 
-LUNS = {'luns': [
-    {'wwid': w, 'size_bytes': 1024 ** 3, 'vendor': 'EXAMPLE', 'model': 'VDISK', 'serial': f's{i}', 'eligible': True, 'refusals': [],
-     'nodes': {n: {'present': True, 'dm': f'dm-{i}', 'size_bytes': 1024 ** 3, 'active_paths': 2, 'total_paths': 2}
-               for n in ('node1', 'node2', 'node3')}}
-    for i, w in enumerate(HB)] + [
-    {'wwid': wwid(0xbad), 'size_bytes': 100 * 1024 ** 3, 'vendor': 'EXAMPLE', 'model': 'VDISK', 'serial': 'sx', 'eligible': False,
-     'refusals': [{'code': 'lun_is_lvm_pv', 'severity': 'refusal', 'message': 'It is an LVM physical volume on node1.', 'node': 'node1'}],
-     'nodes': {n: {'present': True, 'dm': 'dm-9', 'size_bytes': 100 * 1024 ** 3, 'active_paths': 2, 'total_paths': 2}
-               for n in ('node1', 'node2', 'node3')}}],
+def _lun_entry(w, size, serial, eligible=True, refusals=()):
+    return {'wwid': w, 'size_bytes': size, 'vendor': 'EXAMPLE', 'model': 'VDISK', 'serial': serial, 'eligible': eligible,
+            'refusals': list(refusals),
+            'nodes': {n: {'present': True, 'dm': f'dm-{serial}', 'size_bytes': size, 'active_paths': 2, 'total_paths': 2}
+                      for n in ('node1', 'node2', 'node3')}}
+
+
+LUNS = {'luns': [_lun_entry(w, 1024 ** 3, f's{i}') for i, w in enumerate(HB)] + [
+    _lun_entry(DATA, 100 * 1024 ** 3, 'sd'),
+    _lun_entry(wwid(0xbad), 100 * 1024 ** 3, 'sx', eligible=False,
+               refusals=[{'code': 'lun_is_lvm_pv', 'severity': 'refusal', 'message': 'It is an LVM physical volume on node1.', 'node': 'node1'}])],
     'nodes': {}, 'unread_clusters': [], 'unread_other_clusters': 0}
 PREFLIGHT = {'ok': True, 'versions': {}, 'budget': {}, 'nodes': {},
              'items': [{'code': 'package_install_needed', 'severity': 'info', 'message': 'node2 needs ocfs2-tools.', 'node': 'node2',
                         'packages': ['ocfs2-tools'], 'consent': 'package_install'}]}
 DOMAIN_PLAN = _plan('domain-create', facts={'cluster_name': 'ppexample012', 'threshold': 31, 'dead_time_s': 60, 'budget_s': 40,
-                                             'numbers': {'node1': 1, 'node2': 2, 'node3': 3}, 'placement': {'array-a': 2, 'array-b': 1}},
-                    warnings=[{'code': 'hb_placement', 'severity': 'warning', 'message': 'One array carries 2 of 3 heartbeat LUNs.', 'node': None}],
+                                             'numbers': {'node1': 1, 'node2': 2, 'node3': 3}},
+                    warnings=[{'code': 'regions_one_array', 'severity': 'warning', 'message': 'All heartbeat regions sit on one array.',
+                               'node': None}],
                     steps=[{'id': 'firewall', 'text': 'Create the IPSet and the rule for TCP 7777.'},
-                           {'id': 'mkfs_hb', 'text': 'Format the heartbeat LUNs.'}])
+                           {'id': 'mkfs_data', 'text': 'Format the datastore LUN.'}])
 
 
 def _job(state, steps=1):
@@ -840,8 +1052,9 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     wiz.wait_for(timeout=8000)
-    # nothing on the nodes is read before a click
+    # nothing on the nodes is read before a click; what Proxmox VE support covers is said first
     assert not _gets(app, '/preflight') and not _gets(app, '/luns') and not _gets(app, '/plan')
+    assert wiz.locator('[data-cr-oc-support]').count() == 1
     for n in ('node1', 'node2', 'node3'):
         wiz.locator(f'[data-cr-oc-node="{n}"] input').check()
     wiz.locator('[data-cr-oc-preflight]').click()
@@ -851,42 +1064,65 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     assert wiz.locator('[data-cr-oc-next="pre"]').is_disabled()
     wiz.locator('[data-cr-oc-packages] input').check()
     wiz.locator('[data-cr-oc-next="pre"]').click()
+    # the datastore LUN first, with the array it is on: PegaProx could not tell, so it is named here
+    wiz.locator('[data-cr-oc-luns="data"]').wait_for(timeout=8000)
+    assert wiz.locator(f'[data-cr-oc-pick="{wwid(0xbad)}"]').is_disabled()
+    wiz.locator(f'[data-cr-oc-pick="{DATA}"]').check()
+    assert wiz.locator('[data-cr-oc-next="lun"]').is_disabled()
+    wiz.locator(f'[data-cr-oc-array-input="{DATA}"]').fill('array-c')
+    wiz.locator('[data-cr-oc-next="lun"]').click()
+    wiz.locator('[data-cr-oc-field="storeid"]').fill('san-ds1')
+    wiz.locator('[data-cr-oc-prealloc="full"] input').check()
+    wiz.locator('[data-cr-oc-io-uring]').wait_for(timeout=5000)
+    wiz.locator('[data-cr-oc-next="options"]').click()
+    # two small free LUNs come ticked as heartbeat LUNs; the datastore LUN is none to tick
     wiz.locator('[data-cr-oc-luns="hb"]').wait_for(timeout=8000)
+    assert [wiz.locator(f'[data-cr-oc-hb="{w}"]').is_checked() for w in HB] == [True, True, False]
+    assert wiz.locator(f'[data-cr-oc-hb="{DATA}"]').is_disabled()
     assert wiz.locator(f'[data-cr-oc-hb="{wwid(0xbad)}"]').is_disabled()
+    assert wiz.locator('[data-cr-oc-single]').count() == 0
     wiz.locator('[data-cr-oc-field="name"]').fill('SAN one')
+    wiz.locator(f'[data-cr-oc-hb="{HB[2]}"]').check()
     for w, label in zip(HB, ('array-a', 'array-b', 'array-a')):
-        wiz.locator(f'[data-cr-oc-hb="{w}"]').check()
         wiz.locator(f'[data-cr-oc-array-input="{w}"]').fill(label)
     assert wiz.locator('[data-cr-oc-next="domain"]').is_disabled()
     wiz.locator('[data-cr-oc-check]').click()
     wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
     assert '31' in wiz.locator('[data-cr-nc-kv="oc-facts-domain-create"]').inner_text()
     wiz.locator('[data-cr-oc-next="domain"]').click()
-    wiz.locator('[data-cr-oc-lun-none] input').check()
-    wiz.locator('[data-cr-oc-next="lun"]').click()
-    wiz.locator('[data-cr-oc-io-uring]').wait_for(timeout=5000)
-    wiz.locator('[data-cr-oc-next="options"]').click()
+    # the plan named no kernels and no node for a check: none counts as checked, so the
+    # domain goes on only with the word that the check waits
+    wiz.locator('[data-cr-oc-kq-unchecked]').wait_for(timeout=8000)
+    assert wiz.locator('[data-cr-oc-next="kernel"]').is_disabled()
+    wiz.locator('[data-cr-oc-kq-ack] input').check()
+    wiz.locator('[data-cr-oc-next="kernel"]').click()
     start = wiz.locator('[data-cr-oc-start="domain-create"]')
     start.wait_for(timeout=8000)
     plan_url = [u for u in app.server.urls if '/plan' in u][-1]
     assert f'hb={",".join(HB)}' in plan_url and 'arrays=array-a,array-b,array-a' in plan_url and 'packages=1' in plan_url
-    # the three WWIDs typed and the password, each one missing keeps Start off
+    assert f'wwid={DATA}' in plan_url and 'storeid=san-ds1' in plan_url and 'preallocation=full' in plan_url
+    assert 'array=array-c' in plan_url and 'region_target=4' in plan_url
+    # the four WWIDs typed, the datastore LUN first, and the password; each one missing keeps Start off
     assert start.is_disabled()
-    for i, w in enumerate(HB):
+    for i, w in enumerate([DATA] + HB):
         wiz.locator(f'[data-cr-oc-typed-input="{i}"]').fill(w[-8:])
     assert start.is_disabled()
-    wiz.locator(f'[data-cr-oc-typed-input="1"]').fill('00000000')
+    wiz.locator('[data-cr-oc-typed-input="1"]').fill('00000000')
     wiz.locator('[data-cr-oc-password-input]').fill('secret')
     assert start.is_disabled()
-    wiz.locator(f'[data-cr-oc-typed-input="1"]').fill(HB[1][-8:])
+    wiz.locator('[data-cr-oc-typed-input="1"]').fill(HB[0][-8:])
     assert not app.server.bodies.get(f'{OC}/domain')
     start.click()
     wiz.locator(f'[data-cr-oc-job-id="{JOB_ID}"]').wait_for(timeout=8000)
     body = app.server.bodies[f'{OC}/domain'][-1]
     assert set(body) == WRITES['domain-create'][2]
-    assert body['typed'] == [w[-8:] for w in HB] and body['password'] == 'secret' and body['digest'] == DIGEST
+    assert body['typed'] == DOM_TYPED and body['password'] == 'secret' and body['digest'] == DIGEST
     assert body['hb'] == [{'wwid': HB[0], 'array': 'array-a'}, {'wwid': HB[1], 'array': 'array-b'}, {'wwid': HB[2], 'array': 'array-a'}]
+    # three nodes, planned for no more: the slots are those nodes plus 8 spare
+    assert (body['wwid'], body['array'], body['storeid'], body['slots'], body['preallocation']) == (DATA, 'array-c', 'san-ds1', 11, 'full')
+    assert (body['plan_nodes'], body['dead_time']) == (3, 'standard')
     assert (body['packages'], body['aio_autofix'], body['ha_maintenance']) == (True, True, True)
+    assert (body['kernel_check'], body['kernel_pin_guard']) == ('after', True)
     # read while it runs, not once after it ended
     page.wait_for_timeout(4500)
     assert len(_gets(app, f'/jobs/{JOB_ID}')) >= 2
@@ -899,12 +1135,76 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
     assert not app.errors, app.errors
 
 
+def test_runtime_the_wizard_names_both_arrays_of_an_even_split_and_the_odd_count_of_two_arrays(open_app):
+    arrays = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+              'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
+    regions = {'before': [], 'after': [], 'count_before': 0, 'count_after': 4, 'tolerance_before': 0, 'tolerance_after': 1,
+               'per_array_after': {'array-a': 2, 'array-b': 2}, 'verdict_after': 'half_on', 'half_on_array': 'array-a',
+               'half_on_arrays': ['array-a', 'array-b'], 'primary_array': '', 'arrays': arrays, 'ack_needed': True,
+               'acked': False, 'outcome': 'none'}
+    even = _plan('domain-create', ok=False, facts=dict(DOMAIN_PLAN['facts'], regions=regions),
+                 refusals=[{'code': 'placement_needs_ack', 'severity': 'refusal', 'node': None,
+                            'message': 'SAN A and SAN B would each carry half of the regions.'}])
+    app = open_app(extra=_reads(_status([]), {
+        ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS),
+        ('GET', f'{OC}/plan'): (200, even)}))
+    page = _open_storage(app)
+    page.locator('[data-cr-oc-wizard-open]').click()
+    wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
+    wiz.wait_for(timeout=8000)
+    for n in ('node1', 'node2', 'node3'):
+        wiz.locator(f'[data-cr-oc-node="{n}"] input').check()
+    wiz.locator('[data-cr-oc-preflight]').click()
+    wiz.locator('[data-cr-oc-items="preflight"]').wait_for(timeout=8000)
+    wiz.locator('[data-cr-oc-packages] input').check()
+    wiz.locator('[data-cr-oc-next="pre"]').click()
+    wiz.locator('[data-cr-oc-luns="data"]').wait_for(timeout=8000)
+    wiz.locator(f'[data-cr-oc-pick="{DATA}"]').check()
+    wiz.locator(f'[data-cr-oc-array-input="{DATA}"]').fill('array-a')
+    wiz.locator('[data-cr-oc-next="lun"]').click()
+    wiz.locator('[data-cr-oc-field="storeid"]').fill('san-ds1')
+    wiz.locator('[data-cr-oc-next="options"]').click()
+    wiz.locator('[data-cr-oc-luns="hb"]').wait_for(timeout=8000)
+    wiz.locator('[data-cr-oc-field="name"]').fill('SAN one')
+    for w, label in zip(HB[:2], ('array-a', 'array-b')):
+        wiz.locator(f'[data-cr-oc-array-input="{w}"]').fill(label)
+    # before a check nothing says how many arrays there are
+    target = wiz.locator('[data-cr-nc-field="oc-target"] [data-cr-nc-hint]')
+    assert target.inner_text().startswith('Where the LUNs exist. With 4')
+    wiz.locator('[data-cr-oc-check]').click()
+    wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
+    # two arrays: the default target turns into 5 or 3, and an even split names both arrays
+    assert target.inner_text().startswith('Where the LUNs exist. On two arrays an even count')
+    assert 'half on SAN A and half on SAN B: the outage of either one fences every node' in \
+        wiz.locator('[data-cr-nc-kv="oc-region-moves"]').inner_text()
+    field = wiz.locator('[data-cr-nc-field="oc-primary"]')
+    assert field.locator('.cr-nc-label').inner_text() == 'Array that gets the larger share of the regions'
+    assert 'naming it does not acknowledge the outage of the other one' in field.locator('[data-cr-nc-hint]').inner_text()
+    ack = wiz.locator('[data-cr-oc-ack]')
+    assert ack.inner_text().strip() == 'I understand: an outage of either SAN A or SAN B fences every node of the domain'
+    # ticked, the next check carries it
+    ack.locator('input').check()
+    asked = len([u for u in app.server.urls if '/plan' in u])
+    wiz.locator('[data-cr-oc-check]').click()
+    wiz.locator('[data-cr-oc-plan="domain-create"]').wait_for(timeout=8000)
+    plans = [u for u in app.server.urls if '/plan' in u]
+    assert len(plans) == asked + 1 and 'placement_ack=1' in plans[-1]
+    assert not app.errors, app.errors
+
+
+def _menu(page, dom, storeid, action):
+    """One action of a datastore's menu, which opens on the page body."""
+    dom.locator(f'[data-cr-oc-menu-open="{storeid}"]').click()
+    page.locator(f'[data-cr-oc-menu-of="{storeid}"] [data-cr-oc-action="{action}"]').click()
+
+
 def test_runtime_a_refused_plan_offers_no_start_and_a_plan_for_other_luns_neither(open_app):
     refused = _plan('datastore-delete', ok=False, refusals=[{'code': 'storage_in_use', 'severity': 'refusal',
                                                              'message': 'VM 101 has a disk on san-ds1.', 'node': None}])
     app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{OC}/plan'): (200, refused)}))
     page = _open_storage(app)
-    page.locator('[data-cr-oc-remove="san-ds1"]').click()
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'remove')
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
     dlg.locator('[data-cr-oc-items="refusals"]').wait_for(timeout=8000)
     assert dlg.locator('[data-cr-oc-start="datastore-delete"]').is_disabled()
@@ -913,10 +1213,8 @@ def test_runtime_a_refused_plan_offers_no_start_and_a_plan_for_other_luns_neithe
     dlg.locator('[data-cr-oc-dialog-close="datastore-delete"]').click()
     # a plan that would format another LUN than the one picked: nothing to type, nothing to start
     other = _plan('datastore-create', confirm={'password': True, 'type_text': [wwid(0xee)[-8:]]})
-    luns = copy.deepcopy(LUNS)
-    luns['luns'][0]['wwid'] = DATA
     app.server.extra[('GET', f'{OC}/plan')] = (200, other)
-    app.server.extra[('GET', f'{OC}/luns')] = (200, luns)
+    app.server.extra[('GET', f'{OC}/luns')] = (200, LUNS)
     page.locator('[data-cr-oc-add="ppexample012"]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-create"]')
     dlg.locator(f'[data-cr-oc-pick="{DATA}"]').check()

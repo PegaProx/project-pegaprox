@@ -361,6 +361,13 @@ def _migrate_vm_cross_cluster(src_mgr, tgt_mgr, vmid, vm_type, storage_map, net_
             # PVE remote_migrate uses colon separator (same as target-storage)
             target_bridge = ','.join(f"{s}:{t}" for s, t in net_map.items())
 
+        # MK Dec 2026 - not onto an OCFS2 datastore of the target at its fill limit
+        from pegaprox.core import ocfs2_fill
+        fill = ocfs2_fill.remote_refusal(src_mgr, vm_node, vmid, vm_type, getattr(tgt_mgr, 'id', None),
+                                         target_storage)
+        if fill:
+            return False, fill
+
         # create temp token on target for migration auth
         # fix (audit): the name used to be the fixed string 'pegaprox-sr', and the cleanup then
         # deleted BY NAME after a one-hour grace. Two failovers running at once, or one

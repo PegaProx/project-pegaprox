@@ -17,12 +17,17 @@
     /etc/fstab taken with it goes once the file matches it again, and an entry for the same
     mountpoint someone else wrote stops the edit
   * without a test root it runs as root only
-  * Python's list of paths and modes (ocfs2_files.ALLOWED) is the installer's
+  * Python's list of paths and modes (ocfs2_files.ALLOWED) is the installer's, plus the
+    reclaim list of the nightly trim; an fstab entry without the trim marker of bundle 2 is
+    refused
   * parse_install() reads only the whole answer as success
 
 MK Nov 2026
 """
+import base64
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 
@@ -374,6 +379,49 @@ def test_pythons_list_of_paths_is_the_installers(box):
         assert F.mode_of(p) is None
         out = box.run(f'pegaprox-ocfs2-manifest 1\nmode apply\nremove {p}\nend 1\n')
         assert out.returncode == 3 and 'not a path this installer removes' in out.stdout, p
+
+
+RECLAIM = '/etc/pegaprox/ocfs2/reclaim'
+
+
+def test_the_installers_own_list_is_pythons_and_the_reclaim_list():
+    with open(INSTALLER) as fh:
+        text = fh.read()
+    body = text[text.index('mode_of() {'):text.index('own_dir() {')]
+    arms = {}
+    for paths, mode in re.findall(r'\n\s+(/[^)]+)\)\s+echo (0[0-9]{3}) ;;', body):
+        for p in re.split(r'\|\\?\s*', paths.replace('\\\n', '')):
+            if p and '*' not in p:
+                arms[p] = int(mode, 8)
+    # the reclaim list is rendered with the domain files; until it is, it is the one extra path
+    want = dict(F.ALLOWED)
+    want.setdefault(RECLAIM, 0o644)
+    assert arms == want
+
+
+def test_the_reclaim_list_is_written_with_its_one_mode_and_no_suffix_takes_its_place(box):
+    out = box.run(F.manifest({F.DOMAIN_CONF: 'x'})[0].replace(F.DOMAIN_CONF, RECLAIM))
+    assert out.returncode == 0 and box.read(RECLAIM) == 'x', out.stdout
+    assert oct(os.stat(box.p(RECLAIM)).st_mode & 0o7777) == oct(0o644)
+    data = b'FORMAT=1\nOFF=\n'
+    rec = f'{hashlib.sha256(data).hexdigest()} {base64.b64encode(data).decode()}'
+    for bad in (f'file {RECLAIM} 0755 {rec}', f'file {RECLAIM}.d 0644 {rec}', f'file {RECLAIM}/x 0644 {rec}'):
+        out = box.run(f'pegaprox-ocfs2-manifest 1\nmode apply\n{bad}\nend 1\n')
+        assert out.returncode == 3, bad
+
+
+def test_an_fstab_entry_without_the_trim_marker_is_refused(box):
+    line = F.fstab_line(STOREID, DATA, 4096)
+    assert line.split()[3].endswith(',X-fstrim.notrim')
+    before = box.tree()
+    for opts in (line.split()[3].replace(',X-fstrim.notrim', ''), line.split()[3] + ',discard',
+                 line.split()[3].replace('X-fstrim', 'x-fstrim')):
+        old = ' '.join(line.split()[:3] + [opts] + line.split()[4:])
+        out = box.run(f'pegaprox-ocfs2-manifest 1\nmode apply\nfstab-set {STOREID} {old}\nend 1\n')
+        assert out.returncode == 3 and 'options other than PegaProx sets' in out.stdout, opts
+    assert box.tree() == before
+    out, res = box.install(fstab_set={STOREID: line})
+    assert res['ok'] and box.read('etc/fstab').splitlines()[-1] == line
 
 
 @pytest.mark.parametrize('rc, out, why', [

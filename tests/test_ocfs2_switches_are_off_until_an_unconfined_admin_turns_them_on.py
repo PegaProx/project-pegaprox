@@ -1,9 +1,10 @@
-"""The two OCFS2 switches: ocfs2_enabled and ocfs2_online_grow.
+"""The OCFS2 switches: ocfs2_enabled, and on top of it ocfs2_online_grow,
+ocfs2_online_regions and ocfs2_fast_clone.
 
-  a) Both are off on a new installation, in GET /api/settings/server and to the accessor
-     the jobs will ask. The accessor never raises: a setting that is missing, cannot be
-     read, or holds anything but true (the string "true", 1) is off. Online grow is on
-     only while the main switch is on as well.
+  a) All are off on a new installation, in GET /api/settings/server and to the accessors
+     the jobs will ask. An accessor never raises: a setting that is missing, cannot be
+     read, or holds anything but true (the string "true", 1) is off. Online grow, online
+     region changes and fast clone are on only while the main switch is on as well.
   b) POST /api/settings/server turns them over, JSON only, like the other switches of the
      form. A value that is not a clear yes or no is refused with 400 before anything of
      that save lands; the string "false" never switches one on.
@@ -25,7 +26,12 @@ from pegaprox.core import ocfs2_state as st
 from tests.conftest import _seed_tenant, _seed_user
 
 SETTINGS = '/api/settings/server'
-KEYS = ('ocfs2_enabled', 'ocfs2_online_grow')
+KEYS = ('ocfs2_enabled', 'ocfs2_online_grow', 'ocfs2_online_regions', 'ocfs2_fast_clone')
+MISSING = dict.fromkeys(KEYS, 'missing')
+# the switches on top of the main one, with the accessor a job asks and their name in switches()
+ON_TOP = [('ocfs2_online_grow', st.online_grow_enabled, 'online_grow'),
+          ('ocfs2_online_regions', st.online_regions_enabled, 'online_regions'),
+          ('ocfs2_fast_clone', st.fast_clone_enabled, 'fast_clone')]
 
 
 @pytest.fixture
@@ -49,13 +55,13 @@ def _audit(db):
 
 # --- a) off by default ---------------------------------------------------------------------
 
-def test_both_are_off_on_a_new_installation(admin, db):
+def test_all_are_off_on_a_new_installation(admin, db):
     r = admin.get(SETTINGS)
     assert r.status_code == 200
     body = r.get_json()
-    assert body['ocfs2_enabled'] is False and body['ocfs2_online_grow'] is False
-    assert st.datastores_enabled() is False and st.online_grow_enabled() is False
-    assert st.switches() == {'enabled': False, 'online_grow': False}
+    assert all(body[k] is False for k in KEYS)
+    assert st.datastores_enabled() is False and not any(fn() for _k, fn, _n in ON_TOP)
+    assert st.switches() == {'enabled': False, 'online_grow': False, 'online_regions': False, 'fast_clone': False}
 
 
 @pytest.mark.parametrize('stored', ['true', 1, 'yes', [True], {'on': True}])
@@ -71,7 +77,7 @@ def test_a_setting_that_cannot_be_read_is_off_and_does_not_raise(db, monkeypatch
     def broken(*a, **kw):
         raise RuntimeError('database is locked')
     monkeypatch.setattr(type(db), 'get_server_setting', broken)
-    assert st.datastores_enabled() is False and st.online_grow_enabled() is False
+    assert st.datastores_enabled() is False and not any(fn() for _k, fn, _n in ON_TOP)
 
 
 def test_an_unknown_switch_is_off(db):
@@ -79,27 +85,31 @@ def test_an_unknown_switch_is_off(db):
     assert st.switch_on('ocfs2_something') is False
 
 
-def test_online_grow_needs_the_main_switch_as_well(db):
-    db.save_server_setting('ocfs2_online_grow', True)
-    assert st.online_grow_enabled() is False
+@pytest.mark.parametrize('key, enabled, name', ON_TOP)
+def test_a_switch_on_top_needs_the_main_switch_as_well(db, key, enabled, name):
+    db.save_server_setting(key, True)
+    assert enabled() is False and st.switches()[name] is False
     db.save_server_setting('ocfs2_enabled', True)
-    assert st.online_grow_enabled() is True
-    assert st.switches() == {'enabled': True, 'online_grow': True}
+    assert enabled() is True
+    assert st.switches() == dict({'enabled': True, 'online_grow': False, 'online_regions': False,
+                                  'fast_clone': False}, **{name: True})
+    # each sits on the main switch alone, not on another of them
+    assert [fn() for k, fn, _n in ON_TOP if k != key] == [False, False]
 
 
 # --- b) saving them ------------------------------------------------------------------------
 
 def test_an_admin_turns_them_on_and_off(admin, db):
-    r = admin.post(SETTINGS, json={'ocfs2_enabled': True, 'ocfs2_online_grow': True})
+    r = admin.post(SETTINGS, json=dict.fromkeys(KEYS, True))
     assert r.status_code == 200, r.get_data(as_text=True)
-    assert _stored(db) == {'ocfs2_enabled': True, 'ocfs2_online_grow': True}
-    assert st.online_grow_enabled() is True
-    assert admin.get(SETTINGS).get_json()['ocfs2_enabled'] is True
+    assert _stored(db) == dict.fromkeys(KEYS, True)
+    assert all(fn() for _k, fn, _n in ON_TOP)
+    assert all(admin.get(SETTINGS).get_json()[k] is True for k in KEYS)
 
     r = admin.post(SETTINGS, json={'ocfs2_enabled': False})
     assert r.status_code == 200
     assert _stored(db)['ocfs2_enabled'] is False
-    assert st.datastores_enabled() is False and st.online_grow_enabled() is False
+    assert st.datastores_enabled() is False and not any(fn() for _k, fn, _n in ON_TOP)
 
 
 @pytest.mark.parametrize('value', ['false', 'False', '0', 'no', 'off', '', 0, False])
@@ -123,7 +133,7 @@ def test_a_value_that_is_no_clear_yes_or_no_is_refused_before_anything_lands(adm
                                    else 'ocfs2_online_grow': True})
     assert r.status_code == 400
     assert r.get_json()['code'] == 'INVALID_FIELD' and r.get_json()['field'] == key
-    assert _stored(db) == {'ocfs2_enabled': 'missing', 'ocfs2_online_grow': 'missing'}
+    assert _stored(db) == MISSING
     assert db.get_server_setting('smtp_from_name') != 'Renamed'
     assert _audit(db) == []
 
@@ -187,14 +197,17 @@ def test_a_caller_without_admin_settings_never_gets_there(api, db):
 def test_each_change_is_audited_with_who_and_which(admin, db):
     admin.post(SETTINGS, json={'ocfs2_enabled': True})
     admin.post(SETTINGS, json={'ocfs2_enabled': True, 'ocfs2_online_grow': True})
+    admin.post(SETTINGS, json={'ocfs2_online_regions': True, 'ocfs2_fast_clone': True})
     admin.post(SETTINGS, json={'ocfs2_enabled': False})
     assert sorted(_audit(db)) == sorted([('root', 'OCFS2 datastores switched on'),
                                          ('root', 'OCFS2 online grow switched on'),
+                                         ('root', 'OCFS2 online region changes switched on'),
+                                         ('root', 'OCFS2 fast clone switched on'),
                                          ('root', 'OCFS2 datastores switched off')])
 
 
-def test_a_save_that_changes_neither_writes_no_entry_for_them(admin, db):
-    admin.post(SETTINGS, json={'ocfs2_enabled': False, 'ocfs2_online_grow': False, 'smtp_from_name': 'X'})
+def test_a_save_that_changes_none_writes_no_entry_for_them(admin, db):
+    admin.post(SETTINGS, json=dict(dict.fromkeys(KEYS, False), smtp_from_name='X'))
     assert _audit(db) == []
 
 
@@ -219,7 +232,7 @@ def test_a_config_restore_leaves_them_as_they_are_here(api, seed, db):
     from test_sec_low_migrations import _ADMIN_PW, _BACKUP_PW, _admin_with_password
     client = _admin_with_password(api, seed)
     backup = {'version': 'test', 'export_date': '2026-11-20T10:00:00',
-              'server_settings': {'ocfs2_enabled': True, 'ocfs2_online_grow': True, 'smtp_from_name': 'Restored'}}
+              'server_settings': dict(dict.fromkeys(KEYS, True), smtp_from_name='Restored')}
     blob = settings_api._encrypt_backup(json.dumps(backup), _BACKUP_PW)
     for mode in ('merge', 'overwrite'):
         r = client.post('/api/config/restore', content_type='multipart/form-data',
@@ -227,7 +240,7 @@ def test_a_config_restore_leaves_them_as_they_are_here(api, seed, db):
                               'backup_file': (io.BytesIO(blob), 'x.pegabackup')})
         assert r.status_code == 200, r.get_data(as_text=True)
         assert db.get_server_setting('smtp_from_name') == 'Restored'
-        assert _stored(db) == {'ocfs2_enabled': 'missing', 'ocfs2_online_grow': 'missing'}
+        assert _stored(db) == MISSING
         assert st.datastores_enabled() is False
 
 

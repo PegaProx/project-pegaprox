@@ -546,10 +546,11 @@ def _run_deploy(dep_id, cluster_id, node, template_id, storage, vmid, vm_name):
         # the volid passed to qm set is built from the (now-quoted) storage
         # plus the vmid integer; quote the whole arg as a unit so a hostile
         # storage value can't escape.
-        # aio is a fixed ',aio=native' when the storage is on an OCFS2 datastore, '' elsewhere
+        # aio is a fixed ',aio=native' when the storage is on an OCFS2 datastore, '' elsewhere,
+        # with the datastore's discard and error policy; the volume carries no option of its own
         from pegaprox.background import ocfs2_aio
         scsi_vol = _imported_volume(imported, storage, vmid_i)
-        scsi_arg = shlex.quote(scsi_vol + ocfs2_aio.attach_suffix(cluster_id, scsi_vol))
+        scsi_arg = shlex.quote(scsi_vol + ocfs2_aio.attach_suffix(cluster_id, scsi_vol, options=''))
         ide_arg = shlex.quote(f"{storage}:cloudinit")
         run(
             f"qm set {vmid_i} --scsihw virtio-scsi-pci "
@@ -798,6 +799,12 @@ def deploy(cluster_id):
         return jsonify({'error': 'the template has no valid cores, memory or disk size'}), 400
     if _t_cores < 1 or _t_mem < 1 or _t_disk < 1:
         return jsonify({'error': 'the template has no valid cores, memory or disk size'}), 400
+    # MK Dec 2026 - qm importdisk copies the image onto the storage: not onto an OCFS2
+    # datastore at its fill limit, or one whose level cannot be read
+    from pegaprox.core import ocfs2_fill
+    _fill = ocfs2_fill.refusal(mgr, cluster_id, [storage], 'template deploy')
+    if _fill:
+        return jsonify({'error': _fill, 'code': ocfs2_fill.LOCK_CODE}), 409
     dep_id = uuid.uuid4().hex[:12]
 
     def _deploy_alive():

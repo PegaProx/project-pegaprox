@@ -13,9 +13,19 @@ What the stubs answer comes from small state files a test changes:
   state/busy           present: umount says the target is busy, fuser lists a process
   state/units/<u>      "<enabled> <active>" of a unit for systemctl
   state/gone-<u>       present: systemd has no file for the unit (LoadState not-found)
-  state/sb/<wwid>      the row mounted.ocfs2 -d prints for that LUN ("-" for none)
+  state/sb/<wwid>      the row mounted.ocfs2 -d prints for that LUN ("-" for none); without a
+                       device it lists every map as /dev/mapper/<wwid> and each of its paths
+  state/sb-extra       rows that list appends (a copy of a LUN on another device)
+  state/fnodes         the Nodes column of mounted.ocfs2 -f (default: the three nodes)
+  state/hb/<wwid>[.k]  the slot rows of debugfs.ocfs2 -R hb, per call k when there is one
+  state/hbfail-<wwid>  present: that read fails
+  state/fsck-rc        the exit of fsck.ocfs2 (0 without)
+  state/fstrim-fail    present: fstrim fails
   state/quorate        present: pvecm status says Quorate: Yes
   state/apt-sim        what apt-get -s prints
+
+domain_conf_v2() and store_conf_v2() write the format 2 files as literal text, key by key in
+the layout PegaProx renders them.
 """
 import functools
 import os
@@ -29,13 +39,36 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.join(ROOT_DIR, 'packaging', 'ocfs2')
 STOREID = 'ocfsdata'
 EXTRA_TOOLS = ('cmp', 'base64', 'mktemp', 'mv', 'rm', 'chmod', 'cp', 'sync', 'sort', 'date', 'rmdir', 'ln',
-               'setsid', 'dirname', 'basename', 'true', 'false', 'ls', 'id', 'chown', 'truncate')
+               'setsid', 'dirname', 'basename', 'true', 'false', 'ls', 'id', 'chown', 'truncate', 'flock')
 
 DOMAIN_ROW = {'name': CLUSTER, 'threshold': 61,
-              'hb_luns': [{'wwid': w, 'array': 'array-a', 'region': r} for w, r in zip(HB, REGIONS)],
+              'regions': [{'wwid': w, 'uuid': r, 'role': 'heartbeat', 'position': i}
+                          for i, (w, r) in enumerate(zip(HB, REGIONS), 1)],
               'nodes': [{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in NODES.items()]}
 DATASTORE_ROW = {'storeid': STOREID, 'wwid': DATA, 'fs_uuid': DATA_UUID, 'size_bytes': SIZES[DATA],
                  'localalloc_mb': 4096}
+
+
+def domain_conf_v2(wwids, uuids, conf_sha256, configfs_sha256, *, cluster=CLUSTER, targets='', ha=1, held=''):
+    """domain.conf in format 2 as text. The hashes are one value or a list of two."""
+    def joined(v):
+        return v if isinstance(v, str) else ','.join(v)
+    return '\n'.join([F.HEADER, 'FORMAT=2', f'CLUSTER={cluster}', f'HB_WWIDS={joined(wwids)}',
+                      f'REGION_UUIDS={joined(uuids)}', f'TARGETS={joined(targets)}', f'HA_MAINTENANCE={ha}',
+                      f'CONF_SHA256={joined(conf_sha256)}', f'CONFIGFS_SHA256={joined(configfs_sha256)}',
+                      f'HELD={joined(held)}']) + '\n'
+
+
+def store_conf_v2(storeid=STOREID, wwid=DATA, uuid=DATA_UUID, *, offline='fsck', oid='0123456789abcdef',
+                  since=1764547200, mode='check', node='node1', remount=1, reenable=STOREID, size=SIZES[DATA]):
+    """<storeid>.conf in format 2: the datastore with its offline hold"""
+    lines = [F.HEADER, 'FORMAT=2', f'STOREID={storeid}', f'WWID={wwid}', f'UUID={uuid}', f'CLUSTER={CLUSTER}',
+             f'MOUNTPOINT=/mnt/pve/{storeid}', f'MIN_SIZE={size}']
+    for k, v in (('OFFLINE', offline), ('OFFLINE_ID', oid), ('OFFLINE_SINCE', since), ('FSCK_MODE', mode),
+                 ('FSCK_NODE', node), ('REMOUNT', remount), ('REENABLE', reenable)):
+        if v is not None:
+            lines.append(f'{k}={v}')
+    return '\n'.join(lines) + '\n'
 
 
 @functools.lru_cache(maxsize=None)
@@ -86,6 +119,7 @@ class ScriptNode(NodeRoot):
             os.makedirs(os.path.dirname(dev), exist_ok=True)
             with open(dev, 'wb') as fh:
                 fh.truncate(SIZES[w])
+            self.f(f'sys/block/{dm}/queue/logical_block_size', '512\n')
             for d, target in (('dev/disk/by-id', f'../../{dm}'), ('dev/mapper', f'../{dm}')):
                 os.makedirs(self.path(d), exist_ok=True)
                 name = f'dm-uuid-mpath-{w}' if 'by-id' in d else w
@@ -195,11 +229,11 @@ class ScriptNode(NodeRoot):
               case $1 in --mountpoint) mp=$2; shift ;; -o) cols=$2; shift ;; esac
               shift
             done
-            while read -r m t d; do
+            while read -r m t d o; do
               [ "$m" = "$mp" ] || continue
               out=
               for c in $(echo "$cols" | tr , ' '); do
-                case $c in FSTYPE) v=$t ;; MAJ:MIN) v=${{d:-0:0}} ;; TARGET) v=$m ;; *) exit 1 ;; esac
+                case $c in FSTYPE) v=$t ;; MAJ:MIN) v=${{d:-0:0}} ;; TARGET) v=$m ;; OPTIONS) v=${{o:-rw,noatime}} ;; *) exit 1 ;; esac
                 out="$out${{out:+ }}$v"
               done
               echo "$out"
@@ -261,12 +295,33 @@ class ScriptNode(NodeRoot):
         ''')
 
         self.rec('mounted.ocfs2', f'''\
+            if [ "$1" = -d ] && [ $# -eq 1 ]; then
+              [ ! -e "{st}/sbscan-fail" ] || exit 1
+              printf '%-48s%-7s%-14s%-3s%-34s%s\\n' Device Stack Cluster F UUID Label
+              for f in "{st}"/sb/*; do
+                w=${{f##*/}}
+                row=$(sed -n 2p "$f")
+                [ -n "$row" ] || continue
+                rest=$(printf '%s\\n' "$row" | sed 's/^[^ ]* *//')
+                dm=$(readlink "{root}/dev/disk/by-id/dm-uuid-mpath-$w" 2>/dev/null) || continue
+                dm=${{dm##*/}}
+                printf '%-48s%s\\n' "/dev/mapper/$w" "$rest"
+                for sl in "{root}/sys/block/$dm/slaves"/*; do
+                  [ -e "$sl" ] || continue
+                  printf '%-48s%s\\n' "/dev/${{sl##*/}}" "$rest"
+                done
+              done
+              [ ! -f "{st}/sb-extra" ] || cat "{st}/sb-extra"
+              exit 0
+            fi
             for a; do d=$a; done
             w=${{d##*/dm-uuid-mpath-}}
             if [ "$1" = -f ]; then
-              awk -v d="$d" 'BEGIN {{ f = "%-" (length(d) + 2) "s%-7s%-14s%-3s%s\\n"
+              nodes="node1, node2, node3"
+              [ ! -f "{st}/fnodes" ] || nodes=$(cat "{st}/fnodes")
+              awk -v d="$d" -v n="$nodes" 'BEGIN {{ f = "%-" (length(d) + 2) "s%-7s%-14s%-3s%s\\n"
                 printf f, "Device", "Stack", "Cluster", "F", "Nodes"
-                printf f, d, "o2cb", "{CLUSTER}", "G", "node1, node2, node3" }}'
+                printf f, d, "o2cb", "{CLUSTER}", "G", n }}'
               exit 0
             fi
             [ -f "{st}/sb/$w" ] || exit 1
@@ -290,8 +345,32 @@ class ScriptNode(NodeRoot):
         ''')
         self.flag('quorate')
         for t in ('wipefs', 'pvs', 'mkfs.ocfs2', 'o2cb', 'sysctl', 'journalctl', 'qemu-img', 'qemu-io', 'apt-get',
-                  'apt-mark', 'apt-cache', 'debugfs.ocfs2'):
+                  'apt-mark', 'apt-cache'):
             self.rec(t)
+        # the slot rows of a heartbeat region; the other commands of debugfs answer nothing
+        self.rec('debugfs.ocfs2', f'''\
+            [ "$1 $2" = "-R hb" ] || exit 0
+            for a; do d=$a; done
+            w=${{d##*/dm-uuid-mpath-}}
+            [ ! -e "{st}/hbfail-$w" ] || exit 1
+            n=0
+            [ ! -f "{st}/hbn-$w" ] || n=$(cat "{st}/hbn-$w")
+            echo $((n + 1)) > "{st}/hbn-$w"
+            printf '\\t%4s: %4s %16s %16s %8s\\n' node node seq generation checksum
+            if [ -f "{st}/hb/$w.$n" ]; then cat "{st}/hb/$w.$n"; elif [ -f "{st}/hb/$w" ]; then cat "{st}/hb/$w"; fi
+        ''')
+        self.rec('fsck.ocfs2', f'''\
+            for a; do d=$a; done
+            echo "Checking OCFS2 filesystem in $d"
+            rc=0
+            [ ! -f "{st}/fsck-rc" ] || rc=$(cat "{st}/fsck-rc")
+            exit "$rc"
+        ''')
+        self.rec('fstrim', f'''\
+            for a; do mp=$a; done
+            if [ -e "{st}/fstrim-fail" ]; then echo "fstrim: $mp: the discard operation is not supported" >&2; exit 1; fi
+            echo "$mp: 1 GiB (1073741824 bytes) trimmed"
+        ''')
         self.rec('blkid', 'exit 2\n')
         self.rec('dpkg-query', 'printf "install ok installed 1.0-1"\n')
 

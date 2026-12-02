@@ -19,7 +19,6 @@ import re
 
 import pytest
 
-from pegaprox.core import ocfs2_state as S
 from pegaprox.core import ocfs2_steps as T
 from _ocfs2_node import CLUSTER, stub
 from _ocfs2_scripts import STOREID, ScriptNode
@@ -27,6 +26,7 @@ from _ocfs2_scripts import STOREID, ScriptNode
 MP = f'/mnt/pve/{STOREID}'
 DROPIN = 'etc/systemd/system/o2cb.service.d/50-pegaprox.conf'
 HELD = 'run/pegaprox-ocfs2/o2cb-50-pegaprox.conf'
+STOPPABLE = 'run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf'
 KEPT = 'var/lib/pegaprox/ocfs2-sysctl-before'
 
 
@@ -86,12 +86,12 @@ def _silent_systemd(node):
     node.rec('systemctl', 'case $1 in is-active|is-enabled) exit 1 ;; esac\n')
 
 
-def test_o2cb_whose_state_is_not_told_is_not_stopped_and_gets_its_drop_in_back(node):
+def test_o2cb_whose_state_is_not_told_is_not_stopped_and_its_stop_is_refused_again(node):
     node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
     _silent_systemd(node)
     res = _run(node, T.units(['o2cb-stop']))
     assert not res['ok'] and 'did not stop (it is unknown)' in res['error'], res
-    assert os.path.exists(node.path(DROPIN)) and not os.path.exists(node.path(HELD))
+    assert os.path.exists(node.path(DROPIN)) and not os.path.exists(node.path(STOPPABLE))
 
 
 def test_a_unit_whose_state_is_not_told_did_not_stop(node):
@@ -151,11 +151,20 @@ def _waits(text):
 def test_the_region_step_waits_longer_than_its_commands_may_take():
     text = T.script('region')
     sb, = _waits(text.split('_sb() {', 1)[1].split('\n}\n', 1)[0])
-    add, = _waits(text.split('o2cb add-heartbeat', 1)[0].rsplit('\n', 1)[1] + ' ')
+    add, = _waits(text.split('o2cb add-heartbeat "$CLUSTER" "$BYID$w"', 1)[0].rsplit('\n', 1)[1] + ' ')
     mode, = _waits(text.split('o2cb heartbeat-mode', 1)[0].rsplit('\n', 1)[1] + ' ')
-    for n in range(1, S.HB_LUNS_MAX + 1):
+    scan = int(re.search(r'_bounded (\d+) mounted\.ocfs2 -d\n', text).group(1))
+    drop, = _waits(text.split('o2cb remove-heartbeat', 1)[0].rsplit('\n', 1)[1] + ' ')
+    # the online gets 60 s and 20 per region, then up to 20 tries a second apart
+    online = re.search(r'_bounded \$\(\((\d+) \+ (\d+) \* \$\{#items\[@\]\}\)\) o2cb.init online', text)
+    base, per = int(online.group(1)), int(online.group(2))
+    for n in range(1, T.REGION_CALL_MAX + 1):
         wwids = [f'36001405000000000000000000000{i:04d}' for i in range(n)]
-        assert T.regions(CLUSTER, wwids).timeout > n * (sb + add) + mode, n
+        assert T.region_add(CLUSTER, wwids, online=False, mode_global=True).timeout > n * (sb + add) + mode, n
+        assert T.region_add(CLUSTER, wwids, online=True).timeout > n * (sb + add) + scan + base + per * n + 20, n
+        uuids = [f'{i:032X}' for i in range(1, n + 1)]
+        # a removal may put each region back by its UUID as well
+        assert T.region_remove(CLUSTER, uuids).timeout > n * drop + scan + base + per * n + 20 + n * add, n
 
 
 def test_o2cb_stop_gets_the_time_of_both_reloads_and_the_stop():

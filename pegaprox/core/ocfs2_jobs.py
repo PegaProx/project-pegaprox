@@ -55,6 +55,10 @@ LEASE_UNREAD = 'Whether this job still holds its lease could not be read; it wri
 # one command held back: the job goes on where its steps allow it, the next command tries again
 LEASE_NOT_PUSHED = "The job's lease could not be pushed out over the command's deadline"
 
+# the jobs that change the heartbeat regions of a domain on running nodes or in the rows
+REGION_KINDS = frozenset(('domain-create', 'datastore-create', 'datastore-import', 'datastore-delete',
+                          'heartbeat-add', 'heartbeat-release', 'regions-apply'))
+
 _board = nodejobs.Board('ocfs2')
 
 # the clocks of the keeper and of finish(); the tests set them
@@ -270,3 +274,19 @@ def launch(run, fn, *args):
     except Exception:
         run.finish('failed', 'The job could not be started')
         raise Refused('The job could not be started', 503)
+
+
+def run_inline(run, fn, *args):
+    """fn(run, *args) on the calling thread, for a caller that waits for the job anyway (the
+    leave inside an evacuation). The row ends the way launch() ends it; returns the state it
+    ended in."""
+    try:
+        fn(run, *args)
+    except Exception as e:
+        log.error(f"[OCFS2] job {run.id} broke off: {type(e).__name__}: {e}", exc_info=True)
+        run.log('job', 'failed', 'The job broke off - see the PegaProx log')
+        run.finish('failed', 'The job broke off - see the PegaProx log')
+    finally:
+        if run.ended is None:
+            run.finish('failed', 'The job ended without saying how')
+    return run.ended
