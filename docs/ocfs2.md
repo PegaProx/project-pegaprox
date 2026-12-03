@@ -476,7 +476,13 @@ after with what each array carries. On their own:
 - **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`),
 - **Rebalance or Repair regions** (`POST .../regions`): picks the regions again, removes
   a dead one, takes the regions the nodes run into the database (`adopt`), and rewrites
-  cluster.conf of a node that was down during a change. With **Take the domain down for
+  cluster.conf of a node that was down during a change. Where a dead or failed region
+  leaves and the regions fall short of the target, it takes a free heartbeat LUN this
+  domain had before back in the same job, as it is (`facts.regions.take_back`, the checks
+  of Add heartbeat LUN, no mkfs), after the failed region left: the new region takes its
+  number and clears its mark. Only where the failed regions can leave first, more than 3
+  staying with anything mounted: no heartbeat LUN is added while o2cb keeps a failed
+  region. With **Take the domain down for
   it** (`offline`) the job takes the domain down on every node first and brings it back
   at its end ([The domain down for a job](#the-domain-down-for-a-job)): the way out when a
   region LUN is gone for good at 3 regions. It removes a region whose LUN has no map or no
@@ -488,6 +494,13 @@ after with what each array carries. On their own:
   read again and the formatting runs before the domain goes down. With nothing to take, two
   regions stay two (`regions_two`, with what to map), one stays one (`regions_single`).
   `facts.regions.remove` names every region it removes.
+
+A heartbeat LUN PegaProx formats is labelled `<cluster>-hbN`, with the lowest N that no
+OCFS2 the nodes see carries and that no heartbeat region the domain has or had took: the
+database keeps each one with its LUN and label (`known_regions`), so a LUN that is gone,
+or one a repair removed or a release gave back, may come back mapped without two LUNs
+sharing a label. N is free again once that LUN reads as something else on every node that
+has it.
 
 A change runs in this order: regions whose LUN is gone on a running node leave first, one
 node at a time, then failed regions while o2cb lets them go; then the additions on every
@@ -637,7 +650,11 @@ starts again, and its database step is kept whole or not at all. After that the 
 forward, also when it may no longer write (its lease, the switch, the HA role), ends as
 partial and names what did not come back; the retry timer mounts the rest once o2cb runs. A
 node that still holds the marker shows as `maint_marker_stale`: rejoin it. Proxmox VE shows
-the storages on the datastores as unavailable meanwhile. This has not run in the lab yet.
+the storages on the datastores as unavailable meanwhile. Measured in the lab (three nodes,
+two datastores, four and three regions): two jobs of Repair regions with the domain down
+took 97 s and 71 s; the datastores were away 45.7 s and 41.6 s across the domain and 33 to
+45 s on each node, and the o2cb start took about 4 s per region (heartbeat started region by
+region); every node came back with the same region numbers and the files of the database.
 
 PegaProx also checks it against HA: Proxmox VE HA restarts the guests of a dead node about
 120 s after it went, and the other nodes need about 30 s past the dead time to recover its
@@ -1343,8 +1360,11 @@ otherwise). The explanation has not run in the lab yet.
 Every route needs the whole cluster: a grant on a pool or a guest is not enough. Writes
 need `ocfs2_enabled` and the active instance; portal-only users are refused. Writes that
 format, remove, take over or change the o2cb cluster want your password, with 5 tries per
-5 minutes. A plan is read again under the job's claim, and the job starts only when its
-digest is the one you agreed to.
+5 minutes. A write answers 202 as soon as its job holds the claim of the domain; the job
+reads the plan again under that claim before its first step and goes on only when its
+digest is the one you agreed to, the typed text is what it asks and you have the
+permissions it needs on every guest it reaches. Otherwise the job ends failed with the
+reason (its `plan` step) and nothing of it runs.
 
 <!-- permissions -->
 | Operation | Needs | Password | Notes |
@@ -1507,7 +1527,7 @@ critical links to its runbook.
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once and runs it under the same o2hb number. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -1794,9 +1814,12 @@ more before); at 3 with anything mounted it cannot (`region_dead_pinned`): the L
 back, or Repair regions runs with **Take the domain down for it**, after every guest on
 the domain's datastores is shut down
 ([The domain down for a job](#the-domain-down-for-a-job)). Repair regions takes a free LUN
-in the same job where one can carry a region; it adds it after the failed region left, so
-the new region takes the number of the failed one
-([Changing the regions](#changing-the-regions)). At 3 regions with a mount o2cb lets the
+in the same job where one can carry a region: a datastore LUN, or a heartbeat LUN this
+domain had before that is free (taken back as it is, after the checks of Add heartbeat LUN,
+no mkfs; `facts.regions.take_back`). It adds it after the failed region left, so the new
+region takes the number of the failed one and clears its mark
+([Changing the regions](#changing-the-regions)); a former heartbeat LUN only where the failed
+regions can leave first (more than 3 regions stay with anything mounted). At 3 regions with a mount o2cb lets the
 failed one go only after the addition, and its mark stays. An array that unmaps the LUN
 leaves the map on the nodes that ran the region: it counts as failed, not gone, and at 3
 regions with a mount Repair regions refuses with `region_pinned`. No heartbeat LUN is added
@@ -1815,7 +1838,8 @@ the domain is back. **A single region** (said as such) means a stall of that LUN
 dead time fences every node: map a LUN of 32 MiB or more to every node first and plan
 again, and the repair formats it in the same job. For the lab's state of 3 regions with hb2
 gone and hb1 and hb3 free, the plan keeps data1 and data2 and takes back hb1 and hb3: 4
-regions (planned in the tests, not run in the lab yet). Every node
+regions; in the lab that job took 97 s, the datastores were away 45.7 s, and o2cb started
+the four regions about 4 s apart. Every node
 counts the removed region's mark until o2cb numbers the regions anew: the job's o2cb start
 clears it where the new count reaches its number (`failed_bit_cleared`), else the plan warns
 (`failed_bit_stays`). A node that was down meanwhile gets the new files while its SAN unit
@@ -2316,8 +2340,11 @@ in the config backup.
 
 Every change is a plan first: `GET /api/clusters/{cluster_id}/ocfs2/plan?op=<op>&...`
 answers what it would do and a digest. The write route takes that digest, the password
-where it asks, and what the plan wants typed, and answers 202 with the job. The jobs are
-under `GET .../ocfs2/jobs` and `GET .../ocfs2/jobs/<id>`. The ops:
+where it asks, and what the plan wants typed, and answers 202 with the job once it holds
+the claim, before any node is read; only a claim another job holds is 409. The job reads
+the plan again first: a plan that changed, has refusals or asks another typed text ends it
+failed, and its `plan` step says why. The jobs are under `GET .../ocfs2/jobs` and
+`GET .../ocfs2/jobs/<id>`. The ops:
 
 <!-- ops -->
 `domain-create`, `domain-delete`, `datastore-create`, `datastore-import`,

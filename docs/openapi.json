@@ -56014,7 +56014,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56029,7 +56029,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56238,7 +56238,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56253,7 +56253,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56326,7 +56326,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56341,7 +56341,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56490,7 +56490,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56505,7 +56505,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56641,7 +56641,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56656,7 +56656,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56745,7 +56745,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56760,7 +56760,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -56844,7 +56844,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -56859,7 +56859,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "500": {
             "description": "The job could not be started, or the OCFS2 domains could not be read"
@@ -57211,7 +57211,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -57226,7 +57226,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57320,7 +57320,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -57335,7 +57335,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57422,7 +57422,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
@@ -57437,7 +57437,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57635,7 +57635,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -57650,7 +57650,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57732,7 +57732,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -57747,7 +57747,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57828,7 +57828,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not the node name"
@@ -57843,7 +57843,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -57934,7 +57934,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -57949,7 +57949,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "500": {
             "description": "The job could not be started, or the OCFS2 domains could not be read"
@@ -58023,7 +58023,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -58038,7 +58038,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -58120,7 +58120,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing; vm.config on every guest with a disk to move"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -58129,13 +58129,13 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.config is missing on a guest with a disk to move (code guest_permission)"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off"
           },
           "404": {
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "500": {
             "description": "The job could not be started, or the OCFS2 domains could not be read"
@@ -58209,7 +58209,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -58224,7 +58224,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "500": {
             "description": "The job could not be started, or the OCFS2 domains could not be read"
@@ -58719,7 +58719,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
             "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
@@ -58734,7 +58734,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -59052,10 +59052,10 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
-            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not the storeid where the plan asks it (code typed)"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
@@ -59067,7 +59067,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -59173,22 +59173,22 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing; with stop_guests vm.stop and vm.start on every guest it shuts down"
           },
           "400": {
-            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not the storeid where the plan asks it (code typed)"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; it needs cluster.admin and storage.config, and with stop_guests vm.stop and vm.start on every guest it shuts down (code guest_permission)"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; it needs cluster.admin and storage.config"
           },
           "404": {
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -59495,10 +59495,10 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing. The job takes the domain down on every node and back up, so the plan refuses while a guest on its datastores runs or HA wants one started (window_guests_running, window_ha_started) or a node is out for maintenance"
           },
           "400": {
-            "description": "Bad request: dead_time is neither standard nor fast, no digest of a plan (code consent_required), or typed is not what the plan asks (code typed)"
+            "description": "Bad request: dead_time is neither standard nor fast, or no digest of a plan (code consent_required)"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
@@ -59510,7 +59510,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused); the job takes the domain down on every node and back up, so the plan refuses while a guest on its datastores runs or HA wants one started (window_guests_running, window_ha_started) or a node is out for maintenance"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
@@ -59599,7 +59599,7 @@
             "description": "Success"
           },
           "202": {
-            "description": "The job started: {success, job_id, job}; the job view (jobs routes) carries kq {node, kernel, variant, step, soak_until, checks [{name, ok, detail}], result, pinned}"
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing; the job view (jobs routes) carries kq {node, kernel, variant, step, soak_until, checks [{name, ok, detail}], result, pinned}"
           },
           "400": {
             "description": "Bad request: no node name, a kernel that is no release, soak_minutes out of range, or no digest of a plan (code consent_required)"
@@ -59614,7 +59614,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "A job holds the claim (claim_held), the plan changed (plan_changed) or has refusals (plan_refused)"
+            "description": "A job holds the claim (claim_held)"
           },
           "429": {
             "description": "Too many password attempts from this account or address; try again in 5 minutes"
