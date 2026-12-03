@@ -1395,6 +1395,7 @@ _last_fail_times = {}  # plan_id -> first_fail_timestamp
 _cooldowns = {}  # plan_id -> cooldown_until_timestamp
 _missing_source_logged = set()  # plan_ids we've already warned about, so the loop doesn't spam
 _held_logged = set()  # plan_ids held for a federation lease, said once as well
+_paused_logged = set()  # plan_ids held while their source cluster is paused, said once
 
 
 def _heartbeat_check():
@@ -1445,6 +1446,16 @@ def _heartbeat_check():
                                f"auto-failover held")
             continue
         _missing_source_logged.discard(plan_id)
+        if getattr(getattr(src_mgr, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 - paused by an admin: not connected on purpose, which is no outage.
+            # Held, and the outage clock starts afresh once it is resumed
+            _last_fail_times.pop(plan_id, None)
+            if plan_id not in _paused_logged:
+                _paused_logged.add(plan_id)
+                logger.info(f"[SR] Auto-failover for '{_sl(plan['name'])}' held: its source "
+                            f"cluster is paused")
+            continue
+        _paused_logged.discard(plan_id)
         src_reachable = bool(src_mgr.is_connected)
 
         if src_reachable:
@@ -1469,8 +1480,11 @@ def _heartbeat_check():
             # notice when the problem is at our end - if this management plane cannot reach
             # ANY cluster right now, the far more likely explanation is our own network, and
             # the source is sitting there running happily.
+            # a paused cluster is not reached on purpose and says nothing about our network
             _others = [cid for cid in cluster_managers
-                       if cid not in (plan['source_cluster'], plan.get('target_cluster'))]
+                       if cid not in (plan['source_cluster'], plan.get('target_cluster'))
+                       and getattr(getattr(cluster_managers.get(cid), 'config', None),
+                                   'paused', False) is not True]
             if _others:
                 _any_other_up = any(
                     getattr(cluster_managers.get(cid), 'is_connected', False) for cid in _others)

@@ -626,6 +626,10 @@ def long_term_history(cluster_id):
                                 (return every snapshot); >0 = average the
                                 snapshots inside each step-second window
                                 (server-side downsample for long windows).
+
+    MK Dec 2026: a sample (and a node in it) with filled: true was filled
+    from the RRD of Proxmox VE after PegaProx could not poll; a bucket is
+    filled when one of its snapshots was.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -696,7 +700,9 @@ def _history_samples(raw, step):
                 'cpu': ndata.get('cpu', 0),
                 'mem_percent': ndata.get('mem_percent', 0),
             }
-        samples.append({
+            if ndata.get('filled'):
+                nodes[nname]['filled'] = True
+        sample = {
             'ts': ts_unix,
             'cpu_pct': cpu_pct,
             'mem_pct': mem_pct,
@@ -704,7 +710,11 @@ def _history_samples(raw, step):
             'vms_running': totals.get('vms_running'),
             'cts_running': totals.get('cts_running'),
             'nodes': nodes,
-        })
+        }
+        # MK Dec 2026 - filled from the RRD after PegaProx could not poll (metrics_gaps)
+        if cd.get('filled'):
+            sample['filled'] = True
+        samples.append(sample)
 
     # Optional server-side downsample. Useful when asking for 90d / 365d
     # so the response isn't 100k+ points the chart library would choke on.
@@ -738,18 +748,20 @@ def _avg_samples(samples, bucket_ts):
     node_avgs = {}
     for s in samples:
         for nname, nd in (s.get('nodes') or {}).items():
-            slot = node_avgs.setdefault(nname, {'cpu_sum': 0, 'mem_sum': 0, 'count': 0})
+            slot = node_avgs.setdefault(nname, {'cpu_sum': 0, 'mem_sum': 0, 'count': 0, 'filled': False})
             slot['cpu_sum'] += nd.get('cpu', 0) or 0
             slot['mem_sum'] += nd.get('mem_percent', 0) or 0
             slot['count'] += 1
-    nodes_out = {
-        nname: {
+            slot['filled'] = slot['filled'] or bool(nd.get('filled'))
+    nodes_out = {}
+    for nname, slot in node_avgs.items():
+        nodes_out[nname] = {
             'cpu': round(slot['cpu_sum'] / slot['count'], 4),
             'mem_percent': round(slot['mem_sum'] / slot['count'], 2),
         }
-        for nname, slot in node_avgs.items()
-    }
-    return {
+        if slot['filled']:
+            nodes_out[nname]['filled'] = True
+    out = {
         'ts': bucket_ts,
         'cpu_pct': round(cpu, 2),
         'mem_pct': round(mem, 2),
@@ -757,6 +769,9 @@ def _avg_samples(samples, bucket_ts):
         'cts_running': cts,
         'nodes': nodes_out,
     }
+    if any(s.get('filled') for s in samples):
+        out['filled'] = True
+    return out
 
 
 @bp.route('/api/insights/force-snapshot', methods=['POST'])

@@ -522,6 +522,8 @@ def linked_self():
                'connected': r.get('connected') is True}
         # where it stands, for the world map of the other site
         cfg = getattr(relay._local_ids().get(r['id']), 'config', None)
+        if getattr(cfg, 'paused', False) is True:
+            row['paused'] = True
         for field in ('latitude', 'longitude', 'location_label'):
             value = getattr(cfg, field, None)
             if isinstance(value, (int, float, str)) and not isinstance(value, bool) and value != '':

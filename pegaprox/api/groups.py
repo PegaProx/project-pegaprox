@@ -15,7 +15,8 @@ from pegaprox.utils.auth import require_auth, load_users, build_authz_user
 from pegaprox.utils.audit import log_audit
 # MK 2026-06-04 (CWE-117): group_id from URL path goes into the logger below.
 from pegaprox.utils.sanitization import sanitize_log_message as _sl
-from pegaprox.utils.rbac import DEFAULT_TENANT_ID, UNRESOLVED_TENANT, acting_tenant, get_user_clusters
+from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, UNRESOLVED_TENANT, acting_tenant, get_user_clusters,
+                                 load_tenants, store_unavailable)
 from pegaprox.api.helpers import (load_server_settings, save_server_settings, check_cluster_access, require_unconfined,
                                   caller_guest_nodes, scope_vm_rows)
 
@@ -94,6 +95,30 @@ def get_user_tenant(username: str) -> str:
     return _user_tenant(load_users().get(username, {}))
 
 
+def _group_tenant(value):
+    """(tenant id or None, refusal or None) for the tenant an admin gives a group.
+
+    MK Dec 2026 - this was stored as sent. The default tenant cannot own a group: its accounts
+    see every cluster only while no group names it (rbac._role_clusters), and one group of its
+    own cuts them down to that group's clusters. An id that names no tenant went through as
+    well, only the foreign key stopped it with a 500. Empty or null is still a global group.
+    Tenants we cannot read refuse the write.
+    """
+    if value is None or value == '':
+        return None, None
+    if not isinstance(value, str):
+        return None, ({'error': 'tenant_id is a tenant id or empty'}, 400)
+    if value == DEFAULT_TENANT_ID:
+        return None, ({'error': 'The default tenant sees every cluster and cannot own a group - '
+                                'leave the tenant empty for a global group'}, 400)
+    tenants = load_tenants()
+    if store_unavailable(tenants):
+        return None, ({'error': 'The tenants cannot be read right now - try again'}, 503)
+    if value not in tenants:
+        return None, ({'error': 'Tenant not found'}, 400)
+    return value, None
+
+
 @bp.route('/api/cluster-groups', methods=['GET'])
 @require_auth()
 def get_cluster_groups():
@@ -138,6 +163,10 @@ def create_cluster_group():
         tenant_id = _user_tenant(user)  # Force to user's tenant
         if tenant_id == UNRESOLVED_TENANT:
             return jsonify({'error': 'Your role does not resolve to one tenant'}), 403
+    else:
+        tenant_id, refused = _group_tenant(tenant_id)
+        if refused:
+            return jsonify(refused[0]), refused[1]
 
     db = get_db()
     group_id = str(uuid.uuid4())[:8]
@@ -192,7 +221,13 @@ def update_cluster_group(group_id):
     tenant_id = data.get('tenant_id', group['tenant_id'])
     if not _is_admin(user):
         tenant_id = group['tenant_id']  # Keep original tenant
-    
+    elif tenant_id != group['tenant_id']:
+        # only a changed one is checked: a group that names the default tenant from before
+        # keeps it through an edit of its name or balancing, nobody's clusters change with that
+        tenant_id, refused = _group_tenant(tenant_id)
+        if refused:
+            return jsonify(refused[0]), refused[1]
+
     # NS: Feb 2026 - added cross-cluster LB fields to group update
     db.execute('''
         UPDATE cluster_groups SET

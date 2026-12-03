@@ -318,6 +318,7 @@
                 <ul className="cr-rp-foot" data-cr-rp-foot="">
                     <li data-cr-rp-history="">{crFill(t('crRpHistoryBasis'), { n: series.points, m: stepMin || 5 })}</li>
                     {series.gaps > 0 && <li data-cr-rp-gaps={series.gaps}>{crFill(t('crRpGaps'), { n: series.gaps })}</li>}
+                    {crRpNum(body.filled) && body.filled > 0 && <li data-cr-rp-filled={body.filled}>{crFill(t('crRpFilled'), { n: body.filled })}</li>}
                     {clamp && clamp.kind === 'kept' && <li data-cr-rp-clamp="kept">{crFill(t('crRpClampKept'), { asked: rangeLabel, at: crRpWhen(clamp.at) })}</li>}
                     {clamp && clamp.kind === 'oldest' && <li data-cr-rp-clamp="oldest">{crFill(t('crRpClampOldest'), { asked: rangeLabel, at: crRpWhen(clamp.at) })}</li>}
                     {Object.keys(series.skew).map(k => (

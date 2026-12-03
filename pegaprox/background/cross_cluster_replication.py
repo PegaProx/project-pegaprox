@@ -31,6 +31,18 @@ _xcrepl_inflight_lock = threading.Lock()
 
 # jobs held for a federation lease, so the loop says so once and not every tick
 _held_logged = set()
+# jobs left out while a cluster of theirs is paused, said once as well
+_paused_logged = set()
+
+
+def _paused_cluster_of(job):
+    """The source or target of `job` an admin paused, None when neither is."""
+    from pegaprox.globals import cluster_managers
+    for cid in (job.get('source_cluster'), job.get('target_cluster')):
+        mgr = cluster_managers.get(cid or '')
+        if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            return cid
+    return None
 
 
 def is_job_inflight(job_id):
@@ -156,7 +168,17 @@ def _xcrepl_loop():
                     else:
                         elapsed = interval + 1  # never ran before -> run now
 
-                    if elapsed >= interval:
+                    paused = _paused_cluster_of(job)
+                    if not paused:
+                        _paused_logged.discard(job['id'])
+                    if elapsed >= interval and paused:
+                        # MK Dec 2026 - due while its source or target is paused: no run, said
+                        # once. It runs once at the first tick after the resume, none piles up
+                        if job['id'] not in _paused_logged:
+                            _paused_logged.add(job['id'])
+                            logger.info(f"[XCREPL] Job {job['id']} (VM {job['vmid']}) skipped: "
+                                        f"cluster {paused} is paused")
+                    elif elapsed >= interval:
                         # MK May 2026 (#455) — skip the tick if this job is still
                         # running from a previous fire. Real-world LXC migrations
                         # take 2-5 min, our tick is 60s, without this guard the

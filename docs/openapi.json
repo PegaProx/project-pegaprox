@@ -3042,7 +3042,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "The clusters the caller sees. Besides the connection and balancing settings each carries paused, paused_by, paused_at (UTC, ISO 8601) and paused_note, pve_cluster_id (the random id of a PVE 9.3+ cluster as last read, empty when none was seen) and, where another entry the caller sees is the same cluster, also_added_as [{id, name}]. A paused cluster has connected false."
           },
           "400": {
             "description": "Bad request"
@@ -3052,7 +3052,7 @@
           }
         },
         "summary": "Get all configured clusters (filtered by tenant + VM ACLs)",
-        "description": "NS: Clusters are now sorted by sort_order, then by name for consistent ordering\nLW: Apr 2026 - users with VM ACLs can see their clusters without cluster.view (#248)",
+        "description": "NS: Clusters are now sorted by sort_order, then by name for consistent ordering\nLW: Apr 2026 - users with VM ACLs can see their clusters without cluster.view (#248)\nMK Dec 2026 - paused, paused_by, paused_at and paused_note: a cluster an admin paused\n(POST /api/clusters/<id>/pause), not connected on purpose. pve_cluster_id: the random\nid of a PVE 9.3+ cluster as last read; also_added_as names the other entries of the\nsame cluster the caller sees.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -3080,6 +3080,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry"
           }
         },
         "summary": "Add a new cluster",
@@ -3104,7 +3107,8 @@
         ],
         "x-pegaprox-permissions": [
           "cluster.add"
-        ]
+        ],
+        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the\nProxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."
       }
     },
     "/api/clusters/{cluster_id}/config/export": {
@@ -3224,6 +3228,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry, or CLUSTER_PAUSED: the cluster is paused, resume it first"
           }
         },
         "summary": "Re-configure cluster credentials. Requires re-authentication. (#256) Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.",
@@ -3247,6 +3254,131 @@
             }
           }
         },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.config"
+        ],
+        "description": "MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under\nanother entry, 409 CLUSTER_PAUSED while the cluster is paused."
+      }
+    },
+    "/api/clusters/{cluster_id}/pause": {
+      "post": {
+        "operationId": "clusters.pause_cluster_post",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Paused: {success, paused, paused_by, paused_at, paused_note}"
+          },
+          "400": {
+            "description": "The note is no string, too long or holds control characters, or code NOT_PAUSABLE for an ESXi host"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "CLUSTER_PAUSED: the cluster is paused already"
+          }
+        },
+        "summary": "Pause a cluster",
+        "description": "Its configuration stays, and PegaProx makes no call to it - no polling, metrics,\nbalancing, HA monitor, scheduled jobs or alerts - until it is resumed. Nothing is\nswitched off on the cluster itself. Body: {\"note\": \"...\"}, optional, 500 characters\nat most. Who paused it, when and the note are kept with the cluster.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "optional, shown with the cluster; no control characters but newline and tab"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.config"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/resume": {
+      "post": {
+        "operationId": "clusters.resume_cluster_post",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Resumed: {success, paused}; the cluster connects again"
+          },
+          "400": {
+            "description": "code NOT_PAUSABLE for an ESXi host"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "CLUSTER_NOT_PAUSED: the cluster is not paused"
+          },
+          "500": {
+            "description": "The manager could not be built; the cluster stays paused"
+          }
+        },
+        "summary": "Resume a paused cluster",
+        "description": "Its manager is built from the stored configuration and started, as on a start of\nPegaProx: polling, balancing, the HA monitor, scheduled jobs and alerts come back.\nJobs that came due while it was paused are not run late.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -5313,7 +5445,7 @@
           }
         },
         "summary": "One page of the guests of every cluster the caller reaches",
-        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with `can`: which of start, stop,\nreboot, snapshot and migrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running);\none that cannot be read answers 400 with code SEARCH_SYNTAX.",
+        "description": "The guests the caller may see, of every Proxmox cluster and XCP-ng pool or of one\n(?cluster=), filtered, sorted and cut to a page. Query:\n- limit (1-500, default 100), offset (default 0)\n- q: text in the name, VMID, node, cluster, pool, IP addresses or tags\n- status: running, stopped or other; type: qemu, lxc or template; tag: one tag\n- sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc\n\nThe answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE\nreports them, '' for none, and `can`: which of start, stop, reboot, snapshot and\nmigrate the caller may do to it), total (the guests the filters\nleave), count (all the caller sees), status_counts (by status, the status filter aside),\ntags (every tag among the guests) and clusters (each with its state and guest count).\nThe figures are those of the cluster's guest list, a few seconds old at most.\nq also takes the expressions of the global search (tag:web OR node:pve2, -status:running,\nlock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.",
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -10796,7 +10928,7 @@
           }
         },
         "summary": "Perform action on VM (start, stop, shutdown, reboot, reset, suspend, resume)",
-        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs",
+        "description": "NS: Updated Dec 2025 - Now checks VM-specific ACLs\nA stop aborts a shutdown of the guest that still runs first (Proxmox VE 8.2 and newer;\nnot for an HA resource, whose stop goes through PVE's HA stack).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -12223,7 +12355,7 @@
           }
         },
         "summary": "CPU and memory of a guest over a picked time range, from PegaProx's stored metrics",
-        "description": "Query params:\n- from, to: unix seconds, a year apart at most; cut to what is stored",
+        "description": "Query params:\n- from, to: unix seconds, a year apart at most; cut to what is stored\n\nfilled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE\nafter it could not poll the cluster (5-minute averages); absent when there are none.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -17245,7 +17377,7 @@
           }
         },
         "summary": "CPU and memory of a node over a picked time range, from PegaProx's stored metrics",
-        "description": "Query params:\n- from, to: unix seconds, a year apart at most; cut to what is stored",
+        "description": "Query params:\n- from, to: unix seconds, a year apart at most; cut to what is stored\n\nfilled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE\nafter it could not poll the node (5-minute averages); absent when there are none.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -34255,7 +34387,7 @@
           }
         },
         "summary": "Get report summary for a specific cluster",
-        "description": "Returns both historical data (if available) and current live data\n\nQuery params:\n- period: 'hour', 'day', 'week' (default: day)\n- from, to: unix seconds, instead of period: a range picked on the charts, at full\n  resolution as far as the stored history reaches (a year apart at most)\n\nlive.unread names what the live read did not get ('nodes' for CPU and memory,\n'guests' for the running counts) and is absent after a complete read. Without stored\nsamples, cpu, memory and vms_running then carry null rather than 0.",
+        "description": "Returns both historical data (if available) and current live data\n\nQuery params:\n- period: 'hour', 'day', 'week' (default: day)\n- from, to: unix seconds, instead of period: a range picked on the charts, at full\n  resolution as far as the stored history reaches (a year apart at most)\n\nlive.unread names what the live read did not get ('nodes' for CPU and memory,\n'guests' for the running counts) and is absent after a complete read. Without stored\nsamples, cpu, memory and vms_running then carry null rather than 0.\n\nfilled counts the snapshots of the window PegaProx filled from the RRD of Proxmox VE\nafter it could not poll the cluster (5-minute averages); absent when there are none.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -44614,7 +44746,7 @@
           }
         },
         "summary": "Return cluster-aggregate + per-node time-series from the metrics_history snapshots. Powers the long-term-history chart on the dashboard.",
-        "description": "MK 2026-06-03 (#456): existing right-sizing / forecast / rollups\nendpoints all read the same metrics_history table, but they\nreturn computed values (percentiles, forecasts, top-N). This\nendpoint returns the raw time-series so the UI can render line\ncharts of CPU%/RAM%/disk% per node and aggregated per cluster.\n\nQuery params:\n  days     int  default 7,  max retention_days (= PEGAPROX_METRICS_RETENTION_DAYS)\n  step     int  default 0   bucket size in seconds. 0 = no bucketing\n                            (return every snapshot); >0 = average the\n                            snapshots inside each step-second window\n                            (server-side downsample for long windows).",
+        "description": "MK 2026-06-03 (#456): existing right-sizing / forecast / rollups\nendpoints all read the same metrics_history table, but they\nreturn computed values (percentiles, forecasts, top-N). This\nendpoint returns the raw time-series so the UI can render line\ncharts of CPU%/RAM%/disk% per node and aggregated per cluster.\n\nQuery params:\n  days     int  default 7,  max retention_days (= PEGAPROX_METRICS_RETENTION_DAYS)\n  step     int  default 0   bucket size in seconds. 0 = no bucketing\n                            (return every snapshot); >0 = average the\n                            snapshots inside each step-second window\n                            (server-side downsample for long windows).\n\nMK Dec 2026: a sample (and a node in it) with filled: true was filled\nfrom the RRD of Proxmox VE after PegaProx could not poll; a bucket is\nfilled when one of its snapshots was.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -48696,11 +48828,212 @@
         },
         "summary": "The guided setup's answer file, built from its fields and checked like any other. Nothing is stored: the wizard saves what it showed through the normal create call, so there is one save path and one set of rules.",
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "required": [
+                  "fields"
+                ],
+                "properties": {
+                  "fields": {
+                    "type": "object",
+                    "description": "Exactly these keys, any other is refused with a 400. A bad value comes back in field_errors under its dotted key, such as network.bond.members.",
+                    "properties": {
+                      "global": {
+                        "type": "object",
+                        "properties": {
+                          "keyboard": {
+                            "type": "string"
+                          },
+                          "country": {
+                            "type": "string",
+                            "pattern": "^[a-z]{2}$"
+                          },
+                          "timezone": {
+                            "type": "string"
+                          },
+                          "mailto": {
+                            "type": "string"
+                          },
+                          "fqdn": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "source": {
+                                    "const": "from-dhcp"
+                                  },
+                                  "domain": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            ]
+                          },
+                          "root_password_hashed": {
+                            "type": "string",
+                            "description": "The hash from /api/auto-install/password-hash; a clear password is refused"
+                          },
+                          "root_ssh_keys": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "network": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "enum": [
+                              "from-dhcp",
+                              "from-answer"
+                            ]
+                          },
+                          "cidr": {
+                            "type": "string"
+                          },
+                          "gateway": {
+                            "type": "string"
+                          },
+                          "dns": {
+                            "type": "string"
+                          },
+                          "filter": {
+                            "type": "object",
+                            "description": "The management port, from-answer only; not read with a bond",
+                            "properties": {
+                              "ID_NET_NAME_MAC": {
+                                "type": "string"
+                              },
+                              "ID_NET_NAME": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "bond": {
+                            "type": "object",
+                            "description": "[network.bond], bond0 as the management port, with either source. Needs a Proxmox VE 9.3-1 or newer ISO.",
+                            "required": [
+                              "mode"
+                            ],
+                            "properties": {
+                              "mode": {
+                                "enum": [
+                                  "balance-rr",
+                                  "active-backup",
+                                  "balance-xor",
+                                  "broadcast",
+                                  "802.3ad",
+                                  "balance-tlb",
+                                  "balance-alb"
+                                ]
+                              },
+                              "members": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$"
+                                },
+                                "minItems": 2,
+                                "maxItems": 32,
+                                "description": "MAC addresses of the ports, or filter instead"
+                              },
+                              "filter": {
+                                "type": "object",
+                                "description": "One property with a pattern every port matches, instead of members",
+                                "properties": {
+                                  "ID_NET_NAME_MAC": {
+                                    "type": "string"
+                                  },
+                                  "ID_NET_NAME": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "hash_policy": {
+                                "enum": [
+                                  "layer2",
+                                  "layer2+3",
+                                  "layer3+4"
+                                ],
+                                "description": "802.3ad and balance-xor only, left out otherwise"
+                              },
+                              "primary_interface": {
+                                "type": "string",
+                                "pattern": "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$",
+                                "description": "A member, active-backup only, left out otherwise"
+                              }
+                            }
+                          },
+                          "vlan": {
+                            "type": "object",
+                            "description": "[network.vlan], from-answer only; with from-dhcp the host keeps the tag the installer booted with. Needs a Proxmox VE 9.3-1 or newer ISO.",
+                            "required": [
+                              "vid"
+                            ],
+                            "properties": {
+                              "vid": {
+                                "type": "integer",
+                                "minimum": 2,
+                                "maximum": 4094
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "disk": {
+                        "type": "object",
+                        "properties": {
+                          "filesystem": {
+                            "enum": [
+                              "ext4",
+                              "xfs",
+                              "zfs",
+                              "btrfs"
+                            ]
+                          },
+                          "raid": {
+                            "type": "string"
+                          },
+                          "disk_list": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "filter": {
+                            "type": "object",
+                            "description": "One property with a pattern",
+                            "properties": {
+                              "ID_SERIAL": {
+                                "type": "string"
+                              },
+                              "ID_SERIAL_SHORT": {
+                                "type": "string"
+                              },
+                              "ID_WWN": {
+                                "type": "string"
+                              },
+                              "ID_MODEL": {
+                                "type": "string"
+                              },
+                              "DEVNAME": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -48813,6 +49146,9 @@
           },
           "403": {
             "description": "Unknown, revoked or spent token"
+          },
+          "422": {
+            "description": "The installer is too old for the file: a [network.bond] or [network.vlan] needs a Proxmox VE 9.3-1 or newer ISO, whose fetch reports $schema.version 1.1. Nothing is served and no use is spent; the run is listed as failed."
           }
         },
         "summary": "Where the prepared ISO asks for its answer file. Plain-text TOML back.",

@@ -939,7 +939,7 @@
 
         // VM Detail Panel Component (inline, not modal)
         // LW: this shows when you click a VM in detail view mode
-        function VmDetailPanel({ vm, clusterId, clusterType = 'proxmox', onAction, onOpenConsole, onOpenSpice, onOpenLxcShell, onOpenConfig, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast }) {
+        function VmDetailPanel({ vm, clusterId, clusterType = 'proxmox', nodeUiSuffix = '', onAction, onOpenConsole, onOpenSpice, onOpenLxcShell, onOpenConfig, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly, haConsolesElsewhere } = useAuth();
             const acts = !haReadOnly;  // #625: a standby shows this VM, the active acts on it
@@ -1002,8 +1002,11 @@
                 vm.ipAddress,
                 vm.node
             ].find(value => typeof value === 'string' && value.trim());
-            const proxmoxUrl = proxmoxHost
-                ? `https://${proxmoxHost.trim()}:8006/#v1:0:=${encodeURIComponent(`${vm.type}/${vm.vmid}`)}:4:::::::`
+            // #1381 - with a node suffix on the cluster the link goes to <node>.<suffix>, as in the table
+            const proxmoxSuffix = (nodeUiSuffix || '').trim().replace(/^\.+/, '');
+            const proxmoxLinkHost = proxmoxSuffix && vm.node ? `${vm.node}.${proxmoxSuffix}` : (proxmoxHost || '').trim();
+            const proxmoxUrl = proxmoxLinkHost
+                ? `https://${proxmoxLinkHost}:8006/#v1:0:=${encodeURIComponent(`${vm.type}/${vm.vmid}`)}:4:::::::`
                 : null;
 
             const handleAction = async (action) => {
@@ -1714,7 +1717,7 @@
         }
 
         // LW: Feb 2026 - Corporate VM Detail View (experimental)
-        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind }) {
+        function CorporateVmDetailView({ vm, clusterId, clusterType = 'proxmox', clusterName, onAction, onOpenConsole, onOpenSpice, onOpenConfig, onBack, onMigrate, onClone, onForceStop, onDelete, onCrossClusterMigrate, showCrossCluster, actionLoading, onShowMetrics, addToast, backupStatus, backupFor, crNav, crOpen, crKind, crNodeVersion }) {
             const { t } = useTranslation();
             const { getAuthHeaders, haReadOnly, haStandby, haConsolesElsewhere } = useAuth();
             const { isCorpRedesigned } = useLayout();
@@ -2289,7 +2292,9 @@
                                 )}
                                 {isRunning && (
                                     <button onClick={() => { onForceStop(vm); setShowActionsMenu(false); }} className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2" style={{color: '#f54f47'}}>
-                                        <Icons.XCircle className="w-3.5 h-3.5" /> {t('forceStop')}
+                                        <Icons.XCircle className="w-3.5 h-3.5" /> {isCorpRedesigned
+                                            ? <CrVmStopLabel vm={vm} clusterId={clusterId} ha={haEnabled} pveversion={crNodeVersion} />
+                                            : t('forceStop')}
                                     </button>
                                 )}
                                 </>)}

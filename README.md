@@ -127,6 +127,8 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 🔄 **Live Migration** - Migrate VMs between nodes with one click
 - ⚖️ **Cross-Cluster Load Balancing** - Distribute workloads across clusters
 - 🛣️ **Transfer Network** - A dedicated network per cluster for the disk data of cross-cluster migrations, replications and Site Recovery runs, off the management network ([docs](docs/transfer-network.md))
+- ⏸️ **Pause a Cluster** - A cluster in maintenance stays configured while PegaProx makes no calls to it: no polling, balancing, HA monitoring, scheduled jobs or alerts until it is resumed ([docs](docs/clusters.md#pausing-a-cluster))
+- 🪪 **Added Twice** - A Proxmox VE 9.3 cluster that is added a second time is told by its cluster id and refused ([docs](docs/clusters.md#a-cluster-added-twice))
 - 🔄 **Cross-Hypervisor Migration** - Migrate VMs between ESXi, Proxmox VE, and XCP-ng 
 
 ### VM & Container Management

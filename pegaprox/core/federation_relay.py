@@ -112,7 +112,7 @@ _EXCLUDED = {
         ('POST', '/ssh/repin-host-keys'), ('PUT', '/rename'), ('PUT', '/group'),
         ('PUT', '/sort-order'), ('PUT', '/location'), ('POST', '/ha/claim'),
         ('GET', '/esxi-hosts'), ('POST', '/esxi-hosts'), ('DELETE', '/esxi-hosts/<host_id>'),
-        ('POST', '/connection-check')}),
+        ('POST', '/connection-check'), ('POST', '/pause'), ('POST', '/resume')}),
     # installs of software on the site's nodes
     'install': frozenset({
         ('POST', '/reports/install-debsecan'), ('POST', '/ha/install-self-fence'),
@@ -1060,6 +1060,9 @@ def _list_row(r, iid):
     out = {'id': remote_id(raw, iid), 'name': str(r.get('name') or raw)[:80],
            'cluster_type': r.get('type') if r.get('type') in fed.CLUSTER_TYPES else 'other',
            'connected': r.get('connected') is True}
+    if r.get('paused') is True:
+        # paused at its site: shown as such here, not as offline
+        out['paused'] = True
     for field in ('nodes', 'vms'):
         n = fed._count(r.get(field))
         if n is not None:

@@ -273,7 +273,7 @@ token with a custom role works at its own site only: the name of the role means 
 another site. Consoles of other sites open from a signed-in session, not from a token.
 
 **What stays at the site that leads the cluster.** The cluster's own record and credentials
-(edit, rename, group, delete, re-configure, node credentials, host keys, its ESXi hosts), who may act on it
+(edit, rename, group, delete, re-configure, pause and resume, node credentials, host keys, its ESXi hosts), who may act on it
 (VM permissions, pools), what only its admins do (scripts, BMC, subscriptions, QDevice,
 recovery settings, installs on its nodes), PegaProx's own HA of the cluster, and the check of
 a transfer network against a second cluster. The cluster's settings, site recovery and

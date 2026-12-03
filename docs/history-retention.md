@@ -17,6 +17,48 @@ guests, the storage and the totals.
 | `PEGAPROX_METRICS_RETENTION_DAYS` | `30` | Days of snapshots kept, 7 to 365. Older ones are deleted with every new snapshot. |
 | `PEGAPROX_HEAVY_READ_TTL` | `60` | Seconds a large history read (the report windows) is kept in memory for the next request (a value that is no number, such as `60s`, means 60). |
 | `PEGAPROX_HEAVY_READ_MAX_KEYS` | `64` | How many of those reads are kept at most, at least 1 (a value that is no whole number means 64). Past it, the ones that expire first make room; expired ones are dropped on every read and after every snapshot. |
+| `PEGAPROX_METRICS_GAP_FILL` | `1` | `0` (or `off`, `false`, `no`) turns off filling missed snapshots from the RRD of Proxmox VE (below). |
+
+### Missed snapshots, filled from Proxmox VE
+
+When PegaProx could not poll for a while (it was stopped or restarting, a cluster was not
+reachable, a node was offline), the history has no snapshot of it there. Proxmox VE keeps
+its own RRD of every node and guest, one point a minute for the last hour. So when a cluster
+is in a snapshot again, or a node of it, PegaProx fills what is missing of the last 35
+minutes from that RRD, once, in the background. Anything older stays a gap.
+
+- A stretch without any snapshot gets one every 5 minutes. A snapshot the cluster is missing
+  from gets the cluster; a snapshot of the cluster without a node gets the node.
+- Each value is the average of the RRD points within 2.5 minutes of the snapshot's time.
+  Where the RRD has no point there (the node was really down), nothing is filled.
+- A snapshot PegaProx took is never changed, only completed. A cluster or node that was in
+  no snapshot of the day before is new to PegaProx and gets nothing filled.
+- Proxmox VE clusters only; an XCP-ng pool keeps its gaps.
+
+What a filled snapshot carries:
+
+| Part | Filled from the RRD | Left out |
+|---|---|---|
+| Node | CPU and memory in percent, cores, memory size | temperature, hardware health |
+| Cluster totals | CPU and memory, over the filled nodes | the guest counts where the guests are not filled |
+| Guests | type, running, CPU and memory in percent, cores, memory size | the node it ran on (the RRD of a guest does not say) |
+| Storage | | all of it |
+
+The guests are filled only for a cluster of at most 2,000 guests, and only where the RRD of
+every one of them answered. Otherwise the filled snapshots of that cluster have no guests,
+like a snapshot whose guest list could not be read: no guest counts, and in Power the energy
+of the nodes is not split among guests for that time. Since a filled guest has no node,
+Power places it where it runs today, as for snapshots stored before PegaProx recorded the
+node of a guest.
+
+The reads stay bounded: one RRD read per node (8 at a time), and for the guests one per
+guest (4 at a time, at most once every 30 minutes per cluster), one cluster after the other.
+
+Filled snapshots are marked. In Corporate Redesigned the node and guest charts say how many
+points of a zoomed range were filled, and so does the summary in Reports. In the API,
+`metrics-history` of a node or guest lists their times in `filled`, the cluster's
+`reports/summary` counts them in `filled` (both only where there are any), and
+`insights/history` marks them with `filled: true`.
 
 ### Stored per cluster, in parts
 

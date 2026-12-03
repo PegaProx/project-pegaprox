@@ -501,6 +501,10 @@ def get_connected_manager(cluster_id):
         return None, (jsonify({'error': 'Cluster not found'}), 404)
     manager = cluster_managers[cluster_id]
     if not manager.is_connected:
+        if cluster_paused(manager):
+            # not connected on purpose: the UI says paused, not offline
+            return None, (jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED',
+                                   'paused': True, 'offline': True}), 503)
         return None, (jsonify({
             'error': 'Cluster not connected',
             'offline': True,
@@ -1312,9 +1316,28 @@ def node_shell_refusal(mgr):
     Asked by the node shell socket (api/vms.py) and by the ws token validate call.
     """
     from pegaprox.utils.ssh import ssh_blocked_for
+    if mgr is not None and cluster_paused(mgr):
+        return CLUSTER_PAUSED_TEXT
     if mgr is not None and ssh_blocked_for(mgr) == 'SSH_DISABLED':
         return NODE_SHELL_SSH_OFF
     return None
+
+
+# MK Dec 2026 - a paused cluster (POST /api/clusters/<id>/pause) gets no call from PegaProx
+CLUSTER_PAUSED_TEXT = 'The cluster is paused in PegaProx - resume it first'
+
+
+def cluster_paused(mgr):
+    """Whether an admin paused this manager's cluster."""
+    return getattr(getattr(mgr, 'config', None), 'paused', False) is True
+
+
+def paused_refusal(mgr):
+    """409 for a route that would reach a paused cluster, None for any other."""
+    from flask import jsonify
+    if not cluster_paused(mgr):
+        return None
+    return jsonify({'error': CLUSTER_PAUSED_TEXT, 'code': 'CLUSTER_PAUSED', 'paused': True}), 409
 
 
 # NS Oct 2026 - an XCP-ng pool asks for its own xapi.vm.* permission next to the vm.* one,

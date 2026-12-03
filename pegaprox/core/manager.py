@@ -56,6 +56,44 @@ class RedirectRefused(requests.exceptions.RequestException):
     """A Proxmox VE API answered with a redirect, which PegaProx does not follow."""
 
 
+class ClusterPaused(requests.exceptions.ConnectionError):
+    """An API call for a cluster an admin paused: it does not go out. A ConnectionError, so
+    every caller takes it the way it takes a cluster that does not answer."""
+
+
+# what /cluster/status may carry as the cluster id; anything else is not kept
+_PVE_CLUSTER_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def pve_cluster_id_of(entries):
+    """The random cluster id of PVE 9.3+ in a /cluster/status answer: on the entry of type
+    cluster, or for a node on its own on its node entry. None when the node that answered
+    does not report one (9.2 and older)."""
+    if not isinstance(entries, list):
+        return None
+    rows = [e for e in entries if isinstance(e, dict)]
+    cluster = [e for e in rows if e.get('type') == 'cluster']
+    if cluster:
+        found = cluster[0].get('cluster-id')
+    else:
+        nodes = [e for e in rows if e.get('type') == 'node']
+        found = nodes[0].get('cluster-id') if len(nodes) == 1 else None
+    if isinstance(found, str) and _PVE_CLUSTER_ID_RE.fullmatch(found):
+        return found
+    return None
+
+
+def hold_paused(mgr):
+    """A manager of a paused cluster: built, kept in cluster_managers, and nothing of it
+    runs. A Proxmox VE manager holds (PegaProxManager.hold), an XCP-ng one is stopped,
+    which keeps it from logging in again."""
+    hold = getattr(mgr, 'hold', None)
+    if callable(hold):
+        hold()
+    else:
+        mgr.stop()
+
+
 def _refuse_redirects(session):
     """Every request of `session` stops at a redirect and raises RedirectRefused.
 
@@ -1385,6 +1423,10 @@ class PegaProxManager:
         the 15s default timeout below, so a hung node holds only its own
         connection. Rebuilt only when auth material changes (ticket rotation).
         """
+        # MK Dec 2026 - the API calls of every route and loop come through here; while the
+        # cluster is paused none of them goes out, whoever forgot to ask first
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            raise ClusterPaused(f"cluster {self.config.name} is paused in PegaProx")
         auth_key = (
             getattr(self, '_api_token', None),
             getattr(self, '_ticket', None),
@@ -1701,7 +1743,8 @@ class PegaProxManager:
         with self._auth_failure_lock:
             now = time.time()
             if now < self._auth_blocked_until:
-                return True, int(self._auth_blocked_until - now)
+                # stop() blocks for good (inf), which int() cannot take
+                return True, int(min(self._auth_blocked_until - now, 10 ** 9))
         return False, 0
 
     # LW: All API methods go through these wrappers for consistent error handling
@@ -1920,6 +1963,11 @@ class PegaProxManager:
     def connect_to_proxmox(self) -> bool:
         # connect with fallback
         with self._connect_lock:
+            # MK Dec 2026 - a paused cluster is not logged in to: the daemon loop does not
+            # run, and the reconnects of the broadcast loop and the routes end here
+            if getattr(getattr(self, 'config', None), 'paused', False) is True:
+                self.is_connected = False
+                return False
             # MK May 2026 (#444) — bail BEFORE we hit the network if the
             # circuit breaker has us in a backoff window. Avoids the
             # stale-cred login storm against pveproxy.
@@ -2048,6 +2096,7 @@ class PegaProxManager:
 
                             if not self.config.fallback_hosts:
                                 self._auto_discover_fallback_hosts()
+                            self._note_pve_cluster_id()
 
                             return True
                         else:
@@ -2145,6 +2194,7 @@ class PegaProxManager:
                             # Auto-discover fallback hosts if not already set
                             if not self.config.fallback_hosts:
                                 self._auto_discover_fallback_hosts()
+                            self._note_pve_cluster_id()
 
                             # MK: auto-create API token so 2FA won't lock us out later (#110)
                             # Never from a standby: that would mint a token on the cluster and
@@ -2237,6 +2287,32 @@ class PegaProxManager:
                 
         except Exception as e:
             self.logger.debug(f"Could not auto-discover fallback hosts: {e}")
+
+    def _note_pve_cluster_id(self):
+        """MK Dec 2026 - the random id PVE 9.3 gives a cluster (/etc/pve/cluster-id), read on
+        every connect: it tells a cluster that is added twice. Kept on the config and, where
+        this instance acts, in the clusters row, so it is known while the cluster is paused
+        or down. A node of an older release answers without it, and the id kept stays."""
+        try:
+            r = self._api_get(f"https://{self.host}:{self.api_port}/api2/json/cluster/status",
+                              timeout=10)
+            if r.status_code != 200:
+                return
+            found = pve_cluster_id_of(r.json().get('data'))
+        except Exception as e:
+            self.logger.debug(f"Could not read the cluster id ({type(e).__name__})")
+            return
+        if not found or found == getattr(self.config, 'pve_cluster_id', ''):
+            return
+        self.config.pve_cluster_id = found
+        self.logger.info(f"PVE cluster id: {found}")
+        if not ha.is_active():
+            # the row is the active instance's, the sync brings its copy
+            return
+        try:
+            get_db().update_cluster(self.id, {'pve_cluster_id': found})
+        except Exception as e:
+            self.logger.warning(f"Could not store the PVE cluster id: {e}")
 
     def _try_create_api_token(self, session, host, replaces=None, login=None):
         """Auto-create a PVE API token so REST auth survives 2FA being enabled later.
@@ -14171,6 +14247,9 @@ echo "AGENT_INSTALLED_OK"
         password of its own still has a credential. Without either, any node password
         on the cluster is enough to go on, and each step asks again for its address.
         """
+        # MK Dec 2026 - a paused cluster gets no SSH either, whatever is stored for it
+        if getattr(getattr(self, 'config', None), 'paused', False) is True:
+            return 'CLUSTER_PAUSED'
         if bool(getattr(self.config, 'ssh_disabled', False)):
             return 'SSH_DISABLED'
         if getattr(self.config, 'ssh_key', ''):
@@ -14311,6 +14390,8 @@ echo "AGENT_INSTALLED_OK"
                 if _blocked == 'SSH_DISABLED':
                     self.logger.info("SSH is switched off for this cluster - not connecting "
                                      "to its nodes")
+                elif _blocked == 'CLUSTER_PAUSED':
+                    self.logger.info("The cluster is paused - not connecting to its nodes")
                 else:
                     self.logger.info("No SSH credentials for this cluster (an API token is "
                                      "not one) - not connecting to its nodes")
@@ -15001,6 +15082,12 @@ echo "AGENT_INSTALLED_OK"
                 if self.config.user.lower().startswith('root@'):
                     data['skiplock'] = 1
 
+            # MK Dec 2026 - a shutdown of the guest that still runs holds its lock, so the stop
+            # waited for it and failed. overrule-shutdown aborts that shutdown first and does
+            # nothing when none runs: a stop stays a stop (where it is sent, see below)
+            if action == 'stop' and self._stop_overrules_shutdown(node, vmid):
+                data['overrule-shutdown'] = 1
+
             self.logger.info(f"VM Action: {action} on {vm_type}/{vmid}@{node}" + (" FORCE" if force else ""))
             resp = self._api_post(url, data=data if data else None)
 
@@ -15022,6 +15109,16 @@ echo "AGENT_INSTALLED_OK"
                 data.pop('skiplock', None)
                 resp = self._api_post(url, data=data if data else None)
 
+            # the guest list or the version read was older than the guest: PVE refuses the
+            # parameter for an HA resource and a node before 8.2 knows none, both with a 400
+            # that names it. The stop goes again as it went before
+            if (resp.status_code == 400 and 'overrule-shutdown' in data
+                    and 'overrule-shutdown' in (resp.text or '')):
+                self.logger.warning(f"[VM] PVE refused overrule-shutdown for {vm_type}/{vmid}@{node}, "
+                                    f"stopping without it")
+                data.pop('overrule-shutdown', None)
+                resp = self._api_post(url, data=data if data else None)
+
             if resp.status_code == 200:
                 # #237: clear no-agent cache on start/reboot so agent gets re-checked
                 if action in ('start', 'reboot', 'reset'):
@@ -15036,6 +15133,38 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"[ERROR] vm_action: {e}")
             return {'success': False, 'error': str(e)}
     
+    # Proxmox VE 8.2 (qemu-server 8.1.2, pve-container 5.0.10) brought overrule-shutdown to the
+    # stop of a VM and of a container. A node is asked for its version once in a while, not
+    # per guest: a bulk stop of 300 guests reads each node once
+    OVERRULE_SHUTDOWN_PVE = (8, 2)
+    _STOP_VERSION_TTL = 300
+
+    def _stop_overrules_shutdown(self, node, vmid) -> bool:
+        """Whether a stop of `vmid` on `node` goes with overrule-shutdown=1: the guest list
+        shows it without an HA state and pve-manager on `node` is 8.2 or newer. PVE refuses
+        the parameter for an HA resource, whose stop goes through ha-manager, and a node
+        before 8.2 has none. What cannot be read counts as neither: the stop goes as before."""
+        try:
+            rows = self.get_vm_resources(max_age=30)
+        except Exception:
+            return False
+        # a list that was not read is empty, and has no such guest
+        row = next((r for r in rows or () if isinstance(r, dict) and str(r.get('vmid')) == str(vmid)), None)
+        if row is None or row.get('hastate'):
+            return False
+        seen = getattr(self, '_stop_versions', None)
+        if not isinstance(seen, dict):
+            seen = self._stop_versions = {}
+        now = time.monotonic()
+        held = seen.get(node)
+        if held and now - held[0] < self._STOP_VERSION_TTL:
+            ver = held[1]
+        else:
+            ver = self.get_node_pve_version(node)
+            if isinstance(ver, tuple):
+                seen[node] = (now, ver)
+        return isinstance(ver, tuple) and ver[:2] >= self.OVERRULE_SHUTDOWN_PVE
+
     def node_guests_action(self, node: str, action: str, vmids: List[int], target: str = None,
                            maxworkers: int = 1, with_local_disks: bool = False) -> Dict[str, Any]:
         """startall / stopall / migrateall of one node, for the guests listed only.
@@ -22740,6 +22869,9 @@ echo "AGENT_INSTALLED_OK"
         # sshd. One predicate now, used by both. MK Oct 2026 (#1136): per node, a node
         # with a password of its own has a credential on a token cluster too.
         _blocked = self.ssh_blocked_reason(node=node_name)
+        if _blocked == 'CLUSTER_PAUSED':
+            return ('CLUSTER_PAUSED', "the cluster is paused in PegaProx, which makes no calls "
+                                      "to it until it is resumed")
         if _blocked == 'SSH_DISABLED':
             return ('SSH_DISABLED',
                     "SSH to this cluster's nodes is switched off in its settings, and these "
@@ -24742,3 +24874,21 @@ echo DONE""",
             self.thread.join(timeout=5)
         self.running = False
         self.logger.info(f"Stopped PegaProx manager for {self.config.name}")
+
+    def hold(self):
+        """MK Dec 2026 - the manager of a paused cluster (config.paused). None of its threads
+        runs and it logs in no more (config.paused, which stays set on this object: a resume
+        builds a new manager from the stored row, as a start does). Unlike stop() nothing is
+        switched off: the HA settings, the self-fence agents on the nodes and the stored
+        config stay as they are, as on a stop of PegaProx."""
+        self.stop_event.set()
+        self.ha_heartbeat_stop.set()
+        # the HA loops of PegaProx itself (reach, claims) go by this one, not by the config
+        self.ha_enabled = False
+        self.running = False
+        self.is_connected = False
+        self.session = None
+        self._ticket = None
+        self._csrf_token = None
+        self.connection_error = None
+        self.logger.info(f"Cluster {self.config.name} is paused - PegaProx makes no calls to it")

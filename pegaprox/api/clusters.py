@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 import uuid
+from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request
 
 from pegaprox.constants import *
@@ -29,6 +30,7 @@ from pegaprox.utils.rbac import (
 from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immediate_update
 from pegaprox.core.config import load_config, save_config
 from pegaprox.core.manager import PegaProxManager, ha_cache_node_status, management_token_form
+from pegaprox.core.manager import hold_paused
 from pegaprox.core.xcpng import XcpngManager, XENAPI_AVAILABLE
 from pegaprox.utils.sanitization import bounded_list, validate_ssh_user, validate_host_address, dns_suffix
 from pegaprox.utils.sanitization import task_ref_ok
@@ -37,6 +39,7 @@ from pegaprox.api.helpers import (load_server_settings, get_connected_manager, c
                                   bounded_limit, node_map_for_caller, upstream_failure)
 from pegaprox.api.helpers import caller_guest_nodes
 from pegaprox.api.helpers import pve_read_failed, pve_unreachable
+from pegaprox.api.helpers import cluster_paused, paused_refusal
 
 # MK: this used to be 200 lines down in the monolith, good luck finding anything there
 bp = Blueprint('clusters', __name__)
@@ -48,6 +51,10 @@ def get_clusters():
 
     NS: Clusters are now sorted by sort_order, then by name for consistent ordering
     LW: Apr 2026 - users with VM ACLs can see their clusters without cluster.view (#248)
+    MK Dec 2026 - paused, paused_by, paused_at and paused_note: a cluster an admin paused
+    (POST /api/clusters/<id>/pause), not connected on purpose. pve_cluster_id: the random
+    id of a PVE 9.3+ cluster as last read; also_added_as names the other entries of the
+    same cluster the caller sees.
     """
     # get user's allowed clusters
     user = build_authz_user(request.session.get('user', ''), request.session)
@@ -112,6 +119,7 @@ def get_clusters():
                 'status': 'running' if mgr.running else 'stopped',
                 'connected': mgr.is_connected,
                 'cluster_type': getattr(mgr, 'cluster_type', 'proxmox'),
+                'paused': cluster_paused(mgr),
             })
         else:
             clusters.append({
@@ -165,7 +173,15 @@ def get_clusters():
                 'location_label': getattr(mgr.config, 'location_label', '') or '',
                 'node_ui_suffix': getattr(mgr.config, 'node_ui_suffix', '') or '',
                 'transfer_network': getattr(mgr.config, 'transfer_network', '') or '',
+                # MK Dec 2026 - paused by an admin: not offline, no call goes out to it
+                'paused': cluster_paused(mgr),
+                'paused_by': getattr(mgr.config, 'paused_by', '') or '',
+                'paused_at': getattr(mgr.config, 'paused_at', '') or '',
+                'paused_note': getattr(mgr.config, 'paused_note', '') or '',
+                'pve_cluster_id': getattr(mgr.config, 'pve_cluster_id', '') or '',
             })
+
+    _mark_added_twice(clusters)
 
     # MK: Sort clusters by sort_order first, then by name for consistent ordering
     # MK Sep 2026 - coerce in the key: rows written before the validation above exist,
@@ -179,10 +195,78 @@ def get_clusters():
     return jsonify(clusters)
 
 
+def _mark_added_twice(rows):
+    """MK Dec 2026 - entries of the list that are one Proxmox VE cluster, by the random
+    cluster id of PVE 9.3+: each names the others under also_added_as. Only among the
+    clusters the caller sees; nothing is refused or removed for it."""
+    by_id = {}
+    for row in rows:
+        pid = row.get('pve_cluster_id')
+        if pid and row.get('cluster_type', 'proxmox') == 'proxmox':
+            by_id.setdefault(pid, []).append(row)
+    for same in by_id.values():
+        if len(same) < 2:
+            continue
+        for row in same:
+            row['also_added_as'] = [{'id': o['id'], 'name': o.get('display_name') or o['name']}
+                                    for o in same if o is not row]
+
+
+def _added_already(pve_id, exclude=None):
+    """The configured Proxmox VE clusters with the random cluster id `pve_id` other than
+    `exclude`, as (cluster_id, name). Nothing for an empty id: a node of 9.2 or older
+    answers without one, and then nothing is refused or guessed."""
+    if not pve_id:
+        return []
+    return [(cid, mgr.config.name) for cid, mgr in list(cluster_managers.items())
+            if cid != exclude and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
+            and getattr(getattr(mgr, 'config', None), 'pve_cluster_id', '') == pve_id]
+
+
+def _already_added_refusal(manager, exclude=None):
+    """409 when the cluster `manager` just connected to is added here already under
+    another entry, else None. An API token the connect made for it goes again."""
+    same = _added_already(getattr(manager.config, 'pve_cluster_id', ''), exclude)
+    if not same:
+        return None
+    cid, name = same[0]
+    _drop_minted_token(manager)
+    return jsonify({'error': f"This Proxmox VE cluster is added already, as '{name}'",
+                    'code': 'cluster_already_added',
+                    'existing_cluster': {'id': cid, 'name': name}}), 409
+
+
+def _drop_minted_token(manager):
+    """The API token connect_to_proxmox made for a cluster that is refused after all, so it
+    is not left on the cluster with nobody to use it."""
+    if not getattr(manager, '_token_auto_created', False):
+        return
+    token_user = getattr(manager.config, 'api_token_user', '') or ''
+    if '!' not in token_user:
+        return
+    try:
+        resp, why = manager._token_request('DELETE', token_user.split('!', 1)[1],
+                                           what='the API token of a refused cluster')
+        if resp is None or resp.status_code != 200:
+            logging.warning(f"Could not revoke API token {_sl(token_user)}: "
+                            f"{why or f'HTTP {resp.status_code}'} - delete it on the cluster")
+    except Exception as e:
+        logging.warning(f"Could not revoke API token {_sl(token_user)} ({type(e).__name__}) "
+                        f"- delete it on the cluster")
+
+
+# what a body that adds or re-configures a cluster may not set: a pause has its own routes,
+# the PVE cluster id is read from the cluster
+_NOT_FROM_THE_BODY = ('paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cluster_id')
+
+
 @bp.route('/api/clusters', methods=['POST'])
 @require_auth(perms=['cluster.add'])
 def add_cluster():
-    """Add a new cluster"""
+    """Add a new cluster
+
+    MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the
+    Proxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."""
     data = request.json
 
     # Validate required fields
@@ -208,6 +292,9 @@ def add_cluster():
     _sfx_err = _node_ui_suffix_error(data)
     if _sfx_err:
         return _sfx_err
+
+    for key in _NOT_FROM_THE_BODY:
+        data.pop(key, None)
 
     # Generate unique ID
     cluster_id = str(uuid.uuid4())[:8]
@@ -236,6 +323,10 @@ def add_cluster():
             # temporarily disable 2FA), not just the English fallback text.
             return jsonify({'error': f'Failed to connect: {error_detail}',
                             'error_code': getattr(manager, 'connection_error_code', None)}), 400
+        # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it
+        refused = _already_added_refusal(manager)
+        if refused:
+            return refused
 
     manager.start()
     cluster_managers[cluster_id] = manager
@@ -476,6 +567,9 @@ def _lacks_regenerate(resp):
 def reconfigure_cluster(cluster_id):
     """Re-configure cluster credentials. Requires re-authentication. (#256)
     Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.
+
+    MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under
+    another entry, 409 CLUSTER_PAUSED while the cluster is paused.
     """
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) — cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
@@ -486,8 +580,15 @@ def reconfigure_cluster(cluster_id):
         return _cerr
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
+    # MK Dec 2026 - re-configure logs in to the cluster and starts its manager again
+    _perr = paused_refusal(cluster_managers[cluster_id])
+    if _perr:
+        return _perr
 
     data = request.json or {}
+    if isinstance(data, dict):
+        for key in _NOT_FROM_THE_BODY:
+            data.pop(key, None)
 
     # Re-auth: user must verify their own password
     from pegaprox.utils.auth import verify_password
@@ -578,6 +679,10 @@ def reconfigure_cluster(cluster_id):
         if not new_mgr.connect_to_proxmox():
             return jsonify({'error': f'Connection failed: {new_mgr.connection_error or "unknown"}',
                             'error_code': getattr(new_mgr, 'connection_error_code', None)}), 400
+        # MK Dec 2026 - pointed at a cluster that is added here under another entry
+        refused = _already_added_refusal(new_mgr, exclude=cluster_id)
+        if refused:
+            return refused
 
     # MK Oct 2026 (#1136) - the dialog types the cluster's credential again, never the
     # nodes' own passwords. Where it points the cluster elsewhere those go, as in
@@ -645,6 +750,128 @@ def _moved_by_reconfigure(old, new, data):
     if getattr(old, 'ssl_verification', False) and not getattr(new, 'ssl_verification', False):
         moved.append('ssl_verification')
     return moved
+
+
+# --- pause and resume -------------------------------------------------------------------------
+#
+# MK Dec 2026 - a cluster in maintenance can be paused: PegaProx keeps its configuration and
+# makes no call to it until it is resumed. Its manager stays in cluster_managers, held
+# (core/manager.hold_paused): not connected and never connecting, so every loop that leaves
+# out a cluster that is not connected leaves this one out too. A resume builds the manager
+# the way a start of PegaProx does (app._start_managers).
+
+PAUSE_NOTE_MAX = 500
+
+
+def _pause_target(cluster_id):
+    """(manager, None) for a cluster this caller may pause or resume, else (None, error)."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return None, err
+    _cerr = require_unconfined(cluster_id)
+    if _cerr:
+        return None, _cerr
+    mgr = cluster_managers.get(cluster_id)
+    if mgr is None:
+        return None, (jsonify({'error': 'Cluster not found'}), 404)
+    # an ESXi host XHM lists among the clusters is a server of its own, no cluster
+    if getattr(mgr, 'cluster_type', 'proxmox') not in ('proxmox', 'xcpng'):
+        return None, (jsonify({'error': 'Only a Proxmox VE cluster or an XCP-ng pool can be paused',
+                               'code': 'NOT_PAUSABLE'}), 400)
+    return mgr, None
+
+
+def _pause_note(data):
+    """(note, None) from the body of a pause, or (None, error)."""
+    note = data.get('note')
+    if note is None:
+        return '', None
+    if not isinstance(note, str):
+        return None, (jsonify({'error': 'note must be a string'}), 400)
+    note = note.strip()
+    if len(note) > PAUSE_NOTE_MAX:
+        return None, (jsonify({'error': f'note may be {PAUSE_NOTE_MAX} characters at most'}), 400)
+    if any(ord(c) < 32 and c not in '\n\t' for c in note) or '\x7f' in note:
+        return None, (jsonify({'error': 'note must not contain control characters'}), 400)
+    return note, None
+
+
+@bp.route('/api/clusters/<cluster_id>/pause', methods=['POST'])
+@require_auth(perms=['cluster.config'])
+def pause_cluster(cluster_id):
+    """Pause a cluster
+
+    Its configuration stays, and PegaProx makes no call to it - no polling, metrics,
+    balancing, HA monitor, scheduled jobs or alerts - until it is resumed. Nothing is
+    switched off on the cluster itself. Body: {"note": "..."}, optional, 500 characters
+    at most. Who paused it, when and the note are kept with the cluster."""
+    mgr, err = _pause_target(cluster_id)
+    if err:
+        return err
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'The request body must be a JSON object'}), 400
+    note, err = _pause_note(data)
+    if err:
+        return err
+    if cluster_paused(mgr):
+        return jsonify({'error': 'The cluster is paused already', 'code': 'CLUSTER_PAUSED',
+                        'paused': True}), 409
+
+    user = request.session['user']
+    cfg = mgr.config
+    # first the flag: a call under way when this lands finds it and does not go out
+    cfg.paused = True
+    cfg.paused_by = user
+    cfg.paused_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    cfg.paused_note = note
+    hold_paused(mgr)
+    save_config()
+
+    log_audit(user, 'cluster.paused', f"Paused cluster {cfg.name}" + (f": {note}" if note else ''),
+              cluster=cfg.name)
+    return jsonify({'success': True, 'paused': True, 'paused_by': user,
+                    'paused_at': cfg.paused_at, 'paused_note': note})
+
+
+@bp.route('/api/clusters/<cluster_id>/resume', methods=['POST'])
+@require_auth(perms=['cluster.config'])
+def resume_cluster(cluster_id):
+    """Resume a paused cluster
+
+    Its manager is built from the stored configuration and started, as on a start of
+    PegaProx: polling, balancing, the HA monitor, scheduled jobs and alerts come back.
+    Jobs that came due while it was paused are not run late."""
+    mgr, err = _pause_target(cluster_id)
+    if err:
+        return err
+    if not cluster_paused(mgr):
+        return jsonify({'error': 'The cluster is not paused', 'code': 'CLUSTER_NOT_PAUSED'}), 409
+
+    user = request.session['user']
+    cfg = mgr.config
+    # the held manager keeps its paused config: whatever still holds that object makes no
+    # call with it. The new one is built from the row as it is stored, less the pause
+    try:
+        row = get_db().get_all_clusters().get(cluster_id)
+        if row is None:
+            raise LookupError('the row of the cluster cannot be read')
+        row.update(paused=False, paused_by='', paused_at='', paused_note='')
+        from pegaprox.app import _start_managers
+        _start_managers({cluster_id: row}, only=())
+        if cluster_managers.get(cluster_id) is mgr:
+            raise RuntimeError('no new manager was built')
+    except Exception as e:
+        # it stays paused, as it was
+        logging.error(f"Could not resume cluster {_sl(cluster_id)}: {e}")
+        return jsonify({'error': safe_error(e, 'The cluster could not be resumed')}), 500
+    save_config()
+
+    log_audit(user, 'cluster.resumed', f"Resumed cluster {cfg.name}, paused by {cfg.paused_by or '-'} "
+              f"since {cfg.paused_at or '-'}", cluster=cfg.name)
+    return jsonify({'success': True, 'paused': False})
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes', methods=['GET'])
@@ -785,10 +1012,31 @@ def repin_cluster_host_keys(cluster_id):
                     hosts.add(ip)
         except Exception:
             pass
-        removed = remove_host_keys(hosts)
+        # A host another cluster also reaches keeps its pin unless the caller may act on
+        # every cluster that reaches it: dropping it re-learns the key for that cluster too.
+        from pegaprox.api.helpers import acting_user
+        from pegaprox.utils.rbac import get_user_clusters
+        mine = get_user_clusters(acting_user(), include_pools=False)
+        shared = {}
+        for _cid, _other in list(cluster_managers.items()):
+            if _cid == cluster_id:
+                continue
+            v = getattr(_other, 'host', None) or getattr(getattr(_other, 'config', None), 'host', None)
+            if v:
+                shared.setdefault(v, set()).add(_cid)
+        for (_cid, _node), val in list(_node_ip_cache.items()):
+            if _cid != cluster_id and val and val[0]:
+                shared.setdefault(val[0], set()).add(_cid)
+        kept = {h for h in hosts if mine is not None and not shared.get(h, set()) <= set(mine)}
+        hosts -= kept
+        removed = remove_host_keys(hosts, ports=[getattr(mgr.config, 'ssh_port', 22) or 22])
         logging.info(f"[SSH] host-key re-pin for cluster {cluster_id}: dropped {removed} pin(s) "
                      f"across {len(hosts)} host(s) — next connect re-learns")
-        return jsonify({'success': True, 'removed': removed, 'hosts': len(hosts)})
+        log_audit(request.session['user'], 'cluster.ssh_host_keys_repinned',
+                  f"Re-pinned SSH host keys of {mgr.config.name}: {removed} pin(s) dropped"
+                  + (f", {len(kept)} shared host(s) kept" if kept else ''),
+                  cluster=mgr.config.name)
+        return jsonify({'success': True, 'removed': removed, 'hosts': len(hosts), 'kept': len(kept)})
     except Exception as e:
         logging.exception(f"host-key re-pin failed for {cluster_id}")
         return jsonify({'error': safe_error(e, 'Re-pin failed')}), 500
@@ -819,6 +1067,10 @@ def check_cluster_connection(cluster_id):
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return jsonify({'error': 'The connection check covers Proxmox VE clusters only',
                         'code': 'PVE_ONLY'}), 400
+    # it dials the nodes with sessions of its own
+    _perr = paused_refusal(mgr)
+    if _perr:
+        return _perr
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -1335,7 +1587,7 @@ def delete_cluster(cluster_id):
                 still_pinned.add(val[0])
         hosts_to_clean -= still_pinned
 
-        n_removed = remove_host_keys(hosts_to_clean)
+        n_removed = remove_host_keys(hosts_to_clean, ports=[getattr(mgr.config, 'ssh_port', 22) or 22])
         if n_removed:
             logging.info(f"Removed {n_removed} SSH host-key pin(s) for deleted cluster {cluster_id}")
         if still_pinned:
@@ -2507,6 +2759,10 @@ def _rebind(mgr, rebind, cluster_id):
     for attr in ('_ticket', '_csrf_token', '_api_token', '_original_host'):
         if hasattr(mgr, attr):
             setattr(mgr, attr, None)
+    # MK Dec 2026 - the PVE cluster id read at the old address need not be the new one's; the
+    # next connect reads it again (a 9.2 node there answers none, and none is kept then)
+    if 'host' in rebind['moved'] and hasattr(mgr.config, 'pve_cluster_id'):
+        mgr.config.pve_cluster_id = ''
     mgr.current_host = None
     mgr.is_connected = False
     reset = getattr(mgr, '_reset_auth_failures', None)
@@ -3836,6 +4092,8 @@ def _guest_page_row(cid, cluster_name, g, ips, tags):
         'uptime': int(g.get('uptime') or 0) if running else 0,
         'ip_addresses': [str(a) for a in (agent_ips or (g.get('ip_addresses') if running else None) or [])],
         'pool': str(g.get('pool') or ''), 'tags': sorted(tags.get(vmid, ())),
+        # PVE's config lock and HA state of the guest, '' for none (lock: and ha: of the filter)
+        'lock': str(g.get('lock') or ''), 'ha_state': str(g.get('hastate') or ''),
     }
 
 
@@ -3897,6 +4155,7 @@ def _guest_text_filter(rows, text):
             'ip': (ips[0] if ips else '').lower(), 'ip_raw': ips[0] if ips else None,
             'tags': [t.lower() for t in g['tags']], 'status': g['status'].lower(), 'type': g['type'],
             'cluster_id': g['cluster_id'], 'cluster': g['cluster_name'].lower(), 'pool': g['pool'].lower(),
+            'lock': str(g.get('lock') or '').lower(), 'ha': str(g.get('ha_state') or '').lower(),
             'entry': entry, 'live_ips': ips, 'text': _guest_text(g),
         }
         if reading.match(search_query.guest_hit, facts) is not None:
@@ -3933,13 +4192,14 @@ def get_guest_page():
     - status: running, stopped or other; type: qemu, lxc or template; tag: one tag
     - sort: name, vmid, cluster, node, status, type, cpu, mem, disk or uptime; dir: asc or desc
 
-    The answer has the rows of the page (guests, each with `can`: which of start, stop,
-    reboot, snapshot and migrate the caller may do to it), total (the guests the filters
+    The answer has the rows of the page (guests, each with lock and ha_state as Proxmox VE
+    reports them, '' for none, and `can`: which of start, stop, reboot, snapshot and
+    migrate the caller may do to it), total (the guests the filters
     leave), count (all the caller sees), status_counts (by status, the status filter aside),
     tags (every tag among the guests) and clusters (each with its state and guest count).
     The figures are those of the cluster's guest list, a few seconds old at most.
-    q also takes the expressions of the global search (tag:web OR node:pve2, -status:running);
-    one that cannot be read answers 400 with code SEARCH_SYNTAX.
+    q also takes the expressions of the global search (tag:web OR node:pve2, -status:running,
+    lock:any, ha:error); one that cannot be read answers 400 with code SEARCH_SYNTAX.
     """
     from pegaprox.background import alert_events
     from pegaprox.utils.concurrent import run_concurrent

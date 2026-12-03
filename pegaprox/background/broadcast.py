@@ -167,6 +167,10 @@ def broadcast_resources_loop():
                         # still in cooldown — don't poke, but tell client we're alive
                         broadcast_sse('tasks', [], cid)
                         return
+                    # MK Dec 2026 - paused by an admin: no reconnect to try and none to log
+                    if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+                        broadcast_sse('tasks', [], cid)
+                        return
                     # NS: Feb 2026 - AUTO-RECONNECT disconnected clusters
                     # Without this, a network reload (ifreload) permanently kills the connection
                     # until PegaProx is restarted. Now we retry every 10 seconds.

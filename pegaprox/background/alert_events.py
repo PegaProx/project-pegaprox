@@ -2343,6 +2343,13 @@ def check_event_alerts(now=None):
     for cid, crules in by_cluster.items():
         mgr = cluster_managers.get(cid)
         pve = mgr is not None and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox'
+        if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            # MK Dec 2026 - paused by an admin: none of its rules is looked at, not even the
+            # ones that read the database only - their jobs wait for the cluster as well
+            for r in crules:
+                A._record_eval(r.get('id'), reason=f"cluster '{cid}' is paused",
+                               cluster_id=cid, metric=r.get('metric'))
+            continue
         if not (pve and getattr(mgr, 'is_connected', False)):
             # PegaProx's own replication jobs need nothing of the cluster, and a source
             # cluster out of reach is just when they fall behind

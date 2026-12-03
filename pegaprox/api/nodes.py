@@ -339,6 +339,9 @@ def get_node_metrics_history_api(cluster_id, node):
 
     Query params:
     - from, to: unix seconds, a year apart at most; cut to what is stored
+
+    filled lists the timestamps of the points PegaProx filled from the RRD of Proxmox VE
+    after it could not poll the node (5-minute averages); absent when there are none.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err

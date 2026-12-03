@@ -765,6 +765,23 @@ _scheduler_running = False
 _scheduler_lock = threading.Lock()
 
 
+def _skipped_while_paused(db, policy):
+    """MK Dec 2026 - a policy that comes due while its cluster is paused is skipped, with a
+    log line, and not kept for later: the slot is stamped as its run, so neither its window
+    nor a 'once' policy fires it again after the resume. True when it was skipped."""
+    mgr = cluster_managers.get(policy.get('cluster_id'))
+    if getattr(getattr(mgr, 'config', None), 'paused', False) is not True:
+        return False
+    logging.info(f"[snap-sched] policy {policy['id']} skipped: cluster {policy.get('cluster_id')} is paused")
+    try:
+        db.conn.cursor().execute("UPDATE snapshot_policies SET last_run_at=? WHERE id=?",
+                                 (ha.schedule_now().isoformat(), policy['id']))
+        db.conn.commit()
+    except Exception as e:
+        logging.warning(f"[snap-sched] could not stamp the skipped run of policy {policy['id']}: {e}")
+    return True
+
+
 def _scheduler_loop():
     while _scheduler_running:
         try:
@@ -775,6 +792,8 @@ def _scheduler_loop():
                 p = _row_to_policy(row)
                 # a standby takes no snapshots, the policies run on the active instance
                 if _is_due(p) and ha.is_active():
+                    if _skipped_while_paused(db, p):
+                        continue
                     try:
                         _execute_policy(p['id'])
                     except Exception as e:

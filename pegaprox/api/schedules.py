@@ -519,6 +519,10 @@ def execute_scheduled_action(action):
         return
     
     mgr = cluster_managers[cluster_id]
+    if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+        # MK Dec 2026 - skipped, not kept: the tick has stamped this minute as run
+        logging.info(f"[SCHEDULER] {action_type} of {vmid} skipped: cluster {cluster_id} is paused")
+        return
     if not mgr.is_connected:
         logging.error(f"[SCHEDULER] Cluster {cluster_id} not connected")
         return
@@ -1472,7 +1476,9 @@ def check_scheduled_updates(minutes=None):
                 continue
             
             mgr = cluster_managers[cluster_id]
-            if not mgr.is_connected:
+            # a paused cluster is not connected either: its update is skipped below, with a word
+            paused = getattr(getattr(mgr, 'config', None), 'paused', False) is True
+            if not mgr.is_connected and not paused:
                 continue
             
             # Check schedule_type - 'once' schedules that already ran should be skipped
@@ -1512,6 +1518,12 @@ def check_scheduled_updates(minutes=None):
                                 continue  # Already ran today
                         except:
                             pass
+
+                # MK Dec 2026 - due while the cluster is paused: skipped, not kept for later
+                if paused:
+                    logging.info(f"[SCHEDULER] Scheduled update of {cluster_id} skipped: the "
+                                 f"cluster is paused")
+                    continue
                 
                 # Check if rolling update already running, or paused (one a restart interrupted
                 # waits for an admin, across restarts)

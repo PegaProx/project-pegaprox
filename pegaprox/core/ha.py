@@ -1548,7 +1548,9 @@ _IDENTITY = (
     ('cluster', 'clusters', False,
      ('cluster_type', 'host', 'user', 'pass_encrypted', 'api_port', 'ssl_verification',
       'api_token_user', 'api_token_secret_encrypted', 'ssh_user', 'ssh_key_encrypted',
-      'ssh_port', 'ssh_disabled')),
+      'ssh_port', 'ssh_disabled',
+      # a pause on the active holds the standby's manager, a resume builds it anew
+      'paused')),
     ('pbs', 'pbs_servers', True,
      ('host', 'port', 'user', 'pass_encrypted', 'api_token_id', 'api_token_secret_encrypted',
       'fingerprint', 'ssl_verify', 'ssh_user', 'ssh_port', 'ssh_key_encrypted')),
@@ -1573,6 +1575,7 @@ _REFRESH_CLUSTER_FIELDS = (
     'vnc_tunnel', 'proxlb_tags_enabled', 'proxlb_pins_auto_migrate', 'proxlb_pins_strict',
     'node_ui_suffix', 'backup_sla_max_age_hours', 'transfer_network',
     'latitude', 'longitude', 'location_label', 'fallback_hosts', 'smbios_autoconfig',
+    'pve_cluster_id',
 )
 _REFRESH_SERVER_FIELDS = ('name', 'notes', 'linked_clusters')
 
