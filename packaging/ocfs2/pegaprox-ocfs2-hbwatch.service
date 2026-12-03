@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 3
+# PegaProx OCFS2 node bundle 4
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Ordered after o2cb and requiring nothing: the watch has to keep looking while o2cb fails.
 # Its state lives in /run/pegaprox-ocfs2, where the unit steps of PegaProx keep things of

@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 3
+# PegaProx OCFS2 node bundle 4
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the

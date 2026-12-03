@@ -264,7 +264,12 @@ At boot, in this order:
    to 120 s for every region LUN that cluster.conf names. While one is missing it rescans
    the sessions to the domain's targets (`iscsiadm -m session -r <sid> --rescan`), 10 s
    into the wait and then every 30 s while 30 s are left: a LUN the array maps after the
-   node logged in shows up only after a rescan. It refuses a region LUN of
+   node logged in shows up only after a rescan. Each round of the wait reads domain.conf
+   and cluster.conf again: where Repair regions rewrote them meanwhile (a node that is down
+   during the change gets the new files while o2cb is stopped), it waits for the LUNs they
+   name now, once both read whole and cluster.conf is the one domain.conf names by its hash.
+   A pair that changed and does not agree keeps the list it had, and the unit does not end
+   on it. It refuses a region LUN of
    another cluster, a region on a device that is no path of its LUN (a copy of the LUN),
    and a second host heartbeating with this node's number. A failure stops the node from
    joining instead of letting it join short of a region.
@@ -310,7 +315,7 @@ LRM 94, and an HA guest started at 101.
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 3`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 4`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -391,7 +396,11 @@ dead time, so a domain of R regions tolerates ceil(R / 2) - 1 lost regions:
 Each domain has a region target of 3, 4 or 5, default 4. PegaProx gives the domain
 the target once that many LUNs can carry a region, else 4 or 3 when there are that many,
 else 1. Never 2: two regions fence on one failure like one, with twice the boot
-dependencies. Heartbeat LUNs always carry a region. A domain has 1 to 32 regions. The
+dependencies. That rule is for picking: a change that removes a region (a release, Repair
+regions with the domain down) keeps the regions that are there and adds what it can, and
+where that leaves two it keeps two and says so (`regions_two`), rather than dropping a
+sound region for one that tolerates nothing either. A third region is one heartbeat LUN
+away. Heartbeat LUNs always carry a region. A domain has 1 to 32 regions. The
 arrays the LUNs sit on can move the count by one ([Placement over arrays](#placement-over-arrays)).
 
 Why 4 rather than 3: with mounts on a node, o2cb keeps every region while there are 3 or
@@ -470,7 +479,15 @@ after with what each array carries. On their own:
   cluster.conf of a node that was down during a change. With **Take the domain down for
   it** (`offline`) the job takes the domain down on every node first and brings it back
   at its end ([The domain down for a job](#the-domain-down-for-a-job)): the way out when a
-  region LUN is gone for good at 3 regions.
+  region LUN is gone for good at 3 regions. It removes a region whose LUN has no map or no
+  active path on a node, keeps every other region, and fills up to the region target from
+  LUNs nothing uses: a heartbeat LUN this domain had before is taken back as it is
+  (`facts.regions.take_back`, the checks of Add heartbeat LUN, no mkfs), else an empty LUN
+  of 32 MiB to 16 GiB, the smallest first, is formatted as a heartbeat LUN with its WWID
+  typed (`facts.regions.formats`); the arrays are picked first, as for any region. Both are
+  read again and the formatting runs before the domain goes down. With nothing to take, two
+  regions stay two (`regions_two`, with what to map), one stays one (`regions_single`).
+  `facts.regions.remove` names every region it removes.
 
 A change runs in this order: regions whose LUN is gone on a running node leave first, one
 node at a time, then failed regions while o2cb lets them go; then the additions on every
@@ -606,8 +623,11 @@ does it itself, and its plan refuses while:
   (`window_storage_not_mountpoint`): with the datastore unmounted Proxmox VE would write
   into the empty directory.
 
-A backup job that would back up such a guest meanwhile is a warning. The job writes the
-maintenance marker on every node first, so the retry timer starts nothing, the mount units
+A backup job that would back up such a guest meanwhile is a warning. A repair that takes
+LUNs checks them again, formats an empty one and reads the region on each on every node
+first, while the domain still runs: a LUN that reads otherwise than in the plan stops the
+job before anything goes down. Then it writes the
+maintenance marker on every node, so the retry timer starts nothing, the mount units
 refuse and the gate leaves HA alone; then it unmounts every datastore through its unit and
 stops o2cb. At its end it starts o2cb where it stopped it, checks each node against the
 domain, removes the marker and mounts the datastores where they were. A failure before the
@@ -987,7 +1007,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 3`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 4`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1455,7 +1475,7 @@ critical links to its runbook.
 | `heartbeat_lun_not_in_pve_allowlist` | warning | A region LUN is not on Proxmox VE's multipath list while Proxmox VE manages multipath.conf. | Add its WWID to Proxmox VE's list. |
 | `heartbeat_lun_paths_failed` | critical | A region LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `heartbeat_mode` | critical | A node heartbeats in another mode than global. | [A node does not mount](#a-node-does-not-mount) |
-| `heartbeat_node_held` | critical | A failed region keeps a node that is gone counted as live: o2net has no connection to it and the regions that write saw it stop, but a failed region reads no heartbeat, so the kernel never reports the node down and the DLM does not evict it. Not a network split. | Repair regions removes the failed region, and the node is reported down: [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `heartbeat_node_held` | critical | A failed region keeps a node that is gone counted as live: o2net has no connection to it and the regions that write saw it stop, but a failed region reads no heartbeat, so the kernel never reports the node down and the DLM does not evict it. Not a network split. | Repair regions removes the failed region, and the node is reported down. At 3 regions with a mount o2cb lets no region go: bring the LUN back, or run Repair regions with Take the domain down for it: [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_node_missing` | warning | A node does not see another node heartbeat. | [A node crashed](#a-node-crashed), [Network split](#network-split) |
 | `heartbeat_peak_24h` | info | Heartbeat writes were slow within the last day. | Look at that LUN and its array. |
 | `heartbeat_quorum_lost` | critical or info | A node has lost regions and may fence soon; info while a region change runs. | [All paths of one node lost](#all-paths-of-one-node-lost) |
@@ -1487,7 +1507,7 @@ critical links to its runbook.
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once and runs it under the same o2hb number. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -1650,6 +1670,9 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `region LUNs <wwid> and <wwid> carry the same region <uuid>` | SAN unit | A copy of a LUN is presented to the node. Remove the copy. |
 | `region <uuid> also sits on <device>, which is no path of <wwid>: a copy of the LUN is presented to this node` | SAN unit | As above: o2cb finds regions by UUID and could pick the copy. Remove it. |
 | `cluster.conf names region <uuid>, which no LUN of domain.conf carries` | SAN unit | cluster.conf and domain.conf do not agree. Run Repair regions. |
+| `domain.conf or cluster.conf changed, not taken yet: <why>` | SAN unit | PegaProx rewrote the files while the unit waited, and the pair does not read whole yet or cluster.conf is not the one domain.conf names by its hash. The unit waits on with the list it had and looks again every round. |
+| `domain.conf changed: waiting for the <n> region LUN(s) it names now` | SAN unit | Repair regions rewrote the region list while the unit waited (a node that was down during the change): it waits for the new list. Nothing to do. |
+| `domain.conf and cluster.conf changed and did not agree within <seconds>s; the node stays out of the domain` | SAN unit | The files changed during the wait and never became a pair PegaProx wrote. Run Repair regions; the retry timer starts the node once they agree. |
 | `o2cb node number <number> is heartbeating on <wwid> already: another host runs with this node's number` | SAN unit | Two hosts with one o2cb number. Stop the other host before anything else. |
 | `this node left its OCFS2 domain for maintenance in PegaProx; leaving maintenance in PegaProx mounts it again` | datastore unit | Expected during maintenance ([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)). |
 | `<file> is the description of another datastore` | datastore unit | The `<storeid>.conf` belongs to another datastore. Open a support bundle: PegaProx writes this file only in its datastore jobs. |
@@ -1781,6 +1804,22 @@ while a region is failed either, so the ways out are the same as for a gone LUN:
 LUN back (the region writes again and clears its mark by itself, in the lab 2 s after its
 paths came back), or Repair regions with **Take the domain down for it**, which leaves out a
 region LUN without an active path.
+
+What the repair with the domain down leaves, `region_pinned` and `region_dead_pinned` say
+at their end ("With the domain down, Repair regions keeps ..."): it keeps every region whose
+LUN is there, takes back the heartbeat LUNs this domain had before that are free (it names
+them; a LUN Repair regions dropped or Release heartbeat LUNs gave back carries its region
+still), formats a small empty LUN where those fall short (its WWID typed), and ends with the
+count it names. **Two regions** tolerate no failure, as one does: add a heartbeat LUN once
+the domain is back. **A single region** (said as such) means a stall of that LUN past the
+dead time fences every node: map a LUN of 32 MiB or more to every node first and plan
+again, and the repair formats it in the same job. For the lab's state of 3 regions with hb2
+gone and hb1 and hb3 free, the plan keeps data1 and data2 and takes back hb1 and hb3: 4
+regions (planned in the tests, not run in the lab yet). Every node
+counts the removed region's mark until o2cb numbers the regions anew: the job's o2cb start
+clears it where the new count reaches its number (`failed_bit_cleared`), else the plan warns
+(`failed_bit_stays`). A node that was down meanwhile gets the new files while its SAN unit
+waits, and comes in within that wait.
 
 Without a free LUN the nodes that removed the failed region still count it
 (`heartbeat_failed_bit_stale`, and the plan's `failed_bit_stays`): one more region failure
@@ -2024,7 +2063,10 @@ shows its maintenance chip as a warning with that error. While the marker is the
 the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` of the
 maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
 cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
-HA maintenance lifted.
+HA maintenance lifted. The exit only takes the claim of the domain and answers; the job
+reads the node for its plan (the lab waited 19 to 26 s for two plans that read every
+node), and a plan that refuses ends the job failed with the reason while the node stays in
+maintenance. Only a claim another job holds still answers 409 `OCFS2_REJOIN_FAILED`.
 
 **Reboots** through PegaProx pass the same gate plus a look at what the node boots next,
 its region LUNs (each with 2 active paths) and any unfinished change; a held reboot

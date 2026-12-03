@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 3
+# PegaProx OCFS2 node bundle 4
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -11,6 +11,10 @@
 # While a change of regions runs, domain.conf (format 2) names the LUNs of both states with
 # their UUIDs. o2cb starts only what cluster.conf names, so only those LUNs are waited for
 # and read: a region the change drops because its LUN died does not keep the node out.
+# PegaProx may rewrite both files while the unit waits (Repair regions writes a node whose
+# o2cb is stopped): each round looks at them again and takes the new region list once both
+# read whole and cluster.conf is the one domain.conf names by its hash. A pair that does not
+# agree keeps the list from before, and the unit does not end on it.
 #
 # Then it reads the superblocks of every device once and stops the node on what o2cb would
 # take the wrong way: a region LUN of another cluster or (domain.conf format 2) with another
@@ -241,6 +245,8 @@ rescan() {
     log "rescanned $n iSCSI session(s) of the domain's targets for $*"
 }
 
+one_of() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
+
 # The regions of $CLUSTER in cluster.conf in file order, into CREG, and the o2cb number of
 # the node named $1, into CNUM (empty when it has no stanza). The layout is o2cb's: a
 # "name:" line opens a stanza, its keys follow as "<tab>key = value"
@@ -280,6 +286,78 @@ read_cluster_conf() {
     done < "$CCONF"
     _stanza_done "$1"
     [ "$nodes" -le 255 ] || { CONF_ERR="/etc/ocfs2/cluster.conf has more nodes than o2cb takes"; return 1; }
+}
+
+# The region LUNs this o2cb start waits for, from C and CREG, into hbs, uuids and targets:
+# with format 2 the ones whose region cluster.conf names (format 1 cannot tell, every LUN
+# counts there). Nothing changes when it fails
+region_list() {
+    local i u named
+    local -a all ids keep=() keepu=()
+    IFS=, read -r -a all <<< "${C[HB_WWIDS]:-}"
+    ids=()
+    [ "${C[FORMAT]}" = 1 ] || IFS=, read -r -a ids <<< "${C[REGION_UUIDS]}"
+    if [ "${#ids[@]}" -gt 0 ]; then
+        for i in "${!all[@]}"; do
+            named=0
+            for u in "${CREG[@]}"; do
+                if [ "$u" = "${ids[i]}" ]; then named=1; break; fi
+            done
+            if [ "$named" = 1 ]; then
+                keep+=("${all[i]}"); keepu+=("${ids[i]}")
+            else
+                log "region LUN ${all[i]} carries ${ids[i]}, which cluster.conf does not name: not waited for"
+            fi
+        done
+        [ "${#keep[@]}" -gt 0 ] || { CONF_ERR="cluster.conf names no region of $CLUSTER that a LUN of domain.conf carries"; return 1; }
+        all=("${keep[@]}"); ids=("${keepu[@]}")
+    fi
+    hbs=("${all[@]}"); uuids=("${ids[@]}")
+    targets=()
+    [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
+}
+
+# The sha256 of domain.conf and of cluster.conf, in SUMS; empty when either cannot be read
+SUMS=
+pair_sums() {
+    local a='' b=''
+    SUMS=
+    { read -r a _ && read -r b _; } < <(sha256sum -- "$CONF" "$CCONF" 2>/dev/null) || return 0
+    [[ $a =~ ^[0-9a-f]{64}$ && $b =~ ^[0-9a-f]{64}$ ]] && SUMS="$a $b"
+    return 0
+}
+
+# One round of the wait: the files again, the new list taken when the pair changed and holds
+# up; SEEN is the pair the list comes from, BAD one already said not to do
+SEEN=
+BAD=
+reread() {
+    local why='' cnum
+    local -a creg
+    pair_sums
+    [ -n "$SUMS" ] && [ "$SUMS" != "$SEEN" ] && [ "$SUMS" != "$BAD" ] || return 0
+    creg=("${CREG[@]}"); cnum=$CNUM
+    if ! read_conf "$CONF" domain_key || ! domain_format "$CONF"; then
+        why=$CONF_ERR
+    elif [ "${C[CLUSTER]:-}" != "$CLUSTER" ]; then
+        why="$CONF describes another cluster"
+    elif ! one_of "${SUMS#* }" "${C[CONF_SHA256]:-}"; then
+        why="/etc/ocfs2/cluster.conf is not the one it names"
+    elif ! read_cluster_conf "$host"; then
+        why=$CONF_ERR
+    elif [ -n "$GUARD" ] && [ -z "$CNUM" ]; then
+        why="this node is not in cluster.conf of $CLUSTER"
+    elif ! region_list; then
+        why=$CONF_ERR
+    fi
+    if [ -n "$why" ]; then
+        CREG=("${creg[@]}"); CNUM=$cnum; BAD=$SUMS
+        log "domain.conf or cluster.conf changed, not taken yet: $why"
+        return 0
+    fi
+    SEEN=$SUMS; BAD=
+    [ -z "$GUARD" ] || GUARD=$CNUM
+    log "domain.conf changed: waiting for the ${#hbs[@]} region LUN(s) it names now"
 }
 
 read_conf "$CONF" domain_key || die "$CONF_ERR"
@@ -336,23 +414,10 @@ host=$(hostname -s 2>/dev/null || true)
 read_cluster_conf "$host" || die "$CONF_ERR"
 
 # format 2 ties each LUN to its region: the ones cluster.conf does not name are no business
-# of this o2cb start (format 1 cannot tell, every LUN counts there)
-if [ "${#uuids[@]}" -gt 0 ]; then
-    keep=(); keepu=()
-    for i in "${!hbs[@]}"; do
-        named=0
-        for u in "${CREG[@]}"; do
-            if [ "$u" = "${uuids[i]}" ]; then named=1; break; fi
-        done
-        if [ "$named" = 1 ]; then
-            keep+=("${hbs[i]}"); keepu+=("${uuids[i]}")
-        else
-            log "region LUN ${hbs[i]} carries ${uuids[i]}, which cluster.conf does not name: not waited for"
-        fi
-    done
-    [ "${#keep[@]}" -gt 0 ] || die "cluster.conf names no region of $CLUSTER that a LUN of domain.conf carries"
-    hbs=("${keep[@]}"); uuids=("${keepu[@]}")
-fi
+# of this o2cb start
+region_list || die "$CONF_ERR"
+pair_sums
+SEEN=$SUMS
 
 GUARD=
 running=0
@@ -395,12 +460,17 @@ done
 deadline=$((SECONDS + WAIT))
 scan=$((SECONDS + RESCAN_AFTER))
 while :; do
+    reread
     missing=()
     for w in "${hbs[@]}"; do
         if ! dm_of "$w" || [ "$(sectors_of "$DM")" -eq 0 ]; then missing+=("$w"); fi
     done
-    [ "${#missing[@]}" -eq 0 ] && break
-    [ "$SECONDS" -lt "$deadline" ] || die "region LUNs still missing after ${WAIT}s: ${missing[*]}"
+    # o2cb reads the files as they are now: a pair that changed and was not taken is no start
+    [ "${#missing[@]}" -eq 0 ] && [ "$SUMS" = "$SEEN" ] && break
+    if [ "$SECONDS" -ge "$deadline" ]; then
+        [ "${#missing[@]}" -eq 0 ] || die "region LUNs still missing after ${WAIT}s: ${missing[*]}"
+        die "domain.conf and cluster.conf changed and did not agree within ${WAIT}s; the node stays out of the domain"
+    fi
     if [ "$SECONDS" -ge "$scan" ] && [ $((deadline - SECONDS)) -ge "$RESCAN_EVERY" ]; then
         rescan $((SECONDS + RESCAN_EVERY / 2)) "${missing[@]}"
         scan=$((SECONDS + RESCAN_EVERY))
