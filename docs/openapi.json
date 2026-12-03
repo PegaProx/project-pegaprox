@@ -57425,7 +57425,7 @@
             "description": "The job started: {success, job_id, job}"
           },
           "400": {
-            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
@@ -57496,7 +57496,14 @@
                   },
                   "offline": {
                     "type": "boolean",
-                    "description": "take the domain down on every node for the change (the way out of a dead region at 3 regions) and bring it back at its end; every guest on its datastores stopped first"
+                    "description": "take the domain down on every node for the change (the way out of a dead region at 3 regions) and bring it back at its end; every guest on its datastores stopped first. A region whose LUN is gone leaves, every other one stays, and free LUNs fill up to the region target: a former heartbeat LUN of the domain is taken back as it is (facts.regions.take_back), an empty one of up to 16 GiB is formatted (facts.regions.formats, its WWID typed)"
+                  },
+                  "typed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "the last 8 characters of the WWID of every LUN that gets formatted, in the order of the plan: the LUNs a repair with the domain down formats (confirm.type_text)"
                   },
                   "digest": {
                     "type": "string",
@@ -57524,7 +57531,7 @@
         "x-pegaprox-roles": [
           "admin"
         ],
-        "description": "Rebalance or repair the heartbeat regions of the domain, take the nodes' state into the database, or rewrite stopped nodes. A region whose LUN is gone or that failed leaves first, then the additions: a new region takes the lowest free o2hb number, so it clears the failed bit a removed failed region leaves on a node. The plan names that bit (failed_bit_cleared, failed_bit_stays) and counts it in tolerance_before and tolerance_after."
+        "description": "Rebalance or repair the heartbeat regions of the domain, take the nodes' state into the database, or rewrite stopped nodes. A region whose LUN is gone or that failed leaves first, then the additions: a new region takes the lowest free o2hb number, so it clears the failed bit a removed failed region leaves on a node. The plan names that bit (failed_bit_cleared, failed_bit_stays) and counts it in tolerance_before and tolerance_after. A node that only a failed region keeps live (heartbeat_node_held) does not refuse it where the change removes that region (region_frees_held_node). cluster.conf takes the order of the o2hb numbers the running nodes give the regions where they run them as 0 to n-1 (region_order_numbers), so a node that starts o2cb gets the same numbers; regions that keep different numbers are named (region_numbers_differ)."
       }
     },
     "/api/clusters/{cluster_id}/ocfs2/luns/{wwid}": {
