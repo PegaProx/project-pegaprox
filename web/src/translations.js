@@ -12044,6 +12044,9 @@
                 ocfs2RegionNumbersReboot: 'Starte die abweichenden Nodes neu, einen nach dem anderen: Ein Node, der o2cb startet, nummeriert die Regionen in der Reihenfolge von cluster.conf.',
                 ocfs2RegionNum: 'o2hb-Nummer {n}',
                 ocfs2ScriptsOtherBuild: 'anderer Stand',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Zwei Regionen vertragen keinen Ausfall, genau wie eine',
+                ocfs2RegionsOfflineFill: 'Jede Region, deren LUN da ist, bleibt, und der Auftrag füllt bis zum Regionsziel auf: Eine frühere Heartbeat-LUN dieser Domain nimmt er unverändert zurück, sonst formatiert er eine kleine leere LUN, sobald du ihre WWID eingibst. Ohne LUN dafür bleiben zwei Regionen zwei.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -24622,6 +24625,9 @@
                 ocfs2RegionNumbersReboot: 'Reboot the nodes that differ, one at a time: a node that starts o2cb numbers the regions in cluster.conf order.',
                 ocfs2RegionNum: 'o2hb number {n}',
                 ocfs2ScriptsOtherBuild: 'another build',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Two regions tolerate no failure, as one does',
+                ocfs2RegionsOfflineFill: 'It keeps every region whose LUN is there and fills up to the region target: a former heartbeat LUN of this domain is taken back as it is, else a small empty LUN is formatted once you type its WWID. With no LUN to take, two regions stay two.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -36983,6 +36989,9 @@
                 ocfs2RegionNumbersReboot: '逐个重启编号不同的节点:启动 o2cb 的节点按 cluster.conf 的顺序为区域编号。',
                 ocfs2RegionNum: 'o2hb 编号 {n}',
                 ocfs2ScriptsOtherBuild: '其他构建',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: '两个区域与一个区域一样无法容忍任何故障',
+                ocfs2RegionsOfflineFill: '它保留 LUN 仍在的每个区域,并补足到区域目标:按原样收回此域以前的心跳 LUN,否则在你输入其 WWID 后格式化一个小的空 LUN。没有可用的 LUN 时,两个区域仍保持两个。',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -49341,6 +49350,9 @@
                 ocfs2RegionNumbersReboot: 'Uruchom ponownie odbiegające węzły, jeden po drugim: węzeł, który startuje o2cb, numeruje regiony w kolejności z cluster.conf.',
                 ocfs2RegionNum: 'numer o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'inna kompilacja',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Dwa regiony nie tolerują żadnej awarii, tak jak jeden',
+                ocfs2RegionsOfflineFill: 'Zachowuje każdy region, którego LUN jest dostępny, i uzupełnia do docelowej liczby regionów: dawny LUN heartbeat tej domeny przejmuje z powrotem bez zmian, a jeśli go nie ma, formatuje mały pusty LUN po wpisaniu jego WWID. Bez LUN-u do przejęcia dwa regiony pozostają dwoma.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -61896,6 +61908,9 @@
                 ocfs2RegionNumbersReboot: 'Redémarrez les nœuds qui diffèrent, un à la fois : un nœud qui démarre o2cb numérote les régions dans l\'ordre de cluster.conf.',
                 ocfs2RegionNum: 'numéro o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'une autre version',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Deux régions ne tolèrent aucune panne, comme une seule',
+                ocfs2RegionsOfflineFill: 'Elle garde chaque région dont la LUN est présente et complète jusqu\'à l\'objectif de régions : une ancienne LUN de heartbeat de ce domaine est reprise telle quelle, sinon une petite LUN vide est formatée une fois son WWID saisi. Sans LUN à prendre, deux régions restent deux.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -74477,6 +74492,9 @@
                 ocfs2RegionNumbersReboot: 'Reinicia los nodos que difieren, uno a uno: un nodo que arranca o2cb numera las regiones en el orden de cluster.conf.',
                 ocfs2RegionNum: 'número o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'otra compilación',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Dos regiones no toleran ningún fallo, igual que una',
+                ocfs2RegionsOfflineFill: 'Conserva cada región cuya LUN está presente y completa hasta el objetivo de regiones: una antigua LUN de heartbeat de este dominio se recupera tal cual; si no, se formatea una LUN pequeña vacía en cuanto escriba su WWID. Sin LUN que tomar, dos regiones siguen siendo dos.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -87037,6 +87055,9 @@
                 ocfs2RegionNumbersReboot: 'Reinicie os nós que diferem, um de cada vez: um nó que inicia o o2cb numera as regiões pela ordem do cluster.conf.',
                 ocfs2RegionNum: 'número o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'outra compilação',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Duas regiões não toleram falha alguma, assim como uma',
+                ocfs2RegionsOfflineFill: 'Mantém cada região cuja LUN está presente e completa até a meta de regiões: uma antiga LUN de heartbeat deste domínio é retomada como está; senão, uma LUN pequena e vazia é formatada assim que você digitar seu WWID. Sem LUN para tomar, duas regiões continuam duas.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -99583,6 +99604,9 @@
                 ocfs2RegionNumbersReboot: '번호가 다른 노드를 하나씩 재부팅하세요. o2cb를 시작하는 노드는 cluster.conf 순서대로 리전에 번호를 매깁니다.',
                 ocfs2RegionNum: 'o2hb 번호 {n}',
                 ocfs2ScriptsOtherBuild: '다른 빌드',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: '리전 2개는 1개와 마찬가지로 장애를 하나도 견디지 못함',
+                ocfs2RegionsOfflineFill: 'LUN이 있는 모든 리전은 그대로 두고 리전 목표까지 채웁니다: 이 도메인의 이전 heartbeat LUN은 그대로 다시 가져오고, 없으면 WWID를 입력한 뒤 작은 빈 LUN을 포맷합니다. 가져올 LUN이 없으면 리전 2개는 2개로 남습니다.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -112119,6 +112143,9 @@
                 ocfs2RegionNumbersReboot: 'Riavvia i nodi che differiscono, uno alla volta: un nodo che avvia o2cb numera le regioni nell\'ordine di cluster.conf.',
                 ocfs2RegionNum: 'numero o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'un\'altra build',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Due regioni non tollerano alcun guasto, come una sola',
+                ocfs2RegionsOfflineFill: 'Mantiene ogni regione la cui LUN è presente e completa fino all\'obiettivo di regioni: una vecchia LUN heartbeat di questo dominio viene ripresa così com\'è, altrimenti una piccola LUN vuota viene formattata una volta digitato il suo WWID. Senza LUN da prendere, due regioni restano due.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -124527,6 +124554,9 @@
                 ocfs2RegionNumbersReboot: 'Перезагрузите отличающиеся узлы по одному: узел, запускающий o2cb, нумерует регионы в порядке cluster.conf.',
                 ocfs2RegionNum: 'номер o2hb {n}',
                 ocfs2ScriptsOtherBuild: 'другая сборка',
+                // LW Dec 2026 - OCFS2: two regions a change keeps, and what a repair with the domain down takes
+                ocfs2CodeRegionsTwo: 'Два региона, как и один, не переносят ни одного сбоя',
+                ocfs2RegionsOfflineFill: 'Сохраняет каждый регион, LUN которого на месте, и дополняет до целевого числа регионов: прежний LUN heartbeat этого домена возвращается как есть, иначе форматируется небольшой пустой LUN после ввода его WWID. Если взять нечего, два региона остаются двумя.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',

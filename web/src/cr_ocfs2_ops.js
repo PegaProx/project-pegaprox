@@ -853,7 +853,7 @@
                     )}
                     {repair && !adopt && (
                         <CrOcsCheck id="offline" checked={offline} onChange={setOffline} word={t('ocfs2RegionsOffline')}
-                            hint={t('ocfs2RegionsOfflineHint')} />
+                            hint={`${t('ocfs2RegionsOfflineHint')} ${t('ocfs2RegionsOfflineFill')}`} />
                     )}
                 </CrOcsPlanned>
             );

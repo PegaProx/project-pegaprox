@@ -131,7 +131,8 @@ WRITES = {
     'scripts-update': ('POST', '/scripts', {'digest'}),
     'heartbeat-add': ('POST', '/heartbeat-luns', {'wwid', 'array', 'digest', 'password', 'typed'}),
     'heartbeat-release': ('POST', '/heartbeat-luns/release', {'wwids', 'digest', 'password'}),
-    'regions-apply': ('POST', '/regions', {'digest', 'password'}),
+    # a repair with the domain down may format LUNs it picks: the list goes along, empty where nothing was asked
+    'regions-apply': ('POST', '/regions', {'digest', 'password', 'typed'}),
     'node-add': ('POST', '/domain/nodes', {'node', 'packages', 'digest', 'password'}),
     'node-remove': ('DELETE', '/domain/nodes/node3', {'digest', 'password'}),
     'node-dead': ('POST', '/domain/nodes/node3/dead', {'digest', 'password', 'typed'}),
@@ -238,8 +239,9 @@ def test_the_optional_fields_go_out_once_they_say_something(mod):
     assert got['datastore-delete']['body'] == {'digest': DIGEST, 'password': 'pw', 'keep_as_heartbeat': True, 'placement_ack': True}
     # a release of a datastore whose last check was not clean takes the password; a plain mount does not
     assert got['datastore-mount']['body'] == {'digest': DIGEST, 'release': True, 'password': 'pw'}
-    assert got['regions-apply']['body'] == {'digest': DIGEST, 'password': 'pw', 'region_target': 5, 'primary_array': 'array-a',
-                                            'placement_ack': True, 'adopt': True, 'absent_ok': True, 'offline': True}
+    assert got['regions-apply']['body'] == {'digest': DIGEST, 'password': 'pw', 'typed': ['x'], 'region_target': 5,
+                                            'primary_array': 'array-a', 'placement_ack': True, 'adopt': True, 'absent_ok': True,
+                                            'offline': True}
     assert got['datastore-fsck']['body'] == {'mode': 'check', 'remount': False, 'digest': DIGEST, 'password': 'pw', 'typed': ['x'],
                                              'node': 'node2'}
     q = _queries(mod, OPTIONAL)

@@ -90,6 +90,8 @@
             region_files_rewritten: 'ocfs2CodeRegionFilesRewritten',
             // one region more or one fewer, so that only one of two arrays carries half
             regions_odd_for_two_arrays: 'ocfs2CodeRegionsOddForTwo',
+            // a change that keeps two regions, which tolerate no failure, as one does
+            regions_two: 'ocfs2CodeRegionsTwo',
             // the failed bit a removed region leaves, and a heartbeat LUN taken back without mkfs
             heartbeat_failed_bit_stale: 'ocfs2CodeFailedBitStale',
             failed_bit_cleared: 'ocfs2CodeFailedBitCleared',
@@ -470,7 +472,7 @@
                 { array: typeof f.array === 'string' ? f.array.trim() : '', placement_ack: !!f.placement_ack }) }),
             'heartbeat-release': (f, a) => ({ method: 'POST', path: '/heartbeat-luns/release', body: crOcWith(
                 { wwids: f.wwids, digest: a.digest, password: a.password }, { placement_ack: !!f.placement_ack }) }),
-            'regions-apply': (f, a) => ({ method: 'POST', path: '/regions', body: crOcWith({ digest: a.digest, password: a.password }, {
+            'regions-apply': (f, a) => ({ method: 'POST', path: '/regions', body: crOcWith({ digest: a.digest, password: a.password, typed: a.typed }, {
                 region_target: f.region_target, primary_array: f.primary_array, placement_ack: !!f.placement_ack,
                 adopt: !!f.adopt, absent_ok: !!f.absent_ok, offline: !!f.offline }) }),
             'node-add': (f, a) => ({ method: 'POST', path: '/domain/nodes',
@@ -510,6 +512,17 @@
             return null;
         }
 
+        // the LUNs a repair with the domain down formats: PegaProx picks them, so the plan names
+        // them (facts.regions.formats), in the order their WWIDs are typed. null where it formats
+        // none and asks nothing; a plan that asks a text without naming its LUNs names none ([])
+        function crOcPlanFormats(op, plan) {
+            if (op !== 'regions-apply') return null;
+            const r = plan && plan.facts && plan.facts.regions && typeof plan.facts.regions === 'object' ? plan.facts.regions : {};
+            const luns = Array.isArray(r.formats) ? r.formats : [];
+            if (!luns.length && !(crOcTyped(plan) || []).length) return null;
+            return luns.every(w => typeof w === 'string' && CR_OC_WWID_RE.test(w)) ? luns : [];
+        }
+
         // the facts of an Add heartbeat LUN plan that takes back a heartbeat LUN the domain had before
         const crOcTakenBack = (facts) => !!facts && typeof facts === 'object' && typeof facts.former_region === 'string' && facts.former_region !== '';
 
@@ -529,7 +542,7 @@
         function crOcConfirm(op, f, plan) {
             const c = plan && plan.confirm && typeof plan.confirm === 'object' ? plan.confirm : {};
             const asked = crOcTyped(plan);
-            const luns = crOcFormats(op, f);
+            const luns = crOcFormats(op, f) || crOcPlanFormats(op, plan);
             const want = luns ? luns.map(crOcLast8) : null;
             const more = op === 'domain-create' && f.dead_time === 'fast' ? 1 : 0;
             const same = !!asked && (!want || (asked.length >= want.length && asked.length <= want.length + more

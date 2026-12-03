@@ -13,6 +13,10 @@ regions say how many sit on each array; where each of two arrays carries half, t
 acknowledgement and the plan name both, and on two arrays the default target says it turns into 5
 or 3.
 
+Repair regions with the domain down may take back a former heartbeat LUN and format a free one that
+PegaProx picked: the plan names those (facts.regions.formats), and each is typed by its WWID as for a
+LUN the admin picked; two regions a change keeps get a headline of their own.
+
 A node that still counts a removed region as failed gets a line of its own with Add heartbeat LUN,
 and Repair regions shows; while a region change runs the line offers nothing. Add heartbeat LUN
 also offers a heartbeat LUN this domain had before and says that it is taken back without
@@ -733,6 +737,29 @@ def test_a_take_back_says_so_in_the_plan_and_where_its_wwid_is_typed(mod, core):
     assert got == [True, False]
 
 
+def test_a_repair_with_the_domain_down_asks_the_wwid_of_each_lun_it_formats(mod, core):
+    w, other = wwid(0xb1), wwid(0xb2)
+
+    def plan(formats, typed):
+        return {'op': 'regions-apply', 'ok': True, 'digest': 'ab' * 32, 'refusals': [],
+                'facts': {'regions': {'formats': formats}}, 'confirm': {'password': True, 'type_text': typed}}
+    cases = [plan([w], [w[-8:]]), plan([], []), plan([w, other], [w[-8:]]), plan(['not a wwid!'], ['a wwid!']), plan(None, [])]
+    got = _js(mod, core, '''[%s.map(p => { const c = crOcConfirm('regions-apply', {}, p); return [c.lun, c.same, c.of]; }),
+        crOcArmed('regions-apply', {}, %s, ['%s'], 'pw'), crOcArmed('regions-apply', {}, %s, [], 'pw'),
+        crOcCodeKey('regions_two'), crOcPlanFormats('heartbeat-add', %s)]'''
+              % (json.dumps(cases), json.dumps(cases[0]), w[-8:], json.dumps(cases[0]), json.dumps(cases[0])))
+    # the LUNs come from the plan; a text asked without its LUNs named is no plan this dialog starts
+    assert got[0] == [[True, True, [w]], [False, True, []], [True, False, [w, other]], [True, False, []],
+                      [False, True, []]]
+    assert got[1:4] == [True, False, 'ocfs2CodeRegionsTwo']
+    assert got[4] is None
+    req = _js(mod, core, "CR_OC_WRITES['regions-apply']({ offline: true }, { digest: 'd', password: 'pw', typed: ['%s'] })" % w[-8:])
+    assert req['body'] == {'digest': 'd', 'password': 'pw', 'typed': [w[-8:]], 'offline': True}
+    # the offline box says what the repair keeps and takes
+    sec = _fn(mod, 'CrOcRegionsDialog')
+    assert "hint={`${t('ocfs2RegionsOfflineHint')} ${t('ocfs2RegionsOfflineFill')}`}" in sec
+
+
 def test_the_region_moves_name_the_failed_bits_each_node_counts(core):
     moves = _fn(core, 'CrOcRegionMoves')
     assert "{ k: 'failedbits', label: t('ocfs2FailedBits'), value: bits || null, wide: true }" in moves
@@ -1079,6 +1106,70 @@ def test_runtime_a_repair_names_the_failed_bits_that_stay_and_its_job_shows_the_
     assert not app.errors, app.errors
 
 
+def test_runtime_a_repair_with_the_domain_down_takes_back_and_formats_with_the_wwid_typed(open_app):
+    failed = '0' * 31 + '3'
+    items = [{'code': 'heartbeat_region_failed', 'severity': 'critical', 'node': node, 'regions': [failed], 'numbers': [2],
+              'message': f'{node} reports region 00000000 (heartbeat LUN {wwid(3)}) failed.'} for node in ('node1', 'node2', 'node3')]
+    three = [wwid(1), wwid(2), wwid(3)]
+    plan = _plan('regions-apply',
+                 facts={'regions': _regions_facts(three, [wwid(1), wwid(2), FORMER, FREE], {}, outcome='offline',
+                                                  take_back=[FORMER], formats=[FREE])},
+                 infos=[{'code': 'heartbeat_lun_former_region', 'severity': 'info', 'node': None,
+                         'message': f'{FORMER} carries ppexample012-hb1, the region {FORMER_UUID} this domain had before.'},
+                        {'code': 'heartbeat_lun_planned', 'severity': 'info', 'node': None,
+                         'message': f'{FREE} is formatted as ppexample012-hb3 and becomes a heartbeat region of every node.'}],
+                 steps=[{'id': 'recheck', 'text': f'Check {FORMER}, {FREE} again on every node of the domain'},
+                        {'id': 'mkfs_heartbeat', 'text': f'Format {FREE} as the heartbeat LUN ppexample012-hb3'},
+                        {'id': 'superblock', 'text': 'Read the region on each of them on every node'},
+                        {'id': 'hold', 'text': 'Write the maintenance marker on every node'},
+                        {'id': 'regions-offline', 'text': 'Write cluster.conf and domain.conf of the new regions on every node'}],
+                 confirm={'password': True, 'type_text': [FREE[-8:]]})
+    two = _plan('regions-apply', facts={'regions': _regions_facts(three, [wwid(1), wwid(2)], {}, outcome='offline',
+                                                                  take_back=[], formats=[])},
+                warnings=[{'code': 'regions_two', 'severity': 'warning', 'node': None,
+                           'message': 'Two heartbeat regions tolerate no failure, as one does.'}])
+    job = _job_of('regions-apply', [('recheck', 'ok', ''), ('mkfs_heartbeat', 'ok', f'{FREE} formatted as ppexample012-hb3'),
+                                    ('superblock', 'ok', ''), ('regions-offline', 'ok', ''), ('database', 'ok', '4 region(s) kept')])
+    look = _spread(list=[dict(x, position=n) for n, x in enumerate(_look({'array-a': 1, 'array-b': 1, 'array-c': 1}, [])['list'], 1)],
+                   count=3)
+    app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': look})]), {
+        ('GET', f'{OC}/plan'): (200, two),
+        ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
+        ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
+    page = _open_storage(app)
+    _regions_of(page).locator('[data-cr-oc-regions-repair]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
+    box = dlg.locator('[data-cr-oc-check="offline"]')
+    assert 'a former heartbeat LUN of this domain is taken back as it is, else a small empty LUN is formatted once you type its ' \
+        'WWID' in box.inner_text()
+    box.locator('input').check()
+    dlg.locator('[data-cr-oc-next="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-password-input]').wait_for(timeout=8000)
+    assert [u for u in app.server.urls if '/plan' in u][-1].endswith('offline=1')
+    # nothing to take: two regions stay two, under a headline of their own, and nothing is typed
+    assert dlg.locator('[data-cr-oc-item="regions_two"] [data-cr-oc-item-head]').inner_text() == \
+        'Two regions tolerate no failure, as one does'
+    assert dlg.locator('[data-cr-oc-typed]').count() == 0
+    # a LUN mapped meanwhile: the plan takes back one and formats the other
+    app.server.extra[('GET', f'{OC}/plan')] = (200, plan)
+    dlg.locator('[data-cr-oc-replan="regions-apply"]').click()
+    dlg.locator('[data-cr-oc-typed="0"]').wait_for(timeout=8000)
+    assert dlg.locator('[data-cr-oc-typed]').count() == 1
+    assert dlg.locator('[data-cr-oc-typed="0"] > span').inner_text() == \
+        f'Type the last 8 characters of {FREE} to confirm that this LUN gets formatted'
+    assert dlg.locator('[data-cr-oc-other-luns]').count() == 0
+    start = dlg.locator('[data-cr-oc-start="regions-apply"]')
+    dlg.locator('[data-cr-oc-password-input]').fill('secret')
+    assert start.is_disabled()
+    dlg.locator('[data-cr-oc-typed-input="0"]').fill(FREE[-8:])
+    assert start.is_enabled()
+    start.click()
+    dlg.locator('[data-cr-oc-job="done"]').wait_for(timeout=8000)
+    assert app.server.bodies[f'{OC}/regions'][-1] == {'digest': DIGEST, 'password': 'secret', 'typed': [FREE[-8:]], 'offline': True,
+                                                      'region_target': 4}
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_heartbeat_write_that_is_in_time_again_reads_as_a_warning(open_app):
     items = [{'code': 'heartbeat_write_hung', 'severity': 'warning', 'node': 'node2', 'region': 'A' * 32, 'wwid': wwid(1),
               'message': f'region AAAAAAAA ({wwid(1)}): heartbeat writes were pending up to 31 s (52 % of the dead time of 60 s) '
@@ -1102,7 +1193,7 @@ HELD_UUID = 'B2' * 16
 
 def _held(node):
     return {'code': 'heartbeat_node_held', 'severity': 'critical', 'node': node, 'numbers': [3], 'regions': [HELD_UUID],
-            'message': f'{node} counts node 3 (node3) as heartbeating only through the failed region(s) region B2B2B2B2.'}
+            'message': f'{node} counts node 3 (node3) as heartbeating only through the failed region B2B2B2B2.'}
 
 
 def _numbers(severity='critical', repair=True):
