@@ -80,6 +80,26 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     # what the threshold budget makes of it: 5 s recovery, 5 s polling, 6 checks
     b = E.effective_budget({'node1': res}, {DATA} | set(HB))
     assert b['known'] and b['budget_s'] == 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
+    assert res['hb_labels']['regions'] == {r: {'dev': dm_of(1, HB[k]), 'label': f'{CLUSTER}-hb{k + 1}', 'read': True}
+                                           for k, r in enumerate(REGIONS)}
+
+
+def test_a_region_label_is_read_only_from_a_device_whose_heartbeat_writes(node):
+    # the last heartbeat write of one region ended 30 s ago: a read of its device could hang
+    node.f(f'sys/kernel/debug/o2hb/{REGIONS[1]}/elapsed_time_in_ms', '30000\n')
+    # one whose read hangs nonetheless is given up on, and the probe ends
+    stub(node.bin, 'mounted.ocfs2', f'echo "$*" >> {node.base}/scans\n'
+                                    f'case "$*" in *{dm_of(1, HB[2])}) exec sleep 30 ;; esac\n'
+                                    'exit 1\n')
+    t0 = time.monotonic()
+    res = P.parse_probe(node.run(node.rooted(P.HEALTH_SCRIPT).replace('_bnd scan 5 ', '_bnd scan 1 ')).stdout)
+    assert time.monotonic() - t0 < 20
+    got = res['hb_labels']['regions']
+    assert res['hb_labels']['state'] == 'ok'
+    assert got[REGIONS[1]] == {'dev': None, 'label': None, 'read': False}
+    assert got[REGIONS[2]] == {'dev': dm_of(1, HB[2]), 'label': None, 'read': False}
+    with open(os.path.join(node.base, 'scans')) as f:
+        assert f.read().split('\n')[:-1] == [f'-d /dev/{dm_of(1, HB[0])}', f'-d /dev/{dm_of(1, HB[2])}']
 
 
 def test_the_full_probe_reads_signatures_volumes_and_ocfs2_devices(node):

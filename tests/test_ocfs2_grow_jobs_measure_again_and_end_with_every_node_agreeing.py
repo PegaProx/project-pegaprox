@@ -160,6 +160,16 @@ def test_an_old_kernel_line_before_the_measure_counts_for_nothing(env):
     assert run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})['state'] == 'done'
 
 
+def test_refused_reads_of_a_deleted_inode_since_the_measure_are_a_note(env):
+    _grown(env, 150 * GIB)
+    g = G.state(env.c)['nodes']['node2']
+    g['orphans'] = [g['clock'] + 1]
+    row = run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})
+    assert row['state'] == 'done', row
+    assert any(s['step'] == 'verify' and s['state'] == 'ok' and 'deleted inode' in s['message'] and 'node2 1'
+               in s['message'] for s in row['steps'])
+
+
 def test_a_conf_that_cannot_be_written_leaves_the_job_partial(env):
     _grown(env, 150 * GIB)
     env.c.fail[('node2', 'install')] = 'disk full'

@@ -767,7 +767,9 @@ class _Qualify:
         km = self.ask(node, ocfs2_steps.kq('kmsg'), 'kmsg')
         if not km.get('ok') or km.get('errors'):
             raise _Failed('kmsg', km.get('error') or f"{km['errors']} ERROR line(s): " + '; '.join(km['lines'][:2]))
-        self.mark('kmsg', True, 'no ERROR of o2hb, o2net, the DLM or OCFS2 since boot')
+        self.mark('kmsg', True, 'no ERROR of o2hb, o2net, the DLM or OCFS2 since boot'
+                  + (f"; {km['orphans']} refused read(s) of a deleted inode by the orphan scan, a known kernel "
+                     f"issue and no filesystem error, not counted" if km.get('orphans') else ''))
         for s in self.sids:
             u = self.ask(node, ocfs2_steps.unmount(s), 'remount')
             m = self.ask(node, ocfs2_steps.mount(s), 'remount') if u.get('ok') else u

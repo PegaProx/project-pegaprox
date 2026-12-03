@@ -265,7 +265,7 @@ class ScriptNode(NodeRoot):
               exit 0
             fi
             now=; q=; units=
-            for a; do case $a in --) ;; --now) now=1 ;; --quiet) q=1 ;; *) units="$units $a" ;; esac; done
+            for a; do case $a in --|--no-block) ;; --now) now=1 ;; --quiet) q=1 ;; *) units="$units $a" ;; esac; done
             rc=0
             for u in $units; do
               f="{st}/units/$u"; e=disabled; a=inactive

@@ -152,6 +152,8 @@ INFO_TITLES = {
     'threshold_planned': 'the planned heartbeat threshold',
     'domain_unmanaged': 'the domain is not managed by PegaProx',
     'fsck_running': 'fsck runs on a datastore',
+    # a note, however often it comes
+    'kmsg_orphan_inode': 'the kernel refuses a deleted inode the orphan scan reads',
 }
 
 
@@ -459,6 +461,36 @@ def _former_regions(d):
     out.update((lun['uuid'], lun['wwid']) for lun in d.get('luns') or ()
                if lun.get('position') is None and lun['uuid'] not in live)
     return out
+
+
+def region_labels(domain, probes):
+    """{region UUID: label} of the heartbeat regions of a managed domain (the domain of its
+    target) as a look read them from their devices: the one label every node that read it
+    gives."""
+    want = {lun['uuid'] for lun in domain.get('luns') or ()
+            if lun.get('role') == 'heartbeat' and lun.get('position') is not None}
+    seen = {}
+    for p in probes.values():
+        hl = (p or {}).get('hb_labels') or {}
+        if not (p or {}).get('readable') or hl.get('state') != 'ok':
+            continue
+        for u, r in hl['regions'].items():
+            if u in want and r['read']:
+                seen.setdefault(u, set()).add(r['label'])
+    return {u: got.pop() for u, got in seen.items() if len(got) == 1 and None not in got}
+
+
+def _keep_labels(t, probes):
+    """The label numbers of what this look read into known_regions, so a domain made before
+    they were kept has them before its first region job, and a region whose LUN goes away
+    later keeps the number of its label."""
+    labels = region_labels(t['domain'], probes)
+    if not labels:
+        return
+    try:
+        ocfs2_state.note_labels(t['name'], t['cluster_id'], labels)
+    except Exception as e:
+        log.warning(f"[OCFS2] label numbers of {t['name']} on {t['cluster_id']} not kept: {e}")
 
 
 def _managed_target(d, running=None):
@@ -896,6 +928,8 @@ def _look(t, seen):
                             cluster_nodes=cluster_nodes, carry=before.get('carry'), since=before.get('checked_at'),
                             lists=seen.list, maintenance=sorted(in_maint) if isinstance(in_maint, dict) else (),
                             kernels=seen.kernels() if t['managed'] else None)
+    if t['managed']:
+        _keep_labels(t, probes)
     stamps = _stamps(probes)
     unknown = res['unknown'] + extra
     items = res['items'] + notes + _script_items(t, stamps) + \

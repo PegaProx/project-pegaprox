@@ -645,6 +645,22 @@ def test_mounted_ocfs2_a_volume_without_global_heartbeat_has_an_empty_flag():
     assert P.parse_ocfs2_devs(sec(['scan hanging']))['state'] == 'unknown'
 
 
+def test_region_labels_are_read_from_each_device_and_strictly():
+    r = P.parse_hb_labels(sec(body('hb_labels')))
+    assert r['state'] == 'ok' and r['regions'][REGIONS[2]] == {'dev': dm_of(1, HB[2]), 'label': f'{CLUSTER}-hb3',
+                                                               'read': True}
+    head = body('hb_labels')[:4]
+    # not read: skipped, a scan that hung or failed, or a row of another volume on the device
+    other = head[:1] + [ln.replace(REGIONS[0], 'C0000000000000000000000000000009') for ln in head[1:]]
+    for lines in ([f'skip {REGIONS[0]}'], [head[0], 'scan hanging'], [head[0], 'scan rc 1'], other):
+        got = P.parse_hb_labels(sec(lines))
+        assert got['state'] == 'ok' and got['regions'][REGIONS[0]]['read'] is False, lines
+    for bad in (head + head, [f'region {REGIONS[0]} sdc'], [f'region nothex {dm_of(1, HB[0])}'], ['scan rc 0'],
+                [f'skip {REGIONS[0]} x']):
+        assert P.parse_hb_labels(sec(bad))['state'] == 'unknown', bad
+    assert P.parse_hb_labels(sec([])) == dict(P.parse_hb_labels(sec([])), state='ok', regions={})
+
+
 def test_unknown_sections_do_not_share_their_empty_lists():
     a, b = P.parse_pvs(None), P.parse_pvs(None)
     a['pvs'].append({'dev': 'sdx', 'vg': 'x'})

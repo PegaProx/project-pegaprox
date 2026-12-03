@@ -1257,7 +1257,8 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
             _insert(conn, 'ocfs2_datastores', dict(st, domain=name, cluster_id=cluster_id))
         for lun in rows:
             _insert(conn, 'ocfs2_luns', _lun_row(lun, name, cluster_id))
-        _remember(conn, name, cluster_id, [lun for lun in rows if lun['role'] == 'heartbeat'], labels)
+        _remember(conn, name, cluster_id, [lun for lun in rows if lun['role'] == 'heartbeat'], labels,
+                  formatted=set(labels or ()))
         return _settle(conn, name, cluster_id)
     return _write(work)
 
@@ -1528,20 +1529,21 @@ def _domain_there(conn, name, cluster_id):
     return r
 
 
-def add_regions(domain, cluster_id, entries, *, expect_generation=None, labels=None):
+def add_regions(domain, cluster_id, entries, *, expect_generation=None, labels=None, formatted=()):
     """The LUNs `entries` names become regions, appended after the last place as o2cb
     appends them; returns their places. An entry {'wwid', 'uuid', 'role'}: role datastore
     gives the domain's datastore LUN a place (with 'array_key' and 'array_source' the
     probe's array goes along unless an admin named one), role heartbeat brings a new LUN
     as {'wwid', 'uuid', 'origin', 'array_key', 'array_source', 'region_pref'}.
     expect_generation: the cluster.conf the nodes carry after the change. labels {wwid:
-    label}: what the job formatted or read on heartbeat LUNs of the domain, for known_regions."""
+    label}: what the job formatted or read on heartbeat LUNs of the domain, for known_regions;
+    formatted the WWIDs among them it formatted (_remember)."""
     _entries(entries)
     now = _now()
 
     def work(conn):
         placed = _add_in(conn, domain, cluster_id, entries, now)
-        _note_labels(conn, domain, cluster_id, labels)
+        _note_labels(conn, domain, cluster_id, labels, formatted)
         _settle(conn, domain, cluster_id, expect_generation)
         return placed
     return _write(work)
@@ -1590,45 +1592,76 @@ def _add_in(conn, domain, cluster_id, entries, now):
     return placed
 
 
-def _remember(conn, domain, cluster_id, rows, labels=None):
+def _remember(conn, domain, cluster_id, rows, labels=None, formatted=()):
     """Note heartbeat regions in the domain's known_regions: rows {'uuid', 'wwid'} (LUN rows),
-    labels {wwid: label} the labels a job gave or read on them. A region keeps the label number
-    it had where none is given; the newest region on a LUN and the newest holder of a number
-    win. Past KNOWN_REGIONS_MAX the oldest that are no region now go first."""
+    labels {wwid: label} that a job gave them or a job or a look read on them, formatted the
+    WWIDs among those a job formatted just now. A number once known stays with its region:
+    nothing read later changes it or takes it away, and a region gets the number of its label
+    only where no other region holds it. A label formatted now is the one exception: its
+    number was free because the LUN of the region holding it reads as something else, so the
+    number moves to the new region. A LUN carries one region, the newest. Past
+    KNOWN_REGIONS_MAX the oldest that are no region now go first. True where it changed."""
     got = conn.execute('SELECT known_regions FROM ocfs2_domains WHERE name = ? AND cluster_id = ?',
                        (domain, cluster_id)).fetchone()
     if got is None:
-        return
+        return False
     if labels is not None and not isinstance(labels, dict):
         raise Ocfs2StateError('labels is {wwid: label}', 'labels')
-    known = json.loads(got['known_regions'])
+    before = json.loads(got['known_regions'])
+    known = list(before)
     for r in rows:
         u, w = canonical_uuid(r['uuid']), r['wwid']
+        at = next((i for i, k in enumerate(known) if k['uuid'] == u and k['wwid'] == w), None)
+        if at is not None and known[at]['n'] is not None:
+            continue
         n = label_number(domain, (labels or {}).get(w))
-        was = next((k for k in known if k['uuid'] == u), None)
-        if n is None and was is not None and was['wwid'] == w:
-            n = was['n']
-        known = [k for k in known if k['uuid'] != u and k['wwid'] != w]
-        if n is not None:
-            known = [dict(k, n=None) if k['n'] == n else k for k in known]
-        known.append({'uuid': u, 'wwid': w, 'n': n})
+        held = [k['uuid'] for k in known if n is not None and k['n'] == n and k['uuid'] != u and k['wwid'] != w]
+        if held and w in formatted:
+            known = [dict(k, n=None) if k['uuid'] in held else k for k in known]
+        elif held:
+            n = None
+        if at is not None:
+            known[at] = {'uuid': u, 'wwid': w, 'n': n}
+        else:
+            known = [k for k in known if k['uuid'] != u and k['wwid'] != w] + [{'uuid': u, 'wwid': w, 'n': n}]
     if len(known) > KNOWN_REGIONS_MAX:
         live = {x[0] for x in conn.execute('SELECT uuid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? AND '
                                            'region_position IS NOT NULL', (domain, cluster_id))}
         old = [k['uuid'] for k in known if k['uuid'] not in live][:len(known) - KNOWN_REGIONS_MAX]
         known = [k for k in known if k['uuid'] not in old][-KNOWN_REGIONS_MAX:]
+    if known == before:
+        return False
     conn.execute('UPDATE ocfs2_domains SET known_regions = ? WHERE name = ? AND cluster_id = ?',
                  (json.dumps(_known_regions(known), separators=(',', ':')), domain, cluster_id))
+    return True
 
 
-def _note_labels(conn, domain, cluster_id, labels):
+def _note_labels(conn, domain, cluster_id, labels, formatted=()):
     """The labels a job gave or read on heartbeat LUNs of the domain into known_regions."""
     if not labels:
-        return
+        return False
     rows = [dict(r) for r in conn.execute("SELECT uuid, wwid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? "
                                           "AND role = 'heartbeat'", (domain, cluster_id))
             if isinstance(labels, dict) and r['wwid'] in labels]
-    _remember(conn, domain, cluster_id, rows, labels)
+    return _remember(conn, domain, cluster_id, rows, labels, formatted)
+
+
+def note_labels(domain, cluster_id, labels):
+    """What a look read: labels {region UUID: label} of the heartbeat regions the nodes run.
+    Every heartbeat region of the domain gets its entry in known_regions, one without a number
+    the number of its label where no other region holds it (_remember); a known number stays as
+    it is. Nothing is written where nothing changes. True where known_regions changed."""
+    if not isinstance(labels, dict):
+        raise Ocfs2StateError('labels is {uuid: label}', 'labels')
+    want = {canonical_uuid(u): lab for u, lab in labels.items() if canonical_uuid(u)}
+
+    def work(conn):
+        rows = [dict(r) for r in conn.execute("SELECT uuid, wwid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? "
+                                              "AND role = 'heartbeat' AND region_position IS NOT NULL "
+                                              "ORDER BY region_position", (domain, cluster_id))]
+        got = {r['wwid']: want[canonical_uuid(r['uuid'])] for r in rows if canonical_uuid(r['uuid']) in want}
+        return _remember(conn, domain, cluster_id, rows, got)
+    return _write(work)
 
 
 def _region_uuids(uuids):
@@ -1693,13 +1726,14 @@ def order_regions(domain, cluster_id, uuids, *, expect_generation=None):
 
 
 def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, region_target=None,
-                    primary_array=None, placement_ack=None, targets=None, labels=None):
+                    primary_array=None, placement_ack=None, targets=None, labels=None, formatted=()):
     """The database step of a region set written to every node while o2cb runs on none, in
     one transaction: the regions `drop` leave as drop_regions has them, the entries `add`
     come after the last place as add_regions has them, a pending change goes, and the policy
     fields set_region_policy takes are set (None keeps one), the iSCSI targets too where a LUN
     it takes brings new ones. All of it or nothing, so a job that puts the old files back on
-    the nodes finds the old rows. labels as add_regions takes them. Returns the generation."""
+    the nodes finds the old rows. labels and formatted as add_regions takes them. Returns the
+    generation."""
     want = _region_uuids(drop) if drop else []
     if add:
         _entries(add)
@@ -1714,7 +1748,7 @@ def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, r
             _drop_in(conn, domain, cluster_id, want, now)
         if add:
             _add_in(conn, domain, cluster_id, add, now)
-        _note_labels(conn, domain, cluster_id, labels)
+        _note_labels(conn, domain, cluster_id, labels, formatted)
         conn.execute("UPDATE ocfs2_domains SET pending = '', updated_at = ? WHERE name = ? AND cluster_id = ?",
                      (now, domain, cluster_id))
         if fields:

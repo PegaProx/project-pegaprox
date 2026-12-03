@@ -110,11 +110,26 @@ def env(monkeypatch):
         o = kw.get('override')
         if o and 'o2hb' in o and e.c.nodes[names[i]].online:
             o['o2hb'] = e.k.o2hb(names[i])
+        if o and o.get('hb_labels'):
+            o['hb_labels'] = _lagging(o['hb_labels'], e.k.failing)
         return real(i, **kw)
     monkeypatch.setattr(N, 'bodies', bodies)
     for n in e.c.nodes:
         e.c.verify_edit[n] = e.k.verify(n)
     return e
+
+
+def _lagging(lines, failing):
+    """The label lines of a node: a failing region's writes lag, so its device is not read."""
+    out, skip = [], False
+    for ln in lines:
+        if ln.startswith(('region ', 'skip ')):
+            u = ln.split(' ')[1]
+            skip = ln.startswith('region ') and u in failing
+            out.append(f'skip {u}' if skip else ln)
+        elif not skip:
+            out.append(ln)
+    return out
 
 
 def fail(e, wwid):

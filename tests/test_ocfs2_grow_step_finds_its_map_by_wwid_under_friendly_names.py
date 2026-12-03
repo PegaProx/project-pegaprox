@@ -227,6 +227,21 @@ def test_kernel_lines_count_only_since_the_time_given(node):
     assert res['kmsg'] == 1
 
 
+def test_a_refused_orphan_counts_apart_from_the_kernel_lines_of_the_device(node):
+    node.set('dmesg', f'2026-12-01T10:00:05,000000+00:00 {node.dm}: attempt to access beyond end of device\n'
+                      f'2026-12-01T10:07:33,429446+00:00 (kworker/u16:0,252354,2):ocfs2_validate_inode_block:1479 '
+                      f'ERROR: Invalid dinode #8257858: Corrupt state (nlink = 0 or mode = 33188) detected!\n'
+                      f'2026-12-01T10:07:33,429556+00:00 (kworker/u16:0,252354,2):ocfs2_read_locked_inode:632 '
+                      f'ERROR: status = -117')
+    at = calendar.timegm((2026, 12, 1, 10, 0, 5))
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at))
+    assert res['ok'] and (res['kmsg'], res['kmsg_orphans']) == (1, 1), res
+    assert len(res['kmsg_lines']) == 1 and 'beyond end of device' in res['kmsg_lines'][0]
+    # before the time given they count for nothing either way
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at + 3600))
+    assert (res['kmsg'], res['kmsg_orphans']) == (0, 0)
+
+
 def test_kernel_line_times_are_put_right_by_the_clock_drift(node):
     # dmesg dates this node's lines 20 s early: cpu_clk runs behind ktime
     node.f('sys/kernel/debug/sched/debug', 'ktime                                   : 1000000.000000\n'
@@ -263,7 +278,10 @@ def test_a_whole_measure_is_ok():
     FACTS + ['resized 5'],
     FACTS + ['clusters 5'],
     FACTS[:-2] + ['kmsg 0', 'kmsgline a', 'kernel 7.0.14-26-pve'],
-], ids=['kmsg-twice', 'path-twice', 'no-kernel', 'no-path', 'stray-resize', 'stray-clusters', 'line-uncounted'])
+    FACTS + ['kmsgorphan 1', 'kmsgorphan 1'],
+    FACTS[:-2] + ['kmsg unknown', 'kmsgorphan 1', 'kernel 7.0.14-26-pve'],
+], ids=['kmsg-twice', 'path-twice', 'no-kernel', 'no-path', 'stray-resize', 'stray-clusters', 'line-uncounted',
+        'orphans-twice', 'orphans-of-an-unread-log'])
 def test_a_measure_that_does_not_add_up_is_never_ok(lines):
     res = T.parse(T.grow_measure(DATA, STOREID, DATA_UUID), *_answer(lines))
     assert not res['ok']

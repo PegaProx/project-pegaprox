@@ -105,11 +105,11 @@ KMSG_WATCH = (
     ('hb_all_hung', 'kmsg_hb_all_hung', 'critical', 'heartbeat write(s) hung for every node',
      'a region LUN stalled for every node: look at that LUN and its array'),
     ('hb_write_timeout', 'kmsg_hb_write_timeout', 'critical', 'heartbeat write timeout(s)',
-     'the kernel gave up on a region: after the dead time, or after about one and a half dead times when every node '
-     'lost it and runs it under the same o2hb number'),
+     'the kernel gave up on a region: after the dead time, or usually after about one and a half dead times when '
+     'every node lost it and runs it under the same o2hb number'),
     ('hb_io_error', 'kmsg_hb_io_error', 'critical', 'heartbeat I/O error(s)',
-     'a region LUN fails its writes; it is marked failed after the dead time, or after about one and a half dead '
-     'times when every node lost it and runs it under the same o2hb number'),
+     'a region LUN fails its writes; it is marked failed after the dead time, or usually after about one and a half '
+     'dead times when every node lost it and runs it under the same o2hb number'),
     ('hb_other_node', 'heartbeat_slot_collision', 'day', "line(s) saying another node writes its heartbeat slot",
      'two nodes run with one o2cb number, or another cluster heartbeats on the LUN'),
     ('o2net_idle', 'kmsg_o2net_idle', 'critical', 'o2net connection timeout(s)',

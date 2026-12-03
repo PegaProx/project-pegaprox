@@ -235,6 +235,18 @@ class Node:
         scan = [f"{'Device':<{width}}{'Stack':<7}{'Cluster':<14}{'F':<3}{'UUID':<34}Label"]
         scan += [f"{d:<{width}}{'o2cb':<7}{g['cluster']:<14}{'G':<3}{g['uuid']:<34}{g['label']}" for d, g in rows]
         o['ocfs2_devs'] = [f'scan | {ln}' for ln in scan] + ['scan | ', 'scan rc 0']
+        # the label of each region it runs, read from its device; none from a LUN the node lost
+        lost = set(getattr(self, 'gone', ())) | set(getattr(self, 'unpathed', ()))
+        o['hb_labels'] = []
+        for r in (regions if self.online else []):
+            w = c.wwid_of(r)
+            if not w or w in lost:
+                o['hb_labels'].append(f'skip {r}')
+                continue
+            dm = N.dm_of(self.i, w)
+            o['hb_labels'] += [f'region {r} {dm}'] + \
+                [f'scan | {ln}' for ln in N.mounted_ocfs2_one(f'/dev/{dm}', r, c.formatted[w]['label'],
+                                                              c.formatted[w]['cluster'])] + ['scan rc 0']
         o['net'] = [ln.replace('listen7777 1', f'listen7777 {1 if self.online else 0}') for ln in base['net']]
         b = N.bodies(self.i, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name),
                      override=o)
@@ -651,6 +663,9 @@ class FakeShell:
             st[1] = 'active'
         elif verb == 'stop':
             st[1] = 'inactive'
+        elif verb == 'trigger':
+            # queued; the run itself is the node's
+            st[1] = 'activating'
         return None
 
     def _san(self):

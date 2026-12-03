@@ -176,6 +176,15 @@ def test_a_kernel_that_passes_is_tested_here_and_the_node_comes_back_as_it_was(e
     assert env.left['node2']['state'] == 'skipped' and env.left['node2']['job_id'] == row['id']
 
 
+def test_refused_reads_of_a_deleted_inode_pass_the_kernel_log_as_a_note(env):
+    # the orphan scan of kernels from 6.19 on logs them every quarter of an hour or so
+    env.c.kq_orphans = 2
+    row = run_job(env, 'kernel-qualify', params())
+    assert row['state'] == 'done', row
+    (km,) = [c for c in ocfs2_state.get_kernel_run(row['id'])['checks'] if c['name'] == 'kmsg']
+    assert km['ok'] is True and '2 refused read(s) of a deleted inode' in km['detail']
+
+
 def test_a_pin_the_node_had_is_put_back_after_a_pass(env):
     # the guard's pin, noted as PegaProx's: back afterwards, and so is its note
     env.c.kstate['node2']['pin'] = OLD

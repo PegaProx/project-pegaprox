@@ -170,6 +170,24 @@ def mounted_ocfs2_text(i):
     return rows
 
 
+def mounted_ocfs2_one(dev, uuid, label, cluster=CLUSTER):
+    """What `mounted.ocfs2 -d <dev>` prints for one volume with global heartbeat."""
+    w = max(len(dev), len('Device')) + 2
+    return [f"{'Device':<{w}}{'Stack':<7}{'Cluster':<14}{'F':<3}{'UUID':<34}Label",
+            f"{dev:<{w}}{'o2cb':<7}{cluster:<14}{'G':<3}{uuid:<34}{label}"]
+
+
+def hb_labels_lines(i):
+    """The label section of node i: each region read from its device."""
+    out = []
+    for k, r in enumerate(REGIONS):
+        dm = dm_of(i, HB[k])
+        out.append(f'region {r} {dm}')
+        out += [f'scan | {ln}' for ln in mounted_ocfs2_one(f'/dev/{dm}', r, f'{CLUSTER}-hb{k + 1}')]
+        out.append('scan rc 0')
+    return out
+
+
 KMSG = [
     '2026-11-28T21:45:44,000000+01:00 ocfs2: Registered cluster interface o2cb',
     '2026-11-28T21:45:44,000000+01:00 o2hb: Heartbeat mode set to global',
@@ -442,6 +460,7 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['pvs'] = [f'pvs | pv {dm_of(i, THICK)} thickvg', 'pvs | pv sda3 pve', 'pvs | pv sdh sharedvg', 'pvs | ',
                 'pvs rc 0']
     b['ocfs2_devs'] = [f'scan | {ln}' for ln in mounted_ocfs2_text(i)] + ['scan | ', 'scan rc 0']
+    b['hb_labels'] = hb_labels_lines(i)
     b.update(_later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats,
                     waiters, lockres, luns))
     b.update(override or {})
@@ -700,10 +719,20 @@ class NodeRoot:
         self.f('sys/class/net/vmbr0/lower_eno1/x', '')
         os.makedirs(os.path.join(self.root, 'mnt/pve/ocfsdata'), exist_ok=True)
 
+    def _mounted_ocfs2(self):
+        """mounted.ocfs2 -d: every volume, or the one of the device it is given."""
+        i = self.i
+        one = ''.join(f"  '-d /dev/{dm_of(i, HB[k])}') cat <<'EOF'\n"
+                      + '\n'.join(mounted_ocfs2_one(f'/dev/{dm_of(i, HB[k])}', r, f'{CLUSTER}-hb{k + 1}'))
+                      + '\nEOF\n  ;;\n' for k, r in enumerate(REGIONS))
+        stub(self.bin, 'mounted.ocfs2', 'case "$*" in\n' + one + "  *) cat <<'EOF'\n"
+             + '\n'.join(mounted_ocfs2_text(i)) + '\nEOF\n  ;;\nesac\n')
+
     def _stubs(self):
         i = self.i
         ip = list(NODES.values())[i - 1][0]
         dmn = dm_of(i, DATA).split('-')[1]
+        self._mounted_ocfs2()
         stub(self.bin, 'id', 'echo 0\n')
         stub(self.bin, 'hostname', f'echo node{i}\n')
         stub(self.bin, 'uname', f'echo {KERNELS[i]}\n')
@@ -904,7 +933,7 @@ EOF
             esac
         ''')
         stub(self.bin, 'pvs', f'echo "  /dev/mapper/{THICK} thickvg"\necho "  /dev/sda3 pve"\n')
-        stub(self.bin, 'mounted.ocfs2', "cat <<'EOF'\n" + '\n'.join(mounted_ocfs2_text(i)) + '\nEOF\n')
+        self._mounted_ocfs2()
 
     def rooted(self, script):
         return _ROOTED.sub(lambda m: f'{self.root}/{m.group(1)}/', script)

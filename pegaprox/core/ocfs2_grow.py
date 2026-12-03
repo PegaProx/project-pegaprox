@@ -421,10 +421,13 @@ def _verify_grow(run, shells, d, ds, target, since):
     """{node: why} of the nodes that do not show the new size, after DF_WAIT at most."""
     nodes = sorted(shells)
     left = {n: 'not looked at' for n in nodes}
+    orphans = {}
     waited = 0
     while True:
         for n in list(left):
             r = FL._on(shells, [n], ocfs2_steps.grow_measure(ds['wwid'], ds['storeid'], _uuid(ds), since.get(n)))[n]
+            if r.get('kmsg_orphans'):
+                orphans[n] = r['kmsg_orphans']
             if not r.get('ok'):
                 left[n] = r.get('error') or 'no answer'
             elif not r.get('df') or r['df']['size'] != target:
@@ -439,6 +442,10 @@ def _verify_grow(run, shells, d, ds, target, since):
             break
         FL._sleep(DF_EVERY)
         waited += DF_EVERY
+    if orphans:
+        # the orphan scan of these kernels, not the grow: a note
+        run.log('verify', 'ok', 'Refused reads of a deleted inode the orphan scan finds, no error of the device: '
+                + ', '.join(f'{n} {k}' for n, k in sorted(orphans.items())))
     sbs = FL._on(shells, [n for n in nodes if n not in left], ocfs2_steps.superblock(ds['wwid']))
     for n, r in sbs.items():
         if not r.get('ok') or r.get('fs_size_bytes') != target:

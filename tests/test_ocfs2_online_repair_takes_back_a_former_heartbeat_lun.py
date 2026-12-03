@@ -96,7 +96,9 @@ def test_the_failed_region_leaves_and_the_former_one_takes_its_number_in_one_job
         assert FR.node_regions(env.c, n) == _regions(), n
     d = ocfs2_state.list_domains(CID)[0]
     assert {lun['wwid']: lun['role'] for lun in d['luns'] if lun['position'] is not None}[N.HB[0]] == 'heartbeat'
-    assert {k['wwid']: k['n'] for k in d['known_regions']}[N.HB[0]] == 1
+    # hb2 carries -hb1 as well and held its number first: it keeps it, one number per region
+    assert {k['wwid']: k['n'] for k in d['known_regions'] if k['wwid'] in (N.HB[0], N.HB[1])} == \
+        {N.HB[1]: 1, N.HB[0]: None}
 
 
 def test_a_former_lun_that_reads_otherwise_in_the_job_stops_it_before_anything_moves(env):

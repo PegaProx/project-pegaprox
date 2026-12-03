@@ -100,6 +100,7 @@ _HEALTH_SECTIONS = (
     ('mp_policy', 15, 1024 * 1024, '_mp_policy'),
     ('mtu', 15, 32768, '_mtu'),
     ('locks', 15, 256 * 1024, '_locks'),
+    ('hb_labels', 15, 64 * 1024, '_hb_labels'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -156,6 +157,10 @@ UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service',
          'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer')
 O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_THRESHOLD',
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
+ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)')
+# what ocfs2_read_locked_inode logs after the line above, as the same task
+_ORPHAN_STATUS = re.compile(r'\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117\b')
+_KTASK = re.compile(r'\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):')
 KMSG_KINDS = (
     # (kind, pattern) - the first that matches a line counts it
     # the io_uring probe of a datastore job (qemu-io) fails like this on purpose; a guest logs as kvm
@@ -171,6 +176,10 @@ KMSG_KINDS = (
     ('thin_soft_threshold', re.compile(r'[Tt]hin provisioning soft threshold|ASC=0x38 ASCQ=0x7\b')),
     ('lun_lost_permanently', re.compile(r'Logical unit not supported|ASC=0x25 ASCQ=0x0\b')),
     ('dm_io_error', re.compile(r'I/O error, dev dm-[0-9]+|Buffer I/O error on dev dm-[0-9]+')),
+    # the orphan scan reads an inode that was deleted while still open, and the kernel refuses
+    # its link count of 0 (from 6.19 on, until a kernel fix for orphaned inodes is in). The
+    # status line its reader logs right after it belongs to it (kmsg_counts)
+    ('orphan_inode', ORPHAN_INODE),
     ('ocfs2_error', re.compile(r'OCFS2: ERROR|\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR')),
     # heartbeat.c says all three when two nodes write one slot: a doubled node number or a
     # foreign cluster on the LUN
@@ -222,6 +231,9 @@ LOCK_BUSY = 0x2                 # OCFS2_LOCK_BUSY in l_flags: a dlm_lock call is
 # a node with thousands of guests has as many lock resources per datastore; the health look
 # reads at most this much of all locking_state files together
 LOCKS_READ_MAX = 8 * 1024 * 1024
+# the label of a heartbeat region is read only from a device whose last heartbeat write ended
+# this recently (o2hb writes every 2 s): a read of one whose writes hang would hang as well
+HB_LABEL_FRESH_MS = 10000
 LOCK_WAITERS_MAX = 10
 LOCK_SLOW_MAX = 5
 LOCK_NAME = re.compile(r'^[A-Z][0-9A-Fa-f]{6,40}\Z')
@@ -1016,6 +1028,28 @@ _locks() {
     head -c 16384 "${d}dlm_state" | grep -E '^(Domain|Thread Pid|Domain Map|Live Map|Lock Resources|Lists|Dead Node|Recovery Pid|Recovery Map):' | sed 's/^/= /'
   done
 }
+# The label of each heartbeat region the kernel runs, read from its device, for the label
+# numbers PegaProx keeps. A region without a device, or whose writes lag, is only named
+_hb_labels() {
+  local c r u dev e
+  command -v mounted.ocfs2 >/dev/null 2>&1 || return 69
+  for c in /sys/kernel/config/cluster/*/; do
+    [ -d "$c" ] || continue
+    for r in "$c"heartbeat/*/; do
+      [ -d "$r" ] || continue
+      u=${r%/}; u=${u##*/}
+      [[ $u =~ ^[0-9A-Fa-f]{32}$ ]] || continue
+      _v "${r}dev"; dev=$v
+      _v "/sys/kernel/debug/o2hb/$u/elapsed_time_in_ms"; e=$v
+      if [[ ! $dev =~ ^dm-[0-9]{1,6}$ ]] || [[ ! $e =~ ^[0-9]{1,9}$ ]] || [ "$e" -ge %%HB_LABEL_FRESH_MS%% ]; then
+        printf 'skip %s\n' "$u"
+        continue
+      fi
+      printf 'region %s %s\n' "$u" "$dev"
+      _bnd scan 5 mounted.ocfs2 -d "/dev/$dev"
+    done
+  done
+}
 '''
 
 _FULL_FUNCS = r'''_signatures() {
@@ -1062,6 +1096,7 @@ def _filled(text):
                      ('BOOT_KERNELS_MAX', BOOT_KERNELS_MAX), ('BOOT_MODULES', ' '.join(BOOT_MODULES)),
                      ('MTU_DESTS_MAX', MTU_DESTS_MAX), ('LOCKS_READ_MAX', LOCKS_READ_MAX),
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
+                     ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS),
                      ('LOCKSTATE_AWK', LOCKSTATE_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
     left = re.search(r'%%[A-Z_]+%%', text)
@@ -2085,16 +2120,30 @@ def parse_kmsg(sec):
     return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
 
 
+def _task(line):
+    m = _KTASK.search(line)
+    return m.groups() if m else None
+
+
 def kmsg_counts(lines):
     """counts {kind: int} and last {kind: line} of kernel lines: each line counts for the first
-    kind of KMSG_KINDS that matches it."""
+    kind of KMSG_KINDS that matches it. The status line the reader of an orphan_inode line logs
+    next, as the same task, is part of that line and counts for nothing."""
     counts = {k: 0 for k, _p in KMSG_KINDS}
     last = {}
+    orphan = set()
     for ln in lines:
+        task = _task(ln)
+        if task in orphan:
+            orphan.discard(task)
+            if _ORPHAN_STATUS.search(ln):
+                continue
         for kind, pat in KMSG_KINDS:
             if pat.search(ln):
                 counts[kind] += 1
                 last[kind] = ln[:400]
+                if kind == 'orphan_inode' and task:
+                    orphan.add(task)
                 break
     return counts, last
 
@@ -2953,6 +3002,45 @@ def parse_ocfs2_devs(sec):
     return _blank('ok', rows=parse_mounted_ocfs2_lines(out))
 
 
+@_defaults(regions={})
+def parse_hb_labels(sec):
+    """regions {UUID: {'dev' dm-N|None, 'label' str|None, 'read' bool}} of the heartbeat
+    regions in configfs: read where mounted.ocfs2 answered for the region's device and showed
+    that region on it, with its label. A region without a device or whose writes lag is not
+    read at all, one whose scan hung or failed is not read either."""
+    lines, bad = _body(sec, parse_hb_labels.defaults)
+    if bad:
+        return bad
+    out, cur, buf = {}, None, []
+
+    def close():
+        if cur is None:
+            return
+        rows, outcome = _bnd_lines(buf, 'scan')
+        got = [r for r in parse_mounted_ocfs2_lines(rows) if r['uuid'] == cur] if outcome == ('rc', 0) else []
+        out[cur].update(read=bool(got), label=got[0]['label'] if got else None)
+
+    for line in lines:
+        parts = line.split(' ')
+        if parts[0] in ('region', 'skip'):
+            close()
+            cur, buf = None, []
+            if len(parts) != (3 if parts[0] == 'region' else 2) or not _UUID32.match(parts[1]) \
+                    or parts[1].upper() in out:
+                raise _Odd('region')
+            if parts[0] == 'region' and not _DM.match(parts[2]):
+                raise _Odd('device')
+            out[parts[1].upper()] = {'dev': parts[2] if parts[0] == 'region' else None, 'label': None, 'read': False}
+            if parts[0] == 'region':
+                cur = parts[1].upper()
+        elif cur is not None and line.startswith('scan '):
+            buf.append(line)
+        else:
+            raise _Odd(line[:20])
+    close()
+    return _blank('ok', regions=out)
+
+
 PARSERS = {
     'host': parse_host, 'packages': parse_packages, 'modules': parse_modules,
     'cluster_conf': parse_cluster_conf, 'o2cb_conf': parse_o2cb_conf, 'configfs': parse_configfs,
@@ -2963,6 +3051,7 @@ PARSERS = {
     'net': parse_net, 'pp_conf': parse_pp_conf, 'hbwatch': parse_hbwatch, 'trim_state': parse_trim_state,
     'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
     'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
+    'hb_labels': parse_hb_labels,
 }
 
 

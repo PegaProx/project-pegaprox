@@ -10,6 +10,8 @@ anything, as o2cb does. Cluster.region_kept {(node, uuid)} has the kernel keep a
 removal dropped (the step puts it back last and fails), Cluster.region_lost {(node, uuid)}
 has an online lose a region it should keep. Node.gone holds the LUNs whose map the node lost:
 the probe leaves them out of multipath and blockdev, and mounted.ocfs2 finds no device of them.
+Node.unpathed holds the LUNs an array unmapped while the node kept the map: multipath lists it
+with 0 active paths, mounted.ocfs2 finds nothing on it and its signature read hangs.
 
 Importing this module swaps the fake's region answer and SAN check for these.
 
@@ -133,8 +135,43 @@ def _san(self):
 _run = FL.FakeShell.run
 
 
+def _unpathed(out, n, bare):
+    """The probe answer of node n whose maps of `bare` lost every path."""
+    dms = {N.dm_of(n.i, w) for w in bare}
+    devs = {f'/dev/mapper/{w}' for w in bare} | {f'/dev/{p}' for w in bare for p in N.PATHS.get(w, ())}
+    keep, sec, blk, dm = [], None, None, None
+    for ln in out.split('\n'):
+        if ln.startswith('~~s '):
+            sec, blk, dm = ln[4:], None, None
+        body = ln[1:] if ln.startswith('|') else None
+        if body is None:
+            keep.append(ln)
+            continue
+        toks = body.split(' ')
+        if sec == 'multipath' and body.startswith('#'):
+            blk = body
+        elif sec == 'multipath' and blk == '#maps' and len(toks) == 4 and toks[1] in bare:
+            ln = '|' + ' '.join(toks[:3] + ['0'])
+        elif sec == 'multipath' and blk == '#paths' and len(toks) > 3 and toks[0] in bare:
+            ln = '|' + ' '.join(toks[:2] + ['failed', 'faulty'] + toks[4:])
+        elif sec == 'ocfs2_devs' and set(body.split()) & devs:
+            continue
+        elif sec == 'signatures' and body.startswith('dev '):
+            dm = body[4:]
+            if dm in dms:
+                keep += [ln, '|wipefs hanging', '|blkid hanging']
+                continue
+        elif sec == 'signatures' and dm in dms and body.startswith(('wipefs ', 'blkid ')):
+            continue
+        keep.append(ln)
+    return '\n'.join(keep)
+
+
 def _probe_run(self, script, data=None, timeout=None, limit=None):
     rc, out, err = _run(self, script, data=data, timeout=timeout, limit=limit)
+    bare = getattr(self.n, 'unpathed', set())
+    if bare and script in (ocfs2_probe.HEALTH_SCRIPT, ocfs2_probe.FULL_SCRIPT):
+        out = _unpathed(out, self.n, bare)
     gone = getattr(self.n, 'gone', set())
     if gone and script in (ocfs2_probe.HEALTH_SCRIPT, ocfs2_probe.FULL_SCRIPT):
         dms = {N.dm_of(self.n.i, w) for w in gone}

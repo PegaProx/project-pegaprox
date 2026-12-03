@@ -122,6 +122,21 @@ def test_a_cluster_admin_reads_the_array_region_and_preference_of_each_datastore
     assert (ds['array'], ds['region'], ds['region_pref']) == ('array-b', None, 'prefer')
 
 
+def test_a_cluster_admin_reads_the_heartbeat_regions_the_domain_has_and_had(world):
+    """known_regions as the database row has it: every heartbeat region with its LUN and the
+    N of its label, read only here."""
+    from pegaprox.core import ocfs2_state
+    _status_entry(ITEMS, UNKNOWN)
+    known = [{'uuid': N.REGIONS[0], 'wwid': N.HB[0], 'n': 1}, {'uuid': 'C0000000000000000000000000000016',
+                                                              'wwid': N.FREE, 'n': None}]
+    conn = ocfs2_state.get_db().conn
+    conn.execute('UPDATE ocfs2_domains SET known_regions = ?', (json.dumps(known),))
+    conn.commit()
+    for kind in ('cluster_admin', 'admin'):
+        assert world.as_[kind].get(STATUS).get_json()['domains'][0]['known_regions'] == known
+    assert 'known_regions' not in world.as_['operator'].get(STATUS).get_json()['domains'][0]
+
+
 def test_a_datastore_lun_that_carries_no_region_has_the_array_the_look_found(world):
     """A LUN without a region keeps no array in its row: the entry says what the look found,
     as the regions view lists it among the candidates. An admin's name is meant at once."""

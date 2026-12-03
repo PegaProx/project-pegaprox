@@ -42,6 +42,11 @@ def test_a_heartbeat_lun_is_formatted_with_the_first_free_label_and_carries_a_re
     row = run_job(env, 'heartbeat-add', params)
     assert row['state'] == 'done', row
     assert regions() == [(N.HB[0], 'heartbeat'), (N.DATA, 'datastore'), (N.HB[1], 'heartbeat')]
+    # the job logs each step the plan listed, the formatting with the label it gave
+    logged = [s['step'] for s in row['steps'] if s['state'] == 'ok']
+    assert {s['id'] for s in p.public()['steps']} - set(logged) == set(), logged
+    assert logged.index('recheck') < logged.index('mkfs_heartbeat') < logged.index('superblock')
+    assert any(s['step'] == 'mkfs_heartbeat' and f'formatted as {N.CLUSTER}-hb2' in s['message'] for s in row['steps'])
     mkfs = [c for c in env.c.calls if c[1] == 'mkfs']
     assert len(mkfs) == 1 and mkfs[0][2]['LABEL'] == f'{N.CLUSTER}-hb2' and mkfs[0][2]['KIND'] == 'heartbeat'
     lun = next(x for x in ocfs2_state.list_domains(CID)[0]['luns'] if x['wwid'] == N.HB[1])

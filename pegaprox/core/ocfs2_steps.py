@@ -95,7 +95,7 @@ STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'a
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
          'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
-UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask')
+UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
@@ -282,6 +282,28 @@ _sb() {
   local t
   t=$(findmnt -rn -o FSTYPE --mountpoint "$1" 2>/dev/null) || return 1
   [ "$t" = ocfs2 ]
+}
+'''),
+    ('orphan', r'''# A file deleted while still open, which the orphan scan reads: kernels from 6.19 on refuse
+# its link count of 0 until a kernel fix for orphaned inodes is in, and nothing on the
+# filesystem is wrong (ocfs2_probe orphan_inode). _orphan "<line>" answers 0 for the line that
+# names the inode, 2 for the status line its reader logs next as the same task, 1 for others
+ORPHAN_RX='Invalid dinode #[0-9]{1,20}: Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)'
+ORPHAN_NEXT_RX='\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117([^0-9]|$)'
+KTASK_RX='\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):'
+ORPHAN_TASK=
+_orphan() {
+  local task=
+  if [[ $1 =~ $KTASK_RX ]]; then task="${BASH_REMATCH[1]},${BASH_REMATCH[2]}"; fi
+  if [ -n "$task" ] && [ "$task" = "$ORPHAN_TASK" ]; then
+    ORPHAN_TASK=
+    if [[ $1 =~ $ORPHAN_NEXT_RX ]]; then return 2; fi
+  fi
+  if [[ $1 =~ $ORPHAN_RX ]]; then
+    ORPHAN_TASK=$task
+    return 0
+  fi
+  return 1
 }
 '''),
 ])
@@ -721,7 +743,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|(enable|enable-now|disable|start|stop|restart|mask|unmask):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -767,6 +789,7 @@ for a in "${acts[@]}"; do
   esac
   case $v in
     stop|restart) [ "$u" != o2cb.service ] || _refuse "$a: o2cb stops through o2cb-stop only" ;;
+    trigger) [ "$u" = pegaprox-ocfs2-retry.service ] || _refuse "$a: only the retry run is triggered" ;;
   esac
 done
 _state() { systemctl "$1" -- "$2" 2>/dev/null || true; }
@@ -1013,6 +1036,8 @@ _act() {
         restart) _bounded 300 _sc restart -- "$u" ;;
         mask) _bounded 60 _sc mask -- "$u" ;;
         unmask) _bounded 60 _sc unmask -- "$u" ;;
+        # queued as its timer queues it; the run itself is not waited for
+        trigger) _bounded 60 _sc start --no-block -- "$u" ;;
       esac
       if [ "$RC" != 0 ]; then
         printf '%s' "$OUT" | _log
@@ -1030,6 +1055,7 @@ _act() {
         stop) s=$(_state is-active "$u"); _stopped "$s" ;;
         mask) s=$(_state is-enabled "$u"); [ "$s" = masked ] ;;
         unmask) s=$(_state is-enabled "$u"); [ "$s" != masked ] ;;
+        trigger) s=queued ;;
       esac || { WHY="$u is $(_safe "${s:-unknown}") after systemctl $v"; return 1; }
       _ok "$s" ;;
   esac
@@ -2119,7 +2145,7 @@ _df() { df -B1 --output=size,used -- "$MP"; }
 # shellcheck disable=SC2317,SC2329
 _dmesg() { dmesg --time-format iso; }
 _facts() {
-  local i size used t line n=0 since=${DOC[SINCE]:-0} at rx
+  local i size used t line n=0 o=0 k since=${DOC[SINCE]:-0} at rx
   printf 'clock %s\n' "$(date +%s)"
   printf 'map %s %s %s\n' "$NAME" "$DM" "$(_bytes_of "$DM")"
   for i in "${!PDEV[@]}"; do
@@ -2158,14 +2184,19 @@ _facts() {
     local -a hits=()
     while IFS= read -r line; do
       [[ $line =~ $rx ]] || continue
+      k=0
+      _orphan "$line" || k=$?
       at=$(date -d "${line%% *}" +%s 2>/dev/null || echo 0)
       if ! [[ $at =~ ^[0-9]{1,12}$ ]]; then continue; fi
       at=$((at + drift))
       if [ "$at" -lt "$since" ]; then continue; fi
+      # a refused orphan and its status line are a note, no error of the device
+      case $k in 0) o=$((o + 1)); continue ;; 2) continue ;; esac
       n=$((n + 1))
       [ "${#hits[@]}" -ge 5 ] || hits+=("$line")
     done <<< "$OUT"
     printf 'kmsg %s\n' "$n"
+    printf 'kmsgorphan %s\n' "$o"
     for line in "${hits[@]}"; do printf 'kmsgline %s\n' "$(_safe "$line")"; done
   fi
   printf 'kernel %s\n' "$(_safe "$(uname -r 2>/dev/null || echo -)")"
@@ -2885,13 +2916,19 @@ if [ "$ACTION" = kmsg ]; then
   _bounded 30 dmesg
   if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then _fail "dmesg did not answer whole (exit $RC)"; fi
   n=0
+  o=0
   while IFS= read -r l; do
     case $l in *ERROR*) ;; *) continue ;; esac
     [[ $l =~ (o2hb|o2net|o2cb|o2dlm|dlm_|dlm:|ocfs2|OCFS2) ]] || continue
+    # a refused orphan and its status line are a note, no error
+    k=0
+    _orphan "$l" || k=$?
+    case $k in 0) o=$((o + 1)); continue ;; 2) continue ;; esac
     n=$((n + 1))
     [ "$n" -gt 5 ] || printf 'line %s\n' "$(_safe "$l")"
   done <<< "$OUT"
   printf 'errors %s\n' "$n"
+  printf 'orphans %s\n' "$o"
   _end ok 0
 fi
 _need STOREID JOB
@@ -2986,14 +3023,14 @@ _USES = {
     'slotwatch': ('rx_cluster', 'dm'),
     'san-setup': ('rx_wwid', 'dm'),
     'reach': (),
-    'grow': ('rx_wwid', 'rx_storeid', 'dm'),
+    'grow': ('rx_wwid', 'rx_storeid', 'dm', 'orphan'),
     'clone': ('rx_storeid', 'mounted'),
     'locks': ('rx_wwid', 'rx_storeid', 'dm'),
     'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm'),
     'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb'),
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),
-    'kq': ('rx_storeid', 'mounted'),
+    'kq': ('rx_storeid', 'mounted', 'orphan'),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
@@ -3147,6 +3184,8 @@ def _action(a):
         _err('ocfs2.service is only ever masked or unmasked, and nothing else is')
     if verb in ('stop', 'restart') and unit == 'o2cb.service':
         _err('o2cb stops through o2cb-stop only')
+    if verb == 'trigger' and unit != 'pegaprox-ocfs2-retry.service':
+        _err('only the retry run is triggered')
     return a
 
 
@@ -3178,7 +3217,8 @@ def units(actions):
     it), 'ha-maint-release' (lifts the HA maintenance the gate asked for, when HA_MARKER says
     it did), or '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
     pegaprox-ocfs2@<storeid>.service. A stop or restart of the SAN unit is refused on the node
-    while o2cb runs."""
+    while o2cb runs. 'trigger' is for pegaprox-ocfs2-retry.service only: its run is queued as its
+    timer queues it, and not waited for."""
     acts = [_action(a) for a in actions or ()]
     if not 1 <= len(acts) <= 32:
         _err('1 to 32 unit actions')
@@ -3379,7 +3419,8 @@ def grow_measure(wwid, storeid, uuid, since=None):
     """What a node sees of a datastore's LUN, read only: the map by its WWID (whatever
     multipathd calls it), every path with its state and size, the mount, the volume in
     debugfs and a recovery, df, a running tunefs.ocfs2, the kernel lines since `since` (the
-    node's clock) that a grow must not leave behind, the running kernel."""
+    node's clock) that a grow must not leave behind (a refused orphan and its status line are
+    counted apart, in kmsg_orphans: they are no error of the device), the running kernel."""
     extra = []
     if since is not None:
         if type(since) is not int or not 0 <= since < 10 ** 12:
@@ -3628,8 +3669,8 @@ def kq(action, storeid=None, job=None, name=None, sha=None, side=None, turn=None
     (`name` to `name`.clone with cp --reflink=always), punch (fallocate 64 MiB, punch 16 MiB),
     pingpong (`count` creates and renames of `side` in turn `turn` in one shared directory, and
     how many the directory holds), clean (the directory gone); kmsg reads the ERROR lines of
-    the cluster stack since boot, modules which of P.BOOT_MODULES are loaded; neither needs a
-    datastore."""
+    the cluster stack since boot (a refused orphan and its status line count as orphans, not as
+    errors), modules which of P.BOOT_MODULES are loaded; neither needs a datastore."""
     if action not in KQ_ACTIONS:
         _err(f'{action!r} is no part of a kernel check')
     pairs, values = [('ACTION', action)], {'action': action}
@@ -3785,6 +3826,7 @@ _LINES = {
         'df': re.compile(r'^df (?:([0-9]{1,19}) ([0-9]{1,19})|unknown)$'),
         'tunefsproc': re.compile(r'^tunefsproc (running|none|unknown)$'),
         'kmsg': re.compile(r'^kmsg ([0-9]{1,9}|unknown)$'),
+        'kmsgorphan': re.compile(r'^kmsgorphan ([0-9]{1,9})$'),
         'kmsgline': re.compile(rf'^kmsgline ({_SAFE}{{1,300}})$'),
         'kernel': re.compile(rf'^kernel ({_SAFE}{{1,64}})$'),
         'rescanned': re.compile(r'^rescanned (sd[a-z]{1,4}) ([0-9]{1,19})$'),
@@ -3837,6 +3879,7 @@ _LINES = {
         'cloned': re.compile(r'^(cloned)$'),
         'punched': re.compile(r'^punched ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})$'),
         'errors': re.compile(r'^errors ([0-9]{1,9})$'),
+        'orphans': re.compile(r'^orphans ([0-9]{1,9})$'),
         'line': re.compile(rf'^line ({_SAFE}{{0,300}})$'),
         'cleaned': re.compile(r'^(cleaned)$'),
         'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
@@ -4380,7 +4423,7 @@ _GROW_FACTS = ('clock', 'map', 'mount', 'fs', 'recovery', 'df', 'tunefsproc', 'k
 
 def _p_grow(call, res, got):
     res.update(clock=None, map=None, paths=[], mount=None, maj_min=None, fs=None, recovery=None, df=None,
-               tunefs_running=None, kmsg=None, kmsg_lines=[], kernel=None, rescanned={}, resized=None,
+               tunefs_running=None, kmsg=None, kmsg_orphans=0, kmsg_lines=[], kernel=None, rescanned={}, resized=None,
                tunefs={'started': False, 'rc': None, 'timeout': False}, clusters=None)
     action = call.values['action']
     told = collections.Counter()
@@ -4417,6 +4460,8 @@ def _p_grow(call, res, got):
             res['tunefs_running'] = {'running': True, 'none': False}.get(m.group(1))
         elif v == 'kmsg':
             res['kmsg'] = None if m.group(1) == 'unknown' else int(m.group(1))
+        elif v == 'kmsgorphan':
+            res['kmsg_orphans'] = int(m.group(1))
         elif v == 'kernel':
             res['kernel'] = m.group(1)
         elif v == 'rescanned':
@@ -4434,6 +4479,8 @@ def _p_grow(call, res, got):
             res['clusters'] = int(m.group(1))
     if len(res['kmsg_lines']) > 5 or (res['kmsg_lines'] and not res['kmsg']):
         raise _Odd('more kernel lines than counted')
+    if told[('kmsgorphan',)] and res['kmsg'] is None:
+        raise _Odd('refused orphans counted in a kernel log that was not read')
     t = res['tunefs']
     if action != 'tunefs' and (t['started'] or told[('tunefs', 'end')] or res['clusters'] is not None):
         raise _Odd('a grow step that did not run tunefs.ocfs2 tells of it')
@@ -4649,8 +4696,8 @@ def _p_kernel(call, res, got):
 
 def _p_kq(call, res, got):
     v = call.values
-    res.update(sha=None, match=None, seen=None, cloned=False, punched=None, errors=None, lines=[], cleaned=False,
-               modules=None)
+    res.update(sha=None, match=None, seen=None, cloned=False, punched=None, errors=None, orphans=0, lines=[],
+               cleaned=False, modules=None)
     told = set()
     for verb, m in got:
         if verb == 'line':
@@ -4678,6 +4725,8 @@ def _p_kq(call, res, got):
                               'blocks_after': int(m.group(3)), 'size_after': int(m.group(4))}
         elif verb == 'errors':
             res['errors'] = int(m.group(1))
+        elif verb == 'orphans':
+            res['orphans'] = int(m.group(1))
         elif verb == 'cleaned':
             res['cleaned'] = True
     if res['status'] != 'ok':
@@ -4689,7 +4738,8 @@ def _p_kq(call, res, got):
         return
     need = {'write': 'sum', 'verify': 'match', 'pingpong': 'seen', 'reflink': 'cloned', 'punch': 'punched',
             'kmsg': 'errors', 'clean': 'cleaned'}[v['action']]
-    if told != {need}:
+    # the refused orphans come with the kernel log alone, as a note beside its errors
+    if told - ({'orphans'} if v['action'] == 'kmsg' else set()) != {need}:
         raise _Odd(f'the answer of {v["action"]} is not {need} alone')
     res['_complete'] = True
 

@@ -112,6 +112,8 @@ def test_without_a_free_lun_the_job_ends_done_and_everything_counts_the_bit(env,
     p = plan(env, 'heartbeat-add', dict(ADD, wwid=N.HB[1]))
     assert p.ok, p.public()['refusals']
     assert 'heartbeat_lun_former_region' in {i['code'] for i in p.items}
+    # its label is its own: no other region carries -hb2
+    assert 'heartbeat_lun_label_shared' not in {i['code'] for i in p.items}
     assert [s['id'] for s in p.public()['steps']][:2] == ['recheck', 'superblock']
     assert p.facts['label'] == f'{N.CLUSTER}-hb2' and p.facts['former_region'] == N.REGIONS[1]
     assert 'failed_bit_cleared' in {i['code'] for i in p.items}

@@ -260,6 +260,38 @@ def test_the_kernel_log_counts_errors_of_the_cluster_stack_only(kq):
     assert all('EXT4' not in ln for ln in res['lines'])
 
 
+def test_a_refused_orphan_and_its_status_line_are_no_error(kq):
+    # the orphan scan of kernels from 6.19 on: two lines each time, a note and no error
+    kq.rec('dmesg', "printf '%s\\n' "
+                    "'(kworker/u16:0,252354,2):ocfs2_validate_inode_block:1479 ERROR: Invalid dinode #8257858: "
+                    "Corrupt state (nlink = 0 or mode = 33188) detected!' "
+                    "'(kworker/u16:0,252354,2):ocfs2_read_locked_inode:632 ERROR: status = -117' "
+                    "'(kworker/u16:3,1771,1):ocfs2_read_locked_inode:632 ERROR: status = -117' "
+                    "'(kworker/u16:0,252354,2):ocfs2_validate_inode_block:1479 ERROR: Invalid dinode #77: "
+                    "Corrupt state (nlink = 0 or mode = 0) detected!' "
+                    "'(o2hb-A0000000,4221,1):o2hb_do_disk_heartbeat:ERROR: status = -5'\n")
+    res = _run(kq, T.kq('kmsg'))
+    # the status line of another task and an inode whose mode is 0 still count
+    assert res['ok'] and (res['errors'], res['orphans']) == (3, 1), res
+    assert not any('#8257858' in ln for ln in res['lines'])
+    # only the reader of the refused inode logs its status line: another task's is an error
+    kq.rec('dmesg', "printf '%s\\n' "
+                    "'(kworker/u16:0,252354,2):ocfs2_validate_inode_block:1479 ERROR: Invalid dinode #8257858: "
+                    "Corrupt state (nlink = 0 or mode = 33188) detected!' "
+                    "'(kworker/u16:3,1771,1):ocfs2_read_locked_inode:632 ERROR: status = -117'\n")
+    res = _run(kq, T.kq('kmsg'))
+    assert res['ok'] and (res['errors'], res['orphans']) == (1, 1), res
+
+
+def test_refused_orphans_come_with_the_kernel_log_alone_and_once():
+    def read(call, lines):
+        return T.parse(call, 0, '\n'.join(['~~pp-ocfs2-step kq 1'] + lines + ['~~end pp-ocfs2-step kq ok']) + '\n', '')
+    assert read(T.kq('kmsg'), ['errors 0', 'orphans 2'])['orphans'] == 2
+    assert read(T.kq('kmsg'), ['errors 0'])['ok']
+    assert not read(T.kq('kmsg'), ['errors 0', 'orphans 1', 'orphans 1'])['ok']
+    assert not read(T.kq('clean', STOREID, JOB), ['cleaned', 'orphans 1'])['ok']
+
+
 def test_the_modules_answer_names_each_one(kq):
     for m in ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm'):
         os.makedirs(kq.path(f'sys/module/{m}'), exist_ok=True)

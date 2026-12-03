@@ -61,6 +61,14 @@ def test_unit_actions_run_in_order_and_are_checked_afterwards(node):
     assert 'is not there' in _run(node, T.units(['sysctl']))['error']
 
 
+def test_the_retry_run_is_queued_and_not_waited_for(node):
+    node.set_unit('pegaprox-ocfs2-retry.service', 'static', 'inactive')
+    res = _run(node, T.units([('trigger', 'pegaprox-ocfs2-retry.service')]))
+    assert res['ok'], res
+    assert [(a['result'], a['detail']) for a in res['actions']] == [('done', 'queued')]
+    assert node.called('systemctl') == ['start --no-block -- pegaprox-ocfs2-retry.service']
+
+
 def test_the_panic_settings_the_node_had_come_back_when_ocfs2_goes(node):
     node.f('etc/sysctl.d/90-pegaprox-ocfs2.conf', 'kernel.panic_on_oops = 1\nkernel.panic = 30\n')
     node.f('proc/sys/kernel/panic_on_oops', '0\n')
@@ -136,7 +144,7 @@ def test_a_unit_that_is_not_what_the_action_should_make_it_fails(node):
 @pytest.mark.parametrize('actions', [
     'stop:o2cb.service', 'restart:o2cb.service', 'start:ssh.service', 'mask:o2cb.service', 'start:ocfs2.service',
     'enable:pegaprox-ocfs2@domain.service', 'start:pegaprox-ocfs2@x;reboot.service', 'reboot',
-    'daemon-reload,stop:o2cb.service',
+    'daemon-reload,stop:o2cb.service', 'trigger:o2cb.service', 'trigger:pegaprox-ocfs2-san.service',
 ])
 def test_an_action_outside_the_list_refuses_all_of_them(node, actions):
     with pytest.raises(T.StepError):

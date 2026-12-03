@@ -73,7 +73,7 @@ def _kq(shell, doc):
         return shell._frame('kq', [f'module {m} {0 if m in c.kq_unloaded else 1}' for m in ocfs2_probe.BOOT_MODULES])
     if a == 'kmsg':
         lines = [f'line {ln}' for ln in c.kq_kmsg[:5]]
-        return shell._frame('kq', lines + [f'errors {len(c.kq_kmsg)}'])
+        return shell._frame('kq', lines + [f'errors {len(c.kq_kmsg)}', f'orphans {c.kq_orphans}'])
     key = (doc['STOREID'], doc['JOB'])
     files = c.scratch.setdefault(key, {})
     if a == 'clean':
@@ -111,6 +111,8 @@ def make(monkeypatch, env):
     c.kstate = {n: {'running': N.KERNELS[FF.IDX[n]], 'pin': '-', 'nextpin': '-', 'kernels': list(N.VMLINUZ),
                     'boot': N.BOOT_ID} for n in FF.NODES}
     c.scratch, c.kq_unloaded, c.kq_kmsg, c.kq_stale = {}, set(), [], set()
+    # refused reads of a deleted inode the kmsg check counts apart
+    c.kq_orphans = 0
     c.dies, c.stays, c.boots_other = set(), set(), {}
     real = N.bodies
 

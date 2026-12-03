@@ -815,10 +815,11 @@ def _entry_of(lun):
             'array_source': lun.get('array_source', 'unknown'), 'region_pref': lun.get('region_pref', 'auto')}
 
 
-def _add(run, trail, shells, nodes, cur, entries, left, labels=None):
+def _add(run, trail, shells, nodes, cur, entries, left, labels=None, formatted=()):
     """New regions on every running node at once, retried once where a node failed, then the
     wait until every node counts them as quorum regions, then the database (with `labels`,
-    {wwid: label} of heartbeat LUNs, for known_regions)."""
+    {wwid: label} of heartbeat LUNs, and the WWIDs among them the job `formatted`, for
+    known_regions)."""
     step = 'regions-add'
     name = cur['name']
     nxt = with_regions(cur, entries)
@@ -843,7 +844,7 @@ def _add(run, trail, shells, nodes, cur, entries, left, labels=None):
     _quorum(run, shells, nodes, nxt)
     run.check(step)
     ocfs2_state.add_regions(name, run.cluster_id, entries, expect_generation=ocfs2_files.generation(nxt),
-                            labels=labels)
+                            labels=labels, formatted=formatted)
     added = {e['uuid'] for e in entries}
 
     def undo_db():
@@ -980,7 +981,8 @@ def apply_change(run, trail, shells, d, ch, left, takeover=None):
     if ch['add']:
         nxt = with_regions(cur, ch['add'])
         _transition(run, trail, shells, running, cur, nxt, targets)
-        cur = _add(run, trail, shells, running, cur, ch['add'], left, labels=ch.get('labels'))
+        cur = _add(run, trail, shells, running, cur, ch['add'], left, labels=ch.get('labels'),
+                   formatted=ch.get('formatted') or ())
     for u in ch['remove']:
         nxt = without_regions(cur, [u])
         _transition(run, trail, shells, running, cur, nxt, targets)
@@ -1319,6 +1321,7 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     adds = [_entry_for(by[w]) for w in rp['add']]
     p.ctx['region_change'] = {'dead': dead_u, 'failed': first, 'add': adds, 'remove': rest, 'running': running,
                               'down': down, 'absent': absent, 'align': align, 'targets': [],
+                              'wake': [n for n in down if _retry_runs(probes.get(n))],
                               'failing': sorted(failed & set(remove_u)),
                               'shape': {n: _shape(facts[n]) for n in facts}} if touches else None
     p.ctx['region_plan'] = rp
@@ -1470,6 +1473,45 @@ def _mounted_now(facts):
     return any(f['mounts'] for f in facts.values())
 
 
+def _retry_runs(probe):
+    """Whether the retry timer of a node runs and the node did not leave its domain for
+    maintenance: a retry run started now does what that timer does next anyway."""
+    u = (probe or {}).get('units') or {}
+    t = ((u.get('units') or {}).get('pegaprox-ocfs2-retry.timer') or {}) if u.get('state') == 'ok' else {}
+    return t.get('enabled') == 'enabled' and t.get('active') == 'active' and u.get('hold_marker') is False
+
+
+def wake_step(p):
+    """The last step of a region job that rewrote stopped nodes (change_steps)."""
+    nodes = (p.ctx.get('region_change') or {}).get('wake') or []
+    if nodes:
+        p.step('wake', f"Start the retry run (pegaprox-ocfs2-retry.service) on {', '.join(nodes)}: o2cb comes up "
+                       f"with the new regions now, not at the next run of its timer")
+
+
+def _wake(run, plan, shells):
+    """The retry run started on the stopped nodes the change rewrote, once the database keeps
+    the change: before, a rollback would write their old files back under a running o2cb.
+    Nothing here fails the job, which is done; where the run does not start, the timer still
+    starts it."""
+    nodes = [n for n in (plan.ctx.get('region_change') or {}).get('wake') or () if n in shells]
+    if not nodes:
+        return
+    try:
+        run.check('wake')
+        res = FL._on(shells, nodes, ocfs2_steps.units(['trigger:pegaprox-ocfs2-retry.service']))
+    except Exception as e:
+        why = getattr(e, 'message', None) or type(e).__name__
+        run.log('wake', 'warning', f"The retry run was not started on {', '.join(nodes)} ({why}); its timer starts it")
+        return
+    good = sorted(n for n, r in res.items() if r.get('ok'))
+    bad = sorted(f"{n} ({r.get('error') or 'no answer'})" for n, r in res.items() if not r.get('ok'))
+    if good:
+        run.log('wake', 'ok', f"The retry run started on {', '.join(good)}: o2cb comes up with the new regions")
+    if bad:
+        run.log('wake', 'warning', f"The retry run did not start on {', '.join(bad)}; its timer starts it")
+
+
 # ---------------------------------------------------------------------------
 # the ops of this module
 # ---------------------------------------------------------------------------
@@ -1531,16 +1573,32 @@ def _hb_index(d, probes):
     return got[0] if got else None
 
 
+def _read_through(p, wwid):
+    """Whether the node of probe p read the LUN `wwid` itself: its map has an active path, and
+    the OCFS2 scan and the signature read of that device answered. An array that unmapped the
+    LUN leaves the map without a path, and the scan then shows nothing on it."""
+    mp = p.get('multipath') or {}
+    dev = next((x for x in mp.get('devices') or () if x.get('wwid') == wwid), None) \
+        if mp.get('state') == 'ok' else None
+    if not dev or not dev.get('active_paths') or (p.get('ocfs2_devs') or {}).get('state') != 'ok':
+        return False
+    sig = p.get('signatures') or {}
+    got = (sig.get('maps') or {}).get(p['blockdev']['maps'][wwid].get('dm')) if sig.get('state') == 'ok' else None
+    return bool(got) and 'ok' in ((got.get('wipefs') or {}).get('state'), (got.get('blkid') or {}).get('state'))
+
+
 def _label_left(k, probes):
-    """Whether the LUN of a known region carries something else now: a node that has its map
-    reads its OCFS2 volumes, and no node reads that region on it. A LUN no node sees may come
-    back with its label."""
+    """Whether the LUN of a known region carries something else now: every node that has its
+    map read it (_read_through) and found no region of that UUID on it, and one node at least
+    has it. A node that could not be read, a map without an active path and a device the scan
+    did not read count as not seen: such a LUN may come back with its label."""
     seen = False
     for p in probes.values():
-        if not (p or {}).get('readable') or (p.get('blockdev') or {}).get('state') != 'ok' \
-                or k['wwid'] not in p['blockdev']['maps']:
+        if not (p or {}).get('readable') or (p.get('blockdev') or {}).get('state') != 'ok':
+            return False
+        if k['wwid'] not in p['blockdev']['maps']:
             continue
-        if (p.get('ocfs2_devs') or {}).get('state') != 'ok':
+        if not _read_through(p, k['wwid']):
             return False
         if any(r.get('uuid') == k['uuid'] for r in ocfs2_eval._ocfs2_rows_by_wwid(p).get(k['wwid']) or ()):
             return False
@@ -1560,6 +1618,25 @@ def read_labels(d, probes):
         if len(got) == 1 and ocfs2_state.label_number(d['name'], next(iter(got))) is not None:
             out[lun['wwid']] = next(iter(got))
     return out
+
+
+def _shared_label(d, probes, w, former, leaving=()):
+    """The warning where the former region taken back on `w` carries the label of a region the
+    domain runs and keeps: as the nodes read it, or as known_regions has its number. Nothing
+    breaks, o2cb goes by the UUID; the label is doubled until one LUN is formatted anew."""
+    n = ocfs2_state.label_number(d['name'], former['label'])
+    read = read_labels(d, probes)
+    known = {k['uuid']: k['n'] for k in d.get('known_regions') or ()}
+    holders = sorted(lun['wwid'] for lun in d.get('luns') or ()
+                     if lun.get('role') == 'heartbeat' and lun.get('position') is not None
+                     and lun['uuid'] != former['uuid'] and lun['wwid'] not in leaving
+                     and (read.get(lun['wwid']) == former['label'] or (n is not None and known.get(lun['uuid']) == n)))
+    if not holders:
+        return []
+    return [dict(_item('heartbeat_lun_label_shared', 'warning',
+                       f"{w} carries {former['label']}, and so does the region on {', '.join(holders)}: both keep "
+                       f"the label. o2cb tells regions apart by their UUID, so nothing breaks; the label stays doubled "
+                       f"until one of these LUNs is released, wiped and added again."), wwid=w, holders=holders)]
 
 
 # what a LUN that carried a region of this domain shows of it, and is no reason to refuse it
@@ -1660,6 +1737,7 @@ def _plan_heartbeat_add(p, reaches):
         p.add(_item('heartbeat_lun_former_region', 'info',
                     f"{wwid} carries {former['label']}, the region {former['uuid']} this domain had before: it "
                     f"becomes a heartbeat region of every node again as it is, nothing is formatted."))
+        p.add(_shared_label(d, probes, wwid, former))
         p.step('recheck', f'Check {wwid} again on every node of the domain, right before it becomes a region')
         p.step('superblock', f"Read the region {former['uuid']} on it on every node")
     else:
@@ -1671,6 +1749,7 @@ def _plan_heartbeat_add(p, reaches):
         p.step('superblock', 'Read the new filesystem back on every node')
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database')
+    wake_step(p)
 
 
 def _plan_heartbeat_release(p, reaches):
@@ -1708,6 +1787,7 @@ def _plan_heartbeat_release(p, reaches):
                                                 'ended done.'))
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Forget the released LUNs')
+    wake_step(p)
 
 
 def _adopt_plan(p, d, nodes, probes):
@@ -1898,6 +1978,7 @@ def _plan_regions_apply(p, reaches):
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database'
            + (f", and end the unfinished change of job {p.ctx['takeover']}" if p.ctx.get('takeover') else ''))
+    wake_step(p)
 
 
 def _repair_gone(d, facts):
@@ -1960,6 +2041,7 @@ def _take_back_plan(p, d, nodes, online, probes, storages, reaches, rp, take):
         p.add(_item('heartbeat_lun_former_region', 'info',
                     f"{w} carries {former[w]['label']}, the region {former[w]['uuid']} this domain had before: it "
                     f"becomes a heartbeat region of every node again as it is, nothing is formatted."))
+        p.add(_shared_label(d, probes, w, former[w], leaving=rp['remove']))
     if targets != have:
         p.step('targets', 'Add the iSCSI targets of the LUNs it takes back to domain.conf, so the SAN unit logs them '
                           'in at boot')
@@ -2235,6 +2317,7 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False, storages=
         p.add(_item('heartbeat_lun_former_region', 'info',
                     f"{w} carries {former[w]['label']}, the region {former[w]['uuid']} this domain had before: it "
                     f"becomes a heartbeat region of every node again as it is, nothing is formatted."))
+        p.add(_shared_label(d, probes, w, former[w], leaving=rp['remove']))
     for w, k in zip(fmt, index):
         p.add(_item('heartbeat_lun_planned', 'info',
                     f"{w} is formatted as {d['name']}-hb{k} and becomes a heartbeat region of every node. A thick "
@@ -2282,6 +2365,8 @@ def _job(run, plan, action, what, body):
             nodes = plan.ctx['offline']['nodes']
         shells = FL._open(run, mgr, sorted(set(nodes) | set(plan.ctx.get('login_too') or ()))) if nodes else {}
         done = body(shells, trail, left, step)
+        step[0] = 'wake'
+        _wake(run, plan, shells)
         # a body that took the domain down says what did not come back up
         done, short = done if isinstance(done, tuple) else (done, None)
         if trail.notes:
@@ -2332,12 +2417,13 @@ def run_heartbeat_add(run, plan):
 
     def body(shells, trail, left, step):
         nodes = plan.ctx['nodes']
-        step[0] = 'recheck' if former else 'mkfs_heartbeat'
+        step[0] = 'recheck'
         run.check(step[0])
         FL._recheck(run, plan, plan.ctx['mgr'], nodes, wwid, keep=lambda items: _former_items(items, former))
         if former:
             uuid = former['uuid']
         else:
+            step[0] = 'mkfs_heartbeat'
             run.check(step[0])
             FL._confirm(step[0], f'OCFS2 mkfs of heartbeat LUN {wwid}')
             r = FL._mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(wwid, d['name'], index,
@@ -2349,6 +2435,7 @@ def run_heartbeat_add(run, plan):
             if not r.get('ok'):
                 raise nodejobs.StepFailed(step[0], f"{nodes[0]}: {r.get('error') or 'mkfs failed'}")
             uuid = r['sb']['uuid']
+            run.log(step[0], 'ok', f"{wwid} formatted as {plan.facts['label']} on {nodes[0]}")
         step[0] = 'superblock'
         sbs = FL._on(shells, nodes, ocfs2_steps.superblock(wwid))
         bad = sorted(n for n, x in sbs.items() if not x.get('ok') or (x.get('fs') or {}).get('uuid') != uuid)
@@ -2360,6 +2447,7 @@ def run_heartbeat_add(run, plan):
         ch = dict(plan.ctx['region_change'])
         ch['add'] = [dict(e, uuid=uuid) if e['wwid'] == wwid else e for e in ch['add']]
         ch['labels'] = dict(plan.ctx.get('labels') or {}, **{wwid: plan.facts['label']})
+        ch['formatted'] = [] if former else [wwid]
         step[0] = 'regions'
         after = apply_change(run, trail, shells, d, ch, left)
         if plan.ctx['targets'] != sorted(d.get('targets') or []):
@@ -2501,6 +2589,7 @@ def _run_offline(run, plan, shells, d, step, trail):
     ocfs2_state.rewrite_regions(d['name'], run.cluster_id, drop=off['drop'], add=adds,
                                 expect_generation=ocfs2_files.generation(nxt),
                                 targets=targets if targets != have else None, labels=off.get('labels'),
+                                formatted=[f['wwid'] for f in off.get('format') or ()],
                                 **_policy(plan))
     run.log(step[0], 'ok', f"{len(nxt['regions'])} region(s) and the policy kept")
     # kept: the nodes keep the new regions, nothing is taken back

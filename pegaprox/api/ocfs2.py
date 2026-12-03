@@ -412,9 +412,10 @@ def _dead_time_of(d, v):
 def _status_more(cluster_id, views, vmid_ok):
     """What the status adds per domain from the database and this process: its options,
     the snapshot mode, options, fill level and LUN size of each datastore, the aio state, the
-    node scripts, the running job, and for cluster.admin an unfinished node or region change
-    and the array, region and heartbeat preference of each datastore's LUN. Returns the id
-    of a job that runs on the cluster before it has a domain."""
+    node scripts, the running job, and for cluster.admin an unfinished node or region change,
+    the heartbeat regions it has and had (known_regions) and the array, region and heartbeat
+    preference of each datastore's LUN. Returns the id of a job that runs on the cluster
+    before it has a domain."""
     rows = {d['name']: d for d in ocfs2_state.list_domains(cluster_id)}
     ship = ocfs2_health.shipped()
     jobs = ocfs2_state.running_jobs(cluster_id)
@@ -434,6 +435,9 @@ def _status_more(cluster_id, views, vmid_ok):
         if vmid_ok is None:
             v['pending'] = {'kind': pend['kind'], 'node': pend.get('node'), 'job_id': pend['job_id'],
                             'job_running': pend['job_id'] in ids} if pend else None
+            # every heartbeat region it has and had with the N of its <name>-hbN label, read only:
+            # the jobs and the looks keep it
+            v['known_regions'] = [dict(k) for k in d.get('known_regions') or ()] if d else None
         kept = {s['storeid']: s for s in d['datastores']} if d else {}
         luns = {x['wwid']: x for x in d['luns']} if d else {}
         # the array of each LUN as the look found it; a probe's key a row keeps is only what it

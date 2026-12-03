@@ -169,6 +169,11 @@ def _reads():
     nodes = _q('nodes', 'The node names, comma separated; the online nodes of the cluster when left out')
     return {
         (f'{BASE}/status', 'get'): {'responses': {
+            '200': '{cluster_id, full, switches, defaults, interval_s, domains, job_id}: the OCFS2 domains as the '
+                   'last look found them. With cluster.admin (full) each managed domain also carries pending, its '
+                   'unfinished node or region change, and known_regions [{uuid, wwid, n}]: every heartbeat region '
+                   'it has and had with its LUN and the N of its <name>-hbN label (null where not known), which a '
+                   'new heartbeat LUN does not get. Read only: the region jobs and the looks keep it',
             '403': _DENIED_403,
             '404': _NOT_FOUND_404,
             '500': 'The OCFS2 domains could not be read',

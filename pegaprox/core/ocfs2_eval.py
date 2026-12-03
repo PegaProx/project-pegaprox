@@ -2186,7 +2186,8 @@ def kmsg_items(look):
         if k['state'] != 'ok':
             look.unknown.append(_unknown(n, 'kernel messages', k['error']))
             continue
-        c, lasts = ocfs2_probe.kmsg_counts(kmsg_lines(k['lines'], look.domain))
+        lines = kmsg_lines(k['lines'], look.domain)
+        c, lasts = ocfs2_probe.kmsg_counts(lines)
         if c['direct_io_failed']:
             last = lasts['direct_io_failed']
             at = kmsg_time(last)
@@ -2206,7 +2207,23 @@ def kmsg_items(look):
             if c[kind]:
                 items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {lasts[kind][:160]}',
                                   node=n, count=c[kind]))
+        if c['orphan_inode']:
+            items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode']))
     return items
+
+
+def _orphan_item(n, lines, count, last):
+    """An inode deleted while still open that the orphan scan keeps reading, and the kernel
+    refuses: a note however often it comes. Nothing is damaged; the inode and its space stay
+    until a repair of the datastore that holds it."""
+    inodes = sorted({int(m.group(1)) for m in map(ocfs2_probe.ORPHAN_INODE.search, lines) if m})
+    return item('kmsg_orphan_inode', 'info',
+                f"{n} logged {count} refused read(s) of the deleted inode(s) {', '.join(f'#{i}' for i in inodes)}: the "
+                f"kernel's orphan scan finds a file that was deleted while still open, and this kernel refuses its "
+                f"link count of 0. No data is damaged and the datastore stays writable, but the inode and its space "
+                f"stay until a repair (Check filesystem with repair, the datastore offline on every node) frees "
+                f"them. A kernel fix for orphaned inodes is pending upstream. Last: {last[:160]}",
+                node=n, count=count, inodes=inodes)
 
 
 def _unit_items(look):

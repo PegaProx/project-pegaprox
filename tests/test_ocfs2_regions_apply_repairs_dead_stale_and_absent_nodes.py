@@ -1,7 +1,10 @@
 """Repair regions (ocfs2_regions regions-apply) for nodes that went their own way.
 
 A node where o2cb is stopped and cluster.conf names the old regions gets the new files at the
-end of a change (it would not rejoin otherwise: the DLM compares region sets). A running node
+end of a change (it would not rejoin otherwise: the DLM compares region sets), and once the
+database keeps the change its retry run starts, as its timer would start it later; not where
+the timer does not run or the node left its domain for maintenance, and a run that does not
+start fails nothing. A running node
 with nothing mounted and another region set is brought to the database's set on its own. A
 node that is off is left out only with absent_ok and only while Proxmox VE has it offline.
 With no node running o2cb the region list is rewritten on every node. Taking the nodes'
@@ -47,6 +50,65 @@ def test_a_stopped_node_gets_the_new_region_list_before_it_mounts_again(env):
     assert F.sha256(node3.files[F.CLUSTER_CONF]) == d['generation'] and not node3.online
     assert 'regions-offline' in [s['step'] for s in row['steps']]
     assert [c for c in env.c.calls if c[0] == 'node3' and c[1] == 'region'] == []
+    # its retry run starts once the database keeps the change, on node3 alone
+    done = [s['step'] for s in row['steps'] if s['state'] == 'ok']
+    assert done.index('regions-offline') < done.index('database') < done.index('wake')
+    assert [c[0] for c in env.c.calls if c[1] == f'units:{WAKE}'] == ['node3']
+    assert node3.units['pegaprox-ocfs2-retry.service'][1] == 'activating'
+
+
+WAKE = 'trigger:pegaprox-ocfs2-retry.service'
+
+
+@pytest.mark.parametrize('why', ['maintenance', 'timer stopped', 'timer disabled'])
+def test_no_retry_run_starts_where_its_timer_would_not_start_one(env, why):
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    node3 = env.c.nodes['node3']
+    stop(node3)
+    if why == 'maintenance':
+        node3.maint_marker = 1764800000
+    else:
+        node3.units['pegaprox-ocfs2-retry.timer'][0 if why == 'timer disabled' else 1] = \
+            'disabled' if why == 'timer disabled' else 'inactive'
+    p = plan(env, 'regions-apply', dict(APPLY, region_target=5))
+    assert p.ok, p.public()['refusals']
+    assert 'wake' not in [s['id'] for s in p.steps]
+    row = run_job(env, 'regions-apply', dict(APPLY, region_target=5))
+    assert row['state'] == 'done', row
+    assert [c for c in env.c.calls if c[1] == f'units:{WAKE}'] == []
+
+
+def test_a_retry_run_that_does_not_start_leaves_the_job_done(env):
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    stop(env.c.nodes['node3'])
+    p = plan(env, 'regions-apply', dict(APPLY, region_target=5))
+    assert [s['id'] for s in p.steps][-1] == 'wake' and 'node3' in p.steps[-1]['text']
+    env.c.fail[('node3', f'units:{WAKE}')] = 'systemd is busy'
+    row = run_job(env, 'regions-apply', dict(APPLY, region_target=5))
+    assert row['state'] == 'done', row
+    (said,) = [s for s in row['steps'] if s['step'] == 'wake']
+    assert said['state'] == 'warning' and 'node3' in said['message'] and 'its timer starts it' in said['message']
+    assert len(ocfs2_state.list_domains(CID)[0]['regions']) == 5
+
+
+def test_a_job_that_may_not_write_any_more_by_then_keeps_its_change(env, monkeypatch):
+    from pegaprox.core import nodejobs, ocfs2_jobs
+    FR.seed(env.c, regions=list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE))
+    stop(env.c.nodes['node3'])
+    real = ocfs2_jobs.Run.check
+
+    def check(self, step):
+        if step == 'wake':
+            raise nodejobs.StepFailed(step, 'the lease of this instance ended')
+        return real(self, step)
+    monkeypatch.setattr(ocfs2_jobs.Run, 'check', check)
+    row = run_job(env, 'regions-apply', dict(APPLY, region_target=5))
+    assert row['state'] == 'done', row
+    assert not any(s['step'] == 'rollback' for s in row['steps'])
+    (said,) = [s for s in row['steps'] if s['step'] == 'wake']
+    assert said['state'] == 'warning' and 'the lease of this instance ended' in said['message']
+    assert [c for c in env.c.calls if c[1] == f'units:{WAKE}'] == []
+    assert len(ocfs2_state.list_domains(CID)[0]['regions']) == 5
 
 
 def test_a_running_node_without_a_mount_and_an_old_set_is_aligned_on_its_own(env):

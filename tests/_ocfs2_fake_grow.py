@@ -7,7 +7,8 @@ state(c) holds, per cluster:
   fs         the size of the filesystem (tunefs.ocfs2 sets it; N.SIZES[DATA] follows, so the
              superblock step and the probe read it too - patch that entry in the test)
   nodes      {node: {'map', 'name', 'paths' [{'dev', 'state', 'checker', 'bytes'}], 'ro',
-                     'recovery', 'tunefs', 'kmsg', 'clock', 'df'}}
+                     'recovery', 'tunefs', 'kmsg', 'orphans', 'clock', 'df'}}; orphans are the times of
+             the refused reads of a deleted inode the node logged
   tunefs_rc  an exit code tunefs.ocfs2 ends with instead of 0, clusters_left what it left
   order      the node of each resize, in the order they came
 
@@ -30,7 +31,7 @@ def state(c):
             a, b = N.PATHS[N.DATA]
             st['nodes'][name] = {
                 'map': N.SIZES[N.DATA], 'name': N.DATA, 'ro': False, 'recovery': [], 'tunefs': False, 'kmsg': [],
-                'clock': EPOCH + 60 * node.i, 'df': None,
+                'orphans': [], 'clock': EPOCH + 60 * node.i, 'df': None,
                 'paths': [{'dev': d, 'state': 'active', 'checker': 'ready', 'bytes': N.SIZES[N.DATA]} for d in (a, b)]}
     return st
 
@@ -51,6 +52,7 @@ def _facts(shell, g, st):
     out.append(f"tunefsproc {'running' if g['tunefs'] else 'none'}")
     lines = [t for at, t in g['kmsg'] if at >= int(shell._since)]
     out.append(f'kmsg {len(lines)}')
+    out.append(f"kmsgorphan {len([at for at in g['orphans'] if at >= int(shell._since)])}")
     out += [f'kmsgline {t}' for t in lines[:5]]
     out.append(f'kernel {N.KERNELS[n.i]}')
     return out
