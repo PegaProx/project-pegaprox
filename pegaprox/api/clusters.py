@@ -223,6 +223,9 @@ def _added_already(pve_id, exclude=None):
             and getattr(getattr(mgr, 'config', None), 'pve_cluster_id', '') == pve_id]
 
 
+_adding = threading.Lock()
+
+
 def _already_added_refusal(manager, exclude=None):
     """409 when the cluster `manager` just connected to is added here already under
     another entry, else None. An API token the connect made for it goes again."""
@@ -323,13 +326,16 @@ def add_cluster():
             # temporarily disable 2FA), not just the English fallback text.
             return jsonify({'error': f'Failed to connect: {error_detail}',
                             'error_code': getattr(manager, 'connection_error_code', None)}), 400
-        # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it
-        refused = _already_added_refusal(manager)
-        if refused:
-            return refused
 
-    manager.start()
-    cluster_managers[cluster_id] = manager
+    # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it. Two
+    # adds of one cluster connect side by side, so the check and the entry go together
+    with _adding:
+        if cluster_type != 'xcpng':
+            refused = _already_added_refusal(manager)
+            if refused:
+                return refused
+        manager.start()
+        cluster_managers[cluster_id] = manager
 
     # Save configuration - also store cluster_type in db
     save_config()
