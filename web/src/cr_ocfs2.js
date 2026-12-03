@@ -1084,8 +1084,9 @@
             const id = (x) => String(x.uuid || x.wwid || '');
             const arrays = r.arrays && typeof r.arrays === 'object' ? r.arrays : {};
             const arrayName = (k) => (arrays[k] && typeof arrays[k].label === 'string' && arrays[k].label) || (k ? String(k) : '');
+            // none is the least that may stall: past it the next write timeout fences, which the failed bits say
             const count = (n, tol) => (Number.isInteger(n)
-                ? `${n} (${crFill(t('ocfs2RegionsTolerance'), { n: Number.isInteger(tol) ? tol : crOcTolerance(n) })})` : null);
+                ? `${n} (${crFill(t('ocfs2RegionsTolerance'), { n: Number.isInteger(tol) ? Math.max(0, tol) : crOcTolerance(n) })})` : null);
             const per = r.per_array_after && typeof r.per_array_after === 'object' ? Object.keys(r.per_array_after).sort(crCompare)
                 .map(k => `${arrayName(k)} ${r.per_array_after[k]}`).join(', ') : '';
             // the failed bits each running node counts now and after the change; the counts above
@@ -1317,8 +1318,9 @@
                 setSending(true);
                 setWhy('');
                 if (onBusy) onBusy(true);
-                // the server plans once more before it starts the job, as long as a plan read takes
-                const r = await crOcCall(getAuthHeaders, req.method, `${base}${req.path}`, req.body, CR_OC_LIVE_MS);
+                // the server answers once the job holds the claim; the job reads the plan again itself
+                // and ends failed, with the reason, where it no longer holds
+                const r = await crOcCall(getAuthHeaders, req.method, `${base}${req.path}`, req.body);
                 if (onBusy) onBusy(false);
                 if (!alive.current) return;
                 setPassword('');

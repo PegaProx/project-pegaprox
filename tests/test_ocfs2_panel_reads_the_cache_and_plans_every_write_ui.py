@@ -432,8 +432,8 @@ def test_a_failed_or_empty_answer_is_never_taken_for_one(mod):
     store = _fn(mod, 'CrOcStoreDialog')
     assert 'useEffect(() => { if (nodes.length) read(); }, []);' in store
     assert "t('ocfs2DomainNodesUnknown')" in store
-    # a write plans once more on the server, so it waits as long as a plan read
-    assert 'req.body, CR_OC_LIVE_MS);' in flow
+    # a write answers once its job holds the claim: the job reads the plan again, not the request
+    assert 'req.body);' in flow and 'req.body, CR_OC_LIVE_MS);' not in flow
 
 
 def test_the_heartbeat_and_the_mounts_never_read_a_gap_as_fine(mod):
