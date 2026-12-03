@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+import weakref
 
 import gevent
 import gevent.pool
@@ -48,15 +49,34 @@ def registry():
         ppglobals.sse_clients.clear()
 
 
+class _Pool(gevent.pool.Pool):
+    """A request pool that notes the greenlet of every connection it takes."""
+
+    def __init__(self, size, served):
+        super().__init__(size)
+        self._served = served
+
+    def spawn(self, *args, **kwargs):
+        greenlet = super().spawn(*args, **kwargs)
+        self._served.add(greenlet)
+        return greenlet
+
+
 @pytest.fixture
-def serve(monkeypatch, registry):
+def served():
+    """The greenlets of the connections the `serve` servers took."""
+    return weakref.WeakSet()
+
+
+@pytest.fixture
+def serve(monkeypatch, registry, served):
     """A pywsgi server as app.py runs it: the mixin, a pool of `slots`, registered."""
     monkeypatch.setattr(rtu, '_request_pools', [])
     servers = []
 
     def start(app, slots=4, **attrs):
         handler = type('Handler', (app_mod._IdleTimeoutMixin, WSGIHandler), attrs)
-        pool = gevent.pool.Pool(slots)
+        pool = _Pool(slots, served)
         rtu.register_request_pool(pool)
         srv = WSGIServer(('127.0.0.1', 0), app, handler_class=handler, spawn=pool,
                          log=None, error_log=None)
@@ -585,17 +605,22 @@ def test_the_server_ends_what_left_the_pool_once_it_stopped(tmp_path):
 # --- a dropped stream still holds its connection until its generator ends ---------------
 
 @pytest.fixture
-def db_conns(monkeypatch):
-    """The database connections opened from here on; call it for how many are still open.
-    Descriptors are no measure: SQLite keeps a closed connection's open while another one
-    of the process holds a lock on the file."""
+def db_conns(monkeypatch, served):
+    """The database connections the served connections opened from here on; call it for
+    how many are still open. Descriptors are no measure: SQLite keeps a closed connection's
+    open while another one of the process holds a lock on the file. Nor is every connection
+    of the process: the loops the app starts in it (SIEM forwarder, scheduled actions,
+    snapshot policies) each open one on the database of the test they wake in and keep it.
+    Under gevent they wake at the first yield, after a test client test often in the next
+    test: here, with three idle connections that held 3 and 4 where 2 may."""
     import pegaprox.core.dbcrypto as dbcrypto
     opened = []
     real = dbcrypto.connect
 
     def connect(*a, **kw):
         conn = real(*a, **kw)
-        opened.append(conn)
+        if gevent.getcurrent() in served:
+            opened.append(conn)
         return conn
     monkeypatch.setattr(dbcrypto, 'connect', connect)
 
