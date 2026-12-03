@@ -114,6 +114,8 @@ def test_repair_writes_cluster_conf_in_their_order_and_a_node_that_boots_gets_th
     assert said['message'].startswith('cluster.conf lists the regions in another order than node3 number them')
     assert said['message'].endswith('No region moves.')
     assert 'regions-order' in [s['id'] for s in p.public()['steps']]
+    # the regions after the change in the order cluster.conf will have
+    assert [x['uuid'] for x in p.facts['regions']['after']] == [HB1, DATA1, DATA2, HB2]
     row = run_job(env, 'regions-apply', APPLY)
     assert row['state'] == 'done', row
     assert not env.c.called('region')
@@ -122,6 +124,8 @@ def test_repair_writes_cluster_conf_in_their_order_and_a_node_that_boots_gets_th
         assert FR.node_regions(env.c, n) == [HB1, DATA1, DATA2, HB2], n
     logged = [s['message'] for s in row['steps'] if s['step'] == 'regions-order']
     assert any('take the order node3 number(s) them in' in m for m in logged), logged
+    assert any(m.startswith('cluster.conf in the order PegaProx keeps the regions: ') for m in logged), logged
+    assert not any('added' in m for m in logged), logged
     # node1 reboots: it starts the regions in cluster.conf order and gets node3's numbers
     assert env.k.boot('node1') == FRESH
     (it,) = of(look(env), 'heartbeat_region_numbers_differ')

@@ -48,6 +48,7 @@ PIN_CUT = 3                          # o2cb keeps every region while a node has 
 O2HB_NUMBERS = 32                    # the region numbers o2hb hands out, lowest free first
 RELEASE_MAX = 5
 HB_SIZE_MIN = 32 * 1024 ** 2         # what mkfs of a heartbeat LUN takes at least
+HB_PICK_MAX = 16 * 1024 ** 3         # a free LUN an offline repair formats on its own: small ones only, as the wizard picks
 SWITCH_TEXT = ('Online heartbeat changes are off on this server (Settings, OCFS2 datastores): the regions stay as '
                'they are while o2cb runs.')
 
@@ -328,7 +329,9 @@ def region_plan(luns, current, *, target=ocfs2_state.REGION_TARGET_DEFAULT, prim
     their order). mode 'fill' keeps every current region that is not leaving and only adds
     (datastore create and import, delete, release); 'best' picks anew from the heartbeat LUNs
     (heartbeat-add, regions-apply), current regions first among equals. leaving: WWIDs that
-    go whatever happens (a deleted datastore, a released LUN, a dead region).
+    go whatever happens (a deleted datastore, a released LUN, a dead region). A heartbeat LUN
+    marked spare (a free LUN an offline repair may take) is picked like a datastore LUN, not
+    forced.
 
     {'chosen' (the order the nodes will have), 'add', 'remove', 'count', 'want', 'tolerance',
     'per_array', 'verdict', 'half_on', 'halves', 'ack_key', 'short', 'spares_needed',
@@ -337,9 +340,9 @@ def region_plan(luns, current, *, target=ocfs2_state.REGION_TARGET_DEFAULT, prim
     by = {lun['wwid']: lun for lun in luns}
     gone = set(leaving)
     cur = [w for w in current if w in by]
-    forced = [w for w in by if by[w]['role'] == 'heartbeat' and w not in gone]
-    pool = [w for w in by if by[w]['role'] == 'datastore' and w not in gone and by[w].get('pref') != 'exclude'
-            and (by[w].get('eligible') or (w in cur and mode == 'best'))]
+    forced = [w for w in by if by[w]['role'] == 'heartbeat' and w not in gone and not by[w].get('spare')]
+    pool = [w for w in by if (by[w]['role'] == 'datastore' or by[w].get('spare')) and w not in gone
+            and by[w].get('pref') != 'exclude' and (by[w].get('eligible') or (w in cur and mode == 'best'))]
     start = forced + [w for w in cur if w not in gone and w not in forced] if mode == 'fill' else list(forced)
     n = len(set(forced) | set(pool) | set(start))
     want = want_count(n, target, len(forced))
@@ -453,11 +456,12 @@ def feasible(change, facts, *, mounted_after):
     items = []
     count, dead, remove, after = change['count'], change['dead'], change['remove'], change['after']
     if dead and mounted_after and count - len(dead) < PIN_CUT:
-        items.append(_item('region_dead_pinned', 'refusal',
-                           f"{len(dead)} region LUN(s) are gone and the domain has {count} regions: o2cb lets none go "
-                           f"while anything is mounted, and no region can be added while one is missing. The LUN must "
-                           f"come back, or Repair regions runs offline: it takes the domain down on every node for "
-                           f"that (every guest on its datastores stopped first) and brings it back."))
+        items.append(dict(_item('region_dead_pinned', 'refusal',
+                                f"{len(dead)} region LUN(s) are gone and the domain has {count} regions: o2cb lets none "
+                                f"go while anything is mounted, and no region can be added while one is missing. The "
+                                f"LUN must come back, or Repair regions runs offline: it takes the domain down on every "
+                                f"node for that (every guest on its datastores stopped first) and brings it back."),
+                          way='offline'))
     elif dead and mounted_after:
         # the dead ones go before a node that lacks a region gets it back, so its own count holds them
         for n, f in sorted(facts.items()):
@@ -476,12 +480,13 @@ def feasible(change, facts, *, mounted_after):
     stuck = sorted(u for u in remove if u in failed)
     if remove and mounted_after and after < PIN_CUT and stuck:
         # no heartbeat LUN is added while a region is failed: what works is its LUN or the domain down
-        items.append(_item('region_pinned', 'refusal',
-                           f"The domain would keep {after} heartbeat region(s), and o2cb lets none go at {PIN_CUT} or "
-                           f"fewer while anything is mounted. Region(s) {', '.join(stuck)} failed, and no heartbeat LUN "
-                           f"is added while a region is failed: bring its LUN back (the region writes again and clears "
-                           f"its failed bit by itself), or run Repair regions with Take the domain down for it, after "
-                           f"every guest on the domain's datastores is shut down."))
+        items.append(dict(_item('region_pinned', 'refusal',
+                                f"The domain would keep {after} heartbeat region(s), and o2cb lets none go at {PIN_CUT} "
+                                f"or fewer while anything is mounted. Region(s) {', '.join(stuck)} failed, and no "
+                                f"heartbeat LUN is added while a region is failed: bring its LUN back (the region writes "
+                                f"again and clears its failed bit by itself), or run Repair regions with Take the domain "
+                                f"down for it, after every guest on the domain's datastores is shut down."),
+                          way='offline'))
     elif remove and mounted_after and after < PIN_CUT:
         need = PIN_CUT - after
         items.append(_item('region_pinned', 'refusal',
@@ -530,14 +535,16 @@ def failed_after(f, steps):
     return None if w is None else (w['before'], w['after'], w['cleared'])
 
 
-def _bit_items(p, walks, count, spare):
+def _bit_items(p, walks, count, spare, renumber=False):
     """What a plan says of the failed bits removed regions leave: the ones a new region of the
     change clears, and the ones that stay with the way to clear them. The bit of a failed
-    region that still runs afterwards is that region's own failure, not one of these."""
+    region that still runs afterwards is that region's own failure, not one of these.
+    renumber: o2cb starts again and numbers every region from 0 (an offline change)."""
     gone = {n: w['cleared'] for n, w in walks.items() if w['cleared'] and not w['stale']}
     if gone:
         p.add(_item('failed_bit_cleared', 'info',
-                    'A new region takes the o2hb number a removed failed region left counted as failed ('
+                    ('o2cb numbers the regions from 0 when the job starts it again, and the region' if renumber else
+                     'A new region') + ' takes the o2hb number a removed failed region left counted as failed ('
                     + '; '.join(f"{n}: {', '.join(map(str, k))}" for n, k in sorted(gone.items()))
                     + '): afterwards no node counts a failed region it does not run.'))
     stay = {n: w['stale'] for n, w in walks.items() if w['stale']}
@@ -1030,7 +1037,7 @@ def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
             reorder.append(n)
     if reorder:
         got = FL._install(shells, reorder, files={ocfs2_files.CLUSTER_CONF: want})
-        FL._require(run, step, got, 'cluster.conf in the order the regions were added')
+        FL._require(run, step, got, 'cluster.conf in the order PegaProx keeps the regions')
     else:
         run.log(step, 'ok', f"cluster.conf lists the regions in their order already: "
                             f"{', '.join(running) or 'no running node'}")
@@ -1284,7 +1291,11 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                     f"they are written again; no region moves."))
     bits = {n: w for n, w in walks.items() if w['before'] or w['after']}
     before = sorted(d['regions'], key=lambda r: r['position'])
-    after_regs = [dict(by[w], position=None) for w in rp['chosen']]
+    # in the order cluster.conf ends up with: the job's regions-order step writes the order of
+    # the numbers where it takes one
+    wwid_of_key = {key_of.get(w, w): w for w in rp['chosen']}
+    after_regs = [dict(by[w], position=None) for w in ([wwid_of_key[k] for k in renumber] if renumber and touches
+                                                       else rp['chosen'])]
     spare = [c['wwid'] for c in cands if c['wwid'] not in rp['chosen'] and c['role'] == 'datastore'
              and c['eligible'] and c['pref'] != 'exclude']
     _bit_items(p, bits, rp['count'], spare)
@@ -1376,7 +1387,17 @@ def _fast_items(p, d, rp, counts_before, total_before, *, repair):
                     text + ' Keep the regions on three arrays or more, or set the standard dead time first.'))
 
 
-def _placement_items(p, rp, acked):
+def _placement_items(p, rp, acked, two=''):
+    """The placement of a plan's regions, and two regions said as such. two: what the plan
+    adds to that, the way to a third region where it knows one."""
+    if rp['count'] == 2:
+        # what a change keeps never drops to one for the rule: two cost a boot dependency more
+        # and tolerate the same, so the way out is a third
+        p.add(_item('regions_two', 'warning',
+                    'Two heartbeat regions tolerate no failure, as one does: a stall of either LUN past the dead '
+                    'time fences every node, and every node needs both LUNs to start o2cb. A third region leaves '
+                    'room for one failure: ' + (two or 'Add heartbeat LUN, or Rebalance regions where a datastore '
+                                                      'LUN can carry one.')))
     if rp['verdict'] == 'one_array':
         p.add(_item('placement_one_array', 'warning',
                     f"Every heartbeat region sits on {array_words(rp['half_on'])}: an outage of that array fences "
@@ -1721,9 +1742,10 @@ def _held_items(p, d, held, ch):
                     f"OCFS2 recovers its journal where it did not unmount cleanly.", it.get('node')))
 
 
-def _hung_text(d, probes):
+def _hung_text(d, probes, pinned=False):
     """What a plan that changes nothing says of a region whose heartbeat write hangs on a node
-    and that is not failed yet: '' for none."""
+    and that is not failed yet: '' for none. pinned: o2cb lets no region go (3 or fewer with a
+    mount), so what works once it failed is its LUN back or the domain down."""
     if type(d.get('threshold')) is not int:
         return ''
     dead_ms = ocfs2_eval.dead_time(d['threshold']) * 1000
@@ -1740,8 +1762,11 @@ def _hung_text(d, probes):
     if not hung:
         return ''
     words = '; '.join(f"{ocfs2_eval.region_words(d, u)} on {', '.join(v)}" for u, v in sorted(hung.items()))
+    way = (f"bring its LUN back (the region writes again and clears its failed bit by itself), or run Repair regions "
+           f"with Take the domain down for it: at {len(d['regions'])} regions with a mount o2cb lets none go"
+           if pinned else 'Repair regions removes it')
     return (f" A heartbeat write hangs ({words}; the dead time is {dead_ms // 1000} s): the region is not failed, "
-            f"so nothing changes now; once it fails, Repair regions removes it.")
+            f"so nothing changes now; once it fails, {way}.")
 
 
 def _plan_regions_apply(p, reaches):
@@ -1771,7 +1796,8 @@ def _plan_regions_apply(p, reaches):
         p.basis['takeover'] = pend.get('job_id')
         p.add(_item('regions_pending_taken', 'info', f"The region change of job {pend.get('job_id')} did not end: "
                                                      f"this run finishes it from what the nodes run now."))
-    probes = FL._probe(p.ctx['mgr'], nodes, online, full=False)
+    # the offline repair takes back a former region, which only the full probe shows
+    probes = FL._probe(p.ctx['mgr'], nodes, online, full=bool(p.params.get('offline')))
     target, primary = p.params['region_target'], p.params['primary_array']
     p.ctx.update(probes=probes, storages=storages, nodes=nodes, policy={
         'region_target': target, 'primary_array': primary})
@@ -1802,16 +1828,22 @@ def _plan_regions_apply(p, reaches):
         # the way out of a dead region at three with mounts: the domain down on every node for it
         from pegaprox.core import ocfs2_window as W
         w = W.plan(p, d, nodes, probes, storages, 'Repair regions offline')
-        if w is not None and _plan_offline(p, d, nodes, probes, online, readable, window=True):
+        if w is not None and _plan_offline(p, d, nodes, probes, online, readable, window=True, storages=storages,
+                                           reaches=reaches):
             W.steps_up(p, w)
         return
     if readable and not any(f['running'] for f in readable.values()):
-        return _plan_offline(p, d, nodes, probes, online, readable)
+        return _plan_offline(p, d, nodes, probes, online, readable, storages=storages, reaches=reaches)
     rp = plan_change(p, d, nodes, probes, online, mode='best', target=target, primary=primary,
                      ack=p.params['placement_ack'], mounted_after=_mounted_now(readable), repair=True,
                      absent_ok=p.params['absent_ok'], outcome='changed')
     if rp is None:
         return
+    ways = [i for i in p.refusals if i.get('way') == 'offline']
+    if ways:
+        said = _offline_said(p, d, nodes, online, storages, reaches)
+        for i in ways:
+            i['message'] += said
     _held_items(p, d, held, p.ctx.get('region_change'))
     if not p.ctx.get('region_change'):
         out = sorted(n for n, f in readable.items() if not f['running'])
@@ -1819,37 +1851,196 @@ def _plan_regions_apply(p, reaches):
                     ('Every node runs the regions PegaProx picks; nothing changes on the nodes.' if not out else
                      f"Every node that runs o2cb runs the regions PegaProx picks; nothing changes on the nodes. "
                      f"{', '.join(out)} run(s) no o2cb: once its region LUNs are there, the retry timer brings it "
-                     f"in, or Mount missing does.") + _hung_text(d, probes)))
+                     f"in, or Mount missing does.")
+                    + _hung_text(d, probes, _mounted_now(readable) and len(d['regions']) <= PIN_CUT)))
     change_steps(p, p.ctx.get('region_change'))
     p.step('database', 'Keep the regions and the policy in the database'
            + (f", and end the unfinished change of job {p.ctx['takeover']}" if p.ctx.get('takeover') else ''))
 
 
-def _plan_offline(p, d, nodes, probes, online, readable, window=False):
+def _gone_luns(d, probes, nodes):
+    """The region LUNs of `d` an offline change leaves out: no map on a node that answered, or
+    a map without an active path (an array that unmapped the LUN keeps the map on a node that
+    ran it). o2cb could start neither."""
+    gone = set()
+    mine = {r['wwid'] for r in d['regions']}
+    for n in nodes:
+        f = facts_from_probe(d['name'], probes.get(n))
+        if f is not None:
+            gone |= {w for w in mine if w not in (f['maps'] or {})}
+        mp = (probes.get(n) or {}).get('multipath') or {}
+        if mp.get('state') == 'ok':
+            gone |= {x['wwid'] for x in mp['devices'] if x.get('active_paths') == 0 and x['wwid'] in mine}
+    return gone
+
+
+def _hb_indexes(d, probes, count):
+    """The `count` smallest N free for new <cluster>-hbN labels, None where too few are left."""
+    taken = set()
+    for p in probes.values():
+        dv = (p or {}).get('ocfs2_devs') or {}
+        for r in dv.get('rows') or ():
+            if (r.get('label') or '').startswith(f"{d['name']}-hb"):
+                tail = r['label'][len(d['name']) + 3:]
+                if tail.isdigit():
+                    taken.add(int(tail))
+    free = [k for k in range(1, REGIONS_MAX + 1) if k not in taken]
+    return free[:count] if len(free) >= count else None
+
+
+def _free_luns(p, d, nodes, probes, storages, reaches):
+    """(former, fresh, foreign) of the LUNs no domain, storage or other cluster uses: former
+    [(lun, {'uuid', 'label'})] carry a region this domain had before (taken back as it is, the
+    checks of Add heartbeat LUN), fresh [lun] are empty ones of HB_SIZE_MIN to HB_PICK_MAX,
+    smallest first (formatted). foreign: what foreign_luns read, for the deep checks. Nothing
+    where the storages of another cluster could not be read: a LUN in use there looks free."""
+    wwids = set()
+    for pr in probes.values():
+        if (pr or {}).get('readable') and (pr.get('blockdev') or {}).get('state') == 'ok':
+            wwids.update(pr['blockdev']['maps'])
+    mine = {lun['wwid'] for lun in d.get('luns') or ()}
+    wwids -= mine
+    if not wwids or storages is None:
+        return [], [], None
+    foreign = FL.foreign_luns(p.cid, sorted(wwids), reaches)
+    if foreign[1] or foreign[2]:
+        return [], [], None
+    former, fresh = [], []
+    for lun in ocfs2_eval.lun_candidates(nodes, probes, storages=storages, foreign=foreign[0]):
+        w, size = lun['wwid'], lun.get('size_bytes')
+        if w in mine or not isinstance(size, int) or size < HB_SIZE_MIN:
+            continue
+        f = former_region(d, probes, w)
+        if f is not None:
+            if not [i for i in _former_items(lun['refusals'], f) if i.get('severity') == 'refusal']:
+                former.append((lun, f))
+        elif lun['eligible'] and size <= HB_PICK_MAX:
+            fresh.append(lun)
+    fresh.sort(key=lambda x: (x['size_bytes'], x['wwid']))
+    return former, fresh, foreign
+
+
+def _offline_pick(p, d, nodes, online, probes, storages, reaches, gone, *, deep):
+    """The regions an offline change writes. Nothing gone: picked as Rebalance picks them.
+    A repair (gone): every region whose LUN is there stays, the gone ones leave, and LUNs no
+    one uses fill up to the target: on each array a former region of this domain before an
+    empty LUN that gets formatted, the smallest first; the arrays are picked as for any region
+    first. The count rule holds for the regions that result, so two that stay are kept rather
+    than cut to one. deep: the LUN checks of Add heartbeat LUN for each free LUN it takes; one
+    that fails them is left out.
+
+    (rp, cands, arrays, spare {wwid: 'former' | 'fresh'}, former {wwid: {'uuid', 'label'}},
+    evidence {wwid: lun_evidence entry}); probes may be read anew, in p.ctx['probes']."""
+    target = p.params['region_target'] or d.get('region_target') or ocfs2_state.REGION_TARGET_DEFAULT
+    primary = p.params['primary_array'] if p.params['primary_array'] is not None else d.get('primary_array') or ''
+    current = [w for w, _u in ocfs2_files.regions_of(d)]
+    mode = 'fill' if gone else 'best'
+
+    def pick(chunks):
+        # the free LUNs rank after the domain's own: a former region first, then the smallest
+        extra = [e for _k, chunk in chunks for e in chunk]
+        rank = {e['wwid']: (k, (2 if k == 'former' else 3) * 10 ** 7 + i) for k, chunk in chunks
+                for i, e in enumerate(chunk)}
+        arrays, rd = _arrays_for(d, probes, nodes, extra=extra)
+        cands = [dict(c, spare=rank[c['wwid']][0], rank=rank[c['wwid']][1]) if c['wwid'] in rank else c
+                 for c in candidates(d, probes, nodes, d['threshold'], arrays=arrays, extra=extra, readable=rd)]
+        return region_plan(cands, current, target=target, primary=primary, mode=mode, leaving=gone,
+                           mounted=False), cands, arrays
+    rp, cands, arrays = pick([])
+    if not gone or rp['count'] >= target:
+        return rp, cands, arrays, {}, {}, {}
+    if any(not (pr or {}).get('full') for pr in probes.values()):
+        # a former region shows only in what mounted.ocfs2 reads, which the full probe has
+        probes = FL._probe(p.ctx['mgr'], nodes, online, full=True)
+        p.ctx['probes'] = probes
+    storages = storages if storages is not None else p.ctx.get('storages')
+    former, fresh, foreign = _free_luns(p, d, nodes, probes, storages, reaches)
+    known = {lun['wwid']: f for lun, f in former}
+    evidence, dropped = {}, set()
+
+    def entries(rows, kind):
+        return [{'wwid': x['wwid'], 'uuid': known[x['wwid']]['uuid'] if kind == 'former' else None,
+                 'role': 'heartbeat', 'origin': 'formatted', 'region_pref': 'auto'} for x in rows
+                if x['wwid'] not in dropped]
+    for _round in range(REGIONS_MAX):
+        rp, cands, arrays = pick([('former', entries([lun for lun, _f in former], 'former')),
+                                  ('fresh', entries(fresh, 'fresh'))])
+        kinds = {c['wwid']: c['spare'] for c in cands if c.get('spare')}
+        took = [w for w in rp['add'] if w in kinds]
+        if not deep or not took:
+            break
+        todo = [w for w in took if w not in evidence]
+        if todo:
+            got, _pr = FL.lun_evidence(p.ctx['mgr'], p.cid, nodes, todo, storages, online, reaches,
+                                       probes=probes, foreign=foreign)
+            evidence.update(got)
+        bad = [w for w in took if [i for i in _former_items(evidence[w]['items'], known.get(w))
+                                   if i.get('severity') == 'refusal']]
+        if not bad:
+            break
+        dropped.update(bad)
+    spare = {c['wwid']: c['spare'] for c in cands if c.get('spare')}
+    return rp, cands, arrays, spare, {w: f for w, f in known.items() if w in spare}, \
+        {w: e for w, e in evidence.items() if w in rp['add']}
+
+
+def _two_way(spare, rp):
+    """What the regions_two warning of an offline repair says of the way to a third region."""
+    if any(w in spare for w in rp['add']):
+        return ''
+    return ('no LUN is free to take one in this job: map a LUN of 32 MiB or more to every node and plan again, and '
+            'the job formats it as a heartbeat LUN; or Add heartbeat LUN once the domain is back, with a new LUN or '
+            'the removed one once it is mapped again.')
+
+
+def _offline_said(p, d, nodes, online, storages, reaches):
+    """For a refusal that names Repair regions with Take the domain down for it: what that
+    repair would keep, take back and format, and the regions it ends with, a single one or two
+    said as such. '' where the nodes cannot tell."""
+    try:
+        probes = FL._probe(p.ctx['mgr'], nodes, online, full=True)
+        if any(not (pr or {}).get('readable') for pr in probes.values()):
+            return ''
+        gone = _gone_luns(d, probes, nodes)
+        rp, _c, _a, spare, _f, _e = _offline_pick(p, d, nodes, online, probes, storages, reaches, gone, deep=False)
+    except Exception as e:
+        log.warning(f"[OCFS2] what an offline repair of {d['name']} would leave cannot be told: {e}")
+        return ''
+    if not rp['chosen']:
+        return ''
+    keep = len([w for w, _u in ocfs2_files.regions_of(d) if w in rp['chosen']])
+    own = [w for w in rp['add'] if w not in spare]
+    back = [w for w in rp['add'] if spare.get(w) == 'former']
+    fmt = [w for w in rp['add'] if spare.get(w) == 'fresh']
+    text = (f" With the domain down, Repair regions keeps {keep} region(s) whose LUN is there"
+            + (f", adds the datastore LUN(s) {', '.join(own)}" if own else '')
+            + (f", takes back {', '.join(back)}, which carr{'ies' if len(back) == 1 else 'y'} a former region of "
+               f"this domain (nothing is formatted)" if back else '')
+            + (f", formats {', '.join(fmt)} as heartbeat LUN(s)" if fmt else '')
+            + f" and ends with {rp['count']} region(s).")
+    if rp['count'] == 1:
+        text += (' That is a single region: a stall of that LUN past the dead time fences every node. Map a LUN of '
+                 '32 MiB or more to every node first, and that repair formats it as a heartbeat LUN.')
+    elif rp['count'] == 2:
+        text += ' Two regions tolerate no failure either: add a heartbeat LUN once the domain is back.'
+    return text
+
+
+def _plan_offline(p, d, nodes, probes, online, readable, window=False, storages=None, reaches=FL.never_named):
     """No node runs o2cb, or none will (window: the job takes the domain down first and brings
     it up after): cluster.conf and domain.conf are written on every node for a region set of
     the LUNs every node has; without the window the retry timer or Mount brings the nodes
-    back. True when it planned."""
+    back. A region LUN that is gone leaves, every other region stays, and free LUNs fill up
+    to the target (_offline_pick): a former region is taken back as it is, an empty LUN is
+    formatted with its WWID typed. True when it planned."""
     if len(readable) != len(nodes):
         p.add(_item('region_node_unreachable', 'refusal', 'Every node has to answer before its files are rewritten.'))
         return False
-    gone = set()
-    for f in readable.values():
-        gone |= {r['wwid'] for r in d['regions'] if r['wwid'] not in (f['maps'] or {})}
-    # a map without an active path (an array that unmapped the LUN keeps the map on a node
-    # that ran it) brings no heartbeat up either: o2cb could not start the region
-    for n in nodes:
-        mp = (probes.get(n) or {}).get('multipath') or {}
-        if mp.get('state') == 'ok':
-            gone |= {x['wwid'] for x in mp['devices'] if x.get('active_paths') == 0
-                     and x['wwid'] in {r['wwid'] for r in d['regions']}}
-    arrays, rd = _arrays_for(d, probes, nodes)
-    cands = [c for c in candidates(d, probes, nodes, d['threshold'], arrays=arrays, readable=rd)
-             if c['wwid'] not in gone]
+    gone = _gone_luns(d, probes, nodes)
     current = [w for w, _u in ocfs2_files.regions_of(d)]
-    rp = region_plan(cands, current, target=p.params['region_target'] or d.get('region_target') or 4,
-                     primary=p.params['primary_array'] if p.params['primary_array'] is not None
-                     else d.get('primary_array') or '', mode='best', leaving=gone, mounted=False)
+    rp, cands, arrays, spare, former, evidence = _offline_pick(p, d, nodes, online, probes, storages, reaches, gone,
+                                                               deep=True)
+    probes = p.ctx.get('probes') or probes
     if not rp['chosen']:
         p.add(_item('regions_none', 'refusal', 'No LUN of the domain is there on every node to carry a region.'))
         return False
@@ -1861,25 +2052,82 @@ def _plan_offline(p, d, nodes, probes, online, readable, window=False):
     elif rp['verdict'] == 'half_on' and not acked:
         p.add(_item('placement_needs_ack', 'refusal', f"{array_words(rp['half_on'], True)} would carry half or more of the regions: "
                                                       f"acknowledge it as the primary array."))
-    _placement_items(p, rp, acked)
+    _placement_items(p, rp, acked, _two_way(spare, rp) if gone else '')
     _odd_item(p, rp)
     by = {c['wwid']: c for c in cands}
-    _fast_items(p, d, rp, per_array([w for w in current if w in by], by), len(current), repair=True)
+    _fast_items(p, d, rp, per_array([w for w in current if w in by and w not in gone], by), len(current), repair=True)
     uuid_of = {r['wwid']: r['uuid'] for r in d['regions']}
     drop = [uuid_of[w] for w in current if w not in rp['chosen']]
+    back = [w for w in rp['add'] if spare.get(w) == 'former']
+    fmt = [w for w in rp['add'] if spare.get(w) == 'fresh']
+    index = _hb_indexes(d, probes, len(fmt)) if fmt else []
+    if index is None:
+        p.add(_item('regions_cap', 'refusal', f"Every label {d['name']}-hb1 to -hb{REGIONS_MAX} is taken."))
+        index = []
+    for w in back + fmt:
+        p.add(_former_items(evidence[w]['items'], former.get(w)) if w in evidence else [])
     adds = [_entry_for(by[w]) for w in rp['add']]
+    targets = sorted(d.get('targets') or [])
+    if back or fmt:
+        found, odd = FL.lun_targets(probes, back + fmt)
+        for o in odd:
+            p.add(_item('target_unreadable', 'refusal', f"Which iSCSI target carries a LUN this job takes on {o} cannot "
+                                                        f"be told.", node=o.split(' ')[0]))
+        targets = sorted(set(targets) | set(found))
+        if len(targets) > ocfs2_state.TARGETS_MAX:
+            p.add(_item('targets_too_many', 'refusal', f'The domain would log in {len(targets)} iSCSI target portals; '
+                                                       f'domain.conf takes {ocfs2_state.TARGETS_MAX}.'))
     FL.scripts_refusals(p, probes, nodes, 'rewriting the regions')
+    # o2cb numbers the regions from 0 again when it starts, and a failed bit below the count is
+    # cleared once its region writes; one above stays while the module is loaded
+    walks = {}
+    for n in nodes:
+        f = facts_from_probe(d['name'], probes.get(n))
+        w = walk_numbers(f, [('remove', list(f['nums'])), ('add', rp['count'])]) if f else None
+        if w is not None and (w['before'] or w['after']):
+            walks[n] = w
+    _bit_items(p, walks, rp['count'], [], renumber=True)
     p.facts['regions'] = region_facts(rp, sorted(d['regions'], key=lambda r: r['position']),
                                       [dict(by[w]) for w in rp['chosen']], cands, arrays, acked=acked,
-                                      outcome='offline')
-    p.ctx['offline'] = {'drop': drop, 'add': adds, 'nodes': nodes}
-    p.basis['offline'] = [drop, [e['wwid'] for e in adds], {n: _shape(f) for n, f in sorted(readable.items())}]
+                                      outcome='offline',
+                                      bits_before=max([len(b['before']) for b in walks.values()] or [0]),
+                                      bits_after=max([len(b['after']) for b in walks.values()] or [0]))
+    p.facts['regions'].update(take_back=back, formats=fmt)
+    p.ctx['offline'] = {'drop': drop, 'add': adds, 'nodes': nodes, 'targets': targets,
+                        'take_back': {w: former[w] for w in back},
+                        'format': [{'wwid': w, 'index': k, 'size': evidence[w]['size_bytes']}
+                                   for w, k in zip(fmt, index)]}
+    p.ctx['evidence'] = evidence
+    p.basis['offline'] = [drop, [e['wwid'] for e in adds], {n: _shape(f) for n, f in sorted(readable.items())},
+                          targets, {w: former[w] for w in back}, list(zip(fmt, index))]
+    p.basis['evidence'] = {w: e['fingerprint'] for w, e in sorted(evidence.items())}
+    p.type_text = [w[-FL.TYPE_LAST:] for w in fmt]
+    for w in back:
+        p.add(_item('heartbeat_lun_former_region', 'info',
+                    f"{w} carries {former[w]['label']}, the region {former[w]['uuid']} this domain had before: it "
+                    f"becomes a heartbeat region of every node again as it is, nothing is formatted."))
+    for w, k in zip(fmt, index):
+        p.add(_item('heartbeat_lun_planned', 'info',
+                    f"{w} is formatted as {d['name']}-hb{k} and becomes a heartbeat region of every node. A thick "
+                    f"LUN or a pool that is not overcommitted: a region fails when its pool runs full."))
     p.add(_item('regions_offline', 'info',
                 'The domain goes down on every node, the region list is rewritten on every node, and the job '
                 'brings the domain back.' if window else
                 'No node runs o2cb: the region list is rewritten on every node; Mount or the retry timer brings the '
                 'nodes back.'))
-    p.step('regions-offline', 'Write cluster.conf and domain.conf of the new regions on every node')
+    # the LUNs it takes are checked and formatted while the domain still runs: a LUN that
+    # reads otherwise stops the job before anything goes down
+    first = []
+    if back or fmt:
+        first.append(('recheck', f"Check {', '.join(back + fmt)} again on every node of the domain, right before "
+                                 f"{'they become' if len(back + fmt) > 1 else 'it becomes'} a region"))
+    for w, k in zip(fmt, index):
+        first.append(('mkfs_heartbeat', f"Format {w} as the heartbeat LUN {d['name']}-hb{k}"))
+    if back or fmt:
+        first.append(('superblock', 'Read the region on each of them on every node'))
+    p.steps[0:0] = [{'id': s, 'text': t} for s, t in first]
+    p.step('regions-offline', 'Write cluster.conf and domain.conf of the new regions on every node'
+           + (', with the iSCSI targets of the LUNs it takes' if targets != sorted(d.get('targets') or []) else ''))
     p.step('database', 'Keep the regions in the database')
     return True
 
@@ -2039,10 +2287,51 @@ def run_regions_apply(run, plan):
     _job(run, plan, 'ocfs2.regions.apply', f"OCFS2 domain {d['name']}: heartbeat regions", body)
 
 
+def _take_luns(run, plan, shells, d, step, trail):
+    """The free LUNs an offline repair takes, while the domain still runs: each checked again as
+    the plan saw it, an empty one formatted, then the region on each read on every node. The
+    add entries of the plan, each with the UUID of its region."""
+    off = plan.ctx['offline']
+    back, fmt = off.get('take_back') or {}, off.get('format') or []
+    if not back and not fmt:
+        return list(off['add'])
+    nodes, mgr = off['nodes'], plan.ctx['mgr']
+    step[0] = 'recheck'
+    for w in list(back) + [f['wwid'] for f in fmt]:
+        run.check(step[0])
+        FL._recheck(run, plan, mgr, nodes, w, keep=lambda items, f=back.get(w): _former_items(items, f))
+    uuid = {w: f['uuid'] for w, f in back.items()}
+    for f in fmt:
+        step[0] = 'mkfs_heartbeat'
+        run.check(step[0])
+        FL._confirm(step[0], f"OCFS2 mkfs of heartbeat LUN {f['wwid']}")
+        r = FL._mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(f['wwid'], d['name'], f['index'], f['size']))
+        if r.get('formatted') is True:
+            trail.formatted.append(f['wwid'])
+        elif r.get('formatted') is None:
+            trail.maybe.append(f['wwid'])
+        if not r.get('ok'):
+            raise nodejobs.StepFailed(step[0], f"{nodes[0]}: {r.get('error') or 'mkfs failed'}")
+        uuid[f['wwid']] = r['sb']['uuid']
+        run.log(step[0], 'ok', f"{f['wwid']} formatted as {d['name']}-hb{f['index']}")
+    step[0] = 'superblock'
+    for w, u in uuid.items():
+        run.check(step[0])
+        sbs = FL._on(shells, nodes, ocfs2_steps.superblock(w))
+        bad = sorted(n for n, x in sbs.items() if not x.get('ok') or (x.get('fs') or {}).get('uuid') != u)
+        if bad:
+            raise nodejobs.StepFailed(step[0], f"The region on {w} reads otherwise on {', '.join(bad)}")
+        run.log(step[0], 'ok', f"{', '.join(sorted(sbs))} read{'s' if len(sbs) == 1 else ''} the region {u} on {w}")
+    return [dict(e, uuid=uuid[e['wwid']]) if e['wwid'] in uuid else e for e in off['add']]
+
+
 def _run_offline(run, plan, shells, d, step, trail):
     from pegaprox.core import ocfs2_window as W
     off, w = plan.ctx['offline'], plan.ctx.get('window')
-    nxt = with_regions(without_regions(d, off['drop']), off['add'])
+    adds = _take_luns(run, plan, shells, d, step, trail)
+    nxt = with_regions(without_regions(d, off['drop']), adds)
+    have = sorted(d.get('targets') or [])
+    targets = off.get('targets') or have
     stopped = []
     if w:
         step[0] = 'down'
@@ -2054,9 +2343,9 @@ def _run_offline(run, plan, shells, d, step, trail):
     if up:
         raise nodejobs.StepFailed(step[0], f"o2cb runs or cannot be read on {', '.join(up)}: nothing was written")
     pair = (ocfs2_files.CLUSTER_CONF, ocfs2_files.DOMAIN_CONF)
-    files = ocfs2_files.domain_files(nxt, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
+    files = ocfs2_files.domain_files(nxt, targets, ha_maintenance=d.get('ha_maintenance', True),
                                      held=d.get('held') or [], fmt=2)
-    old = ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
+    old = ocfs2_files.domain_files(d, have, ha_maintenance=d.get('ha_maintenance', True),
                                    held=d.get('held') or [], fmt=2)
     # on every node, one whose answer got lost too: the window's o2cb start comes after this
     # undo, and o2hb fences on nodes that start with different region sets
@@ -2066,12 +2355,16 @@ def _run_offline(run, plan, shells, d, step, trail):
     FL._require(run, step[0], got, 'cluster.conf and domain.conf of the new regions')
     step[0] = 'database'
     run.check(step[0])
-    ocfs2_state.rewrite_regions(d['name'], run.cluster_id, drop=off['drop'], add=off['add'],
-                                expect_generation=ocfs2_files.generation(nxt), **_policy(plan))
+    ocfs2_state.rewrite_regions(d['name'], run.cluster_id, drop=off['drop'], add=adds,
+                                expect_generation=ocfs2_files.generation(nxt),
+                                targets=targets if targets != have else None, **_policy(plan))
     run.log(step[0], 'ok', f"{len(nxt['regions'])} region(s) and the policy kept")
     # kept: the nodes keep the new regions, nothing is taken back
     trail.undo = []
-    done = f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
+    took = [e['wwid'] for e in adds if e['wwid'] in (off.get('take_back') or {})]
+    made = [f['wwid'] for f in off.get('format') or ()]
+    done = (f"{len(nxt['regions'])} regions written to every node while o2cb is stopped"
+            + (f", {', '.join(took)} taken back" if took else '') + (f", {', '.join(made)} formatted" if made else ''))
     if not w:
         trail.settled = 'the regions are changed'
         return done
@@ -2462,9 +2755,11 @@ def _region_view(look, regions, nodes_view, tols, out):
                                    'One heartbeat region, as the domain has fewer than 3 LUNs that can carry one: a '
                                    'stall of that LUN past the dead time fences every node.'))
     elif r <= 2:
+        # Rebalance picks from the domain's own LUNs: below three of them it would give one
         out.append(ocfs2_eval.item('heartbeat_regions_few', 'info' if off else 'warning',
                                    f'{r} heartbeat region(s) while {able} LUNs could carry one: one stalled LUN fences '
-                                   f'every node; Rebalance regions gives the domain 3 or more.'))
+                                   f'every node; ' + ('Rebalance regions gives the domain 3 or more.' if able >= PIN_CUT
+                                                      else 'Add heartbeat LUN with a free LUN gives it a third.')))
     elif r == PIN_CUT and able >= 4 and target >= 4:
         out.append(ocfs2_eval.item('heartbeat_regions_few', 'info',
                                    'Three heartbeat regions while 4 LUNs could carry one: a dead region LUN keeps '

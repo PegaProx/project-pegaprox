@@ -131,6 +131,17 @@ def test_few_regions_alarm_only_while_online_changes_could_fix_them(db):
     ocfs2_state.save_switch('ocfs2_enabled', True)
     FR.online_regions(True)
     assert ('heartbeat_regions_few', 'warning') in {(i['code'], i['severity']) for i in look(t)['items']}
+    # two LUNs of the domain could carry one: Rebalance would give one region, a third LUN is the way
+    (few,) = [i for i in look(t)['items'] if i['code'] == 'heartbeat_regions_few']
+    assert few['message'] == ('2 heartbeat region(s) while 2 LUNs could carry one: one stalled LUN fences every node; '
+                              'Add heartbeat LUN with a free LUN gives it a third.')
+
+
+def test_two_regions_with_a_third_lun_of_the_domain_point_to_rebalance(db):
+    t = target(regions=[N.HB[0], N.DATA], heartbeat=N.HB[:1], stores=(N.DATA, N.FREE))
+    (few,) = [i for i in look(t)['items'] if i['code'] == 'heartbeat_regions_few']
+    assert few['message'].endswith('while 3 LUNs could carry one: one stalled LUN fences every node; Rebalance regions '
+                                   'gives the domain 3 or more.')
 
 
 def test_the_status_view_gives_counts_only_to_a_caller_without_cluster_admin(db):

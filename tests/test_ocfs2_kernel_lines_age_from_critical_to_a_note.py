@@ -90,10 +90,10 @@ def test_a_dead_region_names_its_lun_and_counts_every_line():
              '(o2hb-A0000000,2213,0):o2hb_bio_end_io:276 ERROR: IO Error 10']
     got = _at(NOW - 20, *lines, domain=MANAGED)
     assert [(i['code'], i['severity'], i['count']) for i in got] == [('kmsg_hb_io_error', 'critical', 3)]
-    assert f'region 1 ({N.HB[0]})' in got[0]['message']
+    assert f'region A0000000 (heartbeat LUN {N.HB[0]})' in got[0]['message']
     # a domain PegaProx does not manage names it by the device configfs gives the region
     got = _at(NOW - 20, *lines)
-    assert f'region 1 ({N.HB[0]})' in got[0]['message']
+    assert f'region A0000000 ({N.HB[0]})' in got[0]['message']
 
 
 def test_lines_from_before_the_domain_existed_are_not_about_it():
@@ -109,10 +109,10 @@ def test_a_heartbeat_thread_of_ten_digits_names_its_own_region_only():
     # a 7.0 kernel names the thread o2hb- and the first 10 hex digits of the region UUID
     names = {'1C14CAC7AC0000000000000000000001': (1, 'wwid-a'), '1C14CAC7AD0000000000000000000002': (2, 'wwid-b')}
     line = '(o2hb-1C14CAC7AC,87629,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
-    assert W.hb_thread_regions([line], names) == ['region 1 (wwid-a)']
+    assert W.hb_thread_regions([line], names) == ['region 1C14CAC7 (wwid-a)']
     # 8 digits, as older kernels write them, still find the region; here both start that way
     older = '(o2hb-1C14CAC7,87629,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
-    assert W.hb_thread_regions([older], names) == ['region 1 (wwid-a)', 'region 2 (wwid-b)']
+    assert W.hb_thread_regions([older], names) == ['region 1C14CAC7 (wwid-a)', 'region 1C14CAC7 (wwid-b)']
     assert W.hb_thread_regions(['(o2hb-FFFFFFFFFF,1,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'], names) == \
         ['region FFFFFFFFFF']
 

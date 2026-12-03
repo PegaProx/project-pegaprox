@@ -9,6 +9,11 @@ which may wait minutes per node. 'checked' is the job itself coming back to exit
 domain leaves at once; with OCFS2 changes off the rejoin is a look that every datastore is
 mounted.
 
+Starting the rejoin takes the claim and nothing more: the job reads the node for its plan,
+so the route answers 202 before any node is read (the lab waited 19 to 26 s for two plans
+that each read every node of the domain), and the plan reads that node alone. A plan that
+refuses ends the job failed with its reasons, and the exit stays held.
+
 MK Dec 2026
 """
 import time
@@ -17,7 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from _ocfs2_flows import CID, WITH_DATASTORE, Cluster, db_domain, make_env
-from pegaprox.core import ocfs2_jobs as J, ocfs2_maint as M, ocfs2_state
+from pegaprox.core import ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_maint as M, ocfs2_state
 
 SID = 'ocfsdata'
 
@@ -220,6 +225,49 @@ def test_the_clock_of_the_wait_is_the_one_in_place_when_it_runs(monkeypatch):
     monkeypatch.setattr(time, 'monotonic', lambda: 42.0)
     M._sleep(3)
     assert slept == [3] and M._mono() == 42.0
+
+
+# what one look at the nodes takes in the fake below; the lab took several seconds per plan
+PROBE_S = 1.5
+
+
+def test_the_exit_answers_before_any_node_is_read_and_the_job_reads_that_node_alone(env, route, monkeypatch):
+    real, read = FL._probe, []
+
+    def slow(mgr, nodes, online, full):
+        read.append(list(nodes))
+        time.sleep(PROBE_S)
+        return real(mgr, nodes, online, full)
+    monkeypatch.setattr(FL, '_probe', slow)
+
+    def exit_(node, ocfs2='async', **kw):
+        if ocfs2 == 'checked':
+            return True
+        held = M.exit_gate(env.mgr, node, 'root', ocfs2)
+        if held:
+            env.mgr._maint_exit_held[node] = held
+        return not held
+    env.mgr.exit_maintenance_mode.side_effect = exit_
+    env.c.nodes['node2'].mounts.pop(SID)
+    t0 = time.monotonic()
+    r = route.delete(f'/api/clusters/{CID}/nodes/node2/maintenance')
+    took = time.monotonic() - t0
+    assert r.status_code == 202 and r.get_json()['code'] == 'OCFS2_REJOIN_STARTED', r.get_json()
+    assert took < PROBE_S, took
+    _settle()
+    (job,) = _rejoins()
+    assert job['id'] == r.get_json()['job_id'] and job['state'] == 'done', job
+    assert SID in env.c.nodes['node2'].mounts
+    assert read == [['node2']]
+
+
+def test_a_rejoin_whose_plan_refuses_ends_failed_and_the_exit_stays_held(env):
+    env.c.fail[('node2', 'login')] = 'no route to host'
+    held = M.exit_gate(env.mgr, 'node2', 'root', 'sync')
+    assert held and 'ended failed' in held and 'node2 could not be read' in held, held
+    (job,) = _rejoins()
+    assert job['state'] == 'failed'
+    env.mgr.exit_maintenance_mode.assert_not_called()
 
 
 def test_a_node_not_in_maintenance_is_still_a_400(env, route):

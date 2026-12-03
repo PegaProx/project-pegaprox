@@ -448,12 +448,14 @@ def _fingerprint(lun, deep):
             'deep': checks}
 
 
-def lun_evidence(mgr, cid, nodes, wwids, storages, online, reaches=never_named, deep=True, accept=()):
+def lun_evidence(mgr, cid, nodes, wwids, storages, online, reaches=never_named, deep=True, accept=(), probes=None,
+                 foreign=None):
     """({wwid: {'lun', 'items', 'fingerprint', 'size_bytes'}}, probes): the LUN list's
     checks of `wwids` on every one of `nodes` (a full probe each) and, with deep, the deep
-    check of each LUN on each node. items are refusals unless their code is in accept."""
-    probes = _probe(mgr, nodes, online, full=True)
-    foreign, unread, hidden = foreign_luns(cid, list(wwids), reaches)
+    check of each LUN on each node. items are refusals unless their code is in accept.
+    probes and foreign: full probes and what foreign_luns() said, where the caller has them."""
+    probes = probes if probes is not None else _probe(mgr, nodes, online, full=True)
+    foreign, unread, hidden = foreign if foreign is not None else foreign_luns(cid, list(wwids), reaches)
     cands = {c['wwid']: c for c in ocfs2_eval.lun_candidates(nodes, probes, storages=storages, foreign=foreign)}
     out = {}
     for w in wwids:

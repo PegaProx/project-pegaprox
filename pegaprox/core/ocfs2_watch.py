@@ -225,13 +225,14 @@ def public(view):
 # ---------------------------------------------------------------------------
 
 def _region_names(look):
-    """{UUID: (position, wwid)} of the regions: from the rows of a managed domain, else by
-    the device each region runs on in configfs and the region LUNs of the domain."""
+    """{UUID: (position, wwid[, words])} of the regions: from the rows of a managed domain,
+    with the words the other items name a region by, else by the device each region runs on in
+    configfs and the region LUNs of the domain."""
     out = {}
     for r in look.domain.get('regions') or []:
         u = _uuid(r.get('uuid'))
         if u:
-            out[u] = (r.get('position'), r.get('wwid'))
+            out[u] = (r.get('position'), r.get('wwid'), E.region_words(look.domain, r.get('uuid')))
     if out:
         return out
     order = list(look.domain.get('hb_wwids') or [])
@@ -249,10 +250,13 @@ def _region_names(look):
 
 
 def _label(uuid, names):
-    pos, w = names.get(uuid, (None, None))
-    if pos and w:
-        return f'region {pos} ({w})'
-    return f'region {w}' if w else f'region {uuid[:8]}'
+    """A region as the other items and the panel name it: the start of its UUID and its LUN,
+    never its place in the rows, which moves with every region change."""
+    got = tuple(names.get(uuid) or ())
+    if len(got) > 2 and got[2]:
+        return got[2]
+    w = got[1] if len(got) > 1 else None
+    return f'region {uuid[:8]} ({w})' if w else f'region {uuid[:8]}'
 
 
 def _dead_ms(look, p):

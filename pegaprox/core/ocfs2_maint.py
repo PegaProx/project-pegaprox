@@ -26,7 +26,9 @@ Maintenance of a node of an OCFS2 domain, the way PegaProx runs it:
 exit_gate() is what exit_maintenance_mode() asks, in one of three ways: 'sync' waits for the
 rejoin (the finish of a rolling update, the end of an update task), 'async' starts it with the
 exit to follow and returns at once (the routes, a failed rolling node, the rolling cleanup),
-'checked' is the rejoin job itself coming back to exit.
+'checked' is the rejoin job itself coming back to exit. Starting it takes the claim and
+nothing more: the job makes its plan under the claim, so the exit answers before any node is
+read, and a plan that refuses ends the job with its reasons.
 
 With ocfs2_enabled off nothing is written: the leave is skipped (the units unmount at
 shutdown), and the rejoin is a look that every datastore is mounted.
@@ -439,16 +441,40 @@ def update_packages(mgr, node, who='system'):
 
 def start_rejoin(mgr, node, who='system', ip=None, then_exit=False):
     """The rejoin job of `node`, started; with then_exit it takes the node out of maintenance
-    once it is through. Returns the job view; raises ocfs2_jobs.Refused."""
+    once it is through. Only the claim is taken here: the plan, which reads the node, is made
+    in the job under it, so the caller (an exit that answers 202) waits for no node. A plan
+    that refuses ends the job failed with its reasons. Returns the job view; raises
+    ocfs2_jobs.Refused (writes off, the claim held)."""
     cid = _cid(mgr)
     params = {'node': node, 'then_exit': True} if then_exit else {'node': node}
+    refused = ocfs2_jobs.write_refusal()
+    if refused:
+        raise refused
+    d = domain_of(cid, node)
+    run = ocfs2_jobs.Run(cid, 'maint-rejoin', domain=d['name'] if d else '', user=who, ip=ip)
+    run.start()
+    ocfs2_jobs.launch(run, _planned_rejoin, mgr, params)
+    return ocfs2_jobs.view(run.row())
+
+
+def _planned_rejoin(run, mgr, params):
+    """The rejoin on the job's thread: its plan under the claim, then run_rejoin."""
+    run.log('plan', 'running', 'Reading the node under the claim')
     try:
-        plan = FL.make_plan('maint-rejoin', cid, mgr, params)
-    except FL.PlanError as e:
-        raise ocfs2_jobs.Refused(e.message, 409, 'plan_refused')
+        plan = FL.make_plan('maint-rejoin', run.cluster_id, mgr, params, job_id=run.id)
+    except Exception as e:
+        why = getattr(e, 'message', None) or f'The plan could not be made ({type(e).__name__})'
+        run.log('plan', 'failed', why)
+        run.finish('failed', why)
+        return
     if not plan.ok:
-        raise ocfs2_jobs.Refused('; '.join(i['message'] for i in plan.refusals[:3]), 409, 'plan_refused')
-    return FL.start('maint-rejoin', cid, mgr, params, plan.digest(), user=who, ip=ip)
+        why = '; '.join(i['message'] for i in plan.refusals[:3])
+        run.log('plan', 'failed', why)
+        run.finish('failed', nodejobs.short(why, ocfs2_state.MESSAGE_MAX))
+        return
+    run.digest = plan.digest()
+    run.log('plan', 'ok', f'The plan holds ({len(plan.steps)} steps)')
+    run_rejoin(run, plan)
 
 
 def _wait_job(cluster_id, job_id, deadline):
@@ -791,8 +817,9 @@ def rolling_hold(verdict, phase):
 # plans and jobs
 # ---------------------------------------------------------------------------
 
-def _plan_node(p):
-    """(domain, online, storages, nodes, node, probes) of a plan on one member, or None."""
+def _plan_node(p, alone=False):
+    """(domain, online, storages, nodes, node, probes) of a plan on one member, or None.
+    alone: the plan reads only that node (the rejoin needs nothing of the others)."""
     got = FL._plan_on_domain(p, False)
     if got is None:
         return None
@@ -804,7 +831,7 @@ def _plan_node(p):
     if not online.get(node):
         p.add(_item('node_unreadable', 'refusal', f'{node} is not online in Proxmox VE.', node))
         return None
-    probes = FL._probe(p.ctx['mgr'], nodes, online, full=False)
+    probes = FL._probe(p.ctx['mgr'], [node] if alone else nodes, online, full=False)
     if not probes[node].get('readable'):
         p.add(_item('node_unreadable', 'refusal', f"{node} could not be read: {probes[node].get('error')}.", node))
         return None
@@ -923,7 +950,7 @@ def run_leave(run, plan):
 
 
 def plan_rejoin(p, reaches):
-    got = _plan_node(p)
+    got = _plan_node(p, alone=True)
     if got is None:
         return
     d, _online_, _storages, _nodes, node, probes = got

@@ -1609,16 +1609,19 @@ def order_regions(domain, cluster_id, uuids, *, expect_generation=None):
 
 
 def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, region_target=None,
-                    primary_array=None, placement_ack=None):
+                    primary_array=None, placement_ack=None, targets=None):
     """The database step of a region set written to every node while o2cb runs on none, in
     one transaction: the regions `drop` leave as drop_regions has them, the entries `add`
     come after the last place as add_regions has them, a pending change goes, and the policy
-    fields set_region_policy takes are set (None keeps one). All of it or nothing, so a job
-    that puts the old files back on the nodes finds the old rows. Returns the generation."""
+    fields set_region_policy takes are set (None keeps one), the iSCSI targets too where a LUN
+    it takes brings new ones. All of it or nothing, so a job that puts the old files back on
+    the nodes finds the old rows. Returns the generation."""
     want = _region_uuids(drop) if drop else []
     if add:
         _entries(add)
     fields = _policy_fields(region_target, primary_array, placement_ack)
+    if targets is not None:
+        fields['targets'] = list(targets)
     now = _now()
 
     def work(conn):

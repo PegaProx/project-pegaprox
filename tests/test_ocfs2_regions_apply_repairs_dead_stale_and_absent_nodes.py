@@ -157,6 +157,9 @@ def test_with_o2cb_stopped_everywhere_half_on_each_of_two_arrays_names_both(env)
         stop(node)
         node.gone = {N.DATA}
     FR.online_regions(False)
+    # no LUN is free for a third region: the empty one carries another cluster now
+    env.c.formatted[N.HB[2]] = {'uuid': 'C0000000000000000000000000000009', 'label': 'ppzzzzzzzzzz-hb1',
+                                'cluster': 'ppzzzzzzzzzz', 'kind': 'heartbeat', 'slots': 0}
     # the data LUN is gone: the two heartbeat LUNs are left, one on each array
     p = plan(env, 'regions-apply', APPLY)
     (it,) = [i for i in p.refusals if i['code'] == 'placement_needs_ack']
@@ -166,3 +169,18 @@ def test_with_o2cb_stopped_everywhere_half_on_each_of_two_arrays_names_both(env)
     assert p.ok, p.public()['refusals']
     (it,) = [i for i in p.items if i['code'] == 'placement_primary_array']
     assert 'either one' in it['message']
+
+
+def test_with_o2cb_stopped_everywhere_an_empty_lun_on_a_third_array_spreads_the_regions(env):
+    FR.seed(env.c, regions=[N.HB[0], N.HB[1], N.DATA], heartbeat=N.HB[:2], stores=(N.DATA,),
+            arrays={N.HB[0]: 'east', N.HB[1]: 'west', N.DATA: 'east'})
+    for node in env.c.nodes.values():
+        stop(node)
+        node.gone = {N.DATA}
+    FR.online_regions(False)
+    # HB[2] is empty and free: the repair formats it, its WWID typed, and no array carries half
+    p = plan(env, 'regions-apply', APPLY)
+    assert p.ok, p.public()['refusals']
+    r = p.facts['regions']
+    assert r['formats'] == [N.HB[2]] and r['remove'] == [N.DATA] and r['verdict_after'] == 'spread'
+    assert p.public()['confirm']['type_text'] == [N.HB[2][-8:]]

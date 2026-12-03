@@ -9,14 +9,14 @@ does not work there.
   * Repair regions is refused with the ways that do work: the LUN back, or the domain down
     for the repair
   * the repair with the domain down leaves out a LUN whose map has no active path: o2cb could
-    not start its region
+    not start its region; the others stay, and a small empty LUN fills up to the target
   * the failed bit a removed region would leave is said as it is: at 2 regions it costs no
     region of tolerance, and the plan does not claim it does
   * Add heartbeat LUN, refused while the region is failed, speaks of no removed region: the bit
     is the failed region's own
   * a release at 3 keeps its own advice
   * a Repair while a heartbeat write hangs, before the region failed, changes nothing and
-    says why
+    says why, and what works once it failed: at 3 regions with a mount not Repair regions
 
 MK Dec 2026
 """
@@ -96,8 +96,9 @@ def test_the_repair_with_the_domain_down_leaves_out_a_lun_without_a_path(env, mo
     pathless(monkeypatch, N.HB[1])
     p = plan(env, 'regions-apply', APPLY)
     assert HB2 in p.ctx['offline']['drop'], p.public()['refusals']
-    # two LUNs left give one region, never two
-    assert [r['wwid'] for r in p.facts['regions']['after']] == [N.HB[0]]
+    # both other regions stay, the empty HB[2] makes the third
+    assert [r['wwid'] for r in p.facts['regions']['after']] == [N.HB[0], N.DATA, N.HB[2]]
+    assert p.facts['regions']['remove'] == [N.HB[1]] and p.facts['regions']['formats'] == [N.HB[2]]
 
 
 def test_a_repair_while_a_write_hangs_says_so_though_nothing_changes(env):
@@ -109,7 +110,17 @@ def test_a_repair_while_a_write_hangs_says_so_though_nothing_changes(env):
     assert it['message'] == (f'Every node runs the regions PegaProx picks; nothing changes on the nodes. A heartbeat '
                              f'write hangs (region {HB2[:8]} (heartbeat LUN {N.HB[1]}) on node1 65 s, node2 66 s; the '
                              f'dead time is 120 s): the region is not failed, so nothing changes now; once it fails, '
-                             f'Repair regions removes it.')
+                             f'bring its LUN back (the region writes again and clears its failed bit by itself), or '
+                             f'run Repair regions with Take the domain down for it: at 3 regions with a mount o2cb '
+                             f'lets none go.')
     env.k.elapsed.clear()
     (it,) = [i for i in plan(env, 'regions-apply', APPLY).items if i['code'] == 'regions_as_planned']
     assert 'hangs' not in it['message']
+
+
+def test_at_four_regions_a_hanging_write_is_left_to_repair_regions(db, monkeypatch):
+    e = FK.env(monkeypatch)
+    FR.seed(e.c, regions=[N.HB[0], N.HB[1], N.HB[2], N.DATA], heartbeat=list(N.HB), stores=(N.DATA,))
+    e.k.elapsed.update({('node1', HB2): 65000})
+    (it,) = [i for i in plan(e, 'regions-apply', APPLY).items if i['code'] == 'regions_as_planned']
+    assert it['message'].endswith('once it fails, Repair regions removes it.')

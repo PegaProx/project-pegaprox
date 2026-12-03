@@ -528,10 +528,17 @@ def _regions():
                 'offline': {'type': 'boolean', 'description': 'take the domain down on every node for the change '
                                                               '(the way out of a dead region at 3 regions) and bring it '
                                                               'back at its end; every guest on its datastores stopped '
-                                                              'first'},
+                                                              'first. A region whose LUN is gone leaves, every other '
+                                                              'one stays, and free LUNs fill up to the region target: '
+                                                              'a former heartbeat LUN of the domain is taken back as it '
+                                                              'is (facts.regions.take_back), an empty one of up to 16 '
+                                                              'GiB is formatted (facts.regions.formats, its WWID typed)'},
+                'typed': dict(_typed(), description=_typed()['description'] + ': the LUNs a repair with the domain '
+                                                                              'down formats (confirm.type_text)'),
                 'digest': _DIGEST, 'password': _PASSWORD,
             }, required=('digest', 'password')),
-            'responses': dict(_PASSWORD_WRITE),
+            'responses': dict(_PASSWORD_WRITE, **{'400': _WRITE_400 + ', or typed is not what the plan asks to type '
+                                                                      '(code typed)'}),
         },
         (f'{BASE}/luns/{{wwid}}', 'put'): {
             'requestBody': _json({'array': {'type': ['string', 'null'],

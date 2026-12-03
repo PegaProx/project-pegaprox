@@ -4,6 +4,8 @@
     task completed the I/O (another region's heartbeat thread, ksoftirqd) and names no device,
     so it names no region; the lines the heartbeat thread logs itself do. With none of those
     the item says the lines do not name the region
+  * a region is named by the start of its UUID and its LUN, as the other items name it, never
+    by its place in the rows, which moves with every region change
   * a region that hung on every node that ran it is one item for the LUN, also when a node
     started it only afterwards (it rebooted, or was down): its watch saw nothing of the stall
     either way
@@ -24,10 +26,10 @@ LAB = ['(o2hb-77ABD1927D,1915190,2):o2hb_bio_end_io:281 ERROR: IO Error 10',
 
 
 def test_an_io_error_names_only_the_region_whose_thread_logged_it():
-    assert W.hb_thread_regions(LAB, NAMES) == ['region 6 (hb2)']
+    assert W.hb_thread_regions(LAB, NAMES) == ['region 3B7FD9AD (hb2)']
     assert W.hb_thread_regions(LAB[:3], NAMES) == []
     assert W.hb_thread_regions(['(o2hb-3B7FD9AD8E,1,0):o2hb_do_disk_heartbeat:1188 ERROR: Write error -5 on device '
-                                '"dm-28"'], NAMES) == ['region 6 (hb2)']
+                                '"dm-28"'], NAMES) == ['region 3B7FD9AD (hb2)']
 
 
 def _io(lines):
@@ -41,9 +43,16 @@ def test_lines_that_name_no_region_say_so():
     other = '(o2hb-A000000000,2213,0):o2hb_bio_end_io:276 ERROR: IO Error 10'
     (it,) = _io([other, '(ksoftirqd/0,15,0):o2hb_bio_end_io:276 ERROR: IO Error 10'])
     assert 'heartbeat I/O error(s) (of a heartbeat region the lines do not name)' in it['message']
-    assert 'region 1' not in it['message'] and it['count'] == 2
+    assert 'region A0000000' not in it['message'] and it['count'] == 2
     (it,) = _io([other, '(o2hb-A000000000,2213,0):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'])
-    assert f'region 1 ({N.HB[0]})' in it['message']
+    assert f'region A0000000 (heartbeat LUN {N.HB[0]})' in it['message']
+    # the same region under the same words whatever place the rows give it now
+    moved = dict(MANAGED, regions=[dict(r, position=r['position'] + 10) for r in MANAGED['regions']])
+    probes = {2: {'kmsg_extra': [f'{iso(NOW - 20)} (o2hb-A000000000,2213,0):o2hb_do_disk_heartbeat:1172 ERROR: '
+                                 f'status = -5']}}
+    its, _u, _v, _c = watch(look(domain=moved, per_node=probes))
+    (again,) = of(its, 'kmsg_hb_io_error')
+    assert f'region A0000000 (heartbeat LUN {N.HB[0]})' in again['message'] and 'region 11' not in again['message']
 
 
 def test_a_node_that_started_the_region_after_the_stall_does_not_split_it():

@@ -86,13 +86,29 @@ def test_the_lab_maps_name_a_node_held_by_the_failed_region_not_a_split(env):
     assert [(i['node'], i['severity'], i['numbers'], i['regions']) for i in held] == \
         [('node1', 'critical', [3], [HB2]), ('node2', 'critical', [3], [HB2])]
     text = held[0]['message']
-    assert text.startswith(f'node1 counts node 3 (node3) as heartbeating only through the failed region(s) '
-                           f'region {HB2[:8]} (heartbeat LUN {N.HB[1]})')
+    assert text.startswith(f'node1 counts node 3 (node3) as heartbeating only through the failed '
+                           f'region {HB2[:8]} (heartbeat LUN {N.HB[1]}): o2net')
     for said in ('it is down', 'the DLM does not evict it', 'Repair regions removes the failed region',
                  'OCFS2 recovers its journal', 'Add heartbeat LUN does not help'):
         assert said in text, said
     assert 'heartbeat_node_held' in FL.domain_blockers()
     assert H.titles()['heartbeat_node_held'] and 'heartbeat_node_held' in H.ALERT_CODES
+
+
+def test_at_three_regions_with_a_mount_it_names_the_ways_that_work(db, monkeypatch):
+    # o2cb lets no region go there, so Repair regions refuses: the text must not send the admin to it
+    e = FK.env(monkeypatch)
+    FR.seed(e.c, regions=[N.HB[0], N.DATA, N.HB[1]], heartbeat=[N.HB[0], N.HB[1]], stores=(N.DATA,))
+    for n in ('node1', 'node2', 'node3'):
+        e.k.nums[n] = {HB1: 0, DATA1: 1, HB2: 2}
+    lab(e)
+    pr = probes(e)
+    assert any(pr[n]['mounts']['mounts'] for n in ('node1', 'node2'))
+    held = of(look(e), 'heartbeat_node_held')
+    assert held, 'the node is held at three regions as well'
+    text = held[0]['message']
+    assert 'Repair regions removes the failed region' not in text
+    assert 'Bring the LUN of the failed region back, or run Repair regions with Take the domain down for it' in text
 
 
 def test_a_node_a_writing_region_still_sees_or_a_list_not_read_is_a_split():

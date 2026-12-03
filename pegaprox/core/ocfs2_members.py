@@ -1900,12 +1900,15 @@ def held_by_failed(hb, lacking):
     return out
 
 
-def _held_text(n, who, words):
-    return (f"{n} counts {who} as heartbeating only through the failed region(s) {', '.join(words)}: o2net has no "
+def _held_text(n, who, words, pinned=False):
+    # with a mount and 3 regions or fewer o2cb lets no region go, so Repair refuses there
+    way = ('Bring the LUN of the failed region back, or run Repair regions with Take the domain down for it, which '
+           'leaves the failed region out' if pinned else 'Repair regions removes the failed region')
+    return (f"{n} counts {who} as heartbeating only through the failed {', '.join(words)}: o2net has no "
             f"connection to it and the regions that write saw its heartbeat stop, so it is down, but a failed region "
             f"reads no heartbeat any more and o2hb never reports it gone. Until then the DLM does not evict it (locks "
             f"it held stay held, its journal is not recovered), and a datastore not mounted on {n} does not mount "
-            f"there. Repair regions removes the failed region: o2hb then reports it down, the DLM evicts it and OCFS2 "
+            f"there. {way}: o2hb then reports it down, the DLM evicts it and OCFS2 "
             f"recovers its journal (nothing to recover after a clean unmount). Add heartbeat LUN does not help: a new "
             f"region becomes a quorum region only once it sees every node o2hb counts live, and {who} never writes "
             f"to it.")
@@ -1934,6 +1937,9 @@ def items(look):
             out.append(E.item('domain_below_three', 'critical',
                               f'The domain runs with {len(numbers)} node(s): a split or one more failure stops it. '
                               f'Add a node.'))
+    # o2cb keeps every region while a node has a mount and the domain runs 3 or fewer
+    pinned = len(d.get('regions') or ()) <= 3 and any(
+        ((pr.get('mounts') or {}).get('mounts') or ()) for pr in look.readable.values() if isinstance(pr, dict))
     for n, p in sorted(look.readable.items()):
         hb = p.get('o2hb') or {}
         if hb.get('state') == 'ok' and hb.get('available') and hb.get('connected') is not None \
@@ -1950,7 +1956,7 @@ def items(look):
                 who = ', '.join(f'node {k} ({names_of[k]})' if k in names_of else f'node {k}' for k in gone)
                 uuids = sorted({u for k in gone for u in held[k]})
                 out.append(E.item('heartbeat_node_held', 'critical', _held_text(n, who, [E.region_words(d, u)
-                                                                                          for u in uuids]),
+                                                                                          for u in uuids], pinned),
                                   node=n, numbers=gone, regions=uuids))
         c = ((p.get('configfs') or {}).get('clusters') or {}).get(name) \
             if (p.get('configfs') or {}).get('state') == 'ok' else None
