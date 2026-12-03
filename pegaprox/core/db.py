@@ -2985,6 +2985,8 @@ class PegaProxDB:
                     kernel_check_node TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63),
                     kernel_check_kernel TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_kernel) <= 64),
                     kernel_check_why TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300),
+                    known_regions TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(known_regions) AND json_type(known_regions) = 'array'),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -3000,8 +3002,10 @@ class PegaProxDB:
             # planned for (0: never said, older rows), whether PegaProx pins a tested kernel on
             # a member whose next boot is not (off for a domain made before: it changes the boot
             # configuration, so an administrator turns it on), and the kernel check chosen at the
-            # creation, the node and kernel it named and why it did not start. Tables made
-            # before these columns get them here
+            # creation, the node and kernel it named and why it did not start, and the heartbeat
+            # regions it has and had, each with its LUN and the N of its <name>-hbN label where
+            # known (the LUN of a removed one may come back with that label). Tables made before
+            # these columns get them here
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
             for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
                               ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
@@ -3029,7 +3033,9 @@ class PegaProxDB:
                               ('kernel_check_node', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63)"),
                               ('kernel_check_kernel', "TEXT NOT NULL DEFAULT '' CHECK "
                                                       "(length(kernel_check_kernel) <= 64)"),
-                              ('kernel_check_why', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300)")):
+                              ('kernel_check_why', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300)"),
+                              ('known_regions', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(known_regions) AND "
+                                                "json_type(known_regions) = 'array')")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
             cursor.execute('''

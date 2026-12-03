@@ -9,10 +9,13 @@ acknowledgement the plan may ask; the job compares the whole list with the plan.
 
 MK Dec 2026
 """
+import time
+
 import pytest
 
 import _ocfs2_node as N
 from pegaprox.api import ocfs2 as R
+from pegaprox.core import ocfs2_state
 from test_ocfs2_dead_time_changes_only_while_the_domain_runs_on_no_node import BASE, PASSWORD, world  # noqa: F401
 
 NODES = ['node1', 'node2', 'node3']
@@ -67,7 +70,12 @@ def test_the_plan_query_and_the_body_give_the_same_plan(world, monkeypatch):
     query_params = seen[-1]
     r = admin.post(f'{BASE}/domain', json=dict(DOMAIN, plan_nodes=12, dead_time='fast',
                                                typed=TYPED + ['dead time 40 s']))
-    assert r.status_code == 409, r.get_json()
+    # the job reads the plan under the claim and ends with what stopped it
+    assert r.status_code == 202, r.get_json()
+    end = time.time() + 30
+    while ocfs2_state.get_job(r.get_json()['job_id'])['state'] == 'running' and time.time() < end:
+        time.sleep(0.05)
+    assert ocfs2_state.get_job(r.get_json()['job_id'])['error'] == 'stop here'
     assert seen[-1] == query_params
     q = f'{BASE}/plan?op=datastore-create&wwid={N.FREE}&storeid=ocfsnew&plan_nodes=20'
     admin.get(q)

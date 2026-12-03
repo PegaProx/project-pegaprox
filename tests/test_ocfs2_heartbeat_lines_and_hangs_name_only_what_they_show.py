@@ -5,15 +5,21 @@
     so it names no region; the lines the heartbeat thread logs itself do. With none of those
     the item says the lines do not name the region
   * a region is named by the start of its UUID and its LUN, as the other items name it, never
-    by its place in the rows, which moves with every region change
+    by its place in the rows, which moves with every region change; one the domain no longer
+    runs the same way where the rows still know its LUN, else as such, never by the ten
+    characters of its thread name
   * a region that hung on every node that ran it is one item for the LUN, also when a node
     started it only afterwards (it rebooted, or was down): its watch saw nothing of the stall
     either way
 
 MK Dec 2026
 """
+import _ocfs2_fake_regions as FR
 import _ocfs2_node as N
 from _ocfs2_fake_watch import MANAGED, NOW, REGIONS, iso, look, of, watch
+from _ocfs2_flows import CID, Cluster
+from pegaprox.background import ocfs2_health as H
+from pegaprox.core import ocfs2_state
 from pegaprox.core import ocfs2_watch as W
 
 # the lab's regions: hb2 failed, data1 and data2 wrote in time throughout
@@ -30,6 +36,39 @@ def test_an_io_error_names_only_the_region_whose_thread_logged_it():
     assert W.hb_thread_regions(LAB[:3], NAMES) == []
     assert W.hb_thread_regions(['(o2hb-3B7FD9AD8E,1,0):o2hb_do_disk_heartbeat:1188 ERROR: Write error -5 on device '
                                 '"dm-28"'], NAMES) == ['region 3B7FD9AD (hb2)']
+
+
+def test_a_region_the_domain_removed_is_named_by_its_uuid_and_its_lun_where_the_rows_know_it():
+    # the lab once the offline repair removed hb2: its thread had logged on
+    now = {u: v for u, v in NAMES.items() if not u.startswith('3B7F')}
+    said = W.hb_thread_regions(LAB, now, {'3B7FD9AD8E8A416EA888B2F6D230811C': 'hb2'})
+    assert said == ['region 3B7FD9AD (hb2), which the domain no longer runs']
+    # the first 8 characters, as every other item, never the 10 of the thread name
+    assert all('3B7FD9AD8E' not in x for x in said)
+    assert W.hb_thread_regions(LAB, now) == ['a region the domain no longer runs']
+    two = LAB + ['(o2hb-C0FFEE0000,1,0):o2hb_do_disk_heartbeat:1119 ERROR: status = -5']
+    assert W.hb_thread_regions(two, now) == ['2 regions the domain no longer runs']
+
+
+def test_the_item_takes_what_the_rows_know_of_a_removed_region(db):
+    # a heartbeat region a repair dropped leaves its row; the rows keep its LUN for the look
+    FR.seed(Cluster(), regions=[N.HB[0], N.HB[1], N.HB[2]], heartbeat=list(N.HB), stores=(N.DATA,))
+    gone = N.REGIONS[1]
+    ocfs2_state.drop_regions(N.CLUSTER, CID, [gone])
+    d = ocfs2_state.list_domains(CID)[0]
+    target = H._managed_target(d)['domain']
+    # and a datastore LUN without a place, which may have carried a region before
+    assert target['former_regions'] == {gone: N.HB[1], N.DATA_UUID: N.DATA}
+    # the lab's hb2 once the repair removed it, on its LUN as the rows keep it
+    hb2 = '3B7FD9AD8E8A416EA888B2F6D230811C'
+    line = f'(o2hb-{hb2[:10]},2213,0):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
+    its, _u, _v, _c = watch(look(domain=dict(MANAGED, former_regions={hb2: N.HB[1]}),
+                                 per_node={2: {'kmsg_extra': [f'{iso(NOW - 20)} {line}']}}))
+    (it,) = of(its, 'kmsg_hb_io_error')
+    assert f'heartbeat I/O error(s) (region 3B7FD9AD ({N.HB[1]}), which the domain no longer runs)' in it['message']
+    its, _u, _v, _c = watch(look(domain=MANAGED, per_node={2: {'kmsg_extra': [f'{iso(NOW - 20)} {line}']}}))
+    (it,) = of(its, 'kmsg_hb_io_error')
+    assert 'heartbeat I/O error(s) (a region the domain no longer runs)' in it['message']
 
 
 def _io(lines):

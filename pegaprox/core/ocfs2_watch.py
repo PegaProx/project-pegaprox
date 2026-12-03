@@ -136,15 +136,23 @@ _HB_START = re.compile(r'o2hb: Heartbeat started on region ([0-9A-Fa-f]{32})\b')
 _IMAGE = re.compile(r'^/?images/([0-9]{1,9})/')
 
 
-def hb_thread_regions(lines, names):
+def hb_thread_regions(lines, names, former=None):
     """The regions the o2hb threads of `lines` belong to: the label of each region of `names`
-    (UUID -> name) whose UUID starts as a thread name does, then `region <start>` for a
-    thread no region of `names` matches. A line of o2hb_bio_end_io names no region: the task
-    in it is the one that completed the I/O."""
+    (UUID -> name) whose UUID starts as a thread name does. A thread no region of `names`
+    matches ran a region the domain no longer has: named as the others are, by the start of
+    its UUID and its LUN, where `former` (UUID -> LUN, what the database still knows of the
+    regions it removed) has it, else as such. A line of o2hb_bio_end_io names no region: the
+    task in it is the one that completed the I/O."""
     short = sorted({m.group(1).upper() for ln in lines if not _BIO_END.search(ln)
                     for m in [_HB_THREAD.search(ln)] if m})
-    return [_label(u, names) for u in sorted(names) if any(u.startswith(s) for s in short)] + \
-        [f'region {s}' for s in short if not any(u.startswith(s) for u in names)]
+    rest = [s for s in short if not any(u.startswith(s) for u in names)]
+    former = {_uuid(u): w for u, w in (former or {}).items() if _uuid(u) not in names}
+    gone = [f'region {u[:8]} ({w}), which the domain no longer runs' for u, w in sorted(former.items())
+            if any(u.startswith(s) for s in rest)]
+    rest = [s for s in rest if not any(u.startswith(s) for u in former)]
+    return [_label(u, names) for u in sorted(names) if any(u.startswith(s) for s in short)] + gone + \
+        (['a region the domain no longer runs' if len(rest) == 1 else f'{len(rest)} regions the domain no longer '
+                                                                      f'runs'] if rest else [])
 
 _RANK = {'info': 0, 'warning': 1, 'critical': 2}
 
@@ -521,7 +529,7 @@ def _kmsg(look, names, since):
             sev = aged(gravity, at, look.now, since)
             extra = ''
             if kind == 'hb_io_error':
-                regs = hb_thread_regions(got, names)
+                regs = hb_thread_regions(got, names, look.domain.get('former_regions'))
                 extra = f" ({', '.join(regs)})" if regs else ' (of a heartbeat region the lines do not name)'
             elif kind in DEVICE_KINDS and P.kmsg_device(last) is None:
                 extra = ' (the line names no device, so it may be about another LUN of the node)'

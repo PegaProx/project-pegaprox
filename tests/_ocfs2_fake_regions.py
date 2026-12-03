@@ -9,7 +9,7 @@ node with a mount and 3 or fewer regions answers 'pinned' and refuses before it 
 anything, as o2cb does. Cluster.region_kept {(node, uuid)} has the kernel keep a region the
 removal dropped (the step puts it back last and fails), Cluster.region_lost {(node, uuid)}
 has an online lose a region it should keep. Node.gone holds the LUNs whose map the node lost:
-the probe leaves them out of multipath and blockdev.
+the probe leaves them out of multipath and blockdev, and mounted.ocfs2 finds no device of them.
 
 Importing this module swaps the fake's region answer and SAN check for these.
 
@@ -138,6 +138,7 @@ def _probe_run(self, script, data=None, timeout=None, limit=None):
     gone = getattr(self.n, 'gone', set())
     if gone and script in (ocfs2_probe.HEALTH_SCRIPT, ocfs2_probe.FULL_SCRIPT):
         dms = {N.dm_of(self.n.i, w) for w in gone}
+        devs = {f'/dev/mapper/{w}' for w in gone} | {f'/dev/{p}' for w in gone for p in N.PATHS.get(w, ())}
         keep, sec = [], None
         for ln in out.split('\n'):
             if ln.startswith('~~s '):
@@ -147,6 +148,8 @@ def _probe_run(self, script, data=None, timeout=None, limit=None):
                 toks = body.split(' ')
                 if any(t in gone or t in dms for t in toks[:3]):
                     continue
+            if body is not None and sec == 'ocfs2_devs' and set(body.split()) & devs:
+                continue
             keep.append(ln)
         out = '\n'.join(keep)
     return rc, out, err

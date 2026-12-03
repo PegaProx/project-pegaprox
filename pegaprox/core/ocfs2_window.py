@@ -195,7 +195,8 @@ def steps_up(p, w):
                              f"the domain's files")
     p.step('release', 'Remove the maintenance marker on every node')
     if sids:
-        p.step('mount', f"Mount {', '.join(sids)} where it was mounted, each with an O_DIRECT probe")
+        p.step('mount', f"Mount {', '.join(sids)} where {'it was' if len(sids) == 1 else 'they were'} mounted, each "
+                        f"with an O_DIRECT probe")
 
 
 # ---------------------------------------------------------------------------

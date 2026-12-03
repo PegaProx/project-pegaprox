@@ -15,8 +15,9 @@
   GET .../ocfs2/plan?op=...         what a change would do, with the digest to agree to
   GET .../ocfs2/jobs[/<job>]        the jobs of the cluster and their step logs
 
-and the changes, each a job (core/ocfs2_flows.py) that starts only when the plan read again
-under its claim has the digest the admin agreed to:
+and the changes, each a job (core/ocfs2_flows.py) that runs only when the plan read again
+under its claim has the digest the admin agreed to; the route answers 202 once the job holds
+the claim, and the job reads the plan before its first step:
 
   POST/DELETE .../ocfs2/domain                  prepare or tear down the domain (Admin)
   POST .../ocfs2/datastores, .../import         a datastore from an empty LUN, or one there is
@@ -955,9 +956,11 @@ def _typed(data, hb, ack=False):
 
 
 def _start(cluster_id, mgr, op, params, data, vet=None):
+    # 202 once the job holds the claim: the job reads the plan again before its first step and
+    # ends failed, with the reason, where it no longer is the one agreed to
     try:
         view = ocfs2_flows.start(op, cluster_id, mgr, params, data.get('digest'), _user(), get_client_ip(),
-                                 _reach(_caller()), typed=data.get('typed'), vet=vet)
+                                 _reach(_caller()), typed=data.get('typed'), vet=vet, answer_first=True)
     except ocfs2_jobs.Refused as e:
         return _refused(e)
     except Exception as e:
@@ -979,6 +982,13 @@ def _guests_vet(cluster_id, key, perms):
                     return f'Permission denied: {perm} on guest {vmid}'
         return None
     return vet
+
+
+def _typed_storeid(data, storeid):
+    # what the plan of a repair or a slot change asks to type, known here without the plan
+    if data.get('typed') != [storeid]:
+        return jsonify({'error': ocfs2_flows.TYPED_WRONG, 'code': 'typed'}), 400
+    return None
 
 
 def _digest_given(data):
@@ -1945,7 +1955,8 @@ def ocfs2_datastore_fsck(cluster_id, storeid):
     mgr, err = _writable(cluster_id)
     if err:
         return err
-    bad = _digest_given(data) or _password(data, f"checking the filesystem of {storeid}")
+    typed = _typed_storeid(data, storeid) if params['mode'] == 'repair' else None
+    bad = _digest_given(data) or typed or _password(data, f"checking the filesystem of {storeid}")
     if bad:
         return bad
     return _start(cluster_id, mgr, 'datastore-fsck', params, data)
@@ -1967,7 +1978,8 @@ def ocfs2_datastore_slots(cluster_id, storeid):
     mgr, err = _writable(cluster_id)
     if err:
         return err
-    bad = _digest_given(data) or _password(data, f"raising the node slots of {storeid}")
+    what = f"raising the node slots of {storeid}"
+    bad = _digest_given(data) or _typed_storeid(data, storeid) or _password(data, what)
     if bad:
         return bad
     # the guests it shuts down and starts again: what a shutdown and a start of each ask

@@ -143,12 +143,17 @@ def test_only_a_route_that_asks_for_the_password_says_so(api, paths):
 
 
 def test_only_a_route_with_a_plan_digest_names_a_plan_refusal(api, paths):
+    # such a route answers once the job holds the claim: the job reads the plan again and ends
+    # failed on a changed one or on refusals, so the 202 says it and no 409 names them
     wrong = []
     for (route, method), fn in sorted(_writes(api.app).items()):
-        said = paths[route][method]['responses'].get('409', {}).get('description', '')
+        responses = paths[route][method]['responses']
+        said = responses.get('202', {}).get('description', '')
         takes_plan = '_digest_given(' in _said(fn)
-        if ('plan_changed' in said) != takes_plan or ('plan_refused' in said) != takes_plan:
+        if ('reads the plan again' in said and 'changed' in said and 'refusals' in said) != takes_plan:
             wrong.append(f'{method.upper()} {route}: {said!r}')
+        if {'plan_changed', 'plan_refused'} & set(re.findall(r'\w+', responses.get('409', {}).get('description', ''))):
+            wrong.append(f"{method.upper()} {route} 409: {responses['409']['description']!r}")
     assert not wrong, wrong
 
 

@@ -41,12 +41,16 @@ _PASSWORD_401 = 'Not authenticated, or the password does not confirm it'
 _TOO_MANY_429 = 'Too many password attempts from this account or address; try again in 5 minutes'
 _NOT_FOUND_404 = 'Cluster not found'
 _BUSY_409 = 'Another OCFS2 read of this cluster runs (code OCFS2_READ_BUSY)'
-_PLAN_409 = ('A job holds the claim (claim_held), the plan changed (plan_changed) or has '
-             'refusals (plan_refused)')
+_PLAN_409 = 'A job holds the claim (claim_held)'
 _STANDBY_503 = 'This is a standby instance, or the cluster is not connected'
 _WRITE_503 = 'This is a standby instance, the cluster is not connected, or the job could not be started'
 _START_500 = 'The job could not be started, or the OCFS2 domains could not be read'
 _STARTED_202 = 'The job started: {success, job_id, job}'
+# a change with a plan digest answers once its job holds the claim; the job checks the rest
+_PLANNED_202 = ('The job holds the claim and started: {success, job_id, job}. Before its first step it reads the '
+                'plan again under the claim; where that plan changed since the digest, has refusals, asks for '
+                'another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with '
+                'that reason (its plan step) and runs nothing')
 _WRITE_400 = ('Bad request: a value the route does not take, or no digest of a plan '
               '(code consent_required)')
 _NODES_400 = 'Bad request: a node in nodes= the cluster does not list, or not a Proxmox VE cluster'
@@ -63,7 +67,7 @@ _LIVE_READ = {
 
 # a change with a plan digest; the password routes add 401 and 429
 _PLANNED_WRITE = {
-    '202': _STARTED_202,
+    '202': _PLANNED_202,
     '400': _WRITE_400,
     '403': _SWITCH_403,
     '404': _NOT_FOUND_404,
@@ -537,8 +541,7 @@ def _regions():
                                                                               'down formats (confirm.type_text)'),
                 'digest': _DIGEST, 'password': _PASSWORD,
             }, required=('digest', 'password')),
-            'responses': dict(_PASSWORD_WRITE, **{'400': _WRITE_400 + ', or typed is not what the plan asks to type '
-                                                                      '(code typed)'}),
+            'responses': dict(_PASSWORD_WRITE),
         },
         (f'{BASE}/luns/{{wwid}}', 'put'): {
             'requestBody': _json({'array': {'type': ['string', 'null'],
@@ -619,8 +622,7 @@ def _operations():
             'requestBody': with_password, 'responses': dict(_PASSWORD_WRITE, **{'403': grow_403})},
         (f'{BASE}/datastores/{{storeid}}/evacuate', 'post'): {
             'requestBody': agreed, 'responses': dict(_PLANNED_WRITE, **{
-                '403': _SWITCH_403 + ', or vm.config is missing on a guest with a disk to move (code '
-                                     'guest_permission)'})},
+                '202': _PLANNED_202 + '; vm.config on every guest with a disk to move'})},
         (f'{BASE}/domain/nodes/{{node}}/rejoin', 'post'): {
             'requestBody': agreed, 'responses': dict(_PLANNED_WRITE)},
         ('/api/ocfs2/kernels', 'get'): {'responses': {
@@ -867,7 +869,7 @@ def _offline_work():
                                 'of the plan)'}
     offline = {
         **_PASSWORD_WRITE,
-        '400': _WRITE_400 + ', or typed is not what the plan asks to type (code typed)',
+        '400': _WRITE_400 + ', or typed is not the storeid where the plan asks it (code typed)',
         '403': _SWITCH_403 + '; it needs cluster.admin and storage.config',
     }
     gone = 'Cluster not found, or the bundle is gone (code bundle_gone): it expired, or PegaProx restarted or failed over'
@@ -902,8 +904,8 @@ def _offline_work():
                 'password': _PASSWORD,
                 'typed': typed_sid,
             }, required=('slots', 'digest', 'password', 'typed')),
-            'responses': dict(offline, **{'403': offline['403'] + ', and with stop_guests vm.stop and vm.start on '
-                                                                  'every guest it shuts down (code guest_permission)'}),
+            'responses': dict(offline, **{'202': _PLANNED_202 + '; with stop_guests vm.stop and vm.start on every '
+                                                                'guest it shuts down'}),
         },
         (f'{BASE}/support-bundles', 'post'): {
             'requestBody': _json({'domain': {'type': 'string', 'pattern': f'^{ocfs2_bundle.NAME_RE.pattern}$',
@@ -951,13 +953,13 @@ def _dead_time():
             }, required=('dead_time', 'digest', 'password')),
             'responses': {
                 **_PASSWORD_WRITE,
-                '400': 'Bad request: dead_time is neither standard nor fast, no digest of a plan (code '
-                       'consent_required), or typed is not what the plan asks (code typed)',
+                '400': 'Bad request: dead_time is neither standard nor fast, or no digest of a plan (code '
+                       'consent_required)',
                 '403': 'The caller has not the Admin role or does not reach the whole cluster, or code '
                        'switched_off while OCFS2 changes are off',
-                '409': _PLAN_409 + '; the job takes the domain down on every node and back up, so the plan refuses '
-                                   'while a guest on its datastores runs or HA wants one started '
-                                   '(window_guests_running, window_ha_started) or a node is out for maintenance',
+                '202': _PLANNED_202 + '. The job takes the domain down on every node and back up, so the plan '
+                                      'refuses while a guest on its datastores runs or HA wants one started '
+                                      '(window_guests_running, window_ha_started) or a node is out for maintenance',
             },
         },
     }
@@ -980,7 +982,7 @@ def _kernel_checks():
             }, required=('node', 'digest', 'password')),
             'responses': {
                 **_PASSWORD_WRITE,
-                '202': _STARTED_202 + '; the job view (jobs routes) carries kq {node, kernel, variant, step, '
+                '202': _PLANNED_202 + '; the job view (jobs routes) carries kq {node, kernel, variant, step, '
                                       'soak_until, checks [{name, ok, detail}], result, pinned}',
                 '400': 'Bad request: no node name, a kernel that is no release, soak_minutes out of range, or no '
                        'digest of a plan (code consent_required)',

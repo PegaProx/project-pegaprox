@@ -2285,6 +2285,7 @@ def run_domain_create(run, plan):
                                   dead_time=f['dead_time']['mode'],
                                   dead_time_basis=ocfs2_eval.dead_time_basis(f['dead_time']),
                                   plan_nodes=f['plan_nodes'], kernel_pin_guard=f.get('kernel_pin_guard', True),
+                                  labels={w: f'{name}-hb{i}' for i, w in enumerate(p['hb'], 1)},
                                   **ocfs2_kq.create_choice(f))
         run.log(step, 'ok', f'Domain {name} kept with the datastore {sid}')
         _audit(run, 'ocfs2.domain.create', f"{what} created: threshold {threshold} ({f['dead_time']['mode']} dead "
@@ -3326,12 +3327,18 @@ RUNNERS = {'domain-create': run_domain_create, 'domain-delete': run_domain_delet
            'scripts-update': run_scripts_update}
 
 
-def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named, typed=None, vet=None):
+def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named, typed=None, vet=None,
+          answer_first=False):
     """Take the claim, read the plan again under it and launch the job when its digest is
     `agreed` and `typed` is what the plan asks to type (confirm.type_text). vet(plan), the
     route's, says why the caller may not do what this plan does to its guests (None when it
     may). Returns the job view; raises ocfs2_jobs.Refused (400 typed, 403 switched off or
-    vetoed, 409 claim held, plan changed or refused, 503 standby)."""
+    vetoed, 409 claim held, plan changed or refused, 503 standby).
+
+    answer_first (the routes): only the claim is taken here, and the job reads the plan
+    again on its own thread before its first step, so the caller answers before any node is
+    read. The checks are the same and come before anything runs: a plan that changed, has
+    refusals, asks other typed text or is vetoed ends the job failed with that reason."""
     refused = ocfs2_jobs.write_refusal()
     if refused:
         raise refused
@@ -3341,28 +3348,11 @@ def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named, t
         domain = d['name'] if d else None
     run = ocfs2_jobs.Run(cid, op, domain=domain or '', digest=agreed, user=user, ip=ip)
     run.start()
+    if answer_first:
+        ocfs2_jobs.launch(run, _planned, op, mgr, params, agreed, reaches, typed, vet)
+        return ocfs2_jobs.view(run.row())
     try:
-        run.log('plan', 'running', 'Reading the plan again under the claim')
-        plan = make_plan(op, cid, mgr, params, reaches, job_id=run.id)
-        if not nodejobs.same_digest(plan.digest(), agreed):
-            run.log('plan', 'failed', PLAN_CHANGED)
-            run.finish('failed', PLAN_CHANGED)
-            raise ocfs2_jobs.Refused(PLAN_CHANGED, 409, 'plan_changed')
-        if not plan.ok:
-            why = '; '.join(i['message'] for i in plan.refusals[:3])
-            run.log('plan', 'failed', why)
-            run.finish('failed', why)
-            raise ocfs2_jobs.Refused(f'The plan has refusals: {why}', 409, 'plan_refused')
-        if plan.type_text and typed != list(plan.type_text):
-            run.log('plan', 'failed', TYPED_WRONG)
-            run.finish('failed', TYPED_WRONG)
-            raise ocfs2_jobs.Refused(TYPED_WRONG, 400, 'typed')
-        why = vet(plan) if vet else None
-        if why:
-            run.log('plan', 'failed', why)
-            run.finish('failed', why)
-            raise ocfs2_jobs.Refused(why, 403, 'guest_permission')
-        run.log('plan', 'ok', f'The plan you agreed to holds ({len(plan.steps)} steps)')
+        plan = _held(run, op, mgr, params, agreed, reaches, typed, vet)
     except ocfs2_jobs.Refused:
         raise
     except PlanError as e:
@@ -3374,6 +3364,53 @@ def start(op, cid, mgr, params, agreed, user='', ip=None, reaches=never_named, t
         raise
     ocfs2_jobs.launch(run, runners()[op], plan)
     return ocfs2_jobs.view(run.row())
+
+
+def _held(run, op, mgr, params, agreed, reaches, typed, vet):
+    """The plan of `op` read again under the job's claim, or the job ended failed with why
+    and Refused raised: it is no longer the plan the caller agreed to, it has refusals, the
+    typed text is not what it asks, or vet() refuses it."""
+    run.log('plan', 'running', 'Reading the plan again under the claim')
+    plan = make_plan(op, run.cluster_id, mgr, params, reaches, job_id=run.id)
+    if not nodejobs.same_digest(plan.digest(), agreed):
+        run.log('plan', 'failed', PLAN_CHANGED)
+        run.finish('failed', PLAN_CHANGED)
+        raise ocfs2_jobs.Refused(PLAN_CHANGED, 409, 'plan_changed')
+    if not plan.ok:
+        why = '; '.join(i['message'] for i in plan.refusals[:3])
+        run.log('plan', 'failed', why)
+        run.finish('failed', why)
+        raise ocfs2_jobs.Refused(f'The plan has refusals: {why}', 409, 'plan_refused')
+    if plan.type_text and typed != list(plan.type_text):
+        run.log('plan', 'failed', TYPED_WRONG)
+        run.finish('failed', TYPED_WRONG)
+        raise ocfs2_jobs.Refused(TYPED_WRONG, 400, 'typed')
+    why = vet(plan) if vet else None
+    if why:
+        run.log('plan', 'failed', why)
+        run.finish('failed', why)
+        raise ocfs2_jobs.Refused(why, 403, 'guest_permission')
+    run.log('plan', 'ok', f'The plan you agreed to holds ({len(plan.steps)} steps)')
+    return plan
+
+
+def _planned(run, op, mgr, params, agreed, reaches, typed, vet):
+    """The job of a start that answered first: its plan held against what the caller agreed
+    to (_held), then the job itself. Nothing of a plan that does not hold runs."""
+    try:
+        plan = _held(run, op, mgr, params, agreed, reaches, typed, vet)
+    except ocfs2_jobs.Refused:
+        return
+    except PlanError as e:
+        run.log('plan', 'failed', e.message)
+        run.finish('failed', e.message)
+        return
+    except Exception as e:
+        log.error(f"[OCFS2] plan of {op} on {run.cluster_id} broke off: {type(e).__name__}: {e}", exc_info=True)
+        run.log('plan', 'failed', 'The plan could not be read again - see the PegaProx log')
+        run.finish('failed', 'The plan could not be read again - see the PegaProx log')
+        return
+    runners()[op](run, plan)
 
 
 def start_unattended(op, cid, params, user='system'):

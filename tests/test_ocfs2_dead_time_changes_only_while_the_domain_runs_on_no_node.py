@@ -473,14 +473,20 @@ def test_the_route_refuses_while_a_guest_runs_and_without_the_acknowledgement(wo
     assert not p['ok'] and 'window_guests_running' in {x['code'] for x in p['refusals']}
     r = admin.post(f'{BASE}/domain/dead-time', json={'dead_time': 'fast', 'digest': p['digest'],
                                                      'password': PASSWORD})
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_refused'
+    # the job reads the plan again under the claim and ends on its refusals
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == '; '.join(x['message'] for x in p['refusals'][:3])
     O.guests(world.env, {101: {'status': 'stopped'}})
     down(world.c)
     p = admin.get(f'{BASE}/plan?op=dead-time&dead_time=fast').get_json()
     assert p['ok'] and p['confirm']['type_text'] == ['dead time 40 s']
     r = admin.post(f'{BASE}/domain/dead-time', json={'dead_time': 'fast', 'digest': p['digest'],
                                                      'password': PASSWORD})
-    assert r.status_code == 400 and r.get_json()['code'] == 'typed'
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == FL.TYPED_WRONG
+    assert ocfs2_state.list_domains(CID)[0]['dead_time'] == 'standard'
     r = admin.post(f'{BASE}/domain/dead-time', json={'dead_time': 'fast', 'digest': p['digest'],
                                                      'password': PASSWORD, 'typed': ['dead time 40 s']})
     assert r.status_code == 202, r.get_json()

@@ -113,8 +113,9 @@ def test_a_heartbeat_thread_of_ten_digits_names_its_own_region_only():
     # 8 digits, as older kernels write them, still find the region; here both start that way
     older = '(o2hb-1C14CAC7,87629,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'
     assert W.hb_thread_regions([older], names) == ['region 1C14CAC7 (wwid-a)', 'region 1C14CAC7 (wwid-b)']
+    # a thread of no region the domain has: one it no longer runs, never its thread name
     assert W.hb_thread_regions(['(o2hb-FFFFFFFFFF,1,1):o2hb_do_disk_heartbeat:1172 ERROR: status = -5'], names) == \
-        ['region FFFFFFFFFF']
+        ['a region the domain no longer runs']
 
 
 def test_a_thin_array_counts_only_on_the_paths_of_the_domain():

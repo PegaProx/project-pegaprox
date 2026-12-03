@@ -11,6 +11,8 @@ cluster.admin and vm.migrate, the plan's digest and the caller's password.
 
 MK Dec 2026
 """
+import time
+
 import pytest
 
 import _ocfs2_node as N
@@ -180,9 +182,15 @@ def test_the_route_wants_vm_migrate_a_digest_and_the_password(routes):
     r = routes['admin'].post(URL, json={k: v for k, v in body.items() if k != 'digest'})
     assert r.status_code == 400 and r.get_json()['code'] == 'consent_required'
     assert routes['admin'].post(URL, json=dict(body, password='wrong')).status_code == 401
-    # the right password reaches the plan, whose digest is not this one
+    # the right password reaches the job, whose plan read again has another digest: it ends
+    # before its first step
     r = routes['admin'].post(URL, json=body)
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_changed'
+    assert r.status_code == 202, r.get_json()
+    end = time.time() + 30
+    while ocfs2_state.get_job(r.get_json()['job_id'])['state'] == 'running' and time.time() < end:
+        time.sleep(0.05)
+    row = ocfs2_state.get_job(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == FL.PLAN_CHANGED
 
 
 def test_the_route_refuses_while_ocfs2_changes_are_off(routes):

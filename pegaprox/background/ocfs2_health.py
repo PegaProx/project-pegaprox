@@ -451,6 +451,16 @@ def pending_of(d, running=None):
                 old_set=tuple(sorted(old)), new_set=tuple(sorted(set(new))))
 
 
+def _former_regions(d):
+    """{UUID: LUN} of the regions the domain had and has no more: the heartbeat regions it
+    removed (known_regions) and the datastore LUNs without a place."""
+    live = {r['uuid'] for r in d.get('regions') or ()}
+    out = {k['uuid']: k['wwid'] for k in d.get('known_regions') or () if k['uuid'] not in live}
+    out.update((lun['uuid'], lun['wwid']) for lun in d.get('luns') or ()
+               if lun.get('position') is None and lun['uuid'] not in live)
+    return out
+
+
 def _managed_target(d, running=None):
     nodes = sorted(n['node'] for n in d['nodes'])
     return {
@@ -464,6 +474,8 @@ def _managed_target(d, running=None):
             'hb_wwids': [r['wwid'] for r in d.get('regions') or []],
             'regions': [dict(r) for r in d.get('regions') or []],
             'luns': [dict(lun) for lun in d.get('luns') or []],
+            # what the rows still know of a region the domain no longer runs: its LUN
+            'former_regions': _former_regions(d),
             'region_target': d.get('region_target'), 'primary_array': d.get('primary_array') or '',
             'placement_ack': d.get('placement_ack') or '',
             'pending': pending_of(d, running),

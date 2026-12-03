@@ -5,9 +5,11 @@ Rescan, grow and evacuate want cluster.admin and storage.config on the whole clu
 rejoin cluster.admin; grow wants the password, and rescan and grow 403 grow_switched_off while
 online grow is off (403 switched_off while OCFS2 changes are off). A caller confined to a pool
 and one without the permission get nowhere; nothing reaches a node. Without the digest of a
-plan nothing starts; with a stale one 409. Evacuate moves the disks of guests and a slot
-change with stop_guests shuts guests down: the caller needs on each guest the plan names
-what the guest's own route asks (vm.config; vm.stop and vm.start), else 403 guest_permission.
+plan nothing starts; with a stale one the job ends failed before its first step (the route
+answers 202 once the job holds the claim, and the job reads the plan again). Evacuate moves
+the disks of guests and a slot change with stop_guests shuts guests down: the caller needs on
+each guest the plan names what the guest's own route asks (vm.config; vm.stop and vm.start),
+else the job ends failed with the guest and the permission and nothing of it runs.
 
 The tested kernels belong to an administrator whom no tenant or cluster list limits: the
 list, adding a release or series (password, audit) and removing an added one; shipped entries
@@ -135,8 +137,10 @@ def test_cluster_admin_alone_does_not_reach_a_datastore_operation(world, name):
 
 def test_cluster_admin_reaches_the_rejoin(world):
     r = _post(world, 'rejoin', 'cluster_admin', digest='a' * 64)
-    # the digest is a made-up one: the plan read again refuses it
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_changed'
+    # the digest is a made-up one: the plan read again in the job refuses it
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == R.ocfs2_flows.PLAN_CHANGED
 
 
 @pytest.mark.parametrize('name', sorted(WRITES))
@@ -184,11 +188,14 @@ def test_rescan_runs_without_a_password(world):
     assert _wait(r.get_json()['job_id'])['state'] == 'done'
 
 
-def test_a_stale_digest_is_409(world):
+def test_a_stale_digest_ends_the_job_before_its_first_step(world):
     digest = _plan(world, 'rescan')['digest']
     G.state(world.c)['nodes']['node3']['paths'][0].update(state='failed', checker='faulty')
     r = _post(world, 'rescan', 'storage_admin', digest=digest)
-    assert r.status_code == 409
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == R.ocfs2_flows.PLAN_CHANGED
+    assert [s['step'] for s in row['steps']] == ['plan', 'plan']
 
 
 def _standby(r):
@@ -298,14 +305,20 @@ def test_the_status_shows_each_datastore_with_its_fill_level_and_its_lun(world, 
 # --- the guests a datastore operation reaches ---------------------------------------------------
 
 def _planned(monkeypatch, op, params, key, guests):
-    """The plan the job reads again, with guests under ctx[key]; the job itself does not run."""
+    """The plan the job reads again, with guests under ctx[key]; the job runs on the caller's
+    thread, and in place of its steps a note that they would run."""
     from pegaprox.core import ocfs2_flows as FL, ocfs2_jobs
     p = FL.Plan(op, CID, params)
     p.ctx[key] = [{'vmid': v, 'type': t} for v, t in guests]
     p.basis['guests'] = [list(g) for g in guests]
     monkeypatch.setattr(FL, 'make_plan', lambda *a, **k: p)
     started = []
-    monkeypatch.setattr(ocfs2_jobs, 'launch', lambda run, fn, *a: started.append(run.kind))
+
+    def steps(run, _plan):
+        started.append(run.kind)
+        run.finish('done')
+    monkeypatch.setattr(FL, 'runners', lambda: {op: steps})
+    monkeypatch.setattr(ocfs2_jobs, 'launch', lambda run, fn, *a: fn(run, *a))
     return p, started
 
 
@@ -313,21 +326,23 @@ def test_evacuate_wants_vm_config_on_every_guest_whose_disk_moves(world, monkeyp
     p, started = _planned(monkeypatch, 'datastore-evacuate', {'storeid': 'ocfsdata'}, 'moves',
                           [(100, 'qemu'), (100, 'qemu'), (101, 'lxc')])
     r = _post(world, 'evacuate', 'storage_only', digest=p.digest())
-    assert r.status_code == 403 and r.get_json()['code'] == 'guest_permission', r.get_json()
-    assert 'vm.config on guest 100' in r.get_json()['error'] and started == []
-    assert ocfs2_state.list_jobs(CID)[0]['state'] == 'failed'
+    assert r.status_code == 202, r.get_json()
+    row = ocfs2_state.get_job(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and 'vm.config on guest 100' in row['error'] and started == []
     r = _post(world, 'evacuate', 'mover', digest=p.digest())
     assert r.status_code == 202, r.get_json()
     assert started == ['datastore-evacuate']
+    assert ocfs2_state.get_job(r.get_json()['job_id'])['state'] == 'done'
 
 
 def test_a_slot_change_that_stops_guests_wants_their_power_permissions(world, monkeypatch):
     params = {'storeid': 'ocfsdata', 'slots': 12, 'stop_guests': True}
     p, started = _planned(monkeypatch, 'datastore-slots', params, 'stop', [(100, 'qemu')])
-    body = {'slots': 12, 'stop_guests': True, 'digest': p.digest(), 'password': PASSWORD}
+    body = {'slots': 12, 'stop_guests': True, 'digest': p.digest(), 'password': PASSWORD, 'typed': ['ocfsdata']}
     r = world.as_['mover'].post(f'{BASE}/datastores/ocfsdata/slots', json=body)
-    assert r.status_code == 403 and r.get_json()['code'] == 'guest_permission', r.get_json()
-    assert 'vm.stop on guest 100' in r.get_json()['error'] and started == []
+    assert r.status_code == 202, r.get_json()
+    row = ocfs2_state.get_job(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and 'vm.stop on guest 100' in row['error'] and started == []
     r = world.as_['stopper'].post(f'{BASE}/datastores/ocfsdata/slots', json=body)
     assert r.status_code == 202, r.get_json()
     assert started == ['datastore-slots']

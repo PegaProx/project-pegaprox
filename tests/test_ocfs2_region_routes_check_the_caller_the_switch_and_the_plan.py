@@ -103,7 +103,14 @@ def test_a_change_needs_the_digest_the_password_and_for_a_new_lun_the_typed_wwid
     assert _send(a, 'release', password=PASSWORD).status_code == 400
     assert _send(a, 'release', digest='a' * 64, password='wrong').status_code == 401
     assert _send(a, 'add', digest='a' * 64, password=PASSWORD, typed=['x']).status_code == 400
-    assert _send(a, 'release', digest='a' * 64, password=PASSWORD).status_code == 409
+    # a digest no plan has: the job reads the plan under the claim and ends there
+    r = _send(a, 'release', digest='a' * 64, password=PASSWORD)
+    assert r.status_code == 202, r.get_json()
+    end = time.time() + 30
+    while time.time() < end and ocfs2_state.get_job(r.get_json()['job_id'])['state'] == 'running':
+        time.sleep(0.05)
+    row = ocfs2_state.get_job(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and [s['step'] for s in row['steps']] == ['plan', 'plan']
     _quiet(world)
 
 

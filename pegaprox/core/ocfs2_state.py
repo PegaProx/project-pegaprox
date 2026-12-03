@@ -108,6 +108,9 @@ FEATURES_RE = re.compile(r'[a-z0-9 -]{0,512}')
 PENDING_KINDS = ('add', 'remove', 'dead', 'regions')
 RETIRED_HOW = ('removed', 'dead')
 RETIRED_MAX = 255
+# the heartbeat regions a domain has and had: a removed region's LUN keeps its label and may
+# come back mapped, so a new heartbeat LUN must not get that label again
+KNOWN_REGIONS_MAX = 64
 
 # a kernel an admin marked as tested: an exact `uname -r` or a series like 7.0
 KERNEL_RE = re.compile(r'[0-9][A-Za-z0-9.+_~-]{0,63}')
@@ -472,6 +475,36 @@ def _retired(value):
     return out
 
 
+def _known_regions(value):
+    """The heartbeat regions the domain has and had, oldest first: {uuid, wwid, n}, n the N of
+    the <name>-hbN label the LUN got with it, None where it is not known. A LUN carries one
+    region, and one label number belongs to one region."""
+    if not isinstance(value, list) or len(value) > KNOWN_REGIONS_MAX:
+        raise Ocfs2StateError(f'known_regions is a list of at most {KNOWN_REGIONS_MAX}', 'known_regions')
+    out = []
+    for r in value:
+        if not isinstance(r, dict) or set(r) != {'uuid', 'wwid', 'n'} or canonical_uuid(r['uuid']) is None:
+            raise Ocfs2StateError('a known region is {uuid, wwid, n}', 'known_regions')
+        n = r['n'] if r['n'] is None else _int(r['n'], 'known_regions', 1, REGIONS_MAX)
+        out.append({'uuid': canonical_uuid(r['uuid']), 'wwid': _match(r['wwid'], WWID_RE, 'known_regions', 'a WWID'),
+                    'n': n})
+    for key in ('uuid', 'wwid', 'n'):
+        got = [r[key] for r in out if r[key] is not None]
+        if len(set(got)) != len(got):
+            raise Ocfs2StateError(f'two known regions share a {key}', 'known_regions')
+    return out
+
+
+def label_number(name, label):
+    """N of a heartbeat label <name>-hbN PegaProx gives, None for any other label."""
+    if not isinstance(label, str) or not label.startswith(f'{name}-hb'):
+        return None
+    tail = label[len(name) + 3:]
+    if not tail.isdigit() or tail[0] == '0' or not 1 <= int(tail) <= REGIONS_MAX:
+        return None
+    return int(tail)
+
+
 _PENDING_COMMON = ('kind', 'job_id', 'old_generation', 'new_generation', 'at')
 _PENDING_KEYS = {'add': _PENDING_COMMON + ('node', 'number', 'ip'),
                  'remove': _PENDING_COMMON + ('node', 'number', 'ip'),
@@ -572,6 +605,8 @@ def _check_domain(f):
         'kernel_check_node': check_node,
         'kernel_check_kernel': check_kernel,
         'kernel_check_why': _text(f.get('kernel_check_why', ''), 'kernel_check_why', KQ_WHY_MAX),
+        # an older backup knows none: the labels the nodes read still count
+        'known_regions': _known_regions(f.get('known_regions', [])),
         'created_by': _text(f.get('created_by', ''), 'created_by', USER_MAX),
         'created_at': _stamp(f.get('created_at'), 'created_at'),
         'updated_at': _stamp(f.get('updated_at'), 'updated_at'),
@@ -808,7 +843,8 @@ _DOMAIN_COLS = ('name', 'cluster_id', 'display_name', 'heartbeat_mode', 'thresho
                 'ha_maintenance', 'targets', 'held', 'region_target', 'primary_array', 'placement_ack', 'retired',
                 'pending', 'ha_expected', 'pause_on_error', 'dead_time', 'dead_time_basis', 'plan_nodes',
                 'kernel_pin_guard', 'kernel_check', 'kernel_check_node', 'kernel_check_kernel', 'kernel_check_why',
-                'created_by', 'created_at', 'updated_at')
+                'known_regions', 'created_by', 'created_at', 'updated_at')
+_DOMAIN_JSON = ('targets', 'held', 'retired', 'known_regions')
 _DOMAIN_FLAGS = ('aio_autofix', 'ha_maintenance', 'ha_expected', 'pause_on_error', 'kernel_pin_guard')
 _NODE_COLS = ('node', 'number', 'ip', 'added_at')
 _DATASTORE_COLS = ('storeid', 'wwid', 'fs_uuid', 'slots', 'cluster_size', 'size_bytes', 'localalloc_mb',
@@ -825,7 +861,7 @@ _JOB_COLS = ('id', 'cluster_id', 'domain', 'kind', 'claim', 'state', 'holder', '
 
 def _domain_out(r, nodes, datastores, luns):
     d = {k: r[k] for k in _DOMAIN_COLS}
-    for k in ('targets', 'held', 'retired'):
+    for k in _DOMAIN_JSON:
         d[k] = json.loads(r[k])
     d['pending'] = json.loads(r['pending']) if r['pending'] else None
     for k in _DOMAIN_FLAGS:
@@ -1038,7 +1074,7 @@ def _insert(conn, table, row):
 
 def _domain_row(d):
     row = {k: d[k] for k in _DOMAIN_COLS}
-    row.update({k: json.dumps(d[k], separators=(',', ':')) for k in ('targets', 'held', 'retired')})
+    row.update({k: json.dumps(d[k], separators=(',', ':')) for k in _DOMAIN_JSON})
     row['pending'] = json.dumps(d['pending'], separators=(',', ':')) if d['pending'] else ''
     row.update({k: int(d[k]) for k in _DOMAIN_FLAGS})
     return row
@@ -1173,7 +1209,7 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
                   ha_maintenance=True, pause_on_error=False, ha_expected=True, targets=(), held=(), created_by='',
                   region_target=REGION_TARGET_DEFAULT, primary_array='', placement_ack='', dead_time='standard',
                   dead_time_basis='', plan_nodes=0, kernel_pin_guard=True, kernel_check='later', kernel_check_node='',
-                  kernel_check_kernel=''):
+                  kernel_check_kernel='', labels=None):
     """A new domain with its nodes, its regions and the datastore formatted with it, all in
     one transaction; returns the generation the rows make.
 
@@ -1186,7 +1222,8 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
     volume or a node is taken. dead_time: the mode the threshold was worked out with,
     dead_time_basis what allowed a fast one (DEAD_TIME_BASES); plan_nodes: the most nodes the
     domain is planned for (0: not said); kernel_pin_guard and kernel_check as the admin chose
-    them (KQ_CHOICES), with the node and kernel the plan named for a check after setup."""
+    them (KQ_CHOICES), with the node and kernel the plan named for a check after setup.
+    labels {wwid: label} of the heartbeat LUNs it formatted, for known_regions."""
     now = _now()
     d = _check_domain({'name': name, 'cluster_id': cluster_id, 'display_name': display_name,
                        'threshold': threshold, 'aio_autofix': aio_autofix, 'ha_maintenance': ha_maintenance,
@@ -1220,6 +1257,7 @@ def insert_domain(cluster_id, name, *, threshold, nodes, luns, datastore=None, d
             _insert(conn, 'ocfs2_datastores', dict(st, domain=name, cluster_id=cluster_id))
         for lun in rows:
             _insert(conn, 'ocfs2_luns', _lun_row(lun, name, cluster_id))
+        _remember(conn, name, cluster_id, [lun for lun in rows if lun['role'] == 'heartbeat'], labels)
         return _settle(conn, name, cluster_id)
     return _write(work)
 
@@ -1490,18 +1528,20 @@ def _domain_there(conn, name, cluster_id):
     return r
 
 
-def add_regions(domain, cluster_id, entries, *, expect_generation=None):
+def add_regions(domain, cluster_id, entries, *, expect_generation=None, labels=None):
     """The LUNs `entries` names become regions, appended after the last place as o2cb
     appends them; returns their places. An entry {'wwid', 'uuid', 'role'}: role datastore
     gives the domain's datastore LUN a place (with 'array_key' and 'array_source' the
     probe's array goes along unless an admin named one), role heartbeat brings a new LUN
     as {'wwid', 'uuid', 'origin', 'array_key', 'array_source', 'region_pref'}.
-    expect_generation: the cluster.conf the nodes carry after the change."""
+    expect_generation: the cluster.conf the nodes carry after the change. labels {wwid:
+    label}: what the job formatted or read on heartbeat LUNs of the domain, for known_regions."""
     _entries(entries)
     now = _now()
 
     def work(conn):
         placed = _add_in(conn, domain, cluster_id, entries, now)
+        _note_labels(conn, domain, cluster_id, labels)
         _settle(conn, domain, cluster_id, expect_generation)
         return placed
     return _write(work)
@@ -1527,6 +1567,7 @@ def _add_in(conn, domain, cluster_id, entries, now):
             row = _heartbeat_row(e, position, now)
             _free(conn, [row])
             _insert(conn, 'ocfs2_luns', _lun_row(row, domain, cluster_id))
+            _remember(conn, domain, cluster_id, [row])
             placed.append(position)
             continue
         r = conn.execute('SELECT * FROM ocfs2_luns WHERE wwid = ?', (e.get('wwid'),)).fetchone()
@@ -1549,6 +1590,47 @@ def _add_in(conn, domain, cluster_id, entries, now):
     return placed
 
 
+def _remember(conn, domain, cluster_id, rows, labels=None):
+    """Note heartbeat regions in the domain's known_regions: rows {'uuid', 'wwid'} (LUN rows),
+    labels {wwid: label} the labels a job gave or read on them. A region keeps the label number
+    it had where none is given; the newest region on a LUN and the newest holder of a number
+    win. Past KNOWN_REGIONS_MAX the oldest that are no region now go first."""
+    got = conn.execute('SELECT known_regions FROM ocfs2_domains WHERE name = ? AND cluster_id = ?',
+                       (domain, cluster_id)).fetchone()
+    if got is None:
+        return
+    if labels is not None and not isinstance(labels, dict):
+        raise Ocfs2StateError('labels is {wwid: label}', 'labels')
+    known = json.loads(got['known_regions'])
+    for r in rows:
+        u, w = canonical_uuid(r['uuid']), r['wwid']
+        n = label_number(domain, (labels or {}).get(w))
+        was = next((k for k in known if k['uuid'] == u), None)
+        if n is None and was is not None and was['wwid'] == w:
+            n = was['n']
+        known = [k for k in known if k['uuid'] != u and k['wwid'] != w]
+        if n is not None:
+            known = [dict(k, n=None) if k['n'] == n else k for k in known]
+        known.append({'uuid': u, 'wwid': w, 'n': n})
+    if len(known) > KNOWN_REGIONS_MAX:
+        live = {x[0] for x in conn.execute('SELECT uuid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? AND '
+                                           'region_position IS NOT NULL', (domain, cluster_id))}
+        old = [k['uuid'] for k in known if k['uuid'] not in live][:len(known) - KNOWN_REGIONS_MAX]
+        known = [k for k in known if k['uuid'] not in old][-KNOWN_REGIONS_MAX:]
+    conn.execute('UPDATE ocfs2_domains SET known_regions = ? WHERE name = ? AND cluster_id = ?',
+                 (json.dumps(_known_regions(known), separators=(',', ':')), domain, cluster_id))
+
+
+def _note_labels(conn, domain, cluster_id, labels):
+    """The labels a job gave or read on heartbeat LUNs of the domain into known_regions."""
+    if not labels:
+        return
+    rows = [dict(r) for r in conn.execute("SELECT uuid, wwid FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? "
+                                          "AND role = 'heartbeat'", (domain, cluster_id))
+            if isinstance(labels, dict) and r['wwid'] in labels]
+    _remember(conn, domain, cluster_id, rows, labels)
+
+
 def _region_uuids(uuids):
     want = [canonical_uuid(u) for u in uuids] if isinstance(uuids, (list, tuple)) else []
     if not want or None in want or len(set(want)) != len(want):
@@ -1566,6 +1648,8 @@ def _drop_in(conn, domain, cluster_id, want, now):
             conn.execute('UPDATE ocfs2_luns SET region_position = NULL, updated_at = ? WHERE wwid = ?',
                          (now, r['wwid']))
         else:
+            # the row goes, the LUN keeps its filesystem: known_regions keeps both
+            _remember(conn, domain, cluster_id, [r])
             conn.execute('DELETE FROM ocfs2_luns WHERE wwid = ?', (r['wwid'],))
     conn.execute('UPDATE ocfs2_domains SET updated_at = ? WHERE name = ? AND cluster_id = ?',
                  (now, domain, cluster_id))
@@ -1609,13 +1693,13 @@ def order_regions(domain, cluster_id, uuids, *, expect_generation=None):
 
 
 def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, region_target=None,
-                    primary_array=None, placement_ack=None, targets=None):
+                    primary_array=None, placement_ack=None, targets=None, labels=None):
     """The database step of a region set written to every node while o2cb runs on none, in
     one transaction: the regions `drop` leave as drop_regions has them, the entries `add`
     come after the last place as add_regions has them, a pending change goes, and the policy
     fields set_region_policy takes are set (None keeps one), the iSCSI targets too where a LUN
     it takes brings new ones. All of it or nothing, so a job that puts the old files back on
-    the nodes finds the old rows. Returns the generation."""
+    the nodes finds the old rows. labels as add_regions takes them. Returns the generation."""
     want = _region_uuids(drop) if drop else []
     if add:
         _entries(add)
@@ -1630,6 +1714,7 @@ def rewrite_regions(domain, cluster_id, *, drop=(), add=(), expect_generation, r
             _drop_in(conn, domain, cluster_id, want, now)
         if add:
             _add_in(conn, domain, cluster_id, add, now)
+        _note_labels(conn, domain, cluster_id, labels)
         conn.execute("UPDATE ocfs2_domains SET pending = '', updated_at = ? WHERE name = ? AND cluster_id = ?",
                      (now, domain, cluster_id))
         if fields:
@@ -1673,7 +1758,9 @@ def adopt_domain(domain, cluster_id, *, nodes, regions):
             had = before.get(n['node'])
             _insert(conn, 'ocfs2_domain_nodes', dict(n, added_at=had['added_at'] if had else now,
                                                      domain=domain, cluster_id=cluster_id))
-        # the heartbeat rows come back at their new places below, the others lose theirs
+        # the heartbeat rows come back at their new places below, the others lose theirs; a
+        # heartbeat LUN that goes stays in known_regions
+        _remember(conn, domain, cluster_id, [lun for lun in d['luns'] if lun['role'] == 'heartbeat'])
         conn.execute("DELETE FROM ocfs2_luns WHERE domain = ? AND cluster_id = ? AND role = 'heartbeat'",
                      (domain, cluster_id))
         conn.execute('UPDATE ocfs2_luns SET region_position = NULL WHERE domain = ? AND cluster_id = ?',
@@ -1697,6 +1784,7 @@ def adopt_domain(domain, cluster_id, *, nodes, regions):
                 said = {k: e[k] for k in e if k in ('array_key', 'array_source', 'region_pref')}
                 row = _heartbeat_row(dict(said, wwid=wwid, uuid=uuid_), position, now)
                 _free(conn, [row])
+                _remember(conn, domain, cluster_id, [row])
             _insert(conn, 'ocfs2_luns', _lun_row(row, domain, cluster_id))
         conn.execute("UPDATE ocfs2_domains SET retired = ?, pending = '', updated_at = ? "
                      "WHERE name = ? AND cluster_id = ?",

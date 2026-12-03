@@ -6,15 +6,18 @@ cluster, with storage.create or storage.delete for what creates or removes a dat
 caller confined to a pool, one without the right permission and a portal_only account are
 refused before anything is read. While ocfs2_enabled is off every change answers 403
 switched_off and no node is asked. A change starts only with the digest of the plan that
-holds when it is read again under the claim (409 otherwise), with the caller's password
+holds when it is read again under the claim (the job fails otherwise), with the caller's password
 where it formats or removes something, and with the last WWID characters typed for every
 LUN that gets formatted. Five password attempts in five minutes per account and per address,
 then 429 whatever the password. A held claim is 409; a job whose lease ran out reads
-interrupted.
+interrupted. The route answers 202 once the job holds the claim, before any node is read:
+the job reads the plan again under it, and one that changed or has refusals ends the job
+failed with that reason before its first step.
 
 MK Nov 2026
 """
 import json
+import threading
 import time
 
 import pytest
@@ -222,13 +225,39 @@ def test_a_datastore_starts_with_the_digest_password_and_typed_wwid_and_runs_to_
     assert N.FREE in world.c.formatted
 
 
-def test_a_digest_that_no_longer_holds_is_409_and_formats_nothing(world):
+def test_a_digest_that_no_longer_holds_fails_the_job_and_formats_nothing(world):
     plan = world.as_['admin'].get(f'{BASE}/plan?op=datastore-create&wwid={N.FREE}&storeid=ocfsnew').get_json()
     world.c.deep_over[('node2', N.FREE)] = {'pr': {'state': 'unsupported', 'keys': None, 'reservation': None}}
     r = _send(world.as_['admin'], 'datastore_create', digest=plan['digest'], password=PASSWORD)
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_changed'
+    # the answer comes with the claim; the job finds the plan changed before its first step
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == R.ocfs2_flows.PLAN_CHANGED
+    assert [(s['step'], s['state']) for s in row['steps']] == [('plan', 'running'), ('plan', 'failed')]
     assert world.c.called('mkfs') == [] and world.c.called('install') == []
-    assert ocfs2_state.list_jobs(CID)[0]['state'] == 'failed'
+
+
+def test_the_route_answers_before_the_job_reads_the_plan_again(world, monkeypatch):
+    plan = world.as_['admin'].get(f'{BASE}/plan?op=datastore-create&wwid={N.FREE}&storeid=ocfsnew').get_json()
+    real, read, go = R.ocfs2_flows.make_plan, [], threading.Event()
+
+    def make_plan(*a, **k):
+        # the plan read under the claim waits until the route has answered
+        read.append(threading.current_thread().name)
+        go.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(R.ocfs2_flows, 'make_plan', make_plan)
+    t0 = time.monotonic()
+    r = _send(world.as_['admin'], 'datastore_create', digest=plan['digest'], password=PASSWORD)
+    took = time.monotonic() - t0
+    go.set()
+    assert r.status_code == 202, r.get_json()
+    assert took < 5 and r.get_json()['job']['state'] == 'running'
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'done', row
+    # read on the job's thread, never on the request's
+    assert read and read[0] != threading.current_thread().name and read[0].startswith('ocfs2-')
+    assert N.FREE in world.c.formatted
 
 
 def test_a_plan_with_refusals_starts_nothing(world):
@@ -236,8 +265,11 @@ def test_a_plan_with_refusals_starts_nothing(world):
     assert plan['ok'] is False
     r = _send(world.as_['admin'], 'datastore_create', {'wwid': N.DATA, 'typed': [N.DATA[-8:]]},
               digest=plan['digest'], password=PASSWORD)
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_refused'
-    assert world.c.called('mkfs') == []
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == '; '.join(i['message'] for i in plan['refusals'][:3]), row
+    assert [s['step'] for s in row['steps']] == ['plan', 'plan']
+    assert world.c.called('mkfs') == [] and world.c.called('install') == []
 
 
 @pytest.mark.parametrize('extra,status,said', [({'password': 'wrong'}, 401, 'Invalid password'),
@@ -326,11 +358,14 @@ def test_the_domain_plan_reads_its_parameters_like_the_post(world):
     plan = world.as_['admin'].get(f'{BASE}/plan?{q}').get_json()
     assert plan['confirm']['type_text'] == [w[-8:] for w in [N.FREE] + N.HB]
     # the nodes of the fake run the old domain: refused, and the POST of the same values
-    # reads the same digest (409 plan_refused, not plan_changed)
+    # reads the same digest (the job ends on the refusals, not on a changed plan)
     r = _send(world.as_['admin'], 'domain_create', {'hb': [{'wwid': w, 'array': a} for w, a in zip(N.HB, 'abc')],
                                                      'name': 'san', 'wwid': N.FREE, 'storeid': 'ocfsnew'},
               digest=plan['digest'], password=PASSWORD)
-    assert r.status_code == 409 and r.get_json()['code'] == 'plan_refused'
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] != R.ocfs2_flows.PLAN_CHANGED
+    assert row['error'] == '; '.join(i['message'] for i in plan['refusals'][:3])
 
 
 # --- options, aio fix, status ---------------------------------------------------------------

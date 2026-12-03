@@ -86,9 +86,11 @@ def test_the_check_takes_the_admin_role_the_digest_and_the_password(world):
     assert isinstance(kq['soak_until'], int)
     listed = admin.get(f'{BASE}/jobs').get_json()['jobs']
     assert next(j for j in listed if j['id'] == job)['kq']['result'] == 'tested'
-    # a body that says it otherwise than the plan is another plan
+    # a body that says it otherwise than the plan is another plan: its job ends before its first step
     r = admin.post(f'{BASE}/kernel-qualify', json=dict(body, soak_minutes=16, digest=p['digest'], password=PASSWORD))
-    assert r.status_code == 409
+    assert r.status_code == 202, r.get_json()
+    row = _wait(r.get_json()['job_id'])
+    assert row['state'] == 'failed' and row['error'] == R.ocfs2_flows.PLAN_CHANGED
 
 
 def test_the_guard_switch_takes_the_admin_role_and_the_password_and_is_audited(world, seed):
