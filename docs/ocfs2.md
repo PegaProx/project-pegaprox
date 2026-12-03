@@ -83,10 +83,16 @@ and PegaProx has a planned way for all of them:
   cluster.conf of another cluster (`cluster_conf_other_cluster`), and TCP port 7777 free
   (`port_7777_in_use`).
 - **3 to 8 nodes per domain**, and in this version one domain per Proxmox VE cluster. Two
-  nodes are refused: a split fences both sides. Four are the better start, because with
-  three the maintenance of one node leaves no room for a failure (`domain_three_nodes`).
-  An even count is a warning (`domain_even_size`): when half of the nodes lose the other
-  half, the half with the lowest o2cb number keeps running.
+  nodes are refused: a split fences both sides. o2cb decides its own quorum in the kernel
+  (o2quo), apart from Corosync, and at an even split the half with the lowest o2cb number
+  stays. A QDevice only adds a vote to Corosync, and in a 1:1 split QNetd gives it to the
+  node that reaches it, which can be the other one: then the node that keeps OCFS2 has no
+  Proxmox VE quorum and the HA watchdog fences it where HA guests run, while o2quo fences
+  the other. A third node with access to the LUNs, even one without guests, gives both
+  stacks the same majority. Four are the better start, because with three the maintenance
+  of one node leaves no room for a failure (`domain_three_nodes`). An even count is a
+  warning (`domain_even_size`): when half of the nodes lose the other half, the half with
+  the lowest o2cb number keeps running.
 
 ### SAN, LUNs and multipath
 
@@ -799,21 +805,25 @@ its result, and the pin a failed check kept.
    - `punch_hole`: a hole of 16 MiB punched into a file of 64 MiB has to free blocks (the
      discard path);
    - `kmsg`: no ERROR line of o2hb, o2net, o2cb, the DLM or OCFS2 in the kernel log since
-     boot; a refused read of a deleted inode by the orphan scan and its status line count
-     apart, as a note ([Check the filesystem](#check-the-filesystem));
+     boot, the boot into the kernel to check, its join of the domain included; a refused
+     read of a deleted inode by the orphan scan and its status line count apart, as a note
+     ([Check the filesystem](#check-the-filesystem)). The node picks these lines out of
+     the whole log before it caps its answer at 64 KiB; when they alone pass that, or
+     `dmesg` does not answer, the check has no answer (below);
    - `remount`: every datastore unmounted, mounted again and probed.
 
    The I/O checks run on the datastore whose id sorts first, with the first other healthy
    member by name. Their files live in `/mnt/pve/<storeid>/.pegaprox/kq-<job>/` and are
    removed once these checks are through, also when one fails.
 
-   Only an answer of the node's script rates the kernel. When a check gets no answer, or
-   the job's lease held its command back, PegaProx waits up to 10 minutes for the node to
-   be read again. Read in another boot than it came up in, or on another kernel, the node
-   went down with the kernel: that check failed. Read in the same boot, the answer was
-   lost, not the kernel: the job stops without an entry, and so it does when the node
-   cannot be read for those 10 minutes. The node then stays in maintenance, pinned for good
-   to the kernel it ran before, and the status says so (`kq_interrupted`).
+   Only an answer of the node's script rates the kernel. When a check gets no answer, the
+   kernel log cannot be read whole, or the job's lease held its command back, PegaProx
+   waits up to 10 minutes for the node to be read again. Read in another boot than it came
+   up in, or on another kernel, the node went down with the kernel: that check failed. Read
+   in the same boot, the answer was lost, not the kernel: the job stops without an entry,
+   and so it does when the node cannot be read for those 10 minutes. The node then stays in
+   maintenance, pinned for good to the kernel it ran before, and the status says so
+   (`kq_interrupted`).
 6. **Soak.** The node stays a member without guests for the soak time. Every 2 minutes
    PegaProx reads the domain, and the soak fails on a critical `heartbeat_write_hung`,
    `heartbeat_fence_risk`, `heartbeat_region_failed`, `o2cb_not_running`,
@@ -1449,8 +1459,11 @@ The severity is what the status gives the code; where it varies, the meaning say
 The kernel line codes (`kmsg_hb_*`, `kmsg_o2net_*`, `kmsg_thin_*`,
 `kmsg_lun_lost_permanently`) are at their own weight while their last line is new since
 the look before, a warning for a day, then info until the node reboots;
-`heartbeat_slot_collision` stays critical for that whole day. Every code that can be
-critical links to its runbook.
+`heartbeat_slot_collision` stays critical for that whole day. A `kmsg_*` item counts
+within the newest 300 lines of the cluster stack and the SAN that PegaProx reads of a
+node's kernel log. When those do not reach back to its boot or to the creation of the
+domain, the item says since when it counted: a burst of one kind, such as heartbeat I/O
+errors, pushes older lines out. Every code that can be critical links to its runbook.
 
 <!-- status-codes -->
 | Code | Severity | Meaning | What to do |
