@@ -269,7 +269,12 @@ At boot, in this order:
    during the change gets the new files while o2cb is stopped), it waits for the LUNs they
    name now, once both read whole and cluster.conf is the one domain.conf names by its hash.
    A pair that changed and does not agree keeps the list it had, and the unit does not end
-   on it. It refuses a region LUN of
+   on it. Where that wait had already failed, the region job starts the node's retry run
+   (`pegaprox-ocfs2-retry.service`) once the database keeps the change, if its timer runs
+   and the node did not leave its domain for maintenance: the node joins then, not at the
+   next run of the timer (2:06 after the job in the lab before). The job does not wait for
+   that run; a node up for more than 30 minutes whose last retry ran less than 10 minutes
+   before skips it, as its timer would. It refuses a region LUN of
    another cluster, a region on a device that is no path of its LUN (a copy of the LUN),
    and a second host heartbeating with this node's number. A failure stops the node from
    joining instead of letting it join short of a region.
@@ -446,10 +451,14 @@ each as the primary array does not acknowledge the outage of the other one.
 In the lab one region LUN of four vanished: the region was marked failed, no node fenced,
 and writers on the other datastores saw no error (at most 8 ms). When the LUN came back,
 the region recovered by itself within 8 to 40 s. A region that every node loses at once is
-marked failed after about one and a half dead times, not after one, as long as every node
-runs it under the same o2hb number ([Region numbers](#region-numbers)): at half the dead
-time the nodes find that all of them hang on it and the kernel starts the timeout once more,
-and only the I/O errors that follow stop that. Measured 92 to 95 s with a dead time of 60 s.
+usually marked failed after about one and a half dead times, not after one, as long as every
+node runs it under the same o2hb number ([Region numbers](#region-numbers)): at half the
+dead time the nodes find that all of them hang on it and the kernel starts the timeout once
+more, and only the I/O errors that follow stop that. Sometimes it fails after one dead time,
+when the negotiation comes too late: the lowest live node, which decides, ran its check 1.5
+to 1.9 s before the other nodes' messages reached it. With a dead time of 60 s, 20 of 21
+such failures in the lab came 91.0 to 96.4 s after the LUN went, one at 61.6 to 64.0 s. Count
+on one dead time where a budget depends on it.
 Where the numbers differ the nodes cannot agree on that, and the region fails after the dead
 time (measured 60.8 to 64.4 s). A region that only some nodes lose fails on them after the
 dead time.
@@ -480,9 +489,9 @@ after with what each array carries. On their own:
   leaves and the regions fall short of the target, it takes a free heartbeat LUN this
   domain had before back in the same job, as it is (`facts.regions.take_back`, the checks
   of Add heartbeat LUN, no mkfs), after the failed region left: the new region takes its
-  number and clears its mark. Only where the failed regions can leave first, more than 3
-  staying with anything mounted: no heartbeat LUN is added while o2cb keeps a failed
-  region. With **Take the domain down for
+  number and clears its mark. Only where the failed regions can leave first, 3 or more
+  staying with anything mounted (4 or more before): no heartbeat LUN is added while o2cb
+  keeps a failed region. With **Take the domain down for
   it** (`offline`) the job takes the domain down on every node first and brings it back
   at its end ([The domain down for a job](#the-domain-down-for-a-job)): the way out when a
   region LUN is gone for good at 3 regions. It removes a region whose LUN has no map or no
@@ -499,8 +508,21 @@ A heartbeat LUN PegaProx formats is labelled `<cluster>-hbN`, with the lowest N 
 OCFS2 the nodes see carries and that no heartbeat region the domain has or had took: the
 database keeps each one with its LUN and label (`known_regions`), so a LUN that is gone,
 or one a repair removed or a release gave back, may come back mapped without two LUNs
-sharing a label. N is free again once that LUN reads as something else on every node that
-has it.
+sharing a label. N is free again only once every node that has that LUN reads it through an
+active path and finds something else or nothing on it. A map without a path (an array that
+unmapped the LUN leaves it on the nodes), a device the nodes could not read and a node that
+does not answer keep N taken. The status look reads the label of every region the nodes
+run from its device (where its heartbeat writes do not lag) and keeps the number of a
+region that has none yet, so a domain made before PegaProx kept them has them before its
+first region job, and a region removed while its LUN is gone keeps its number. A number
+once known stays with its region; one region never takes the number of another. The status
+of a cluster.admin lists them per domain (`known_regions`, read only).
+
+A LUN taken back (Add heartbeat LUN, Repair regions) keeps its label as it is. Where a
+region the domain runs carries the same label, which older versions could leave behind,
+the plan says so (`heartbeat_lun_label_shared`, a warning) and takes it back all the same:
+o2cb tells regions apart by their UUID, so nothing breaks. The label stays doubled until
+one of these LUNs is released, wiped and added again.
 
 A change runs in this order: regions whose LUN is gone on a running node leave first, one
 node at a time, then failed regions while o2cb lets them go; then the additions on every
@@ -777,7 +799,8 @@ its result, and the pin a failed check kept.
    - `punch_hole`: a hole of 16 MiB punched into a file of 64 MiB has to free blocks (the
      discard path);
    - `kmsg`: no ERROR line of o2hb, o2net, o2cb, the DLM or OCFS2 in the kernel log since
-     boot;
+     boot; a refused read of a deleted inode by the orphan scan and its status line count
+     apart, as a note ([Check the filesystem](#check-the-filesystem));
    - `remount`: every datastore unmounted, mounted again and probed.
 
    The I/O checks run on the datastore whose id sorts first, with the first other healthy
@@ -1529,12 +1552,13 @@ critical links to its runbook.
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or after about one and a half dead times when every node lost it at once and runs it under the same o2hb number. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or usually after about one and a half dead times when every node lost it at once and runs it under the same o2hb number (sometimes after one, when the timeout negotiation comes too late). | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
 | `kmsg_o2net_no_conn` | critical or warning or info | o2net could not connect to a node. | [Network split](#network-split) |
 | `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
+| `kmsg_orphan_inode` | info | The orphan scan reads an inode that was deleted while still open, and the kernel refuses its link count of 0 (kernels from 6.19 on, until a kernel fix for orphaned inodes, pending upstream, is in). Every node logs it about every 15 to 20 minutes; it stays a note. Nothing is damaged and the datastore stays writable; the inode and its space stay until a repair. | [Check the filesystem](#check-the-filesystem) with repair, when the space matters |
 | `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
 | `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
 | `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
@@ -1779,9 +1803,11 @@ was removed: `heartbeat_failed_bit_stale` (critical).
 
 **Happens by itself:** while the lost LUNs carry fewer than half of the regions, no node
 fences. The kernel logs heartbeat I/O errors every 2 s and marks the region failed after
-the dead time, after about one and a half dead times when every node lost it and runs it
-under the same o2hb number (92 to 95 s with a dead time of 60 s in the lab; 60.8 to 64.4 s
-where the numbers differed, see [Region numbers](#region-numbers)). In the lab, with one region LUN of four gone, writers
+the dead time, usually after about one and a half dead times when every node lost it and
+runs it under the same o2hb number, sometimes after one dead time when the timeout
+negotiation comes too late (with a dead time of 60 s in the lab 20 of 21 failures came after
+91.0 to 96.4 s, one after 61.6 to 64.0 s; 60.8 to 64.4 s where the numbers differed, see
+[Region numbers](#region-numbers)). In the lab, with one region LUN of four gone, writers
 on the other datastores saw no error (at most 8 ms), and the region recovered by itself 8 to
 40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
 while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
@@ -1819,7 +1845,7 @@ domain had before that is free (taken back as it is, after the checks of Add hea
 no mkfs; `facts.regions.take_back`). It adds it after the failed region left, so the new
 region takes the number of the failed one and clears its mark
 ([Changing the regions](#changing-the-regions)); a former heartbeat LUN only where the failed
-regions can leave first (more than 3 regions stay with anything mounted). At 3 regions with a mount o2cb lets the
+regions can leave first (3 or more regions stay with anything mounted). At 3 regions with a mount o2cb lets the
 failed one go only after the addition, and its mark stays. An array that unmaps the LUN
 leaves the map on the nodes that ran the region: it counts as failed, not gone, and at 3
 regions with a mount Repair regions refuses with `region_pinned`. No heartbeat LUN is added
@@ -2004,7 +2030,8 @@ Read the kernel log. If it names a filesystem error, run a check
 
 ### Check the filesystem
 
-**Shows as:** `fsck_errors_left` (critical), `datastore_offline`, `fsck_running`.
+**Shows as:** `fsck_errors_left` (critical), `datastore_offline`, `fsck_running`;
+`kmsg_orphan_inode` (info) for space a repair frees.
 
 **Check filesystem** (`POST .../datastores/<storeid>/fsck`, `cluster.admin` and
 `storage.config`, the password; for a repair the storeid typed) takes the datastore
@@ -2021,6 +2048,14 @@ heartbeat preference to **Never** and run Rebalance regions first.
 **Do not:** run `fsck.ocfs2 -F`, or stop the fsck unit (it refuses a manual stop).
 **Check:** `datastore_offline` gone, the datastore mounted everywhere. The fsck job has not
 run in the lab yet.
+
+Kernels from 6.19 on refuse the link count of 0 of a file that was deleted while still
+open: the orphan scan logs `Invalid dinode #N: Corrupt state (nlink = 0 ...)` and
+`status = -117` for it on every node, in the lab on 7.0 kernels about every 20 minutes.
+Nothing is damaged and the datastore stays writable; the file keeps its space until a
+repair frees it. A kernel fix for orphaned inodes is pending upstream. The status shows
+these lines as `kmsg_orphan_inode`, a note that names the inode, not as `kmsg_ocfs2_error`;
+the kernel check and a grow count them apart as well, and hold for neither.
 
 ### Grow a datastore
 
