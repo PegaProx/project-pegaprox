@@ -57425,7 +57425,7 @@
             "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
           },
           "400": {
-            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required), or typed is not what the plan asks to type (code typed)"
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
           },
           "401": {
             "description": "Not authenticated, or the password does not confirm it"
