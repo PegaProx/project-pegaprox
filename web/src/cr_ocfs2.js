@@ -97,6 +97,7 @@
             failed_bit_cleared: 'ocfs2CodeFailedBitCleared',
             failed_bit_stays: 'ocfs2CodeFailedBitStays',
             heartbeat_lun_former_region: 'ocfs2CodeHbFormerRegion',
+            heartbeat_lun_label_shared: 'ocfs2CodeHbLabelShared',
             // a node only a failed region keeps live, which Repair regions lets go, and region
             // numbers that differ between the nodes, in the look and in a plan
             heartbeat_node_held: 'ocfs2CodeNodeHeld',
