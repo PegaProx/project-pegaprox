@@ -41,6 +41,13 @@ SEVERITIES = ('critical', 'warning', 'info', 'refusal')
 
 MIN_NODES = 3
 MAX_NODES = 8
+# why two nodes are refused: o2cb and Corosync each count their own quorum (quorum.c)
+TWO_NODES_WHY = ('o2cb decides its own quorum, apart from Corosync, and at an even split the node with the '
+                 'lowest o2cb number keeps OCFS2. A QDevice only adds a vote to Corosync, and QNetd gives it to '
+                 'the node that reaches it, which can be the other one: then the node that keeps OCFS2 has no '
+                 'Proxmox VE quorum and the HA watchdog fences it where HA guests run, while o2quo fences the '
+                 'other. A third node with access to the LUNs, even one without guests, gives both the same '
+                 'majority.')
 O2NET_PORT = 7777
 # o2cb's heartbeat: a node is dead after (threshold - 1) x 2 s. 61 is 120 s, more than any
 # source describes; 31 is o2cb's own default and the floor - an array that fails over its
@@ -113,6 +120,17 @@ def kmsg_lines(lines, domain):
     if born is None:
         return list(lines)
     return [ln for ln in lines if kmsg_time(ln) is None or kmsg_time(ln) >= born]
+
+
+def kmsg_since(k, lines):
+    """What a count over `lines` (kmsg_lines of the probe's kmsg section k) covers, for its
+    text: '' when it is all of them since the boot or the domain's creation, else since when.
+    The probe keeps the newest lines only, so a burst of one kind pushes older ones out."""
+    if not k.get('full') or not lines or len(lines) < len(k.get('lines') or ()):
+        return ''
+    at = kmsg_time(lines[0])
+    return (f" since {_when(int(at)) if at is not None else 'an unknown time'} (the last "
+            f"{ocfs2_probe.KMSG_KEEP} kernel lines PegaProx reads)")
 
 
 def item(code, severity, message, **where):
@@ -555,7 +573,7 @@ def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_
     if len(nodes) < MIN_NODES:
         items.append(item('domain_too_small', 'refusal',
                           f'A domain needs at least {MIN_NODES} nodes, {len(nodes)} given: with two, a split '
-                          f'fences both sides.', count=len(nodes)))
+                          f'fences both sides. {TWO_NODES_WHY}', count=len(nodes)))
     elif len(nodes) > max_nodes:
         items.append(item('domain_too_large', 'refusal',
                           f'A domain has at most {max_nodes} nodes, {len(nodes)} given; split them into domains.',
@@ -2188,38 +2206,40 @@ def kmsg_items(look):
             continue
         lines = kmsg_lines(k['lines'], look.domain)
         c, lasts = ocfs2_probe.kmsg_counts(lines)
+        span = kmsg_since(k, lines)
         if c['direct_io_failed']:
             last = lasts['direct_io_failed']
             at = kmsg_time(last)
             if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
                 items.append(item('kmsg_direct_io_failed', 'warning',
-                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s) since its last boot, "
+                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s)"
+                                  f"{span or ' since its last boot'}, "
                                   f"none in the last {DIO_QUIET_S // 3600} h, and no guest disk on these datastores "
                                   f"uses io_uring now: it goes with the next reboot of {n}. Last: {last[:160]}", node=n))
             else:
                 items.append(item('kmsg_direct_io_failed', 'critical',
-                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s): a guest disk most "
-                                  f"likely runs with io_uring. Last: {last[:160]}", node=n))
+                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s){span}: a guest disk "
+                                  f"most likely runs with io_uring. Last: {last[:160]}", node=n))
         for kind, code, what in (('beyond_end', 'kmsg_beyond_end', 'accesses beyond the end of a device'),
                                  ('no_free_slots', 'kmsg_no_free_slots', "'no free slots' errors"),
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
                                  ('dm_io_error', 'kmsg_dm_io_error', 'I/O errors on multipath maps')):
             if c[kind]:
-                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}. Last: {lasts[kind][:160]}',
+                items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}{span}. Last: {lasts[kind][:160]}',
                                   node=n, count=c[kind]))
         if c['orphan_inode']:
-            items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode']))
+            items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
     return items
 
 
-def _orphan_item(n, lines, count, last):
+def _orphan_item(n, lines, count, last, span=''):
     """An inode deleted while still open that the orphan scan keeps reading, and the kernel
     refuses: a note however often it comes. Nothing is damaged; the inode and its space stay
     until a repair of the datastore that holds it."""
     inodes = sorted({int(m.group(1)) for m in map(ocfs2_probe.ORPHAN_INODE.search, lines) if m})
     return item('kmsg_orphan_inode', 'info',
-                f"{n} logged {count} refused read(s) of the deleted inode(s) {', '.join(f'#{i}' for i in inodes)}: the "
-                f"kernel's orphan scan finds a file that was deleted while still open, and this kernel refuses its "
+                f"{n} logged {count} refused read(s) of the deleted inode(s) {', '.join(f'#{i}' for i in inodes)}{span}: "
+                f"the kernel's orphan scan finds a file that was deleted while still open, and this kernel refuses its "
                 f"link count of 0. No data is damaged and the datastore stays writable, but the inode and its space "
                 f"stay until a repair (Check filesystem with repair, the datastore offline on every node) frees "
                 f"them. A kernel fix for orphaned inodes is pending upstream. Last: {last[:160]}",

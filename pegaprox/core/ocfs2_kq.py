@@ -654,11 +654,17 @@ class _Qualify:
         job stops without a rating, as it does when the node does not read again in time."""
         if r.get('status') is not None:
             return r
-        self.run.log('checks', 'running', f"{node} gave no answer in the {check} check ({r.get('error')}); waiting up "
-                                          f"to {SOAK_BLIND_FOR // 60} minutes for {self.node} to read again")
+        self.unrated(node, check, f"gave no answer in the {check} check ({r.get('error')})")
+
+    def unrated(self, node, check, what):
+        """The end of a check that has nothing to rate the kernel by: read in another boot, the
+        node went down with the kernel and `check` failed; in the same boot the job stops
+        without a rating."""
+        self.run.log('checks', 'running', f"{node} {what}; waiting up to {SOAK_BLIND_FOR // 60} minutes for "
+                                          f"{self.node} to read again")
         self.look('checks', check, [self.node], _now(), lambda: LOOK_EVERY)
-        raise nodejobs.StepFailed('checks', f"{node} gave no answer in the {check} check ({r.get('error')}), and "
-                                            f"{self.node} still runs the boot it came up in: {self.kernel} is not rated")
+        raise nodejobs.StepFailed('checks', f"{node} {what}, and {self.node} still runs the boot it came up in: "
+                                            f"{self.kernel} is not rated")
 
     def look(self, step, check, nodes, seen, pause):
         """The probes of `nodes` once one reads the node, a look every pause() seconds. A node
@@ -765,6 +771,9 @@ class _Qualify:
         self.mark('punch_hole', True, f"{pd['blocks_before'] - pd['blocks_after']} blocks freed by the hole")
         self.clean('checks')
         km = self.ask(node, ocfs2_steps.kq('kmsg'), 'kmsg')
+        if km.get('ok') and km.get('errors') is None:
+            # a log too long to read whole, or a dmesg that did not answer: no answer either
+            self.unrated(node, 'kmsg', f"could not read its kernel log whole ({km.get('unread')})")
         if not km.get('ok') or km.get('errors'):
             raise _Failed('kmsg', km.get('error') or f"{km['errors']} ERROR line(s): " + '; '.join(km['lines'][:2]))
         self.mark('kmsg', True, 'no ERROR of o2hb, o2net, the DLM or OCFS2 since boot'

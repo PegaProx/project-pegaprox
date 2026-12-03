@@ -516,7 +516,9 @@ def _kmsg(look, names, since):
         if not todo:
             continue
         # what a node logged before the domain existed is not about it
-        lines = _kinds(E.kmsg_lines(k['lines'], look.domain), {row[0] for row in todo})
+        kept = E.kmsg_lines(k['lines'], look.domain)
+        lines = _kinds(kept, {row[0] for row in todo})
+        span = E.kmsg_since(k, kept)
         devs = _devices(look, p) if any(row[0] in DEVICE_KINDS for row in todo) else None
         for kind, code, gravity, what, means in todo:
             got = lines[kind]
@@ -533,8 +535,8 @@ def _kmsg(look, names, since):
                 extra = f" ({', '.join(regs)})" if regs else ' (of a heartbeat region the lines do not name)'
             elif kind in DEVICE_KINDS and P.kmsg_device(last) is None:
                 extra = ' (the line names no device, so it may be about another LUN of the node)'
-            out.append(E.item(code, sev, f"{n} logged {len(got)} {what}{extra}, the last at {_when(at)}: {means}. "
-                                         f"Last: {last[:160]}", node=n, count=len(got), at=at))
+            out.append(E.item(code, sev, f"{n} logged {len(got)} {what}{extra}{span}, the last at {_when(at)}: "
+                                         f"{means}. Last: {last[:160]}", node=n, count=len(got), at=at))
     return out
 
 

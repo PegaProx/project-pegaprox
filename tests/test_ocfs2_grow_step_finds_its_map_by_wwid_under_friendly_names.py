@@ -13,6 +13,7 @@ MK Dec 2026
 """
 import calendar
 import os
+import time
 
 import pytest
 
@@ -251,6 +252,48 @@ def test_kernel_line_times_are_put_right_by_the_clock_drift(node):
     # dated 10:00:00, it was logged at 10:00:20: after the time given
     res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at))
     assert res['ok'] and res['kmsg'] == 1, res
+
+
+def _iso_log(lines, start=calendar.timegm((2026, 12, 1, 9, 0, 0))):
+    """dmesg --time-format iso, one line a second from `start`."""
+    return '\n'.join(time.strftime('%Y-%m-%dT%H:%M:%S,000000+00:00 ', time.gmtime(start + i)) + ln
+                     for i, ln in enumerate(lines))
+
+
+def test_a_long_log_is_read_up_to_its_last_line(node):
+    # the SAN attach alone passes 64 KiB seconds after boot; the grow's line is the newest
+    lines = [f'sd 5:0:0:{k % 16}: Attached scsi generic sg{k % 16} type 0' for k in range(3000)]
+    log = _iso_log(lines + [f'{node.dm}: attempt to access beyond end of device'])
+    assert len(log) > 3 * 65536
+    node.set('dmesg', log)
+    at = calendar.timegm((2026, 12, 1, 9, 50, 0))
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at))
+    assert res['ok'] and res['kmsg'] == 1 and 'beyond end of device' in res['kmsg_lines'][0], res
+
+
+def test_more_lines_since_the_time_given_than_the_step_reads_are_unknown(node):
+    orphan = ('(kworker/u16:0,252354,2):ocfs2_validate_inode_block:1479 ERROR: Invalid dinode #8257858: Corrupt '
+              'state (nlink = 0 or mode = 33188) detected!')
+    dev = f'{node.dm}: attempt to access beyond end of device'
+    node.set('dmesg', _iso_log([orphan] * 500 + [dev]))
+    # the 201 newest reach back before the time given: whole
+    at = calendar.timegm((2026, 12, 1, 9, 8, 0))
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at))
+    assert res['ok'] and (res['kmsg'], res['kmsg_orphans']) == (1, 20), res
+    # they do not: what dropped may be newer than the time, so the count is no answer
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=at - 3600))
+    assert res['ok'] and res['kmsg'] is None and res['kmsg_orphans'] == 0 and res['kmsg_lines'] == [], res
+
+
+def test_kernel_lines_the_cap_cuts_are_unknown(node):
+    # 201 lines of 300 bytes stay below 64 KiB; a smaller cap shows what a cut does
+    node.set('dmesg', _iso_log([f'{node.dm}: attempt to access beyond end of device'] * 60))
+    call = T.grow_measure(DATA, STOREID, DATA_UUID, since=0)
+    script = T.script('grow').replace('-lt 65536 ]', '-lt 2000 ]')
+    assert script != T.script('grow')
+    out = node.run_text(script, data=call.data, timeout=120)
+    res = T.parse(call, out.returncode, out.stdout, out.stderr)
+    assert res['ok'] and res['kmsg'] is None, res
 
 
 # --- the answer, read strictly -------------------------------------------------------------

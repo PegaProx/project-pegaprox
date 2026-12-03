@@ -2074,6 +2074,9 @@ def parse_blockdev(sec):
     return _blank('ok', maps=maps, mounted=sorted(mounted), swaps=swaps)
 
 
+# the newest kernel lines _kmsg keeps (tail -n 301, its end line with them). When it kept that
+# many, older ones may have dropped, and a count over them covers only the time they span
+KMSG_KEEP = 300
 _KCLOCK = re.compile(r'^~~kclock ([0-9]{1,15}(?:\.[0-9]{1,9})?) ([0-9]{1,15}(?:\.[0-9]{1,9})?)\Z')
 _ISO_HEAD = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})(?= |\Z)')
 # drift below this is left alone: a line keeps the time dmesg gave it
@@ -2096,12 +2099,13 @@ def _shifted(line, secs):
     return stamp + line[m.end():]
 
 
-@_defaults(lines=[], counts={}, last={}, clock_drift_s=None)
+@_defaults(lines=[], counts={}, last={}, clock_drift_s=None, full=False)
 def parse_kmsg(sec):
-    """lines [str] (the filtered kernel messages, oldest first, at most 300), counts {kind:
+    """lines [str] (the filtered kernel messages, oldest first, at most KMSG_KEEP), counts {kind:
     int} and last {kind: line} for every kind of KMSG_KINDS. clock_drift_s: how far dmesg's
     times run early (ktime minus cpu_clk), None where the node did not say; from half a second
-    on, the times of the lines are put right by it."""
+    on, the times of the lines are put right by it. full: the probe kept KMSG_KEEP lines, so
+    older ones may be gone."""
     lines, bad = _body(sec, parse_kmsg.defaults)
     if bad:
         return bad
@@ -2114,10 +2118,15 @@ def parse_kmsg(sec):
     if not lines or not re.match(r'^~~klog 0\Z', lines[-1]):
         raise _Odd('the kernel log could not be read')
     kept = [ln for ln in lines[:-1] if ln.strip()]
+    full = len(kept) >= KMSG_KEEP
+    # the oldest line of a full window may be the status line of a refused orphan whose own
+    # line dropped out: alone it would count as an OCFS2 error
+    if full and _ORPHAN_STATUS.search(kept[0]):
+        kept = kept[1:]
     if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
         kept = [_shifted(ln, drift) for ln in kept]
     counts, last = kmsg_counts(kept)
-    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift)
+    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift, full=full)
 
 
 def _task(line):

@@ -2142,10 +2142,18 @@ _fs_state() {
 }
 # shellcheck disable=SC2317,SC2329 # through _bounded
 _df() { df -B1 --output=size,used -- "$MP"; }
+# the newest kernel lines that match $1, one more than a grow judges: the lines since the time
+# given are whole when the oldest of them is older. They are picked before _bounded caps what
+# it keeps, the whole log is past 64 KiB seconds after boot
 # shellcheck disable=SC2317,SC2329
-_dmesg() { dmesg --time-format iso; }
+_dmesg() {
+  local -a st
+  dmesg --time-format iso 2>/dev/null | grep -a -E -e "$1" | tail -n 201 | cut -c1-300
+  st=("${PIPESTATUS[@]}")
+  [ "${st[0]}" = 0 ] && [ "${st[1]}" -le 1 ] && [ "${st[2]}" = 0 ] && [ "${st[3]}" = 0 ]
+}
 _facts() {
-  local i size used t line n=0 o=0 k since=${DOC[SINCE]:-0} at rx
+  local i size used t line n=0 o=0 k since=${DOC[SINCE]:-0} at rx m=0 first=
   printf 'clock %s\n' "$(date +%s)"
   printf 'map %s %s %s\n' "$NAME" "$DM" "$(_bytes_of "$DM")"
   for i in "${!PDEV[@]}"; do
@@ -2170,11 +2178,11 @@ _facts() {
   t=0
   pgrep -x tunefs.ocfs2 >/dev/null 2>&1 || t=$?
   case $t in 0) printf 'tunefsproc running\n' ;; 1) printf 'tunefsproc none\n' ;; *) printf 'tunefsproc unknown\n' ;; esac
-  _bounded 10 _dmesg
-  if [ "$RC" != 0 ]; then
+  rx="beyond end of device|ocfs2.*ERROR|OCFS2.*ERROR|I/O error, dev ${DM}[^0-9]"
+  _bounded 10 _dmesg "$rx"
+  if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then
     printf 'kmsg unknown\n'
   else
-    rx="beyond end of device|ocfs2.*ERROR|OCFS2.*ERROR|I/O error, dev ${DM}[^0-9]"
     # dmesg dates its lines from the monotonic clock, the kernel stamps them with cpu_clk: on a
     # long-running VM the dates run early by seconds, so they are put right before the compare
     local drift
@@ -2184,20 +2192,28 @@ _facts() {
     local -a hits=()
     while IFS= read -r line; do
       [[ $line =~ $rx ]] || continue
+      m=$((m + 1))
       k=0
       _orphan "$line" || k=$?
       at=$(date -d "${line%% *}" +%s 2>/dev/null || echo 0)
       if ! [[ $at =~ ^[0-9]{1,12}$ ]]; then continue; fi
       at=$((at + drift))
+      [ -n "$first" ] || first=$at
       if [ "$at" -lt "$since" ]; then continue; fi
       # a refused orphan and its status line are a note, no error of the device
       case $k in 0) o=$((o + 1)); continue ;; 2) continue ;; esac
       n=$((n + 1))
       [ "${#hits[@]}" -ge 5 ] || hits+=("$line")
     done <<< "$OUT"
-    printf 'kmsg %s\n' "$n"
-    printf 'kmsgorphan %s\n' "$o"
-    for line in "${hits[@]}"; do printf 'kmsgline %s\n' "$(_safe "$line")"; done
+    # all 201 there: older ones may have dropped, which only matters when they could be newer
+    # than the time given
+    if [ "$m" -gt 200 ] && { [ -z "$first" ] || [ "$first" -ge "$since" ]; }; then
+      printf 'kmsg unknown\n'
+    else
+      printf 'kmsg %s\n' "$n"
+      printf 'kmsgorphan %s\n' "$o"
+      for line in "${hits[@]}"; do printf 'kmsgline %s\n' "$(_safe "$line")"; done
+    fi
   fi
   printf 'kernel %s\n' "$(_safe "$(uname -r 2>/dev/null || echo -)")"
 }
@@ -2902,6 +2918,14 @@ _KQ = r'''_key() {
     *) return 1 ;;
   esac
 }
+# shellcheck disable=SC2317,SC2329 # through _bounded
+_kerrors() {
+  local -a st
+  dmesg 2>/dev/null | grep -a -e ERROR | grep -a -E -e 'o2hb|o2net|o2cb|o2dlm|dlm_|dlm:|ocfs2|OCFS2'
+  st=("${PIPESTATUS[@]}")
+  # grep finds nothing on a clean boot; dmesg itself has to answer
+  [ "${st[0]}" = 0 ] && [ "${st[1]}" -le 1 ] && [ "${st[2]}" -le 1 ]
+}
 _doc
 _need ACTION
 ACTION=${DOC[ACTION]}
@@ -2912,9 +2936,13 @@ if [ "$ACTION" = modules ]; then
   _end ok 0
 fi
 if [ "$ACTION" = kmsg ]; then
-  # ERROR lines of the cluster stack since this boot; the ring buffer is all a boot keeps
-  _bounded 30 dmesg
-  if [ "$RC" != 0 ] || [ "$CUT" != 0 ]; then _fail "dmesg did not answer whole (exit $RC)"; fi
+  # ERROR lines of the cluster stack since this boot; the ring buffer is all a boot keeps.
+  # The job rebooted the node into the kernel it checks, so every line is that kernel's, its
+  # join at boot too. Only those lines pass the pipe: the whole log is past 64 KiB seconds
+  # after boot. A log that cannot be read whole tells nothing about the kernel
+  _bounded 30 _kerrors
+  if [ "$RC" != 0 ]; then printf 'unread dmesg ended with exit %s\n' "$RC"; _end ok 0; fi
+  if [ "$CUT" != 0 ]; then printf 'unread its ERROR lines of the cluster stack pass 64 KiB\n'; _end ok 0; fi
   n=0
   o=0
   while IFS= read -r l; do
@@ -3420,7 +3448,8 @@ def grow_measure(wwid, storeid, uuid, since=None):
     multipathd calls it), every path with its state and size, the mount, the volume in
     debugfs and a recovery, df, a running tunefs.ocfs2, the kernel lines since `since` (the
     node's clock) that a grow must not leave behind (a refused orphan and its status line are
-    counted apart, in kmsg_orphans: they are no error of the device), the running kernel."""
+    counted apart, in kmsg_orphans: they are no error of the device; None when more came since
+    then than the step reads), the running kernel."""
     extra = []
     if since is not None:
         if type(since) is not int or not 0 <= since < 10 ** 12:
@@ -3670,7 +3699,8 @@ def kq(action, storeid=None, job=None, name=None, sha=None, side=None, turn=None
     pingpong (`count` creates and renames of `side` in turn `turn` in one shared directory, and
     how many the directory holds), clean (the directory gone); kmsg reads the ERROR lines of
     the cluster stack since boot (a refused orphan and its status line count as orphans, not as
-    errors), modules which of P.BOOT_MODULES are loaded; neither needs a datastore."""
+    errors; `errors` stays None and `unread` says why when dmesg did not answer or those lines
+    pass 64 KiB), modules which of P.BOOT_MODULES are loaded; neither needs a datastore."""
     if action not in KQ_ACTIONS:
         _err(f'{action!r} is no part of a kernel check')
     pairs, values = [('ACTION', action)], {'action': action}
@@ -3880,6 +3910,7 @@ _LINES = {
         'punched': re.compile(r'^punched ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})$'),
         'errors': re.compile(r'^errors ([0-9]{1,9})$'),
         'orphans': re.compile(r'^orphans ([0-9]{1,9})$'),
+        'unread': re.compile(rf'^unread ({_SAFE}{{1,120}})$'),
         'line': re.compile(rf'^line ({_SAFE}{{0,300}})$'),
         'cleaned': re.compile(r'^(cleaned)$'),
         'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
@@ -4697,7 +4728,7 @@ def _p_kernel(call, res, got):
 def _p_kq(call, res, got):
     v = call.values
     res.update(sha=None, match=None, seen=None, cloned=False, punched=None, errors=None, orphans=0, lines=[],
-               cleaned=False, modules=None)
+               cleaned=False, modules=None, unread=None)
     told = set()
     for verb, m in got:
         if verb == 'line':
@@ -4727,6 +4758,8 @@ def _p_kq(call, res, got):
             res['errors'] = int(m.group(1))
         elif verb == 'orphans':
             res['orphans'] = int(m.group(1))
+        elif verb == 'unread':
+            res['unread'] = m.group(1)
         elif verb == 'cleaned':
             res['cleaned'] = True
     if res['status'] != 'ok':
@@ -4738,6 +4771,12 @@ def _p_kq(call, res, got):
         return
     need = {'write': 'sum', 'verify': 'match', 'pingpong': 'seen', 'reflink': 'cloned', 'punch': 'punched',
             'kmsg': 'errors', 'clean': 'cleaned'}[v['action']]
+    # a kernel log the step could not read whole comes without a count, and without lines
+    if v['action'] == 'kmsg' and 'unread' in told:
+        if told != {'unread'} or res['lines']:
+            raise _Odd('a kernel log that was not read comes with counts')
+        res['_complete'] = True
+        return
     # the refused orphans come with the kernel log alone, as a note beside its errors
     if told - ({'orphans'} if v['action'] == 'kmsg' else set()) != {need}:
         raise _Odd(f'the answer of {v["action"]} is not {need} alone')

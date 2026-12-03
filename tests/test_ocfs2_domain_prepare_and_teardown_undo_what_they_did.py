@@ -164,6 +164,12 @@ def test_a_plan_refuses_what_it_must_not_do(env, change, code):
     assert p['ok'] is False and code in {r['code'] for r in p['refusals']}
 
 
+def test_two_nodes_are_refused_with_the_reason(env):
+    p = plan(env, 'domain-create', dict(DOMAIN_PARAMS, nodes=['node1', 'node2'])).public()
+    said = next(r['message'] for r in p['refusals'] if r['code'] == 'domain_too_small')
+    assert 'fences both sides' in said and 'QDevice' in said and 'HA watchdog' in said, said
+
+
 @pytest.mark.parametrize('change,code', [
     ({'hb': N.HB + [N.FREE, N.THICK, N.DATA], 'arrays': list('abcdef')}, 'hb_count'),
     ({'nodes': [f'node{k}' for k in range(1, 10)]}, 'domain_too_large'),

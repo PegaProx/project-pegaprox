@@ -65,6 +65,14 @@ def test_fewer_than_three_nodes_are_refused(names, code):
     assert code in codes(run(nodes=names), 'refusal')
 
 
+def test_two_nodes_are_refused_with_why_a_split_fences_both():
+    # o2cb and Corosync count their quorum apart, and a QDevice votes in Corosync only
+    (r,) = by_code(run(nodes=['node1', 'node2']), 'domain_too_small')
+    for said in ('fences both sides', 'apart from Corosync', 'lowest o2cb number', 'QDevice', 'HA watchdog',
+                 'o2quo fences the other', 'third node'):
+        assert said in r['message'], said
+
+
 def test_more_than_the_limit_is_refused_and_an_even_count_warned():
     assert 'domain_too_large' in codes(run(max_nodes=2), 'refusal')
     probes = domain(**FRESH)

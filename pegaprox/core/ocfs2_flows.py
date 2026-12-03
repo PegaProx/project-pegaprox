@@ -652,8 +652,10 @@ def _plan_domain_create(p, reaches):
     if data in hb:
         p.add(_item('lun_twice', 'refusal', f'{data} is the datastore LUN and a heartbeat LUN at once.'))
     if not ocfs2_eval.MIN_NODES <= len(nodes) <= ocfs2_eval.MAX_NODES:
-        p.add(_item('domain_too_small' if len(nodes) < ocfs2_eval.MIN_NODES else 'domain_too_large', 'refusal',
-                    f'A domain has {ocfs2_eval.MIN_NODES} to {ocfs2_eval.MAX_NODES} nodes, {len(nodes)} chosen.'))
+        small = len(nodes) < ocfs2_eval.MIN_NODES
+        p.add(_item('domain_too_small' if small else 'domain_too_large', 'refusal',
+                    f'A domain has {ocfs2_eval.MIN_NODES} to {ocfs2_eval.MAX_NODES} nodes, {len(nodes)} chosen.'
+                    + (f' With two, a split fences both sides. {ocfs2_eval.TWO_NODES_WHY}' if small else '')))
     if {'hb_count', 'lun_twice', 'domain_too_small', 'domain_too_large'} & {i['code'] for i in p.refusals}:
         # every LUN gets a deep check on every node below, hundreds of MiB each: not for a
         # plan that is refused whatever they find
