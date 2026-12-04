@@ -16,8 +16,9 @@ from, and the search hands it out under the same per-guest check as the config.
 An entry is keyed by the guest id, and PVE gives a freed id to the next new guest. So
 an entry keeps the name its config had, and an entry whose guest now goes by another
 name is not handed out and is read again first. A list the index read before the guest
-last started is not handed out either (ran_before): the guest that has the id now may
-be another one, going by the same name or by none. PegaProx drops the entry itself
+last started, or while the guest was in another state, is not handed out either
+(ran_before, other_state): the guest that has the id now may be another one, going by
+the same name or by none. PegaProx drops the entry itself
 where it deletes a guest or puts a new one on an id.
 
 MK Dec 2026 (#1404) - an entry also holds the volumes the config names (disks), for
@@ -272,15 +273,32 @@ def ran_before(entry, uptime, now=None):
     return uptime + RESTART_SLACK < now - float(entry.get('read', entry.get('at', now)) or now)
 
 
-def ingest(cluster_id, vm_type, vmid, cfg):
-    """Take a guest config that was read anyway. Never raises: a caller reads configs for
-    something else and must not fail over the index."""
+def other_state(entry, status):
+    """True when the resource list shows the guest in another state than at the read:
+    it was started or stopped since, or another guest has the id now. A guest that is
+    stopped has no uptime to tell by, so here the state does it: an entry read while the
+    guest ran is not the stopped guest's. An entry read without its state is not a
+    stopped guest's either. The list saying 'unknown', or nothing, says nothing."""
+    seen = (entry or {}).get('status')
+    now = str(status or '').strip().lower()
+    if not now or now == 'unknown':
+        return False
+    return now == 'stopped' if not seen else seen.strip().lower() != now
+
+
+def ingest(cluster_id, vm_type, vmid, cfg, status=None):
+    """Take a guest config that was read anyway. `status` is the state the resource list
+    showed for the guest at the read (running, stopped): a guest in another state now is
+    not trusted with this entry (other_state). Never raises: a caller reads configs for
+    "something else and must not fail over the index."""
     try:
         if vm_type not in ('qemu', 'lxc') or not isinstance(cfg, dict):
             return
         entry = parse_config(vm_type, cfg)
         entry['name'] = _config_name(vm_type, cfg)
         entry['at'] = entry['read'] = time.monotonic()
+        if status:
+            entry['status'] = status
         with _lock:
             _index.setdefault(cluster_id, {})[(vm_type, int(vmid))] = entry
     except Exception as e:
@@ -391,10 +409,11 @@ def _due(cluster_id, rows, entries, now):
     return never + [(key, node) for _, key, node in stale]
 
 
-def _read_config(mgr, cluster_id, key, node, asked=None):
+def _read_config(mgr, cluster_id, key, node, asked=None, status=None):
     """Read one guest config into the index. False when the request got no answer at all,
     None when a read of this guest is under way already: two exports at a time, or an
-    export and the refresher, ask Proxmox VE for one config once."""
+    export and the refresher, ask Proxmox VE for one config once. `status` is the state
+    the resource list shows for the guest, kept with the entry."""
     vm_type, vmid = key
     with _lock:
         # MK Dec 2026 (#1404) - held from before the request until its answer is taken, and
@@ -408,7 +427,7 @@ def _read_config(mgr, cluster_id, key, node, asked=None):
         resp = mgr._api_get(url, timeout=READ_TIMEOUT)
         answered = True
         if resp is not None and getattr(resp, 'status_code', 0) == 200:
-            ingest(cluster_id, vm_type, vmid, resp.json().get('data') or {})
+            ingest(cluster_id, vm_type, vmid, resp.json().get('data') or {}, status)
             return True
     except Exception as e:
         logging.debug(f"[guest-index] {cluster_id}/{vm_type}/{vmid}: {e}")
@@ -423,16 +442,19 @@ def _drain(queues, budget, deadline):
     """Read the configs of `queues` round robin, so one large cluster does not take
     every read: at most `budget`, and no new read once `deadline` seconds are over.
     An item of a queue is (key, node), or (key, node, the name the resource list shows for
-    the guest). A guest another read is under way for is left to that read. Returns how
-    many configs were read."""
+    the guest). A queue is (cluster_id, manager, due list), or with a fourth element the
+    state the resource list shows for each guest, {(vm_type, vmid): status}, which is kept
+    with the entry. A guest another read is under way for is left to that read. Returns
+    how many configs were read."""
     read, stop_at = 0, time.monotonic() + deadline
     while queues and read < budget and time.monotonic() < stop_at:
         for item in list(queues):
-            cid, mgr, due = item
+            cid, mgr, due = item[:3]
+            states = item[3] if len(item) > 3 else {}
             if read >= budget or time.monotonic() >= stop_at:
                 break
             key, node, aimed = (due.pop(0) + (None,))[:3]
-            got = _read_config(mgr, cid, key, node, aimed)
+            got = _read_config(mgr, cid, key, node, aimed, states.get(key) if states else None)
             if got is not None:
                 read += 1
                 if not got:
@@ -446,8 +468,9 @@ def _drain(queues, budget, deadline):
 def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
     """[(key, node, name)] of the Proxmox guests in `rows` whose config an export that asks
     for the disks is to read: first those without a usable list (never asked about, a
-    read that failed, read from a guest of another name, or read before the guest last
-    started), in the order of `rows`, then those with the oldest lists. The name is the
+    read that failed, read from a guest of another name, read before the guest last
+    started, or read while it was in another state), in the order of `rows`, then those
+    with the oldest lists. The name is the
     one the resource list shows for the guest when its entry is read from a guest of
     another name, else None. One asked about less than `fresh` seconds ago is left
     alone, whatever came of it: an entry of another name is due at once, until a read
@@ -475,11 +498,11 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
             if not asked_now:
                 due.append((key, node, None))
         elif (not lists_as(entry, vm_type, vmid, r.get('name'))
-              or ran_before(entry, r.get('uptime'), now)):
-            # MK Dec 2026 (#1404) - read from a guest of another name, or before this one
-            # started: due at once, unless a read aimed at this very guest failed a moment
-            # ago; a guest whose config cannot be read must not take the first read of
-            # every export from the others
+              or ran_before(entry, r.get('uptime'), now) or other_state(entry, r.get('status'))):
+            # MK Dec 2026 (#1404) - read from a guest of another name, before this one
+            # started, or in another state than it is in: due at once, unless a read aimed
+            # at this very guest failed a moment ago; a guest whose config cannot be read
+            # must not take the first read of every export from the others
             listed = listed_name(vm_type, vmid, r.get('name'))
             if not (asked_now and entry.get('asked') == listed):
                 due.append((key, node, listed))
@@ -489,14 +512,31 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
     return due + [(key, node, None) for _, key, node in old]
 
 
+def states_of(rows):
+    """{(vm_type, vmid): status} of the guest rows of a resource list: the state each
+    guest is in when its config is read, which is kept with its entry."""
+    out = {}
+    for r in rows:
+        if isinstance(r, dict) and r.get('type') in ('qemu', 'lxc') and str(r.get('vmid', '')).isdigit():
+            out[(r['type'], int(r['vmid']))] = r.get('status')
+    return out
+
+
 def top_up(queues, budget=DISKS_BUDGET, deadline=DISKS_DEADLINE):
     """Fill the index in for an export that asks for the disks: `queues` is
-    [(cluster_id, mgr, due_disks(...))] of the guests in the export. Bounded like a
-    refresher pass, so a large estate is never asked one request per guest at once;
-    the export counts the guests it still has no list for. Returns how many configs
-    it read. Never raises: an export must not fail over the index."""
+    [(cluster_id, mgr, due_disks(...))] of the guests in the export, or with the rows
+    of the guest list as a fourth element, which say what state each guest is in.
+    Bounded like a refresher pass, so a large estate is never asked one request per
+    guest at once; the export counts the guests it still has no list for. Returns how
+    many configs it read. Never raises: an export must not fail over the index."""
     try:
-        return _drain([(cid, mgr, list(due)) for cid, mgr, due in queues if due], budget, deadline)
+        drained = []
+        for item in queues:
+            cid, mgr, due = item[:3]
+            if due:
+                drained.append((cid, mgr, list(due), states_of(item[3])) if len(item) > 3
+                                else (cid, mgr, list(due)))
+        return _drain(drained, budget, deadline)
     except Exception as e:
         logging.debug(f"[guest-index] top up stopped: {e}")
         return 0
@@ -531,7 +571,7 @@ def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
             forget(cid, keep)
         due = _due(cid, rows, snapshot(cid), now)
         if due:
-            queues.append((cid, mgr, due))
+            queues.append((cid, mgr, due, states_of(rows)))
     # round robin, so one large cluster does not take every pass
     return _drain(queues, budget, deadline)
 

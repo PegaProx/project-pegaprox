@@ -517,6 +517,13 @@ def test_a_nameless_guest_on_the_id_of_a_named_one_is_read_before_anything_is_ha
 
 # --- a guest that started since the index read it ---------------------------------------------
 
+def _ingest_in_state(cluster_id, vm_type, vmid, cfg, status):
+    """ingest with the state the list showed for the guest at the read."""
+    assert 'status' in inspect.signature(guest_index.ingest).parameters, \
+        'the index does not keep the state a guest was read in'
+    guest_index.ingest(cluster_id, vm_type, vmid, cfg, status)
+
+
 def _read_earlier(cluster_id, key, seconds):
     """Move the read of one entry into the past by seconds: the time of the ask that
     waits since, and that of the read itself where the entry says so."""
@@ -614,13 +621,108 @@ def test_a_guest_that_merely_restarted_is_read_once_more_and_then_listed_as_befo
     assert _reads(estate.c1) == reads
 
 
-def test_a_guest_on_a_freed_id_that_is_not_started_yet_shows_the_old_list_until_the_next_read(estate):
-    """The limit of the rule: a guest that is stopped has no uptime to tell by. Created on
-    the id of a deleted guest and not started yet, it is listed with the volumes of that
-    guest until the index reads again, which an export does once the entry is older than
-    the freshness."""
+def test_a_guest_in_another_state_than_at_the_read_is_not_trusted_with_the_old_list():
+    """A guest that is stopped has no uptime to tell by, so the state the list shows does
+    it: a list read while the guest ran is not the stopped guest's, and the other way
+    round. The list saying nothing, or 'unknown', says nothing."""
+    other = getattr(guest_index, 'other_state', None)
+    assert other, 'the index cannot tell a guest that is in another state than at the read'
+    running = {'name': 'web01', 'status': 'running'}
+    stopped = {'name': 'web01', 'status': 'stopped'}
+    assert other(running, 'stopped') and other(stopped, 'running') and other(stopped, 'paused')
+    assert not other(running, 'running') and not other(stopped, 'stopped')
+    assert not other(running, 'unknown') and not other(running, '') and not other(running, None)
+    # an entry read without its state, or no entry, is no stopped guest's
+    assert other({'name': 'web01'}, 'stopped') and other(None, 'stopped')
+    assert not other({'name': 'web01'}, 'running') and not other(None, 'running')
+
+
+def test_a_guest_that_was_started_or_stopped_since_the_read_is_read_at_once():
+    """Read while it ran, stopped now: due at once, as after a restart; the read that then
+    fails holds the guest like any other that was asked about a moment ago."""
+    _ingest_in_state('c1', 'qemu', 101, dict(WEB, scsi0='old-lvm:vm-101-disk-9,size=1G'), 'running')
+    _read_earlier('c1', ('qemu', 101), 200)
+    stopped = {'vmid': 101, 'type': 'qemu', 'node': 'pve1', 'name': 'web01', 'status': 'stopped', 'uptime': 0}
+    assert guest_index.due_disks('c1', [stopped]) == [(('qemu', 101), 'pve1', 'web01')]
+    # the state it was read in stays with the entry through a failed read
+    guest_index._mark_tried('c1', ('qemu', 101), 'web01')
+    entry = guest_index.snapshot('c1')[('qemu', 101)]
+    assert (entry['status'], entry['asked']) == ('running', 'web01')
+    assert guest_index.due_disks('c1', [stopped]) == []
+    # in the state it was read in: nothing to read
+    running = dict(stopped, status='running', uptime=9000)
+    assert guest_index.due_disks('c1', [running]) == []
+
+
+def test_the_state_a_guest_was_read_in_is_kept_with_its_entry(estate, monkeypatch):
+    """Every read of the index that works from a guest list keeps the state the list
+    showed: by an export, by the refresher, by the drift sweep."""
     _serve_all(estate)
-    guest_index.ingest('c1', 'qemu', 101, dict(WEB, scsi0='secret:vm-101-disk-9,size=1G'))
+    assert _inventory(_admin(estate), '?disks=1')[0] == 200
+    got = guest_index.snapshot('c1')
+    assert (got[('qemu', 101)].get('status'), got[('qemu', 103)].get('status')) == ('running', 'stopped'), \
+        'an export does not keep the state of the guest it read'
+    # the refresher: read again once its entry is older than it lets one get
+    _age('c1', {('qemu', 101): time.monotonic() - guest_index.STALE_AFTER - 1})
+    monkeypatch.setattr(guest_index, 'cluster_managers', {'c1': estate.c1})
+    guest_index.refresh_pass()
+    assert guest_index.snapshot('c1')[('qemu', 101)].get('status') == 'running', 'the refresher does not keep the state'
+    # the drift sweep, which reads the same configs for its own sake
+    from pegaprox.api import drift
+    from test_guest_search_index import CONFIGS as _configs, VMS as _vms
+    from test_guest_search_index import _Pve as _DriftPve
+    guest_index.forget('c1')
+    drift._fetch_state(_DriftPve([dict(v) for v in _vms], _configs), 'c1')
+    got = guest_index.snapshot('c1')
+    assert sorted((k, v.get('status')) for k, v in got.items()) == [
+        (('lxc', 900), 'stopped'), (('qemu', 100), 'running'), (('qemu', 101), 'stopped')]
+
+
+def test_a_stopped_guest_on_a_freed_id_is_told_apart_when_the_old_one_ran(estate):
+    """A guest deleted outside PegaProx and another one on its id, stopped and named the
+    same: no uptime tells them apart, the state does. The list read while the old guest
+    ran is not handed out."""
+    _serve_all(estate)
+    _ingest_in_state('c1', 'qemu', 101, dict(WEB, scsi0='secret:vm-101-disk-9,size=1G'), 'running')
+    _read_earlier('c1', ('qemu', 101), 200)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], status='stopped', uptime=0), dict(C1_GUESTS[1]),
+                                     dict(C1_GUESTS[2])])
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    c = _admin(estate)
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    assert '/nodes/pve1/qemu/101/config' in estate.c1.calls
+    # the failed read does not make the old list good
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    # the config answers: the new guest's list
+    _serve(estate.c1, 'pve1', 'qemu', 101, WEB)
+    _age('c1', {('qemu', 101): _stale()})
+    web = _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm'])
+
+
+def test_a_stopped_guest_whose_entry_says_no_state_is_read_again_first(estate):
+    """An entry made where the guest's state was not at hand (a config opened in the
+    interface) is no stopped guest's list: the export reads the config again, once."""
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    _read_earlier('c1', ('qemu', 101), 200)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], status='stopped', uptime=0), dict(C1_GUESTS[1]),
+                                     dict(C1_GUESTS[2])])
+    c = _admin(estate)
+    _inventory(c, '?disks=1')
+    assert guest_index.snapshot('c1')[('qemu', 101)].get('status') == 'stopped'
+    reads = len(estate.c1.calls)
+    assert _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)['disks_state'] == 'ok'
+    assert not [p for p in estate.c1.calls[reads:] if p.endswith('/config')], 'the guest was read again'
+
+
+def test_the_limit_a_stopped_guest_on_a_freed_id_shows_the_old_list_when_the_old_one_was_stopped_too(estate):
+    """What remains: the old guest was stopped when it was read, and the new one is
+    stopped too, named the same or not named at all. Nothing tells the two apart before
+    the next read, which an export does once the entry is older than the freshness."""
+    _serve_all(estate)
+    _ingest_in_state('c1', 'qemu', 101, dict(WEB, scsi0='secret:vm-101-disk-9,size=1G'), 'stopped')
     _read_earlier('c1', ('qemu', 101), 200)
     estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], status='stopped', uptime=0), dict(C1_GUESTS[1]),
                                      dict(C1_GUESTS[2])])
@@ -629,7 +731,7 @@ def test_a_guest_on_a_freed_id_that_is_not_started_yet_shows_the_old_list_until_
     reads = len(estate.c1.calls)
     web = _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)
     assert (web['disks_state'], [d['storage'] for d in web['disks']][:2]) == ('ok', ['local-lvm', 'secret']), \
-        'the limit is gone: a stopped guest on a freed id is told apart now'
+        'the limit is gone: two stopped guests on one id are told apart now'
     assert not [p for p in estate.c1.calls[reads:] if p.endswith('/config')], 'an export read the stopped guest'
     # the entry older than the freshness: read again, and from then on the new guest's
     _age('c1', {('qemu', 101): _stale()})
@@ -820,7 +922,10 @@ def test_the_route_says_what_it_reads_at_most_and_the_reference_says_what_the_fl
     # derives path parameters, the query is filled in by hand
     query = {p['name']: p for p in op.get('parameters', []) if p.get('in') == 'query'}
     assert set(query) == {'cluster', 'disks'}, 'the API reference does not name the query of the route'
-    assert query['disks']['schema'].get('enum') == ['1', 'true'], query['disks']
+    # 1 or true turns the disks on; anything else (0, no, off) leaves the answer as it is, so
+    # the schema names no enum: a client that validates would refuse a call the route takes
+    assert 'enum' not in query['disks']['schema'], query['disks']
+    assert '1 or true' in query['disks']['description'] and 'Anything else' in query['disks']['description']
     assert not query['disks']['required'] and not query['cluster']['required']
 
 

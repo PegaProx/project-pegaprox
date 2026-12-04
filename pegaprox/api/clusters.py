@@ -3974,8 +3974,9 @@ def get_guest_inventory():
     without a list first, then those read more than five minutes ago, the oldest
     first. A guest asked about less than five minutes ago is left alone, whatever many
     exports ask. A guest whose config changed since the index read it is listed as it
-    was, until it is read again; a guest that started since then is not listed with
-    those disks, for another guest may have its id now."""
+    was, until it is read again; a guest that started since then, or is stopped now
+    after running at the read, is not listed with those disks, for another guest may
+    have its id now."""
     from pegaprox.background import alert_events, guest_index
     from pegaprox.utils.concurrent import run_concurrent
     only = request.args.get('cluster') or None
@@ -4009,7 +4010,8 @@ def get_guest_inventory():
         if with_disks and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
             need = guest_index.due_disks(cid, rows)
             if need:
-                due.append((cid, mgr, need))
+                # the rows come along: the state each guest is in is kept with its entry
+                due.append((cid, mgr, need, rows))
     if due:
         guest_index.top_up(due)
 
@@ -4059,10 +4061,12 @@ def _guest_disks(mgr, index, g):
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'
     entry = index.get((g['type'], int(g['vmid'])))
-    # MK Dec 2026 (#1404) - a list read before this guest started is not handed out: what
-    # started under the id since may be another guest, named the same or not named at all
+    # MK Dec 2026 (#1404) - a list read before this guest started, or while it was in another
+    # state, is not handed out: the guest on the id since may be another one, named the
+    # same or not named at all
     known = bool(entry) and guest_index.lists_as(entry, g['type'], g['vmid'], g.get('name')) \
-        and not guest_index.ran_before(entry, g.get('uptime'))
+        and not guest_index.ran_before(entry, g.get('uptime')) \
+        and not guest_index.other_state(entry, g.get('status'))
     found = entry.get('disks') if known else None
     return (list(found), 'ok') if found is not None else (None, 'pending')
 
