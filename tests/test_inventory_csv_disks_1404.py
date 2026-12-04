@@ -565,6 +565,45 @@ def test_a_guest_whose_read_fails_takes_not_the_first_read_of_every_export(estat
     assert _with_disks(_inventory(c, '?disks=1')[1], 'c1', 102)['disks_state'] == 'ok'
 
 
+def test_a_config_is_asked_for_once_while_its_read_is_under_way(estate, monkeypatch):
+    """Two exports at a time, or an export and the refresher: while one read of a config
+    waits for its answer, a second read of the same guest sends nothing. The hold ends
+    with the read, also with one that fails and one that raises."""
+    _serve_all(estate)
+    real = estate.c1._api_get
+    seen = []
+
+    def during(path, **kw):
+        answer = real(path, **kw)
+        if path.endswith('/qemu/101/config'):
+            # what a second export asks for while this read waits
+            seen.append(guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1'))
+            seen.append(guest_index._read_config(estate.c1, 'c1', ('qemu', 103), 'pve2'))
+        return answer
+    monkeypatch.setattr(estate.c1, '_api_get', during)
+    assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is True
+    assert seen == [None, True], 'the guest was asked for twice, or another guest was held back'
+    assert _reads(estate.c1) == ['/nodes/pve1/qemu/101/config', '/nodes/pve2/qemu/103/config']
+    # after the read the guest is free again, also after a read that failed
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is True
+    assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is True
+
+    def down(path, **kw):
+        raise OSError('down')
+    monkeypatch.setattr(estate.c1, '_api_get', down)
+    assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is False
+    monkeypatch.setattr(estate.c1, '_api_get', real)
+    assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is True
+
+
+def test_the_top_up_counts_no_read_for_a_guest_left_to_another_read(estate, monkeypatch):
+    monkeypatch.setattr(guest_index, '_read_config', lambda *args, **kw: None)
+    read = guest_index.top_up([('c1', estate.c1, [(('qemu', 101), 'pve1'), (('lxc', 102), 'pve2')])],
+                              budget=5, deadline=30)
+    assert read == 0 and _reads(estate.c1) == []
+
+
 def test_an_export_reads_a_config_again_that_the_index_read_long_ago(estate):
     _serve_all(estate)
     # the index knows the guest with one disk less, read longer ago than the freshness

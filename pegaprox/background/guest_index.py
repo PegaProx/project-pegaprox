@@ -89,6 +89,7 @@ _NOT_AN_ADDRESS = ('dhcp', 'auto', 'manual')
 
 _lock = threading.Lock()
 _index = {}    # cluster_id -> {(vm_type, vmid): entry}
+_reading = set()   # (cluster_id, key) of the configs a read is under way for
 _thread = None
 
 
@@ -368,8 +369,16 @@ def _due(cluster_id, rows, entries, now):
 
 
 def _read_config(mgr, cluster_id, key, node, asked=None):
-    """Read one guest config into the index. False when the request got no answer at all."""
+    """Read one guest config into the index. False when the request got no answer at all,
+    None when a read of this guest is under way already: two exports at a time, or an
+    export and the refresher, ask Proxmox VE for one config once."""
     vm_type, vmid = key
+    with _lock:
+        # MK Dec 2026 (#1404) - held from before the request until its answer is taken, and
+        # released however the read ends
+        if (cluster_id, key) in _reading:
+            return None
+        _reading.add((cluster_id, key))
     url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vmid}/config"
     answered = False
     try:
@@ -380,6 +389,9 @@ def _read_config(mgr, cluster_id, key, node, asked=None):
             return True
     except Exception as e:
         logging.debug(f"[guest-index] {cluster_id}/{vm_type}/{vmid}: {e}")
+    finally:
+        with _lock:
+            _reading.discard((cluster_id, key))
     _mark_tried(cluster_id, key, asked)
     return answered
 
@@ -388,7 +400,8 @@ def _drain(queues, budget, deadline):
     """Read the configs of `queues` round robin, so one large cluster does not take
     every read: at most `budget`, and no new read once `deadline` seconds are over.
     An item of a queue is (key, node), or (key, node, the name the resource list shows for
-    the guest). Returns how many configs were read."""
+    the guest). A guest another read is under way for is left to that read. Returns how
+    many configs were read."""
     read, stop_at = 0, time.monotonic() + deadline
     while queues and read < budget and time.monotonic() < stop_at:
         for item in list(queues):
@@ -396,10 +409,12 @@ def _drain(queues, budget, deadline):
             if read >= budget or time.monotonic() >= stop_at:
                 break
             key, node, aimed = (due.pop(0) + (None,))[:3]
-            if not _read_config(mgr, cid, key, node, aimed):
-                # a node that let one read run into the timeout gets no second one this pass
-                due[:] = [d for d in due if d[1] != node]
-            read += 1
+            got = _read_config(mgr, cid, key, node, aimed)
+            if got is not None:
+                read += 1
+                if not got:
+                    # a node that let one read run into the timeout gets no second one this pass
+                    due[:] = [d for d in due if d[1] != node]
             if not due:
                 queues.remove(item)
     return read
