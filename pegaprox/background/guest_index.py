@@ -67,6 +67,8 @@ RESTART_SLACK = 120
 VOLUMES_MAX = 64
 
 _NET_KEY = re.compile(r'net\d+')
+# how a guest that sets no name is listed: 'VM 101', or 'CT102' for a container
+_STAND_IN = re.compile(r'(vm|ct) ?(\d+)')
 _IPCONFIG_KEY = re.compile(r'ipconfig(\d+)')
 # the config keys that name a volume: a VM's drives, its EFI and TPM volumes and the
 # ones it no longer uses; a container's root filesystem and its mount points. No key
@@ -242,9 +244,14 @@ def same_guest(entry, name):
 
 
 def listed_name(vm_type, vmid, name):
-    """The name /cluster/resources shows for a guest: the one its config sets, whitespace
-    taken out and lower case, or 'VM <id>' / 'CT<id>' where it sets none."""
-    name = ''.join(str(name or '').split()).lower()
+    """The name the guest list goes by for a guest, lower case and without the spaces at
+    its ends: the one its config sets, or where it sets none 'VM 101' or 'CT102', which
+    the list writes with or without the space. Two names that differ in nothing but a
+    space inside them are two names."""
+    name = str(name or '').strip().lower()
+    stand_in = _STAND_IN.fullmatch(name)
+    if stand_in:
+        return stand_in.group(1) + stand_in.group(2)
     return name or f"{'ct' if vm_type == 'lxc' else 'vm'}{vmid}"
 
 

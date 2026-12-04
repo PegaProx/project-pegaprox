@@ -310,10 +310,13 @@ def test_a_guest_without_a_name_is_told_apart_the_way_proxmox_lists_it():
     lists_as = getattr(guest_index, 'lists_as', None)
     assert lists_as, 'the index cannot tell a listed guest by its name yet'
     assert lists_as({'name': ''}, 'qemu', 101, 'VM 101')
+    assert lists_as({'name': ''}, 'qemu', 101, 'VM101')
     assert lists_as({'name': ''}, 'lxc', 102, 'CT102')
     assert lists_as({'name': 'web01'}, 'qemu', 101, ' web01 ')
-    assert lists_as({'name': 'my ct'}, 'lxc', 7, 'myct')
+    assert lists_as({'name': 'My CT'}, 'lxc', 7, 'my ct')
+    assert not lists_as({'name': 'my ct'}, 'lxc', 7, 'myct'), 'two names that differ in a space are two guests'
     assert not lists_as({'name': 'old01'}, 'qemu', 101, 'VM 101')
+    assert not lists_as({'name': 'CT 7'}, 'qemu', 101, 'VM 101'), 'the stand-in of another guest is a name'
     assert not lists_as({'name': ''}, 'qemu', 101, 'web01')
     assert not lists_as({'name': 'old01'}, 'qemu', 101, 'web01')
 
