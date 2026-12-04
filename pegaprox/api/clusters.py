@@ -3974,7 +3974,8 @@ def get_guest_inventory():
     without a list first, then those read more than five minutes ago, the oldest
     first. A guest asked about less than five minutes ago is left alone, whatever many
     exports ask. A guest whose config changed since the index read it is listed as it
-    was, until it is read again."""
+    was, until it is read again; a guest that started since then is not listed with
+    those disks, for another guest may have its id now."""
     from pegaprox.background import alert_events, guest_index
     from pegaprox.utils.concurrent import run_concurrent
     only = request.args.get('cluster') or None
@@ -4058,7 +4059,10 @@ def _guest_disks(mgr, index, g):
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'
     entry = index.get((g['type'], int(g['vmid'])))
-    known = guest_index.lists_as(entry, g['type'], g['vmid'], g.get('name')) if entry else False
+    # MK Dec 2026 (#1404) - a list read before this guest started is not handed out: what
+    # started under the id since may be another guest, named the same or not named at all
+    known = bool(entry) and guest_index.lists_as(entry, g['type'], g['vmid'], g.get('name')) \
+        and not guest_index.ran_before(entry, g.get('uptime'))
     found = entry.get('disks') if known else None
     return (list(found), 'ok') if found is not None else (None, 'pending')
 

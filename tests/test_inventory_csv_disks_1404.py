@@ -515,6 +515,105 @@ def test_a_nameless_guest_on_the_id_of_a_named_one_is_read_before_anything_is_ha
     _is_not_the_old_guests_list(_inventory(_admin(estate), '?disks=1')[1])
 
 
+# --- a guest that started since the index read it ---------------------------------------------
+
+def _read_earlier(cluster_id, key, seconds):
+    """Move the read of one entry into the past by seconds: the time of the ask that
+    waits since, and that of the read itself where the entry says so."""
+    at = time.monotonic() - seconds
+    with guest_index._lock:
+        entry = guest_index._index[cluster_id][key]
+        entry['at'] = at
+        if 'read' in entry:
+            entry['read'] = at
+
+
+def test_a_list_read_before_the_guest_started_is_of_no_use():
+    """The uptime /cluster/resources shows is shorter than the age of the entry: the
+    guest on the id began after the read. Whether it is the same guest restarted or
+    another one on the freed id, the list was not read from this run."""
+    ran = getattr(guest_index, 'ran_before', None)
+    assert ran, 'the index cannot tell a list read before the guest started'
+    now = time.monotonic()
+    entry = {'name': 'web01', 'at': now - 200}
+    assert ran(entry, 50, now) and ran(entry, 50.9, now)
+    # running since before the read, or a list that lags a moment behind
+    assert not ran(entry, 200, now) and not ran(entry, 199, now)
+    assert not ran(entry, 200 - guest_index.RESTART_SLACK, now)
+    # a guest that is stopped says nothing, nor does junk, nor an entry without an age
+    for uptime in (0, 0.0, None, '', 'x', -5, [5]):
+        assert not ran(entry, uptime, now), uptime
+    assert not ran({'name': 'web01'}, 50, now) and not ran({}, 50, now) and not ran(None, 50, now)
+    # a read that failed since leaves the time of the read that filled the entry
+    assert ran({'name': 'web01', 'read': now - 200, 'at': now}, 50, now)
+    assert 0 < guest_index.RESTART_SLACK <= guest_index.DISKS_FRESH
+
+
+def test_a_guest_that_started_since_the_index_read_it_is_read_at_once():
+    """The guest on the id began after the read: its list is not trusted and it is due at
+    once, as a guest of another name is; a read that then fails holds it like theirs."""
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, scsi0='old-lvm:vm-101-disk-9,size=1G'))
+    _read_earlier('c1', ('qemu', 101), 200)
+    row = {'vmid': 101, 'type': 'qemu', 'node': 'pve1', 'name': 'web01', 'status': 'running', 'uptime': 50}
+    assert guest_index.due_disks('c1', [row]) == [(('qemu', 101), 'pve1', 'web01')]
+    # the read aimed at it failed a moment ago: it waits, and what the entry had stays
+    guest_index._mark_tried('c1', ('qemu', 101), 'web01')
+    assert guest_index.due_disks('c1', [row]) == []
+    assert guest_index.snapshot('c1')[('qemu', 101)]['disks']
+    # and the failed read did not make the old list good: the guest began after the read
+    assert guest_index.ran_before(guest_index.snapshot('c1')[('qemu', 101)], 50)
+    # running since before the read, or stopped: the list is good as any other
+    for uptime in (9000, 199, 0, None, ''):
+        assert guest_index.due_disks('c1', [dict(row, uptime=uptime)]) == [], uptime
+
+
+@pytest.mark.parametrize('listed, had', [('VM 101', None), ('web01', 'web01'), ('web01', None)])
+def test_the_volumes_of_a_guest_on_a_freed_id_stay_back(estate, listed, had):
+    """A guest deleted outside PegaProx and another one on its id: named the same, or
+    not named at all, the two go by one name, so the name tells them apart no longer.
+    The entry was read before the new guest started: its volumes are not handed out."""
+    _serve_all(estate)
+    old = dict(WEB, scsi0='secret:vm-101-disk-9,size=1G')
+    if had is None:
+        old.pop('name')
+    guest_index.ingest('c1', 'qemu', 101, old)
+    _read_earlier('c1', ('qemu', 101), 200)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], name=listed, uptime=50), dict(C1_GUESTS[1]),
+                                     dict(C1_GUESTS[2])])
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200 and '/nodes/pve1/qemu/101/config' in estate.c1.calls, (listed, had)
+    web = _with_disks(body, 'c1', 101)
+    assert (web['disks_state'], web['disks']) == ('pending', None), (listed, had)
+    assert _pending(body) == 1
+    # the new guest's config read: its volumes, and none of the guest that had the id
+    new = {k: v for k, v in WEB.items() if listed != 'VM 101' or k != 'name'}
+    _serve(estate.c1, 'pve1', 'qemu', 101, new)
+    # asked about longer ago than the freshness: read again
+    _age('c1', {('qemu', 101): _stale()})
+    web = _with_disks(_inventory(_admin(estate), '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm'])
+
+
+def test_a_guest_that_merely_restarted_is_read_once_more_and_then_listed_as_before(estate):
+    """A restart begins a new run too: the next export reads the config again, and from
+    then on the list is good as any other."""
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    _read_earlier('c1', ('qemu', 101), 200)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], uptime=50), dict(C1_GUESTS[1]), dict(C1_GUESTS[2])])
+    c = _admin(estate)
+    web = _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm'])
+    reads = _reads(estate.c1)
+    assert '/nodes/pve1/qemu/101/config' in reads
+    # asked about a moment ago: the next export reads nothing more
+    assert _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)['disks_state'] == 'ok'
+    assert _reads(estate.c1) == reads
+
+
 def test_many_exports_do_not_repeat_a_read_that_failed_a_moment_ago(estate):
     _serve_all(estate)
     for failed in ('/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config'):

@@ -15,8 +15,10 @@ from, and the search hands it out under the same per-guest check as the config.
 
 An entry is keyed by the guest id, and PVE gives a freed id to the next new guest. So
 an entry keeps the name its config had, and an entry whose guest now goes by another
-name is not handed out and is read again first. PegaProx drops the entry itself where
-it deletes a guest or puts a new one on an id.
+name is not handed out and is read again first. A list the index read before the guest
+last started is not handed out either (ran_before): the guest that has the id now may
+be another one, going by the same name or by none. PegaProx drops the entry itself
+where it deletes a guest or puts a new one on an id.
 
 MK Dec 2026 (#1404) - an entry also holds the volumes the config names (disks), for
 the guest inventory that lists every disk. The same configs, no extra read. An export
@@ -57,6 +59,9 @@ DISKS_DEADLINE = 15
 # an export asks about a guest again only this long after its last ask, a read or a
 # failed one; before that the guest is left alone, whatever many exports ask
 DISKS_FRESH = 300
+# a list read before the guest last started may be another guest's (PVE gives a freed id
+# to the next new guest); the guest list of an export may be this much older than the entry
+RESTART_SLACK = 120
 # at most this many volumes of one guest are kept: a config line names one volume
 VOLUMES_MAX = 64
 
@@ -249,6 +254,24 @@ def lists_as(entry, vm_type, vmid, name):
     return listed_name(vm_type, vmid, (entry or {}).get('name')) == listed_name(vm_type, vmid, name)
 
 
+def ran_before(entry, uptime, now=None):
+    """True when the entry was read before the guest's run began, so it may hold the
+    volumes of a guest that had the id before: a deleted guest's id goes to the next new
+    one, named the same or not named at all. The uptime /cluster/resources shows for the
+    guest is then shorter than the time since the read ('read', which a failed read
+    leaves as it is). A guest that is stopped says nothing, nor does an entry without
+    a read."""
+    try:
+        uptime = float(uptime or 0)
+    except (TypeError, ValueError):
+        return False
+    if uptime <= 0:
+        return False
+    entry = entry or {}
+    now = time.monotonic() if now is None else now
+    return uptime + RESTART_SLACK < now - float(entry.get('read', entry.get('at', now)) or now)
+
+
 def ingest(cluster_id, vm_type, vmid, cfg):
     """Take a guest config that was read anyway. Never raises: a caller reads configs for
     something else and must not fail over the index."""
@@ -257,7 +280,7 @@ def ingest(cluster_id, vm_type, vmid, cfg):
             return
         entry = parse_config(vm_type, cfg)
         entry['name'] = _config_name(vm_type, cfg)
-        entry['at'] = time.monotonic()
+        entry['at'] = entry['read'] = time.monotonic()
         with _lock:
             _index.setdefault(cluster_id, {})[(vm_type, int(vmid))] = entry
     except Exception as e:
@@ -423,13 +446,14 @@ def _drain(queues, budget, deadline):
 def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
     """[(key, node, name)] of the Proxmox guests in `rows` whose config an export that asks
     for the disks is to read: first those without a usable list (never asked about, a
-    read that failed, or read from a guest of another name), in the order of `rows`,
-    then those with the oldest lists. The name is the one the resource list shows for
-    the guest when its entry was read from a guest of another name, else None. One
-    asked about less than `fresh` seconds ago is left alone, whatever came of it: an
-    entry of another name is due at once, until a read aimed at the listed guest fails.
-    So whatever many exports ask, a guest is asked about at most once in that time. A
-    guest of a node that is down is left out: PVE says 'unknown' for it."""
+    read that failed, read from a guest of another name, or read before the guest last
+    started), in the order of `rows`, then those with the oldest lists. The name is the
+    one the resource list shows for the guest when its entry is read from a guest of
+    another name, else None. One asked about less than `fresh` seconds ago is left
+    alone, whatever came of it: an entry of another name is due at once, until a read
+    aimed at the listed guest fails. So whatever many exports ask, a guest is asked
+    about at most once in that time. A guest of a node that is down is left out: PVE
+    says 'unknown' for it."""
     entries = snapshot(cluster_id)
     due, old = [], []
     now = time.monotonic()
@@ -450,10 +474,12 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
             # no volumes to hand out: a read that failed a moment ago is not repeated
             if not asked_now:
                 due.append((key, node, None))
-        elif not lists_as(entry, vm_type, vmid, r.get('name')):
-            # MK Dec 2026 (#1404) - read from a guest of another name: due at once, unless a
-            # read aimed at this very guest failed a moment ago; a guest whose config cannot
-            # be read must not take the first read of every export from the others
+        elif (not lists_as(entry, vm_type, vmid, r.get('name'))
+              or ran_before(entry, r.get('uptime'), now)):
+            # MK Dec 2026 (#1404) - read from a guest of another name, or before this one
+            # started: due at once, unless a read aimed at this very guest failed a moment
+            # ago; a guest whose config cannot be read must not take the first read of
+            # every export from the others
             listed = listed_name(vm_type, vmid, r.get('name'))
             if not (asked_now and entry.get('asked') == listed):
                 due.append((key, node, listed))
