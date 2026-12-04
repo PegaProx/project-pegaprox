@@ -221,6 +221,14 @@ def test_disk_cell_formats_ok_pending_unsupported_and_missing_size():
     assert out['missing'] == 'n/a'
 
 
+# the last sentence of the toast in every language: a node can stay down, so a later export
+# may read more and never surely will
+MAYBE = {'de': 'kann weitere lesen', 'en': 'may read more', 'zh': '可能会读取更多',
+         'pl': 'może odczytać więcej', 'fr': 'peut en lire davantage', 'es': 'puede leer más',
+         'pt': 'pode ler mais', 'ko': '더 읽을 수 있습니다', 'it': 'può leggerne altri',
+         'ru': 'может прочитать больше'}
+
+
 def test_both_keys_are_in_all_ten_languages_with_placeholder():
     lines = _read('web', 'src', 'translations.js').split('\n')
     starts = [(i, m.group(1)) for i, ln in enumerate(lines) if (m := re.match(r'^ {12}([a-z]{2}): \{$', ln))]
@@ -235,6 +243,7 @@ def test_both_keys_are_in_all_ten_languages_with_placeholder():
             assert not UNICODE_DASHES.search(vals[0]), (lang, key, vals[0])
             if key == 'inventoryCsvDisksPending':
                 assert '{n}' in vals[0], (lang, key, vals[0])
+                assert MAYBE[lang] in vals[0], (lang, vals[0])
 
 
 # --- runtime -------------------------------------------------------------------------------
@@ -411,7 +420,7 @@ def test_runtime_overview_export_without_and_with_disks(open_app, layout):
     assert inv_urls[-1].endswith('/api/inventory/guests?disks=1')
     page.wait_for_timeout(300)
     toasts = _toasts(page)
-    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later reads more.'
+    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later may read more.'
                in x for x in toasts), toasts
     assert not app.errors, app.errors
 
@@ -444,7 +453,7 @@ def test_runtime_cluster_export_without_and_with_disks(open_app, layout):
     assert inv_urls[-1].endswith('/api/inventory/guests?cluster=c1&disks=1')
     page.wait_for_timeout(300)
     toasts = _toasts(page)
-    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later reads more.'
+    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later may read more.'
                in x for x in toasts), toasts
     assert not app.errors, app.errors
 
