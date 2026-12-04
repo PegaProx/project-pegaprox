@@ -647,7 +647,7 @@
                                         <span className="cr-ico" aria-hidden="true"><Icons.Network /></span>{t('topologyView')}
                                     </button>
                                 )}
-                                <InventoryCsvButton clusters={clusters} addToast={addToast} label={t('inventoryCsv')} className="cr-btn cr-btn-ghost" />
+                                <InventoryCsvButton clusters={clusters} addToast={addToast} label={t('inventoryCsv')} className="cr-btn cr-btn-ghost" withDisks />
                             </>
                         )} />
                     {!have ? (
