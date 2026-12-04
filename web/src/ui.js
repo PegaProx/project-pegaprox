@@ -2512,6 +2512,8 @@
             const size = (b) => {
                 if (b >= 1073741824) return `${(b / 1073741824).toFixed(1)} GiB`;
                 if (b >= 1048576) return `${Math.round(b / 1048576)} MiB`;
+                // LW Dec 2026 (#1404) - under a KiB the rounding would print 0 KiB for a volume that has bytes
+                if (b < 1024) return `${b} B`;
                 return `${Math.round(b / 1024)} KiB`;
             };
             return (g.disks || []).map(d => {

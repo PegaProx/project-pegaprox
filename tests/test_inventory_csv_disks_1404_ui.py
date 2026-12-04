@@ -166,6 +166,22 @@ def test_columns_without_and_with_disks():
     assert out['hasDisksMap'] is True
 
 
+def test_disk_cell_writes_a_volume_under_a_kib_in_bytes():
+    """A config may name a size in bytes: rounded to KiB such a volume would read 0 KiB."""
+    script = _helpers_js() + """
+        const guest = { disks_state: 'ok', disks: [
+            { slot: 'scsi0', storage: 'local-lvm', volume: 'vm-101-disk-0', size_bytes: 512 },
+            { slot: 'scsi1', storage: 'local-lvm', volume: 'vm-101-disk-1', size_bytes: 0 },
+            { slot: 'scsi2', storage: 'local-lvm', volume: 'vm-101-disk-2', size_bytes: 1023 },
+            { slot: 'scsi3', storage: 'local-lvm', volume: 'vm-101-disk-3', size_bytes: 1024 },
+        ] };
+        process.stdout.write(JSON.stringify({cell: inventoryDiskCell(guest)}));
+    """
+    assert _run_node(script)['cell'] == (
+        'scsi0 local-lvm:vm-101-disk-0 512 B; scsi1 local-lvm:vm-101-disk-1 0 B; '
+        'scsi2 local-lvm:vm-101-disk-2 1023 B; scsi3 local-lvm:vm-101-disk-3 1 KiB')
+
+
 def test_disk_cell_formats_ok_pending_unsupported_and_missing_size():
     script = _helpers_js() + """
         const GiB = 1073741824;
