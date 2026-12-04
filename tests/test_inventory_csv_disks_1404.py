@@ -229,13 +229,30 @@ def test_a_value_the_config_quotes_is_read_like_any_other():
     assert [d['volume'] for d in _parse()('qemu', quoted) if d['slot'] == 'scsi0'] == ['vm-101-disk-0']
 
 
-def test_no_more_volumes_are_kept_than_a_config_can_usefully_name():
-    many = {f'unused{n}': f'local-lvm:vm-101-disk-{n},size=1M' for n in range(100)}
+def test_no_more_volumes_are_kept_than_the_index_holds_for_one_guest():
+    many = {f'unused{n}': f'local-lvm:vm-101-disk-{n},size=1M' for n in range(guest_index.VOLUMES_MAX + 100)}
     kept = _parse()('qemu', many)
     assert len(kept) == guest_index.VOLUMES_MAX
     # a drive is kept before the volumes the guest no longer uses
     with_drive = _parse()('qemu', dict(many, virtio0='local-lvm:vm-101-disk-0,size=8G'))
     assert len(with_drive) == guest_index.VOLUMES_MAX and 'virtio0' in [d['slot'] for d in with_drive]
+
+
+def test_every_drive_a_config_can_name_is_kept():
+    """Proxmox VE takes 6 IDE, 6 SATA, 31 SCSI and 32 VirtIO drives of a VM, and of a
+    container its root filesystem and 256 mount points. A list cut before that leaves
+    drives of a full guest out of the export without a word."""
+    full = {f'{bus}{n}': f'local-lvm:vm-101-disk-{bus}{n},size=1G'
+            for bus, count in (('ide', 6), ('sata', 6), ('scsi', 31), ('virtio', 32)) for n in range(count)}
+    full.update(efidisk0='local-lvm:vm-101-disk-efi,size=4M', tpmstate0='local-lvm:vm-101-disk-tpm,size=4M')
+    kept = _parse()('qemu', full)
+    assert len(kept) == len(full), 'a full VM has drives left out of its list'
+    assert {d['slot'] for d in kept} == set(full)
+    ct = {'rootfs': 'local-lvm:subvol-101-rootfs,size=8G'}
+    ct.update({f'mp{n}': f'local-lvm:subvol-101-disk-{n},size=1G' for n in range(256)})
+    kept = _parse()('lxc', ct)
+    assert len(kept) == len(ct), 'a container with every mount point has some left out of its list'
+    assert {d['slot'] for d in kept} == set(ct)
 
 
 # --- the index ------------------------------------------------------------------------------
@@ -921,6 +938,8 @@ def test_the_route_says_what_it_reads_at_most_and_the_reference_says_what_the_fl
     assert '?cluster=<id>' in op['description'] and '?disks=1' in op['description']
     assert 'disks_pending' in op['description'] and 'unsupported' in op['description']
     assert 'started since' in op['description'], 'the API reference says nothing of a guest that started since'
+    assert f"at most {guest_index.VOLUMES_MAX} volumes" in said, 'the route says nothing of how long a list is'
+    assert f"at most {guest_index.VOLUMES_MAX} volumes" in op['description']
     # the query of the route is named where a client and a generated SDK look: the generator
     # derives path parameters, the query is filled in by hand
     query = {p['name']: p for p in op.get('parameters', []) if p.get('in') == 'query'}

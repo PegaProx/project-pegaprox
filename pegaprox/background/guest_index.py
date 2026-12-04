@@ -63,8 +63,10 @@ DISKS_FRESH = 300
 # a list read before the guest last started may be another guest's (PVE gives a freed id
 # to the next new guest); the guest list of an export may be this much older than the entry
 RESTART_SLACK = 120
-# at most this many volumes of one guest are kept: a config line names one volume
-VOLUMES_MAX = 64
+# at most this many volumes of one guest are kept, a bound against a config made up of
+# thousands of keys: more than any guest of Proxmox VE has drives, and a list cut here
+# lacks volumes the guest no longer uses only, which come last
+VOLUMES_MAX = 512
 
 _NET_KEY = re.compile(r'net\d+')
 # how a guest that sets no name is listed: 'VM 101', or 'CT102' for a container
