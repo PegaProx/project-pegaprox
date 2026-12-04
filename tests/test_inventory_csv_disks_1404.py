@@ -614,6 +614,30 @@ def test_a_guest_that_merely_restarted_is_read_once_more_and_then_listed_as_befo
     assert _reads(estate.c1) == reads
 
 
+def test_a_guest_on_a_freed_id_that_is_not_started_yet_shows_the_old_list_until_the_next_read(estate):
+    """The limit of the rule: a guest that is stopped has no uptime to tell by. Created on
+    the id of a deleted guest and not started yet, it is listed with the volumes of that
+    guest until the index reads again, which an export does once the entry is older than
+    the freshness."""
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, scsi0='secret:vm-101-disk-9,size=1G'))
+    _read_earlier('c1', ('qemu', 101), 200)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], status='stopped', uptime=0), dict(C1_GUESTS[1]),
+                                     dict(C1_GUESTS[2])])
+    c = _admin(estate)
+    _inventory(c, '?disks=1')
+    reads = len(estate.c1.calls)
+    web = _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']][:2]) == ('ok', ['local-lvm', 'secret']), \
+        'the limit is gone: a stopped guest on a freed id is told apart now'
+    assert not [p for p in estate.c1.calls[reads:] if p.endswith('/config')], 'an export read the stopped guest'
+    # the entry older than the freshness: read again, and from then on the new guest's
+    _age('c1', {('qemu', 101): _stale()})
+    web = _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm'])
+
+
 def test_many_exports_do_not_repeat_a_read_that_failed_a_moment_ago(estate):
     _serve_all(estate)
     for failed in ('/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config'):
@@ -791,6 +815,13 @@ def test_the_route_says_what_it_reads_at_most_and_the_reference_says_what_the_fl
     assert op['summary'] == 'The guests behind the inventory CSV'
     assert '?cluster=<id>' in op['description'] and '?disks=1' in op['description']
     assert 'disks_pending' in op['description'] and 'unsupported' in op['description']
+    assert 'started since' in op['description'], 'the API reference says nothing of a guest that started since'
+    # the query of the route is named where a client and a generated SDK look: the generator
+    # derives path parameters, the query is filled in by hand
+    query = {p['name']: p for p in op.get('parameters', []) if p.get('in') == 'query'}
+    assert set(query) == {'cluster', 'disks'}, 'the API reference does not name the query of the route'
+    assert query['disks']['schema'].get('enum') == ['1', 'true'], query['disks']
+    assert not query['disks']['required'] and not query['cluster']['required']
 
 
 def test_a_standby_serves_the_volumes_and_reads_what_the_index_lacks(ha_env, seed, db):  # noqa: F811
