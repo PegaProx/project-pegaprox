@@ -1,0 +1,568 @@
+"""Every volume of a guest in the inventory export: GET /api/inventory/guests?disks=1.
+
+/cluster/resources says of a guest only what it uses on all. The volumes are in the
+config of each guest, which Proxmox hands out one guest at a time, so they are what
+the guest search index read from the configs anyway (background/guest_index.py), and
+an export that asks for disks first reads the configs of its own guests that the index
+holds none of, then those it read more than five minutes ago, within a budget per call.
+
+  * the parser: a VM's drives with its EFI and TPM volumes and the ones it no longer
+    uses, a container's root filesystem and mount points; no CD-ROM image, no device or
+    directory handed through
+  * the route: without the flag nothing changes and nothing is read per guest; with it
+    every Proxmox guest carries its volumes or says that its config was not read, a
+    guest of another kind of cluster says so, and only the guests of the export are read
+  * the caller: a pool-confined account gets the volumes of its own guests only, and a
+    standby serves them too
+
+The clusters are faked at the API paths they are asked.
+MK Dec 2026
+"""
+import json
+import os
+import time
+
+import pytest
+
+from pegaprox.background import guest_index
+
+from test_overviews_storage_inventory import (  # noqa: F401
+    C1_GUESTS, C1_STORAGE, C2_GUESTS, GUESTS, XEN_VMS, _Pve, _Xen, _admin, _inventory, _states,
+    estate)
+from test_ha_api import ha_env, _standby_of_active  # noqa: F401
+
+GiB, MiB = 1024 ** 3, 1024 ** 2
+
+WEB = {
+    'name': 'web01',
+    'scsi0': 'local-lvm:vm-101-disk-0,size=32G,iothread=1',
+    'virtio0': 'rbd:pool1/vm-101-disk-1,size=100G,cache=writeback',
+    'efidisk0': 'local-lvm:vm-101-disk-2,size=4M,efitype=4m,pre-enrolled-keys=1',
+    'tpmstate0': 'local-lvm:vm-101-tpmstate-v0,size=4M,version=v3.0',
+    'unused0': 'local-lvm:vm-101-disk-3',
+    'ide2': 'local:iso/debian-12.1.0-amd64-netinst.iso,media=cdrom',
+    'ide1': 'none,media=cdrom',
+    'sata0': '/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC4E1234567,serial=WD-WCC4E1234567',
+    'scsihw': 'virtio-scsi-single',
+    'net0': 'virtio=BC:24:11:2E:5A:61,bridge=vmbr0,firewall=1',
+}
+DB = {
+    'hostname': 'db01',
+    'rootfs': 'local-lvm:subvol-102-disk-0,size=8G',
+    'mp0': 'local-lvm:subvol-102-disk-1,size=16G,mp=/data',
+    'mp1': '/srv/bind,mp=/mnt',
+    'mp2': '/dev/sdb,mp=/dev/sdb',
+    'mp3': 'file-nfs:102/vm-102-disk-2,mp=/media',
+    'unused0': 'local-lvm:vm-102-disk-3',
+}
+CONFIGS = {
+    ('pve1', 'qemu', 101): WEB,
+    ('pve2', 'lxc', 102): DB,
+    ('pve2', 'qemu', 103): {'name': 'lab', 'virtio0': 'local-lvm:vm-103-disk-0,size=10G'},
+    ('pve1', 'qemu', 900): {'name': 'tpl', 'scsi0': 'local-lvm:base-900-disk-0,size=20G',
+                            'ide2': 'local:iso/virtio-win.iso,media=cdrom'},
+}
+
+
+def _serve(pve, node, vm_type, vmid, cfg):
+    pve.paths[f'/nodes/{node}/{vm_type}/{vmid}/config'] = (200, dict(cfg))
+
+
+def _serve_all(estate):
+    """Every Proxmox guest of the estate answers with its config."""
+    for (node, vm_type, vmid), cfg in CONFIGS.items():
+        _serve(estate.c1, node, vm_type, vmid, cfg)
+    _serve(estate.c2, 'b1', 'qemu', 201, {'name': 'erp', 'scsi0': 'local-zfs:vm-201-disk-0,size=100G'})
+
+
+def _reads(pve):
+    return [p for p in pve.calls if p.endswith('/config')]
+
+
+def _guest(body, cluster_id, vmid):
+    return next(g for g in body['guests'] if (g['cluster_id'], g['vmid']) == (cluster_id, vmid))
+
+
+def _with_disks(body, cluster_id, vmid):
+    """The row of one guest of an export with ?disks=1."""
+    g = _guest(body, cluster_id, vmid)
+    assert 'disks_state' in g, 'the export does not carry the volumes of a guest yet'
+    return g
+
+
+def _pending(body):
+    assert 'disks_pending' in body, 'the export does not count the guests without volumes yet'
+    return body['disks_pending']
+
+
+def _volumes(disks):
+    return [(d['slot'], d['storage'], d['volume'], d['size_bytes']) for d in disks]
+
+
+def _parse():
+    parse = getattr(guest_index, 'parse_volumes', None)
+    assert parse, 'the index does not read the volumes of a config yet'
+    return parse
+
+
+# --- the parser -----------------------------------------------------------------------------
+
+def test_a_vm_lists_its_drives_with_the_volumes_beside_them():
+    assert _volumes(_parse()('qemu', WEB)) == [
+        ('efidisk0', 'local-lvm', 'vm-101-disk-2', 4 * MiB),
+        ('scsi0', 'local-lvm', 'vm-101-disk-0', 32 * GiB),
+        ('tpmstate0', 'local-lvm', 'vm-101-tpmstate-v0', 4 * MiB),
+        ('virtio0', 'rbd', 'pool1/vm-101-disk-1', 100 * GiB),
+        # what the guest no longer uses comes after its drives
+        ('unused0', 'local-lvm', 'vm-101-disk-3', None),
+    ]
+
+
+def test_a_container_lists_its_root_filesystem_and_its_mount_points():
+    assert _volumes(_parse()('lxc', DB)) == [
+        ('mp0', 'local-lvm', 'subvol-102-disk-1', 16 * GiB),
+        ('mp3', 'file-nfs', '102/vm-102-disk-2', None),
+        ('rootfs', 'local-lvm', 'subvol-102-disk-0', 8 * GiB),
+        ('unused0', 'local-lvm', 'vm-102-disk-3', None),
+    ]
+
+
+def test_a_storage_id_is_read_the_way_proxmox_accepts_one_and_a_path_is_none():
+    cfg = {
+        'scsi0': 'nfs_backup.1-a:101/vm-101-disk-4,size=500G',
+        # a device handed through, with a colon in its path
+        'virtio0': '/dev/disk/by-id/usb-SanDisk_Ultra_1234567890-0:0',
+        # no storage of Proxmox starts with a digit, nor is one a single letter
+        'scsi1': '1abc:vm-101-disk-0',
+        'scsi2': 'a:vm-101-disk-0',
+        # no volume behind the storage
+        'scsi3': 'local-lvm:',
+    }
+    assert _volumes(_parse()('qemu', cfg)) == [('scsi0', 'nfs_backup.1-a', '101/vm-101-disk-4', 500 * GiB)]
+    # a directory handed to a container, with a colon in its path
+    assert _parse()('lxc', {'mp9': '/srv/a:b,mp=/mnt'}) == []
+
+
+def test_what_a_config_may_hold_of_odd_values_is_no_volume_and_raises_nothing():
+    """A cluster that answers with anything but a config: nothing of it raises, nothing
+    of it grows the index or reaches a spreadsheet, and a sound line next to it stays."""
+
+    class Text:
+        def __str__(self):
+            return 'local-lvm:vm-101-disk-7'
+    crafted = {
+        'scsi0': 12345,
+        'scsi1': 'local-lvm:' + 'x' * 300,
+        'scsi2': 'local-lvm:vm-101-disk-0;=CMD|x',
+        'scsi3': 'local-lvm:vm-101-disk-"0',
+        'scsi4': 'local-lvm:vm 101-disk-0',
+        'scsi5': 'local-lvm:' + 'x' * 5000 + ',size=' + '9' * 5000,
+        'scsi' + '9' * 5000: 'local-lvm:vm-101-disk-9',
+        'scsi6': 'local-lvm:vm-101-disk-6,size=' + '9' * 5000,
+        # no text either, whatever it prints as
+        'scsi7': Text(),
+    }
+    assert _volumes(_parse()('qemu', crafted)) == [('scsi6', 'local-lvm', 'vm-101-disk-6', None)]
+    assert _parse()('qemu', {'rootfs': 'local-lvm:subvol-102-disk-0,size=8G'}) == []
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('32G', 32 * GiB), ('1.5T', int(1.5 * 1024 ** 4)), ('500M', 500 * MiB), ('4MiB', 4 * MiB),
+    ('512KiB', 512 * 1024), ('1073741824', 1073741824), (' 16G ', 16 * GiB), ('0.5G', 512 * MiB),
+])
+def test_a_size_is_read_the_way_proxmox_writes_it(text, expected):
+    size = getattr(guest_index, 'size_bytes', None)
+    assert size, 'the index reads no size yet'
+    assert size(text) == expected
+
+
+@pytest.mark.parametrize('text', ['', None, 'abc', '32 GG', '-8G', '8G,cache=none',
+                                  # what Proxmox takes neither: another case, a B alone, P or E
+                                  '32g', '512KB', '1.5TB', '16P', '8E', '1' * 21])
+def test_what_names_no_size_is_no_size(text):
+    size = getattr(guest_index, 'size_bytes', None)
+    assert size, 'the index reads no size yet'
+    assert size(text) is None
+
+
+@pytest.mark.parametrize('vm_type, cfg', [('qemu', {}), ('lxc', None), ('xcpng', WEB), (None, WEB)])
+def test_a_config_that_names_no_volume_keeps_an_empty_list(vm_type, cfg):
+    assert _parse()(vm_type, cfg) == []
+
+
+def test_a_value_the_config_quotes_is_read_like_any_other():
+    quoted = dict(WEB, scsi0='"local-lvm:vm-101-disk-0,size=32G"')
+    assert [d['volume'] for d in _parse()('qemu', quoted) if d['slot'] == 'scsi0'] == ['vm-101-disk-0']
+
+
+def test_no_more_volumes_are_kept_than_a_config_can_usefully_name():
+    many = {f'unused{n}': f'local-lvm:vm-101-disk-{n},size=1M' for n in range(100)}
+    kept = _parse()('qemu', many)
+    assert len(kept) == guest_index.VOLUMES_MAX
+    # a drive is kept before the volumes the guest no longer uses
+    with_drive = _parse()('qemu', dict(many, virtio0='local-lvm:vm-101-disk-0,size=8G'))
+    assert len(with_drive) == guest_index.VOLUMES_MAX and 'virtio0' in [d['slot'] for d in with_drive]
+
+
+# --- the index ------------------------------------------------------------------------------
+
+def test_the_index_takes_the_volumes_of_a_config_it_reads_anyway():
+    wanted = _parse()('qemu', WEB)
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    entry = guest_index.snapshot('c1')[('qemu', 101)]
+    assert entry['disks'] == wanted and entry['notes'] == ''
+    # a failed read keeps what the entry had, and says so with no volumes for a new one
+    guest_index._mark_tried('c1', ('qemu', 101))
+    assert guest_index.snapshot('c1')[('qemu', 101)]['disks'] == entry['disks']
+    guest_index._mark_tried('c1', ('lxc', 900))
+    assert guest_index.snapshot('c1')[('lxc', 900)]['disks'] is None
+
+
+def test_a_guest_needing_disks_is_one_the_index_holds_no_volumes_of():
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    guest_index._mark_tried('c1', ('qemu', 103))
+    # read from the guest that had the id before
+    guest_index.ingest('c1', 'qemu', 900, dict(WEB, name='old900'))
+    due = getattr(guest_index, 'due_disks', None)
+    assert due, 'the index names no guests whose volumes it lacks'
+    rows = [{'vmid': 101, 'type': 'qemu', 'node': 'pve1', 'name': 'web01', 'status': 'running'},
+            {'vmid': 102, 'type': 'lxc', 'node': 'pve2', 'name': 'db01', 'status': 'running'},
+            {'vmid': 103, 'type': 'qemu', 'node': 'pve2', 'name': 'lab', 'status': 'stopped'},
+            {'vmid': 900, 'type': 'qemu', 'node': 'pve1', 'name': 'tpl', 'status': 'stopped'},
+            # a guest of a node that is down, and a row without a guest id
+            {'vmid': 104, 'type': 'qemu', 'node': 'pve9', 'name': 'gone', 'status': 'unknown'},
+            {'vmid': 'abc', 'type': 'qemu', 'node': 'pve1', 'name': 'odd', 'status': 'running'}]
+    # 103 was asked about a moment ago and not answered: it waits
+    assert due('c1', rows) == [(('lxc', 102), 'pve2'), (('qemu', 900), 'pve1')]
+    _age('c1', {('qemu', 103): _stale()})
+    assert due('c1', rows) == [(('lxc', 102), 'pve2'), (('qemu', 103), 'pve2'), (('qemu', 900), 'pve1')]
+
+
+def test_a_guest_without_a_name_is_told_apart_the_way_proxmox_lists_it():
+    """vmstatus lists a guest without a name as 'VM <id>' or 'CT<id>'. An entry read from
+    a guest of another name is not the listed guest's, named or not."""
+    lists_as = getattr(guest_index, 'lists_as', None)
+    assert lists_as, 'the index cannot tell a listed guest by its name yet'
+    assert lists_as({'name': ''}, 'qemu', 101, 'VM 101')
+    assert lists_as({'name': ''}, 'lxc', 102, 'CT102')
+    assert lists_as({'name': 'web01'}, 'qemu', 101, ' web01 ')
+    assert lists_as({'name': 'my ct'}, 'lxc', 7, 'myct')
+    assert not lists_as({'name': 'old01'}, 'qemu', 101, 'VM 101')
+    assert not lists_as({'name': ''}, 'qemu', 101, 'web01')
+    assert not lists_as({'name': 'old01'}, 'qemu', 101, 'web01')
+
+
+def _age(cluster_id, older_by):
+    """Move the read of the named entries into the past: {(vm_type, vmid)}: monotonic seconds."""
+    with guest_index._lock:
+        for key, at in older_by.items():
+            guest_index._index[cluster_id][key]['at'] = at
+
+
+def _stale():
+    """A moment older than the freshness of an export."""
+    fresh = getattr(guest_index, 'DISKS_FRESH', None)
+    assert fresh, 'the index has no freshness for an export yet'
+    return time.monotonic() - fresh - 1
+
+
+def test_a_list_the_index_read_longer_ago_than_the_freshness_is_read_again_the_oldest_first():
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    guest_index.ingest('c1', 'lxc', 102, DB)
+    guest_index.ingest('c1', 'qemu', 103, {'name': 'lab', 'virtio0': 'local-lvm:vm-103-disk-0,size=10G'})
+    due = getattr(guest_index, 'due_disks', None)
+    assert due, 'the index names no guests whose volumes it lacks'
+    rows = [{'vmid': 101, 'type': 'qemu', 'node': 'pve1', 'name': 'web01', 'status': 'running'},
+            {'vmid': 102, 'type': 'lxc', 'node': 'pve2', 'name': 'db01', 'status': 'running'},
+            {'vmid': 103, 'type': 'qemu', 'node': 'pve2', 'name': 'lab', 'status': 'running'}]
+    # read a moment ago: nothing to read
+    assert due('c1', rows) == []
+    _age('c1', {('lxc', 102): _stale(), ('qemu', 103): _stale() - 90})
+    # 103 is the older one of the two, and 101 is still fresh
+    assert due('c1', rows) == [(('qemu', 103), 'pve2'), (('lxc', 102), 'pve2')]
+    # a guest without any volumes still comes first
+    new = {'vmid': 104, 'type': 'qemu', 'node': 'pve1', 'name': 'new', 'status': 'running'}
+    assert due('c1', rows + [new]) == [(('qemu', 104), 'pve1'), (('qemu', 103), 'pve2'), (('lxc', 102), 'pve2')]
+
+
+def test_the_top_up_reads_round_robin_and_stops_at_its_budget(estate):
+    top_up = getattr(guest_index, 'top_up', None)
+    assert top_up, 'the index has no top-up for an export'
+    _serve_all(estate)
+    read = top_up([('c1', estate.c1, [(('qemu', 101), 'pve1'), (('lxc', 102), 'pve2'),
+                                      (('qemu', 103), 'pve2'), (('qemu', 900), 'pve1')]),
+                   ('c2', estate.c2, [(('qemu', 201), 'b1')])], budget=3, deadline=30)
+    assert read == 3
+    assert _reads(estate.c1) == ['/nodes/pve1/qemu/101/config', '/nodes/pve2/lxc/102/config']
+    assert _reads(estate.c2) == ['/nodes/b1/qemu/201/config']
+    assert sorted(guest_index.snapshot('c1')) == [('lxc', 102), ('qemu', 101)]
+    assert guest_index.snapshot('c2')[('qemu', 201)]['disks'][0]['size_bytes'] == 100 * GiB
+
+
+def test_the_top_up_reads_nothing_where_nothing_is_due(estate):
+    top_up = getattr(guest_index, 'top_up', None)
+    assert top_up, 'the index has no top-up for an export'
+    assert top_up([('c1', estate.c1, []), ('c2', estate.c2, [])]) == 0
+    assert (_reads(estate.c1), _reads(estate.c2)) == ([], [])
+
+
+# --- the route ------------------------------------------------------------------------------
+
+def test_without_the_flag_no_guest_carries_disks_and_nothing_is_read_per_guest(estate):
+    _serve_all(estate)
+    code, body = _inventory(_admin(estate))
+    assert code == 200, body
+    assert len(body['guests']) == 6 and not any('disks' in g or 'disks_state' in g for g in body['guests'])
+    assert 'disks_pending' not in body
+    assert (estate.c1.calls, estate.c2.calls) == ([GUESTS], [GUESTS]) and estate.x1.reads == [('vms', 60)]
+
+
+def test_with_the_flag_a_guest_the_index_knows_carries_its_volumes_and_is_not_read_again(estate):
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    web = _with_disks(body, 'c1', 101)
+    assert (web['disks_state'], web['disks']) == ('ok', _parse()('qemu', WEB))
+    # the row is the row of the export, and the volumes are added to it
+    assert (web['name'], web['disk_allocated'], web['ip_addresses']) == ('web01', 32 * GiB, ['10.0.0.11', 'fd00::11'])
+    assert '/nodes/pve1/qemu/101/config' not in estate.c1.calls
+    # the others were tried and not read: the config route of the fake answers 404 for
+    # them. The guest of the XCP-ng pool is not one of them
+    assert _pending(body) == 4 and all(g['disks'] is None for g in body['guests'] if g is not web)
+    assert body['guests'][1] is web and body['clusters'][0]['count'] == 1
+
+
+def test_with_the_flag_a_guest_the_index_does_not_know_is_read_for_the_export(estate):
+    _serve_all(estate)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    by = {(g['cluster_id'], g['vmid']): _with_disks(body, g['cluster_id'], g['vmid']) for g in body['guests']}
+    assert by[('c1', 101)]['disks'][1] == {'slot': 'scsi0', 'storage': 'local-lvm', 'volume': 'vm-101-disk-0',
+                                         'size_bytes': 32 * GiB}
+    assert _volumes(by[('c1', 102)]['disks'])[0] == ('mp0', 'local-lvm', 'subvol-102-disk-1', 16 * GiB)
+    assert by[('c2', 201)]['disks_state'] == 'ok' and len(by[('c2', 201)]['disks']) == 1
+    assert _pending(body) == 0
+    assert (by[('c1', 101)]['disk_used'], by[('c1', 101)]['tags']) == (12 * GiB, ['prod', 'web'])
+    # one read per cluster, then one per guest of the two Proxmox clusters, the pool not
+    assert sorted(_reads(estate.c1)) == ['/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config',
+                                         '/nodes/pve2/lxc/102/config', '/nodes/pve2/qemu/103/config']
+    assert _reads(estate.c2) == ['/nodes/b1/qemu/201/config'] and estate.x1.reads == [('vms', 60)]
+
+
+def test_a_guest_whose_config_cannot_be_read_stays_pending_and_is_counted(estate):
+    _serve_all(estate)
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    web = _with_disks(body, 'c1', 101)
+    assert (web['disks_state'], web['disks']) == ('pending', None)
+    assert _pending(body) == 1 and _with_disks(body, 'c1', 103)['disks_state'] == 'ok'
+
+
+def test_an_export_reads_at_most_the_budget_and_says_how_many_guests_are_left(estate, monkeypatch):
+    _serve_all(estate)
+    real, calls = getattr(guest_index, 'top_up', None), []
+    assert real, 'the index has no top-up for an export'
+
+    def two_at_a_time(queues):
+        calls.append(len(queues))
+        return real(queues, budget=2, deadline=30)
+    monkeypatch.setattr(guest_index, 'top_up', two_at_a_time)
+    c = _admin(estate)
+    code, body = _inventory(c, '?disks=1')
+    assert code == 200 and _pending(body) == 3
+    assert (_reads(estate.c1), _reads(estate.c2)) == (['/nodes/pve1/qemu/101/config'], ['/nodes/b1/qemu/201/config'])
+    # the next export goes on where this one stopped, and the last one reads the rest
+    assert _pending(_inventory(c, '?disks=1')[1]) == 1
+    assert _pending(_inventory(c, '?disks=1')[1]) == 0
+    assert len(_reads(estate.c1)) == 4 and calls == [2, 1, 1]
+    # with every volume known, an export reads no config at all
+    assert _pending(_inventory(c, '?disks=1')[1]) == 0 and len(_reads(estate.c1)) == 4
+
+
+def test_an_entry_read_from_a_guest_that_had_the_id_before_is_not_handed_out(estate):
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, name='old01', scsi0='old-lvm:vm-101-disk-9,size=1G'))
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    web = _with_disks(body, 'c1', 101)
+    assert web['disks_state'] == 'ok'
+    assert [d['storage'] for d in web['disks']] == ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm']
+    assert '/nodes/pve1/qemu/101/config' in estate.c1.calls
+
+
+def _had_the_id_before():
+    # the index read the id while another guest had it, with another disk
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, name='old01', scsi0='old-lvm:vm-101-disk-9,size=1G'))
+
+
+def _is_not_the_old_guests_list(body):
+    web = _with_disks(body, 'c1', 101)
+    assert (web['disks_state'], web['disks']) == ('pending', None), 'the volumes of the guest that had the id before'
+
+
+def test_the_volumes_of_the_guest_that_had_the_id_before_stay_back_when_the_read_fails(estate):
+    _serve_all(estate)
+    _had_the_id_before()
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200 and '/nodes/pve1/qemu/101/config' in estate.c1.calls
+    _is_not_the_old_guests_list(body)
+
+
+def test_the_volumes_of_the_guest_that_had_the_id_before_stay_back_when_its_node_is_down(estate):
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], node='pve9', status='unknown'),
+                                     dict(C1_GUESTS[1]), dict(C1_GUESTS[2])])
+    _serve_all(estate)
+    _had_the_id_before()
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200 and '/nodes/pve1/qemu/101/config' not in estate.c1.calls
+    _is_not_the_old_guests_list(body)
+
+
+def test_the_volumes_of_the_guest_that_had_the_id_before_stay_back_when_the_budget_is_spent(estate, monkeypatch):
+    _serve_all(estate)
+    _had_the_id_before()
+    real = getattr(guest_index, 'top_up', None)
+    assert real, 'the index has no top-up for an export'
+    monkeypatch.setattr(guest_index, 'top_up', lambda queues: real(queues, budget=0, deadline=30))
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200 and _reads(estate.c1) == []
+    _is_not_the_old_guests_list(body)
+
+
+def test_a_nameless_guest_on_the_id_of_a_named_one_is_read_before_anything_is_handed_out(estate):
+    """The list shows a guest without a name as 'VM <id>': that is not the old guest's
+    entry, whatever same_guest makes of two names of which one is missing."""
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, name='old01', scsi0='secret:vm-101-disk-9,size=1G'))
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], name='VM 101'), dict(C1_GUESTS[1]), dict(C1_GUESTS[2])])
+    _serve(estate.c1, 'pve1', 'qemu', 101, {k: v for k, v in WEB.items() if k != 'name'})
+    web = _with_disks(_inventory(_admin(estate), '?disks=1')[1], 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks']]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm'])
+    assert '/nodes/pve1/qemu/101/config' in estate.c1.calls
+    # and nothing of the old guest when the config cannot be read
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, name='old01', scsi0='secret:vm-101-disk-9,size=1G'))
+    _is_not_the_old_guests_list(_inventory(_admin(estate), '?disks=1')[1])
+
+
+def test_many_exports_do_not_repeat_a_read_that_failed_a_moment_ago(estate):
+    _serve_all(estate)
+    for failed in ('/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config'):
+        estate.c1.paths[failed] = (500, None)
+    c = _admin(estate)
+    first = _inventory(c, '?disks=1')[1]
+    assert _pending(first) == 2 and len(_reads(estate.c1)) == 4
+    for _ in range(3):
+        assert _pending(_inventory(c, '?disks=1')[1]) == 2
+    assert len(_reads(estate.c1)) == 4, 'a read that failed was repeated at every export'
+    # asked about longer ago than the freshness, the two are tried again
+    _age('c1', {('qemu', 101): _stale(), ('qemu', 900): _stale()})
+    assert _pending(_inventory(c, '?disks=1')[1]) == 2 and len(_reads(estate.c1)) == 6
+
+
+def test_an_export_reads_a_config_again_that_the_index_read_long_ago(estate):
+    _serve_all(estate)
+    # the index knows the guest with one disk less, read longer ago than the freshness
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, virtio0='none'))
+    _age('c1', {('qemu', 101): _stale()})
+    c = _admin(estate)
+    code, body = _inventory(c, '?disks=1')
+    assert code == 200, body
+    web = _with_disks(body, 'c1', 101)
+    assert web['disks_state'] == 'ok'
+    assert [d['storage'] for d in web['disks']] == ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm']
+    # the others were read too: the index knew none of them
+    assert sorted(_reads(estate.c1)) == ['/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config',
+                                         '/nodes/pve2/lxc/102/config', '/nodes/pve2/qemu/103/config']
+    # read a moment ago, it is left alone by the next export
+    assert _inventory(c, '?disks=1')[1]['disks_pending'] == 0 and len(_reads(estate.c1)) == 4
+
+
+def test_an_export_does_not_fail_when_the_top_up_raises(estate, monkeypatch):
+    _serve_all(estate)
+    assert getattr(guest_index, 'top_up', None), 'the index has no top-up for an export'
+
+    def broken(queues, budget, deadline):
+        raise RuntimeError('the index is broken')
+    monkeypatch.setattr(guest_index, '_drain', broken)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    assert _pending(body) == 5 and not any(g['disks'] for g in body['guests'])
+
+
+def test_a_guest_on_a_node_that_is_down_is_not_read(estate):
+    # the container sits on a node that is down now, the VM next to it on one that answers
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0]), dict(C1_GUESTS[1], node='pve9', status='unknown'),
+                                     dict(C1_GUESTS[2])])
+    _serve_all(estate)
+    code, body = _inventory(_admin(estate), '?cluster=c1&disks=1')
+    assert code == 200, body
+    assert (_with_disks(body, 'c1', 102)['disks_state'], _pending(body)) == ('pending', 1)
+    assert _with_disks(body, 'c1', 103)['disks_state'] == 'ok'
+    assert sorted(_reads(estate.c1)) == ['/nodes/pve1/qemu/101/config', '/nodes/pve2/qemu/103/config']
+
+
+def test_a_pool_confined_caller_gets_the_volumes_of_its_own_guests_only(estate):
+    from test_audit_bola_high_2026_09 import _seed_pool_membership
+    estate.seed.tenant('t_confined', [])
+    estate.seed.pool('c1', 'pool1', 'pooled', ['vm.view'])
+    _seed_pool_membership('c1', {102: ('lxc', 'pool1'), 101: ('qemu', 'other')})
+    _serve_all(estate)
+    c = estate.api.as_user(estate.seed.user('pooled', role='user', tenant_id='t_confined'))
+    code, body = _inventory(c, '?disks=1')
+    assert code == 200, body
+    assert [(g['cluster_id'], g['vmid']) for g in body['guests']] == [('c1', 102)]
+    assert _with_disks(body, 'c1', 102)['disks_state'] == 'ok' and _pending(body) == 0
+    # its own guest's config, and no other: not the guests of the cluster it may not see
+    assert _reads(estate.c1) == ['/nodes/pve2/lxc/102/config'] and estate.c2.calls == []
+    assert estate.api.anon().get('/api/inventory/guests?disks=1').status_code == 401
+
+
+def test_a_guest_of_an_xcp_ng_pool_has_no_volumes_and_is_not_asked(estate):
+    _serve_all(estate)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    xen = _with_disks(body, 'x1', 301)
+    assert (xen['disks_state'], xen['disks']) == ('unsupported', None)
+    assert _pending(body) == 0 and estate.x1.reads == [('vms', 60)]
+
+
+def test_true_turns_the_flag_on_and_anything_else_leaves_it_off(estate):
+    _serve_all(estate)
+    c = _admin(estate)
+    assert _pending(_inventory(c, '?disks=true')[1]) == 0
+    before = len(_reads(estate.c1))
+    code, body = _inventory(c, '?disks=0')
+    assert code == 200 and 'disks_pending' not in body and 'disks' not in body['guests'][0]
+    assert len(_reads(estate.c1)) == before
+
+
+def test_the_route_says_what_it_reads_at_most_and_the_reference_says_what_the_flag_does():
+    import pegaprox.api.clusters as clusters_mod
+    said = getattr(clusters_mod.get_guest_inventory, '__doc__', '') or ''
+    assert 'At most' in said, 'the route says nothing of a budget'
+    assert f"At most {guest_index.DISKS_BUDGET} configs" in said
+    reference = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'docs', 'openapi.json')
+    op = json.load(open(reference, encoding='utf-8'))['paths']['/api/inventory/guests']['get']
+    assert 'description' in op, 'the API reference does not describe the flag'
+    assert op['summary'] == 'The guests behind the inventory CSV'
+    assert '?cluster=<id>' in op['description'] and '?disks=1' in op['description']
+    assert 'disks_pending' in op['description'] and 'unsupported' in op['description']
+
+
+def test_a_standby_serves_the_volumes_and_reads_what_the_index_lacks(ha_env, seed, db):  # noqa: F811
+    api = ha_env.api
+    m = api.set_manager('c1', _Pve('Testi', C1_STORAGE, C1_GUESTS))
+    _serve(m, 'pve1', 'qemu', 101, WEB)
+    c = api.as_user(seed.user('root', role='admin'))
+    _standby_of_active(ha_env)
+    before = db.conn.execute('SELECT COUNT(*) FROM audit_log').fetchone()[0]
+    code, body = _inventory(c, '?disks=1')
+    assert code == 200 and _with_disks(body, 'c1', 101)['disks_state'] == 'ok' and _pending(body) == 3
+    # it tried every guest it holds no volumes of; the fake answers 404 for the others
+    assert sorted(_reads(m)) == ['/nodes/pve1/qemu/101/config', '/nodes/pve1/qemu/900/config',
+                                 '/nodes/pve2/lxc/102/config', '/nodes/pve2/qemu/103/config']
+    assert db.conn.execute('SELECT COUNT(*) FROM audit_log').fetchone()[0] == before

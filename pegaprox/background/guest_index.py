@@ -17,6 +17,17 @@ An entry is keyed by the guest id, and PVE gives a freed id to the next new gues
 an entry keeps the name its config had, and an entry whose guest now goes by another
 name is not handed out and is read again first. PegaProx drops the entry itself where
 it deletes a guest or puts a new one on an id.
+
+MK Dec 2026 (#1404) - an entry also holds the volumes the config names (disks), for
+the guest inventory that lists every disk. The same configs, no extra read. An export
+that asks for the disks tops the index up first (top_up): guests without a usable list
+(never asked about, a read that failed, or read from a guest of another name), then
+those with the oldest lists, at most DISKS_BUDGET of them and no new read after
+DISKS_DEADLINE seconds. A guest asked about less than DISKS_FRESH seconds ago is left
+alone, so many exports do not multiply the reads. The export costs one read per cluster
+plus at most that. A guest whose config changed since the index read it is listed as
+it was until it is read again: by an export that reaches it within the budget, or by
+the refresher, which reads a guest again at most once an hour.
 """
 
 import re
@@ -39,9 +50,37 @@ STALE_AFTER = 3600
 # the guest list a pass works from may be this old
 LIST_MAX_AGE = 300
 NOTES_MAX = 2048
+# an export that asks for the disks reads at most this many configs itself, and starts
+# no new read after this many seconds (one read takes at most READ_TIMEOUT)
+DISKS_BUDGET = 100
+DISKS_DEADLINE = 15
+# an export asks about a guest again only this long after its last ask, a read or a
+# failed one; before that the guest is left alone, whatever many exports ask
+DISKS_FRESH = 300
+# at most this many volumes of one guest are kept: a config line names one volume
+VOLUMES_MAX = 64
 
 _NET_KEY = re.compile(r'net\d+')
 _IPCONFIG_KEY = re.compile(r'ipconfig(\d+)')
+# the config keys that name a volume: a VM's drives, its EFI and TPM volumes and the
+# ones it no longer uses; a container's root filesystem and its mount points. No key
+# of Proxmox counts further than six digits
+_VOLUME_KEY = {
+    'qemu': re.compile(r'(?:ide|sata|scsi|virtio|efidisk|tpmstate|unused)\d{1,6}'),
+    'lxc': re.compile(r'rootfs|(?:mp|unused)\d{1,6}'),
+}
+# a storage id the way Proxmox accepts one: a letter, then letters, digits, '-', '_' or
+# '.', a letter or a digit last. A path (/dev/..., a directory) never fits one
+_STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9]')
+# the name of a volume as Proxmox writes one: up to 255 of letters, digits, '.', '_',
+# '-' and '/'. Anything else is left out, so nothing a config holds reaches a
+# spreadsheet unchecked
+_VOLUME_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,254}')
+# a size the way Proxmox parses one (parse_size of pve-common): a number and K, M, G or
+# T, each with an optional iB. No unit is bytes, and the units count by 1024. A number
+# of more than 18 digits is taken as none
+_SIZE = re.compile(r'(\d{1,18}(?:\.\d{1,10})?)([KMGT](?:iB)?)?')
+_UNIT = {'K': 1, 'M': 2, 'G': 3, 'T': 4}
 _MAC = re.compile(r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![0-9A-Fa-f])')
 _MAC_SEP = re.compile(r'[\s:.\-]')
 _HEX = re.compile(r'[0-9a-f]+')
@@ -93,9 +132,10 @@ def _in_order(key):
 
 
 def parse_config(vm_type, cfg):
-    """{'macs': [(net, MAC as configured, normalized)], 'ips': [(net, ip)], 'notes': str} of a
-    guest config as /config returns it. Container NICs carry hwaddr= and ip=/ip6= on the netN
-    line, a VM the MAC after its model and its static addresses in the cloud-init ipconfigN."""
+    """{'macs': [(net, MAC as configured, normalized)], 'ips': [(net, ip)], 'notes': str,
+    'disks': [{'slot', 'storage', 'volume', 'size_bytes'}]} of a guest config as /config
+    returns it. Container NICs carry hwaddr= and ip=/ip6= on the netN line, a VM the MAC
+    after its model and its static addresses in the cloud-init ipconfigN."""
     macs, ips = [], []
     if not isinstance(cfg, dict):
         cfg = {}
@@ -114,7 +154,60 @@ def parse_config(vm_type, cfg):
             ips.extend((f'net{m.group(1)}', ip) for ip in _addresses(value, ('ip', 'ip6')))
     notes = cfg.get('description')
     notes = notes[:NOTES_MAX] if isinstance(notes, str) else ''
-    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower()}
+    return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(),
+            'disks': parse_volumes(vm_type, cfg)}
+
+
+def size_bytes(text):
+    """A size as a config writes it, in bytes; None where it names none. The number
+    comes first, so '32G' and '32' are both read and a unit is not required."""
+    m = _SIZE.fullmatch(str(text or '').strip())
+    if not m:
+        return None
+    whole, _, frac = m.group(1).partition('.')
+    scale = 1024 ** _UNIT[m.group(2)[0]] if m.group(2) else 1
+    return int(whole + frac) * scale // 10 ** len(frac)
+
+
+def _drives_first(key):
+    # in the order of the keys, the volumes a guest no longer uses after its drives
+    return (key.startswith('unused'),) + _in_order(key)
+
+
+def parse_volumes(vm_type, cfg):
+    """The volumes a guest config names on a storage, the drives in the order of their
+    keys and after them the ones the guest no longer uses. [{'slot', 'storage', 'volume',
+    'size_bytes'}]: a VM's drives with its EFI and TPM volumes and the ones it no longer
+    uses, a container's root filesystem and its mount points. Left out is what holds no
+    storage volume: a CD-ROM image with the cloud-init drive, a device or a directory
+    handed through, 'none'; a line that is no text; and a volume whose name is not one
+    of letters, digits, '.', '_', '-' and '/'. size_bytes is None where the config names
+    no size. Never raises, whatever the config holds."""
+    out = []
+    pattern = _VOLUME_KEY.get(vm_type)
+    if not isinstance(cfg, dict) or pattern is None:
+        return out
+    keys = sorted((k for k in cfg if isinstance(k, str) and pattern.fullmatch(k)), key=_drives_first)
+    for key in keys:
+        value = cfg.get(key)
+        if not isinstance(value, str):
+            continue
+        first, _, options = value.strip().strip('"').partition(',')
+        storage, _, volume = first.partition(':')
+        parts = options.split(',')
+        # a CD-ROM image is a file of its storage, not a disk of the guest; a device or a
+        # directory handed through fits neither the storage nor the volume, and 'none'
+        # names no volume
+        if 'media=cdrom' in parts or not _STORAGE_ID.fullmatch(storage) or not _VOLUME_NAME.fullmatch(volume):
+            continue
+        size = None
+        for option in parts:
+            if option.startswith('size='):
+                size = size_bytes(option[5:])
+        out.append({'slot': key, 'storage': storage, 'volume': volume, 'size_bytes': size})
+        if len(out) >= VOLUMES_MAX:
+            break
+    return out
 
 
 def _config_name(vm_type, cfg):
@@ -129,6 +222,20 @@ def same_guest(entry, name):
     known = (entry or {}).get('name')
     name = str(name or '').strip().lower()
     return not known or not name or known == name
+
+
+def listed_name(vm_type, vmid, name):
+    """The name /cluster/resources shows for a guest: the one its config sets, whitespace
+    taken out and lower case, or 'VM <id>' / 'CT<id>' where it sets none."""
+    name = ''.join(str(name or '').split()).lower()
+    return name or f"{'ct' if vm_type == 'lxc' else 'vm'}{vmid}"
+
+
+def lists_as(entry, vm_type, vmid, name):
+    """True when the entry is the guest the resource list shows under `name`. Unlike
+    same_guest this takes a missing name for what it is, so the entry of a guest that
+    had the id before is told apart however either of the two was named."""
+    return listed_name(vm_type, vmid, (entry or {}).get('name')) == listed_name(vm_type, vmid, name)
 
 
 def ingest(cluster_id, vm_type, vmid, cfg):
@@ -151,7 +258,8 @@ def _mark_tried(cluster_id, key):
     with _lock:
         entries = _index.setdefault(cluster_id, {})
         old = entries.get(key)
-        entries[key] = dict(old or {'macs': [], 'ips': [], 'notes': '', 'notes_lc': ''},
+        entries[key] = dict(old or {'macs': [], 'ips': [], 'notes': '', 'notes_lc': '',
+                                    'disks': None},
                             at=time.monotonic())
 
 
@@ -262,6 +370,75 @@ def _read_config(mgr, cluster_id, key, node):
     return answered
 
 
+def _drain(queues, budget, deadline):
+    """Read the configs of `queues` round robin, so one large cluster does not take
+    every read: at most `budget`, and no new read once `deadline` seconds are over.
+    Returns how many configs were read."""
+    read, stop_at = 0, time.monotonic() + deadline
+    while queues and read < budget and time.monotonic() < stop_at:
+        for item in list(queues):
+            cid, mgr, due = item
+            if read >= budget or time.monotonic() >= stop_at:
+                break
+            key, node = due.pop(0)
+            if not _read_config(mgr, cid, key, node):
+                # a node that let one read run into the timeout gets no second one this pass
+                due[:] = [d for d in due if d[1] != node]
+            read += 1
+            if not due:
+                queues.remove(item)
+    return read
+
+
+def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
+    """[(key, node)] of the Proxmox guests in `rows` whose config an export that asks
+    for the disks is to read: first those without a usable list (never asked about, a
+    read that failed, or read from a guest of another name), in the order of `rows`,
+    then those with the oldest lists. One asked about less than `fresh` seconds ago is
+    left alone, unless its entry was read from a guest that went by another name; so
+    whatever many exports ask, a guest is asked about at most once in that time. A
+    guest of a node that is down is left out: PVE says 'unknown' for it."""
+    entries = snapshot(cluster_id)
+    due, old = [], []
+    now = time.monotonic()
+    for r in rows:
+        vm_type, vmid, node = r.get('type'), r.get('vmid'), r.get('node')
+        if vm_type not in ('qemu', 'lxc') or not node or r.get('status') == 'unknown':
+            continue
+        try:
+            key = (vm_type, int(vmid))
+        except (TypeError, ValueError):
+            continue
+        entry = entries.get(key)
+        if entry is None:
+            due.append((key, node))
+            continue
+        asked_now = now - entry.get('at', 0) < fresh
+        if entry.get('disks') is None:
+            # no volumes to hand out: a read that failed a moment ago is not repeated
+            if not asked_now:
+                due.append((key, node))
+        elif not lists_as(entry, vm_type, vmid, r.get('name')):
+            due.append((key, node))
+        elif not asked_now:
+            old.append((entry.get('at', 0), key, node))
+    old.sort(key=lambda o: o[0])
+    return due + [(key, node) for _, key, node in old]
+
+
+def top_up(queues, budget=DISKS_BUDGET, deadline=DISKS_DEADLINE):
+    """Fill the index in for an export that asks for the disks: `queues` is
+    [(cluster_id, mgr, due_disks(...))] of the guests in the export. Bounded like a
+    refresher pass, so a large estate is never asked one request per guest at once;
+    the export counts the guests it still has no list for. Returns how many configs
+    it read. Never raises: an export must not fail over the index."""
+    try:
+        return _drain([(cid, mgr, list(due)) for cid, mgr, due in queues if due], budget, deadline)
+    except Exception as e:
+        logging.debug(f"[guest-index] top up stopped: {e}")
+        return 0
+
+
 def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
     """One pass over every connected Proxmox cluster. Returns how many configs it read."""
     with _lock:
@@ -293,20 +470,7 @@ def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
         if due:
             queues.append((cid, mgr, due))
     # round robin, so one large cluster does not take every pass
-    read, stop_at = 0, time.monotonic() + deadline
-    while queues and read < budget and time.monotonic() < stop_at:
-        for item in list(queues):
-            cid, mgr, due = item
-            if read >= budget or time.monotonic() >= stop_at:
-                break
-            key, node = due.pop(0)
-            if not _read_config(mgr, cid, key, node):
-                # a node that let one read run into the timeout gets no second one this pass
-                due[:] = [d for d in due if d[1] != node]
-            read += 1
-            if not due:
-                queues.remove(item)
-    return read
+    return _drain(queues, budget, deadline)
 
 
 def _loop():
