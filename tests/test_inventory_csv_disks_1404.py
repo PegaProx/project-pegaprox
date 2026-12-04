@@ -18,6 +18,7 @@ holds none of, then those it read more than five minutes ago, within a budget pe
 The clusters are faked at the API paths they are asked.
 MK Dec 2026
 """
+import inspect
 import json
 import os
 import time
@@ -143,6 +144,39 @@ def test_a_storage_id_is_read_the_way_proxmox_accepts_one_and_a_path_is_none():
     assert _parse()('lxc', {'mp9': '/srv/a:b,mp=/mnt'}) == []
 
 
+@pytest.mark.parametrize('line, volume, size', [
+    # Proxmox VE takes the volume as the part without '=', wherever it stands in the line
+    ('cache=none,local-lvm:vm-101-disk-0,size=32G', 'vm-101-disk-0', 32 * GiB),
+    ('iothread=1,local-lvm:vm-101-disk-0', 'vm-101-disk-0', None),
+    # file= and volume= are the volume by its name
+    ('file=local-lvm:vm-101-disk-0,size=32G', 'vm-101-disk-0', 32 * GiB),
+    ('volume=local-lvm:vm-101-disk-0', 'vm-101-disk-0', None),
+    # import-from= is what a new disk is copied from, not the disk
+    ('local-lvm:0,import-from=local-lvm:vm-100-disk-0', '0', None),
+    ('file=local-lvm:0,import-from=nfs:200/vm-200-disk-0.qcow2', '0', None),
+    # a part without '=' is the volume, also next to file=
+    ('local-lvm:vm-100-disk-1,volume=local-lvm:vm-200-disk-0', 'vm-100-disk-1', None),
+])
+def test_the_volume_of_a_line_is_found_wherever_the_line_names_it(line, volume, size):
+    assert _parse()('qemu', {'scsi1': line}) == [
+        {'slot': 'scsi1', 'storage': 'local-lvm', 'volume': volume, 'size_bytes': size}]
+
+
+@pytest.mark.parametrize('line, volume', [
+    ('mp=/mnt/x,local-zfs:subvol-200-disk-0', 'subvol-200-disk-0'),
+    ('volume=local-zfs:subvol-200-disk-0,mp=/mnt/x', 'subvol-200-disk-0'),
+    ('mp=/mnt/x,size=8G', None),
+])
+def test_a_container_names_its_volume_the_same_way(line, volume):
+    kept = _parse()('lxc', {'mp0': line})
+    assert [d['volume'] for d in kept] == ([volume] if volume else [])
+
+
+@pytest.mark.parametrize('line', ['none,media=cdrom', 'file=none,media=cdrom', 'media=cdrom,local:iso/x.iso'])
+def test_a_cdrom_is_left_out_however_its_line_names_it(line):
+    assert _parse()('qemu', {'ide2': line}) == []
+
+
 def test_what_a_config_may_hold_of_odd_values_is_no_volume_and_raises_nothing():
     """A cluster that answers with anything but a config: nothing of it raises, nothing
     of it grows the index or reaches a spreadsheet, and a sound line next to it stays."""
@@ -233,9 +267,41 @@ def test_a_guest_needing_disks_is_one_the_index_holds_no_volumes_of():
             {'vmid': 104, 'type': 'qemu', 'node': 'pve9', 'name': 'gone', 'status': 'unknown'},
             {'vmid': 'abc', 'type': 'qemu', 'node': 'pve1', 'name': 'odd', 'status': 'running'}]
     # 103 was asked about a moment ago and not answered: it waits
-    assert due('c1', rows) == [(('lxc', 102), 'pve2'), (('qemu', 900), 'pve1')]
+    assert due('c1', rows) == [(('lxc', 102), 'pve2', None), (('qemu', 900), 'pve1', 'tpl')]
     _age('c1', {('qemu', 103): _stale()})
-    assert due('c1', rows) == [(('lxc', 102), 'pve2'), (('qemu', 103), 'pve2'), (('qemu', 900), 'pve1')]
+    assert due('c1', rows) == [(('lxc', 102), 'pve2', None), (('qemu', 103), 'pve2', None),
+                               (('qemu', 900), 'pve1', 'tpl')]
+
+
+def test_a_guest_that_was_renamed_is_read_at_once_until_a_read_aimed_at_it_fails():
+    """The index holds the guest that had the id before, read a moment ago. The listed guest
+    is due at once, with the name the list shows for it; when that read fails, the guest
+    waits like any other that was asked about a moment ago."""
+    guest_index.ingest('c1', 'qemu', 101, dict(WEB, name='old01', scsi0='old-lvm:vm-101-disk-9,size=1G'))
+    due = guest_index.due_disks
+    row = [{'vmid': 101, 'type': 'qemu', 'node': 'pve1', 'name': 'web01', 'status': 'running'}]
+    assert due('c1', row) == [(('qemu', 101), 'pve1', 'web01')]
+    # the read aimed at the listed guest failed a moment ago
+    guest_index._mark_tried('c1', ('qemu', 101), 'web01')
+    assert due('c1', row) == []
+    assert guest_index.snapshot('c1')[('qemu', 101)]['disks'], 'what the entry had did not stay'
+    assert 'old-lvm' in [d['storage'] for d in guest_index.snapshot('c1')[('qemu', 101)]['disks']]
+    # asked about longer ago than the freshness: due again
+    _age('c1', {('qemu', 101): _stale()})
+    assert due('c1', row) == [(('qemu', 101), 'pve1', 'web01')]
+    # a read that failed for the guest under an earlier name does not hold the listed one
+    guest_index._mark_tried('c1', ('qemu', 101), 'web00')
+    assert due('c1', row) == [(('qemu', 101), 'pve1', 'web01')]
+
+
+def test_a_failed_read_names_the_guest_it_aimed_at_only_when_it_knew_it():
+    assert 'asked' in inspect.signature(guest_index._mark_tried).parameters, \
+        'a failed read cannot name the guest it aimed at yet'
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    guest_index._mark_tried('c1', ('qemu', 101))
+    assert 'asked' not in guest_index.snapshot('c1')[('qemu', 101)]
+    guest_index._mark_tried('c1', ('qemu', 101), 'web01')
+    assert guest_index.snapshot('c1')[('qemu', 101)]['asked'] == 'web01'
 
 
 def test_a_guest_without_a_name_is_told_apart_the_way_proxmox_lists_it():
@@ -279,10 +345,11 @@ def test_a_list_the_index_read_longer_ago_than_the_freshness_is_read_again_the_o
     assert due('c1', rows) == []
     _age('c1', {('lxc', 102): _stale(), ('qemu', 103): _stale() - 90})
     # 103 is the older one of the two, and 101 is still fresh
-    assert due('c1', rows) == [(('qemu', 103), 'pve2'), (('lxc', 102), 'pve2')]
+    assert due('c1', rows) == [(('qemu', 103), 'pve2', None), (('lxc', 102), 'pve2', None)]
     # a guest without any volumes still comes first
     new = {'vmid': 104, 'type': 'qemu', 'node': 'pve1', 'name': 'new', 'status': 'running'}
-    assert due('c1', rows + [new]) == [(('qemu', 104), 'pve1'), (('qemu', 103), 'pve2'), (('lxc', 102), 'pve2')]
+    assert due('c1', rows + [new]) == [(('qemu', 104), 'pve1', None), (('qemu', 103), 'pve2', None),
+                                       (('lxc', 102), 'pve2', None)]
 
 
 def test_the_top_up_reads_round_robin_and_stops_at_its_budget(estate):
@@ -461,6 +528,41 @@ def test_many_exports_do_not_repeat_a_read_that_failed_a_moment_ago(estate):
     # asked about longer ago than the freshness, the two are tried again
     _age('c1', {('qemu', 101): _stale(), ('qemu', 900): _stale()})
     assert _pending(_inventory(c, '?disks=1')[1]) == 2 and len(_reads(estate.c1)) == 6
+
+
+def test_the_next_export_does_not_repeat_a_read_that_failed_for_a_renamed_guest(estate):
+    _serve_all(estate)
+    _had_the_id_before()
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    c = _admin(estate)
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    assert '/nodes/pve1/qemu/101/config' in estate.c1.calls
+    before = len(estate.c1.calls)
+    for _ in range(3):
+        _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    assert '/nodes/pve1/qemu/101/config' not in estate.c1.calls[before:], 'the read was repeated at every export'
+    # asked about longer ago than the freshness, it is tried again
+    _age('c1', {('qemu', 101): _stale()})
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    assert '/nodes/pve1/qemu/101/config' in estate.c1.calls[before:]
+
+
+def test_a_guest_whose_read_fails_takes_not_the_first_read_of_every_export(estate, monkeypatch):
+    """With a budget of one config per cluster and export, a renamed guest whose config
+    cannot be read takes the read of the first export; the next one goes to a guest the
+    index never asked."""
+    _serve_all(estate)
+    _had_the_id_before()
+    estate.c1.paths['/nodes/pve1/qemu/101/config'] = (500, None)
+    real = guest_index.top_up
+    monkeypatch.setattr(guest_index, 'top_up', lambda queues: real(queues, budget=2, deadline=30))
+    c = _admin(estate)
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    assert _reads(estate.c1) == ['/nodes/pve1/qemu/101/config'], 'the renamed guest is not the first read'
+    _is_not_the_old_guests_list(_inventory(c, '?disks=1')[1])
+    later = _reads(estate.c1)[1:]
+    assert later and '/nodes/pve1/qemu/101/config' not in later, 'the failed read was repeated before the others'
+    assert _with_disks(_inventory(c, '?disks=1')[1], 'c1', 102)['disks_state'] == 'ok'
 
 
 def test_an_export_reads_a_config_again_that_the_index_read_long_ago(estate):
