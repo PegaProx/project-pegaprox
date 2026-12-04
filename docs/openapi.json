@@ -29796,6 +29796,60 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/nodes/{node}/disks/smart-history": {
+      "get": {
+        "operationId": "datacenter.get_node_disk_smart_history_api_get",
+        "tags": [
+          "datacenter"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The stored SMART history of one disk of a node",
+        "description": "The samples the SMART history collector (background/smart_history.py) stored for the\ndisk, oldest first: those of the last `hours` hours (1 to 720, 24 by default) and at most\n`limit` of them (1 to 5000, 2000 by default); a value out of range is clamped, one that\nis no number is the default.\n\nThe disk is asked for by `key`, the name it goes by in the history (its by-id link, else\nserial: and its serial, else its device path), or by `disk`, a device path such as sda\nor /dev/sda: that is the disk of the newest sample stored under it on this node. An\nunknown disk is an empty list.\n\nA sample is {'ts', 'health', 'wearout', 'reallocated', 'pending', 'media_errors',\n'temperature', 'hours'}: ts is the epoch second of the pass that read it; health is the\ntext Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled); wearout is the\npercent of life left, 0 to 100, the one GET /nodes/<n>/disks/list says of an ATA disk and\nthe one Proxmox VE reads of an NVMe disk's SMART text, null where the number lies outside\nthat; the others are the reallocated and the pending sectors, the media errors, the\ntemperature in degrees Celsius and the hours run, from what Proxmox VE answers to GET\n/nodes/<n>/disks/smart. What a disk does not say is null, never 0. The answer carries no\nserver setting: whether the collector is on (the server setting smart_history_enabled)\nand how often it passes is in GET /api/settings/server, for an administrator.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.view"
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/nodes/{node}/disks/lvm": {
       "get": {
         "operationId": "datacenter.get_node_lvm_api_get",

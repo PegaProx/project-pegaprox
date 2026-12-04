@@ -175,6 +175,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📸 **Snapshot Schedules** - Tag-based or VMID-list snapshot policies with retention pruning (hourly / daily / weekly + “keep last N” + “keep N days”)
 - 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation
 - 🚨 **Alerts** - Get notified on high CPU, memory, or disk usage
+- 💾 **SMART History** - The SMART values of every disk stored as a history, one pass every 15 minutes while an admin has switched the collector on, with a read API ([docs](docs/smart-history.md))
 - 📜 **Audit Logging** - Track all user actions with IP addresses
 - 🔎 **Audit Search** - Full-text + date-range + severity + IP filter, paginated, CSV export
 - 🛰️ **SIEM Forwarder** - Stream audit events to Syslog (UDP/TCP RFC 5424), Splunk HEC, Elasticsearch, Loki, or generic webhooks. VAPID-style per-target TLS verification.

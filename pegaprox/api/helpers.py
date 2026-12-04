@@ -205,6 +205,11 @@ def load_server_settings():
         'ui_layout_lock': '',
         'ui_language_lock': '',
         'ui_lock_admins': False,
+        # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py):
+        # off until an admin switches it on, because a SMART read can wake a disk from
+        # standby; then one pass every smart_history_interval minutes
+        'smart_history_enabled': False,
+        'smart_history_interval': 15,
     }
     
     try:
