@@ -101,6 +101,8 @@ _HEALTH_SECTIONS = (
     ('mtu', 15, 32768, '_mtu'),
     ('locks', 15, 256 * 1024, '_locks'),
     ('hb_labels', 15, 64 * 1024, '_hb_labels'),
+    # a few thousand image names per datastore
+    ('images', 30, 1024 * 1024, '_images'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -1049,6 +1051,27 @@ _hb_labels() {
       _bnd scan 5 mounted.ocfs2 -d "/dev/$dev"
     done
   done
+}
+# The qcow2 and raw files of each OCFS2 mount with their length, for the images that still grow
+# at their end: images/<vmid>/ right under the mount or one directory below it, where a storage
+# path may point. A name findmnt had to escape is not walked
+_img_ls() {
+  find "$1" -mindepth 3 -maxdepth 4 -type f -path '*/images/*' \( -name '*.qcow2' -o -name '*.raw' \) -printf '%s %P\n'
+}
+_images() {
+  command -v findmnt >/dev/null 2>&1 || return 69
+  local out rc t s f o m n=0 stop=$((SECONDS + 25))
+  out=$(findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN 2>/dev/null); rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  while IFS=' ' read -r t s f o m; do
+    [ "$f" = ocfs2 ] || continue
+    case $t in *\\*) continue ;; esac
+    n=$((n + 1))
+    if [ "$n" -gt 64 ]; then echo more; break; fi
+    printf 'mount %s\n' "$t"
+    if [ "$SECONDS" -lt "$stop" ]; then _bnd img 10 _img_ls "$t"; else echo 'img late'; fi
+  done <<< "$out"
+  printf 'walked %s\n' "$n"
 }
 '''
 
@@ -3050,6 +3073,67 @@ def parse_hb_labels(sec):
     return _blank('ok', regions=out)
 
 
+# what a volume of a directory storage is called below its mount: images/<vmid>/<name>, one
+# directory deeper for a storage path below the mount
+_IMG_REL = re.compile(r'^(?:[A-Za-z0-9_.+-]{1,64}/)?images/[0-9]{1,9}/[A-Za-z0-9_.+-]{1,200}\Z')
+
+
+@_defaults(mounts={}, more=False)
+def parse_images(sec):
+    """mounts {mountpoint: {'files' {path below the mount: length in bytes} | None, 'why'
+    str|None, 'odd' int}} of the OCFS2 mounts the section walked; files is None where the
+    listing hung, failed, was cut or came too late. A name that is no volume name is left
+    out and counted (odd): files of a user should not make the section unknown. more: over
+    64 mounts, the list is cut."""
+    lines, bad = _body(sec, parse_images.defaults)
+    if bad:
+        return bad
+    out, cur, buf, more, count = {}, None, [], False, None
+
+    def close():
+        if cur is None:
+            return
+        if buf == ['img late']:
+            out[cur].update(why='no time was left for the listing')
+            return
+        rows, outcome = _bnd_lines(buf, 'img')
+        if outcome != ('rc', 0):
+            out[cur].update(why='the listing hangs' if outcome[0] == 'hanging' else 'the listing did not end')
+            return
+        files, odd = {}, 0
+        for row in rows:
+            if not row.strip():
+                continue
+            size, _sep, rel = row.partition(' ')
+            if _INT.match(size) and _IMG_REL.match(rel):
+                files[rel] = int(size)
+            else:
+                odd += 1
+        out[cur].update(files=files, odd=odd)
+
+    for line in lines:
+        if line.startswith('mount '):
+            close()
+            target = line[6:]
+            if not target.startswith('/') or len(target) > 4096 or target in out:
+                raise _Odd('mount line')
+            cur, buf = target, []
+            out[cur] = {'files': None, 'why': None, 'odd': 0}
+        elif line == 'more':
+            more = True
+        elif line.startswith('walked '):
+            close()
+            cur = None
+            count = _int(line[7:])
+        elif cur is not None and line.startswith('img'):
+            buf.append(line)
+        else:
+            raise _Odd(line[:20])
+    if count is None or count != len(out) + (1 if more else 0):
+        raise _Odd('the mount list did not end')
+    return _blank('ok', mounts=out, more=more)
+
+
 PARSERS = {
     'host': parse_host, 'packages': parse_packages, 'modules': parse_modules,
     'cluster_conf': parse_cluster_conf, 'o2cb_conf': parse_o2cb_conf, 'configfs': parse_configfs,
@@ -3060,7 +3144,7 @@ PARSERS = {
     'net': parse_net, 'pp_conf': parse_pp_conf, 'hbwatch': parse_hbwatch, 'trim_state': parse_trim_state,
     'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
     'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
-    'hb_labels': parse_hb_labels,
+    'hb_labels': parse_hb_labels, 'images': parse_images,
 }
 
 

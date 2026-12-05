@@ -462,6 +462,8 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
                 'pvs rc 0']
     b['ocfs2_devs'] = [f'scan | {ln}' for ln in mounted_ocfs2_text(i)] + ['scan | ', 'scan rc 0']
     b['hb_labels'] = hb_labels_lines(i)
+    # the datastore lists no image file of its own: whatever a test puts on it it names
+    b['images'] = (['mount /mnt/pve/ocfsdata', 'img rc 0', 'walked 1'] if mounted else ['walked 0'])
     b.update(_later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats,
                     waiters, lockres, luns))
     b.update(override or {})
@@ -572,11 +574,11 @@ STORAGES = [
     {'storage': 'sanlvm', 'type': 'iscsi', 'portal': PORTALS[0], 'target': LVM_TARGET, 'content': 'none'},
     {'storage': 'shared', 'type': 'lvm', 'vgname': 'sharedvg', 'content': 'images,rootdir', 'shared': 1},
     {'storage': 'ocfsdata', 'type': 'dir', 'path': '/mnt/pve/ocfsdata', 'content': 'images', 'is_mountpoint': 'yes',
-     'nodes': 'node3,node1,node2', 'preallocation': 'off', 'shared': 1},
+     'nodes': 'node3,node1,node2', 'preallocation': 'metadata', 'shared': 1},
     {'storage': 'thick', 'type': 'lvm', 'vgname': 'thickvg', 'content': 'images', 'nodes': 'node2,node1,node3',
      'shared': 1},
     {'storage': 'ocfschain', 'type': 'dir', 'path': '/mnt/pve/ocfsdata/chain', 'content': 'images',
-     'is_mountpoint': '/mnt/pve/ocfsdata', 'preallocation': 'off', 'shared': 1, 'snapshot-as-volume-chain': 1},
+     'is_mountpoint': '/mnt/pve/ocfsdata', 'preallocation': 'metadata', 'shared': 1, 'snapshot-as-volume-chain': 1},
 ]
 
 DOMAIN = {'cluster_name': CLUSTER, 'threshold': 61, 'generation': CLUSTER_CONF_SHA,
@@ -607,6 +609,8 @@ class FakeShell:
 # a node in a directory, for the script through a real bash
 # ---------------------------------------------------------------------------
 
+# what NodeRoot.probe_parts() puts on the datastore, as the images section lists it
+IMAGE_FILES = {'images/101/vm-101-disk-0.qcow2': 2 * GIB + 196608, 'chain/images/102/vm-102-disk-0.raw': GIB}
 REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', 'cat', 'find', 'sha256sum',
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
 _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
@@ -815,6 +819,13 @@ EOF
                f'FORMAT=1\nSTATE=done\nOFFLINE_ID=00112233aabbccdd\nMODE=check\nNODE=node2\nSTART={CLOCK - 900}\n'
                f'END={CLOCK - 600}\nRC=0\nREASON=\n')
         self.f('proc/uptime', '4711.25 9100.00\n')
+        # a thin qcow2 under the mount and a raw one under a storage path below it, sparse
+        for rel, size in IMAGE_FILES.items():
+            path = os.path.join(self.root, 'mnt/pve/ocfsdata', rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.truncate(size)
+        self.f('mnt/pve/ocfsdata/images/101/notes.txt', 'not an image\n')
         self.f('proc/sys/kernel/random/boot_id', BOOT_ID + '\n')
         for w in LUNS:
             self.f(f'sys/block/{dm_of(i, w)}/stat', '   18233       12  1203342     9310    40211       77  3102230'

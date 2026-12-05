@@ -7,7 +7,9 @@ refuses. What: the fill limit (80-95) is taken while OCFS2 changes are off - it 
 nothing outside the database; the allocation of new disks, guest TRIM and the daily trim
 need the switch. The allocation goes to Proxmox VE first and the database second, and goes
 back when the database does not keep it; falloc and full are refused next to volume chains,
-falloc on a filesystem whose unwritten feature is not known. The daily trim is a job that
+falloc on a filesystem whose unwritten feature is not known, thin without the admin's word
+for it (thin_ack): on the current kernels a growing image can lose writes. Back from thin to
+metadata, the fix the panel offers, needs no word. The daily trim is a job that
 writes the reclaim file on every node; when its claim is held nothing else changes either.
 A datastore held offline or under fsck takes no allocation and trim change.
 
@@ -130,8 +132,8 @@ def test_the_allocation_goes_to_proxmox_first_then_into_the_database(world):
     r = world.as_['storage_admin'].put(URL, json={'preallocation': 'falloc'})
     assert r.status_code == 200, r.get_json()
     assert r.get_json()['affects'] == 'new disks only'
-    # the database still said off while Proxmox VE was written
-    assert seen == [('PUT', '/storage/ocfsdata', 'off')]
+    # the database still said metadata while Proxmox VE was written
+    assert seen == [('PUT', '/storage/ocfsdata', 'metadata')]
     assert pve_entry(world)['preallocation'] == 'falloc' and row()['preallocation'] == 'falloc'
 
 
@@ -149,7 +151,24 @@ def test_falloc_without_known_unwritten_extents_and_next_to_a_chain_is_refused(w
     for mode in ('falloc', 'full'):
         r = world.as_['storage_admin'].put(URL, json={'preallocation': mode})
         assert r.status_code == 409 and r.get_json()['code'] == 'falloc_with_chain', mode
-    assert world.env.pve.writes == [] and row()['preallocation'] == 'off'
+    assert world.env.pve.writes == [] and row()['preallocation'] == 'metadata'
+
+
+def test_thin_goes_only_with_the_admins_word(world):
+    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'off'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'preallocation_off_needs_ack'
+    assert 'lose writes' in r.get_json()['error']
+    assert world.env.pve.writes == [] and row()['preallocation'] == 'metadata'
+    for body in ({'thin_ack': True}, {'preallocation': 'off', 'thin_ack': 'yes'}):
+        assert world.as_['storage_admin'].put(URL, json=body).status_code == 400, body
+    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'off', 'thin_ack': True})
+    assert r.status_code == 200, r.get_json()
+    assert pve_entry(world)['preallocation'] == 'off' and row()['preallocation'] == 'off'
+    assert 'thin_ack' not in r.get_json()['datastore']
+    # and back to metadata in one click, without a word
+    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'metadata'})
+    assert r.status_code == 200 and pve_entry(world)['preallocation'] == 'metadata'
+    assert row()['preallocation'] == 'metadata'
 
 
 def test_a_database_that_does_not_keep_it_puts_the_storage_back(world, monkeypatch):
@@ -160,11 +179,11 @@ def test_a_database_that_does_not_keep_it_puts_the_storage_back(world, monkeypat
             raise ocfs2_state.Ocfs2StateError('the disk is full', 'preallocation')
         return real(cid, sid, **f)
     monkeypatch.setattr(ocfs2_state, 'update_datastore', broken)
-    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'metadata'})
-    assert r.status_code == 500 and 'back to off' in r.get_json()['error']
-    assert [(m, p, d) for m, p, d in world.env.pve.writes] == [('PUT', '/storage/ocfsdata', {'preallocation': 'metadata'}),
-                                                               ('PUT', '/storage/ocfsdata', {'preallocation': 'off'})]
-    assert pve_entry(world)['preallocation'] == 'off' and row()['preallocation'] == 'off'
+    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'full'})
+    assert r.status_code == 500 and 'back to metadata' in r.get_json()['error']
+    assert [(m, p, d) for m, p, d in world.env.pve.writes] == [('PUT', '/storage/ocfsdata', {'preallocation': 'full'}),
+                                                               ('PUT', '/storage/ocfsdata', {'preallocation': 'metadata'})]
+    assert pve_entry(world)['preallocation'] == 'metadata' and row()['preallocation'] == 'metadata'
 
 
 def test_when_putting_it_back_fails_too_both_values_are_named(world, monkeypatch):
@@ -177,16 +196,16 @@ def test_when_putting_it_back_fails_too_both_values_are_named(world, monkeypatch
         if len(calls) == 2:
             world.env.pve.fail_writes.add(('PUT', '/storage/ocfsdata'))
     world.env.pve.before_write = second_fails
-    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'metadata'})
+    r = world.as_['storage_admin'].put(URL, json={'preallocation': 'full'})
     assert r.status_code == 500
-    assert 'storage.cfg has preallocation metadata for ocfsdata, the database off' in r.get_json()['error']
+    assert 'storage.cfg has preallocation full for ocfsdata, the database metadata' in r.get_json()['error']
 
 
 def test_a_datastore_held_offline_takes_no_allocation_or_trim_change(world, monkeypatch):
     monkeypatch.setattr(H, '_cache', {(CID, N.CLUSTER): {
         'datastores': [{'storeid': 'ocfsdata', 'offline': {'reason': 'fsck', 'running': True, 'rc': None}}],
         'items': [], 'views': {}}})
-    for body in ({'preallocation': 'metadata'}, {'space_reclaim': 'off'}):
+    for body in ({'preallocation': 'full'}, {'space_reclaim': 'off'}):
         r = world.as_['storage_admin'].put(URL, json=body)
         assert r.status_code == 409 and r.get_json()['code'] == 'fsck_running', body
     # the database-only ones are not held up
@@ -217,7 +236,7 @@ def test_a_held_claim_refuses_the_trim_and_changes_nothing_else(world):
                           domain=N.CLUSTER)
     r = world.as_['storage_admin'].put(URL, json={'space_reclaim': 'off', 'preallocation': 'full', 'fill_limit': 80})
     assert r.status_code == 409 and r.get_json()['code'] in ('claim_held', 'domain_job_running')
-    assert row()['preallocation'] == 'off' and row()['fill_limit'] == 90 and world.env.pve.writes == []
+    assert row()['preallocation'] == 'metadata' and row()['fill_limit'] == 90 and world.env.pve.writes == []
 
 
 def test_a_reclaim_job_that_fails_on_a_node_takes_the_file_back(world):

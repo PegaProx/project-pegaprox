@@ -99,6 +99,8 @@ FILL_LIMIT_MIN, FILL_LIMIT_MAX, FILL_LIMIT_DEFAULT = 80, 95, 90
 OVERCOMMIT_WARN_MIN, OVERCOMMIT_WARN_MAX = 100, 1000
 SNAPSHOT_MODES = ('internal', 'volume-chain')
 PREALLOC_MODES = ('off', 'metadata', 'falloc', 'full')
+# each image with its full length from the start, as Proxmox VE makes qcow2 on a directory
+PREALLOC_DEFAULT = 'metadata'
 RECLAIM_MODES = ('daily', 'off')
 # new qcow2 disks made by PegaProx with 128 KiB clusters and subclusters; off until proven
 SUBCLUSTERS_DEFAULT = False
@@ -636,7 +638,7 @@ def _check_datastore(f):
         raise Ocfs2StateError('cluster_size is a power of two from 4096 to 1048576 bytes', 'cluster_size')
     if f.get('snapshot_mode') not in SNAPSHOT_MODES:
         raise Ocfs2StateError("snapshot_mode is 'internal' or 'volume-chain'", 'snapshot_mode')
-    prealloc = f.get('preallocation', 'off')
+    prealloc = f.get('preallocation', PREALLOC_DEFAULT)
     if prealloc not in PREALLOC_MODES:
         raise Ocfs2StateError('preallocation is one of ' + ', '.join(PREALLOC_MODES), 'preallocation')
     # PVE makes each overlay of a volume chain with the storage's preallocation, so every
@@ -1371,9 +1373,9 @@ def insert_domain_node(domain, node, number, ip):
 
 
 def insert_datastore(domain, *, storeid, wwid, fs_uuid, slots, cluster_size, size_bytes, localalloc_mb,
-                     snapshot_mode, preallocation='off', guest_trim=False, space_reclaim='daily', fs_features='',
-                     subclusters=SUBCLUSTERS_DEFAULT, array_key='', array_source='unknown', region_pref='auto',
-                     fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None, adopt=False):
+                     snapshot_mode, preallocation=PREALLOC_DEFAULT, guest_trim=False, space_reclaim='daily',
+                     fs_features='', subclusters=SUBCLUSTERS_DEFAULT, array_key='', array_source='unknown',
+                     region_pref='auto', fill_limit=FILL_LIMIT_DEFAULT, created_by='', targets=None, adopt=False):
     """A datastore of `domain` and its LUN row, no region. snapshot_mode is what its PVE
     storage was created with and has no default. Refused when the LUN or its volume belongs
     to a domain already; with adopt=True the LUN is a heartbeat LUN of this domain whose

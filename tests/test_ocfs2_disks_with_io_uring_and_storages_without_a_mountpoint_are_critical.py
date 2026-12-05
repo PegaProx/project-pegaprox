@@ -144,12 +144,13 @@ def _with(sid, **change):
     ('ocfschain', {'is_mountpoint': 'yes'}, 'storage_mountpoint_wrong_path', 'warning'),
     ('ocfschain', {'is_mountpoint': '/mnt/pve/ocfsdata/chain'}, 'storage_mountpoint_wrong_path', 'warning'),
     # a choice of the datastore; drift from it is the data path part's to tell. Metadata (PVE's
-    # own default when the key is left out) and falloc make new space slow on OCFS2: a warning
-    ('ocfsdata', {'preallocation': None}, 'storage_preallocation_mode', 'warning'),
-    ('ocfsdata', {'preallocation': 'metadata'}, 'storage_preallocation_mode', 'warning'),
-    ('ocfsdata', {'preallocation': 'falloc'}, 'storage_preallocation_mode', 'warning'),
+    # own default when the key is left out), falloc and full give each image its full length:
+    # a note. Thin images grow, which the current kernels can lose writes of
+    ('ocfsdata', {'preallocation': None}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'metadata'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'falloc'}, 'storage_preallocation_mode', 'info'),
     ('ocfsdata', {'preallocation': 'full'}, 'storage_preallocation_mode', 'info'),
-    ('ocfsdata', {'preallocation': 'off'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'off'}, 'preallocation_exposes_writes', 'critical'),
     ('ocfschain', {'preallocation': 'falloc'}, 'storage_falloc_chain', 'warning'),
     ('ocfschain', {'preallocation': 'full'}, 'storage_falloc_chain', 'warning'),
     ('ocfsdata', {'shared': None}, 'storage_not_shared', 'warning'),

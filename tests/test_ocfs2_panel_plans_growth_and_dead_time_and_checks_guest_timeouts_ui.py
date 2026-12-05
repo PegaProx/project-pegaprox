@@ -73,7 +73,7 @@ def test_the_slots_follow_the_nodes_the_domain_grows_to(mod):
 
 
 def test_a_datastore_form_wants_planned_nodes_and_the_slots_they_need(mod):
-    base = {'storeid': 'san-ds1', 'slots': '11', 'plan_nodes': '3', 'snapshot_mode': 'internal', 'preallocation': 'off',
+    base = {'storeid': 'san-ds1', 'slots': '11', 'plan_nodes': '3', 'snapshot_mode': 'internal', 'preallocation': 'metadata',
             'guest_trim': False, 'space_reclaim': 'daily'}
     cases = [(base, True, False), (dict(base, slots='10'), True, False), (dict(base, plan_nodes='8'), True, False),
              (dict(base, plan_nodes='8', slots='16'), True, False), (dict(base, plan_nodes='2'), True, False),

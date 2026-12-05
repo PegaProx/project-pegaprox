@@ -118,7 +118,12 @@ def _store_options():
     from pegaprox.core import ocfs2_state
     return {
         'preallocation': {'type': 'string', 'enum': list(ocfs2_state.PREALLOC_MODES),
-                          'description': 'how new disks take their space (default off: thin)'},
+                          'description': 'how new disks take their space (default metadata: thin on the array, '
+                                         'each image with its full length); off makes them grow, which the '
+                                         'current kernels can lose writes of, and needs thin_ack'},
+        'thin_ack': {'type': 'boolean', 'description': 'acknowledge that thin disks (preallocation off) can lose '
+                                                       'writes and show old data on the current kernels; without '
+                                                       'it off is refused (preallocation_off_needs_ack)'},
         'guest_trim': {'type': 'boolean', 'description': 'discard=on on the disks PegaProx puts there'},
         'space_reclaim': {'type': 'string', 'enum': list(ocfs2_state.RECLAIM_MODES),
                           'description': 'the daily trim that hands freed space back to the array (default daily)'},
@@ -259,9 +264,12 @@ def _plan():
                    {'type': 'string', 'enum': list(ocfs2_eval.DEAD_TIME_MODES)}),
                 _q('snapshot_mode', f'{stores}: default internal',
                    {'type': 'string', 'enum': list(ocfs2_state.SNAPSHOT_MODES)}),
-                _q('preallocation', f'{stores}: how new disks take their space; datastore-create default off, '
+                _q('preallocation', f'{creates}, {stores}: how new disks take their space; default metadata, '
                                     f'datastore-import keeps the one of a storage it takes over',
                    {'type': 'string', 'enum': list(ocfs2_state.PREALLOC_MODES)}),
+                _q('thin_ack', f'{creates}, {stores}: 1 acknowledges that thin disks can lose writes on the current '
+                               f'kernels; a plan that sets preallocation off is refused without it (default 0)',
+                   _FLAG),
                 _q('guest_trim', f'{stores}: 1 puts discard=on on the disks PegaProx makes there (default 0)', _FLAG),
                 _q('space_reclaim', f'{stores}: the daily trim (default daily)',
                    {'type': 'string', 'enum': list(ocfs2_state.RECLAIM_MODES)}),
@@ -612,7 +620,9 @@ def _operations():
     nodes = '/api/clusters/{cluster_id}/nodes/{node_name}'
     kernel_403 = 'Not an administrator, or one limited to a tenant or to specific clusters (code OCFS2_ADMIN_ONLY)'
     kernel_list = ('The list: {kernels [{kernel, kind, source (shipped, admin or cluster), result, note, checked, '
-                   'checks, added_by, added_at, cluster_id, node, soak_minutes}], shipped [release], list_version}; '
+                   'checks, added_by, added_at, cluster_id, node, soak_minutes}], shipped [release], issues [{id, '
+                   'title, why, seen [release], fixed {series: the first release that carries the fix}}], '
+                   'list_version}; '
                    'a cluster entry rates its kernel for that cluster only and never names crash, path_loss or '
                    'fence')
     fill_409 = ('An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its '
@@ -753,15 +763,17 @@ def _datapath():
                 '202': 'The daily trim changes through a job that writes the reclaim file on every node: '
                        '{success, datastore, job_id, job}',
                 '400': 'Bad request: not a storage id, or fill_limit, preallocation, guest_trim, space_reclaim, '
-                       'subclusters and overcommit_warn of the values listed, at least one of them',
+                       'subclusters and overcommit_warn of the values listed, at least one of them, thin_ack true '
+                       'or false',
                 '403': 'Insufficient permissions (cluster.admin and storage.config), the caller does not reach the '
                        'whole cluster, or code switched_off for anything but fill_limit and overcommit_warn while '
                        'OCFS2 changes are off',
                 '404': 'Cluster not found, or no OCFS2 datastore PegaProx manages under this id',
-                '409': 'Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad; the '
-                       'datastore is held offline or under fsck (datastore_offline, fsck_running, '
-                       'offline_state_unknown); another job works on the domain (domain_job_running, claim_held, '
-                       'jobs_unreadable); the datastore left the database meanwhile (datastore_gone)',
+                '409': 'Refused with a code: falloc_with_chain, falloc_needs_unwritten, preallocation_bad, '
+                       'preallocation_off_needs_ack (off without thin_ack); the datastore is held offline or under '
+                       'fsck (datastore_offline, fsck_running, offline_state_unknown); another job works on the '
+                       'domain (domain_job_running, claim_held, jobs_unreadable); the datastore left the database '
+                       'meanwhile (datastore_gone)',
                 '500': 'The datastores could not be read, or the database did not keep the change (the storage '
                        'is put back, or both values are named)',
                 '502': 'Proxmox VE did not read or did not take the preallocation of the storage',

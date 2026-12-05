@@ -294,7 +294,7 @@ def create_params(hb=(), **over):
     """The params of a domain plan with DATA as its first datastore."""
     out = {'nodes': list(FL.NODES), 'hb': list(hb), 'arrays': [''] * len(hb), 'name': 'san one',
            'packages': False, 'aio_autofix': True, 'ha_maintenance': True, 'wwid': N.DATA, 'storeid': 'ocfsdata',
-           'slots': 0, 'snapshot_mode': 'internal', 'preallocation': 'off', 'guest_trim': False,
+           'slots': 0, 'snapshot_mode': 'internal', 'preallocation': 'metadata', 'guest_trim': False,
            'space_reclaim': 'daily', 'array': '', 'region_target': 4, 'primary_array': '', 'placement_ack': False,
            'single_region_ack': False}
     out.update(over)

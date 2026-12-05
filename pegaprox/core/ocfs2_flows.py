@@ -103,17 +103,24 @@ PVE_CHAIN_MIN = (9, 0, 0)
 VOLUME_CHAIN_TEXT = (
     'Snapshots as volume chains: a technology preview on Directory storages in Proxmox VE 9.3 that '
     'needs Proxmox VE 9 on every node. Measured: the VM stops about 0.3 s on a snapshot create, '
-    'whatever its size, and not at all on a delete. Fixed once the storage exists.')
+    'whatever its size, and not at all on a delete. Proxmox VE makes each snapshot overlay with the '
+    'preallocation of the storage, so with metadata the overlay has its full length from the start and '
+    'stays clear of the kernel issue of growing images (read in the Proxmox VE source, not run in the '
+    'lab). Fixed once the storage exists.')
 INTERNAL_TEXT = (
     'Internal qcow2 snapshots (the Proxmox VE default): measured at 200 GiB fully allocated, the VM '
     'stops 2.0 s on a snapshot create and the disk IO of every disk stops 1.75 s on a delete, both '
-    'growing with the allocated size. Fixed once the storage exists.')
+    'growing with the allocated size. While a snapshot exists, writes take new clusters at the end of '
+    'the image again, also with metadata preallocation, and meet the kernel issue of growing images; '
+    'so does a backup tool that snapshots the VM first. Fixed once the storage exists.')
 AIO_TEXT = ('Disks on OCFS2 over multipath fail with io_uring once their qcow2 grows: PegaProx gives the '
             'disks it creates there aio=native, and the status lists every other disk that still runs '
             'io_uring until it is switched and the VM stopped and started.')
 PLAN_CHANGED = 'The state changed since the plan was made: make a new plan'
 TYPED_WRONG = 'typed: what the plan asks you to type, in its order'
-DEFAULT_PREALLOCATION = 'off'
+# what Proxmox VE itself makes qcow2 disks with on a directory: each image has its full length
+# from the start, which keeps the guests clear of the kernel issue of growing images
+DEFAULT_PREALLOCATION = ocfs2_state.PREALLOC_DEFAULT
 DEFAULT_SNAPSHOT_MODE = 'internal'
 DEFAULT_RECLAIM = 'daily'
 # the Proxmox VE every domain node needs before volume chains may become the default of a new
@@ -122,19 +129,27 @@ CHAIN_DEFAULT_MIN_PVE = (9, 3, 0)
 # what mkfs -T vmstore gives every filesystem PegaProx formats (ocfs2-tools 1.8.8)
 MKFS_FEATURES = frozenset(('unwritten', 'refcount'))
 PREALLOC_TEXT = {
-    'off': 'Thin (recommended): a disk takes space as its guest writes, appended at the end of the image, the '
-           'quickest way to new space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
-    'metadata': 'Metadata: the qcow2 tables are written when a disk is made, its data stays thin. On OCFS2 a write '
-                'into new space is much slower that way, measured 6 to 8 times slower than thin for small writes. '
-                'After a node crash, writes that allocate wait the whole dead time.',
+    'metadata': 'Metadata (recommended, what Proxmox VE does on a directory): the qcow2 tables are written when a '
+                'disk is made, so each image has its full length while its data stays thin. That keeps the guests '
+                'clear of a kernel issue of growing images. A first write into empty space is slower that way: '
+                '16384 small writes took 126.5 s against 15.4 s thin, 20.0 s with 128 KiB clusters and '
+                'subclusters (the datastore option Subclusters). After a node crash, writes that allocate wait the '
+                'whole dead time.',
+    'off': 'Thin: a disk takes space as its guest writes and grows at the end of the image, the quickest way to new '
+           'space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
-              'thin, so the datastore cannot run full under a guest. On OCFS2 a write into the reserved space is '
-              'much slower, measured 6 to 8 times slower than thin for small writes, and it still waits the whole '
-              'dead time after a node crash.',
+              'thin, so the datastore cannot run full under a guest, and the image has its full length. On OCFS2 a '
+              'write into the reserved space is much slower, measured 6 times slower than thin for small writes, '
+              'and it still waits the whole dead time after a node crash.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
 }
+# what a thin disk risks on the kernels the lab ran: the plan says it, and sets thin only on the
+# admin's word (thin_ack)
+THIN_RISK = ('Thin disks grow at their end as their guests write. On the current kernels a growing image with '
+             'cache=none or directsync can lose writes the guest was told are done, and show old data of deleted '
+             'files, also of other guests. Metadata avoids it at a cost on first writes into empty space.')
 
 # what blocks a change on a domain that is not sound: anything that keeps the nodes from
 # agreeing on the cluster or from heartbeating, and a node or region change left half way
@@ -1096,6 +1111,12 @@ def _store_options(p, snapshot_mode, features, default=None):
         p.add(_item('space_reclaim_bad', 'refusal', "The daily trim is 'daily' or 'off'."))
     if pre in PREALLOC_TEXT:
         p.add(_item('preallocation_mode', 'info', PREALLOC_TEXT[pre]))
+    # a plan that sets thin needs the admin's word; an import that keeps a thin storage says it
+    if pre == 'off' and p.params.get('preallocation') == 'off' and not p.params.get('thin_ack'):
+        p.add(_item('preallocation_off_needs_ack', 'refusal',
+                    f'{THIN_RISK} Choose metadata, or acknowledge thin disks with that risk.'))
+    elif pre == 'off':
+        p.add(_item('preallocation_exposes_writes', 'warning', THIN_RISK))
     if trim and pre == 'full':
         p.add(_item('guest_trim_full', 'warning',
                     'Guest discard on a datastore that writes its disks in full gives back what the guests free: '

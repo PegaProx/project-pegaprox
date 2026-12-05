@@ -249,6 +249,8 @@ class Node:
                 [f'scan | {ln}' for ln in N.mounted_ocfs2_one(f'/dev/{dm}', r, c.formatted[w]['label'],
                                                               c.formatted[w]['cluster'])] + ['scan rc 0']
         o['net'] = [ln.replace('listen7777 1', f'listen7777 {1 if self.online else 0}') for ln in base['net']]
+        o['images'] = [x for sid in sorted(self.mounts) for x in (f'mount /mnt/pve/{sid}', 'img rc 0')] + \
+            [f'walked {len(self.mounts)}']
         b = N.bodies(self.i, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name),
                      override=o)
         return N.frame(b, full=full, rc=dict(self.section_rc))

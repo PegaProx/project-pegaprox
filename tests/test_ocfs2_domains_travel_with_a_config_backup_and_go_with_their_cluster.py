@@ -106,7 +106,7 @@ def test_the_export_carries_every_domain_and_job(admin, db, secrets):
     assert (one['region_target'], one['retired'], one['pending'], one['ha_expected'], one['pause_on_error']) == \
         (4, [], None, True, False)
     assert one['datastores'][0]['snapshot_mode'] == 'volume-chain'
-    assert one['datastores'][0]['preallocation'] == 'off' and one['datastores'][0]['space_reclaim'] == 'daily'
+    assert one['datastores'][0]['preallocation'] == 'metadata' and one['datastores'][0]['space_reclaim'] == 'daily'
     assert part['kernels'] == [{'kernel': '7.0', 'note': 'the series of the test nodes', 'added_by': 'root',
                                 'added_at': part['kernels'][0]['added_at']}]
     assert part['domains'][1]['datastores'][0]['snapshot_mode'] == 'internal'

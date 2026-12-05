@@ -311,7 +311,7 @@ def test_a_domain_reads_back_with_its_nodes_by_number_and_its_datastores(db):
             ds['fill_limit'], ds['snapshot_mode']) == ('ocfs2data1', 8, 1048576, 100 * 2 ** 30, 4096, 85,
                                                        'volume-chain')
     assert (ds['preallocation'], ds['guest_trim'], ds['space_reclaim'], ds['fs_features']) == \
-        ('off', False, 'daily', '')
+        ('metadata', False, 'daily', '')
 
 
 @pytest.mark.parametrize('read,table', [

@@ -402,12 +402,16 @@ def test_the_flow_sends_nothing_before_it_is_armed(mod):
     assert 'CR_OC_WRITES[op](form, { digest: p.digest, password, typed:' in start
     assert "setPassword('');" in start
     assert 'disabled={!armed || sending} data-cr-oc-start={op}' in flow
-    # the only writes of the module: the planned ones, the aio fix, the domain options and the
-    # options of a datastore with the heartbeat preference of its LUN
+    # the only writes of the module: the planned ones, the aio fix, the domain options, the
+    # options of a datastore with the heartbeat preference of its LUN, and metadata for a
+    # datastore whose storage makes thin disks
     writes = re.findall(r"crOcCall\(getAuthHeaders, '(POST|PUT|DELETE)', `([^`]+)`", mod)
     assert sorted(writes) == sorted([('POST', '${crOcBase(clusterId)}/aio-fix'), ('PUT', '${crOcBase(clusterId)}/domain/options'),
                                      ('PUT', '${crOcBase(clusterId)}/datastores/${encodeURIComponent(ds.storeid)}/options'),
-                                     ('PUT', '${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}')])
+                                     ('PUT', '${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}'),
+                                     ('PUT', '${crOcBase(clusterId)}/datastores/${encodeURIComponent(sid)}/options')])
+    grow = _fn(mod, 'CrOcGrowing')
+    assert "/options`,\n                                         { preallocation: 'metadata' });" in grow
     assert mod.count('crOcCall(getAuthHeaders, req.method,') == 1
     assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(edits, stored));" in _fn(mod, 'CrOcOptions')
     aio = _fn(mod, 'CrOcAioDialog')

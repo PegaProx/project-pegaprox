@@ -21,7 +21,7 @@ import pytest
 
 from pegaprox.core import ocfs2_eval as E
 from pegaprox.core import ocfs2_probe as P
-from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, HB, REGIONS, NodeRoot, dm_of, stub
+from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, HB, IMAGE_FILES, REGIONS, NodeRoot, dm_of, stub
 
 pytestmark = pytest.mark.skipif(not os.path.exists('/bin/bash') and not os.path.exists('/usr/bin/bash'),
                                 reason='needs bash')
@@ -82,6 +82,21 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     assert b['known'] and b['budget_s'] == 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
     assert res['hb_labels']['regions'] == {r: {'dev': dm_of(1, HB[k]), 'label': f'{CLUSTER}-hb{k + 1}', 'read': True}
                                            for k, r in enumerate(REGIONS)}
+    # the image files with their length, the hostile mountpoint not walked
+    (mp,) = res['images']['mounts']
+    assert mp.endswith('/mnt/pve/ocfsdata') and res['images']['mounts'][mp] == {'files': IMAGE_FILES, 'why': None,
+                                                                                 'odd': 0}
+
+
+def test_an_image_listing_that_hangs_is_given_up_and_the_probe_ends(node):
+    stub(node.bin, 'find', f'case "$*" in *images*) exec sleep 30 ;; esac\nexec {node.real}/find "$@"\n')
+    t0 = time.monotonic()
+    res = P.parse_probe(node.run(node.rooted(P.HEALTH_SCRIPT).replace('_bnd img 10 ', '_bnd img 1 ')).stdout)
+    assert time.monotonic() - t0 < 20
+    assert res['readable'] and res['images']['state'] == 'ok'
+    assert [m['why'] for m in res['images']['mounts'].values()] == ['the listing hangs']
+    # what else reads the mount is not held up by it
+    assert res['modules']['state'] == 'ok' and res['mounts']['mounts'][0]['check'] == 'ok'
 
 
 def test_a_region_label_is_read_only_from_a_device_whose_heartbeat_writes(node):

@@ -169,7 +169,7 @@ def test_without_cluster_admin_the_status_carries_no_san_detail(world):
     assert d['datastores'] == [{'storeid': 'ocfsdata', 'storages': ['ocfsdata'], 'mounted_on': None,
                                 'mounts_unread': [], 'size_bytes': 100 * N.GIB, 'used_bytes': None,
                                 'snapshot_mode': 'internal', 'offline': None,
-                                'options': {'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
+                                'options': {'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily',
                                             'fill_limit': 90, 'subclusters': False, 'overcommit_warn': None},
                                 # no figure the lock could go by yet, and no look at the LUN
                                 'fill_limit': 90, 'effective_pct': None, 'locked': None, 'reserve_bytes': None,

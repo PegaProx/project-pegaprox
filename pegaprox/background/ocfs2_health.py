@@ -99,7 +99,6 @@ TITLES = {
     'datastore_read_only': 'a datastore is mounted read-only',
     'datastore_hanging': 'a datastore does not answer',
     'fill_level': 'a datastore is filling up',
-    'fill_write_risk': 'running guests write to a nearly full datastore',
     'recovery_running': 'a datastore is recovering a node',
     'lun_missing': 'a LUN of the domain is no multipath map on a node',
     'paths_failed': 'a LUN has no active path',
@@ -123,8 +122,7 @@ TITLES = {
     'storage_not_mountpoint': 'a storage has no is_mountpoint',
     'storage_mountpoint_wrong_path': 'a storage waits for the wrong mountpoint',
     'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
-    # a warning for the modes that make new space slow on OCFS2, information for the others
-    'storage_preallocation_mode': 'how a storage allocates new disks',
+    'preallocation_exposes_writes': 'a storage makes new disks that grow, which can lose writes',
     'storage_not_shared': 'a storage is not marked shared',
     'storage_content_unsupported': 'a storage takes more than images',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
@@ -145,6 +143,7 @@ TITLES = {
 # only shown, never alerted on
 INFO_TITLES = {
     'storage_disabled': 'a storage is disabled',
+    'storage_preallocation_mode': 'how a storage allocates new disks',
     'snapshots_volume_chain': 'snapshots are volume chains',
     'snapshots_internal': 'snapshots live inside the qcow2',
     'storages_share_mount': 'several storages share one mount',
@@ -525,7 +524,8 @@ def _managed_target(d, running=None):
             'datastores': [{'storeid': s['storeid'], 'wwid': s['wwid'], 'uuid': s['fs_uuid'],
                             'size_bytes': s['size_bytes'], 'slots': s['slots'],
                             'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
-                            'preallocation': s.get('preallocation', 'off'), 'guest_trim': s.get('guest_trim', False),
+                            'preallocation': s.get('preallocation', ocfs2_state.PREALLOC_DEFAULT),
+                            'guest_trim': s.get('guest_trim', False),
                             'space_reclaim': s.get('space_reclaim', 'daily'), 'fs_features': s.get('fs_features', ''),
                             'subclusters': s.get('subclusters', False), 'overcommit_warn': s.get('overcommit_warn'),
                             'created_at': s.get('created_at')}

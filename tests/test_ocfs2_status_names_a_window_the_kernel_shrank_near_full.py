@@ -1,5 +1,5 @@
 """What the OCFS2 status says about a datastore that runs full (ocfs2_eval.localalloc_items,
-fill_risk_items, _fill_items).
+_fill_items).
 
 Near full the kernel shrinks each node's local alloc window (fs/ocfs2/localalloc.c halves
 it on every new window that finds too little free space and switches it off at 1 MB). The
@@ -10,9 +10,10 @@ the status called that the size the datastore "mounts with" and the moves a wind
 small for this load". The window the mount set is fs_state's Default; a smaller Size is the
 kernel's doing, and only free space brings it back.
 
-Running guests on a datastore from 90 % are an item of their own, critical from 95 %: the
-lab lost one acknowledged guest write at 98 %, cause unknown. And fill_locked says where it
-opens again while it is still at its limit, not only once the hold keeps it.
+fill_locked says where it opens again while it is still at its limit, not only once the hold
+keeps it. The guest write the lab lost at 98 % had nothing to do with the fill level: it was
+the kernel issue of growing images, which the image items tell
+(test_ocfs2_status_names_thin_storages_and_disk_images_that_still_grow.py).
 
 MK Dec 2026
 """
@@ -115,42 +116,6 @@ def test_a_window_the_mount_left_out_is_a_warning_of_its_own():
     items, _m = E.localalloc_items(N.DOMAIN['datastores'], probes, ['node1', 'node2', 'node3'])
     (item,) = [i for i in items if i['code'] == 'localalloc_throttled']
     assert item['severity'] == 'warning' and 'without a local alloc window' in item['message']
-
-
-# --- running guests on a datastore near full ---------------------------------------------------
-
-def _guest(vmid=101, status='running', disk='ocfsdata:101/vm-101-disk-0.qcow2,aio=native,size=32G', **kw):
-    return dict({'node': 'node1', 'vmid': vmid, 'type': 'qemu', 'status': status, 'template': False,
-                 'config': {'scsi0': disk}, 'pending': {}}, **kw)
-
-
-@pytest.mark.parametrize('pct,sev', [(85.0, None), (90.0, 'warning'), (94.9, 'warning'), (95.0, 'critical'),
-                                     (98.1, 'critical')])
-def test_running_guests_on_a_datastore_near_full_are_told_the_risk(pct, sev):
-    res = _health(_probes(int(SIZE * pct / 100) + 1), guests=[_guest(), _guest(102, 'paused'), _guest(103, 'stopped')])
-    got = _of(res, 'fill_write_risk')
-    if sev is None:
-        assert got == []
-        return
-    (item,) = got
-    assert item['severity'] == sev and item['storage'] == 'ocfsdata' and item['vmids'] == [101, 102]
-    assert item['count'] == 2 and item['percent'] == pytest.approx(pct, abs=0.1)
-    assert 'a guest write can be lost on the current kernels' in item['message']
-    assert '(under investigation)' in item['message'] and 'Free space or move guests off now' in item['message']
-    assert 'preallocation falloc or full' in item['message']
-
-
-def test_no_running_guest_or_no_guest_list_is_no_risk_item():
-    used = int(SIZE * 0.97)
-    assert not _of(_health(_probes(used), guests=[_guest(status='stopped')]), 'fill_write_risk')
-    assert not _of(_health(_probes(used), guests=[_guest(template=True)]), 'fill_write_risk')
-    # an ISO or an unused volume on the storage is nothing a guest writes to
-    cd = _guest(disk='ocfsdata:iso/x.iso,media=cdrom')
-    unused = dict(_guest(), config={'unused0': 'ocfsdata:101/vm-101-disk-1.qcow2'})
-    assert not _of(_health(_probes(used), guests=[cd, unused]), 'fill_write_risk')
-    # a list that could not be read is unknown already, never "no guests"
-    assert not _of(_health(_probes(used), guests=None), 'fill_write_risk')
-    assert _of(_health(_probes(used), guests=[_guest()]), 'fill_write_risk')
 
 
 # --- fill_locked says where it opens ------------------------------------------------------------

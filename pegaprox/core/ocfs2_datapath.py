@@ -4,9 +4,11 @@
 Three parts, each plugged in where the OCFS2 code takes such parts:
 
   the status   items(look) for ocfs2_eval.health (ocfs2_eval._ITEM_MODULES): whether a
-               storage still has the preallocation its datastore was given, the disks
-               that pass no discards where the datastore wants guest TRIM and those
-               without an error policy where the domain pauses on errors, the daily trim,
+               storage still has the preallocation its datastore was given, the disk
+               images that still grow at their end (shorter than their virtual size, which
+               the current kernels can lose writes of), the disks that pass no discards
+               where the datastore wants guest TRIM and those without an error policy
+               where the domain pauses on errors, the daily trim,
                what keeps a node from fencing when it loses its SAN (queueing forever, a
                fence method other than reset), the HA coverage of the guests, and how
                dm-multipath runs each array's paths against what the array's device entry
@@ -44,6 +46,10 @@ TRIM_FAILED_RECENT_S = 48 * 3600
 APD_QUEUE_MIN_S = 20
 MP_SWITCH_ALARM = 3
 VMIDS_MAX = ocfs2_eval.HINT_VMIDS_MAX
+GROWING_NAMED = 8             # guests a growing-image item names in its text
+GROWING_MAX = 64              # volumes and guests it lists
+# the cache modes that write with O_DIRECT; no cache key is none, Proxmox VE's default
+DIRECT_CACHE = (None, '', 'none', 'directsync')
 FIXABLE_MAX = 2000            # guests per list the drive fix may take from one look
 AFFECTED_MAX = 500
 TROUBLE = ('datastore_not_mounted', 'datastore_read_only', 'datastore_hanging', 'paths_failed', 'lun_missing')
@@ -54,6 +60,7 @@ item = ocfs2_eval.item
 
 TITLES = {
     'storage_preallocation_changed': 'a storage preallocates otherwise than its datastore was set to',
+    'images_growing': 'disk images on a datastore still grow at their end',
     'trim_timer_missing': 'no node runs the daily trim timer',
     'trim_overdue': 'freed space has not been returned to the array for days',
     'trim_failed': 'the daily trim failed on a node',
@@ -160,6 +167,9 @@ def items(look):
         unknown.extend(r_unknown)
         for sid, t in trims.items():
             view['datastores'].setdefault(sid, {})['trim'] = t
+    g_items, g_unknown = growing_items(look)
+    out.extend(g_items)
+    unknown.extend(g_unknown)
     a_items, view['apd'] = apd_items(domain, look.readable)
     out.extend(a_items)
     h_items, h_unknown, view['ha_coverage'] = ha_items(look)
@@ -210,6 +220,150 @@ def prealloc_items(datastores, on_mounts):
                             f'expects {want}. Set it again in the datastore options.',
                             storage=sid, mode=have, expected=want))
     return out
+
+
+def _lengths(look, mp):
+    """({path below the mount: length}, None) of the first node whose probe listed the images
+    of mountpoint mp, else (None, why). why is None where every node that answered has it
+    unmounted: the mount items tell that already."""
+    why = None if look.readable else 'no node could be read'
+    for _n, p in sorted(look.readable.items()):
+        sec = p.get('images') or {}
+        if sec.get('state') != 'ok':
+            why = why or sec.get('error') or 'the probe did not list them'
+            continue
+        m = (sec.get('mounts') or {}).get(mp)
+        if m is None:
+            if sec.get('more'):
+                why = why or 'too many mounts to list'
+            continue
+        if m.get('files') is not None:
+            return m['files'], None
+        why = why or m.get('why') or 'the listing did not end'
+    return None, why
+
+
+def _image_rows(look, sids, mp):
+    """[(storage, volid, file below the mount, virtual size)] of the volumes Proxmox VE lists on
+    the storages `sids` of mountpoint mp that could still grow: qcow2 and raw with a size, no
+    base image (nothing writes to it). None when a list could not be read: the disk scan of
+    the same look tells that already."""
+    from pegaprox.core import ocfs2_provision
+    order = ocfs2_provision._order(look)
+    out = []
+    for sid in sorted(sids):
+        at = look.on_mounts[sid]
+        offered = ocfs2_eval.storage_nodes(at['entry'])
+        got = None
+        for n in ([n for n in order if n in offered] + [n for n in order if n not in offered])[:3]:
+            got = look.cluster_list(f"/nodes/{quote(n, safe='')}/storage/{quote(str(sid), safe='')}/content")
+            if got is not None:
+                break
+        if got is None:
+            return None
+        rel = at['path'][len(mp):].strip('/')
+        for v in got:
+            volid, size = v.get('volid'), v.get('size')
+            if v.get('content') != 'images' or v.get('format') not in ('qcow2', 'raw') or not isinstance(volid, str) \
+                    or type(size) is not int or size <= 0:
+                continue
+            # a linked clone is <base>/<vmid>/<name>: its file is the last two parts
+            name = volid.split(':', 1)[-1].split('/')[-2:]
+            if len(name) != 2 or name[1].startswith('base-'):
+                continue
+            out.append((sid, volid[:255], '/'.join(([rel] if rel else []) + ['images'] + name), size))
+    return out
+
+
+def _users(guests, sids):
+    """{(storage, vmid/name): [(guest, writes directly)]} of the VM drives on the storages
+    `sids`. efidisk0 runs with cache=writeback whatever its drive says."""
+    out = {}
+    for g in guests or ():
+        if not isinstance(g, dict) or not isinstance(g.get('config'), dict) or (g.get('type') or 'qemu') != 'qemu':
+            continue
+        for key, val in g['config'].items():
+            if not isinstance(val, str) or not (ocfs2_eval.DISK_KEY.match(key)
+                                                or ocfs2_eval.SPECIAL_DISK_KEY.match(key)):
+                continue
+            vol, opts = ocfs2_eval.drive_options(val)
+            sid = vol.split(':', 1)[0] if ':' in vol else None
+            if sid not in sids or opts.get('media') == 'cdrom':
+                continue
+            name = '/'.join(vol.split(':', 1)[1].split('/')[-2:])
+            direct = bool(ocfs2_eval.DISK_KEY.match(key)) and opts.get('cache') in DIRECT_CACHE
+            out.setdefault((sid, name), []).append((g, direct))
+    return out
+
+
+def growing_items(look):
+    """(items, unknown): images_growing per datastore, the qcow2 and raw images whose file is
+    shorter than their virtual size. qcow2 puts new clusters at the end of its file, and on
+    the current kernels a direct write that allocates past the end can be lost; an image with
+    its full length (metadata, falloc, full, raw) takes them inside its file. Critical while a
+    running guest writes to one with O_DIRECT, a warning otherwise. The lengths come from the
+    probe, the virtual sizes from the content list of the same look; a datastore with images
+    to judge whose lengths no node listed is unknown."""
+    out, unknown = [], []
+    if look.guests is None:
+        return out, unknown
+    for ds in look.domain.get('datastores') or []:
+        mp = ocfs2_eval._norm(ocfs2_eval._mountpoint(ds))
+        sids = {sid for sid, at in (look.on_mounts or {}).items() if at.get('mountpoint') == mp
+                and not ocfs2_eval.storage_disabled(at.get('entry') or {})}
+        if not mp or not sids:
+            continue
+        # the probe first: a datastore it lists no image of has nothing to judge, and needs no list
+        files, why = _lengths(look, mp)
+        if files == {} or (files is None and why is None):
+            continue
+        rows = _image_rows(look, sids, mp)
+        if not rows:
+            continue
+        sid = ds.get('storeid')
+        if files is None:
+            unknown.append(_unknown(None, f'image lengths of {sid}', why))
+            continue
+        users = _users(look.guests, sids)
+        growing, guests, alone = [], {}, 0
+        for st, volid, rel, size in rows:
+            length = files.get(rel)
+            if length is None or length >= size:
+                continue
+            growing.append(volid)
+            mine = users.get((st, '/'.join(rel.split('/')[-2:]))) or ()
+            alone += not mine
+            for g, direct in mine:
+                running = g.get('status') in ocfs2_eval.GUEST_RUNS and not g.get('template')
+                e = guests.setdefault(g.get('vmid'), {'vmid': g.get('vmid'), 'name': None, 'running': False,
+                                                      'direct': False})
+                name = g['config'].get('name')
+                e['name'] = name[:64] if isinstance(name, str) else None
+                e['running'] = e['running'] or running
+                e['direct'] = e['direct'] or (running and direct)
+        if not growing:
+            continue
+        named = sorted(guests.values(), key=lambda e: (not e['direct'], not e['running'], str(e['vmid'])))
+        said = [f"VM {e['vmid']}" + (f" ({e['name'] or '?'}{', running' if e['running'] else ''})"
+                                      if e['name'] or e['running'] else '') for e in named[:GROWING_NAMED]]
+        if len(named) > GROWING_NAMED:
+            said.append(f'{len(named) - GROWING_NAMED} more')
+        if alone:
+            said.append(f'{alone} without a guest')
+        sev = 'critical' if any(e['direct'] for e in named) else 'warning'
+        out.append(item('images_growing', sev,
+                        f"{len(growing)} disk image(s) on {sid} are shorter than their virtual size, so they still "
+                        f"grow at their end: {', '.join(said)}. On the current kernels a growing image with cache=none "
+                        f"or directsync can lose writes and show old data of deleted files; the preallocation of the "
+                        f"datastore does not change images made before. Move them to a datastore with metadata "
+                        f"preallocation (Move disk, while the guest runs), or with the guest stopped convert them "
+                        f"(qemu-img convert -O qcow2 -o preallocation=metadata) or extend the file to the fully "
+                        f"allocated size qemu-img measure gives (truncate -s); see the guide.",
+                        storage=sid, count=len(growing), running=sum(1 for e in named if e['running']),
+                        vmids=sorted((e['vmid'] for e in named), key=str)[:VMIDS_MAX],
+                        guests=[{k: e[k] for k in ('vmid', 'name', 'running')} for e in named][:GROWING_MAX],
+                        volumes=sorted(growing)[:GROWING_MAX]))
+    return out, unknown
 
 
 def disk_option_items(guests, stores, pause_on_error):

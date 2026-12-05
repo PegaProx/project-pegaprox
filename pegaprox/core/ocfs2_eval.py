@@ -68,9 +68,6 @@ LA_KERNEL_DEFAULT_MB = 256
 FILL_WARN_PCT = 80
 FILL_HARD_PCT = 95
 FILL_LIMIT_DEFAULT = 90
-# from here running guests on a datastore make it an item of its own: the lab lost an
-# acknowledged guest write at 98 % on the kernels it ran
-FILL_RISK_PCT = 90
 GUEST_RUNS = ('running', 'paused', 'suspended', 'prelaunch')
 REGION_TARGET = 4                # what a domain aims for unless its admin set 3 or 5 (ocfs2_state)
 DISK_KEY = re.compile(r'^(ide|sata|scsi|virtio)[0-9]{1,2}\Z')
@@ -1179,24 +1176,26 @@ def storage_prealloc(entry):
     return str(entry.get('preallocation') or '').strip()[:32] or 'metadata'
 
 
-# Measured on OCFS2 (small writes into new space): metadata and falloc leave holes spread over
-# the image, and filling a hole is what is slow there, 6-8 times thin, which appends new
-# clusters at the end of the image. Written (full) has no first write at all
+# Measured on OCFS2 (16384 small writes into new space): thin 15.4 s, falloc 93.3 s, metadata
+# 126.5 s, metadata with 128 KiB clusters and subclusters 20.0 s; written (full) has no first
+# write at all. Thin is no mode of these: storage_items calls it a risk
 PREALLOC_SAID = {
-    'off': 'thin: they take space as their guests write, appended at the end of each image, the quickest way to '
-           'new space on OCFS2 and the recommended choice',
-    'metadata': 'with their qcow2 tables written and the data thin: on OCFS2 a write into new space is much slower '
-                'that way, measured 6 to 8 times slower than thin for small writes, and less of the space stays '
-                'thin. Thin (off) is the recommended choice',
-    'falloc': 'with their whole size reserved on the datastore while the array stays thin: on OCFS2 a write into '
-              'that reserved space is much slower, measured 6 to 8 times slower than thin for small writes, and '
-              'the reserved space is no longer thin on the datastore. Thin (off) is the recommended choice, written '
-              '(full) the one for guests that must not wait for new space',
+    'metadata': 'with their qcow2 tables written and the data thin: each image has its full length from the start, '
+                'which keeps the guests clear of the kernel issue of growing images. A first write into empty '
+                'space is slower that way, measured 8 times slower than thin for small writes, 1.3 times with 128 '
+                'KiB clusters and subclusters',
+    'falloc': 'with their whole size reserved on the datastore while the array stays thin: the datastore cannot run '
+              'full under a guest and each image has its full length from the start, but a first write into the '
+              'reserved space is slower, measured 6 times slower than thin for small writes',
     'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
             'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }
-# the modes that make a write into new space slow on OCFS2
-PREALLOC_SLOW = ('metadata', 'falloc')
+# a storage that makes thin disks: what they risk on the kernels the lab ran, and the way out
+THIN_TEXT = ('The storage {sid} makes new disks thin (preallocation off): they grow at their end as their guests '
+             'write, and on the current kernels a growing image with cache=none or directsync can lose writes and '
+             'show old data of deleted files, also of other guests. Set its preallocation to metadata (datastore '
+             'options, or pvesm set {sid} --preallocation metadata); disks made before keep growing, the status '
+             'lists them (images_growing).')
 
 
 def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cluster_node_names=None):
@@ -1237,15 +1236,18 @@ def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cl
                 out.append(item('storage_not_mountpoint', 'critical',
                                 f'The storage {sid} ({path}) waits for {ism[:120]} instead of the OCFS2 mount {mp}: with '
                                 f'{mp} not mounted Proxmox VE writes into the empty directory.', storage=sid))
-        # a choice, not a fault: whether it is the one the datastore was given is told by
-        # the status part that knows the database (ocfs2_datapath)
+        # whether it is the one the datastore was given is told by the status part that knows
+        # the database (ocfs2_datapath); thin is the one mode that puts the guests at risk
         pre = storage_prealloc(e)
         if pre in ('falloc', 'full') and snapshot_mode(e) == 'volume-chain':
             out.append(item('storage_falloc_chain', 'warning',
                             f'The storage {sid} preallocates ({pre}) and keeps snapshots as volume chains: each '
                             f'snapshot can reserve the whole size of the disk once more.', storage=sid, mode=pre))
+        elif pre == 'off':
+            out.append(item('preallocation_exposes_writes', 'critical', THIN_TEXT.format(sid=sid), storage=sid,
+                            mode=pre))
         else:
-            out.append(item('storage_preallocation_mode', 'warning' if pre in PREALLOC_SLOW else 'info',
+            out.append(item('storage_preallocation_mode', 'info',
                             f"The storage {sid} makes new disks {PREALLOC_SAID.get(pre, f'with preallocation {pre}')}.",
                             storage=sid, mode=pre))
         if str(e.get('shared', '0')).strip() not in TRUE:
@@ -2054,7 +2056,6 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
         items.extend(look.disks)
     # the kernel shrinks the windows of a datastore that runs out of space, which the fill items tell
     full = {i.get('storage'): i.get('percent') for i in items if i['code'] in ('fill_level', 'fill_locked')}
-    items.extend(fill_risk_items(look, full))
     la, moves = localalloc_items(domain.get('datastores') or [], look.readable, sorted(domain.get('nodes') or {}),
                                  previous, full=full)
     items.extend(la)
@@ -2585,41 +2586,6 @@ def _fill_items(look, ds, df, claimed):
         text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for them, "
                 f"{_gib(df.get('avail_bytes'))} free in df, limit {limit} %).")
     return [item(code, sev, text, storage=sid, percent=pct, limit=limit, reserve_bytes=st['reserve'], **extra)]
-
-
-def fill_risk_items(look, full):
-    """A datastore at FILL_RISK_PCT or more with running guests on it, critical from
-    FILL_HARD_PCT. full: {storeid: percent} of the fill items. Nothing when the guests could
-    not be read: that part is unknown already."""
-    if look.guests is None or not full:
-        return []
-    by_mp = {_mountpoint(d): d.get('storeid') for d in look.domain.get('datastores') or []}
-    store_of = {sid: by_mp.get(s.get('mountpoint')) for sid, s in (look.on_mounts or {}).items()}
-    running = {}
-    for g in look.guests:
-        if not isinstance(g, dict) or not isinstance(g.get('config'), dict) or g.get('template') \
-                or g.get('status') not in GUEST_RUNS:
-            continue
-        for key, val in g['config'].items():
-            if not isinstance(val, str) or not (DISK_KEY.match(key) or SPECIAL_DISK_KEY.match(key)
-                                                or CT_DISK_KEY.match(key)):
-                continue
-            vol, opts = drive_options(val)
-            ds = store_of.get(vol.split(':', 1)[0]) if ':' in vol and opts.get('media') != 'cdrom' else None
-            if ds:
-                running.setdefault(ds, set()).add(g.get('vmid'))
-    out = []
-    for sid, pct in sorted(full.items(), key=lambda kv: str(kv[0])):
-        vmids = sorted(v for v in running.get(sid, ()) if isinstance(v, int))
-        if not isinstance(pct, (int, float)) or pct < FILL_RISK_PCT or not vmids:
-            continue
-        out.append(item('fill_write_risk', 'critical' if pct >= FILL_HARD_PCT else 'warning',
-                        f"{sid} is {pct:.1f} % full with {len(vmids)} running guest(s) on it: this close to full a "
-                        f"guest write can be lost on the current kernels without any error (under investigation). "
-                        f"Free space or move guests off now. Disks made with preallocation falloc or full took "
-                        f"their space at creation and do not allocate as their guests write, unless their qcow2 "
-                        f"holds snapshots.", storage=sid, percent=pct, count=len(vmids), vmids=vmids[:HINT_VMIDS_MAX]))
-    return out
 
 
 def _portals_without_session(look, n, p):

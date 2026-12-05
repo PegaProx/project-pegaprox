@@ -65,7 +65,7 @@ def test_a_new_disk_is_made_on_the_node_and_attached_with_every_option_given(rig
     assert resp.status_code == 200
     (node, doc, timeout), = rig.steps
     assert node == 'node1' and doc == {'STOREID': 'ocfsdata', 'WWID': N.DATA, 'VMID': '101',
-                                       'FILE': 'vm-101-disk-1.qcow2', 'SIZE': str(32 * GIB), 'PREALLOC': 'off',
+                                       'FILE': 'vm-101-disk-1.qcow2', 'SIZE': str(32 * GIB), 'PREALLOC': 'metadata',
                                        'WAIT': '60', 'TAG': doc['TAG']}
     # PVE gets the volume, every option of the caller but the format, which the file names
     assert rig.mgr._api_put.call_args.kwargs['data'] == {

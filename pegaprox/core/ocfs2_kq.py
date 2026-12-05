@@ -347,6 +347,9 @@ def _plan_qualify(p, reaches):
     variant = 'running' if kernel == running else 'candidate'
     sids = sorted(s['storeid'] for s in d['datastores'])
     p.add(_item('kq_support_note', 'info', SUPPORT_NOTE))
+    for issue in ocfs2_kernels.issues(kernel):
+        p.add(_item('kq_known_issue', 'info', f"{kernel} has a known OCFS2 issue that this check does not test for: "
+                                              f"{issue['title']}. A pass rates the kernel, not the issue."))
     p.add(_item('kq_way_out', 'info', f'Should {node} not come back because {kernel} does not start at all, '
                                       f'{WAY_OUT}. The rest of the domain stays as it is.', node))
     p.ctx.update(domain=d, node=node, nodes=nodes, kernel=kernel, running=running, variant=variant, peer=others[0]

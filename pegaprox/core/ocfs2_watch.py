@@ -17,8 +17,9 @@
   latency     the mean time an I/O took on each map since the last look, a note only
   MTU         per o2net peer and iSCSI portal the MTU a node sends with, and whether a full
               frame that must not fragment arrives
-  kernels     the running and the next kernel of each node against the tested list, and
-              whether the next one can bring OCFS2 up at all
+  kernels     the running and the next kernel of each node against the tested list,
+              whether the next one can bring OCFS2 up at all, and the known issues of the
+              kernels the nodes run
 
 items(look) is a part of ocfs2_eval.health() (ocfs2_eval._ITEM_MODULES). explain_locks() is
 the live read behind GET .../datastores/<storeid>/locks: who holds what a waiter waits for.
@@ -94,6 +95,7 @@ INFO_TITLES = {
     'mtu_not_testable': 'the path MTU could not be tested',
     'kernel_patch_untested': 'a node runs a kernel release not tested with OCFS2',
     'kernel_next_untested': 'the next boot of a node starts an untested kernel',
+    'kernel_known_issue': 'the nodes run a kernel with a known OCFS2 issue',
     'datastore_latency_high': 'a datastore answers slowly',
 }
 
@@ -903,7 +905,28 @@ def _kernels(look, unknown):
         items.append(E.item('mixed_kernel_series', 'warning',
                             'The nodes run different kernel series (' + ', '.join(f'{n} {s}' for n, s in sorted(known.items()))
                             + '): OCFS2 across mixed kernels was only tried within one series.'))
-    return items, {'list_version': K.LIST_VERSION, 'nodes': nodes}
+    its, issues = _issue_items(nodes)
+    items.extend(its)
+    return items, {'list_version': K.LIST_VERSION, 'nodes': nodes, 'issues': issues}
+
+
+def _issue_items(nodes):
+    """One note per known issue the running kernels have, with the nodes that run one. What
+    keeps the guests clear of it is told by the items of the disks, so this never alarms."""
+    items, out = [], {}
+    for issue in K.ISSUES:
+        hit = sorted(n for n, e in nodes.items() if e and issue in K.issues(e['running']))
+        if not hit:
+            continue
+        out[issue['id']] = hit
+        fixed = sorted(issue['fixed'].values(), key=P._kver_key)
+        items.append(E.item('kernel_known_issue', 'info',
+                            f"{', '.join(hit)} run{'s' if len(hit) == 1 else ''} a kernel with a known OCFS2 issue: "
+                            f"{issue['why']}. "
+                            + (f"Kernels carry its fix from {', '.join(fixed)} on in their series." if fixed else
+                               'No kernel is known to carry a fix yet; one is marked here once it ran in the tests.'),
+                            issue=issue['id'], nodes=hit, kernels=sorted({nodes[n]['running'] for n in hit})))
+    return items, out
 
 
 def _running_items(n, run, rated):

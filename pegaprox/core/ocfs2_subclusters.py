@@ -229,7 +229,7 @@ def _make(place, key, sid, gib, parts, d, ds, storages, picked):
     if not _WHOLE.fullmatch(gib):
         raise _Fallback('size_not_whole', 'the size is not a whole number of GiB')
     size = int(gib) * GIB
-    mode = ds.get('preallocation') or 'off'
+    mode = ds.get('preallocation') or ocfs2_state.PREALLOC_DEFAULT
     if mode == 'full' and size > ocfs2_steps.SUBDISK_FULL_MAX:
         raise _Fallback('too_big_for_full', f'writing {gib} GiB of zeros takes longer than PegaProx waits here')
     if place.node not in {n['node'] for n in d['nodes']}:

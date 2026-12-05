@@ -22,14 +22,18 @@ read as if it were not there. It never carries crash, path loss or fencing.
 SHIPPED holds what PegaProx ran its own tests on, with the exact `uname -r` of the test
 nodes. It stays empty until those runs are done: a release in it that nobody ran is the
 one mistake this list must not make, and _check_entry() refuses what looks guessed.
+
+ISSUES holds OCFS2 problems PegaProx works around rather than refuses. issues() tells which
+of them a release has: all of them, until a release that carries the fix is marked for its
+series, and only a release of SHIPPED can be marked.
 """
 
 import re
 
 from pegaprox.core import ocfs2_probe
 
-# bumped with every change of SHIPPED or BAD, so a status can say which list it used
-LIST_VERSION = '2026-12-01'
+# bumped with every change of SHIPPED, BAD or ISSUES, so a status can say which list it used
+LIST_VERSION = '2026-12-05'
 
 # what a test run covers; an entry needs at least the first three
 CHECKS = ('mount', 'reboot', 'crash', 'path_loss', 'mixed_kernels', 'fence')
@@ -42,6 +46,19 @@ LAB_ONLY = ('crash', 'path_loss', 'fence')
 SHIPPED = ()
 # {'release' or 'series', 'why'}: kernels with a known OCFS2 problem
 BAD = ()
+# {'id', 'title', 'why', 'seen' (releases it was reproduced on), 'fixed' ({series: the first
+# release of it that carries the fix})}: problems every listed kernel has until one is marked
+ISSUES = (
+    {'id': 'dio_growth_stale',
+     'title': 'a direct write that grows a file can be lost',
+     'why': 'a direct write that allocates a new cluster past the end of a file can be lost, and the cluster can '
+            'show old data of a deleted file, also of another guest; images with their full length from the start '
+            '(preallocation metadata, falloc or full, raw) keep guests clear of it',
+     'seen': ('7.0.2-6-pve', '7.0.14-26-pve', '7.0.14-30-pve'),
+     'fixed': {}},
+)
+ISSUE_ID_RE = re.compile(r'^[a-z][a-z0-9_]{2,40}\Z')
+ISSUE_TEXT_MAX = 400
 
 MODULES = ocfs2_probe.BOOT_MODULES
 STATES = ('tested', 'patch', 'untested', 'bad', 'unknown')
@@ -95,6 +112,29 @@ def _check_entry(e, bad=False):
     return e
 
 
+def _check_issue(e, shipped):
+    """The issue as it is, or ValueError. A fix is marked by the first release of a series that
+    carries it, and only with a release the test runs saw."""
+    if not isinstance(e, dict) or set(e) != {'id', 'title', 'why', 'seen', 'fixed'}:
+        raise ValueError('an issue has id, title, why, seen and fixed')
+    if not isinstance(e['id'], str) or not ISSUE_ID_RE.match(e['id']):
+        raise ValueError(f"not an issue id: {e['id']!r}")
+    for k in ('title', 'why'):
+        if not isinstance(e[k], str) or not e[k].strip() or len(e[k]) > ISSUE_TEXT_MAX:
+            raise ValueError(f'an issue says its {k}')
+    if not isinstance(e['seen'], tuple) or not e['seen'] or \
+            not all(isinstance(r, str) and RELEASE_RE.match(r) for r in e['seen']):
+        raise ValueError('an issue names the releases it was seen on as uname -r prints them')
+    if not isinstance(e['fixed'], dict):
+        raise ValueError('the fix of an issue is {series: first release}')
+    for ser, rel in e['fixed'].items():
+        if not isinstance(rel, str) or not RELEASE_RE.match(rel) or series(rel) != ser:
+            raise ValueError(f'not a release of the series {ser}: {rel!r}')
+        if rel not in shipped:
+            raise ValueError(f'{rel} carries a fix only once it ran in the tests (SHIPPED)')
+    return e
+
+
 def _check_lists():
     seen = set()
     for e in SHIPPED:
@@ -104,9 +144,12 @@ def _check_lists():
         seen.add(e['release'])
     for e in BAD:
         _check_entry(e, bad=True)
-
-
-_check_lists()
+    ids = set()
+    for e in ISSUES:
+        _check_issue(e, seen)
+        if e['id'] in ids:
+            raise ValueError(f"the issue {e['id']} is listed twice")
+        ids.add(e['id'])
 
 
 def series(release):
@@ -114,6 +157,29 @@ def series(release):
     7.10.2. None for anything that does not start with two numbers."""
     m = re.match(r'^([0-9]{1,4})\.([0-9]{1,4})(?:[.+_~-]|\Z)', release) if isinstance(release, str) else None
     return f'{int(m.group(1))}.{int(m.group(2))}' if m else None
+
+
+_check_lists()
+
+
+def issues(release):
+    """The ISSUES `release` has: each one whose fix is not marked for its series at a release
+    up to it. A text that is no kernel release has them all, it cannot be told otherwise."""
+    out = []
+    ok = isinstance(release, str) and _KVER.match(release)
+    for e in ISSUES:
+        first = e['fixed'].get(series(release)) if ok else None
+        if first and ocfs2_probe._kver_key(release) >= ocfs2_probe._kver_key(first):
+            continue
+        out.append(e)
+    return out
+
+
+def issue_list():
+    """Every issue for a list to show: [{'id', 'title', 'why', 'seen' [release], 'fixed'
+    {series: release}}]."""
+    return [{'id': e['id'], 'title': e['title'], 'why': e['why'], 'seen': list(e['seen']),
+             'fixed': dict(e['fixed'])} for e in ISSUES]
 
 
 def _admin(admin):

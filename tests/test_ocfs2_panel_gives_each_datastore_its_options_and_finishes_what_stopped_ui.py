@@ -74,15 +74,15 @@ def test_each_gate_follows_its_route(mod):
 
 
 def test_the_defaults_of_the_status_are_taken_only_in_shapes_the_forms_know(mod):
-    got = _js(mod, '''[crOcDefaults(null), crOcDefaults({ snapshot_mode: 'volume-chain', preallocation: 'metadata', guest_trim: 'yes',
+    got = _js(mod, '''[crOcDefaults(null), crOcDefaults({ snapshot_mode: 'volume-chain', preallocation: 'thick', guest_trim: 'yes',
         space_reclaim: 'off', fill_limit: 99, region_target: 5, region_targets: [3, 4, 5] }),
         crOcDefaults({ region_targets: [3, 5], region_target: 4 }), crOcDefaults({ region_targets: [0, 'x'] })]''')
-    assert got[0] == {'snapshot_mode': 'internal', 'preallocation': 'off', 'guest_trim': False, 'space_reclaim': 'daily',
+    assert got[0] == {'snapshot_mode': 'internal', 'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily',
                       'fill_limit': 90, 'region_targets': [3, 4, 5], 'region_target': 4, 'aio_autofix': True, 'ha_maintenance': True,
                       'dead_time': 'standard'}
-    # metadata is no choice of a new datastore, 99 is past the fill limit's range
+    # thick is no mode at all, 99 is past the fill limit's range
     assert (got[1]['snapshot_mode'], got[1]['preallocation'], got[1]['guest_trim'], got[1]['space_reclaim'], got[1]['fill_limit'],
-            got[1]['region_target']) == ('volume-chain', 'off', False, 'off', 90, 5)
+            got[1]['region_target']) == ('volume-chain', 'metadata', False, 'off', 90, 5)
     assert (got[2]['region_targets'], got[2]['region_target']) == ([3, 5], 3)
     assert got[3]['region_targets'] == [3, 4, 5]
 
@@ -103,15 +103,34 @@ def test_a_volume_chain_takes_no_preallocated_disks(mod):
         return { chain: chain.preallocation, thin: thin.preallocation, back: back.preallocation,
                  ok: [crOcStoreOk(s, 3, true), crOcStoreOk({ ...s, snapshot_mode: 'volume-chain' }, 3, true),
                       crOcStoreOk({ ...s, snapshot_mode: 'volume-chain', preallocation: 'falloc' }, 3, true),
-                      crOcStoreOk({ ...s, snapshot_mode: 'volume-chain', preallocation: 'off' }, 3, true),
+                      crOcStoreOk({ ...s, snapshot_mode: 'volume-chain', preallocation: 'metadata' }, 3, true),
                       crOcStoreOk({ ...s, preallocation: 'metadata' }, 3, true),
                       crOcStoreOk({ ...s, preallocation: '' }, 3, true), crOcStoreOk({ ...s, preallocation: '' }, 3, false, true),
                       crOcStoreOk({ ...s, guest_trim: 'on' }, 3, true), crOcStoreOk({ ...s, space_reclaim: 'weekly' }, 3, true),
                       crOcStoreOk({ ...s, slots: '10' }, 3, true)] };
     })()''' % (_store_ok(mod), json.dumps(STORE)))
-    assert (got['chain'], got['thin'], got['back']) == ('off', 'off', 'off')
-    # falloc and full only without a chain; metadata is not offered; keep only on an import
-    assert got['ok'] == [True, False, False, True, False, False, True, False, False, False]
+    assert (got['chain'], got['thin'], got['back']) == ('metadata', 'off', 'metadata')
+    # falloc and full only without a chain, metadata with either; keep only on an import
+    assert got['ok'] == [True, False, False, True, True, False, True, False, False, False]
+
+
+def test_thin_goes_only_with_the_box_ticked_that_says_what_it_risks(mod):
+    got = _js(mod, '''(() => {
+        %s
+        const s = %s;
+        const f = { wwid: 'w', storeid: 'san-ds1', snapshot_mode: 'internal', guest_trim: false, space_reclaim: 'daily', plan_nodes: 3 };
+        return { ok: [crOcStoreOk({ ...s, preallocation: 'off' }, 3, true), crOcStoreOk({ ...s, preallocation: 'off', thin_ack: true }, 3, true),
+                      crOcStoreOk({ ...s, preallocation: 'off', snapshot_mode: 'volume-chain', thin_ack: true }, 3, true),
+                      crOcStoreOk({ ...s, preallocation: 'metadata', thin_ack: false }, 3, true)],
+                 query: [crOcStoreFields({ ...f, preallocation: 'off', thin_ack: true }, crOcFlag, false),
+                         crOcStoreFields({ ...f, preallocation: 'metadata', thin_ack: true }, crOcFlag, false),
+                         crOcStoreFields({ ...f, preallocation: 'off', thin_ack: false }, crOcBool, false)].map(x => x.thin_ack) };
+    })()''' % (_store_ok(mod), json.dumps(STORE)))
+    assert got['ok'] == [False, True, True, True]
+    # the word goes along with thin alone, so another mode plans the same with or without it
+    assert got['query'] == [1, None, None]
+    opts = _fn(mod, 'CrOcStoreOptions')
+    assert "{opt.preallocation === 'off' && <CrOcThinAck on={opt.thin_ack === true} onChange={v => set('thin_ack', v)} />}" in opts
 
 
 def test_the_options_of_a_datastore_send_only_what_was_changed(mod):
@@ -301,7 +320,37 @@ def test_a_reclamation_change_runs_as_a_job_and_a_refusal_keeps_the_dialog(mod):
 """ % JOB_ID)
     assert got['refused'] == {'why': 'held', 'puts': 1, 'closed': 0, 'changed': True}
     assert got['job'] == JOB_ID and got['closed'] == 0 and got['told'] == 1
-    assert got['meta'] == ['off', 'falloc', 'full', 'metadata']
+    assert got['meta'] == ['metadata', 'falloc', 'full', 'off']
+
+
+def test_a_change_to_thin_goes_out_only_with_the_word_for_it(mod):
+    logic = _logic(mod, 'CrOcStoreOptionsDialog', '\n            const alloc = (m) => {',
+                   ['body', 'changed', 'ackOk', 'edit', 'setThinAck', 'save'])
+    got = _run(HOOKS + _head(mod) + logic + """
+const ds = { storeid: 'san-ds1', wwid: '', snapshot_mode: 'internal', region_pref: 'auto',
+             options: { preallocation: 'metadata', guest_trim: false, space_reclaim: 'daily', fill_limit: 90 } };
+const P = { clusterId: 'c1', d: { domain: 'pp1', views: {} }, ds, gate: { fill: true, config: true, on: true },
+            onClose: () => {}, onChanged: () => {} };
+const puts = () => asked.filter(a => a.method === 'PUT').map(a => a.body);
+async function scenario() {
+    let v = render(CrOcStoreOptionsDialog, P);
+    v.edit('preallocation', 'off');
+    v = render(CrOcStoreOptionsDialog, P);
+    const held = [v.body, v.changed, v.ackOk];
+    await v.save();
+    const none = puts().length;
+    v.setThinAck(true);
+    v = render(CrOcStoreOptionsDialog, P);
+    const acked = [v.body, v.ackOk];
+    const saving = v.save();
+    await settle();
+    await answer('/options', 200, { success: true, datastore: {} });
+    await saving;
+    return { held, none, acked, puts: puts() };
+}""")
+    assert got['held'] == [{'preallocation': 'off'}, True, False] and got['none'] == 0
+    assert got['acked'] == [{'preallocation': 'off', 'thin_ack': True}, True]
+    assert got['puts'] == [{'preallocation': 'off', 'thin_ack': True}]
 
 
 # --- what stands without cr_ocfs2_ops.js ------------------------------------------------------
@@ -570,3 +619,87 @@ def test_runtime_a_node_add_that_stopped_offers_finish_and_take_back(open_app):
     page2.locator('[data-cr-oc-domain="ppexample012"]').wait_for(timeout=8000)
     assert page2.locator('[data-cr-oc-pending]').count() == 0
     assert not app.errors and not app2.errors, (app.errors, app2.errors)
+
+
+# --- disks that grow at their end ----------------------------------------------------------------
+
+def test_a_thin_datastore_gets_its_fix_in_the_row_and_the_images_that_grow_are_named(mod):
+    logic = _logic(mod, 'CrOcGrowing', '\n            return (\n                <div', ['thin', 'grow', 'fix', 'shown', 'why'])
+    got = _run(HOOKS + _head(mod) + logic + """
+const items = [{ code: 'preallocation_exposes_writes', severity: 'critical', storage: 'san-ds1' },
+               { code: 'images_growing', severity: 'critical', storage: 'san-ds1', count: 2,
+                 guests: [{ vmid: 101, name: 'web1', running: true }],
+                 volumes: ['san-ds1:101/vm-101-disk-0.qcow2', 'san-ds1:107/vm-107-disk-1.qcow2'] },
+               { code: 'images_growing', severity: 'warning', storage: 'other', count: 1 }];
+let told = 0;
+const P = (its) => ({ clusterId: 'c1', d: { domain: 'pp1', items: its }, sid: 'san-ds1', may: true,
+                      onChanged: () => { told += 1; } });
+const puts = () => asked.filter(a => a.method === 'PUT').map(a => [a.url, a.body]);
+async function scenario() {
+    const none = render(CrOcGrowing, P([items[2]]));
+    const v = render(CrOcGrowing, P(items));
+    const seen = [!!v.thin, v.grow.count, v.shown];
+    const fixing = v.fix();
+    await settle();
+    await answer('/datastores/san-ds1/options', 200, { success: true, datastore: {} });
+    await fixing;
+    // without the guests (images no guest uses) the volumes are named
+    const vols = render(CrOcGrowing, P([{ ...items[1], guests: [] }])).shown;
+    return { none, seen, puts: puts(), told, vols };
+}""")
+    assert got['none'] is None
+    assert got['seen'] == [True, 2, ['101 web1']]
+    assert got['puts'] == [['/api/clusters/c1/ocfs2/datastores/san-ds1/options', {'preallocation': 'metadata'}]]
+    assert got['told'] == 1
+    assert got['vols'] == ['vm-101-disk-0.qcow2', 'vm-107-disk-1.qcow2']
+    # the button only for who may change the options of a datastore PegaProx manages
+    row = _fn(mod, 'CrOcStoreRow')
+    assert '<CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />' in row
+    assert '{may && (' in _fn(mod, 'CrOcGrowing')
+
+
+def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_row(open_app):
+    items = [{'code': 'preallocation_exposes_writes', 'severity': 'critical', 'storage': 'san-ds1',
+              'message': 'The storage san-ds1 makes new disks thin (preallocation off).'},
+             {'code': 'images_growing', 'severity': 'critical', 'storage': 'san-ds1', 'count': 2,
+              'message': '2 disk image(s) on san-ds1 are shorter than their virtual size.',
+              'guests': [{'vmid': 101, 'name': 'web1', 'running': True}],
+              'volumes': ['san-ds1:101/vm-101-disk-0.qcow2', 'san-ds1:107/vm-107-disk-1.qcow2']}]
+    app = open_app(extra=_reads(_status([_domain(datastores=[_store()], items=items)]), {
+        ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
+    page = _open_storage(app)
+    row = page.locator('[data-cr-oc-ds="san-ds1"]')
+    row.wait_for(timeout=8000)
+    assert 'New disks on san-ds1 are thin' in row.locator('[data-cr-oc-thin="san-ds1"]').inner_text()
+    grow = row.locator('[data-cr-oc-images-growing="san-ds1"]')
+    assert grow.get_attribute('data-cr-oc-sev') == 'critical'
+    assert grow.inner_text().startswith('2 disk image(s) still grow at their end: 101 web1.')
+    # the headlines of the health list name both codes
+    heads = page.locator('[data-cr-oc-item="images_growing"] [data-cr-oc-item-head]').inner_text()
+    assert heads == 'Disk images still grow at their end'
+    row.locator('[data-cr-oc-thin-fix="san-ds1"]').click()
+    page.wait_for_timeout(500)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'preallocation': 'metadata'}
+    assert not app.errors, app.errors
+
+
+def test_runtime_thin_in_the_options_dialog_waits_for_the_box(open_app):
+    store = _store(options={'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily', 'fill_limit': 90})
+    app = open_app(extra=_reads(_status([_domain(datastores=[store])]), {
+        ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
+    page = _open_storage(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'options')
+    dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
+    dlg.locator('[data-cr-oc-ds-prealloc="off"] input').wait_for(timeout=5000)
+    order = dlg.locator('[data-cr-oc-ds-prealloc]').evaluate_all('xs => xs.map(x => x.dataset.crOcDsPrealloc)')
+    assert order == ['metadata', 'falloc', 'full', 'off']
+    assert dlg.locator('[data-cr-oc-thin-ack]').count() == 0
+    dlg.locator('[data-cr-oc-ds-prealloc="off"] input').check()
+    save = dlg.locator('[data-cr-oc-ds-options-save]')
+    assert dlg.locator('[data-cr-oc-thin-ack]').count() == 1 and save.is_disabled()
+    dlg.locator('[data-cr-oc-thin-ack] input').check()
+    save.click()
+    dlg.wait_for(state='detached', timeout=8000)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'preallocation': 'off', 'thin_ack': True}
+    assert not app.errors, app.errors

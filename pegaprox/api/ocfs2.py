@@ -827,12 +827,13 @@ def _int_or(raw):
 
 
 def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=None, guest_trim=None,
-                  space_reclaim=None, keep_unset=False, plan_nodes=None):
+                  space_reclaim=None, keep_unset=False, plan_nodes=None, thin_ack=False):
     """(params, error) of a new datastore, the same from the query and from the body; also the
     datastore part of a domain plan. guest_trim True, False or None (the default). keep_unset:
     a preallocation left out stays None, for an import that keeps the one of a storage it
     takes over. plan_nodes: the most nodes the domain is planned for, which sets the slots;
-    in the params only when given."""
+    in the params only when given. thin_ack: the admin's word that thin disks may lose writes
+    on the current kernels, which a plan that sets preallocation off asks; only when true."""
     if _one(wwid, ocfs2_state.WWID_RE) is None:
         return None, 'wwid: not a WWID'
     if _one(storeid, ocfs2_state.STOREID_RE) is None:
@@ -847,6 +848,8 @@ def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=
         return None, f"space_reclaim: one of {', '.join(ocfs2_state.RECLAIM_MODES)}"
     if plan_nodes is not None and (type(plan_nodes) is not int or not 1 <= plan_nodes <= ocfs2_state.PLAN_NODES_MAX):
         return None, f'plan_nodes: a whole number from 1 to {ocfs2_state.PLAN_NODES_MAX}'
+    if not isinstance(thin_ack, bool):
+        return None, 'thin_ack: true or false'
     out = {'wwid': wwid, 'storeid': storeid, 'snapshot_mode': mode,
            'preallocation': preallocation if preallocation is not None or keep_unset
            else ocfs2_flows.DEFAULT_PREALLOCATION,
@@ -858,6 +861,8 @@ def _store_params(wwid, storeid, slots, mode, with_slots=True, *, preallocation=
         out['slots'] = slots
     if plan_nodes is not None:
         out['plan_nodes'] = plan_nodes
+    if thin_ack:
+        out['thin_ack'] = True
     return out, None
 
 
@@ -888,7 +893,8 @@ def _query_params(op):
                                    a.get('snapshot_mode', 'internal'), preallocation=a.get('preallocation'),
                                    guest_trim=None if trim is None else _BOOL.get(trim, trim),
                                    space_reclaim=a.get('space_reclaim'),
-                                   plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None)
+                                   plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None,
+                                   thin_ack=_flag(a.get('thin_ack'), False))
         if why:
             return None, why
         return _create_params(got, hb, arrays, a.get('name', ''), _flag(a.get('packages'), False),
@@ -908,7 +914,8 @@ def _query_params(op):
                                     with_slots=op == 'datastore-create', preallocation=a.get('preallocation'),
                                     guest_trim=None if trim is None else _BOOL.get(trim, trim),
                                     space_reclaim=a.get('space_reclaim'), keep_unset=op == 'datastore-import',
-                                    plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None)
+                                    plan_nodes=_int_or(a.get('plan_nodes')) if a.get('plan_nodes') else None,
+                                    thin_ack=_flag(a.get('thin_ack'), False))
         if why:
             return None, why
         more, why = _region_store_params(a.get('array'), a.get('region_pref'), _flag(a.get('placement_ack'), False))
@@ -1041,7 +1048,7 @@ def ocfs2_domain_create(cluster_id):
     store, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
                                data.get('snapshot_mode', 'internal'), preallocation=data.get('preallocation'),
                                guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
-                               plan_nodes=data.get('plan_nodes'))
+                               plan_nodes=data.get('plan_nodes'), thin_ack=data.get('thin_ack', False))
     if why:
         return _bad(why)
     params, why = _create_params(data.get('nodes'), [h.get('wwid') for h in hb], [h.get('array', '') for h in hb],
@@ -1095,7 +1102,7 @@ def ocfs2_datastore_create(cluster_id):
     params, why = _store_params(data.get('wwid'), data.get('storeid'), data.get('slots', 0),
                                 data.get('snapshot_mode', 'internal'), preallocation=data.get('preallocation'),
                                 guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
-                                plan_nodes=data.get('plan_nodes'))
+                                plan_nodes=data.get('plan_nodes'), thin_ack=data.get('thin_ack', False))
     if why:
         return _bad(why)
     more, why = _region_store_params(data.get('array'), data.get('region_pref'), data.get('placement_ack', False))
@@ -1126,7 +1133,8 @@ def ocfs2_datastore_import(cluster_id):
     params, why = _store_params(data.get('wwid'), data.get('storeid'), None, data.get('snapshot_mode', 'internal'),
                                 with_slots=False, preallocation=data.get('preallocation'),
                                 guest_trim=data.get('guest_trim'), space_reclaim=data.get('space_reclaim'),
-                                keep_unset=True, plan_nodes=data.get('plan_nodes'))
+                                keep_unset=True, plan_nodes=data.get('plan_nodes'),
+                                thin_ack=data.get('thin_ack', False))
     if why:
         return _bad(why)
     more, why = _region_store_params(data.get('array'), data.get('region_pref'), data.get('placement_ack', False))
@@ -1596,7 +1604,7 @@ def _kernel_list():
     # every cluster's checks: each entry says which cluster it rates a kernel for
     admin = ocfs2_state.list_kernels() + ocfs2_state.list_kernel_checks()
     return {'kernels': ocfs2_kernels.listing(admin), 'shipped': [e['release'] for e in ocfs2_kernels.SHIPPED],
-            'list_version': ocfs2_kernels.LIST_VERSION}
+            'issues': ocfs2_kernels.issue_list(), 'list_version': ocfs2_kernels.LIST_VERSION}
 
 
 @bp.route('/api/ocfs2/kernels', methods=['GET'])
@@ -1696,10 +1704,13 @@ def _ds_view(ds):
 
 
 def _ds_options_bad(data):
-    """None when every option of the body is one this route takes, else the 400 text."""
-    if data is None or not data or not set(data) <= set(_DS_OPTIONS):
+    """None when every option of the body is one this route takes, else the 400 text. thin_ack
+    goes along with preallocation off and is no option of its own."""
+    if data is None or not set(data) - {'thin_ack'} or not set(data) <= set(_DS_OPTIONS) | {'thin_ack'}:
         return ('fill_limit, preallocation, guest_trim, space_reclaim, subclusters and overcommit_warn, at least one '
-                'of them')
+                'of them, and thin_ack with preallocation off')
+    if not isinstance(data.get('thin_ack', False), bool):
+        return 'thin_ack: true or false'
     fl = data.get('fill_limit', ocfs2_state.FILL_LIMIT_DEFAULT)
     if type(fl) is not int or not ocfs2_state.FILL_LIMIT_MIN <= fl <= ocfs2_state.FILL_LIMIT_MAX:
         return f'fill_limit: a whole number from {ocfs2_state.FILL_LIMIT_MIN} to {ocfs2_state.FILL_LIMIT_MAX}'
@@ -1728,6 +1739,7 @@ def ocfs2_datastore_options(cluster_id, storeid):
     why = _ds_options_bad(data)
     if why:
         return _bad(why)
+    thin_ack = data.pop('thin_ack', False)
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -1763,6 +1775,9 @@ def ocfs2_datastore_options(cluster_id, storeid):
         bad = ocfs2_eval.prealloc_refusals(changed['preallocation'], ds['snapshot_mode'], ds.get('fs_features') or None)
         if bad:
             return jsonify({'error': bad[0]['message'], 'code': bad[0]['code']}), 409
+        if changed['preallocation'] == 'off' and not thin_ack:
+            return jsonify({'error': f'{ocfs2_flows.THIN_RISK} Choose metadata, or send thin_ack with off.',
+                            'code': 'preallocation_off_needs_ack'}), 409
     mgr = None
     if 'preallocation' in changed:
         mgr, err = get_connected_manager(cluster_id)
