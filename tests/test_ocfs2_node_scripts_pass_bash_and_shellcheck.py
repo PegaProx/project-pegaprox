@@ -175,21 +175,26 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
     every, budget_r = _consts('ocfs2-san', 'RESCAN_EVERY', 'RESCAN_BUDGET')
     assert 'rescan $((SECONDS + RESCAN_EVERY / 2)) "${missing[@]}"' in text
     assert '[ $((deadline - SECONDS)) -ge "$RESCAN_EVERY" ]' in text and every <= wait
-    assert re.findall(r'_bounded "\$left" ', text) == ['_bounded "$left" '] * 2 and budget_r <= 60
+    # the rescan's two and the session list and login of the portals without a session
+    assert re.findall(r'_bounded "\$left" ', text) == ['_bounded "$left" '] * 4 and budget_r <= 60
     slots = luns * 2 * read + gap
     assert slots <= 30
-    assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots
+    # those portals take what the region wait left over, 5 s at the least
+    assert 'spare=$((deadline - SECONDS))' in text and '[ "$spare" -ge 5 ] || spare=5' in text
+    assert 'portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"' in text
+    assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots + 5
     # o2cb.init with its regions, then the live check
     assert _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec') >= live + 120
 
 
 def test_a_retry_run_has_time_for_every_unit_it_waits_on():
     # the SAN unit once, o2cb with its live check, the rescan for the datastores whose LUN is
-    # missing, then the datastore units side by side, then the gate
+    # missing, then the datastore units side by side, the portals without a session, then the gate
     need = (_seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec')
             + _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec')
             + _consts('ocfs2-san', 'RESCAN_BUDGET')[0]
             + _seconds('pegaprox-ocfs2@.service', 'TimeoutStartSec')
+            + _consts('ocfs2-san', 'PORTAL_BUDGET')[0]
             + _seconds('pegaprox-ocfs2-gate.service', 'TimeoutStartSec'))
     assert _seconds('pegaprox-ocfs2-retry.service', 'TimeoutStartSec') > need
 

@@ -23,6 +23,8 @@ What the stubs answer comes from small state files a test changes:
   state/fstrim-fail    present: fstrim fails
   state/quorate        present: pvecm status says Quorate: Yes
   state/apt-sim        what apt-get -s prints
+  state/sessions       what iscsiadm -m session lists (none: exit 21); a login adds its line
+  state/loginfail-<p>  how many logins to portal p fail (exit 8) before one works
 
 domain_conf_v2() and store_conf_v2() write the format 2 files as literal text, key by key in
 the layout PegaProx renders them.
@@ -328,10 +330,17 @@ class ScriptNode(NodeRoot):
             grep -v '^-$' "{st}/sb/$w" || true
         ''')
         self.rec('hostname', 'echo node1\n')
+        # a login adds its session, unless state/loginfail-<portal> still counts failures
         self.rec('iscsiadm', f'''\
             case "$*" in
               *"-m session"*) [ -f "{st}/sessions" ] && cat "{st}/sessions" || exit 21 ;;
-              *--login*) exit 0 ;;
+              *--login*)
+                t=; p=
+                while [ $# -gt 0 ]; do case $1 in -T) t=$2; shift ;; -p) p=$2; shift ;; esac; shift; done
+                n=0
+                [ ! -f "{st}/loginfail-$p" ] || n=$(cat "{st}/loginfail-$p")
+                if [ "$n" -gt 0 ]; then echo $((n - 1)) > "{st}/loginfail-$p"; exit 8; fi
+                echo "tcp: [9] $p,1 $t (non-flash)" >> "{st}/sessions" ;;
             esac
         ''')
         self.rec('ha-manager', f'''\

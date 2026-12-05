@@ -382,6 +382,19 @@ def held_text(st):
             f"nodes alone move df by up to {_gib(st['swing'])}")
 
 
+def release_text(st):
+    """Where a locked datastore PegaProx holds opens again, also while it is still at or
+    above the limit; '' for one that is not locked."""
+    if not (st or {}).get('locked'):
+        return ''
+    if st['held']:
+        return held_text(st)
+    if not st['swing']:
+        return f"; it opens again below {st['release_pct']:.1f} %"
+    return (f"; it opens again below {st['release_pct']:.1f} %, since the windows of its nodes alone move df by up "
+            f"to {_gib(st['swing'])}")
+
+
 def locked_text(sid, st):
     return (f"{sid} is {st['effective_pct']:.1f} % full counting the local alloc windows of its nodes (limit "
             f"{st['limit']} %{held_text(st)}): PegaProx puts no new disk, clone, copy, restore, import or snapshot "

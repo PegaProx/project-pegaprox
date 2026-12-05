@@ -70,8 +70,11 @@ def test_the_session_list_is_read_once_for_all_targets(node):
     out = _san(node)
     assert out.returncode == 0, out.stdout
     calls = node.called('iscsiadm')
-    assert [c for c in calls if '-m session' in c] == ['-m session']
+    first = next(i for i, c in enumerate(calls) if '--login' in c)
+    assert [c for c in calls[:first] if '-m session' in c] == ['-m session']
     assert [c for c in calls if '--login' in c] == [f'-m node -T {TARGET} -p {p}:3260 --login' for p in PORTALS]
+    # one more list at the end finds both sessions: no login again
+    assert [c for c in calls[first:] if '-m session' in c] == ['-m session']
 
 
 def test_a_missing_region_lun_fails_the_unit_after_the_wait(node):

@@ -68,6 +68,10 @@ LA_KERNEL_DEFAULT_MB = 256
 FILL_WARN_PCT = 80
 FILL_HARD_PCT = 95
 FILL_LIMIT_DEFAULT = 90
+# from here running guests on a datastore make it an item of its own: the lab lost an
+# acknowledged guest write at 98 % on the kernels it ran
+FILL_RISK_PCT = 90
+GUEST_RUNS = ('running', 'paused', 'suspended', 'prelaunch')
 REGION_TARGET = 4                # what a domain aims for unless its admin set 3 or 5 (ocfs2_state)
 DISK_KEY = re.compile(r'^(ide|sata|scsi|virtio)[0-9]{1,2}\Z')
 SPECIAL_DISK_KEY = re.compile(r'^(efidisk0|tpmstate0)\Z')
@@ -1437,19 +1441,35 @@ def localalloc_reserved_bytes(localalloc_mb, nodes):
     return int(localalloc_mb) * 1024 * 1024 * int(nodes)
 
 
-def localalloc_items(datastores, probes, nodes, previous=None):
-    """For each mounted datastore of the domain: the local alloc window below the
-    recommendation, a throttled or disabled window, and LAWinMoves grown since the previous
-    run (the window is too small for the load: an allocating writer stalls for the whole dead
-    time when a node dies). datastores: [{'storeid', 'uuid', 'size_bytes', 'slots'?}];
-    previous: {node: {UUID: LAWinMoves}} of the last run.
+def _bits_mb(bits, cluster_size):
+    if not isinstance(bits, int) or not isinstance(cluster_size, int) or cluster_size <= 0:
+        return None
+    return bits * cluster_size // (1024 * 1024)
+
+
+def localalloc_items(datastores, probes, nodes, previous=None, full=None):
+    """For each mounted datastore of the domain: the local alloc window it mounts with below
+    the recommendation, a window the kernel shrank or switched off, and LAWinMoves grown since
+    the previous run (an allocating writer stalls for the whole dead time when a node dies).
+    datastores: [{'storeid', 'uuid', 'size_bytes', 'slots'?}]; previous: {node: {UUID:
+    LAWinMoves}} of the last run; full: {storeid: percent} of the datastores the status counts
+    as filling up (fill_level, fill_locked).
+
+    fs_state has the window the mount set (Default) and the one the kernel runs now (Size).
+    fs/ocfs2/localalloc.c halves the window each time a new one finds too little free space,
+    or no free run of its size, and switches it off where half would be 1 MB or less; 30 s
+    later, or once a free run of the whole window is given back, the next window move takes
+    the mount's size again. A smaller Size is that, not the mount; /proc/mounts shows Size
+    as well.
 
     Returns (items, moves) - moves is the {node: {UUID: LAWinMoves}} to hand in next time."""
     out, moves = [], {}
     count = len(set(nodes))
     for ds in datastores or ():
+        sid = ds.get('storeid')
         uuid = str(ds.get('uuid') or '').replace('-', '').upper()
         rec = recommended_localalloc_mb(ds.get('size_bytes') or 0, count, ds.get('slots'))
+        pct = (full or {}).get(sid)
         for node in sorted(set(nodes)):
             p = probes.get(node)
             if not _ok(p, 'fs_state') or not _ok(p, 'mounts'):
@@ -1458,29 +1478,49 @@ def localalloc_items(datastores, probes, nodes, previous=None):
             if vol is None:
                 continue
             mnt = next((m for m in p['mounts']['mounts'] if m['maj_min'] == vol['device']), None)
-            la = mnt['options']['localalloc_mb'] if mnt else None
-            if la is None and vol['la_size_bits'] and vol['cluster_size']:
-                la = vol['la_size_bits'] * vol['cluster_size'] // (1024 * 1024)
-            if la is not None and la < rec:
+            now = _bits_mb(vol['la_size_bits'], vol['cluster_size'])
+            if now is None and mnt:
+                now = mnt['options']['localalloc_mb']
+            # a kernel that tells no Default leaves the current window as the only figure
+            mounted = _bits_mb(vol['la_default_bits'], vol['cluster_size'])
+            if mounted is None:
+                mounted = now
+            if mounted is not None and mounted < rec:
                 out.append(item('localalloc_below_recommendation', 'warning',
-                                f"{ds.get('storeid')} on {node} mounts with a local alloc window of {la} MB, "
+                                f"{sid} on {node} mounts with a local alloc window of {mounted} MB, "
                                 f"{rec} MB recommended: allocating writers stall until a dead node is evicted.",
-                                node=node, storage=ds.get('storeid'), localalloc_mb=la, recommended_mb=rec))
-            if vol['la_state'] is not None and vol['la_state'] != 1:
+                                node=node, storage=sid, localalloc_mb=mounted, recommended_mb=rec))
+            state = vol['la_state']
+            shrunk = state in (2, 3) or (now is not None and mounted is not None and now < mounted)
+            if state == 0:
                 out.append(item('localalloc_throttled', 'warning',
-                                f"The local alloc window of {ds.get('storeid')} on {node} is "
-                                f"{'throttled' if vol['la_state'] == 2 else 'off'} (state {vol['la_state']}): the volume "
-                                f"runs low on contiguous free space.", node=node, storage=ds.get('storeid')))
+                                f"{sid} on {node} runs without a local alloc window (state 0): every allocation "
+                                f"takes the cluster lock of the global bitmap.", node=node, storage=sid, state=0))
+            elif shrunk:
+                what = (f"The kernel switched the local alloc window of {sid} on {node} off" if state == 3 else
+                        f"The kernel shrank the local alloc window of {sid} on {node} to {now} MB of the "
+                        f"{mounted} MB it mounts with")
+                why = (f"{sid} is {pct:.1f} % full, too little free space is left for a whole window. Freeing "
+                       f"space brings the window back at its next move" if pct is not None else
+                       f"no free run of its size was left, so free space ran low or is fragmented. The window "
+                       f"comes back at its next move once such a run is free")
+                # state 1 again: the kernel lifted the throttle, the size follows at the next move
+                out.append(item('localalloc_throttled', 'warning' if state in (2, 3) or pct is not None else 'info',
+                                f"{what}: {why}; a larger localalloc does not.", node=node, storage=sid,
+                                state=state, localalloc_mb=now, mounted_mb=mounted))
             cur = vol['la_win_moves']
             if cur is not None:
                 moves.setdefault(node, {})[uuid] = cur
                 before = ((previous or {}).get(node) or {}).get(uuid)
                 # a remount starts the counter again
                 if before is not None and cur > before:
-                    out.append(item('localalloc_window_moves', 'warning',
-                                    f"{ds.get('storeid')} on {node} moved its local alloc window {cur - before} time(s) "
-                                    f"since the last check: the window is too small for this load.",
-                                    node=node, storage=ds.get('storeid'), moves=cur - before))
+                    small = shrunk and state != 0
+                    text = (f"{sid} on {node} moved its local alloc window {cur - before} time(s) since the last "
+                            + ("check, a window the kernel keeps small while free space is low "
+                               "(localalloc_throttled): free space, not a larger localalloc, ends that." if small else
+                               "check: the window is too small for this load."))
+                    out.append(item('localalloc_window_moves', 'info' if small else 'warning', text,
+                                    node=node, storage=sid, moves=cur - before))
     return out, moves
 
 
@@ -2012,8 +2052,11 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
                                                        for e in cluster_nodes or []] or None))
     if look.disks is not None:
         items.extend(look.disks)
+    # the kernel shrinks the windows of a datastore that runs out of space, which the fill items tell
+    full = {i.get('storage'): i.get('percent') for i in items if i['code'] in ('fill_level', 'fill_locked')}
+    items.extend(fill_risk_items(look, full))
     la, moves = localalloc_items(domain.get('datastores') or [], look.readable, sorted(domain.get('nodes') or {}),
-                                 previous)
+                                 previous, full=full)
     items.extend(la)
     # managed domains trim with PegaProx's own timer, which their fstab lines leave fstrim.timer out of
     if not look.managed:
@@ -2532,9 +2575,11 @@ def _fill_items(look, ds, df, claimed):
     pct, reserve = st['effective_pct'], _gib(st['reserve'])
     extra = {}
     if code == 'fill_locked':
+        # where it opens again, also at the limit; a found domain is never held, it opens at the limit
+        release = ocfs2_fill.release_text(st) if cid else ''
         text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for "
-                f"them, limit {limit} %{ocfs2_fill.held_text(st)}): PegaProx puts no new disk, clone, copy, restore, "
-                f"import or snapshot on it. Grow the LUN or free space; the Proxmox VE GUI does not know this limit.")
+                f"them, limit {limit} %{release}): PegaProx puts no new disk, clone, copy, restore, import or "
+                f"snapshot on it. Grow the LUN or free space; the Proxmox VE GUI does not know this limit.")
         extra['release_pct'] = st['release_pct']
     else:
         text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for them, "
@@ -2542,11 +2587,62 @@ def _fill_items(look, ds, df, claimed):
     return [item(code, sev, text, storage=sid, percent=pct, limit=limit, reserve_bytes=st['reserve'], **extra)]
 
 
+def fill_risk_items(look, full):
+    """A datastore at FILL_RISK_PCT or more with running guests on it, critical from
+    FILL_HARD_PCT. full: {storeid: percent} of the fill items. Nothing when the guests could
+    not be read: that part is unknown already."""
+    if look.guests is None or not full:
+        return []
+    by_mp = {_mountpoint(d): d.get('storeid') for d in look.domain.get('datastores') or []}
+    store_of = {sid: by_mp.get(s.get('mountpoint')) for sid, s in (look.on_mounts or {}).items()}
+    running = {}
+    for g in look.guests:
+        if not isinstance(g, dict) or not isinstance(g.get('config'), dict) or g.get('template') \
+                or g.get('status') not in GUEST_RUNS:
+            continue
+        for key, val in g['config'].items():
+            if not isinstance(val, str) or not (DISK_KEY.match(key) or SPECIAL_DISK_KEY.match(key)
+                                                or CT_DISK_KEY.match(key)):
+                continue
+            vol, opts = drive_options(val)
+            ds = store_of.get(vol.split(':', 1)[0]) if ':' in vol and opts.get('media') != 'cdrom' else None
+            if ds:
+                running.setdefault(ds, set()).add(g.get('vmid'))
+    out = []
+    for sid, pct in sorted(full.items(), key=lambda kv: str(kv[0])):
+        vmids = sorted(v for v in running.get(sid, ()) if isinstance(v, int))
+        if not isinstance(pct, (int, float)) or pct < FILL_RISK_PCT or not vmids:
+            continue
+        out.append(item('fill_write_risk', 'critical' if pct >= FILL_HARD_PCT else 'warning',
+                        f"{sid} is {pct:.1f} % full with {len(vmids)} running guest(s) on it: this close to full a "
+                        f"guest write can be lost on the current kernels without any error (under investigation). "
+                        f"Free space or move guests off now. Disks made with preallocation falloc or full took "
+                        f"their space at creation and do not allocate as their guests write, unless their qcow2 "
+                        f"holds snapshots.", storage=sid, percent=pct, count=len(vmids), vmids=vmids[:HINT_VMIDS_MAX]))
+    return out
+
+
+def _portals_without_session(look, n, p):
+    """The target@portal entries of the domain that node n has no iSCSI session to, None when
+    its sessions could not be read (unknown then) or the domain logs in no targets."""
+    targets = [t for t in look.domain.get('targets') or () if isinstance(t, str) and '@' in t]
+    if not targets:
+        return None
+    sec = p.get('iscsi') or {}
+    if sec.get('state') != 'ok':
+        look.unknown.append(_unknown(n, 'iSCSI sessions', sec.get('error') or 'not read'))
+        return None
+    have = {(s.get('target'), str(s.get('portal') or '').rsplit(',', 1)[0]) for s in sec['sessions']}
+    return [t for t in targets if tuple(t.rsplit('@', 1)) not in have]
+
+
 def _path_health(look):
     """The paths of every LUN of the domain on every node, each LUN once: a region LUN gets
     the heartbeat codes (it keeps a node out of the domain when it is gone), a datastore LUN
     that is no region the plain ones. A region LUN down to one path is critical on a node that
-    may not lose another region."""
+    may not lose another region. A LUN whose target has a portal without a session on that
+    node runs on fewer paths than the portals give: the item names the portal, whatever
+    multipath counts (a path that never came is no failed path in its map)."""
     out = []
     domain = look.domain
     regions = [r['wwid'] for r in sorted(domain.get('regions') or (), key=lambda r: r['position'])] \
@@ -2562,6 +2658,7 @@ def _path_health(look):
         q = hb.get('quorum_regions') if hb.get('state') == 'ok' else None
         left = margin(len(q), len(hb.get('failed_regions') or ())) if q else None
         devs = {d['wwid']: d for d in mp['devices']}
+        gone = _portals_without_session(look, n, p) or []
         for w in wwids:
             d = devs.get(w)
             hbl = w in region
@@ -2573,12 +2670,21 @@ def _path_health(look):
             elif d['active_paths'] < 1:
                 out.append(item('heartbeat_lun_paths_failed' if hbl else 'paths_failed', 'critical',
                                 f'{w} has no active path on {n}.', node=n, wwid=w))
-            elif d['active_paths'] < 2:
-                sev = 'critical' if hbl and left is not None and left <= 0 else 'warning'
-                out.append(item('heartbeat_lun_degraded' if hbl else 'paths_degraded', sev,
-                                f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}"
-                                + (', and the node may not lose a region.' if sev == 'critical' else '.'),
-                                node=n, wwid=w))
+            else:
+                mine = _lun_targets(p, w)
+                lost = [t for t in gone if t.rsplit('@', 1)[0] in mine]
+                if d['active_paths'] >= 2 and not lost:
+                    continue
+                sev = 'critical' if hbl and d['active_paths'] < 2 and left is not None and left <= 0 else 'warning'
+                text = (f"{w} runs on {d['active_paths']} of {d['total_paths']} path(s) on {n}"
+                        + (', and the node may not lose a region' if sev == 'critical' else ''))
+                if lost:
+                    pairs = [t.rsplit('@', 1) for t in lost]
+                    text += (f"; it has no iSCSI session to {', '.join(f'{a} at {b}' for a, b in pairs)} (a login "
+                             f"iscsid gave up at boot, or a logout). pegaprox-ocfs2-retry logs in again while o2cb "
+                             f"runs, or now: iscsiadm -m node -T {pairs[0][0]} -p {pairs[0][1]} --login")
+                out.append(item('heartbeat_lun_degraded' if hbl else 'paths_degraded', sev, text + '.',
+                                node=n, wwid=w, **({'portals': lost} if lost else {})))
     return out
 
 

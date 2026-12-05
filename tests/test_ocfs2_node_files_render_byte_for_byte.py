@@ -233,7 +233,8 @@ def test_the_domain_and_datastore_files_come_from_the_rows_of_the_database():
 # the sha256 of each bundle version as it ships. A change to a file of packaging/ocfs2 that
 # BUNDLE_FILES names: raise the version line in every one of them and put the new sum here
 SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e',
-           4: '59b01b33327143c0f90f5c1f077248ff3ff9188ce251976f1f264dfbd42b65a5'}
+           4: '59b01b33327143c0f90f5c1f077248ff3ff9188ce251976f1f264dfbd42b65a5',
+           5: '7a4168aacd20840c7ab748f17ec16fc667a82ce396a74f23ef8bbd1d5273cf13'}
 
 
 def test_a_changed_node_script_comes_with_a_new_version():
@@ -246,7 +247,7 @@ def test_a_changed_node_script_comes_with_a_new_version():
 
 def test_the_bundle_has_one_version_in_every_file_and_one_sha256():
     b = F.bundle()
-    assert b['version'] == 4
+    assert b['version'] == 5
     assert len(b['files']) == len(F.BUNDLE_FILES) and re.fullmatch(r'[0-9a-f]{64}', b['sha256'])
     for src, path, mode in F.BUNDLE_FILES:
         with open(os.path.join(F.packaging_dir(), src), 'rb') as fh:

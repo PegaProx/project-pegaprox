@@ -111,7 +111,8 @@ DATA_OPTS = ('rw,noatime,_netdev,heartbeat=global,nointr,data=ordered,errors=rem
              'localalloc=4096,cluster_stack=o2cb,coherency=full,user_xattr,acl')
 
 
-def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None', incompat='0xF750', rocompat='0x1'):
+def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None', incompat='0xF750', rocompat='0x1',
+                  la_default=None):
     maj, mnr = '252', dm_of(i, DATA).split('-')[1]
     return f"""    Device => Id: {maj},{mnr}  Uuid: {DATA_UUID}  Gen: 0x1A2B3C4D  Label: ocfsdata
     Volume => State: 2  Flags: 0x0
@@ -124,7 +125,7 @@ def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None', inco
     Commit => Pid: 4510  Interval: 0
    Journal => State: 1  TxnId: 3  NumTxns: 0
      Stats => GlobalAllocs: 0  LocalAllocs: 21548  SubAllocs: 51  LAWinMoves: {la_moves}  SAExtends: 0
-LocalAlloc => State: {la_state}  Descriptor: 0  Size: {la_bits} bits  Default: {la_bits} bits
+LocalAlloc => State: {la_state}  Descriptor: 0  Size: {la_bits} bits  Default: {la_bits if la_default is None else la_default} bits
      Steal => InodeSlot: 65535  StolenInodes: 0, MetaSlot: 65535  StolenMeta: 0
 OrphanScan => Local: 8  Global: 27  Last Scan: 1092 seconds ago
      Slots => Num     RecoGen
@@ -288,7 +289,7 @@ def cluster_fw(enabled=1, ipset=None, rule=True):
 
 def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, failed='', live='0 1 2',
            quorum='0 1 2', livenodes='1 2 3', mounted=True, mount_opts=DATA_OPTS, check='ok', la_moves=0,
-           la_state=1, la_bits=4096, recovery='None', recovery_tmo=5, queueing='6 chk', polling=5,
+           la_state=1, la_bits=4096, la_default=None, recovery='None', recovery_tmo=5, queueing='6 chk', polling=5,
            ifaces=(), fstrim='enabled', kmsg_extra=(), fw=None, host_fw=('absent',), conf_sha=CLUSTER_CONF_SHA,
            configfs_clusters=None, free_sig=None, sysconfig=False, o2cb_active='active',
            ocfs2_unit='masked', dropins=(1, 1), panic=('1', '30'), pkgs=None, managed_by_pve=False,
@@ -370,7 +371,7 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     if mounted:
         b['fs_state'] += [f'fs {DATA_UUID}'] + [
             '= ' + ln.strip() for ln in fs_state_text(i, la_moves, la_state, la_bits, recovery, incompat,
-                                                      rocompat).splitlines()
+                                                      rocompat, la_default).splitlines()
             if re.match(r'^ *(Device|Volume|Sizes|Features|Cluster|Recovery|Journal|Stats|LocalAlloc|Mount) =>', ln)]
     b['iscsi'] = iscsiadm_text(i)
     first = [PATHS[w][0] for w in LUNS]

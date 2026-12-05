@@ -54,7 +54,7 @@ def _rescans(node):
 
 def test_the_san_unit_rescans_the_domains_sessions_and_finds_the_lun_that_came_back(node):
     _gone(node, HB[1])
-    out = node.run_file('ocfs2-san', wait=4)
+    out = node.run_file('ocfs2-san', wait=6)
     assert out.returncode == 0, out.stdout
     assert 'all 3 region LUNs' in out.stdout
     assert _rescans(node) == ['-m session -r 1 --rescan', '-m session -r 3 --rescan']
@@ -64,8 +64,8 @@ def test_the_san_unit_rescans_the_domains_sessions_and_finds_the_lun_that_came_b
 def test_a_lun_that_a_rescan_does_not_bring_still_fails_the_unit(node):
     _gone(node, HB[1])
     node.flag('stay-gone')
-    out = node.run_file('ocfs2-san', wait=4)
-    assert out.returncode == 1 and f'region LUNs still missing after 4s: {HB[1]}' in out.stdout
+    out = node.run_file('ocfs2-san', wait=6)
+    assert out.returncode == 1 and f'region LUNs still missing after 6s: {HB[1]}' in out.stdout
     # one rescan at the first miss, none in the part of the wait that is left for the map
     assert len(_rescans(node)) == 2
 
@@ -73,7 +73,7 @@ def test_a_lun_that_a_rescan_does_not_bring_still_fails_the_unit(node):
 def test_without_a_session_it_says_so_and_waits_on(node):
     _gone(node, HB[1])
     os.unlink(os.path.join(node.state, 'sessions'))
-    out = node.run_file('ocfs2-san', wait=4)
+    out = node.run_file('ocfs2-san', wait=6)
     assert out.returncode == 1 and f'no iSCSI session to rescan for {HB[1]}' in out.stdout
     assert _rescans(node) == []
 
@@ -110,7 +110,8 @@ def test_the_retry_rescans_for_a_datastore_whose_lun_has_no_map_before_it_starts
     node.set_mounts([('/etc/pve', 'fuse')])
     os.unlink(node.path(f'dev/disk/by-id/dm-uuid-mpath-{DATA}'))
     out = node.run_file('ocfs2-retry')
-    assert _san_calls(node) == [f'rescan {DATA} unmounted'], out.stdout
+    # the portals without a session once the mounts are done
+    assert _san_calls(node) == [f'rescan {DATA} unmounted', 'portals mounted'], out.stdout
     assert f'restart pegaprox-ocfs2@{STOREID}.service' in node.called('systemctl')
 
 
@@ -119,5 +120,5 @@ def test_the_retry_leaves_the_sessions_alone_where_the_map_is_there(node):
     node.set_mounts([('/etc/pve', 'fuse')])
     out = node.run_file('ocfs2-retry')
     assert out.returncode == 0, out.stdout
-    assert _san_calls(node) == []
+    assert _san_calls(node) == ['portals mounted']
     assert f'restart pegaprox-ocfs2@{STOREID}.service' in node.called('systemctl')

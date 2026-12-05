@@ -2810,7 +2810,7 @@ TITLES = {
     'heartbeat_region_wrong_lun': 'a heartbeat region runs on another device than its LUN',
     'heartbeat_lun_missing': 'a heartbeat region LUN is no multipath map on a node',
     'heartbeat_lun_paths_failed': 'a heartbeat region LUN has no active path',
-    'heartbeat_lun_degraded': 'a heartbeat region LUN runs on fewer than two paths',
+    'heartbeat_lun_degraded': 'a heartbeat region LUN runs on fewer than two paths or misses a portal',
     'heartbeat_lun_not_in_pve_allowlist': "a heartbeat region LUN is not on Proxmox VE's multipath list",
     'heartbeat_regions_few': 'the domain has few heartbeat regions',
     'placement_half_on_one_array': 'one array carries half or more of the heartbeat regions',
