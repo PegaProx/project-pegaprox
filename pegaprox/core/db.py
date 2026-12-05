@@ -78,6 +78,38 @@ except ImportError:
 # '[]' by the write path and as NULL/'' by older rows.
 _NON_EMPTY_GRANT = " AND permissions IS NOT NULL AND TRIM(permissions) NOT IN ('', '[]')"
 
+# MK Dec 2026 (#1132) - the thinning of the SMART history: a sample older than a day goes when
+# the same disk has an older sample in the same hour. The range of ts is that of the statement
+# (one slice at a time, PegaProxDB._smart_delete_in_slices)
+_SMART_THINNING = '''
+    DELETE FROM smart_history
+    WHERE ts >= ? AND ts < ?
+      AND EXISTS (SELECT 1 FROM smart_history AS older
+                  WHERE older.cluster_id = smart_history.cluster_id
+                    AND older.node = smart_history.node
+                    AND older.disk = smart_history.disk
+                    AND older.ts >= (smart_history.ts / 3600) * 3600
+                    AND older.ts < (smart_history.ts / 3600) * 3600 + 3600
+                    AND older.id < smart_history.id)
+'''
+
+# MK Dec 2026 (#1132) - the history of a deleted cluster goes in batches over the index of the
+# cluster, each committed on its own and a breath between two
+_SMART_DELETE_BATCH = 2000
+
+
+def _let_the_hub_breathe():
+    """A yield between two heavy statements of one job, so the other greenlets run in between;
+    nothing without gevent. Everything PegaProx does runs on one thread, and a second of
+    SQLite in one statement is a second of the whole server standing still. A millisecond
+    through the project's yield_to_hub, not gevent's sleep(0): that comes back before the
+    hub looks at its timers and sockets."""
+    try:
+        from pegaprox.utils.concurrent import yield_to_hub
+        yield_to_hub()
+    except Exception:
+        pass
+
 
 def _group_grant_spellings(group):
     """Every spelling a pool grant might plausibly use for one directory group.
@@ -3060,6 +3092,35 @@ class PegaProxDB:
         except Exception as e:
             logging.error(f"Error creating the OCFS2 tables: {e}")
 
+        # MK Dec 2026 (#1132) - the SMART values of every physical disk, one sample per disk
+        # and pass of background/smart_history.py; ts is the epoch second of the pass. A
+        # history of this host (core/ha.py LOCAL_TABLES) like node_state_history: what this
+        # instance read itself. The index on (cluster_id, node, disk, ts) serves the read of
+        # one disk and the thinning by the hour, the one with the device path the lookup of a
+        # disk asked for by its path, the one on ts the pruning. The CHECKs hold what the
+        # collector cuts (background/smart_history.py): a name, a path and a node are short.
+        try:
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS smart_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63),
+                    disk TEXT NOT NULL CHECK (length(disk) BETWEEN 1 AND 255),
+                    devpath TEXT NOT NULL DEFAULT '' CHECK (length(devpath) <= 255),
+                    ts INTEGER NOT NULL,
+                    health TEXT NOT NULL DEFAULT '' CHECK (length(health) <= 40),
+                    wearout INTEGER, reallocated INTEGER, pending INTEGER, media_errors INTEGER,
+                    temperature INTEGER, hours INTEGER
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_disk '
+                           'ON smart_history(cluster_id, node, disk, ts)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_path '
+                           'ON smart_history(cluster_id, node, devpath, ts)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_smart_history_ts ON smart_history(ts)')
+        except Exception as e:
+            logging.error(f"Error creating smart_history table: {e}")
+
         conn.commit()
         logging.info("DB schema initialized")
     
@@ -4721,6 +4782,18 @@ class PegaProxDB:
         array (not a cluster_id column) — the caller prunes that separately.
         """
         cursor = self.conn.cursor()
+        # MK Dec 2026 (#1132) - the SMART history of a cluster can be half a million rows, a second
+        # and more of SQLite on the one thread of PegaProx: it goes first, two thousand rows per
+        # statement and each committed on its own, so the one transaction of everything else
+        # stays as it is. Over the index of the cluster: it seeks the rows of the cluster and
+        # walks none of the others, so a cluster without a history costs one lookup
+        while True:
+            cursor.execute('DELETE FROM smart_history WHERE rowid IN (SELECT rowid FROM smart_history '
+                           f'WHERE cluster_id = ? LIMIT {_SMART_DELETE_BATCH})', (cluster_id,))
+            self.conn.commit()
+            if not cursor.rowcount:
+                break
+            _let_the_hub_breathe()
         cursor.execute('DELETE FROM clusters WHERE id = ?', (cluster_id,))
         # table names come from sqlite_master (not user input) → safe to interpolate; cluster_id is bound
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
@@ -4844,6 +4917,100 @@ class PegaProxDB:
         sql += ' ORDER BY at DESC, id DESC LIMIT ?'
         params.append(int(limit))
         return [dict(r) for r in self.query(sql, tuple(params))]
+
+    # MK Dec 2026 (#1132) - the SMART samples of the disks (background/smart_history.py)
+
+    def add_smart_samples(self, cluster_id, node, rows):
+        """rows: [(disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
+        temperature, hours)], one transaction. The numbers are ints or None; None health and
+        devpath are stored as ''."""
+        if not rows:
+            return
+        cursor = self.conn.cursor()
+        try:
+            cursor.executemany(
+                'INSERT INTO smart_history (cluster_id, node, disk, devpath, ts, health, wearout, '
+                'reallocated, pending, media_errors, temperature, hours) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [(cluster_id, node, disk, devpath or '', ts, health or '', wearout, reallocated,
+                  pending, media_errors, temperature, hours)
+                 for disk, devpath, ts, health, wearout, reallocated, pending, media_errors,
+                 temperature, hours in rows])
+        except Exception:
+            # MK Dec 2026 (#1132) - a row SQLite refuses must not leave the rows before it in an
+            # open transaction, where the next commit of anyone would land them
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    def smart_history(self, cluster_id, node, disk, since, limit=2000):
+        """The newest `limit` samples of one disk with ts >= since, oldest first: asked for
+        thirty days with a small limit, the answer is the latest days, not the first ones."""
+        return [dict(r) for r in self.query(
+            'SELECT ts, health, wearout, reallocated, pending, media_errors, temperature, hours FROM ('
+            'SELECT id, ts, health, wearout, reallocated, pending, media_errors, temperature, hours '
+            'FROM smart_history WHERE cluster_id = ? AND node = ? AND disk = ? AND ts >= ? '
+            'ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id', (cluster_id, node, disk, since, int(limit)))]
+
+    def smart_history_disk_of(self, cluster_id, node, devpath=None, disk=None):
+        """(disk, devpath) of the newest sample of a node stored under a device path
+        (`devpath`), or of a disk key (`disk`); (None, None) when there is none."""
+        if disk is not None:
+            where, params = 'disk = ?', (disk,)
+        elif devpath is not None:
+            where, params = 'devpath = ?', (devpath,)
+        else:
+            return None, None
+        row = self.query_one(
+            'SELECT disk, devpath FROM smart_history WHERE cluster_id = ? AND node = ? '
+            f'AND {where} ORDER BY ts DESC, id DESC LIMIT 1', (cluster_id, node, *params))
+        return (row['disk'], row['devpath']) if row else (None, None)
+
+    def _smart_delete_in_slices(self, sql, low, upper, slice_seconds):
+        """The DELETE statement `sql`, which takes the range of ts from ? to ?, over [low,
+        upper): in slices of slice_seconds that each start at a stored row, committed on their
+        own, and between two the other greenlets run (_let_the_hub_breathe). A range without
+        a row runs nothing."""
+        cursor = self.conn.cursor()
+        while True:
+            first = self.query_one('SELECT MIN(ts) AS ts FROM smart_history WHERE ts >= ? AND ts < ?',
+                                   (low, upper))
+            if first is None or first['ts'] is None:
+                return
+            start = int(first['ts'])
+            end = min(upper, start + slice_seconds)
+            cursor.execute(sql, (start, end))
+            self.conn.commit()
+            low = end
+            _let_the_hub_breathe()
+
+    def prune_smart_history(self, now):
+        """The samples older than RETENTION_DAYS go; of those older than RAW_HOURS a disk
+        keeps only the first of each hour.
+
+        Call it before a pass stores its rows. The thinning looks at the rows from the
+        newest stored sample, or from where the last pruning stood if that is later, minus
+        RAW_HOURS on: the ones no pass thinned yet (each pass ran this before it stored), the
+        same result as looking at every row older than a day. One statement looks at one slice
+        of rows at a time (background/smart_history.py:
+        THIN_SLICE seconds, RETENTION_SLICE for the retention), so the thread is held for
+        milliseconds also after a pause, when a day of samples waits."""
+        from pegaprox.background import smart_history as _smart
+        now, raw = int(now), _smart.RAW_HOURS * 3600
+        self._smart_delete_in_slices('DELETE FROM smart_history WHERE ts >= ? AND ts < ?', 0,
+                                     now - _smart.RETENTION_DAYS * 86400, _smart.RETENTION_SLICE)
+        # a sample dated in the future, from a clock that jumped and came back, must not hold
+        # the thinning of the others up: the newest that is not ahead says where to start
+        newest = self.query_one('SELECT MAX(ts) AS ts FROM smart_history WHERE ts <= ?', (now,))
+        if newest is not None and newest['ts'] is not None:
+            # MK Dec 2026 (#1132) - what was thinned is not thinned again: a pass that stored
+            # nothing left the newest sample where it was, and the range grew by the interval
+            # each time. Where the last pruning stood says where the unthinned samples begin;
+            # after a restart the newest sample says it
+            since = max(int(newest['ts']), getattr(self, '_smart_thinned_at', 0)) - raw
+            if since < now - raw:
+                self._smart_delete_in_slices(_SMART_THINNING, since, now - raw, _smart.THIN_SLICE)
+            self._smart_thinned_at = now
 
     # XCP-ng VMID mapping helpers - MK Mar 2026
     #

@@ -837,6 +837,12 @@ AUTOMATIONS = {
     # the weekly restore tests: the loop confirms each test, the run is a job of its own
     ('pegaprox/background/restore_tests.py', 'start_restore_test_thread'): (1, 'confirm'),
     ('pegaprox/background/restore_tests.py', 'tick'): (1, 'job'),
+    # the SMART values of the disks every 15 minutes on the active while an admin switched
+    # the history on: one list and one SMART GET per disk of the PVE API, written into this
+    # process's own history table
+    ('pegaprox/background/smart_history.py', 'start_smart_history_thread'): (1, 'read'),
+    # and its node reads of one pass, eight at a time under _fan_out: the same GETs
+    ('pegaprox/background/smart_history.py', '_fan_out'): (1, 'read'),
     # the OCFS2 status every 5 minutes on the active: one probe per node that only reads,
     # in ha.reading() (READ_SITES), and GETs of the PVE API
     ('pegaprox/background/ocfs2_health.py', 'start_ocfs2_health_thread'): (1, 'read'),

@@ -1,0 +1,697 @@
+# -*- coding: utf-8 -*-
+"""The SMART values of every physical disk as a history - stage 1 of #1132
+
+MK Dec 2026 - the node page shows the SMART values of a disk as they are now, and nothing
+said how they moved. A collector stores them and a read API hands them out (the route
+disks/smart-history of api/datacenter.py). The alerts on them and the chart come in the
+later stages of #1132.
+
+Every INTERVAL_DEFAULT minutes (the server setting smart_history_interval, INTERVAL_MIN to
+INTERVAL_MAX) a pass reads, on the active instance, every connected Proxmox VE cluster that
+is not paused: one GET of /nodes/<n>/disks/list per online node (at most NODES_MAX nodes of
+a cluster), then one GET of /nodes/<n>/disks/smart per whole disk, in the order of the
+list. FANOUT nodes are read at once and one disk after the other on each. A node is read
+for at most DISK_MAX disks within NODE_BUDGET seconds, and the next pass of the node goes
+on where this one stopped, so a node with slow disks gets each of them in turn. So a pass
+costs one SMART request per disk: 200 nodes with 8 disks each are 1600 requests, at most 8
+at a time. A SMART read can wake a disk from standby, which is why the collector is off
+(smart_history_enabled) until an admin switches it on.
+
+What a cluster answers is data. An answer is read up to LIST_MAX bytes (the list) or
+SMART_MAX bytes (one disk) and is none past that; a number is looked at up to TEXT_MAX
+characters; the name of a disk is at most KEY_MAX characters and a device path PATH_MAX; a
+node read ends after LIST_WAIT + NODE_BUDGET + REQUEST_MAX seconds, however slowly the
+answer comes, where the loop runs on gevent's hub.
+
+One request gives one sample (parse_smart): the health text, the percent of life left, the
+reallocated and the pending sectors, the media errors, the temperature and the hours run.
+What a disk does not say stays NULL, never 0; an answer that says nothing is no sample. A
+disk whose answer is empty or failed gets no sample in that pass. A disk goes by a name
+that survives a restart (disk_key): its by-id link, else its serial, else its device path;
+two disks of a node that would go by one name get no sample, the history would hold two.
+
+The samples go into smart_history, a table of this host (core/ha.py LOCAL_TABLES) like the
+metrics history: too many rows to hand to a standby, and only the active reads. Before a
+pass stores its rows it prunes the table (core/db.py prune_smart_history): a sample older
+than RETENTION_DAYS goes, one older than RAW_HOURS stays only as the first of its disk in
+its hour. At 200 nodes with 8 disks each that is about 150,000 rows for the last day and
+38,000 for each one before, 1.3 million rows for the 30 days.
+
+The loop wakes every TICK seconds and passes when the switch is on and the interval is
+over, counted on the monotonic clock. It reads the settings on every look, so a change
+applies without a restart. Nothing here writes to a cluster: both requests are GETs, which
+the transport guard and the federation's fence let through unasked (core/ha_transport.py).
+The node list a pass starts from is the manager's (its nodes property), which asks the
+cluster for it when its copy is older than 30 seconds, as for any other view; the two reads
+of the collector go out without the manager's bookkeeping. Before each disk the pass looks
+that it may read on: the instance active, the switch still on, the cluster the same. The
+reads of the nodes run side by side under _fan_out, which waits for every wave of them.
+"""
+
+import logging
+import re
+import threading
+import time
+
+from pegaprox.globals import cluster_managers
+from pegaprox.core import ha
+from pegaprox.core.db import get_db
+
+INTERVAL_DEFAULT = 15   # minutes between two passes (smart_history_interval)
+INTERVAL_MIN = 5
+INTERVAL_MAX = 120
+RETENTION_DAYS = 30     # days a sample stays
+RAW_HOURS = 24          # hours a disk keeps every sample; after them one an hour
+THIN_SLICE = 900        # seconds of samples one thinning statement looks at (one pass at the default)
+RETENTION_SLICE = 3600  # seconds of samples one statement of the retention deletes
+NODE_BUDGET = 45        # seconds of SMART reads per node and pass
+DISK_MAX = 48           # disks read per node and pass
+CLUSTER_DISKS_MAX = 512 # disks a cluster lends a pass over all its nodes: a node of a
+                        # cluster of many nodes reads its share, the rest next pass
+FANOUT = 8              # nodes read at once
+TICK = 30               # seconds between two looks of the loop
+HEALTH_MAX = 40
+TEXT_MAX = 40           # characters of a number that is looked at
+KEY_MAX = 255           # characters of the name a disk goes by
+PATH_MAX = 255          # characters of a device path
+NODE_MAX = 63           # characters of a node name, a host name
+NODES_MAX = 64          # online nodes a cluster lends a pass
+LIST_MAX = 1 << 20      # bytes of one answer of /disks/list
+SMART_MAX = 1 << 18     # bytes of one answer of /disks/smart
+REQUEST_MAX = 15        # seconds one request may take: the timeout of the manager, 10, and a margin
+LIST_WAIT = REQUEST_MAX # seconds the list of a node may take before the budget starts
+
+log = logging.getLogger(__name__)
+
+# the clocks; the tests set them
+_now = time.time
+_mono = time.monotonic
+
+_stop = threading.Event()
+_thread = None
+_last_pass = None      # when the loop last passed, on the monotonic clock
+_cursor = {}           # (cluster id, node) -> where the next pass of the node goes on
+try:
+    from gevent.timeout import Timeout as _Timeout
+except ImportError:    # without gevent there is no deadline but the socket timeouts
+    _Timeout = None
+
+
+# ---------------------------------------------------------------------------
+# what one SMART request says
+# ---------------------------------------------------------------------------
+
+_INT64 = 2 ** 63
+_FIRST_NUMBER = re.compile(r'\d+')
+# 1234 printed as 1,234
+_THOUSANDS = re.compile(r'(?<=\d),(?=\d)')
+_NUMBER = re.compile(r'[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$')
+# the labels of smartctl's text for an NVMe disk; the first is the line Proxmox VE reads
+# the wear of an SSD from (PVE::Diskmanage::get_smart_data)
+_USED = re.compile(r'^[ \t]*Percentage Used(?: [Ee]ndurance [Ii]ndicator)?:[ \t]*(\d+(?:\.\d+)?)'
+                   r'[ \t]*%', re.M)
+_TEXT_VALUES = (
+    ('media_errors', re.compile(r'^[ \t]*Media and Data Integrity Errors:[ \t]*([+-]?[\d,]+)', re.M)),
+    # the line of an NVMe disk, and the one of a SAS disk
+    ('temperature', re.compile(r'^[ \t]*(?:Temperature|Current Drive Temperature):[ \t]*([+-]?[\d,]+)', re.M)),
+    ('hours', re.compile(r'^[ \t]*Power On Hours:[ \t]*([+-]?[\d,]+)', re.M)),
+)
+
+
+def _text(value):
+    """value stripped when it is text of at most TEXT_MAX characters, else None. Longer text
+    is no number: Proxmox VE sends none that long, and a long run of digits costs a regular
+    expression the square of its length, on the one thread everything runs on."""
+    value = value.strip()
+    return value if len(value) <= TEXT_MAX else None
+
+
+_LONE_SURROGATE = re.compile('[\ud800-\udfff]')
+
+
+def _wash(value):
+    """The text with U+FFFD for a lone surrogate: JSON may carry one ('\\ud800'), and
+    SQLite refuses the row it is in, which would cost the whole batch of a node."""
+    try:
+        return _LONE_SURROGATE.sub('\ufffd', value)
+    except Exception:
+        return ''
+
+
+def _whole(value):
+    """value as an int that SQLite keeps (64 bits), else None: a number, or text holding
+    one; a float is cut at the point. A bool is no number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if -_INT64 <= value < _INT64 else None
+    if isinstance(value, float):
+        if value != value or value in (float('inf'), float('-inf')):
+            return None
+        return _whole(int(value))
+    if isinstance(value, str):
+        value = _text(value)
+        if value is None:
+            return None
+        text = _THOUSANDS.sub('', value)
+        if not _NUMBER.fullmatch(text):
+            return None
+        try:
+            return _whole(int(float(text)))
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def _first(value):
+    """An attribute's raw value as its first integer: '12', ' 12' and '12h' are 12."""
+    if isinstance(value, str):
+        value = _text(value)
+        if value is None:
+            return None
+        found = _FIRST_NUMBER.search(_THOUSANDS.sub('', value))
+        if found is None:
+            return None
+        try:
+            return _whole(int(found.group()))
+        except ValueError:
+            return None
+    return _whole(value)
+
+
+def _raw_by_id(attributes):
+    """{id: (name, raw value)} of the attributes of an ATA answer, the first line of an id."""
+    found = {}
+    if isinstance(attributes, (list, tuple)):
+        for attribute in attributes:
+            if not isinstance(attribute, dict):
+                continue
+            ident = _first(attribute.get('id'))
+            if ident is not None and ident not in found:
+                found[ident] = (attribute.get('name'), attribute.get('raw'))
+    return found.get
+
+
+def _attr(entry, name=None):
+    """The raw value of an attribute as its first integer; with `name` only when the disk
+    calls the attribute that. Attribute 9 counts hours, minutes or seconds by what the
+    disk calls it, and 194 may be a tenfold: under another name the value is none of ours."""
+    if entry is None:
+        return None
+    called, raw = entry
+    return _first(raw) if name is None or called == name else None
+
+
+def _life_left(value):
+    """The percent of life left for a percent used, from 0 to 100 and cut at the point (97
+    for 2.5 used); None for what is no finite number."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        if isinstance(value, str):
+            value = _text(value)
+            if value is None:
+                return None
+            value = _THOUSANDS.sub('', value)
+        left = 100 - float(value)
+    except (ValueError, OverflowError):
+        return None
+    if left != left or left in (float('inf'), float('-inf')):
+        return None
+    if left <= 0:
+        return 0
+    left = _whole(left)
+    return None if left is None else min(100, left)
+
+
+def parse_smart(answer, wearout_listed=None):
+    """{'health', 'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'}
+    of what GET /nodes/<n>/disks/smart answered: every number an int or None, health a str of
+    at most HEALTH_MAX characters or None. Never raises.
+
+    health is the text Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled).
+    wearout_listed is the wearout of /disks/list for the disk, the percent of life LEFT from
+    0 to 100, else None. An
+    ATA answer (type 'ata') gives the raw values of the attributes 5 (reallocated sectors)
+    and 197 (pending sectors), and of 9 (hours) and 194 (temperature) where the disk calls
+    them Power_On_Hours and Temperature_Celsius: under another name the raw value counts
+    something else and stays None. What Proxmox VE sends for an NVMe or a SAS disk is type
+    'text' with the lines of smartctl (PVE::Diskmanage::get_smart_data); those are read for
+    the wear, the media errors, the hours and the temperature, from the line Temperature: of
+    an NVMe disk or Current Drive Temperature: of a SAS one. An answer of type 'nvme' with
+    JSON fields is read the same way, a shape Proxmox VE does not send today. Anything
+    else, or anything missing, is None."""
+    out = {'health': None, 'wearout': None, 'reallocated': None, 'pending': None,
+           'media_errors': None, 'temperature': None, 'hours': None}
+    try:
+        if not isinstance(answer, dict):
+            return out
+        health = answer.get('health')
+        if isinstance(health, str) and health.strip():
+            out['health'] = _wash(health.strip())[:HEALTH_MAX]
+        # MK Dec 2026 (#1132) - the percent of life left is 0 to 100 or none: the list says it
+        # as it wants, and a number beside that is no percent
+        listed = _whole(wearout_listed)
+        if listed is not None and not 0 <= listed <= 100:
+            listed = None
+        kind = answer.get('type')
+        if kind == 'ata':
+            raw = _raw_by_id(answer.get('attributes'))
+            out['wearout'] = listed
+            out['reallocated'] = _attr(raw(5))
+            out['pending'] = _attr(raw(197))
+            out['hours'] = _attr(raw(9), 'Power_On_Hours')
+            out['temperature'] = _whole(answer.get('temperature'))
+            if out['temperature'] is None:
+                out['temperature'] = _attr(raw(194), 'Temperature_Celsius')
+        elif kind == 'nvme':
+            left = _life_left(answer.get('percentage_used'))
+            out['wearout'] = listed if left is None else left
+            out['media_errors'] = _whole(answer.get('media_errors'))
+            out['temperature'] = _whole(answer.get('temperature'))
+            out['hours'] = _whole(answer.get('power_on_hours'))
+        elif kind == 'text':
+            text = answer.get('text')
+            if isinstance(text, str):
+                found = _USED.search(text)
+                left = _life_left(found.group(1)) if found else None
+                out['wearout'] = listed if listed is not None else left
+                for name, pattern in _TEXT_VALUES:
+                    found = pattern.search(text)
+                    if found:
+                        out[name] = _whole(found.group(1))
+    except Exception as e:
+        log.debug(f"[smart-history] an answer Proxmox VE gave was not read: {e}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the name of a disk
+# ---------------------------------------------------------------------------
+
+def disk_key(entry):
+    """The name a disk goes by in the history, the same after a restart: its by-id link
+    when /disks/list gives one, else 'serial:' and its serial in lower case, else its
+    device path. 'unknown' is the serial Proxmox VE writes for a disk without one; several
+    disks of a node carry it, so it is none. '' for what is no disk, also for a name longer
+    than KEY_MAX characters or a path longer than PATH_MAX: no disk of Proxmox VE has one."""
+    if not isinstance(entry, dict):
+        return ''
+    by_id = entry.get('by_id_link')
+    if isinstance(by_id, str):
+        by_id = _wash(by_id.strip())
+        if by_id:
+            return by_id if len(by_id) <= KEY_MAX else ''
+    serial = entry.get('serial')
+    if isinstance(serial, str):
+        serial = _wash(serial.strip().lower())
+        if serial and serial != 'unknown':
+            return 'serial:' + serial if len(serial) + 7 <= KEY_MAX else ''
+    devpath = entry.get('devpath')
+    if isinstance(devpath, str) and devpath.startswith('/dev/') and len(devpath) <= PATH_MAX:
+        return _wash(devpath)
+    return ''
+
+
+# ---------------------------------------------------------------------------
+# the switch and the interval
+# ---------------------------------------------------------------------------
+
+_ON = ('true', 'on', '1', 'yes')
+
+
+def _on(value):
+    """Whether a stored switch means on: a true, a 1, or the word a form leaves."""
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _ON
+    return isinstance(value, (int, float)) and value == 1
+
+
+def clamp_interval(value, default=INTERVAL_DEFAULT):
+    """value as whole minutes from INTERVAL_MIN to INTERVAL_MAX: below is INTERVAL_MIN, above
+    INTERVAL_MAX, and what is no number is `default`. Never raises."""
+    minutes = _whole(value)
+    return default if minutes is None else max(INTERVAL_MIN, min(INTERVAL_MAX, minutes))
+
+
+def _settings():
+    """The stored server settings; {} when they cannot be read, which is off."""
+    try:
+        from pegaprox.api.helpers import load_server_settings
+        return load_server_settings() or {}
+    except Exception as e:
+        log.debug(f"[smart-history] the server settings were not read: {e}")
+        return {}
+
+
+def switch(settings=None):
+    """(on, minutes) of the given or the stored server settings, the minutes clamped."""
+    if settings is None:
+        settings = _settings()
+    if not isinstance(settings, dict):
+        settings = {}
+    return _on(settings.get('smart_history_enabled')), clamp_interval(settings.get('smart_history_interval'))
+
+
+# ---------------------------------------------------------------------------
+# one pass
+# ---------------------------------------------------------------------------
+
+_OPTICAL = re.compile(r'(sr|scd|cdrom)\d*$')
+
+
+def _whole_disk(entry):
+    """The device path of a whole disk with bytes to read, else None: not a partition, not
+    an optical drive, not of size 0, not a path longer than PATH_MAX."""
+    devpath = entry.get('devpath')
+    if not isinstance(devpath, str) or not devpath.startswith('/dev/') or len(devpath) > PATH_MAX:
+        return None
+    # Proxmox VE writes 'part' for a partition; the parent says it too
+    if entry.get('parent') or entry.get('type') in ('part', 'partition', 'cdrom'):
+        return None
+    if _OPTICAL.search(devpath.rsplit('/', 1)[-1]):
+        return None
+    size = _whole(entry.get('size'))
+    return _wash(devpath) if size is not None and size > 0 else None
+
+
+def _hub():
+    """The hub of this thread, made where none exists yet: in it the deadline of a node
+    read runs. None where gevent is not there to have one."""
+    try:
+        from gevent import get_hub, getcurrent
+        hub = get_hub()
+    except Exception:
+        return None
+    return hub if hub is not None and getcurrent() is not hub else None
+
+
+def _deadline(seconds):
+    """A gevent Timeout of `seconds`, to start() before a read and close() after it: it
+    raises after that time however slowly an answer comes in, for the socket timeout of a
+    request bounds a silence only. None without a hub: there the socket timeouts hold
+    alone."""
+    return _Timeout(seconds) if _Timeout is not None and _hub() is not None else None
+
+
+# gevent's Timeout is no Exception, so it passes every 'except Exception' of a request
+_CUT = (_Timeout,) if _Timeout else ()
+
+
+def _says_something(sample):
+    """Whether an answer holds more than its shape: a disk that says nothing is no sample."""
+    return bool(sample['health']) or any(sample[k] is not None for k in (
+        'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'))
+
+
+def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
+    """{'reads', 'rows', 'next', 'cut', 'twin', 'list'} of one node: the SMART reads made,
+    what they gave, where the next pass of the node goes on when disks are left for it
+    (cut), how many disks go by one name (twin), and whether the list was read (list).
+
+    The disks are taken from the list at `cursor`, round to the first again: a node with
+    more disks than one pass reads gets each of them in turn. At most `limit` (DISK_MAX)
+    reads within NODE_BUDGET seconds after the list, and none after `going` says stop. A disk that
+    answers nothing gives no row, nor one whose answer says nothing, nor one of two disks
+    that would go by one name. Never raises."""
+    out = {'reads': 0, 'rows': [], 'next': cursor, 'cut': False, 'twin': 0, 'list': False}
+    # MK Dec 2026 (#1132) - the whole node read ends after its time, also while an answer
+    # still comes in byte by byte
+    timer = _deadline(LIST_WAIT + NODE_BUDGET + REQUEST_MAX)
+    try:
+        if timer is not None:
+            timer.start()
+        if not getattr(mgr, 'is_connected', False):
+            return out
+        listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True)
+        out['list'] = isinstance(listed, (list, tuple))
+        disks, names = [], {}
+        for entry in listed if out['list'] else ():
+            if not isinstance(entry, dict):
+                continue
+            devpath = _whole_disk(entry)
+            key = disk_key(entry) if devpath else ''
+            if key:
+                disks.append((devpath, key, entry))
+                names[key] = names.get(key, 0) + 1
+        began, seen = _mono(), 0
+        if disks:
+            start = cursor % len(disks)
+            for devpath, key, entry in disks[start:] + disks[:start]:
+                # MK Dec 2026 (#1132) - looked at before every disk: a long list must not turn
+                # into an hour of SMART requests on one node
+                if out['reads'] >= limit or _mono() - began >= NODE_BUDGET or (going and not going()):
+                    out['cut'] = True
+                    break
+                # the cluster lost its session: the read would log in again, which is
+                # not this loop's to start
+                if not getattr(mgr, 'is_connected', False):
+                    out['cut'] = True
+                    break
+                seen += 1
+                if names[key] > 1:
+                    out['twin'] += 1
+                    out['next'] = (start + seen) % len(disks)
+                    continue
+                answer = mgr.get_node_disk_smart(node, devpath, max_bytes=SMART_MAX, quiet=True)
+                out['reads'] += 1
+                # MK Dec 2026 (#1132) - moved on only for a disk that was read to the end: one
+                # whose answer was still coming in when the time ran out is the first of the
+                # next pass
+                out['next'] = (start + seen) % len(disks)
+                if not isinstance(answer, dict) or not answer:
+                    continue
+                sample = parse_smart(answer, entry.get('wearout'))
+                if _says_something(sample):
+                    out['rows'].append((key, devpath, at, sample['health'] or '', sample['wearout'],
+                                        sample['reallocated'], sample['pending'], sample['media_errors'],
+                                        sample['temperature'], sample['hours']))
+    except _CUT:
+        # the answer took too long: what was read is kept, the rest is for the next pass
+        out['cut'] = True
+    except Exception as e:
+        log.debug(f"[smart-history] the disks of {node!r} were not read: {e}")
+    finally:
+        if timer is not None:
+            timer.close()
+    return out
+
+
+def _targets():
+    """([(cluster id, node), manager], nodes_cut) of the nodes a pass reads: the online
+    nodes of the connected Proxmox VE clusters that are not paused, in the order of their
+    names and at most NODES_MAX of a cluster; nodes_cut counts the ones beyond."""
+    targets, cut = [], 0
+    for cluster_id, mgr in list(cluster_managers.items()):
+        # MK Dec 2026 (#1132) - an ESXi host or an XCP-ng pool has no /disks/list, a cluster
+        # nobody can reach or one in maintenance is asked for nothing
+        if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+            continue
+        if not getattr(mgr, 'is_connected', False):
+            continue
+        if getattr(getattr(mgr, 'config', None), 'paused', False) is True:
+            continue
+        try:
+            nodes = mgr.nodes or {}
+            online = sorted(node for node, info in nodes.items()
+                            if isinstance(node, str) and 0 < len(node) <= NODE_MAX
+                            and isinstance(info, dict) and info.get('status') == 'online')
+        except Exception as e:
+            log.debug(f"[smart-history] the nodes of {cluster_id} were not read: {e}")
+            continue
+        # MK Dec 2026 (#1132) - a cluster says what it wants: no pass sends a thousand
+        # requests because a list of nodes was long
+        cut += max(len(online) - NODES_MAX, 0)
+        targets.extend(((cluster_id, node), mgr) for node in online[:NODES_MAX])
+    return targets, cut
+
+
+def _pass_deadline(nodes):
+    """Seconds the fan-out over `nodes` may take: every node gets its list, its budget and
+    one read, in its round of FANOUT nodes, and one request more: a read that ends at the
+    deadline itself is still taken."""
+    return -(-nodes // FANOUT) * (LIST_WAIT + NODE_BUDGET + REQUEST_MAX) + REQUEST_MAX
+
+
+def _fan_out(calls, deadline):
+    """({key: what its read gave}, how many reads were given up) of the node reads of a pass:
+    every callable starts at once and FANOUT of them read at a time, each called with its
+    key and a callable that says whether the pass still waits for it; the pass waits until
+    all of them ended or `deadline` seconds passed. A read still under way then is given
+    up: it counts for nothing and reads no disk more. The wait is an event that the reads
+    set when the last of them ended, not joinall with a timeout, which came back before
+    its time when waves of reads ended in one instant. Without gevent the reads run one
+    after the other. Never raises."""
+    if not calls:
+        return {}, 0
+    try:
+        from gevent import spawn
+        from gevent.event import Event
+        from gevent.lock import Semaphore
+    except Exception:
+        return {key: fn(key, lambda: True) for key, fn in calls.items()}, 0
+    end, results, left = _mono() + deadline, {}, [len(calls)]
+    done, gate, on = Event(), Semaphore(FANOUT), [True]
+
+    def slot(key, fn):
+        with gate:
+            return fn(key, lambda: on[0]) if on[0] else None
+
+    def ended(greenlet):
+        left[0] -= 1
+        if left[0] <= 0:
+            done.set()
+    jobs = {key: spawn(slot, key, fn) for key, fn in calls.items()}
+    for greenlet in jobs.values():
+        greenlet.rawlink(ended)
+    while left[0] > 0 and _mono() < end:
+        done.wait(timeout=max(end - _mono(), 0))
+    on[0] = False
+    for key, greenlet in jobs.items():
+        if greenlet.dead:
+            try:
+                if greenlet.successful():
+                    results[key] = greenlet.value
+            except Exception:
+                pass
+    return results, max(left[0], 0)
+
+
+def collect_pass(now=None, settings=None):
+    """One pass over every disk. {'clusters', 'nodes', 'disks', 'rows', 'seconds', 'skipped',
+    'nodes_cut', 'no_list', 'cut', 'silent', 'twins', 'given_up'}: the clusters and the nodes
+    asked, the SMART reads made, the samples stored, how long it took, and why nothing was
+    read ('disabled', 'standby'), else None; then the nodes a cluster had beyond NODES_MAX,
+    the nodes whose list was not read, the nodes with disks left for the next pass, the
+    reads that gave no sample, the disks left out because two go by one name, and the nodes
+    whose read was still under way when the pass ran out of time.
+
+    Reads the settings itself when none are handed over. Prunes the table first, then reads
+    FANOUT nodes at a time within one deadline (_fan_out), and stores what they gave once
+    every node answered and the instance is still the active one. Before every disk the pass
+    looks whether it still may read: the instance active, the switch still on (it exists
+    because a read can wake a disk), the cluster still the one the pass started with, and
+    the pass still waiting for the node."""
+    began = _mono()
+    summary = {'clusters': 0, 'nodes': 0, 'disks': 0, 'rows': 0, 'seconds': 0.0, 'skipped': None,
+               'nodes_cut': 0, 'no_list': 0, 'cut': 0, 'silent': 0, 'twins': 0, 'given_up': 0}
+    if not switch(settings)[0]:
+        summary['skipped'] = 'disabled'
+        return summary
+    if not ha.is_active():
+        summary['skipped'] = 'standby'
+        return summary
+    at = int(_now() if now is None else now)
+    # MK Dec 2026 (#1132) - before the pass stores anything: the rows to thin are the ones
+    # stored since the pass before, and prune_smart_history takes them from the newest row
+    get_db().prune_smart_history(at)
+    targets, summary['nodes_cut'] = _targets()
+    # how many disks a node may read this pass: a cluster lends CLUSTER_DISKS_MAX over all
+    # its nodes, so one of a cluster of many nodes reads its share and the rest next pass
+    nodes_of = {}
+    for (cluster_id, _node), _mgr in targets:
+        nodes_of[cluster_id] = nodes_of.get(cluster_id, 0) + 1
+    calls, managers = {}, {}
+    for (cluster_id, node), mgr in targets:
+        managers[(cluster_id, node)] = mgr
+        start = _cursor.get((cluster_id, node), 0)
+        limit = max(1, min(DISK_MAX, CLUSTER_DISKS_MAX // nodes_of[cluster_id]))
+        # MK Dec 2026 (#1132) - looked at before every disk: an admin who switches the collector
+        # off must not see reads go on to the end of a pass that may take half an hour, and a
+        # cluster removed on the way is not read on with a ticket that died with it
+        still_on = (lambda: switch(settings)[0] if settings is not None else switch(_settings())[0])
+        going = (lambda c=cluster_id, m=mgr: ha.is_active() and still_on() and cluster_managers.get(c) is m)
+        calls[(cluster_id, node)] = (lambda target, live, _mgr=mgr, _start=start, _limit=limit, _going=going:
+                                    _read_node(_mgr, target[1], at, _start, lambda: live() and _going(), _limit))
+    results, summary['given_up'] = _fan_out(calls, _pass_deadline(len(calls)))
+    db, reads, kept, gone = get_db(), 0, ha.is_active(), 0
+    for (cluster_id, node), got in results.items():
+        if not got:
+            continue
+        reads += got['reads']
+        summary['silent'] += got['reads'] - len(got['rows'])
+        summary['twins'] += got['twin']
+        summary['no_list'] += 0 if got['list'] else 1
+        # MK Dec 2026 (#1132) - removed or added anew on the way: its ticket died with it, so
+        # what it gave is not stored under the id, and the next pass starts at its top
+        if cluster_managers.get(cluster_id) is not managers.get((cluster_id, node)):
+            gone += 1
+            _cursor.pop((cluster_id, node), None)
+            continue
+        if got['cut']:
+            summary['cut'] += 1
+            _cursor[(cluster_id, node)] = got['next']
+        else:
+            _cursor.pop((cluster_id, node), None)
+        if not got['rows'] or not kept:
+            continue
+        try:
+            db.add_smart_samples(cluster_id, node, got['rows'])
+        except Exception as e:
+            log.warning(f"[smart-history] the samples of {cluster_id}/{node!r} were not stored: {e}")
+            continue
+        summary['rows'] += len(got['rows'])
+    # the cursors of nodes that are gone go with them
+    for key in [k for k in _cursor if k not in calls]:
+        del _cursor[key]
+    if reads and not kept:
+        log.warning(f"[smart-history] {reads} disk(s) were read after the instance stood by: not stored")
+    if gone:
+        log.warning(f"[smart-history] the cluster of {gone} node(s) changed on the way: their samples were not stored")
+    summary.update(clusters=len({key[0] for key, _mgr in targets}), nodes=len(targets),
+                   disks=reads, seconds=round(_mono() - began, 2))
+    log.info(f"[smart-history] {summary['clusters']} cluster(s), {summary['nodes']} node(s), "
+             f"{summary['disks']} disk(s) read, {summary['rows']} sample(s) stored, "
+             f"{summary['seconds']} s"
+             + (f", {summary['nodes_cut']} node(s) beyond the limit" if summary['nodes_cut'] else '')
+             + (f", {summary['no_list']} node(s) without a list" if summary['no_list'] else '')
+             + (f", {summary['cut']} node(s) with disks left for the next pass" if summary['cut'] else '')
+             + (f", {summary['twins']} disk(s) left out that go by one name" if summary['twins'] else '')
+             + (f", {summary['given_up']} node(s) given up before their read ended" if summary['given_up'] else ''))
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# the loop
+# ---------------------------------------------------------------------------
+
+def tick(settings=None):
+    """One look of the loop: the summary of a pass, or None when none was due. A pass is
+    due when the switch is on and INTERVAL minutes passed since the last one ended, on the
+    monotonic clock; the interval is read again on every look. A pass that was skipped (a
+    standby) is no pass."""
+    global _last_pass
+    on, minutes = switch(settings)
+    if not on:
+        return None
+    now = _mono()
+    if _last_pass is not None and now - _last_pass < minutes * 60:
+        return None
+    summary = collect_pass(settings=settings)
+    if summary.get('skipped') is None:
+        _last_pass = _mono()
+    return summary
+
+
+def _loop():
+    while not _stop.is_set():
+        try:
+            tick()
+        except Exception as e:
+            log.error(f"[smart-history] the pass failed: {e}")
+        _stop.wait(TICK)
+
+
+def start_smart_history_thread():
+    global _thread
+    if _thread is None or not _thread.is_alive():
+        _stop.clear()
+        _thread = threading.Thread(target=_loop, daemon=True, name='smart-history')
+        _thread.start()
+        logging.info("SMART history thread started")
+
+
+def stop_smart_history_thread():
+    _stop.set()
