@@ -50,12 +50,14 @@
         const CR_OC_FILL = [80, 95];
         // the overcommit warning of a datastore in % of its size (ocfs2_state); empty is none
         const CR_OC_OVERCOMMIT = [100, 1000];
-        // what a new datastore may get for space allocation; metadata only shows where a storage has it
-        const CR_OC_PREALLOC = ['off', 'falloc', 'full'];
+        // what a new datastore may get for space allocation, metadata first: each image has its full
+        // length from the start, which keeps it clear of the kernel issue of growing images. Thin
+        // goes out only with the admin's word (thin_ack)
+        const CR_OC_PREALLOC = ['metadata', 'falloc', 'full', 'off'];
         const CR_OC_PREFS = ['auto', 'prefer', 'exclude'];
         const CR_OC_GUIDE = 'https://github.com/PegaProx/project-pegaprox/blob/main/docs/ocfs2.md';
         // what the defaults of the status stand for when it sends none
-        const CR_OC_DEFAULTS = { snapshot_mode: 'internal', preallocation: 'off', guest_trim: false, space_reclaim: 'daily',
+        const CR_OC_DEFAULTS = { snapshot_mode: 'internal', preallocation: 'metadata', guest_trim: false, space_reclaim: 'daily',
                                  fill_limit: 90, region_target: 4, region_targets: [3, 4, 5], aio_autofix: true, ha_maintenance: true,
                                  dead_time: 'standard' };
         // the allowlists of ocfs2_state; the server checks whatever is sent again
@@ -151,6 +153,12 @@
             guard_changed: 'ocfs2CodeKqGuardChanged',
             did_not_boot: 'ocfs2CodeKqDidNotBoot',
             not_back: 'ocfs2CodeKqNotBack',
+            // disks that grow at their end, which the current kernels can lose writes of
+            preallocation_exposes_writes: 'ocfs2CodePreallocExposes',
+            preallocation_off_needs_ack: 'ocfs2CodeThinNeedsAck',
+            images_growing: 'ocfs2CodeImagesGrowing',
+            kernel_known_issue: 'ocfs2CodeKernelIssue',
+            kq_known_issue: 'ocfs2CodeKernelIssue',
         };
         // why a fast dead time is possible or not, as the status and the plans name it
         const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
@@ -390,7 +398,9 @@
             const out = { wwid: f.wwid, storeid: f.storeid, snapshot_mode: f.snapshot_mode, guest_trim: flag(f.guest_trim),
                           space_reclaim: f.space_reclaim, plan_nodes: f.plan_nodes };
             if (withSlots) out.slots = f.slots;
-            return crOcWith(out, { preallocation: f.preallocation, array: typeof f.array === 'string' ? f.array.trim() : '' });
+            // the word for thin goes along with thin only, so another mode plans the same with or without it
+            return crOcWith(out, { preallocation: f.preallocation, array: typeof f.array === 'string' ? f.array.trim() : '',
+                                   thin_ack: f.preallocation === 'off' && f.thin_ack === true ? flag(true) : '' });
         }
 
         // what a new domain does about its kernels. Both always go along, so a plan and its write
@@ -680,11 +690,11 @@
             return out;
         }
 
-        // one option of a datastore form changed. A volume chain takes no preallocated disk (each
-        // snapshot could reserve the whole size again), so picking it drops falloc and full to thin
+        // one option of a datastore form changed. A volume chain takes no disk that reserves its size
+        // (each snapshot could reserve it again), so picking it drops falloc and full to metadata
         function crOcStoreSet(o, k, v) {
             const out = { ...o, [k]: v };
-            if (k === 'snapshot_mode' && v === 'volume-chain' && (out.preallocation === 'falloc' || out.preallocation === 'full')) out.preallocation = 'off';
+            if (k === 'snapshot_mode' && v === 'volume-chain' && (out.preallocation === 'falloc' || out.preallocation === 'full')) out.preallocation = 'metadata';
             return out;
         }
 
@@ -1572,6 +1582,7 @@
                     <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2Prealloc')} data-cr-oc-field="preallocation">
                         <h4 className="cr-nn-sub">{t('ocfs2Prealloc')}</h4>
                         {(keep ? ['', ...CR_OC_PREALLOC] : CR_OC_PREALLOC).map(alloc)}
+                        {opt.preallocation === 'off' && <CrOcThinAck on={opt.thin_ack === true} onChange={v => set('thin_ack', v)} />}
                     </div>
                     {/* what limits the stall after a node crash, said where the datastore is laid out */}
                     {!keep && (
@@ -1599,14 +1610,27 @@
         const crOcStoreOk = (opt, nodes, withSlots, keep) => {
             const slots = parseInt(opt.slots, 10);
             const pre = opt.preallocation;
-            // falloc and full reserve the whole size, which a volume chain would do again per snapshot
-            const preOk = (keep && pre === '') || (CR_OC_PREALLOC.includes(pre) && !(opt.snapshot_mode === 'volume-chain' && pre !== 'off'));
+            // falloc and full reserve the whole size, which a volume chain would do again per snapshot;
+            // thin goes only with the box ticked that says what it risks
+            const preOk = (keep && pre === '') || (CR_OC_PREALLOC.includes(pre) && !(opt.snapshot_mode === 'volume-chain'
+                && (pre === 'falloc' || pre === 'full')) && (pre !== 'off' || opt.thin_ack === true));
             // fewer slots than the planned nodes need would only be raised by the server again
             const plan = crOcPlanOf(opt.plan_nodes, nodes);
             return CR_OC_STOREID_RE.test(opt.storeid) && (opt.snapshot_mode === 'internal' || opt.snapshot_mode === 'volume-chain')
                 && preOk && typeof opt.guest_trim === 'boolean' && (opt.space_reclaim === 'daily' || opt.space_reclaim === 'off') && plan !== null
                 && (!withSlots || (String(slots) === String(opt.slots).trim() && slots >= crOcSlotsFor(nodes, plan) && slots <= CR_OC_SLOTS_MAX));
         };
+
+        // the admin's word for thin disks: on the current kernels a growing image can lose writes
+        function CrOcThinAck({ on, busy, onChange }) {
+            const { t } = useTranslation();
+            return (
+                <label className="cr-nn-ack cr-oc-ack" data-cr-oc-thin-ack="">
+                    <input type="checkbox" checked={!!on} disabled={busy} onChange={e => onChange(e.target.checked)} />
+                    <span>{t('ocfs2ThinAck')}</span>
+                </label>
+            );
+        }
 
         // said before the first datastore exists, and wherever a disk still runs io_uring
         function CrOcIoUring() {
@@ -1705,7 +1729,7 @@
             const [lunArray, setLunArray] = useState('');
             const [opt, setOpt] = useState({ storeid: '', slots: '', plan_nodes: '', snapshot_mode: dflt.snapshot_mode,
                                              preallocation: dflt.preallocation, guest_trim: dflt.guest_trim, space_reclaim: dflt.space_reclaim,
-                                             aio_autofix: dflt.aio_autofix, ha_maintenance: dflt.ha_maintenance });
+                                             aio_autofix: dflt.aio_autofix, ha_maintenance: dflt.ha_maintenance, thin_ack: false });
             const [name, setName] = useState('');
             const [hb, setHb] = useState([]);
             // the heartbeat LUNs the wizard ticked by itself, until the admin changes them
@@ -1763,7 +1787,7 @@
 
             const domainForm = { nodes, name, packages: needPackages && packages, aio_autofix: opt.aio_autofix, ha_maintenance: opt.ha_maintenance,
                                  wwid: lun, array: lunArray, storeid: opt.storeid, slots: parseInt(opt.slots, 10), snapshot_mode: opt.snapshot_mode,
-                                 preallocation: opt.preallocation, guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim,
+                                 preallocation: opt.preallocation, thin_ack: opt.thin_ack, guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim,
                                  plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), dead_time: dead, kernel_check: kcheck, kernel_pin_guard: guard,
                                  hb, region_target: target, primary_array: primary, placement_ack: ack, single_region_ack: few && single };
             // a check counts for exactly the params it was asked with
@@ -2108,7 +2132,7 @@
                 const plan = crOcPlanStored(d, nodes.length);
                 return { storeid: '', plan_nodes: String(plan), slots: String(crOcSlotsFor(nodes.length, plan)), snapshot_mode: dflt.snapshot_mode,
                          preallocation: keep ? '' : dflt.preallocation, guest_trim: dflt.guest_trim,
-                         space_reclaim: dflt.space_reclaim, array: '', region_pref: 'auto', placement_ack: false };
+                         space_reclaim: dflt.space_reclaim, array: '', region_pref: 'auto', placement_ack: false, thin_ack: false };
             });
             const [busy, setBusy] = useState(false);
             const { luns, read } = useCrOcLuns(clusterId, nodes);
@@ -2122,7 +2146,7 @@
             const pickLun = (l) => { setLun(l.wwid); set('array', crOcArrayOf(l).label); };
             const form = { wwid: lun, storeid: opt.storeid, snapshot_mode: opt.snapshot_mode, preallocation: opt.preallocation,
                            guest_trim: opt.guest_trim, space_reclaim: opt.space_reclaim, array: opt.array, region_pref: opt.region_pref,
-                           plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), placement_ack: opt.placement_ack,
+                           plan_nodes: crOcPlanOf(opt.plan_nodes, nodes.length), placement_ack: opt.placement_ack, thin_ack: opt.thin_ack,
                            ...(withSlots ? { slots: parseInt(opt.slots, 10) } : {}) };
             // a pick counts while the last read offers it: a read again can take it away
             const lunOk = !!lun && luns.state === 'ok' && shown.some(l => l.wwid === lun && pickable(l));
@@ -2407,6 +2431,7 @@
             const [fill, setFill] = useState(stored.fill_limit == null ? '' : String(stored.fill_limit));
             const [over, setOver] = useState(stored.overcommit_warn == null ? '' : String(stored.overcommit_warn));
             const [pref, setPref] = useState(storedPref);
+            const [thinAck, setThinAck] = useState(false);
             const [busy, setBusy] = useState(false);
             const [why, setWhy] = useState('');
             const [jobId, setJobId] = useState('');
@@ -2420,15 +2445,19 @@
             const draft = { ...stored, ...edits };
             const body = crOcStoreOptionsBody({ ...(gate.config ? edits : {}), ...(gate.fill && fill.trim() !== '' && fillValid ? { fill_limit: fillNum } : {}),
                                                 ...(gate.fill && overValid ? { overcommit_warn: over.trim() === '' ? null : overNum } : {}) }, stored);
+            // a change to thin goes out with the admin's word for it, or not at all
+            const thin = body.preallocation === 'off';
+            if (thin && thinAck) body.thin_ack = true;
             const prefChanged = gate.config && wwid !== '' && pref !== storedPref;
             const changed = Object.keys(body).length > 0 || prefChanged;
+            const ackOk = !thin || thinAck;
             const chain = s.snapshot_mode === 'volume-chain';
             const modes = CR_OC_PREALLOC.concat(stored.preallocation && !CR_OC_PREALLOC.includes(stored.preallocation) && CR_OC_PREALLOC_WORD[stored.preallocation]
                 ? [stored.preallocation] : []);
             const edit = (k, v) => setEdits(x => ({ ...x, [k]: v }));
 
             const save = async () => {
-                if (!changed || busy || !fillValid || !overValid) return;
+                if (!changed || busy || !fillValid || !overValid || !ackOk) return;
                 setBusy(true);
                 setWhy('');
                 let id = '';
@@ -2480,7 +2509,8 @@
                         <>
                             <CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close="ds-options">{t('close')}</CrButton>
                             {!jobId && (
-                                <CrButton variant="primary" onClick={save} disabled={busy || !changed || !fillValid || !overValid} data-cr-oc-ds-options-save="">{t('save')}</CrButton>
+                                <CrButton variant="primary" onClick={save} disabled={busy || !changed || !fillValid || !overValid || !ackOk}
+                                    data-cr-oc-ds-options-save="">{t('save')}</CrButton>
                             )}
                         </>
                     )}>
@@ -2508,6 +2538,7 @@
                             <div className="cr-oc-stack" role="radiogroup" aria-label={t('ocfs2Prealloc')} data-cr-oc-field="preallocation">
                                 <h4 className="cr-nn-sub">{t('ocfs2Prealloc')}</h4>
                                 {modes.map(alloc)}
+                                {thin && <CrOcThinAck on={thinAck} busy={busy} onChange={setThinAck} />}
                                 <p className="cr-muted">{t('ocfs2PreallocNewOnly')}</p>
                             </div>
                             <div className="cr-oc-stack">
@@ -2771,6 +2802,7 @@
                             </span>
                             {disks && <CrButton className="cr-btn-xs" icon={<Icons.List />} onClick={disks} data-cr-oc-disks={sid}>{t('ocfs2Disks')}</CrButton>}
                         </div>
+                        <CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />
                         {off && off.running && off.node && (
                             <p className="cr-muted" data-cr-oc-fsck-runs="">{crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}</p>
                         )}
@@ -2830,6 +2862,64 @@
                         </td>
                     )}
                 </tr>
+            );
+        }
+
+        // a datastore whose storage makes thin disks, and the images on it that still grow at their
+        // end, as the look names them. The fix sets the storage to metadata through the options
+        // route in one click; images made before stay as they are, the guide says how to change them
+        function CrOcGrowing({ clusterId, d, sid, may, onChanged }) {
+            const { t } = useTranslation();
+            const { getAuthHeaders } = useAuth();
+            const [busy, setBusy] = useState(false);
+            const [why, setWhy] = useState('');
+            const alive = useRef(true);
+            useEffect(() => () => { alive.current = false; }, []);
+            const mine = crOcList(d.items).filter(i => i && i.storage === sid);
+            const thin = mine.find(i => i.code === 'preallocation_exposes_writes');
+            const grow = mine.find(i => i.code === 'images_growing');
+            if (!thin && !grow) return null;
+            const fix = async () => {
+                if (busy) return;
+                setBusy(true);
+                setWhy('');
+                const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/datastores/${encodeURIComponent(sid)}/options`,
+                                         { preallocation: 'metadata' });
+                if (!alive.current) return;
+                setBusy(false);
+                if (!r.ok) {
+                    setWhy(crOcWhy(t, r));
+                    return;
+                }
+                if (onChanged) onChanged();
+            };
+            // guests and volumes come with the item for cluster.admin only; the others see the count
+            const guests = grow ? crOcList(grow.guests).filter(g => g && Number.isInteger(Number(g.vmid))) : [];
+            const vols = grow && Array.isArray(grow.volumes) ? grow.volumes.filter(v => typeof v === 'string') : [];
+            const list = guests.length ? guests.map(g => (typeof g.name === 'string' && g.name ? `${g.vmid} ${g.name}` : String(g.vmid)))
+                : vols.map(v => v.split('/').pop());
+            const shown = list.slice(0, 8).concat(list.length > 8 ? ['...'] : []);
+            return (
+                <div className="cr-oc-stack" data-cr-oc-growing={sid}>
+                    {thin && (
+                        <div className="cr-oc-row" data-cr-oc-thin={sid}>
+                            <span className="cr-nc-hint cr-nc-hint-error">{crFill(t('ocfs2PreallocFixNote'), { storeid: sid })}</span>
+                            {may && (
+                                <CrButton className="cr-btn-xs" icon={<Icons.Wrench />} onClick={fix} disabled={busy} data-cr-oc-thin-fix={sid}>
+                                    {t('ocfs2PreallocFix')}
+                                </CrButton>
+                            )}
+                        </div>
+                    )}
+                    {grow && (
+                        <p className={grow.severity === 'critical' ? 'cr-nc-hint cr-nc-hint-error' : 'cr-nc-hint cr-nc-hint-warning'}
+                            data-cr-oc-images-growing={sid} data-cr-oc-sev={grow.severity || ''}>
+                            {crFill(t('ocfs2ImagesGrowingNote'), { n: Number.isInteger(grow.count) ? grow.count : '?',
+                                                                    list: shown.join(', ') || '?' })}
+                        </p>
+                    )}
+                    {why && <CrNcState id={`oc-thin-${sid}`} kind="error">{why}</CrNcState>}
+                </div>
             );
         }
 
