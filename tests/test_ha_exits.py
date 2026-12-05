@@ -826,6 +826,11 @@ AUTOMATIONS = {
     ('pegaprox/background/cross_cluster_replication.py', '_xcrepl_loop'): (1, 'job'),
     ('pegaprox/background/cross_cluster_replication.py', 'start_cross_cluster_replication_thread'): (1, 'confirm'),
     ('pegaprox/background/guest_index.py', 'start_guest_index_thread'): (1, 'read'),
+    # the values of this host and of this process, once a minute in every role: /proc and
+    # the sizes of this machine's file systems, nothing else is asked
+    ('pegaprox/background/host_status.py', 'start_host_status_thread'): (1, 'local'),
+    # and its helper of one sample, for the sizes of the file systems: it only stats them
+    ('pegaprox/background/host_status.py', '_sizes'): (1, 'local'),
     ('pegaprox/background/metrics.py', 'start_metrics_collector'): (1, 'read'),
     # the RRD of a cluster that is back in a snapshot: GETs of the PVE API, written into
     # this process's own history only
