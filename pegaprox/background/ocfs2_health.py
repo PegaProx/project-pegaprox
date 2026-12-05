@@ -301,10 +301,11 @@ class _Seen:
         return None if listed is None else online_nodes(listed)
 
     def jobs(self):
-        """The ids of the jobs running on the cluster, None when the database did not say."""
+        """{id: the end of its lease} of the jobs running on the cluster, None when the
+        database did not say."""
         if 'jobs' not in self._once:
             try:
-                self._once['jobs'] = frozenset(r['id'] for r in ocfs2_state.running_jobs(self.cid))
+                self._once['jobs'] = {r['id']: r.get('lease_until') for r in ocfs2_state.running_jobs(self.cid)}
             except Exception as e:
                 log.debug(f"[OCFS2] running jobs of {self.cid} unreadable: {e}")
                 self._once['jobs'] = None
@@ -921,8 +922,10 @@ def _look(t, seen):
     domain = t['domain']
     if domain.get('pending'):
         running = seen.jobs()
-        domain = dict(domain, pending=dict(domain['pending'], job_running=None if running is None
-                                           else domain['pending'].get('job_id') in running))
+        job = domain['pending'].get('job_id')
+        # until when its claim runs: the item says it, as the plan of a node change does
+        domain = dict(domain, pending=dict(domain['pending'], job_running=None if running is None else job in running,
+                                           lease_until=(running or {}).get(job)))
     in_maint = getattr(mgr, 'nodes_in_maintenance', None)
     res = ocfs2_eval.health(domain, probes, storages=storages, guests=guests, previous=before.get('lawinmoves'),
                             cluster_nodes=cluster_nodes, carry=before.get('carry'), since=before.get('checked_at'),

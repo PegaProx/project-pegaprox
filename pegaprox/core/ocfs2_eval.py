@@ -2340,7 +2340,16 @@ def pending_items(look):
     what = PENDING_WHAT.get(kind, 'A change of the domain').format(node=pend.get('node') or '?')
     running = pend.get('job_running')
     if running:
-        return [item('domain_change_pending', 'info', f'{what} is under way (job {job}).', kind=kind, job_id=job)]
+        until = pend.get('lease_until')
+        if type(until) is not int or until <= 0:
+            return [item('domain_change_pending', 'info', f'{what} is under way (job {job}).', kind=kind, job_id=job)]
+        # the same end the plan of a node change names (ocfs2_members._claimed)
+        at = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(until))
+        return [item('domain_change_pending', 'info',
+                     f'{what} is under way (job {job}). Its claim runs to {at} for now: a job that runs renews it, '
+                     f'one that a restart or a failover of PegaProx cut off keeps it until then, when what it sent to '
+                     f'the nodes is over, and the change can be finished after that.', kind=kind, job_id=job,
+                     claim_until=until)]
     again = ' Run the same change again to finish it' + (', or remove the node to take the add back.'
                                                           if kind == 'add' else '.')
     if running is None:
@@ -2511,21 +2520,26 @@ def _fill_items(look, ds, df, claimed):
     sid = ds.get('storeid')
     limit = ds.get('fill_limit_pct') or (FILL_LIMIT_DEFAULT if look.managed else FILL_HARD_PCT)
     la = ds.get('localalloc_mb') or (df.get('options') or {}).get('localalloc_mb') or LA_KERNEL_DEFAULT_MB
+    # a managed datastore is held the same way here and by the lock, whichever read it first
+    cid = look.domain.get('cluster_id') if look.managed else None
     st = ocfs2_fill.fill_state(df['size_bytes'], df['used_bytes'], la, sorted(look.domain.get('nodes') or {}),
-                               claimed, limit)
+                               claimed, limit, was_locked=ocfs2_fill.was_locked(cid, sid, limit, ds.get('uuid')))
+    ocfs2_fill.note(cid, sid, limit, ds.get('uuid'), st)
     got = ocfs2_fill.severity(st)
     if got is None:
         return []
     code, sev = got
     pct, reserve = st['effective_pct'], _gib(st['reserve'])
+    extra = {}
     if code == 'fill_locked':
         text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for "
-                f"them, limit {limit} %): PegaProx puts no new disk, clone, copy, restore, import or snapshot on "
-                f"it. Grow the LUN or free space; the Proxmox VE GUI does not know this limit.")
+                f"them, limit {limit} %{ocfs2_fill.held_text(st)}): PegaProx puts no new disk, clone, copy, restore, "
+                f"import or snapshot on it. Grow the LUN or free space; the Proxmox VE GUI does not know this limit.")
+        extra['release_pct'] = st['release_pct']
     else:
         text = (f"{sid} is {pct:.1f} % full counting the local alloc windows of its nodes ({reserve} held for them, "
                 f"{_gib(df.get('avail_bytes'))} free in df, limit {limit} %).")
-    return [item(code, sev, text, storage=sid, percent=pct, limit=limit, reserve_bytes=st['reserve'])]
+    return [item(code, sev, text, storage=sid, percent=pct, limit=limit, reserve_bytes=st['reserve'], **extra)]
 
 
 def _path_health(look):

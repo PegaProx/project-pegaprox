@@ -617,6 +617,9 @@ def _operations():
                    'fence')
     fill_409 = ('An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its '
                 'fill level cannot be read (code OCFS2_FILL_LOCKED)')
+    new_disk_409 = ('A new disk lands on an OCFS2 datastore at its fill limit, a preallocated one would take it past '
+                    'the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)')
+    guest = '/api/clusters/{cluster_id}/vms/{node}/{vm_type}/{vmid}'
     # text, or a list of one text like the other typed confirmations
     typed_node = {'oneOf': [{'type': 'string'},
                             {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 1}]}
@@ -699,6 +702,14 @@ def _operations():
                                  'for ocfs2_domain_small (code typed)'},
         },
         ('/api/clusters/{cluster_id}/storage-balancing/migrate', 'post'): {'responses': {'409': fill_409}},
+        (f'{guest}/disks', 'post'): {'responses': {'409': new_disk_409, '500': 'The disk could not be added'}},
+        (f'{guest}/config', 'put'): {'responses': {'409': new_disk_409, '500': 'The config could not be changed'}},
+        (f'{guest}/disks/{{disk_id}}/move', 'post'): {
+            'responses': {'409': fill_409, '500': 'The move could not be started'}},
+        (f'{guest}/snapshots', 'post'): {'responses': {
+            '409': 'An OCFS2 datastore with a volume of the guest (or its RAM state) is at its fill limit, or its fill '
+                   'level cannot be read (code OCFS2_FILL_LOCKED)',
+            '500': 'The snapshot could not be taken'}},
         ('/api/clusters/{cluster_id}/templates/deploy', 'post'): {'responses': {'409': fill_409}},
         ('/api/cross-cluster-migrate', 'post'): {
             'responses': {'409': 'The migration preflight blocks it, the login of the target cluster may make no '
@@ -836,7 +847,9 @@ def _datapath():
                 '404': 'Cluster not found',
                 '409': 'method reflink refused with the code of the first reason (fast_clone_off, vm_not_stopped, '
                        'vm_has_snapshots, disk_elsewhere, linked_clone_source, datastore_full, domain_busy, '
-                       'newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally',
+                       'newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally; or a '
+                       'copy onto an OCFS2 datastore at its fill limit, one it would take past the limit, or one whose '
+                       'fill level cannot be read (code OCFS2_FILL_LOCKED)',
                 '500': 'The clone could not be started',
                 '503': 'For reflink: this is a standby instance',
             },

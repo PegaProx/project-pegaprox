@@ -84,7 +84,9 @@ def claim_of(cluster_id, domain=None):
 
 
 def sweep(now=None):
-    """Mark every running job whose lease ran out interrupted. Never raises."""
+    """Mark every running job whose lease ran out interrupted, and have the status loop look
+    at its domain at its next tick: the last look still says its change is under way, and
+    from now on it is unfinished. Never raises."""
     try:
         gone = ocfs2_state.interrupt_expired(now)
     except Exception as e:
@@ -92,6 +94,13 @@ def sweep(now=None):
         return []
     for jid in gone:
         log.warning(f"[OCFS2] job {jid} lost its lease and is interrupted; nothing resumes it")
+        try:
+            row = ocfs2_state.get_job(jid)
+            if row and row.get('domain'):
+                from pegaprox.background import ocfs2_health
+                ocfs2_health.look_soon(row['cluster_id'], row['domain'])
+        except Exception as e:
+            log.warning(f"[OCFS2] job {jid}: no look asked for after it was interrupted: {e}")
     return gone
 
 

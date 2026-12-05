@@ -11,6 +11,13 @@ snapshot on it. Deletes, rollbacks, resizes, moves away and starts stay possible
 the ways out. A copy is held to the level it would leave behind; a new disk counts its size
 only where the datastore preallocates (falloc, full).
 
+df holds only what is left of a claimed window, and a node that used its window up takes a
+whole new one at once: df jumps by a window per node, back and forth under creates and
+deletes (4 GiB per node measured, 12 points on 100 GiB with three nodes). So a managed
+datastore that locked stays locked until df plus the whole window of every node is below the
+limit; window moves alone never open it again. Kept in memory: after a restart the lock
+comes at the limit again.
+
 levels() reads one /cluster/resources?type=storage per cluster every CACHE_S seconds; the
 status cache stands in while it is younger than ocfs2_health.STALE_AFTER. When neither can be
 read the datastore counts as unknown, and unknown refuses like locked: nothing goes onto a
@@ -56,6 +63,7 @@ _UNITS = {'': 1, 'K': 1024, 'M': MIB, 'G': GIB, 'T': 1024 ** 4}
 _lock = threading.Lock()
 _rows = {}                         # cluster id -> (when, rows of /cluster/resources?type=storage or None)
 _levels = {}                       # cluster id -> (the _rows entry they came from, levels, datastores, managed)
+_held = {}                         # (cluster id, storeid) -> (limit, volume) of a datastore its last figure locked
 
 
 def _mono():
@@ -71,24 +79,63 @@ def _floor1(pct):
     return math.floor(pct * 10) / 10
 
 
-def fill_state(size_bytes, used_bytes, localalloc_mb, nodes, claimed=(), fill_limit=LIMIT_DEFAULT, adds=0):
-    """{'size', 'used', 'reserve', 'effective_pct', 'projected_pct', 'limit', 'locked',
-    'would_lock'} of one datastore, None when size or used is no figure. reserve: the
-    windows the nodes in `nodes` may still claim (all of them when WINDOWS_IN_DF is off, else
-    those not in `claimed`); adds: bytes a copy would put there. The percentages are floored
-    to a tenth for the eye; locked and would_lock compare the exact figure."""
+def fill_state(size_bytes, used_bytes, localalloc_mb, nodes, claimed=(), fill_limit=LIMIT_DEFAULT, adds=0,
+               was_locked=False):
+    """{'size', 'used', 'reserve', 'swing', 'effective_pct', 'projected_pct', 'limit',
+    'locked', 'held', 'release_pct', 'would_lock'} of one datastore, None when size or used is
+    no figure. reserve: the windows the nodes in `nodes` may still claim (all of them when
+    WINDOWS_IN_DF is off, else those not in `claimed`); swing: the windows the others hold,
+    which is how far window moves alone can move df; adds: bytes a copy would put there.
+
+    It locks at the limit. was_locked: the last figure of this datastore locked it; it then
+    stays locked (held) until the figure plus the swing is below the limit, i.e. below
+    release_pct. The percentages are floored to a tenth for the eye; locked and would_lock
+    compare the exact figure."""
     if type(size_bytes) is not int or size_bytes <= 0 or type(used_bytes) is not int or used_bytes < 0:
         return None
     nodes = sorted(set(nodes or ()))
     held = [n for n in nodes if n not in set(claimed or ())] if WINDOWS_IN_DF else nodes
     la = localalloc_mb if type(localalloc_mb) is int and localalloc_mb > 0 else 0
     reserve = la * MIB * len(held)
+    swing = la * MIB * len(nodes) - reserve
     adds = adds if type(adds) is int and adds > 0 else 0
     limit = fill_limit if type(fill_limit) is int and 1 <= fill_limit <= 100 else LIMIT_DEFAULT
     eff = 100.0 * (used_bytes + reserve) / size_bytes
     proj = 100.0 * (used_bytes + reserve + adds) / size_bytes
-    return {'size': size_bytes, 'used': used_bytes, 'reserve': reserve, 'effective_pct': _floor1(eff),
-            'projected_pct': _floor1(proj), 'limit': limit, 'locked': eff >= limit, 'would_lock': proj >= limit}
+    locked = eff >= limit or (was_locked is True and eff + 100.0 * swing / size_bytes >= limit)
+    return {'size': size_bytes, 'used': used_bytes, 'reserve': reserve, 'swing': swing, 'effective_pct': _floor1(eff),
+            'projected_pct': _floor1(proj), 'limit': limit, 'locked': locked, 'held': locked and eff < limit,
+            'release_pct': _floor1(limit - 100.0 * swing / size_bytes), 'would_lock': proj >= limit}
+
+
+def _volume(uuid):
+    return str(uuid or '').replace('-', '').upper()
+
+
+def was_locked(cluster_id, storeid, limit, uuid):
+    """Whether the last figure of the datastore locked it, with this limit and on this volume:
+    another limit or a new filesystem under the same id start over."""
+    if not cluster_id or not storeid:
+        return False
+    with _lock:
+        return _held.get((cluster_id, storeid)) == (limit, _volume(uuid))
+
+
+def note(cluster_id, storeid, limit, uuid, state):
+    """Keep whether `state` locks the datastore, for its next figure. Nothing without a
+    cluster id or a state: a level that cannot be read changes nothing here."""
+    if not cluster_id or not storeid or not state:
+        return
+    with _lock:
+        if state['locked']:
+            _held[(cluster_id, storeid)] = (limit, _volume(uuid))
+        else:
+            _held.pop((cluster_id, storeid), None)
+
+
+def forget():
+    with _lock:
+        _held.clear()
 
 
 def severity(state):
@@ -302,8 +349,11 @@ def _levels_of(cluster_id, stores, rows):
                 why = ('Proxmox VE did not list its size on a node of the domain, and the status has no '
                        'recent figure' if rows is not None else
                        'Proxmox VE did not answer the storage list, and the status has no recent figure')
-        st = fill_state(size, used, ds['localalloc_mb'], ds['nodes'], _claimed(entry, ds.get('uuid')),
-                        ds['limit']) if size is not None else None
+        # held where PegaProx wrote the window itself; a found domain's is a guess
+        keep = cluster_id if ds['managed'] else None
+        st = fill_state(size, used, ds['localalloc_mb'], ds['nodes'], _claimed(entry, ds.get('uuid')), ds['limit'],
+                        was_locked=was_locked(keep, sid, ds['limit'], ds.get('uuid'))) if size is not None else None
+        note(keep, sid, ds['limit'], ds.get('uuid'), st)
         base = {'storeid': sid, 'domain': ds['domain'], 'managed': ds['managed'], 'limit': ds['limit'],
                 'preallocation': ds['preallocation'], 'storages': sorted(mine), 'source': source,
                 'unknown': st is None, 'why': why if st is None else None}
@@ -324,10 +374,18 @@ def datastore_of(cluster_id, storage, storages=None):
 # the refusals
 # ---------------------------------------------------------------------------
 
+def held_text(st):
+    """Why a datastore below its limit is still locked; '' for one that is not."""
+    if not (st or {}).get('held'):
+        return ''
+    return (f"; it reached the limit and opens again below {st['release_pct']:.1f} %, since the windows of its "
+            f"nodes alone move df by up to {_gib(st['swing'])}")
+
+
 def locked_text(sid, st):
     return (f"{sid} is {st['effective_pct']:.1f} % full counting the local alloc windows of its nodes (limit "
-            f"{st['limit']} %): PegaProx puts no new disk, clone, copy, restore, import or snapshot on it. Grow "
-            f"the LUN or free space first. (The Proxmox VE GUI does not know this limit.)")
+            f"{st['limit']} %{held_text(st)}): PegaProx puts no new disk, clone, copy, restore, import or snapshot "
+            f"on it. Grow the LUN or free space first. (The Proxmox VE GUI does not know this limit.)")
 
 
 def _projected_text(sid, st, adds):

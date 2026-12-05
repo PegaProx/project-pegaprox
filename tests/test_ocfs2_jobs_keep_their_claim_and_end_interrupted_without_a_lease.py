@@ -100,6 +100,25 @@ def test_a_lapsed_lease_reads_interrupted_and_frees_the_claim(on):
     assert S.finish_job(jid, 'failed') is False and S.get_job(jid)['state'] == 'interrupted'
 
 
+def test_a_sweep_has_the_domain_of_each_job_it_ended_looked_at_soon(on, monkeypatch):
+    # the last look still says the change of such a job is under way
+    monkeypatch.setattr(H, '_due', {})
+    mine = S.start_job(CID, 'node-add', 'domain:ppaaaaaaaaaa', 'gone:4711', 10, domain='ppaaaaaaaaaa')
+    bare = S.start_job(CID, 'domain-create', f'cluster:{CID}', 'gone:4712', 10)
+    assert J.sweep(now=time.time()) == [] and H._due == {}
+    assert sorted(J.sweep(now=time.time() + 11)) == sorted([mine, bare])
+    assert list(H._due) == [(CID, 'ppaaaaaaaaaa')]
+
+
+def test_the_start_that_sweeps_a_lapsed_claim_asks_for_that_look(on, monkeypatch):
+    monkeypatch.setattr(H, '_due', {})
+    gone = S.start_job(CID, 'node-add', 'domain:ppaaaaaaaaaa', 'gone:4711', 10, domain='ppaaaaaaaaaa')
+    S.get_db().conn.execute('UPDATE ocfs2_jobs SET lease_until = ? WHERE id = ?', (int(time.time()) - 1, gone))
+    S.get_db().conn.commit()
+    J.Run(CID, 'scripts-update', domain='ppbbbbbbbbbb').start()
+    assert S.get_job(gone)['state'] == 'interrupted' and list(H._due) == [(CID, 'ppaaaaaaaaaa')]
+
+
 def test_a_sweep_that_cannot_reach_the_database_says_so_and_raises_nothing(on, monkeypatch):
     def broken(now=None):
         raise RuntimeError('database is locked')

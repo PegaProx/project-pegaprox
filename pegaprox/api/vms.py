@@ -5351,7 +5351,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             **({'cloudinit_warning': _ci_warn} if _ci_warn else {}),
         })
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 # MK Sep 2026 (#959) - the console answer carries the datacenter keymap so the
@@ -6102,6 +6102,15 @@ def _subclusters_said(result):
     return {'ocfs2_subclusters': got} if got else {}
 
 
+def _manager_failed(result, **more):
+    """The answer to a manager call that did not go through: a full OCFS2 datastore is a 409
+    with its code, as on every other route the fill lock refuses; anything else stays a 500."""
+    from pegaprox.core import ocfs2_fill
+    if result.get('code') == ocfs2_fill.LOCK_CODE:
+        return jsonify({'error': result['error'], 'code': ocfs2_fill.LOCK_CODE, **more}), 409
+    return jsonify({'error': result['error'], **more}), 500
+
+
 def _config_changes_text(updates, shown=5):
     """The first keys of a config change as key=value for its audit line. The trail is
     read with cluster.view, so a secret key is named with *** for its value."""
@@ -6729,7 +6738,7 @@ def update_vm_config_api(cluster_id, node, vm_type, vmid):
         return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
                         **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error'], **_subclusters_said(result)}), 500
+        return _manager_failed(result, **_subclusters_said(result))
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/sanitize-boot-order', methods=['POST'])
@@ -8308,7 +8317,7 @@ def add_disk_api(cluster_id, node, vm_type, vmid):
         return jsonify({'message': result['message'], **({'quota_warning': _qwarn} if _qwarn else {}),
                         **_subclusters_said(result)})
     else:
-        return jsonify({'error': result['error'], **_subclusters_said(result)}), 500
+        return _manager_failed(result, **_subclusters_said(result))
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>', methods=['DELETE'])
@@ -8404,7 +8413,7 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
         
         return jsonify({'message': result['message'], 'task': result.get('task')})
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/qemu/<int:vmid>/cdrom', methods=['PUT'])
@@ -8648,7 +8657,7 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
         log_audit(usr, 'snapshot.created', f"{vm_type.upper()} {vmid} - snapshot '{snapname}' created" + (" (with RAM)" if vmstate else ""), cluster=mgr.config.name)
         return jsonify({'message': f'Snapshot {snapname} erstellt', 'task': result.get('task')})
     else:
-        return jsonify({'error': result['error']}), 500
+        return _manager_failed(result)
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots/<snapname>', methods=['DELETE'])

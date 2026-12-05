@@ -49,6 +49,20 @@ def test_the_change_is_info_while_its_job_runs_and_critical_after(running, sever
         [i for i in res['items'] if i['code'] != 'domain_change_pending']
 
 
+def test_the_info_says_until_when_the_claim_of_the_job_runs():
+    until = 1796292000
+    res = E.health(dict(N.DOMAIN, pending=_pending(True, lease_until=until)), N.domain(full=False))
+    got = [i for i in res['items'] if i['code'] == 'domain_change_pending']
+    assert [(i['severity'], i['claim_until']) for i in got] == [('info', until)]
+    assert 'Its claim runs to 2026-12-03 10:00:00 UTC for now' in got[0]['message']
+    assert 'a restart or a failover of PegaProx cut off keeps it until then' in got[0]['message']
+    # no end read, or the job is over: nothing about a claim
+    for running, lease in ((True, None), (False, until), (None, until)):
+        got = [i for i in E.health(dict(N.DOMAIN, pending=_pending(running, lease_until=lease)),
+                                   N.domain(full=False))['items'] if i['code'] == 'domain_change_pending']
+        assert 'claim_until' not in got[0] and 'claim runs to' not in got[0]['message'], (running, lease)
+
+
 def test_nodes_between_the_two_states_raise_no_alarm_of_their_own():
     probes = N.domain(full=False, per_node={2: {'conf_sha': NEW_GEN}})
     assert ('cluster_conf_differs', 'critical') in _codes(E.health(N.DOMAIN, probes))
@@ -166,3 +180,17 @@ def test_the_look_hands_health_whether_the_job_runs(env, monkeypatch):
     crit = [i for i in entry['items'] if i['code'] == 'domain_change_pending']
     assert crit and crit[0]['severity'] == 'critical'
     assert time.time() - entry['checked_at'] < 60
+
+
+def test_the_look_hands_health_until_when_the_claim_of_the_job_runs(env, monkeypatch):
+    monkeypatch.setattr(H, '_opener', env.c.opener)
+    monkeypatch.setattr(H, '_cache', {})
+    ocfs2_state.start_job(CID, 'node-add', f'domain:{N.CLUSTER}', 'gone:1', 300, domain=N.CLUSTER)
+    row = ocfs2_state.running_jobs(CID)[0]
+    d = ocfs2_state.list_domains(CID)[0]
+    ocfs2_state.set_pending(N.CLUSTER, CID, dict(d['pending'], job_id=row['id']), expect=d['pending'])
+    H._look(H._managed_target(ocfs2_state.list_domains(CID)[0]), H._Seen(CID, env.mgr))
+    got = [i for i in H._cache[(CID, N.CLUSTER)]['items'] if i['code'] == 'domain_change_pending']
+    at = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(row['lease_until']))
+    assert [(i['severity'], i['claim_until']) for i in got] == [('info', row['lease_until'])]
+    assert f'Its claim runs to {at} for now' in got[0]['message']
