@@ -11128,7 +11128,7 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "method reflink refused with the code of the first reason (fast_clone_off, vm_not_stopped, vm_has_snapshots, disk_elsewhere, linked_clone_source, datastore_full, domain_busy, newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally"
+            "description": "method reflink refused with the code of the first reason (fast_clone_off, vm_not_stopped, vm_has_snapshots, disk_elsewhere, linked_clone_source, datastore_full, domain_busy, newid_taken, claim_held and the others of GET .../ocfs2/fast-clone): clone normally; or a copy onto an OCFS2 datastore at its fill limit, one it would take past the limit, or one whose fill level cannot be read (code OCFS2_FILL_LOCKED)"
           },
           "500": {
             "description": "The clone could not be started"
@@ -11771,6 +11771,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "A new disk lands on an OCFS2 datastore at its fill limit, a preallocated one would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
+          },
+          "500": {
+            "description": "The config could not be changed"
           }
         },
         "parameters": [
@@ -13441,6 +13447,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "A new disk lands on an OCFS2 datastore at its fill limit, a preallocated one would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
+          },
+          "500": {
+            "description": "The disk could not be added"
           }
         },
         "summary": "Add a disk to VM or container",
@@ -13597,6 +13609,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
+          },
+          "500": {
+            "description": "The move could not be started"
           }
         },
         "parameters": [
@@ -14217,6 +14235,12 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "An OCFS2 datastore with a volume of the guest (or its RAM state) is at its fill limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
+          },
+          "500": {
+            "description": "The snapshot could not be taken"
           }
         },
         "parameters": [

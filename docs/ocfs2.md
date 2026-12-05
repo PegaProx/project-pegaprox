@@ -196,11 +196,13 @@ covered by tests with simulated nodes only.
 | io_uring failing on OCFS2 over multipath | with QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
+| A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers; the grow refused with one path down | with the rescan and grow jobs |
+| The local alloc window of each node in df, and the fill level below the limit | by hand and with PegaProx |
 
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
-heartbeat sits on the data LUNs, the region jobs, removing a node that is up, grow and
-rescan, evacuate, the filesystem check and slot jobs, maintenance with leave and rejoin,
-the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
+heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
+off half way, the fill lock at its limit, evacuate, the filesystem check and slot jobs,
+maintenance with leave and rejoin, the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
 the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
 trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
 and the kernel pin guard. The sections on them say so again.
@@ -246,11 +248,12 @@ datastore is formatted ([Growth and node slots](#growth-and-node-slots)).
 Each mounted node keeps a **local alloc window**: space it allocates from without asking
 the others. It is set on the fstab line (`localalloc=<mb>`): min(4096 MB, volume size / (4
 x nodes)), rounded down to a power of two, never below the kernel's own 256 MB unless the
-volume is too small for that. The windows of all mounted nodes count as used space in the
-fill level. In the lab a writer that allocates new space stalled for the whole dead time
-after a node crash when it had to refill a small window; with a 4096 MB window the same
-writers saw one pause of 10.8 to 12.1 s. `localalloc_window_moves` says when a window is
-too small for the load.
+volume is too small for that. df counts the part of a window a node has not used yet as
+used space, and the fill level adds the whole window of a node that holds none yet
+([Fill level](#fill-level)). In the lab a writer that allocates new space stalled for the
+whole dead time after a node crash when it had to refill a small window; with a 4096 MB
+window the same writers saw one pause of 10.8 to 12.1 s. `localalloc_window_moves` says
+when a window is too small for the load.
 
 That does not remove every stall. Once one metadata change on a node waits for a lock the
 dead node held, the journal of that node waits too, and every other metadata change on
@@ -1337,12 +1340,22 @@ storages, not the WWIDs, paths or kernel lines.
 
 ### Fill level
 
-The fill level counts the local alloc windows of the nodes as used. From 80 % a datastore
-is a warning; at its fill limit (80 to 95, default 90 %) PegaProx refuses its own
-operations that put a disk there: create, add, clone, migrate, move, restore, snapshot and
-the balancer. At 95 % it is critical. A domain PegaProx only discovered is locked at 95 %.
-The Proxmox VE GUI and CLI do not know the lock
-([A datastore runs full](#a-datastore-runs-full)).
+The fill level is df's used space plus the whole local alloc window of each node that
+holds none yet. From 80 % a datastore is a warning; at its fill limit (80 to 95, default
+90 %) PegaProx refuses its own operations that put a disk there: create, add, clone,
+migrate, move, restore, snapshot and the balancer, each with the code `OCFS2_FILL_LOCKED`.
+At 95 % it is critical. A domain PegaProx only discovered is locked at 95 %. The Proxmox
+VE GUI and CLI do not know the lock ([A datastore runs full](#a-datastore-runs-full)).
+
+df holds only the part of a window a node has not used yet. A node that used its window up
+takes a new one, and df jumps by a whole window at once; under creates and deletes it goes
+back and forth by up to one window per node. On 100 GiB with three nodes and 4 GiB windows
+that is up to 12 points; the lab saw more than 7 points within ten minutes. So a datastore
+PegaProx manages that reached its limit stays locked until df plus the whole window of
+every node is below the limit, 12 points below it on that datastore; `fill_locked` names
+the level it opens again at. On 1 TiB with three nodes the gap is about 1 point. PegaProx
+keeps this in memory: after a restart the lock comes at the limit again. A domain it only
+discovered is not held this way.
 
 ### Provisioned space
 
@@ -1522,12 +1535,12 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
 | `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
 | `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
-| `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out. | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
+| `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out (the item says until when). | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
 | `domain_unmanaged` | info | An OCFS2 domain runs on the nodes that PegaProx does not manage. | Nothing; it is watched read-only. [PegaProx lost its database](#pegaprox-lost-its-database) |
 | `dropin_missing` | warning | A PegaProx drop-in (o2cb or ocfs2.service) is missing on a node. | Update node scripts. |
 | `fence_method_not_reset` | warning | o2cb fences by panic instead of reset: the restart waits for `kernel.panic`. | o2cb's default is reset: find what changed it on that node. |
 | `fill_level` | critical or warning | A datastore is filling up: a warning from 80 % or 5 points below its limit, critical at 95 %. | [A datastore runs full](#a-datastore-runs-full) |
-| `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there. | [A datastore runs full](#a-datastore-runs-full) |
+| `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there until it is below the level the item names. | [A datastore runs full](#a-datastore-runs-full) |
 | `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
 | `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
 | `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
@@ -2046,8 +2059,9 @@ off**, `POST .../datastores/<storeid>/evacuate`, moves every disk of a datastore
 others of the domain, each held to the fill level of its target), or grow the LUN
 ([Grow a datastore](#grow-a-datastore)). Then `qm resume <vmid>` for the paused guests.
 **Do not:** delete images under `/mnt/pve/<storeid>` before you know whose they are
-(`volumes_without_guest` lists those no guest names). **Check:** below the limit, guests
-running.
+(`volumes_without_guest` lists those no guest names). **Check:** `fill_locked` gone (a
+datastore that reached its limit opens again only below the level it names, see
+[Fill level](#fill-level)), guests running.
 
 ### Read-only after an error
 
@@ -2111,8 +2125,16 @@ and will not mount it again).
    this is the point of no return.
 
 Both need `ocfs2_online_grow` on top of `ocfs2_enabled`. A region LUN on a node that may
-not lose a region is not grown. **Do not:** run `tunefs.ocfs2` by hand. Rescan and grow
-have not run in the lab yet.
+not lose a region is not grown. **Do not:** run `tunefs.ocfs2` by hand.
+
+In the lab (three nodes, writers on every datastore) the LUN went from 100 to 150 GiB on
+the array, and the nodes saw it only after the rescan. The rescan job resized the map node
+by node, each under a second after the one before; the heartbeat on that LUN, a region,
+paused less than 50 ms. The grow job took 11 s, `tunefs.ocfs2` about 1 s of it; the worst
+write waited 60 ms, and every node showed 150 GiB at the end. With one path of one node
+dropped, the plan refused (`grow_paths`), and a grow sent with the digest of a plan from
+before the drop failed at its plan step, with nothing changed. Not run yet: `tunefs.ocfs2`
+killed half way, `fsck.ocfs2 -fn` after a grow, and a grow under fio load.
 
 ### Add or remove a node
 
@@ -2302,9 +2324,11 @@ after its last renewal, and longer while a command it sent to a node may still r
 (the lease is pushed past each command's deadline, and a command runs on on the node
 without PegaProx). PegaProx does not let go of the claim sooner: it cannot tell whether
 that command has ended, and a standby that took over cannot tell whether the process of
-the job is gone. Until then the item stays info, the panel offers no **Finish**, and the
-plan of a node change refuses with `domain_job_running`, naming the job and when its claim
-runs out. The job then ends `interrupted`, the item turns critical at the next look, and
+the job is gone. Until then the item stays info and says when the claim runs out, the
+panel offers no **Finish**, and the plan of a node change refuses with
+`domain_job_running`, naming the job and the same time. After that the next sweep ends the
+job `interrupted`: the status loop every 5 minutes, the start of another job or a read of
+the job list. A sweep has the domain looked at within seconds, the item turns critical and
 the change can be finished. In the lab the claim ran out 8:29 after PegaProx was killed;
 the next look came 1:45 later, and the finished add took 76 s.
 
