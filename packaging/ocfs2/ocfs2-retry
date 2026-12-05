@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 4
+# PegaProx OCFS2 node bundle 5
 #
 # pegaprox-ocfs2-retry.service, from its timer: starts again what did not come up at boot
 # (a SAN that came later than the node, a region LUN that was away), the SAN unit and o2cb
@@ -19,6 +19,10 @@
 # A datastore whose LUN has no map gets its sessions rescanned first (ocfs2-san rescan): a
 # node that booted while the LUN was unmapped does not see it come back by itself. The SAN
 # unit rescans for the region LUNs on its own.
+#
+# While o2cb runs, a portal of the domain's targets without a session gets one login
+# (ocfs2-san portals): iscsid gives a login up after its own retries, and an array that
+# came back later than the SAN unit's wait would leave the node on fewer paths for good.
 #
 # The timer fires 3 minutes after boot and then 2 minutes after each run ends; a run that
 # waits for a missing region LUN takes 2 minutes itself, so it starts every 4 minutes then.
@@ -156,6 +160,11 @@ if active o2cb.service; then
             fi
         done
     fi
+fi
+
+# a teardown disables the SAN unit first: its targets are nothing to log in then
+if active o2cb.service && enabled pegaprox-ocfs2-san.service; then
+    "$SAN" portals || log "the logins of portals without a session failed, their lines say why"
 fi
 
 if enabled pegaprox-ocfs2-gate.service; then

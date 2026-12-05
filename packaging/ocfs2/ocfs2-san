@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 4
+# PegaProx OCFS2 node bundle 5
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -34,6 +34,14 @@
 # left for udev and multipathd to build the map. "ocfs2-san rescan <wwid>..." does that once
 # for pegaprox-ocfs2-retry when a datastore LUN has no map. Fibre Channel is not rescanned.
 #
+# iscsid gives a login up after its own retries: a node that boots before its array keeps
+# no session to a portal that answered only after that, and its LUNs run on fewer paths.
+# Once every region LUN is there, each portal of the domain's targets without a session
+# gets its login again, up to three times within what the region wait left over; the paths
+# it brings are waited for until multipathd holds them (15 s at most), so o2cb does not find
+# a region on a path outside its map. What still has no session is logged and fails nothing,
+# the LUNs are there. "ocfs2-san portals" does one round of that for pegaprox-ocfs2-retry.
+#
 # Reads /etc/pegaprox/ocfs2/domain.conf, which PegaProx renders; nothing of it is sourced.
 # Logs out of nothing: open-iscsi does that at shutdown, after o2cb has stopped.
 #
@@ -56,6 +64,13 @@ RESCAN_AFTER=10
 RESCAN_EVERY=30
 RESCAN_BUDGET=40
 case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) RESCAN_AFTER=0; RESCAN_EVERY=$((WAIT > 2 ? WAIT - 1 : 1)) ;; esac
+# the logins of portals without a session: PORTAL_GAP between two rounds, PORTAL_HOLD kept
+# for multipathd to take the new paths, PORTAL_BUDGET for the round of pegaprox-ocfs2-retry
+PORTAL_TRIES=3
+PORTAL_GAP=10
+PORTAL_HOLD=15
+PORTAL_BUDGET=45
+case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) PORTAL_GAP=1; PORTAL_HOLD=1; PORTAL_BUDGET=$WAIT ;; esac
 # the slot guard: three LUNs, two reads of at most 4 s each and 5 s between them stay
 # inside 30 s, whatever the domain's region count
 SLOT_LUNS=3
@@ -72,7 +87,7 @@ UUID_RX='^[0-9A-F]{32}$'
 MODE=${1:-}
 log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
 die() { log "$*"; exit 1; }
-case $MODE in ''|live|rescan) ;; *) echo "usage: ocfs2-san [live | rescan <wwid>...]"; exit 2 ;; esac
+case $MODE in ''|live|rescan|portals) ;; *) echo "usage: ocfs2-san [live | rescan <wwid>... | portals]"; exit 2 ;; esac
 
 # One pattern per key; a list key names its bounds and the pattern of each element
 domain_key() {
@@ -159,7 +174,8 @@ _bounded() {
     end="~~rc$RANDOM$RANDOM"
     # errexit holds in here too: the exit code is caught, or a failing command would end the
     # subshell before the end line and read as one that hangs
-    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    # the end line goes nowhere once the wait gave up and closed the pipe: no "Broken pipe" in the journal
+    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc" 2>/dev/null)
     stop=$((SECONDS + t))
     while [ "$SECONDS" -lt "$stop" ]; do
         IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
@@ -246,6 +262,86 @@ rescan() {
 }
 
 one_of() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
+
+# The targets of domain.conf that have no session in a list read now, into MISSING; false
+# when no list could be read before SECONDS reaches $1
+MISSING=()
+missing_portals() {
+    local t left=$(($1 - SECONDS))
+    MISSING=()
+    [ "$left" -le 10 ] || left=10
+    [ "$left" -ge 1 ] || { log "no time left to list the iSCSI sessions for portals without one"; return 1; }
+    _bounded "$left" iscsiadm -m session
+    case $RC in
+        0) SESSIONS=$OUT ;;
+        21) SESSIONS= ;;
+        *) log "the iSCSI sessions could not be listed for portals without one (exit $RC)"; return 1 ;;
+    esac
+    for t in "${targets[@]}"; do
+        logged_in "${t%@*}" "${t##*@}" || MISSING+=("$t")
+    done
+}
+
+# The block devices of the sessions to the targets in the comma list $1 that multipathd
+# holds no map over yet, into LOOSE; a session that shows no device yet counts by its sid
+LOOSE=()
+loose_paths() {
+    local line sid d n
+    local -a f h
+    LOOSE=()
+    while IFS= read -r line; do
+        read -r -a f <<< "$line"
+        [ "${#f[@]}" -ge 4 ] || continue
+        one_of "${f[3]}@${f[2]%,*}" "$1" || continue
+        sid=${f[1]#[}; sid=${sid%]}
+        [[ $sid =~ ^[0-9]{1,6}$ ]] || continue
+        n=0
+        for d in "$ROOT/sys/class/iscsi_session/session$sid/device/target"*/*/block/*; do
+            [ -e "$d" ] || continue
+            n=$((n + 1))
+            h=("$ROOT/sys/block/${d##*/}/holders"/*)
+            [ -e "${h[0]}" ] || LOOSE+=("${d##*/}")
+        done
+        [ "$n" -gt 0 ] || LOOSE+=("session$sid")
+    done <<< "$SESSIONS"
+}
+
+# Up to $2 rounds of logins to the portals without a session, until SECONDS reaches $1, then
+# PORTAL_HOLD at most for the paths they brought; logs what is still missing and never fails
+portal_logins() {
+    local end=$1 tries=$2 n t left hold fresh=''
+    [ "${#targets[@]}" -gt 0 ] || return 0
+    missing_portals "$end" || return 0
+    for ((n = 1; n <= tries && ${#MISSING[@]} > 0; n++)); do
+        if [ "$n" -gt 1 ]; then
+            [ $((end - SECONDS - PORTAL_HOLD)) -gt "$PORTAL_GAP" ] || break
+            sleep "$PORTAL_GAP"
+        fi
+        for t in "${MISSING[@]}"; do
+            left=$((end - SECONDS - PORTAL_HOLD)); [ "$left" -le 30 ] || left=30
+            [ "$left" -ge 1 ] || break
+            _bounded "$left" iscsiadm -m node -T "${t%@*}" -p "${t##*@}" --login
+            case $RC in
+                0) log "logged in to ${t%@*} at ${t##*@}, which had no session"; fresh+=${fresh:+,}$t ;;
+                # iscsid has that session already: an earlier login it finished late, or still runs
+                15) fresh+=${fresh:+,}$t ;;
+                *) log "login to ${t%@*} at ${t##*@} failed again (exit $RC)" ;;
+            esac
+        done
+        missing_portals "$end" || return 0
+    done
+    if [ -n "$fresh" ]; then
+        hold=$((SECONDS + PORTAL_HOLD)); [ "$hold" -le "$end" ] || hold=$end
+        while loose_paths "$fresh"; [ "${#LOOSE[@]}" -gt 0 ] && [ "$SECONDS" -lt "$hold" ]; do
+            sleep 1
+            if [ "$SECONDS" -ge "$hold" ] || ! missing_portals "$end"; then break; fi
+        done
+        [ "${#LOOSE[@]}" -eq 0 ] || log "multipathd holds no map over ${LOOSE[*]} yet"
+    fi
+    for t in "${MISSING[@]}"; do
+        log "${t%@*} at ${t##*@} has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in"
+    done
+}
 
 # The regions of $CLUSTER in cluster.conf in file order, into CREG, and the o2cb number of
 # the node named $1, into CNUM (empty when it has no stanza). The layout is o2cb's: a
@@ -396,6 +492,12 @@ uuids=()
 targets=()
 [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
 
+# --- pegaprox-ocfs2-retry: the portals that have no session, while the domain runs here -----
+if [ "$MODE" = portals ]; then
+    portal_logins $((SECONDS + PORTAL_BUDGET)) 1
+    exit 0
+fi
+
 # --- pegaprox-ocfs2-retry: the LUNs of datastores that did not mount -----------------------
 if [ "$MODE" = rescan ]; then
     shift
@@ -477,6 +579,9 @@ while :; do
     fi
     sleep 2
 done
+# what the region wait left over is the time for the portals without a session, at the end
+spare=$((deadline - SECONDS))
+[ "$spare" -ge 5 ] || spare=5
 
 # One read of every superblock this node has: mounted.ocfs2 -d lists each device, the map
 # as /dev/mapper/<map> and every path of it on its own
@@ -574,4 +679,6 @@ if [ -n "$GUARD" ]; then
         [ "$SEQ" = "${first[i]}" ] || die "o2cb node number $GUARD is heartbeating on $w already: another host runs with this node's number"
     done
 fi
+# last, once the regions are checked: a path that comes now joins its map before o2cb starts
+portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"
 log "all ${#hbs[@]} region LUNs of $CLUSTER are there"

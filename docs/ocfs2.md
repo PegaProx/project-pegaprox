@@ -198,10 +198,11 @@ covered by tests with simulated nodes only.
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
 | A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers; the grow refused with one path down | with the rescan and grow jobs |
 | The local alloc window of each node in df, and the fill level below the limit | by hand and with PegaProx |
+| A datastore filled to its fill limit and to 100 %: the lock, the 409 of every guest route, a guest paused at ENOSPC with pause on error and resumed, and an evacuation of a running VM | with PegaProx |
 
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
 heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
-off half way, the fill lock at its limit, evacuate, the filesystem check and slot jobs,
+off half way, the filesystem check and slot jobs,
 maintenance with leave and rejoin, the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
 the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
 trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
@@ -255,6 +256,19 @@ whole dead time after a node crash when it had to refill a small window; with a 
 window the same writers saw one pause of 10.8 to 12.1 s. `localalloc_window_moves` says
 when a window is too small for the load.
 
+Near full the kernel shrinks the windows by itself (`fs/ocfs2/localalloc.c`): each new
+window that finds too little free space, or no free run of its size, gets half the size
+before, and where half would be 1 MB or less the window is switched off and every
+allocation takes the cluster lock of the global bitmap. 30 s later, or once a free run of
+the whole window is given back, the next window move takes the size of the mount again.
+In the lab with 4096 MB windows on 100 GiB: 512 and then 256 MB on one node at 84 %, 16 to
+32 MB on every node at 88 %, off at 99 %; a window shrunk at 87 % stayed small after the
+datastore was emptied until its next move. The current size is what `/proc/mounts` shows
+as `localalloc=`; the status reads both from the kernel (debugfs `fs_state`: `Size` now,
+`Default` from the mount). `localalloc_throttled` names a shrunk window and the fill level
+behind it: free space brings it back, a larger `localalloc` does not.
+`localalloc_below_recommendation` looks only at the size the mount set.
+
 That does not remove every stall. Once one metadata change on a node waits for a lock the
 dead node held, the journal of that node waits too, and every other metadata change on
 that volume waits with it: appends, writes into thin or reserved space, new files. In
@@ -287,7 +301,15 @@ At boot, in this order:
    before skips it, as its timer would. It refuses a region LUN of
    another cluster, a region on a device that is no path of its LUN (a copy of the LUN),
    and a second host heartbeating with this node's number. A failure stops the node from
-   joining instead of letting it join short of a region.
+   joining instead of letting it join short of a region. Last, it looks for portals of
+   the domain's targets without a session: iscsid gives a login up after its own retries,
+   so a node that boots before its array keeps no session to a portal that answered only
+   after that. In the lab one node came up on one path of two that way and stayed there.
+   Each such portal gets its login again, up to three times within what the region wait
+   left over, and the unit waits up to 15 s until multipathd holds the paths it brings, so
+   o2cb does not find a region on a path outside its map. A portal that still has no
+   session is logged (`<target> at <portal> has no session: ...`) and fails nothing: the
+   LUNs are there.
 2. `o2cb.service` starts the cluster and the heartbeat. A PegaProx drop-in makes it
    require the SAN unit and checks afterwards that every region of cluster.conf really
    runs: `o2cb.init` exits 0 even when a region did not start.
@@ -303,10 +325,14 @@ At boot, in this order:
    waits for a missing region LUN takes the SAN unit's 120 s itself, so the runs start
    about every 4 minutes then (measured 4:04). It starts what did not come up (a SAN that
    came later than the node, a region LUN that was away), rescans the sessions first for
-   a datastore whose LUN has no map, and runs the gate again, which then lifts its HA
-   maintenance. Fibre Channel is not rescanned: after mapping a LUN back to an FC node
-   that booted without it, run `echo '- - -' > /sys/class/scsi_host/hostN/scan` for its
-   HBAs (not `issue_lip`, which resets the link under the other LUNs).
+   a datastore whose LUN has no map, logs in once to each portal of the domain's targets
+   that has no session while o2cb runs (so a path that never came at boot comes within 10
+   minutes of its portal answering), and runs the gate again, which then lifts its HA
+   maintenance. A portal you log out by hand is logged in again by it; while the node is
+   in maintenance in PegaProx it logs in nothing. Fibre Channel is not rescanned: after
+   mapping a LUN back to an FC node that booted without it, run
+   `echo '- - -' > /sys/class/scsi_host/hostN/scan` for its HBAs (not `issue_lip`, which
+   resets the link under the other LUNs).
 
 `o2cb.service` refuses a manual stop, and `ocfs2.service` is masked, because its stop runs
 `umount -a` and `fuser -km`. Where a job has to stop o2cb itself (a kernel check, taking the
@@ -330,7 +356,7 @@ LRM 94, and an HA guest started at 101.
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 4`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 5`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1080,7 +1106,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 4`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 5`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1353,9 +1379,28 @@ back and forth by up to one window per node. On 100 GiB with three nodes and 4 G
 that is up to 12 points; the lab saw more than 7 points within ten minutes. So a datastore
 PegaProx manages that reached its limit stays locked until df plus the whole window of
 every node is below the limit, 12 points below it on that datastore; `fill_locked` names
-the level it opens again at. On 1 TiB with three nodes the gap is about 1 point. PegaProx
-keeps this in memory: after a restart the lock comes at the limit again. A domain it only
-discovered is not held this way.
+the level it opens again at from the moment it locks. On 1 TiB with three nodes the gap is
+about 1 point. PegaProx keeps this in memory: after a restart the lock comes at the limit
+again. A domain it only discovered is not held this way.
+
+In the lab (100 GiB, three nodes, 4 GiB windows, limit 90 %) the lock came at the first
+figure over the limit, 91.0 %, after a disk was still taken at 89.8 %, and named 78.0 % as
+its way out. It held through every window move and through levels of 84.8 to 87.4 %, took
+no disk at 78.0 to 78.8 % and opened at 77.1 %. While it held, adding a disk, a config
+update that adds one, a snapshot, a full clone and a disk move onto the datastore answered
+409 with `OCFS2_FILL_LOCKED`, creating a VM or a container there 400 with the same code,
+and nothing was written.
+
+**A full datastore and guest writes (under investigation).** In the same lab a guest lost
+one write that it had been told was done, at 98 % full, on the kernels the lab ran: no
+error anywhere, and the guest read old data of a deleted file in its place. Its cause is
+not known yet and the case is being reproduced. Until it is understood, treat a datastore
+near full with running guests as a risk to their data: free space or move guests off
+before it gets there. The status says so from 90 % (`fill_write_risk`, critical from
+95 %). Disks made with preallocation `falloc` or `full` took their space at creation and do
+not allocate as their guests write ([Space allocation](#space-allocation)), unless their
+qcow2 holds snapshots. Pause on error does not catch it, and the fill lock keeps only
+PegaProx's own operations off a full datastore, not the guests' writes.
 
 ### Provisioned space
 
@@ -1403,7 +1448,11 @@ fence: its guests on those datastores hang or get I/O errors. Two things help th
   not confirmed stopped stays where it is and is never started elsewhere. HA-managed
   guests are refused: HA moves them.
 
-Guest recovery and pause on error have not run in the lab yet.
+Pause on error ran in the lab: new disks got `werror=stop,rerror=stop` in their config and
+on the QEMU command line, a guest that filled its datastore to 100 % paused (`io-error`),
+stayed paused while space was freed and went on with `qm resume`. QEMU pauses on a full
+filesystem by its own default as well; the case of the option is an I/O error. Guest
+recovery has not run in the lab yet.
 
 ### HA and the guests on a domain
 
@@ -1540,7 +1589,8 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `dropin_missing` | warning | A PegaProx drop-in (o2cb or ocfs2.service) is missing on a node. | Update node scripts. |
 | `fence_method_not_reset` | warning | o2cb fences by panic instead of reset: the restart waits for `kernel.panic`. | o2cb's default is reset: find what changed it on that node. |
 | `fill_level` | critical or warning | A datastore is filling up: a warning from 80 % or 5 points below its limit, critical at 95 %. | [A datastore runs full](#a-datastore-runs-full) |
-| `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there until it is below the level the item names. | [A datastore runs full](#a-datastore-runs-full) |
+| `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there until it is below the level the item names from the moment it locks. | [A datastore runs full](#a-datastore-runs-full) |
+| `fill_write_risk` | critical or warning | Running guests write to a datastore from 90 % full, critical from 95 %: the lab lost an acknowledged guest write at 98 % (under investigation). | Free space or move guests off ([A datastore runs full](#a-datastore-runs-full), [Fill level](#fill-level)). |
 | `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
 | `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
 | `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
@@ -1558,7 +1608,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `heartbeat_conf_wide` | warning | domain.conf of a node still takes the region sets of a change that did not finish there. | Repair regions. |
 | `heartbeat_failed_bit_stale` | critical or info | A node still counts a removed region as failed: o2hb keeps the failed bit of a region that is removed after it failed, so the node fences one region failure earlier than its regions allow. Info while a region change runs. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_fence_risk` | critical | Slow regions alone could make a node fence itself. | [All paths of one node lost](#all-paths-of-one-node-lost) |
-| `heartbeat_lun_degraded` | critical or warning | A region LUN runs on one path; critical when the node may not lose a region. | [One path lost](#one-path-lost) |
+| `heartbeat_lun_degraded` | critical or warning | A region LUN runs on one path, or on fewer paths than its target has portals (it names a portal without an iSCSI session); critical on one path when the node may not lose a region. | [One path lost](#one-path-lost) |
 | `heartbeat_lun_kept` | info | A former datastore LUN stays a heartbeat LUN; its files are still on it. | Release it when it is no longer needed. |
 | `heartbeat_lun_missing` | critical | A region LUN is no multipath map on a node: that node cannot rejoin. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `heartbeat_lun_not_in_pve_allowlist` | warning | A region LUN is not on Proxmox VE's multipath list while Proxmox VE manages multipath.conf. | Add its WWID to Proxmox VE's list. |
@@ -1610,9 +1660,9 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
 | `kq_not_back` | critical | A node did not come back after the reboot of its kernel check. | [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
 | `kq_running` | info | A kernel check runs on a node. | Nothing. |
-| `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended. | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
-| `localalloc_throttled` | warning | The local alloc window of a datastore is throttled or off: the volume runs low on contiguous free space. | Free space on the datastore. |
-| `localalloc_window_moves` | warning | The local alloc window keeps moving: it is too small for this load. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
+| `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended (the size the mount set, not one the kernel shrank). | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
+| `localalloc_throttled` | warning or info | The kernel shrank the local alloc window of a datastore or switched it off: too little free space for a whole window, or no free run of its size. It names the fill level where the datastore is filling up; info once the kernel lifted the throttle and the size only waits for the next window move. A datastore mounted without a window is a warning too. | Free space on the datastore; a larger `localalloc` does not help ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
+| `localalloc_window_moves` | warning or info | The local alloc window keeps moving: it is too small for this load. Info where the kernel keeps the window small while free space is low. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
 | `lock_mean_slow` | info | Cluster locks of a datastore took long on average. | A note only. |
 | `lock_stats_unavailable` | info | The kernel keeps no OCFS2 lock statistics (`CONFIG_OCFS2_FS_STATS`). | Nothing; only busy locks are counted. |
 | `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
@@ -1645,7 +1695,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `ocfs2_service_not_masked` | warning | ocfs2.service is not masked: its stop runs `umount -a` and kills what holds the mounts. | `systemctl mask ocfs2.service` on that node. |
 | `overcommit_high` | warning | The virtual sizes of the volumes on a datastore add up to a larger share of its size than its overcommit warning allows. | Grow the LUN, move disks to another datastore or raise the warning ([Provisioned space](#provisioned-space)). |
 | `panic_sysctl` | critical | `kernel.panic_on_oops` or `kernel.panic` do not let a fence end in a reboot: the node halts and stays down. | Update node scripts, remove what overrides `/etc/sysctl.d/90-pegaprox-ocfs2.conf`, then `sysctl --system`; [All paths of one node lost](#all-paths-of-one-node-lost) |
-| `paths_degraded` | warning | A datastore LUN runs on fewer than two paths. | [One path lost](#one-path-lost) |
+| `paths_degraded` | warning | A datastore LUN runs on fewer than two paths, or on fewer than its target has portals (it names a portal without an iSCSI session). | [One path lost](#one-path-lost) |
 | `paths_differ_between_nodes` | warning | The nodes see a LUN on different numbers of paths. | Fix the paths of the node with fewer. |
 | `paths_failed` | critical | A datastore LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `placement_half_on_one_array` | warning or info | One array carries half or more of the regions: its outage fences every node. Two arrays at half each are both named: the outage of either one fences every node. Info once acknowledged, an even split only as such. | [Placement over arrays](#placement-over-arrays). Rebalance regions gives two arrays an odd count where the LUNs allow it. |
@@ -1794,6 +1844,8 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `<file> is missing` | either unit | A file PegaProx renders is not there. Repair regions writes domain.conf again; for a datastore's `.conf` open a support bundle. |
 | `<file> has the key <key>, which this version does not know` | either unit | Node scripts and PegaProx differ. Update node scripts. |
 | `<file> is not in a format this version reads` | either unit | As above. |
+| `<target> at <portal> has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in` | SAN unit (not a stop) | A portal of the domain's targets did not take a login at boot, three times after the region LUNs were there either. The node runs on the other paths; the retry timer logs in to it while o2cb runs. Check the portal and the network to it. |
+| `multipathd holds no map over <devices> yet` | SAN unit (not a stop) | A late login brought paths that multipathd had not added to their maps when the wait ended. Check `multipath -ll`. |
 <!-- /unit-messages -->
 
 ## Runbooks
@@ -1812,8 +1864,16 @@ was 15 s), then I/O went on with no error and no heartbeat or o2net line; the gu
 running. The path came back by itself 5 to 12 s after it was reachable again. A clean
 logout of one path caused no pause at all.
 
-**Do:** fix the path. **Do not:** restart multipathd or log out the other path.
-**Check:** the warning clears in the next look; `multipath -ll` shows both paths active.
+A node that booted before its array can come up on fewer paths without any path failing:
+iscsid gave up the login to a portal that answered later, and multipath never saw that
+path. The item then names the portal without a session; the SAN unit and the retry timer
+log in to it again (in the lab, before they did, one node stayed on one path of two for
+hours that way).
+
+**Do:** fix the path; for a portal without a session, `iscsiadm -m node -T <target> -p
+<portal> --login` or wait for the retry timer. **Do not:** restart multipathd or log out
+the other path. **Check:** the warning clears in the next look; `multipath -ll` shows both
+paths active.
 
 ### All paths of one node lost
 
@@ -2052,12 +2112,26 @@ at the fill limit), `kmsg_thin_space_exhausted` when the array runs out.
 **Happens by itself:** at the fill limit PegaProx refuses its own operations that add a
 disk there. When the filesystem is really full, QEMU pauses the guests that write, on every
 node at once (their default for an out-of-space error is to stop). The Proxmox VE GUI and
-CLI do not know the fill lock. A full datastore has not been tested in the lab.
+CLI do not know the fill lock. In the lab at 100 % only the writers that needed new space
+failed: the guest paused, one file create per node got ENOSPC, overwrites went on, nothing
+turned read-only and the kernel logged nothing. Near full the kernel shrinks the local
+alloc windows (`localalloc_throttled`), which free space undoes. A guest lost one write at
+98 % there without any error (under investigation, see [Fill level](#fill-level)):
+`fill_write_risk` says to act before that.
 
 **Do:** free space: delete snapshots, move disks to another datastore (**Move all disks
 off**, `POST .../datastores/<storeid>/evacuate`, moves every disk of a datastore to the
 others of the domain, each held to the fill level of its target), or grow the LUN
 ([Grow a datastore](#grow-a-datastore)). Then `qm resume <vmid>` for the paused guests.
+In the lab the evacuation moved a running VM with 16 GiB of data in 377 s (about 45 MB/s
+on that array) without pausing it, and the moved image matched what the guest saw. A bulk
+copy at the speed of the array stalls the small synchronous writes of the whole domain:
+during the evacuation writers on every node waited up to 12.5 s, and while 93 MB/s were
+written heartbeat writes lagged up to 10.6 s. Proxmox VE limits the speed of disk moves
+per storage: `pvesm set <storage> --bwlimit move=<KiB/s>` on the storage of the datastore
+(also `clone=`, `restore=`, `migration=`, or `default=`; Datacenter, Options, Bandwidth
+Limits for all storages). PegaProx passes no limit of its own with its moves (the
+evacuation, the balancer, Move disk), so that limit holds for them too.
 **Do not:** delete images under `/mnt/pve/<storeid>` before you know whose they are
 (`volumes_without_guest` lists those no guest names). **Check:** `fill_locked` gone (a
 datastore that reached its limit opens again only below the level it names, see
