@@ -195,9 +195,10 @@ covered by tests with simulated nodes only.
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
 | io_uring failing on OCFS2 over multipath | with QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
+| A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
 
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
-heartbeat sits on the data LUNs, the region jobs, adding and removing nodes, grow and
+heartbeat sits on the data LUNs, the region jobs, removing a node that is up, grow and
 rescan, evacuate, the filesystem check and slot jobs, maintenance with leave and rejoin,
 the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
 the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
@@ -362,6 +363,25 @@ timer off the volume ([Discard and the daily trim](#discard-and-the-daily-trim))
 On top of the files: `ocfs2.service` masked, `o2cb.service` enabled, ocfs2-tools held with
 apt, and the units enabled. PegaProx notes what was enabled and masked before the first
 domain, so a teardown sets it back.
+
+The node scripts and the jobs keep state and notes of their own next to the files. A
+teardown (Remove node, the cleanup of a node removed as dead, Remove domain) takes them
+along, except for the records of what stays on the node:
+
+| Path | What it is | After a teardown |
+|---|---|---|
+| `/var/lib/pegaprox/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
+| `/var/lib/pegaprox/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
+| `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
+| `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
+| `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
+| `/run/pegaprox-ocfs2-apt.rc`, `/run/pegaprox-ocfs2-apt.pid` | a package install a job started | removed once that install ended |
+| `/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf` | the drop-in of o2cb as an older PegaProx set it aside for a stop | removed |
+| `/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
+| `/var/lib/pegaprox/ocfs2-ha-maint` | the gate asked HA for maintenance of the node | removed once that maintenance is lifted |
+| `/var/lib/pegaprox/ocfs2-installed` | the files the installer wrote | removed with the last of them |
+| `/var/lib/pegaprox/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
+| `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`, `/var/log/pegaprox-ocfs2-apt.log` | the output of a filesystem check and of a package install | stays, a log |
 
 A kernel check and the kernel pin guard change the boot configuration through
 `proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
@@ -1502,7 +1522,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
 | `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
 | `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
-| `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still runs. | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
+| `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out. | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
 | `domain_unmanaged` | info | An OCFS2 domain runs on the nodes that PegaProx does not manage. | Nothing; it is watched read-only. [PegaProx lost its database](#pegaprox-lost-its-database) |
 | `dropin_missing` | warning | A PegaProx drop-in (o2cb or ocfs2.service) is missing on a node. | Update node scripts. |
 | `fence_method_not_reset` | warning | o2cb fences by panic instead of reset: the restart waits for `kernel.panic`. | o2cb's default is reset: find what changed it on that node. |
@@ -1608,7 +1628,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `node_left_cluster` | critical | A domain node is no node of the Proxmox VE cluster any more. | [Add or remove a node](#add-or-remove-a-node) |
 | `o2cb_not_running` | critical | o2cb does not run the domain on a node. | [A node does not mount](#a-node-does-not-mount) |
 | `o2cb_other_cluster` | critical | A node runs another o2cb cluster. | [A node does not mount](#a-node-does-not-mount) |
-| `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one, and a region that writes still sees it (a node only failed regions keep live is `heartbeat_node_held`). | [Network split](#network-split) |
+| `o2net_not_connected` | critical | A heartbeating node has no o2net connection to another one, and a region that writes still sees it (a node only failed regions keep live is `heartbeat_node_held`). A node that crashed shows it too until the others evict it. | [Network split](#network-split) |
 | `ocfs2_service_not_masked` | warning | ocfs2.service is not masked: its stop runs `umount -a` and kills what holds the mounts. | `systemctl mask ocfs2.service` on that node. |
 | `overcommit_high` | warning | The virtual sizes of the volumes on a datastore add up to a larger share of its size than its overcommit warning allows. | Grow the LUN, move disks to another datastore or raise the warning ([Provisioned space](#provisioned-space)). |
 | `panic_sysctl` | critical | `kernel.panic_on_oops` or `kernel.panic` do not let a fence end in a reboot: the node halts and stays down. | Update node scripts, remove what overrides `/etc/sysctl.d/90-pegaprox-ocfs2.conf`, then `sysctl --system`; [All paths of one node lost](#all-paths-of-one-node-lost) |
@@ -1951,10 +1971,14 @@ and then went on with no failed transaction. HA restarts the HA guests of the de
 in the lab the guest was back after 3:28, on the same node, because the node rebooted
 itself before HA had to fence it. While a heartbeat region is failed, the dead node is not
 evicted until that region is back or removed
-([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)).
+([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)). o2net may drop the
+dead node before the eviction, when it boots again and resets its connections (in the lab
+27 to 28 s after the crash); until the eviction the status can show `o2net_not_connected`
+for it as well.
 
-**Do:** nothing while it recovers. If the node stays dead, remove it as dead
-([Add or remove a node](#add-or-remove-a-node)). **Do not:** start its guests elsewhere
+**Do:** nothing while it recovers. If the node stays dead, remove it as dead once it is
+evicted ([Add or remove a node](#add-or-remove-a-node)); its plan says when it is too early.
+**Do not:** start its guests elsewhere
 by hand. **Check:** recovery items gone, lock waits gone. To keep the stall short: the
 dead time ([The dead time](#the-dead-time)) and `full` for latency-critical guests
 ([Space allocation](#space-allocation)). Guest disk timeouts do not shorten it; they are a
@@ -1970,7 +1994,9 @@ idle timeout of 60 s the side with fewer nodes fences; at an even split the half
 lowest o2cb number stays. With the firewall switched on without the o2net rule every node
 fences. This has not run in the lab. A node that is down and that only a failed region keeps
 counted as heartbeating is no split: that is `heartbeat_node_held`
-([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)).
+([A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone)). Neither is a node
+that crashed and is not evicted yet: its heartbeat slot holds still, and the plan of
+Remove as dead names it `node_not_evicted` ([A node crashed](#a-node-crashed)).
 
 **Do:** fix the link 0 network. **Do not:** switch the firewall on while
 `firewall_rule_missing` shows. **Check:** `o2net_not_connected` gone, every node
@@ -2099,7 +2125,10 @@ have not run in the lab yet.
   and every datastore mounts there; its storages come last. Refused beyond 8 nodes, when
   a datastore has no free slot, and when every o2cb number still free once belonged to a
   removed node (`o2cb_numbers_retired`): those are not handed out again
-  ([The domain](#the-domain)).
+  ([The domain](#the-domain)). A member takes the new node set with
+  `o2cb register-cluster`, which starts and stops no region. Before the first member
+  changes, the new node has to reach TCP 7777 of every member; when it cannot, the add
+  stops there and takes back what it did on the new node.
 - **Remove** (`DELETE .../domain/nodes/<node>`, the Admin role, the password): a node that
   is up. Its storages leave it, its datastores are unmounted (a busy one stops the job),
   o2cb stops there, and only then the members drop it. A domain keeps at least 3 nodes
@@ -2109,10 +2138,51 @@ have not run in the lab yet.
 - **Remove as dead** (`POST .../domain/nodes/<node>/dead`, the node name typed): a node
   that is gone for good, out of the Corosync membership, silent on every region and with
   its journals recovered. Only the members change. This can leave fewer than 3 nodes
-  (`domain_below_three`): add one.
+  (`domain_below_three`): add one. Right after a crash its plan refuses:
+  `node_online_in_pve` while Proxmox VE still lists the node online,
+  `node_still_heartbeating` or `node_not_evicted` while a member still counts its
+  heartbeat (the members evict it after the dead time), `slot_not_recovered` until its
+  journals are replayed. Plan again once the dead time has passed.
+- **A node removed as dead that comes back** with its old files starts o2cb with them.
+  The members do not let it in: its o2cb number is retired, so they refuse its o2net
+  connections as an unknown node, and its mounts fail after 60 s ("Cluster check failed").
+  It does not fence itself and goes on heartbeating in its old slot. The status calls it
+  `dead_node_back`. **Remove** on that node takes away only what PegaProx left there
+  (`cleanup_only`): it stops o2cb where it still runs the domain, removes the files and
+  the state of the node scripts (originals back), unmasks `ocfs2.service`, and sets the
+  panic settings, the apt hold and the unit states back. The members do not change. It is
+  refused while an OCFS2 is mounted there (`ocfs2_mounted`). To have the node in the
+  domain again, **Add** it afterwards: it gets a new o2cb number, never its old one (its
+  Corosync node id is the retired number, so the smallest free number that never left).
 
-A cut-off job leaves the change pending; the same change run again finishes it, and Remove
-takes an unfinished add back. None of the node jobs has run in the lab yet.
+A cut-off job leaves the change pending; the same change run again finishes it, skipping
+the members that switched already, and Remove takes an unfinished add back. After a
+restart of PegaProx the plans refuse until the claim of the cut-off job ran out
+([A change of the domain did not finish](#a-change-of-the-domain-did-not-finish)).
+
+**What the lab measured** on a domain of three nodes with a dead time of 60 s and writers on
+every node:
+
+- Remove as dead: the members evicted the crashed node 64.5 to 64.8 s after the crash and
+  recovered it in 5 s (the journal replay took 6 to 7 ms per datastore). The plans refused
+  until then; the first one that went through answered 2:01 after the crash, and the job
+  was done 2:35 after it (34 s).
+- During the dead time the writers on the other nodes that needed a lock of the dead node
+  waited for the eviction: creates in a shared directory up to 71 s, appending writes up
+  to 43 s, overwrites of written blocks one pause of 6 to 7 s at the eviction. None
+  failed. That is the kernel, the same as by hand ([A node crashed](#a-node-crashed)).
+- The dead node back with its old files behaved as described above; its cleanup took 42 s.
+- An add with TCP 7777 of the members dropped on the new node: the reach failed after
+  46 s, the job took its changes on the new node back and no member changed.
+- An add: no writer on a member paused while the member took the new node set (worst
+  write 28 ms, every region kept running), and when the new node mounted, its DLM join
+  took 12 to 13 ms with no pause on the others (worst write 16 ms).
+- PegaProx killed right after the first member had switched: after the restart the same
+  add finished the change in 76 s and skipped the member that had switched already.
+
+Not run in the lab: Remove of a node that is up (at three nodes only its refusal,
+`domain_would_shrink_below_three`). **Check:** the node list of the domain, no
+`domain_change_pending` or `dead_node_back`, every datastore mounted on every node.
 
 ### Maintenance, reboots and rolling updates
 
@@ -2217,14 +2287,26 @@ say. **Check:** the items clear in the next look.
 
 ### A change of the domain did not finish
 
-**Shows as:** `domain_change_pending`: info while the job named in it still runs,
-critical once that job ended without finishing.
+**Shows as:** `domain_change_pending`: info while the job named in it still holds the claim
+of the domain, critical once that job ended without finishing.
 
 A node or region change notes itself in the database before it touches the first node and
 clears the note at its end. While the note is there, every other change of the domain is
 refused, because the nodes may stand between two states. **Do:** run the same change again
 (the panel offers **Finish**); for an add, **Take back** removes the node again. Repair
 regions takes over a region change whose job ended. **Check:** the item is gone.
+
+**After a restart or a failover of PegaProx** the job that made the change does not run
+any more, but it keeps the claim of the domain until its lease runs out: up to 5 minutes
+after its last renewal, and longer while a command it sent to a node may still run there
+(the lease is pushed past each command's deadline, and a command runs on on the node
+without PegaProx). PegaProx does not let go of the claim sooner: it cannot tell whether
+that command has ended, and a standby that took over cannot tell whether the process of
+the job is gone. Until then the item stays info, the panel offers no **Finish**, and the
+plan of a node change refuses with `domain_job_running`, naming the job and when its claim
+runs out. The job then ends `interrupted`, the item turns critical at the next look, and
+the change can be finished. In the lab the claim ran out 8:29 after PegaProx was killed;
+the next look came 1:45 later, and the finished add took 76 s.
 
 ### PegaProx lost its database
 
@@ -2244,7 +2326,8 @@ version does not take over a whole domain it did not create.
 2. Remove each datastore ([Remove](#remove)).
 3. **Remove domain** (`DELETE .../domain`, the Admin role, the password): refused while it
    has a datastore or anything OCFS2 is mounted. It stops the timers and the watch, stops
-   o2cb, removes what PegaProx wrote (originals come back), releases the apt hold, deletes
+   o2cb, removes what PegaProx wrote (originals come back) and what its node scripts kept,
+   lifts the HA maintenance their gate set, releases the apt hold, deletes
    the firewall rule and the IPSet, and sets o2cb and `ocfs2.service` back to what they
    were. Packages stay installed. The LUNs keep their filesystems and are named.
 4. Clear the LUNs on the array.
