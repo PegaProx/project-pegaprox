@@ -5,8 +5,10 @@ through a real bash, and how a job reads their answers:
               away; ha-maint-release lifts HA maintenance only where the gate noted it asked
               for it, and keeps the note when ha-manager fails; a stop or restart of the SAN
               unit is refused while o2cb runs (o2cb requires it); the heartbeat watch and the
-              trim timer are units the step may touch, a unit outside the list is not
-  verify      each region's number, pin and age, its device and process in configfs, the
+              trim timer are units the step may touch, a unit outside the list is not;
+              state-discard takes what the runs kept for the status off a node the domain
+              leaves, the files of an install that still runs and the notes and logs aside
+  verify     each region's number, pin and age, its device and process in configfs, the
               regions of cluster.conf in their order, the node scripts' stamp, the OCFS2 mounts
               and the o2net peers, each told once; without the stamp, mount or peer line the
               answer is not whole
@@ -111,6 +113,49 @@ def test_the_watch_and_the_trim_timer_are_units_of_the_step(node):
     assert T.parse(call._replace(data=doc, values={'actions': ['start:ssh.service']}), out.returncode,
                    out.stdout)['status'] == 'refused'
     assert T._budget('ha-maint-release') == T.HA_RELEASE_BUDGET
+
+
+def _rel(path, sid='ocfsdata'):
+    return path.lstrip('/').replace('<storeid>', sid)
+
+
+def test_state_discard_takes_what_the_runs_kept_and_leaves_the_notes_and_logs(node):
+    gone = [_rel(p) for p in T.STATE_FILES] + [_rel(T.STATE_FILES[0], 'ocfschain')]
+    kept = {_rel(p): f'{p}\n' for p in T.KEPT_RECORDS}
+    kept.update({_rel(T.UNITS_KEPT): 'o2cb.service=enabled\nocfs2.service=unmasked\n',
+                 'var/lib/pegaprox/ocfs2-sysctl-before': 'panic_on_oops=0\npanic=0\n', HA_MARK: '1764590400\n',
+                 'var/lib/pegaprox/ocfs2-installed': '/etc/ocfs2/cluster.conf\n',
+                 'run/pegaprox-ocfs2/o2cb-50-pegaprox.conf': '[Unit]\n'})
+    for rel in gone:
+        node.f(rel, 'x\n')
+    for rel, text in kept.items():
+        node.f(rel, text)
+    res = _run(node, T.units(['state-discard']))
+    assert res['ok'] and res['actions'][0]['detail'] == f'{len(gone)} removed', res
+    assert [rel for rel in gone if os.path.lexists(node.path(rel))] == []
+    assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-trim'))
+    # the notes the later actions read, the records of what stays on the node, and the
+    # drop-in o2cb-dropin-discard is for
+    assert {rel: node.read(rel) for rel in kept} == kept
+    # nothing left to take is no failure
+    res = _run(node, T.units(['state-discard']))
+    assert res['ok'] and res['actions'][0]['detail'] == '0 removed', res
+
+
+def test_state_discard_leaves_an_install_that_still_runs_its_pid(node):
+    node.f('run/pegaprox-ocfs2-apt.pid', '4242\n')
+    res = _run(node, T.units(['state-discard']))
+    assert res['ok'] and res['actions'][0]['detail'] == '0 removed', res
+    assert node.read('run/pegaprox-ocfs2-apt.pid') == '4242\n'
+
+
+def test_state_discard_does_not_go_through_a_link(node):
+    node.f('etc/elsewhere/keep.state', 'x\n')
+    os.makedirs(node.path('var/lib/pegaprox'), exist_ok=True)
+    os.symlink(node.path('etc/elsewhere'), node.path('var/lib/pegaprox/ocfs2-trim'))
+    res = _run(node, T.units(['state-discard']))
+    assert not res['ok'] and 'symbolic link' in res['error'], res
+    assert node.read('etc/elsewhere/keep.state') == 'x\n'
 
 
 # --- verify ---------------------------------------------------------------------------------

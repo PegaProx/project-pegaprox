@@ -97,7 +97,8 @@ UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegapro
          'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop',
-                 'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release')
+                 'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
+                 'state-discard')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
 # o2cb-stop waits for a reload, the stop and, when o2cb stays up, a second reload
 O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
@@ -110,6 +111,14 @@ UNITS_KEPT = '/var/lib/pegaprox/ocfs2-units-before'
 MAINT_MARKER = '/run/pegaprox/ocfs2-maint'
 # the gate's note that it asked HA for maintenance; ha-maint-release lifts that maintenance
 HA_MARKER = '/var/lib/pegaprox/ocfs2-ha-maint'
+# what the node scripts and steps keep for the status and their own next run; state-discard
+# takes it off a node the domain leaves. The logs and the SAN note stay, as the packages and
+# the iSCSI records they tell of do
+STATE_FILES = ('/var/lib/pegaprox/ocfs2-trim/<storeid>.state', '/var/lib/pegaprox/ocfs2-fsck-<storeid>.result',
+               '/run/pegaprox-ocfs2/hbwatch', '/run/pegaprox-ocfs2-retry.stamp', MAINT_MARKER,
+               '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid')
+KEPT_RECORDS = ('/var/lib/pegaprox/ocfs2-san-added', '/var/log/pegaprox/ocfs2-fsck-<storeid>.log',
+                '/var/log/pegaprox-ocfs2-apt.log')
 # ha-manager gets 30 s, the marker and the answer the rest
 HA_RELEASE_BUDGET = 50
 APT_ACTIONS = ('simulate', 'install', 'hold', 'unhold', 'depends')
@@ -743,7 +752,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|state-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -775,6 +784,11 @@ UNITS_KEPT=$ROOT/var/lib/pegaprox/ocfs2-units-before
 MAINT=$ROOT/run/pegaprox/ocfs2-maint
 # the gate notes here that it asked HA for maintenance of this node
 HA_MARK=$ROOT/var/lib/pegaprox/ocfs2-ha-maint
+# what the trim, fsck, watch, retry and apt runs keep; state-discard takes it along
+TRIM_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
+WATCH_DIR=$ROOT/run/pegaprox-ocfs2
+APT_RC=$ROOT/run/pegaprox-ocfs2-apt.rc
+APT_PID=$ROOT/run/pegaprox-ocfs2-apt.pid
 _doc
 _need ACTIONS
 IFS=, read -r -a acts <<< "${DOC[ACTIONS]}"
@@ -1020,6 +1034,23 @@ _act() {
       fi
       rm -f -- "$HA_MARK" || { WHY="HA maintenance is lifted, but ${HA_MARK#"$ROOT"} could not be removed"; return 1; }
       _ok lifted ;;
+    state-discard)
+      # the domain leaves this node for good: what the runs kept for the status goes with it,
+      # or a later domain here reads an old trim, fsck or watch as its own
+      local f n=0
+      local -a gone=("$TRIM_DIR"/*.state "$ROOT"/var/lib/pegaprox/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch"
+                     "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT")
+      # an install that still runs keeps its two: the next one waits for it by them
+      [ ! -s "$APT_RC" ] || gone+=("$APT_RC" "$APT_PID")
+      for f in "${gone[@]}"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        [ ! -L "${f%/*}" ] || { WHY="${f%/*}"; WHY="${WHY#"$ROOT"} is a symbolic link"; return 1; }
+        rm -f -- "$f" || { WHY="${f#"$ROOT"} could not be removed"; return 1; }
+        n=$((n + 1))
+      done
+      rmdir -- "$TRIM_DIR" 2>/dev/null || true
+      rmdir -- "$WATCH_DIR" 2>/dev/null || true
+      _ok "$n removed" ;;
     *:*)
       v=${A%%:*}; u=${A#*:}
       if [ "$u" = pegaprox-ocfs2-san.service ] && { [ "$v" = stop ] || [ "$v" = restart ]; }; then
@@ -3243,7 +3274,8 @@ def units(actions):
     for good: neither copy in /run comes back), 'leave-hold'
     (writes MAINT_MARKER with the time: the node left its domain), 'leave-release' (removes
     it), 'ha-maint-release' (lifts the HA maintenance the gate asked for, when HA_MARKER says
-    it did), or '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
+    it did), 'state-discard' (removes STATE_FILES, the apt run's two only once it ended), or
+    '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
     pegaprox-ocfs2@<storeid>.service. A stop or restart of the SAN unit is refused on the node
     while o2cb runs. 'trigger' is for pegaprox-ocfs2-retry.service only: its run is queued as its
     timer queues it, and not waited for."""

@@ -9,6 +9,10 @@ everything says it is gone:
   * its journals are recovered: no member recovers it on a datastore, and no slot map still
     lists it
   * any look that cannot be read refuses; the node name is typed, the password given
+  * between the o2net loss and the eviction the members still count the node live without a
+    connection: with its slot holding still that is a node not evicted yet (wait and plan
+    again), not a split; a slot that moves, one that was not read, or another number missing
+    its connection stays the split the status names
 
 Only the members change. It is allowed down to one remaining node, with a warning. A node that
 comes alive between the plan and the job stops it before any member changes.
@@ -20,7 +24,7 @@ import pytest
 import _ocfs2_fake_members as M
 import _ocfs2_node as N
 from _ocfs2_flows import plan
-from pegaprox.core import ocfs2_eval, ocfs2_files as F
+from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_probe
 
 SET = ocfs2_eval.ipset_name(N.CLUSTER)
 
@@ -102,6 +106,64 @@ def test_a_heartbeat_an_o2net_connection_or_a_moving_slot_refuses(e):
     e.c.slot_moves.add(3)
     refused, _pub = _refused(e)
     assert refused == {'node_slot_active'}
+
+
+def _counted(monkeypatch, cut=None):
+    """The members' o2hb still counts node3 live without an o2net connection to it, as after a
+    crash until the eviction; cut: a number node1 lost its connection to as well."""
+    real = ocfs2_probe.probe_nodes
+
+    def probe_nodes(mgr, nodes, full=False, opener=None):
+        got = real(mgr, nodes, full=full, opener=opener)
+        for name, p in got.items():
+            hb = p.get('o2hb') or {}
+            if name == 'node3' or hb.get('state') != 'ok' or hb.get('livenodes') is None:
+                continue
+            hb['livenodes'] = sorted(set(hb['livenodes']) | {3})
+            for r in (hb.get('regions') or {}).values():
+                r['livenodes'] = sorted(set(r.get('livenodes') or ()) | {3})
+            if cut is not None and name == 'node1':
+                hb['connected'] = [k for k in hb['connected'] if k != cut]
+        return got
+    monkeypatch.setattr(ocfs2_probe, 'probe_nodes', probe_nodes)
+    return real
+
+
+@pytest.mark.parametrize('slot', ['empty', 'quiet'])
+def test_a_crashed_node_not_evicted_yet_is_waited_for_not_called_a_split(e, monkeypatch, slot):
+    if slot == 'quiet':
+        e.c.slot_still = {3}
+    real = _counted(monkeypatch)
+    refused, pub = _refused(e)
+    assert refused == {'node_not_evicted'}, pub['refusals']
+    said = [r for r in pub['refusals'] if r['code'] == 'node_not_evicted']
+    assert sorted(r['node'] for r in said) == ['node1', 'node2']
+    assert all('offline' in r['message'] and 'dead time (120 s)' in r['message'] and 'plan again' in r['message']
+               and 'fences' not in r['message'] for r in said)
+    # evicted, the same plan goes through
+    monkeypatch.setattr(ocfs2_probe, 'probe_nodes', real)
+    refused, pub = _refused(e)
+    assert not refused, pub['refusals']
+
+
+def test_a_slot_that_moves_or_was_not_read_stays_a_split(e, monkeypatch):
+    _counted(monkeypatch)
+    e.c.slot_moves.add(3)
+    refused, _pub = _refused(e)
+    assert {'o2net_not_connected', 'node_slot_active'} <= refused and 'node_not_evicted' not in refused
+    e.c.slot_moves.clear()
+    e.c.fail[('node1', 'slotwatch')] = 'debugfs is not mounted'
+    refused, _pub = _refused(e)
+    assert {'o2net_not_connected', 'dead_guard_unreadable'} <= refused and 'node_not_evicted' not in refused
+
+
+def test_another_lost_connection_stays_a_split(e, monkeypatch):
+    _counted(monkeypatch, cut=2)
+    refused, pub = _refused(e)
+    got = {(r['code'], r['node']) for r in pub['refusals']}
+    assert got == {('o2net_not_connected', 'node1'), ('node_not_evicted', 'node2')}, pub['refusals']
+    split = next(r for r in pub['refusals'] if r['code'] == 'o2net_not_connected')
+    assert 'node(s) 2 3' in split['message'] and 'fences one side' in split['message']
 
 
 def test_a_look_that_cannot_be_read_refuses(e):

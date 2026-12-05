@@ -58,7 +58,10 @@ def test_a_heartbeat_without_its_o2net_connection():
     probes = N.domain(full=False, per_node={1: {'connected': '2'}})
     got, res = _items(MANAGED, probes)
     assert got == [('o2net_not_connected', 'critical', 'node1')]
-    assert next(i for i in res['items'] if i['code'] == 'o2net_not_connected')['numbers'] == [3]
+    split = next(i for i in res['items'] if i['code'] == 'o2net_not_connected')
+    assert split['numbers'] == [3]
+    # a crashed node looks the same until its eviction, and the text says so
+    assert 'fences one side' in split['message'] and 'until the others evict it' in split['message']
     # a kernel that does not tell its peers is no lost connection
     probes = N.domain(full=False, per_node={1: {'connected': '?'}})
     assert _items(MANAGED, probes)[0] == []
@@ -150,12 +153,15 @@ def test_remove_node_cleans_a_dead_node_that_came_back_once_nothing_is_mounted(e
     pub = plan(e, 'node-remove', {'node': 'node3'}).public()
     assert [r['code'] for r in pub['refusals']] == ['ocfs2_mounted']
     back.mounts = {}
+    back.trim_states = {'ocfsdata': {'RESULT': 'trimmed'}}
     pub = plan(e, 'node-remove', {'node': 'node3'}).public()
     assert pub['ok'] and pub['facts']['mode'] == 'cleanup', pub['refusals']
     assert [s['id'] for s in pub['steps']] == ['units', 'o2cb', 'teardown']
     row = M.run(e, 'node-remove', {'node': 'node3'})
     assert row['state'] == 'done', row
     assert not back.online and not M.FF.pegaprox_files(back) and back.fstab == {}
+    # the trim state of its datastores too, which the lab found left over
+    assert back.trim_states == {}
     # the members were not asked to change: the node was no member any more
     assert len(M.calls_of(e, 'member')) == 2
     entry = _look(e)

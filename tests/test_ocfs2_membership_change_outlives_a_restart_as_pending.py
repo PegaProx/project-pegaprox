@@ -9,15 +9,20 @@ domain row (core/ocfs2_members.py, ocfs2_state.set_pending):
   * the same op run again finishes it: members that run the new set already are written but
     not registered again; Remove node takes an unfinished add back, and retires the number
     only where a member had registered it
+  * while the job that made the change still holds the claim of the domain (it runs, or a
+    restart cut it off and its lease covers what it sent), every node plan refuses and says
+    until when the claim runs; once its lease ran out the plan offers the change again
 
 MK Dec 2026
 """
+import time
+
 import pytest
 
 import _ocfs2_fake_members as M
 import _ocfs2_node as N
 from _ocfs2_flows import CID, plan
-from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_state, ocfs2_steps
+from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs, ocfs2_state, ocfs2_steps
 
 PARAMS = {'node': 'node4', 'packages': False}
 
@@ -86,6 +91,52 @@ def test_the_same_add_run_again_finishes_it(e):
     assert d['pending'] is None and [n['node'] for n in d['nodes']][-1] == 'node4'
     for n in ('node1', 'node2', 'node3', 'node4'):
         assert M.configfs_nodes(e, n) == ['node1', 'node2', 'node3', 'node4']
+
+
+def test_a_change_whose_job_still_holds_the_claim_is_not_offered_until_the_claim_runs_out(e):
+    _cut_after(e, 'node1', 'member')
+    M.run(e, 'node-add', PARAMS)
+    e.c.on_call = None
+    pend = M.domain()['pending']
+    # the job of a process that is gone: its row runs on until its lease covered what it sent
+    jid = ocfs2_state.start_job(CID, 'node-add', ocfs2_jobs.claim_of(CID, N.CLUSTER), 'elsewhere:1', 500,
+                                domain=N.CLUSTER)
+    assert ocfs2_state.set_pending(N.CLUSTER, CID, dict(pend, job_id=jid), expect=pend)
+    pub = plan(e, 'node-add', PARAMS).public()
+    assert not pub['ok'] and [r['code'] for r in pub['refusals']] == ['domain_job_running'], pub['refusals']
+    said = pub['refusals'][0]['message']
+    until = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ocfs2_state.get_job(jid, CID)['lease_until']))
+    assert f'Adding node4 to the domain is still claimed by its job {jid}' in said and until in said
+    # the start it would have offered is refused the same way, and so is any other node change
+    with pytest.raises(ocfs2_jobs.Refused) as refused:
+        ocfs2_jobs.Run(CID, 'node-add', domain=N.CLUSTER).start()
+    assert refused.value.code == 'claim_held'
+    pub = plan(e, 'node-remove', {'node': 'node4'}).public()
+    assert [r['code'] for r in pub['refusals']] == ['domain_job_running'], pub['refusals']
+    assert f'still claimed by its job {jid}' in pub['refusals'][0]['message']
+    # read again under that job's own claim it is no refusal
+    assert 'domain_job_running' not in {r['code'] for r in FL.make_plan('node-add', CID, e.mgr, PARAMS,
+                                                                        job_id=jid).refusals}
+    # the lease ran out and nothing swept it yet: the start sweeps it, so the plan offers it
+    ocfs2_state.get_db().conn.execute('UPDATE ocfs2_jobs SET lease_until = ? WHERE id = ?',
+                                      (int(time.time()) - 1, jid))
+    pub = plan(e, 'node-add', PARAMS).public()
+    assert pub['ok'] and pub['facts']['mode'] == 'resume', pub['refusals']
+    row = M.run(e, 'node-add', PARAMS)
+    assert row['state'] == 'done', row
+    assert ocfs2_state.get_job(jid, CID)['state'] == 'interrupted' and M.domain()['pending'] is None
+
+
+def test_any_job_on_the_claim_of_the_domain_holds_a_node_change_back(e):
+    jid = ocfs2_state.start_job(CID, 'datastore-grow', ocfs2_jobs.claim_of(CID, N.CLUSTER), 'here:1', 300,
+                                domain=N.CLUSTER)
+    pub = plan(e, 'node-add', PARAMS).public()
+    assert [r['code'] for r in pub['refusals']] == ['domain_job_running'], pub['refusals']
+    assert f'The job datastore-grow ({jid}) holds the claim of the domain' in pub['refusals'][0]['message']
+    # a job of the cluster before it had a domain is another claim
+    ocfs2_state.finish_job(jid, 'done')
+    ocfs2_state.start_job(CID, 'domain-create', ocfs2_jobs.claim_of(CID), 'here:1', 300)
+    assert plan(e, 'node-add', PARAMS).public()['ok']
 
 
 def test_remove_node_takes_back_an_add_and_retires_the_number_it_spent(e):

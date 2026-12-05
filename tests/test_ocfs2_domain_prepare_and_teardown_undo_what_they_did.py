@@ -9,7 +9,9 @@ kernel included, and names the LUNs that carry a filesystem now. Tearing a domai
 the reverse, refused while a datastore is there or anything is mounted, deletes the
 firewall rule by position only with the digest of the list it read, and puts the domain
 back when it fails half way. One that ends with the nodes clean and the row still there says
-so, and a second teardown finishes it.
+so, and a second teardown finishes it. What the node scripts kept for the status goes too, and
+the HA maintenance their gate asked for is lifted; neither is worth writing the domain back
+when it fails, so that is left to the admin.
 
 MK Nov 2026
 """
@@ -343,9 +345,17 @@ def standing(db, monkeypatch):
 
 
 def test_a_teardown_takes_everything_off_and_names_the_heartbeat_luns(standing):
+    for node in standing.c.nodes.values():
+        node.trim_states = {'ocfsdata': {'RESULT': 'trimmed'}}
+    standing.c.nodes['node2'].ha_marker = True
     row = run_job(standing, 'domain-delete', {})
     assert row['state'] == 'done', row
     _clean(standing, tuple(N.HB))
+    # what the node scripts kept goes, and the HA maintenance their gate asked for is lifted
+    for n, node in standing.c.nodes.items():
+        assert node.trim_states == {} and not node.ha_marker, n
+        assert (n, 'units:state-discard', None) in standing.c.calls and (n, 'units:ha-maint-release', None) in \
+            standing.c.calls, n
     last = [s for s in row['steps'] if s['step'] == 'database'][0]
     assert all(w in last['message'] for w in N.HB)
     stops = [c for c in standing.c.calls if c[1] == 'units:o2cb-stop']
@@ -388,6 +398,15 @@ def test_a_teardown_that_fails_puts_the_domain_back(standing, fail):
     assert standing.pve.ipsets
     for n, node in standing.c.nodes.items():
         assert node.kernel == KERNEL_OCFS2 and node.held == {'ocfs2-tools'}, n
+
+
+def test_state_the_teardown_cannot_take_is_left_to_the_admin_not_rolled_back(standing):
+    standing.c.fail[('node2', 'units:state-discard')] = 'read-only file system'
+    row = run_job(standing, 'domain-delete', {})
+    assert row['state'] == 'partial', row
+    assert 'node2 by hand' in row['error'] and 'read-only file system' in row['error'], row
+    assert not ocfs2_state.list_domains(CID)
+    assert not [s for s in row['steps'] if s['step'] == 'rollback']
 
 
 def test_a_rule_another_admin_moves_meanwhile_is_not_the_one_deleted(standing):

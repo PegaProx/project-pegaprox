@@ -116,6 +116,7 @@ class Node:
         self.ha_marker = False         # the gate asked HA for maintenance of this node
         self.fsck_units = {}           # storeid -> active state of its pegaprox-ocfs2-fsck@ unit
         self.results = {}              # storeid -> {KEY: value} of its last fsck run here
+        self.trim_states = {}          # storeid -> what its last daily trim here kept
 
     # --- what the node runs -----------------------------------------------------------------
 
@@ -626,6 +627,11 @@ class FakeShell:
         if a == 'ha-maint-release':
             self.said = 'lifted' if n.ha_marker else 'no marker'
             n.ha_marker = False
+            return None
+        if a == 'state-discard':
+            gone = len(n.results) + len(n.trim_states) + (n.maint_marker is not None)
+            n.results, n.trim_states, n.maint_marker = {}, {}, None
+            self.said = f'{gone} removed'
             return None
         verb, unit = a.split(':', 1)
         if unit == 'pegaprox-ocfs2-san.service' and verb in ('stop', 'restart') and n.online:

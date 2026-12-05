@@ -32,10 +32,11 @@ job and the note back to what it was.
 
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_files, ocfs2_flows, ocfs2_state, ocfs2_steps
+from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_files, ocfs2_flows, ocfs2_jobs, ocfs2_state, ocfs2_steps
 from pegaprox.background import ocfs2_health
 
 log = logging.getLogger(__name__)
@@ -170,9 +171,43 @@ def _pending_text(pend):
     return f"{what} (job {pend.get('job_id')}) has not finished"
 
 
+def _claimed(p, d):
+    """True, with a refusal, while a job other than the one this plan is read for holds the
+    claim of the domain: the start would be refused until that job ends. A job that runs
+    renews its lease; one a restart or a failover cut off keeps it until it runs out, since
+    the commands it sent run on on the nodes without it (core/ocfs2_jobs.py). A lease that
+    ran out already is the start's to sweep away."""
+    try:
+        rows = ocfs2_state.running_jobs(p.cid)
+    except Exception as e:
+        log.warning(f"[OCFS2] running jobs of {p.cid} unreadable: {e}")
+        p.add(_item('jobs_unreadable', 'refusal', 'The running OCFS2 jobs could not be read.'))
+        return True
+    claim, now = ocfs2_jobs.claim_of(p.cid, d['name']), int(time.time())
+    pend = d.get('pending') or {}
+    for r in rows:
+        if r['claim'] != claim or r['id'] == p.ctx.get('job_id') or (r.get('lease_until') or 0) < now:
+            continue
+        until = datetime.fromtimestamp(r['lease_until'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        if r['id'] == pend.get('job_id'):
+            what = ocfs2_eval.PENDING_WHAT.get(pend.get('kind'), 'A change of the domain').format(node=pend.get('node'))
+            what = f"{what} is still claimed by its job {r['id']}"
+        else:
+            what = f"The job {r['kind']} ({r['id']}) holds the claim of the domain"
+        p.add(_item('domain_job_running', 'refusal',
+                    f"{what}: a start is refused until that job ends. Its claim runs to {until} for now: a job that "
+                    f"runs renews it, one that a restart or a failover of PegaProx cut off keeps it until then, when "
+                    f"what it sent to the nodes is over. Plan again once it has run out."))
+        return True
+    return False
+
+
 def _mode(p, d, node):
     """How this op takes the domain: 'fresh', or 'resume', 'takeback', 'takeover' of the change
-    the row notes as unfinished; None with a refusal for one it may not take on."""
+    the row notes as unfinished; None with a refusal for one it may not take on, or while a job
+    holds the domain."""
+    if _claimed(p, d):
+        return None
     pend = d.get('pending')
     if not pend:
         return 'fresh'
@@ -937,13 +972,16 @@ def _plan_node_dead(p, reaches):
     number, ip = me['number'], me['ip']
     d_new = ocfs2_files.with_nodes(d, [r for r in rows if r['node'] != node])
     probes = ocfs2_flows._probe(mgr, remaining, online, full=False)
-    # judged without the dead one: its missing heartbeat is the point, not a reason to refuse
-    _sound(p, _without(d, node), probes, storages, cnodes, allow=('domain_change_pending',) if pend else ())
+    # judged without the dead one: its missing heartbeat is the point, not a reason to refuse.
+    # A lost o2net connection is judged once the guard has read the slot (_unconnected)
+    allow = ('domain_change_pending',) if pend else ()
+    sound = _sound(p, _without(d, node), probes, storages, cnodes, allow=allow + ('o2net_not_connected',))
     readable = {n: x for n, x in probes.items() if x.get('readable')}
     ocfs2_flows.scripts_refusals(p, probes, remaining, 'a node change of the domain')
     _o2net_items(p, probes, remaining)
     guard = _dead_guard(mgr, remaining, number, d)
     p.add(guard['items'])
+    _unconnected(p, sound, node, number, guard, d)
     recovery = _recovery_items(p, mgr, d, node, readable, remaining)
     ha = reads.list('/cluster/ha/status/current')
     if ha is None:
@@ -985,6 +1023,28 @@ def _plan_node_dead(p, reaches):
     p.step('database', f'Forget {node} as a node of the domain; its number is not handed out again')
     p.step('settle', 'domain.conf with the hash of the new node set only, on every node')
     p.step('firewall', f"Take {node} out of the IPSet {ocfs2_eval.ipset_name(d['name'])}")
+
+
+def _unconnected(p, sound, node, number, guard, d):
+    """The o2net_not_connected items of a node-dead plan's sound check. A member that misses
+    the connection to the dead node alone, while that node's slot holds still on every region
+    LUN, waits for its eviction: o2net drops a node on the idle timeout or when it boots
+    again, o2hb only once its heartbeat was silent for the dead time. Another number, a slot
+    that moves or one that was not read is a split, as the status says."""
+    slots = {u: v for f in guard['facts'].values() for u, v in (f.get('slots') or {}).items()}
+    still = bool(slots) and all(v in ('quiet', 'empty') for v in slots.values())
+    for it in sound['items']:
+        if it['code'] != 'o2net_not_connected' or it['severity'] not in ('critical', 'warning'):
+            continue
+        n = it.get('node')
+        if not still or it.get('numbers') != [number]:
+            p.add(_item(it['code'], 'refusal', it['message'], n))
+        else:
+            p.add(_item('node_not_evicted', 'refusal',
+                        f"{n} still counts o2cb node {number} as heartbeating, without an o2net connection to it: "
+                        f"Proxmox VE lists {node} offline and its heartbeat slot holds still, so it went away and "
+                        f"is not evicted yet. The members evict it once its heartbeat has been silent for "
+                        f"the dead time ({ocfs2_eval.dead_time(d['threshold'])} s); plan again after that.", n))
 
 
 def _recovery_items(p, mgr, d, node, readable, members):
@@ -1327,9 +1387,10 @@ def _settle(run, shells, nodes, d):
 
 def _strip_node(run, shells, node, d, b):
     """What PegaProx put on a node that leaves the domain taken away: its files (originals
-    back), the fstab lines of the datastores, the drop-in, the mask of ocfs2.service, the panic
-    settings, HA maintenance the gate asked for, the apt hold, and last the unit states noted
-    before the domain. Never raises: what fails is logged and said for the admin."""
+    back), the fstab lines of the datastores, the drop-in, what the node scripts kept for the
+    status, the mask of ocfs2.service, the panic settings, HA maintenance the gate asked for,
+    the apt hold, and last the unit states noted before the domain. Never raises: what fails
+    is logged and said for the admin."""
     left = []
     step = 'teardown'
     try:
@@ -1348,13 +1409,15 @@ def _strip_node(run, shells, node, d, b):
         ocfs2_flows._fstab_orig_left(run, step, {node: res})
     else:
         left.append(f"remove the PegaProx files and fstab lines from {node} by hand ({res.get('error')})")
-    res = ocfs2_flows._on(shells, [node], ocfs2_steps.units(['o2cb-dropin-discard', 'unmask:ocfs2.service',
-                                                             'daemon-reload', 'sysctl-restore', 'ha-maint-release']))[node]
+    res = ocfs2_flows._on(shells, [node], ocfs2_steps.units(['o2cb-dropin-discard', 'state-discard',
+                                                             'unmask:ocfs2.service', 'daemon-reload', 'sysctl-restore',
+                                                             'ha-maint-release']))[node]
     if res.get('ok'):
-        run.log(step, 'ok', f'ocfs2.service unmasked, panic settings back and HA maintenance lifted on {node}')
+        run.log(step, 'ok', f'State of the node scripts removed, ocfs2.service unmasked, panic settings back and HA '
+                            f'maintenance lifted on {node}')
     else:
-        left.append(f"unmask ocfs2.service, set the panic settings back and lift HA maintenance on {node} by hand "
-                    f"({res.get('error')})")
+        left.append(f"remove the state of the node scripts, unmask ocfs2.service, set the panic settings back and "
+                    f"lift HA maintenance on {node} by hand ({res.get('error')})")
     held = sorted(set(d.get('held') or []) | {ocfs2_flows.HOLD_ALWAYS})
     res = ocfs2_flows._on(shells, [node], ocfs2_steps.apt('unhold', held))[node]
     if res.get('ok'):
@@ -1950,7 +2013,9 @@ def items(look):
             if split:
                 out.append(E.item('o2net_not_connected', 'critical',
                                   f"{n} sees node(s) {' '.join(map(str, split))} heartbeat without an o2net connection: "
-                                  f"o2quo fences one side within the idle timeout.", node=n, numbers=split))
+                                  f"o2quo fences one side within the idle timeout. A node that crashed shows the same "
+                                  f"until the others evict it, about the dead time after the crash.", node=n,
+                                  numbers=split))
             if held:
                 gone = sorted(held)
                 who = ', '.join(f'node {k} ({names_of[k]})' if k in names_of else f'node {k}' for k in gone)

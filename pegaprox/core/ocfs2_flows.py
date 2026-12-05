@@ -1608,8 +1608,9 @@ def _plan_domain_delete(p, reaches):
                        if lun.get('former_storeid') else '.')))
     p.step('timers', 'Stop and disable the timers and the heartbeat watch, disable the gate and SAN units')
     p.step('o2cb', 'Stop o2cb with its drop-in taken aside, on every node')
-    p.step('files', f'Remove what PegaProx wrote (originals it kept come back), unmask ocfs2.service; '
-                    f'{ocfs2_files.FSTAB_ORIG} goes where it still matches /etc/fstab')
+    p.step('files', f'Remove what PegaProx wrote (originals it kept come back) and what its node scripts kept, '
+                    f'unmask ocfs2.service, lift HA maintenance their gate set; {ocfs2_files.FSTAB_ORIG} goes where '
+                    f'it still matches /etc/fstab')
     p.step('hold', 'Release the apt hold')
     p.step('firewall', f"Delete the firewall rule and the IPSet {ocfs2_eval.ipset_name(d['name'])}")
     p.step('database', 'Forget the domain')
@@ -2444,6 +2445,17 @@ def run_domain_delete(run, plan):
         res = _on(shells, nodes, ocfs2_steps.units(['o2cb-dropin-discard', 'unmask:ocfs2.service', 'daemon-reload',
                                                      'sysctl-restore']))
         _require(run, step, res, 'ocfs2.service unmasked, systemd reloaded, panic settings back')
+        # what the node scripts kept and the HA maintenance their gate asked for: neither is
+        # worth writing the whole domain back, so what fails there is left to the admin
+        res = _on(shells, nodes, ocfs2_steps.units(['state-discard', 'ha-maint-release']))
+        bad = sorted(n for n, r in res.items() if not r.get('ok'))
+        state_left = ''
+        if bad:
+            state_left = (f"Remove the state of the node scripts and lift the HA maintenance their gate set on "
+                          f"{', '.join(bad)} by hand ({res[bad[0]].get('error')}).")
+            run.log(step, 'failed', state_left)
+        else:
+            run.log(step, 'ok', 'State of the node scripts removed, HA maintenance their gate set lifted')
 
         step = 'hold'
         run.check(step)
@@ -2482,7 +2494,7 @@ def run_domain_delete(run, plan):
         # it again. With the domain gone, what cannot be set back is left to the admin
         step = 'unit-states'
         units_left = _unit_states_back(run, shells, nodes)
-        left = ' '.join(x for x in (fw_left, units_left) if x)
+        left = ' '.join(x for x in (state_left, fw_left, units_left) if x)
         _audit(run, 'ocfs2.domain.delete', f"{what} removed; the heartbeat LUNs {hb} keep their filesystem"
                + (f'. {left}' if left else ''))
         run.finish('partial' if left else 'done', left)

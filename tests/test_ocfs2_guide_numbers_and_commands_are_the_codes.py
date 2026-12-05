@@ -11,8 +11,9 @@ import pytest
 
 from pegaprox.background import ocfs2_health
 from pegaprox.core import (ocfs2_bundle, ocfs2_datapath, ocfs2_eval as E, ocfs2_files as F, ocfs2_flows as FL,
-                           ocfs2_guest_timeouts as GT, ocfs2_kernels, ocfs2_kq as Q, ocfs2_maint, ocfs2_offline,
-                           ocfs2_provision as P, ocfs2_regions, ocfs2_state as S, ocfs2_watch)
+                           ocfs2_guest_timeouts as GT, ocfs2_jobs as J, ocfs2_kernels, ocfs2_kq as Q, ocfs2_maint,
+                           ocfs2_offline, ocfs2_provision as P, ocfs2_regions, ocfs2_state as S, ocfs2_steps as T,
+                           ocfs2_watch)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GIB = 1024 ** 3
@@ -90,6 +91,7 @@ def expected():
         ('localalloc', f'min({E.LA_MAX_MB} MB, volume size / (4 x nodes))'),
         ('localalloc floor', f"kernel's own {E.LA_KERNEL_DEFAULT_MB} MB"),
         ('jobs kept', f'kept {S.JOB_KEEP_DAYS} days'),
+        ('job lease', f'up to {J.LEASE // 60} minutes after its last renewal'),
         ('job states', ', '.join(f'`{s}`' for s in S.JOB_STATES[:-1]) + f' or `{S.JOB_STATES[-1]}`'),
         ('o2net idle', f'o2net idle timeout of {F.IDLE_TIMEOUT_MS // 1000} s'),
         ('o2cb defaults', f'idle {F.IDLE_TIMEOUT_MS} ms, keepalive and reconnect {F.KEEPALIVE_DELAY_MS} ms'),
@@ -126,6 +128,8 @@ def expected():
     out += [(f'switch {s}', f'`{s}`') for s in S.SWITCHES]
     out += [(f'package {p}', p) for p in E.REQUIRED_PACKAGES]
     out += [(f'node file {p}', f'`{p}`') for p in sorted(F.ALLOWED)]
+    # what a teardown takes along, and what it leaves
+    out += [(f'node state {p}', f'`{p}`') for p in T.STATE_FILES + T.KEPT_RECORDS]
     out.append(('fstab', ','.join(F.FSTAB_OPTIONS).replace('{la}', '<mb>')))
     steps = _read('pegaprox', 'core', 'ocfs2_steps.py')
     mkfs = re.search(r'mkfs\.ocfs2 (-b 4K -C 1M -T vmstore -J block64) -N "\$\{DOC\[SLOTS\]\}"', steps)

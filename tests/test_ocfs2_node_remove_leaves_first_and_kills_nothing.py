@@ -7,7 +7,8 @@
     node gets back what the job took (units, mounts, storages)
   * afterwards the row and its number are gone (the number retired, never handed out again),
     its address leaves the IPSet, and what PegaProx left on the node is taken away: files with
-    their originals back, fstab lines, mask, panic settings, apt hold, unit states as noted
+    their originals back, fstab lines, what the node scripts kept for the status, mask, panic
+    settings, apt hold, unit states as noted
   * a domain keeps three nodes; a guest on the node with a disk on the datastores, or an fsck
     that runs there, refuses; an HA rule that keeps such a guest there is a warning
 
@@ -73,6 +74,8 @@ def test_the_node_leaves_first_and_the_members_drop_it_after(e):
 
 
 def test_afterwards_the_number_is_retired_and_the_node_is_clean(e):
+    fourth = e.c.nodes['node4']
+    fourth.trim_states = {'ocfsdata': {'RESULT': 'trimmed'}}
     row = M.run(e, 'node-remove', {'node': 'node4'})
     assert row['state'] == 'done', row
     d = M.domain()
@@ -80,8 +83,9 @@ def test_afterwards_the_number_is_retired_and_the_node_is_clean(e):
     assert [(r['number'], r['node'], r['how']) for r in d['retired']] == [(4, 'node4', 'removed')]
     assert d['generation'] == F.generation(d)
     assert '192.0.2.14' not in e.pve.ipsets[SET]['cidrs']
-    fourth = e.c.nodes['node4']
     assert not fourth.online and fourth.mounts == {} and not FF.pegaprox_files(fourth) and fourth.fstab == {}
+    # what the node scripts kept for the status went with them
+    assert fourth.trim_states == {} and ('node4', 'units:state-discard', None) in e.c.calls
     assert fourth.files[F.O2CB_DEFAULTS] == FF.O2CB_PACKAGE_DEFAULT
     assert fourth.held == set() and fourth.kernel == FF.KERNEL_OWN and fourth.units['ocfs2.service'][0] != 'masked'
     assert fourth.units['pegaprox-ocfs2-retry.timer'][1] == 'inactive'
