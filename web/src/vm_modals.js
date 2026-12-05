@@ -8651,7 +8651,8 @@
                                 )}
                                 {clusters.length > 0 && (
                                     <InventoryCsvButton clusters={clusters} addToast={addToast} label={t('inventoryCsv')}
-                                        className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-darker rounded-lg text-sm text-gray-200 hover:bg-proxmox-hover border border-proxmox-border transition-colors disabled:opacity-50" />
+                                        className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-darker rounded-lg text-sm text-gray-200 hover:bg-proxmox-hover border border-proxmox-border transition-colors disabled:opacity-50"
+                                        withDisks />
                                 )}
 
                                 {/* alerts */}
