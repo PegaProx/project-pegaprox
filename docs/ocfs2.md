@@ -193,6 +193,7 @@ covered by tests with simulated nodes only.
 | All paths of one node down | by hand |
 | Space allocation modes, the cost of writing new space, reflink, discard and fstrim | by hand |
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
+| Direct writes that grow a file: the lost write and the old data, and which disk layouts avoid it | by hand, with QEMU |
 | io_uring failing on OCFS2 over multipath | with QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
@@ -204,8 +205,8 @@ covered by tests with simulated nodes only.
 heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
 off half way, the filesystem check and slot jobs,
 maintenance with leave and rejoin, the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
-the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the daily
-trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
+the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the image
+lengths the status reads, the daily trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
 and the kernel pin guard. The sections on them say so again.
 
 ## How it works
@@ -926,6 +927,21 @@ The panel says so wherever a check on this cluster rates a kernel. A check rates
 release for this cluster only; another release of the same series is not rated by it, and
 neither is the same release on another cluster.
 
+### Known issues of a kernel
+
+PegaProx keeps a list of OCFS2 issues it works around rather than refuses, with the kernels
+each was seen on (`issues` in `GET /api/ocfs2/kernels`). An issue counts for every kernel
+until a kernel that carries its fix is marked for its series, and only a kernel that ran in
+PegaProx's own tests can be marked. The status names each issue once, with the nodes that
+run an affected kernel (`kernel_known_issue`, info), and the plan of a kernel check says
+that the check does not test for it (`kq_known_issue`): a pass rates the kernel, not the
+issue.
+
+One issue is listed: a direct write that grows a file can be lost, and the cluster it
+allocates can show old data of a deleted file. It was seen on 7.0.2-6, 7.0.14-26 and
+7.0.14-30; a fix is being reported upstream, and no kernel is known to carry one yet. What
+keeps the guests clear of it is in [Space allocation](#space-allocation).
+
 ### The plan refuses
 
 <!-- kq-refusals -->
@@ -1225,6 +1241,20 @@ Chosen per datastore when it is created, and fixed once the Proxmox VE storage e
 Both stay thin on the array. The pauses were measured from outside the guest, by ping,
 because a guest cannot see its own stop.
 
+The two differ with the kernel issue of growing images ([Space allocation](#space-allocation)):
+
+- **Inside the qcow2**, a snapshot shares every cluster of the disk with the image, so each
+  later write that changes one takes a new cluster at the end of the file, with `metadata`
+  too. While a snapshot exists the image grows again and its writes are exposed. The same
+  holds for a backup tool that takes a snapshot of the VM first, for as long as the snapshot
+  is there.
+- **As a volume chain**, the guest writes into a new overlay file. Proxmox VE creates it with
+  the preallocation of the storage (and with 128 KiB clusters and subclusters), so with
+  `metadata` the overlay has its full length from the start and stays clear of the issue.
+  This was read in the Proxmox VE source (libpve-storage-perl 9.1.13, the version the lab
+  runs, and 9.1.26), not run in the lab; neither was how long a snapshot of a large disk takes
+  then, nor what deleting a snapshot of a chain writes.
+
 ### Space allocation
 
 How a new disk takes its space, per datastore (`preallocation`). The choice reaches new
@@ -1232,18 +1262,23 @@ disks only. Measured in the lab, 4 KiB writes each into new space, relative to t
 
 | Mode | What it does | Small first writes | After a node crash |
 |---|---|---|---|
-| `off`, thin (default) | the disk grows as the guest writes, at the end of the image | 1 | writes into new space wait the whole dead time |
-| `metadata` | the qcow2 tables are written at creation, the data stays thin | 8.2 times slower | as thin |
+| `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 8.2 times slower; 1.3 times with subclusters | as thin |
 | `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 6.1 times slower | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s |
 | `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 6.5 s in the lab |
+| `off`, thin | the disk grows at the end of the image as the guest writes; only with your acknowledgement, see below | 1 | writes into new space wait the whole dead time |
 
 - Overwrites of written blocks cost the same in every mode, and the same as on ext4 on
   the same array. Sequential first writes of thin reached 93 % of ext4.
-- `metadata` and `falloc` write into scattered holes, the slowest pattern on OCFS2;
-  `metadata` is what Proxmox VE uses for Directory storages by default. The status warns
-  for both (`storage_preallocation_mode`).
-- `falloc` keeps the datastore from running full under a guest, and that is all it gives.
-  It needs unwritten extents in the filesystem (`falloc_needs_unwritten`).
+- `metadata` and `falloc` write into scattered holes, the slowest pattern on OCFS2:
+  16384 small writes into empty space took 126.5 s with `metadata`, 93.3 s with `falloc`
+  and 15.4 s thin. With 128 KiB clusters and subclusters `metadata` took 20.0 s, measured on
+  images of that layout made by hand: it is the layout the datastore option **Subclusters**
+  gives the disks PegaProx makes ([Subcluster disks](#subcluster-disks)), and the one
+  Proxmox VE gives every overlay of a volume chain. `metadata` is what Proxmox VE uses for
+  Directory storages by default. The status names the mode of each storage
+  (`storage_preallocation_mode`).
+- `falloc` keeps the datastore from running full under a guest. It needs unwritten extents
+  in the filesystem (`falloc_needs_unwritten`).
 - `full` is the choice for latency-critical guests. It costs time at creation, since the
   whole size is written once at the write speed of the array (the lab array compresses
   zeros, so its time says nothing about other arrays), and the whole size on arrays that do
@@ -1254,6 +1289,51 @@ disks only. Measured in the lab, 4 KiB writes each into new space, relative to t
 
 Every guest on a datastore shares its stall after a node crash. Several smaller datastores
 keep that stall to fewer guests; put the guests that cannot wait on `full`.
+
+**Growing images and the current kernels.** On the kernels the lab ran (7.0.2-6, 7.0.14-26
+and 7.0.14-30) OCFS2 can lose a direct write that grows a file: the guest is told the write
+is done, and the space the write allocated can show its old contents instead, which can be a
+deleted file of another guest. Nothing is logged, and the fill level plays no part: the lab
+reproduced it at 5 %, 20 to 30 % and 89 to 99 % full, in local and in cluster mode. It hits
+images that grow while the guest writes with cache=none or directsync, cache=none being the
+Proxmox VE default: a thin qcow2, and a raw file that grows. A fix is being reported
+upstream; until a kernel is known to carry it, every kernel counts as affected
+([Known issues of a kernel](#known-issues-of-a-kernel)).
+
+What avoids it, as measured in the lab: an image that has its full length before the guest
+writes. That is qcow2 with `metadata` (it stays thin), `falloc` or `full`, and raw disks,
+which Proxmox VE creates at their full length. So `metadata` is the default. cache=writeback
+avoids it too, since it writes without O_DIRECT, but it changes how every guest caches, and
+PegaProx does not set it.
+
+`off` stays selectable. A plan that sets it is refused (`preallocation_off_needs_ack`) unless
+you acknowledge the risk (`thin_ack`, the box under the choice), and then carries the
+warning `preallocation_exposes_writes`; the datastore options route asks the same. An import
+that keeps a storage with `off` says so in its plan. A storage that makes thin disks is
+critical in the status (`preallocation_exposes_writes`), and its datastore row offers
+**Set to qcow2 metadata** (`PUT .../datastores/<storeid>/options` with
+`{"preallocation": "metadata"}`).
+
+**Images that still grow.** A new preallocation reaches new disks only. The status compares
+the length of every qcow2 and raw file on a datastore with the virtual size Proxmox VE gives
+for it: one whose file is shorter still grows at its end (`images_growing`, a warning,
+critical while a running guest writes to one with cache none or directsync), listed with its
+guests. The ways out, as measured in the lab:
+
+- while the guest runs: **Move disk** to a datastore with `metadata`. Proxmox VE creates the
+  target with the preallocation of the target storage and mirrors into it. A move within the
+  same storage needs a format change, so in practice this is another datastore or a
+  temporary one;
+- with the guest stopped: `qemu-img convert -p -f qcow2 -O qcow2 -o preallocation=metadata
+  old.qcow2 new.qcow2`, then the new file in place of the old one;
+- with the guest stopped, in place: read the size the image can grow to with
+  `qemu-img measure -O qcow2 old.qcow2` (its fully allocated size) and extend the file to it
+  with `truncate -s <size> old.qcow2`. No data is written; qcow2 takes its next clusters from
+  inside the file. This was tested with the image closed only. It repairs nothing that was
+  lost before, and growth past that size, such as internal snapshots, is exposed again.
+
+`qemu-img resize --preallocation=metadata` does not help: it preallocates only the new range.
+PegaProx does not extend images itself in this version.
 
 ### Subcluster disks
 
@@ -1391,16 +1471,11 @@ update that adds one, a snapshot, a full clone and a disk move onto the datastor
 409 with `OCFS2_FILL_LOCKED`, creating a VM or a container there 400 with the same code,
 and nothing was written.
 
-**A full datastore and guest writes (under investigation).** In the same lab a guest lost
-one write that it had been told was done, at 98 % full, on the kernels the lab ran: no
-error anywhere, and the guest read old data of a deleted file in its place. Its cause is
-not known yet and the case is being reproduced. Until it is understood, treat a datastore
-near full with running guests as a risk to their data: free space or move guests off
-before it gets there. The status says so from 90 % (`fill_write_risk`, critical from
-95 %). Disks made with preallocation `falloc` or `full` took their space at creation and do
-not allocate as their guests write ([Space allocation](#space-allocation)), unless their
-qcow2 holds snapshots. Pause on error does not catch it, and the fill lock keeps only
-PegaProx's own operations off a full datastore, not the guests' writes.
+**A lost write at 98 % full.** In the same lab a guest once lost a write it had been told
+was done, at 98 % full, and read old data of a deleted file in its place. The fill level had
+nothing to do with it: it was the kernel issue of growing images
+([Space allocation](#space-allocation)), reproduced at 5 % full as well. What keeps the
+guests clear of it is an image with its full length (`metadata`), not free space.
 
 ### Provisioned space
 
@@ -1590,7 +1665,6 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `fence_method_not_reset` | warning | o2cb fences by panic instead of reset: the restart waits for `kernel.panic`. | o2cb's default is reset: find what changed it on that node. |
 | `fill_level` | critical or warning | A datastore is filling up: a warning from 80 % or 5 points below its limit, critical at 95 %. | [A datastore runs full](#a-datastore-runs-full) |
 | `fill_locked` | critical | A datastore reached its fill limit: PegaProx refuses its own disk operations there until it is below the level the item names from the moment it locks. | [A datastore runs full](#a-datastore-runs-full) |
-| `fill_write_risk` | critical or warning | Running guests write to a datastore from 90 % full, critical from 95 %: the lab lost an acknowledged guest write at 98 % (under investigation). | Free space or move guests off ([A datastore runs full](#a-datastore-runs-full), [Fill level](#fill-level)). |
 | `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
 | `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
 | `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
@@ -1630,8 +1704,10 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `heartbeat_write_hung` | critical or warning | Heartbeat writes of a region stay pending for half the dead time or more; a warning when the region writes in time again by the look. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
 | `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
+| `images_growing` | critical or warning | Disk images on a datastore are shorter than their virtual size and still grow at their end, which the current kernels can lose writes of; critical while a running guest writes to one with cache none or directsync. | [Disk images that still grow](#disk-images-that-still-grow) |
 | `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
 | `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
+| `kernel_known_issue` | info | The nodes run a kernel with a known OCFS2 issue that PegaProx works around; the message names the nodes and whether any kernel carries a fix. | [Known issues of a kernel](#known-issues-of-a-kernel) |
 | `kernel_next_known_bad` | warning | The next boot of a node starts a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | Pin another kernel. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
 | `kernel_next_untested` | info | The next boot of a node starts a kernel that is neither on the tested list nor checked on this cluster. | Check it before the node reboots: [Kernel checks](#kernel-checks) |
 | `kernel_patch_untested` | info | A node runs a release of a listed series that is not listed itself. | Check that release on this cluster: [Kernel checks](#kernel-checks) |
@@ -1700,6 +1776,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `paths_failed` | critical | A datastore LUN has no active path on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `placement_half_on_one_array` | warning or info | One array carries half or more of the regions: its outage fences every node. Two arrays at half each are both named: the outage of either one fences every node. Info once acknowledged, an even split only as such. | [Placement over arrays](#placement-over-arrays). Rebalance regions gives two arrays an odd count where the LUNs allow it. |
 | `placement_one_array` | info | Every region sits on one array. | [Placement over arrays](#placement-over-arrays). |
+| `preallocation_exposes_writes` | critical | A storage on a datastore makes thin disks (preallocation off): they grow at their end, and on the current kernels a growing image can lose writes and show old data of deleted files. | [Disk images that still grow](#disk-images-that-still-grow) |
 | `recovery_running` | warning | A datastore recovers a dead node (journal replay). | [A node crashed](#a-node-crashed) |
 | `region_conf_stale` | critical | domain.conf of a node names other region LUNs: at its next boot the SAN unit waits for the wrong ones. | [A node does not mount](#a-node-does-not-mount) |
 | `scripts_outdated` | warning | A node runs other node scripts than this PegaProx ships: another version, none, or another build of the same version. | Update node scripts ([The node scripts](#the-node-scripts)). |
@@ -1709,14 +1786,14 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `snapshots_volume_chain` | info | A storage keeps snapshots as volume chains. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
 | `storage_content_unsupported` | warning | A storage on a datastore takes more than images. | Set its content to images. |
 | `storage_disabled` | info | A storage on a datastore is disabled; its disks are checked once it is enabled. | Nothing. |
-| `storage_falloc_chain` | warning | A storage preallocates and keeps snapshots as volume chains: each snapshot can reserve the whole size again. | Set preallocation off on it. |
+| `storage_falloc_chain` | warning | A storage preallocates and keeps snapshots as volume chains: each snapshot can reserve the whole size again. | Set preallocation metadata on it. |
 | `storage_mountpoint_wrong_path` | warning | A storage below a mount waits for the wrong mountpoint and never becomes active. | Set `is_mountpoint` to the datastore mount. |
 | `storage_nodes_outside_domain` | warning | A storage is offered on nodes outside the domain. | Limit its nodes to the domain. |
 | `storage_not_mountpoint` | critical | A storage has no `is_mountpoint`: with the datastore unmounted Proxmox VE writes into the empty directory. | [A storage setting was changed in Proxmox VE](#a-storage-setting-was-changed-in-proxmox-ve) |
 | `storage_not_shared` | warning | A storage is not marked shared. | [A storage setting was changed in Proxmox VE](#a-storage-setting-was-changed-in-proxmox-ve) |
 | `storage_path_unclear` | warning | A storage path walks up with '..'. | Write the path without it. |
 | `storage_preallocation_changed` | warning | A storage preallocates otherwise than its datastore was set to. | Set it again in the datastore options. |
-| `storage_preallocation_mode` | warning or info | How a storage allocates new disks; a warning for metadata and falloc, which make new space slow on OCFS2. | [Space allocation](#space-allocation). |
+| `storage_preallocation_mode` | info | How a storage allocates new disks: metadata, falloc or full, each giving its images their full length; thin is `preallocation_exposes_writes`. | [Space allocation](#space-allocation). |
 | `storages_share_mount` | info | Several storages live on one datastore mount. | Nothing. |
 | `threshold_budget_exceeded` | warning | The path timeouts need more than threshold 61. | Lower `replacement_timeout` or `no_path_retry` ([The dead time](#the-dead-time)). |
 | `threshold_budget_unknown` | warning or info | The path budget cannot be worked out (a node unread, a map queueing forever); info in a plan before the LUNs are chosen. | [The dead time](#the-dead-time). |
@@ -2115,9 +2192,9 @@ node at once (their default for an out-of-space error is to stop). The Proxmox V
 CLI do not know the fill lock. In the lab at 100 % only the writers that needed new space
 failed: the guest paused, one file create per node got ENOSPC, overwrites went on, nothing
 turned read-only and the kernel logged nothing. Near full the kernel shrinks the local
-alloc windows (`localalloc_throttled`), which free space undoes. A guest lost one write at
-98 % there without any error (under investigation, see [Fill level](#fill-level)):
-`fill_write_risk` says to act before that.
+alloc windows (`localalloc_throttled`), which free space undoes. The write a guest lost at
+98 % there came from the kernel issue of growing images, not from the fill level
+([Space allocation](#space-allocation)).
 
 **Do:** free space: delete snapshots, move disks to another datastore (**Move all disks
 off**, `POST .../datastores/<storeid>/evacuate`, moves every disk of a datastore to the
@@ -2370,6 +2447,25 @@ stop and start each running guest that is listed (a reboot inside it applies not
 neither does a live migration). **Check:** `disk_io_uring` gone; `kmsg_direct_io_failed`
 turns into a warning after 24 hours without new lines.
 
+### Disk images that still grow
+
+**Shows as:** `preallocation_exposes_writes` (critical, the storage makes thin disks),
+`images_growing` (critical while a running guest writes to one with cache none or
+directsync, else a warning).
+
+**Happens by itself:** nothing. On the current kernels a write that grows such an image can
+be lost without any error, and the image can show old data of deleted files
+([Space allocation](#space-allocation)).
+
+**Do:** first the storage: **Set to qcow2 metadata** in the datastore row, or
+`preallocation metadata` in the datastore options; new disks then have their full length.
+Then the images the status lists: move them to a datastore with `metadata` while their guests
+run (**Move disk**), or stop the guest and convert or extend the image as
+[Space allocation](#space-allocation) says. Start with the disks of running guests.
+**Do not:** extend the file of an image whose guest runs, or set cache=unsafe to get away
+from O_DIRECT. **Check:** both items gone in the next look; an image with internal snapshots
+grows again until they are deleted.
+
 ### A storage setting was changed in Proxmox VE
 
 **Shows as:** `storage_not_mountpoint` (critical), `storage_not_shared`,
@@ -2491,7 +2587,7 @@ the speed figures in this guide come from a nested lab and are ratios only.
 | A host loses only the network | storage locks unaffected | the smaller side fences after the o2net idle timeout |
 | A host crashes | its locks free once its heartbeat expires | writes that need a lock of the dead node wait until it is evicted (the dead time); overwrites see one short pause |
 | Disk files | the disk files of ESXi | qcow2 |
-| Thin, lazy zeroed, eager zeroed | thin, thick lazy zeroed, thick eager zeroed | `off`, `falloc`, `full` (and `metadata`) |
+| Thin, lazy zeroed, eager zeroed | thin, thick lazy zeroed, thick eager zeroed | `metadata` (the default, thin on the array), `falloc`, `full` (and `off`, with your acknowledgement) |
 | Provisioned space | shown per datastore next to its capacity | shown per datastore next to its size, read at most every 15 minutes, with a warning from a chosen share |
 | Space back to the array | automatic space reclamation | guest TRIM per datastore and a daily `fstrim` from one node |
 | Fast full copy | copy offload to the array where it has it | reflink inside the datastore |
