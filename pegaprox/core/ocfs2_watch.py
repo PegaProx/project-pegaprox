@@ -612,6 +612,7 @@ def _locks(look, before, unknown):
     dss = [(ds.get('storeid'), _uuid(ds.get('uuid')), ds) for ds in look.domain.get('datastores') or [] if ds.get('uuid')]
     numbers = {v.get('number'): n for n, v in look.domain['nodes'].items()}
     stuck, evicting = _not_evicted(look, dss)
+    aborts = E.journal_aborts(look)
     for sid, _u, _ds in dss:
         view[sid] = {}
     for n, p in sorted(look.readable.items()):
@@ -663,7 +664,8 @@ def _locks(look, before, unknown):
                             'recovering': [numbers.get(x, x) for x in rec]}
             if stats and v['totals']:
                 kept[u] = {k: v['totals'][k] for k in ('gets_pr', 'gets_ex', 'ns_pr', 'ns_ex')}
-            items.extend(_wait_items(n, sid, v, oldest, rec, numbers, dead, evicting.get(sid) or {}))
+            items.extend(_wait_items(n, sid, v, oldest, rec, numbers, dead, evicting.get(sid) or {},
+                                     E.aborted_words(aborts, sid, n)))
             items.extend(_dlm_items(n, sid, p, u, numbers))
             slow = [m for m in ('pr', 'ex') if mean[m] is not None and mean['gets'][m] >= LOCK_MEAN_MIN_GETS
                     and mean[m] >= LOCK_MEAN_INFO_MS]
@@ -682,7 +684,7 @@ def _locks(look, before, unknown):
     return items, view, totals
 
 
-def _wait_items(n, sid, v, oldest, rec, numbers, dead, evicting=None):
+def _wait_items(n, sid, v, oldest, rec, numbers, dead, evicting=None, aborted=''):
     if oldest is None or oldest < LOCK_WAIT_WARN_MS:
         return []
     w = next(x for x in v['waiters'] if x['age_us'] is not None and x['age_us'] // 1000 == oldest)
@@ -692,9 +694,12 @@ def _wait_items(n, sid, v, oldest, rec, numbers, dead, evicting=None):
     sev = 'critical' if oldest >= LOCK_WAIT_CRIT_MS else 'warning'
     text = (f"On {n}, {what} on {sid} has waited {oldest // 1000} s (wants {w['requested']}): guest I/O on that file "
             f"stands still.")
-    if dead:
+    if dead and not aborted:
         text += f' The dead time is {dead // 1000} s.'
-    if rec:
+    if aborted:
+        # a node that aborted its journal there keeps its locks: no dead time ends that wait
+        text += aborted
+    elif rec:
         # every lock of a dead node waits for its recovery; that is no fault of its own
         sev = 'warning'
         text += ' This happens while node ' + ', '.join(str(numbers.get(x, x)) for x in rec) + ' is recovered.'

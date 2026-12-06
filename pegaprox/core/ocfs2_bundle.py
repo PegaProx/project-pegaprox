@@ -399,19 +399,27 @@ _b_kernel() {
   return 0
 }
 # one read of the journal for every unit: on a node back from a crash each read of its
-# journal took 2 to 3 s (2.5 GB after an unclean stop), one per unit ran out of time half way
+# journal took 2 to 3 s (2.5 GB after an unclean stop), one per unit ran out of time half way.
+# The instances of the two templates are named one by one: a pattern in -u makes journalctl go
+# through every unit name the whole journal holds (30 s of 33 on a node with 2.4 GB of it, 2 s
+# for all the others), and -F lists the names of this boot at once
 _b_journal() {
   local u
   _have journalctl || return 69
   set --
   for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service \
-      pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service 'pegaprox-ocfs2@*' \
-      'pegaprox-ocfs2-fsck@*' multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service \
+      pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service \
+      multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service \
       pve-ha-crm.service corosync.service pve-cluster.service; do
     set -- "$@" -u "$u"
   done
+  while IFS= read -r u; do
+    set -- "$@" -u "$u"
+  done < <(timeout -k 2 10 journalctl -b -F _SYSTEMD_UNIT 2>/dev/null |
+    grep -E '^pegaprox-ocfs2(-fsck)?@[A-Za-z0-9_.:\\-]{1,100}\.service$' | head -n 64)
   _h 'journal of the OCFS2, SAN, HA and cluster units of this boot, in time order'
-  _bnd j 35 journalctl -b -o short-iso --no-pager -n 6000 "$@"
+  # the newest lines, fewer than the 4000 _bnd passes on: past that it cuts off the newest
+  _bnd j 35 journalctl -b -o short-iso --no-pager -n 3900 "$@"
   return 0
 }
 _b_locks() {
@@ -740,14 +748,29 @@ def _manifest(e, nodes, files, dropped, rules):
                 if r['state'] in ('read', 'cut'):
                     lines.append(f'  {n}/{name}: missing (the answer ended before it)')
                 continue
-            lines.append(f"  {n}/{name}: {sec['state']}" + (f" (exit {sec['rc']})" if sec['rc'] not in (0, None)
-                                                              else '') + f", {sec['bytes']} bytes")
+            # a bounded read inside the section that hung or broke off leaves it partial, whatever
+            # the section's own exit code says
+            short = _short_reads(sec.get('text') or '')
+            state = 'partial' if short and sec['state'] == 'ok' else sec['state']
+            lines.append(f"  {n}/{name}: {state}" + (f" (exit {sec['rc']})" if sec['rc'] not in (0, None)
+                                                         else '')
+                         + (f" ({', '.join(f'{t} {w}' for t, w in short)})" if short else '')
+                         + f", {sec['bytes']} bytes")
     lines += ['', 'redaction:', f'  on each node: sed -E {NODE_REDACTION!r}', '  here: the same rule, then '
               + ', '.join(w for w, _rx in _SERVER_RX) + ' as <removed>; last, any line that still reads like a '
               'password or a secret is dropped', f'  lines dropped here: {dropped}']
     lines += [f'  rules applied: {r}' for r in rules]
     lines += ['', 'sha256 of each file:'] + [f'  {h}  {p}' for p, h in sorted(files.items())]
     return '\n'.join(lines) + '\n'
+
+
+_SHORT_READ = re.compile(r'^([A-Za-z0-9_.@:-]{1,64}) (hanging|noend|cut)$', re.M)
+
+
+def _short_reads(text):
+    """[(tag, how)] of the bounded reads in a section's text that did not end with an exit
+    code: 'hanging' (no line for their time), 'noend' or 'cut'."""
+    return [(m.group(1), m.group(2)) for m in _SHORT_READ.finditer(text)]
 
 
 def _iso(epoch):
@@ -907,7 +930,8 @@ def _run(bid, rec):
     nodes, outcome, error, size, digest = {}, 'failed', None, None, None
     try:
         mgr = cluster_managers.get(e['cid'])
-        online = ocfs2_health.online_nodes(ocfs2_health.pve_list(mgr, '/nodes') or []) or None
+        # a node Proxmox VE has no current stats of (its pvestatd hangs) is read all the same
+        online = ocfs2_health.readable_nodes(ocfs2_health.pve_list(mgr, '/nodes') or []) or None
         nodes = collect(mgr, rec['nodes'], online)
         part = pegaprox_part(e['cid'], rec, mgr)
         size, digest, dropped = _pack(e, nodes, part)

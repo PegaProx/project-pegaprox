@@ -65,7 +65,8 @@ def test_all_mounted_and_the_probe_passing_lifts_only_its_own_maintenance(node):
     assert out.returncode == 0 and 'HA maintenance lifted' in out.stdout
     assert node.called('ha-manager')[-1] == 'crm-command node-maintenance disable node1'
     assert not os.path.exists(node.path(MARK)) and '"node1":"online"' in _status(node)
-    assert not os.path.exists(node.path(f'{MP}/.pegaprox-probe-node1'))
+    # the probe's file stays for the next run to overwrite
+    assert os.path.getsize(node.path(f'{MP}/.pegaprox-probe-node1')) == 4096
     # without the marker: all is well, and nothing is lifted
     node.f('etc/pve/ha/manager_status', _status(node).replace('"node1":"online"', '"node1":"maintenance"'))
     out = _gate(node)
@@ -91,6 +92,22 @@ def test_a_maintenance_someone_else_set_is_neither_marked_nor_lifted(node):
     out = _gate(node)
     assert out.returncode == 1 and 'leaves it to whoever set it' in out.stdout
     assert node.called('ha-manager') == [] and not os.path.exists(node.path(MARK))
+
+
+def test_the_probe_overwrites_its_one_file_in_place_and_makes_no_other(node):
+    # a new file and a delete in the root directory of every datastore each run were metadata
+    # changes; one that a path loss cut off aborted the node's journal there, and the root
+    # directory stayed locked for every node until that node was rebooted (1001 s in the lab)
+    node.set_mounts([('/etc/pve', 'fuse'), _mounted(node)])
+    assert _gate(node).returncode == 0
+    f = node.path(f'{MP}/.pegaprox-probe-node1')
+    first, ino = open(f).read(), os.stat(f).st_ino
+    assert len(first) == 4096 and first.startswith('node1 ') and first.endswith(' ' * 64 + '\n')
+    assert _gate(node).returncode == 0
+    again = open(f).read()
+    # the same inode, written over with what this run wrote
+    assert os.stat(f).st_ino == ino and len(again) == 4096 and again != first
+    assert [x for x in os.listdir(node.path(MP)) if x.startswith('.pegaprox-probe')] == ['.pegaprox-probe-node1']
 
 
 def test_a_probe_that_fails_keeps_the_maintenance(node):

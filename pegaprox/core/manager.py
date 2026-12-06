@@ -20285,7 +20285,9 @@ echo "AGENT_INSTALLED_OK"
 
                 data = {disk_id: disk_str}
                 from pegaprox.background import ocfs2_aio
-                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
+                # on VirtIO SCSI single a SCSI disk on OCFS2 gets its iothread as a create gives it
+                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self,
+                                          scsihw=(current.json().get('data') or {}).get('scsihw'))
                 
             else:  # LXC
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/config"

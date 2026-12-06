@@ -161,12 +161,14 @@ def test_create_on_another_storage_is_sent_as_before(rig):
     assert rig.posts[0][1]['scsi0'] == 'local-lvm:16' and rig.posts[0][1]['scsihw'] == 'virtio-scsi-pci'
 
 
-@pytest.mark.parametrize('chosen', ['virtio-scsi-pci', 'lsi', 'virtio-scsi-single'])
-def test_a_controller_the_create_names_stays(rig, chosen):
+@pytest.mark.parametrize('chosen,thread', [('virtio-scsi-pci', ''), ('lsi', ''), ('virtio-scsi-single', ',iothread=1')])
+def test_a_controller_the_create_names_stays(rig, chosen, thread):
+    # VirtIO SCSI single chosen in the dialog: its SCSI disks on OCFS2 get the iothread as well,
+    # which Proxmox VE would ignore on the other controllers
     m = _manager(rig)
     m.create_vm('node1', dict(VM, storage='ocfsdata', disk_format='qcow2', bios='seabios', scsihw=chosen))
     data = rig.posts[0][1]
-    assert data['scsihw'] == chosen and data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native'
+    assert data['scsihw'] == chosen and data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native' + thread
 
 
 @pytest.mark.parametrize('config,want_hw,want', [

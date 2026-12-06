@@ -2365,7 +2365,79 @@ def kmsg_items(look):
                                   node=n, count=c[kind]))
         if c['orphan_inode']:
             items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
+    items.extend(_journal_items(look))
     return items
+
+
+def _journal_items(look):
+    """kmsg_journal_aborted: a node that aborted its journal of a datastore keeps its cluster
+    locks there until it is rebooted, and does not fence while its heartbeat runs on other
+    LUNs."""
+    items = []
+    for sid, by in sorted(journal_aborts(look).items()):
+        for n, e in sorted(by.items()):
+            at = e['at']
+            items.append(item(
+                'kmsg_journal_aborted', 'critical',
+                f"{n} aborted its journal of {sid}: {e['count']} kernel line(s) since its boot, the last "
+                f"{'at ' + _when(int(at)) if at is not None else 'without a time'}. A metadata write of {n} (a new "
+                f"file, a delete, a size change) could not reach the LUN, most likely because its paths of {sid} were "
+                f"gone when the queueing gave up. {n} cannot write metadata to {sid} any more and keeps every cluster "
+                f"lock it holds there, so the other nodes wait on the files and directories it touched, without "
+                f"limit; its heartbeat runs on other LUNs, so it does not fence. Only a reboot of {n} releases them: "
+                f"migrate what can still move off {n}, then reboot it; the others replay its journal and go on "
+                f"(Runbooks: A node aborted its journal). Last: {e['last'][:160]}",
+                node=n, storage=sid, count=e['count'], at=at))
+    return items
+
+
+def journal_aborts(look):
+    """{storeid: {node: {'count', 'last', 'at'}}} of the kernel lines that say a node aborted
+    its journal of a datastore: JBD2 names the device (its multipath map or a path of it on
+    that node), the commit thread of the volume the start of its UUID. A line about another
+    device, such as an ext4 of the node itself, counts for none."""
+    dss = [(ds.get('storeid'), str(ds.get('uuid') or '').replace('-', '').upper()[:6], ds.get('wwid'))
+           for ds in look.domain.get('datastores') or [] if ds.get('storeid')]
+    starts = [u for _s, u, _w in dss if len(u) == 6]
+    # two volumes whose UUIDs start alike cannot be told apart by their commit thread
+    by_uuid = {u: sid for sid, u, _w in dss if len(u) == 6 and starts.count(u) == 1}
+    out = {}
+    for n, p in sorted(look.readable.items()):
+        k = p.get('kmsg') or {}
+        if k.get('state') != 'ok':
+            continue
+        bd = p.get('blockdev') or {}
+        maps = (bd.get('maps') or {}) if bd.get('state') == 'ok' else {}
+        by_dev = {}
+        for sid, _u, w in dss:
+            m = maps.get(w) if w else None
+            if m:
+                by_dev[m['dm']] = sid
+                by_dev.update((x['name'], sid) for x in m.get('slaves') or ())
+        for ln in kmsg_lines(k['lines'], look.domain):
+            got = ocfs2_probe.journal_abort_of(ln)
+            sid = (by_dev if got[0] == 'dev' else by_uuid).get(got[1]) if got else None
+            if not sid:
+                continue
+            e = out.setdefault(sid, {}).setdefault(n, {'count': 0, 'last': '', 'at': None})
+            e['count'] += 1
+            e['last'] = ln[:400]
+            e['at'] = kmsg_time(ln)
+    return out
+
+
+def aborted_words(aborts, sid, n):
+    """The sentence a hang or a lock wait on `sid` seen from node `n` gets when a node aborted
+    its journal there ('' for none): that node is what they wait for."""
+    who = sorted(aborts.get(sid) or ())
+    if not who:
+        return ''
+    if who == [n]:
+        return f' {n} aborted its journal of {sid} (kmsg_journal_aborted): only a reboot of {n} ends this.'
+    names = ', '.join(who)
+    return (f" {names} aborted {'its journal' if len(who) == 1 else 'their journals'} of {sid} "
+            f"(kmsg_journal_aborted) and {'keeps its' if len(who) == 1 else 'keep their'} locks there until "
+            f"{'it is' if len(who) == 1 else 'they are'} rebooted: reboot {names}.")
 
 
 def _dio_items(look, n, lines, span, uring_gone, dm_errors=0):
@@ -2658,6 +2730,7 @@ def _datastore_health(look):
     its fill level and a recovery under way; and a datastore held offline on purpose, whose
     missing mounts are no fault."""
     out, readable, unknown = [], look.readable, look.unknown
+    aborts = None
     for ds in look.domain.get('datastores') or []:
         mp = _mountpoint(ds)
         sid = ds.get('storeid')
@@ -2699,8 +2772,10 @@ def _datastore_health(look):
                                 f'{sid} is mounted read-only on {n}: OCFS2 hit an error and remounted it.',
                                 node=n, storage=sid))
             if m['check'] == 'hanging':
-                out.append(item('datastore_hanging', 'critical', f'{sid} does not answer on {n}: stat and df hang.',
-                                node=n, storage=sid))
+                if aborts is None:
+                    aborts = journal_aborts(look)
+                out.append(item('datastore_hanging', 'critical', f'{sid} does not answer on {n}: stat and df hang.'
+                                + aborted_words(aborts, sid, n), node=n, storage=sid))
                 continue
             if m['check'] != 'ok':
                 unknown.append(_unknown(n, f'mount of {sid}', f"the check {m['check']}"))

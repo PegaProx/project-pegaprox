@@ -327,7 +327,7 @@ def on_ocfs2(cluster_id, storage, entry=None):
     return storage in ocfs2_storages(cluster_id, [entry] if isinstance(entry, dict) else None)
 
 
-def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, controller=False):
+def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, controller=False, scsihw=None):
     """Set aio in the drives of a config PegaProx is about to write, where they land on an
     OCFS2 datastore. Without `keys` only the drives that make a new volume (store:<GiB>,
     import-from); with them the drives of those keys, the volumes PegaProx imported and now
@@ -342,7 +342,12 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, cont
     land on an OCFS2 datastore gets VirtIO SCSI single instead of the shared VirtIO SCSI (or
     none, which Proxmox VE takes for LSI), and those disks iothread=1 where they name no
     iothread: without one a guest stood still as a whole for 73.7 s after a node crash, with
-    one only its disk waited. The status flags the shared controller (disk_controller_shared)."""
+    one only its disk waited. The status flags the shared controller (disk_controller_shared).
+
+    scsihw: the controller of the VM the drives go to, where the caller knows it (an added
+    disk). On VirtIO SCSI single, new SCSI disks on an OCFS2 datastore get iothread=1 as a
+    create gives them, where they name no iothread; on another controller Proxmox VE would
+    ignore it."""
     if not isinstance(config, dict):
         return []
     on = None
@@ -372,9 +377,14 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, cont
             changed.append(key)
         if key.startswith('scsi'):
             scsi.append(key)
+    single = False
     if controller and keys is None and scsi and config.get('scsihw') in (None, '', 'virtio-scsi-pci'):
         config['scsihw'] = 'virtio-scsi-single'
         changed.append('scsihw')
+        single = True
+    elif keys is None and scsi and (config.get('scsihw') or scsihw) == 'virtio-scsi-single':
+        single = True
+    if single:
         for key in scsi:
             try:
                 have = {k for k, _p in drive_parts(config[key])}

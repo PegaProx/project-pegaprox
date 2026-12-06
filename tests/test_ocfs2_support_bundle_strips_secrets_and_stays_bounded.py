@@ -86,6 +86,12 @@ def node(tmp_path):
         esac
     ''')
     n.rec('journalctl', '''\
+        case " $* " in
+          *" -F _SYSTEMD_UNIT "*)
+            printf '%s\\n' pvedaemon.service 'pegaprox-ocfs2@ocfsdata.service' 'pegaprox-ocfs2-fsck@ocfschain.service' \\
+              'pegaprox-ocfs2@a*b.service' 'pegaprox-ocfs2@two\\x2dparts.service' sshd.service
+            exit 0 ;;
+        esac
         echo "Dec 01 10:00:00 node1 pvedaemon[1]: auth PVEAPIToken=root@pam!ci=deadbeef-1234-5678-9abc-def012345678"
     ''')
     return n
@@ -118,12 +124,51 @@ def test_the_unit_logs_come_from_one_read_of_the_journal(node):
     reads = [c for c in node.called('journalctl') if ' -u ' in f' {c}']
     assert len(reads) == 1, reads
     (read,) = reads
-    for unit in ('o2cb.service', 'pegaprox-ocfs2@*', 'multipathd.service', 'iscsid.service', 'pve-ha-lrm.service',
+    for unit in ('o2cb.service', 'multipathd.service', 'iscsid.service', 'pve-ha-lrm.service',
                  'corosync.service', 'pve-cluster.service'):
         assert f'-u {unit}' in read, unit
-    assert read.startswith('-b -o short-iso --no-pager -n 6000 ')
+    # the newest lines, fewer than the 4000 the bounded read passes on (6000 lost the newest 2000)
+    assert read.startswith('-b -o short-iso --no-pager -n 3900 ')
     sections, _whole, _why = B.split_answer(out.stdout)
     assert 'pvedaemon' in sections['journal']['text']
+
+
+def test_the_template_units_are_named_one_by_one_from_the_units_of_this_boot(node):
+    # a pattern in -u made journalctl go through every unit name of the whole journal: 30 s of
+    # the 33 s the read took on a node with 2.4 GB of it, and the bundle gave the section up
+    # (100 s on a node back from a crash); the names of this boot come at once with -F
+    out = node.run(node.rooted(B.BUNDLE_SCRIPT), timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert '-b -F _SYSTEMD_UNIT' in node.called('journalctl')
+    (read,) = [c for c in node.called('journalctl') if ' -u ' in f' {c}']
+    assert '-u pegaprox-ocfs2@ocfsdata.service' in read and '-u pegaprox-ocfs2-fsck@ocfschain.service' in read
+    assert '-u pegaprox-ocfs2@two\\x2dparts.service' in read
+    # a name that would read as a pattern again is left out, and so is every other unit
+    assert '*' not in read and 'sshd' not in read and '-u pvedaemon' not in read
+
+
+def test_a_read_that_hung_inside_a_section_makes_it_partial_in_the_manifest():
+    assert B._short_reads('j | a line\nj hanging\n') == [('j', 'hanging')]
+    assert B._short_reads('ll | x\nll rc 0\npaths noend\nmaps cut\n') == [('paths', 'noend'), ('maps', 'cut')]
+    assert B._short_reads('j | 2026-12-06 node1 kernel: something hanging\nj rc 0\n') == []
+    e = {'domain': N.CLUSTER, 'managed': True, 'cid': CID, 'created_at': 0, 'by': 'root', 'id': 'b1'}
+    nodes = {'node1': {'state': 'read', 'bytes': 9, 'sections': {
+        'journal': {'state': 'ok', 'rc': 0, 'bytes': 88, 'text': '== journal\nj hanging'},
+        'units': {'state': 'ok', 'rc': 0, 'bytes': 5, 'text': 'u | x\nu rc 0'}}}}
+    text = B._manifest(e, nodes, {}, 0, [])
+    # the lab: "node1/journal: ok, 88 bytes" for a section that held only "j hanging"
+    assert '  node1/journal: partial (j hanging), 88 bytes' in text
+    assert '  node1/units: ok, 5 bytes' in text
+
+
+def test_a_node_whose_stats_stopped_coming_is_read_all_the_same(world):
+    # its pvestatd stood still on a datastore that hung everywhere: Proxmox VE listed it as
+    # unknown, and the bundle never logged in to it, just when it was needed most
+    world.pve.data['/nodes'] = [{'node': 'node1', 'status': 'unknown'}, {'node': 'node2', 'status': 'online'},
+                                 {'node': 'node3', 'status': 'offline'}]
+    view = B.view(CID, B.start(CID, N.CLUSTER)['id'])
+    assert view['nodes']['node1']['state'] == 'read' and view['nodes']['node3']['state'] == 'offline'
+    assert sorted(world.opener.logins) == ['node1', 'node2']
 
 
 def test_the_node_script_reads_no_key_and_no_iscsi_secret():

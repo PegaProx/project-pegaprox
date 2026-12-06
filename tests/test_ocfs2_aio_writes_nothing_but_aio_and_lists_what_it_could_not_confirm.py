@@ -183,6 +183,17 @@ def test_create_and_add_disk_pass_the_manager_along(rig):
     assert rig.guests[411]['config']['scsi1'] == 'ocfschain:8,aio=native'
     assert m.update_vm_config('node1', 411, 'qemu', {'scsi2': 'ocfschain:4'})['success']
     assert rig.guests[411]['config']['scsi2'] == 'ocfschain:4,aio=native'
+    # a VM on VirtIO SCSI single: the disk added gets its iothread as a create gives it (the lab:
+    # two disks added to a VM PegaProx had made landed under disk_no_iothread in its own look)
+    rig.add(412, config={'scsi0': DISK.format(v=412) + ',iothread=1', 'scsihw': 'virtio-scsi-single'})
+    assert m.add_disk('node1', 412, 'qemu', {'disk_id': 'scsi1', 'storage': 'ocfschain', 'size': 8})['success']
+    assert rig.guests[412]['config']['scsi1'] == 'ocfschain:8,aio=native,iothread=1'
+    # one chosen in the dialog stays as it is, and a virtio disk is no SCSI disk
+    assert m.add_disk('node1', 412, 'qemu', {'disk_id': 'scsi2', 'storage': 'ocfschain', 'size': 8,
+                                             'iothread': True})['success']
+    assert rig.guests[412]['config']['scsi2'] == 'ocfschain:8,iothread=1,aio=native'
+    assert m.add_disk('node1', 412, 'qemu', {'disk_id': 'virtio0', 'storage': 'ocfschain', 'size': 8})['success']
+    assert rig.guests[412]['config']['virtio0'] == 'ocfschain:8,aio=native'
 
 
 # ---------------------------------------------------------------------------

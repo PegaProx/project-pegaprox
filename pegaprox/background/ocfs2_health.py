@@ -109,6 +109,7 @@ TITLES = {
     'kmsg_no_free_slots': "the kernel logged 'no free slots'",
     'kmsg_ocfs2_error': 'the kernel logged OCFS2 errors',
     'kmsg_dm_io_error': 'the kernel logged I/O errors on multipath maps',
+    'kmsg_journal_aborted': 'a node aborted its journal of a datastore',
     'ocfs2_service_not_masked': 'ocfs2.service is not masked',
     'dropin_missing': 'a PegaProx drop-in is missing',
     'panic_sysctl': 'the kernel panic settings do not fence',
@@ -275,6 +276,19 @@ def online_nodes(listed):
     return out
 
 
+def readable_nodes(listed):
+    """{node: whether to read it} of a /nodes answer, for what only reads: online, and also
+    unknown, which Proxmox VE says of a node in the cluster whose stats stopped coming. Its
+    pvestatd stands still there, as it does on a datastore that hangs, which is just when the
+    status and a support bundle need that node most. Offline stays unread."""
+    out = {}
+    for e in listed or ():
+        n = e.get('node')
+        if isinstance(n, str) and ocfs2_state.NODE_RE.fullmatch(n):
+            out[n] = e.get('status') in ('online', 'unknown')
+    return out
+
+
 def _vmid(value):
     try:
         n = int(str(value))
@@ -300,6 +314,10 @@ class _Seen:
     def online(self):
         listed = self.list('/nodes')
         return None if listed is None else online_nodes(listed)
+
+    def to_read(self):
+        listed = self.list('/nodes')
+        return None if listed is None else readable_nodes(listed)
 
     def jobs(self):
         """{id: the end of its lease} of the jobs running on the cluster, None when the
@@ -887,9 +905,9 @@ def _look(t, seen):
                       {n: {'readable': False, 'error': 'the cluster is not connected'} for n in nodes},
                       started, deadline))
         return
-    online = seen.online()
+    online, to_read = seen.online(), seen.to_read()
     for n in nodes:
-        if n not in seen.probes and online is not None and not online.get(n):
+        if n not in seen.probes and to_read is not None and not to_read.get(n):
             seen.probes[n] = ocfs2_probe.unreadable(f'{n} is not online in Proxmox VE', node=n)
     watch = [n for n in watch if online and online.get(n)]
     todo = [n for n in nodes + watch if n not in seen.probes]

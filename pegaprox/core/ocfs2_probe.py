@@ -163,6 +163,9 @@ ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink
 # what ocfs2_read_locked_inode logs after the line above, as the same task
 _ORPHAN_STATUS = re.compile(r'\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117\b')
 _KTASK = re.compile(r'\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):')
+JOURNAL_ABORT = re.compile(r'Aborting journal on device (?P<dev>dm-[0-9]{1,6}|sd[a-z]{1,4})-[0-9]{1,20}\b'
+                           r'|JBD2: I/O error when updating journal superblock for (?P<sdev>dm-[0-9]{1,6}|sd[a-z]{1,4})-'
+                           r'|\(ocfs2cmt-(?P<uuid>[0-9A-F]{6}),[0-9]{1,10},[0-9]{1,6}\):ocfs2_commit_(?:cache|thread):[0-9]+ ERROR')
 # ocfs2_dio_end_io: "Direct IO failed, bytes = %lld", the negative error of the write
 _DIO_BYTES = re.compile(r'Direct IO failed, bytes = (-[0-9]{1,4})\b')
 KMSG_KINDS = (
@@ -184,6 +187,10 @@ KMSG_KINDS = (
     # its link count of 0 (from 6.19 on, until a kernel fix for orphaned inodes is in). The
     # status line its reader logs right after it belongs to it (kmsg_counts)
     ('orphan_inode', ORPHAN_INODE),
+    # a node whose journal of a volume could not be written: JBD2 aborts it, and the commit
+    # thread of that volume (ocfs2cmt-<the first six of its UUID>) fails from then on, every few
+    # seconds until a reboot. ext4 says the first two as well: journal_aborts tells them apart
+    ('journal_aborted', JOURNAL_ABORT),
     ('ocfs2_error', re.compile(r'OCFS2: ERROR|\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR')),
     # heartbeat.c says all three when two nodes write one slot: a doubled node number or a
     # foreign cluster on the LUN
@@ -706,6 +713,7 @@ _kmsg() {
     awk -F': *' '$1 ~ /^ktime/ { k = $2 } $1 ~ /^cpu_clk/ { c = $2 } END { if (k != "" && c != "") printf "~~kclock %s %s\n", k, c }'
   { dmesg --time-format iso 2>/dev/null; printf '~~klog %s\n' "$?"; } |
     grep -E -e '^~~klog ' -e 'o2hb|o2net|o2dlm|o2cb|o2quo|ocfs2|OCFS2|Direct IO failed|beyond end of device|no free slots|I/O error, dev dm-|Buffer I/O error on dev dm-' \
+      -e 'Aborting journal on device|JBD2: I/O error when updating journal superblock' \
       -e '[Tt]hin provisioning soft threshold|Space allocation failed write protect|critical space allocation error|Logical unit not supported|ASC=0x(25|27|38) ASCQ=' |
     grep -v -F 'buggy .next function' |
     tail -n 301 | cut -c1-400
@@ -2197,6 +2205,17 @@ def kmsg_counts(lines):
 def kmsg_kind(line):
     """The kind of KMSG_KINDS a kernel line counts for in kmsg_counts, None for none."""
     return next((kind for kind, pat in KMSG_KINDS if pat.search(line)), None)
+
+
+def journal_abort_of(line):
+    """('dev', 'dm-9') or ('uuid', 'B8ACD9') of a journal_aborted line: the device JBD2 names,
+    or the start of the UUID the commit thread of the volume carries; None for another line."""
+    m = JOURNAL_ABORT.search(line or '')
+    if not m:
+        return None
+    if m.group('uuid'):
+        return 'uuid', m.group('uuid')
+    return 'dev', m.group('dev') or m.group('sdev')
 
 
 def dio_errors(lines):
