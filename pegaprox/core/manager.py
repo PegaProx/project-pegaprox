@@ -6284,7 +6284,8 @@ class PegaProxManager:
             return
         try:
             from pegaprox.core import ocfs2_maint
-            got = ocfs2_maint.leave(self, node_name, who='system')
+            got = ocfs2_maint.leave(self, node_name, who='system', ha_asked=bool(getattr(task, 'native_ha', False)),
+                                    wanted=lambda: not self._evacuation_called_off(node_name, task))
             if got is not None:
                 task.ocfs2 = got
                 if got.get('state') != 'left':

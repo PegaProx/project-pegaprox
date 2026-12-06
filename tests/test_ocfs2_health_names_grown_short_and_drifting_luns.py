@@ -5,7 +5,8 @@ For a managed domain: a node that sees the LUN smaller than the filesystem (crit
 not mount it again), nodes that see it in different sizes (warning), a LUN every node sees
 1 GiB or more larger (info), a MIN_SIZE in a node's conf that is not the row's (warning), fewer
 slots than nodes (critical) or no spare one (warning). A node holding the maintenance marker
-is info while PegaProx has it in maintenance, a warning otherwise. Every code has its title,
+is info while PegaProx has it in maintenance, a warning otherwise; only in maintenance its
+unmounted datastores are no fault. Every code has its title,
 and the public view of either module names no WWID.
 
 MK Dec 2026
@@ -108,6 +109,24 @@ def test_a_node_held_out_is_info_in_maintenance_and_a_warning_outside_it():
     assert ('maint_node_out', 'info', 'node2') in _items(check(probes, maintenance=('node2',)), 'maint_node_out')
     got = _items(check(probes), 'maint_node_out', 'maint_marker_stale')
     assert got == [('maint_marker_stale', 'warning', 'node2')]
+
+
+def test_a_node_out_for_maintenance_raises_no_datastore_alarm():
+    # its datastores were unmounted on purpose: no critical item, no critical domain, no page
+    probes = domain(per_node={2: {'hold': '1764590000', 'mounted': False}}, **GOOD)
+    # its unmount left the lock domain: the others no longer count it
+    for n in ('node1', 'node3'):
+        for dlm in probes[n]['locks']['dlm'].values():
+            dlm['domain_map'] = [x for x in dlm['domain_map'] if x != 2]
+    res = check(probes, maintenance=('node2',))
+    assert _items(res, 'datastore_not_mounted') == []
+    assert not [i for i in res['items'] if i['severity'] == 'critical'], res['items']
+    # the marker without PegaProx maintenance is a node that should have them mounted
+    assert ('datastore_not_mounted', 'critical', 'node2') in _items(check(probes), 'datastore_not_mounted')
+    # and maintenance without the marker (not left yet, or a failed leave) as well
+    bare = domain(per_node={2: {'mounted': False}}, **GOOD)
+    assert ('datastore_not_mounted', 'critical', 'node2') in _items(check(bare, maintenance=('node2',)),
+                                                                    'datastore_not_mounted')
 
 
 def test_every_code_has_its_title_and_no_view_names_a_wwid():

@@ -1180,6 +1180,9 @@ def _plan_guests_recover(p, reaches):
         p.add(FL._item('target_outside', 'refusal', f'{target} is no node of the domain.'))
     elif not online.get(target):
         p.add(FL._item('target_offline', 'refusal', f'{target} is not online in Proxmox VE.'))
+    elif target in (getattr(mgr, 'nodes_in_maintenance', None) or {}):
+        # out of the domain for it, and the status no longer lists its unmounted datastores
+        p.add(FL._item('target_in_maintenance', 'refusal', f'{target} is in maintenance.'))
     res = reads.list('/cluster/resources?type=vm')
     ha_res = reads.list('/cluster/ha/resources')
     if res is None or ha_res is None:

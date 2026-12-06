@@ -5,7 +5,7 @@ started there.
 A guest starts on the target only after Proxmox VE confirms it stopped: one that does not
 stop, or whose state cannot be read, stays where it is and is named - never started a
 second time elsewhere. One that does not move stays stopped where it was. The plan refuses
-a target outside the domain or one the last look shows without the guest's datastore,
+a target outside the domain, one in maintenance or one the last look shows without the guest's datastore,
 guests HA manages, locked guests and guests with a disk elsewhere. The route wants
 cluster.admin and vm.migrate, the plan's digest and the caller's password.
 
@@ -95,6 +95,12 @@ def test_the_plan_moves_each_guest_in_three_steps_and_wants_the_password(world):
 ])
 def test_the_plan_refuses_what_it_cannot_move_safely(world, guests, target, code):
     assert code in refusals(plan(world, guests, target))
+
+
+def test_a_target_in_maintenance_is_refused(world):
+    # it left the domain, and the status no longer names its unmounted datastores
+    world.mgr.nodes_in_maintenance = {'node2': object()}
+    assert 'target_in_maintenance' in refusals(plan(world, [101]))
 
 
 def test_a_domain_the_status_has_not_looked_at_is_refused(world, monkeypatch):

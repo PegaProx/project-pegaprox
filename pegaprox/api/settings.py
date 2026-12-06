@@ -6201,9 +6201,9 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 return False
             _log(f"▶ Continued - looking at the OCFS2 domain again before {node_name} goes on")
 
-    def _pending(node_name):
-        """How many updates the node has, None when that could not be read."""
-        # First refresh apt/yum cache. MK Oct 2026 (#1135) - Proxmox answers with the UPID of its
+    def _refresh(node_name):
+        """The package lists of the node refreshed; a refresh that fails is logged, never raised."""
+        # MK Oct 2026 (#1135) - Proxmox answers with the UPID of its
         # apt update and the list is read once that task is through. A fixed 3s was too short for
         # a slow mirror: the read got the list of the apt update before, and a node with updates
         # waiting was skipped as up-to-date. A refresh that fails or outlasts the wait does not
@@ -6225,6 +6225,10 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
             _log(f"⚠ Package lists of {node_name} not refreshed ({str(stale)[:200]}) - "
                  f"reading the cached list, it may be stale")
             logging.warning(f"[RollingUpdate] Package refresh on {node_name} failed, reading the cached list: {str(stale)[:200]}")
+
+    def _pending(node_name):
+        """How many updates the node has, None when that could not be read."""
+        _refresh(node_name)
         try:
             available_updates = mgr.get_node_apt_updates(node_name)
         except Exception as e:
@@ -6493,6 +6497,9 @@ def run_rolling_update(mgr, cluster_id, who, resume=None):
                 raise Exception('this instance does not hold the lease of its group')
             if ocfs2_packages and not is_xcpng:
                 from pegaprox.core import ocfs2_maint
+                # the package plan asks apt what is newer: without the check above, or after
+                # the evacuation, the lists of the node may be days old
+                _refresh(node_name)
                 got = ocfs2_maint.update_packages(mgr, node_name, who)
                 if got is not None:
                     _log(f"OCFS2 packages on {node_name}: {got.get('state')}"

@@ -6,7 +6,8 @@ then each datastore unmounted through its unit, o2cb left running. A busy mount 
 what the leave unmounted, marker off first (the mount unit refuses while it is there), and
 names the processes. It is refused for node scripts other than the shipped ones, a fsck on
 the node, a second node out, HA that does not hold the node in maintenance and a guest still
-running there with a disk on the domain. With OCFS2 changes off it is skipped. A leave that
+running there with a disk on the domain. Where HA was asked to hold the node, the leave first
+waits a bounded time until HA shows it, and stops waiting when the maintenance is called off. With OCFS2 changes off it is skipped. A leave that
 was refused, failed or found a busy mount leaves the task completed with an error that says
 so; what held the mount stays on task.ocfs2, which a confined caller does not get.
 
@@ -120,6 +121,56 @@ def test_ha_that_does_not_hold_the_node_in_maintenance_refuses(env):
     env.c.calls.clear()
     env.pve.data['/cluster/ha/status/manager_status'] = {'manager_status': {'node_status': {'node2': 'maintenance'}}}
     assert M.leave(env.mgr, 'node2')['state'] == 'left'
+
+
+class _HaClock:
+    """The wait for Proxmox VE HA: each sleep moves the clock on, and after `after` sleeps HA
+    shows the node in maintenance (None: never)."""
+    def __init__(self, env, monkeypatch, after):
+        self.env, self.after, self.now, self.slept = env, after, 0.0, 0
+        env.pve.data['/cluster/ha/resources'] = [{'sid': 'vm:100', 'state': 'started'}]
+        self._show('online')
+        monkeypatch.setattr(M, '_mono', lambda: self.now)
+        monkeypatch.setattr(M, '_sleep', self.sleep)
+
+    def _show(self, state):
+        self.env.pve.data['/cluster/ha/status/manager_status'] = {'manager_status': {'node_status': {'node2': state}}}
+
+    def sleep(self, s):
+        self.now += s
+        self.slept += 1
+        if self.after is not None and self.slept >= self.after:
+            self._show('maintenance')
+
+
+def test_the_leave_waits_until_ha_shows_the_node_in_maintenance(env, monkeypatch):
+    # a node without guests: the evacuation is over before the HA manager took the request
+    clock = _HaClock(env, monkeypatch, after=6)
+    got = M.leave(env.mgr, 'node2', ha_asked=True, wanted=lambda: True)
+    assert got['state'] == 'left', got
+    assert clock.slept == 6 and clock.now == 6 * M.HA_CONFIRM_POLL
+
+
+def test_the_wait_for_ha_is_bounded_and_the_plan_then_refuses(env, monkeypatch):
+    clock = _HaClock(env, monkeypatch, after=None)
+    assert 'ha_not_in_maintenance' in M.leave(env.mgr, 'node2', ha_asked=True)['codes']
+    assert clock.now == M.HA_CONFIRM_WAIT
+    assert not _calls(env, 'node2', 'units', 'unmount')
+
+
+def test_a_maintenance_called_off_during_the_wait_leaves_nothing(env, monkeypatch):
+    clock = _HaClock(env, monkeypatch, after=None)
+    asked = []
+    got = M.leave(env.mgr, 'node2', ha_asked=True, wanted=lambda: asked.append(1) or len(asked) < 3)
+    assert got['state'] == 'skipped' and 'called off' in got['message'], got
+    assert clock.slept == 2 and env.c.calls == []
+
+
+def test_without_the_ha_request_or_ha_resources_nothing_waits(env, monkeypatch):
+    clock = _HaClock(env, monkeypatch, after=None)
+    assert 'ha_not_in_maintenance' in M.leave(env.mgr, 'node2')['codes'] and clock.slept == 0
+    env.pve.data['/cluster/ha/resources'] = []
+    assert M.leave(env.mgr, 'node2', ha_asked=True)['state'] == 'left' and clock.slept == 0
 
 
 def test_a_guest_still_running_there_with_a_disk_on_the_domain_refuses(env):
@@ -245,13 +296,32 @@ def test_the_leave_comes_before_the_status_the_rolling_update_waits_for(db, monk
     task.status = 'evacuating'
     seen = []
 
-    def leave(mgr, node, who='system'):
+    def leave(mgr, node, who='system', **_kw):
         seen.append(task.status)
         return {'state': 'left', 'message': 'ok', 'users': [], 'job_id': 'x'}
     monkeypatch.setattr(M, 'leave', leave)
     m._maintenance_ready('node2', task, 'completed')
     assert seen == ['evacuating'] and task.status == 'completed' and task.ocfs2['state'] == 'left'
     assert task.to_dict()['ocfs2']['state'] == 'left'
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_the_leave_waits_for_ha_only_where_ha_was_asked_and_stops_with_the_maintenance(db, monkeypatch, native):
+    m = _manager(native=native)
+    task = m.nodes_in_maintenance['node2']
+    task._registered = True
+    task.status = 'evacuating'
+    seen = {}
+
+    def leave(mgr, node, who='system', ha_asked=False, wanted=None):
+        seen.update(ha_asked=ha_asked, before=wanted())
+        m.nodes_in_maintenance.pop('node2')
+        seen['after'] = wanted()
+        return {'state': 'skipped', 'message': 'called off', 'users': [], 'job_id': None}
+    monkeypatch.setattr(M, 'leave', leave)
+    m._maintenance_ready('node2', task, 'completed')
+    assert seen == {'ha_asked': native, 'before': True, 'after': False}
+    assert task.status == 'cancelled'
 
 
 @pytest.mark.parametrize('state,error', [('left', False), ('skipped', False), ('refused', True), ('failed', True),
@@ -262,7 +332,7 @@ def test_a_leave_that_did_not_happen_is_an_error_on_the_task(db, monkeypatch, st
     task = m.nodes_in_maintenance['node2']
     task._registered = True
     task.status = 'evacuating'
-    monkeypatch.setattr(M, 'leave', lambda mgr, node, who='system': {
+    monkeypatch.setattr(M, 'leave', lambda mgr, node, who='system', **_kw: {
         'state': state, 'message': 'kvm (4711) holds ocfsdata', 'users': [{'pid': 4711}], 'job_id': None})
     m._maintenance_ready('node2', task, 'completed')
     assert task.status == 'completed' and task.ocfs2['state'] == state

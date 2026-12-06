@@ -184,14 +184,22 @@ def test_the_finish_of_a_node_waits_for_its_rejoin(api, seed, db, root, fast, ga
 @pytest.mark.parametrize('on', [True, False])
 def test_the_held_packages_go_along_only_when_asked(api, seed, db, root, fast, gate, monkeypatch, on):  # noqa: F811
     seen = []
-    monkeypatch.setattr(ocfs2_maint, 'update_packages',
-                        lambda mgr, node, who='system': seen.append(node) or {'state': 'updated', 'message': 'x'})
     cluster = api.set_manager(CID, _Domain())
+
+    def update_packages(mgr, node, who='system'):
+        seen.append(node)
+        cluster.calls.append(('packages', node))
+        return {'state': 'updated', 'message': 'x'}
+    monkeypatch.setattr(ocfs2_maint, 'update_packages', update_packages)
     _start(api, root, ocfs2_packages=on)
     _worker_gone()
     assert seen == (list(NODES) if on else [])
     if on:
         assert any(f'OCFS2 packages on {ONE}: updated' in line for line in rolling_runs.current(cluster)['logs'])
+        # the plan asks apt what is newer: the lists of the node are refreshed right before it
+        for n in NODES:
+            calls = cluster.calls
+            assert calls[calls.index(('packages', n)) - 1] == ('refresh', n), calls
 
 
 def test_a_cluster_without_a_domain_runs_as_before(api, seed, db, root, fast):  # noqa: F811

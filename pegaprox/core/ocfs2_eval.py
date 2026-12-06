@@ -2585,6 +2585,12 @@ def _offline_items(sid, off):
                  f"{off['log']} on {node}.", **where)]
 
 
+def _out_for_maintenance(look):
+    """The nodes with the maintenance marker that PegaProx has in maintenance."""
+    return {n for n, p in look.readable.items() if n in look.maintenance_nodes
+            and (p.get('units') or {}).get('state') == 'ok' and (p.get('units') or {}).get('hold_marker')}
+
+
 def _datastore_health(look):
     """Each datastore on each node: mounted, the filesystem it should be, writable, answering,
     its fill level and a recovery under way; and a datastore held offline on purpose, whose
@@ -2596,6 +2602,8 @@ def _datastore_health(look):
         uuid = str(ds.get('uuid') or '').replace('-', '').upper()
         off = offline_of(ds, readable)
         held = set(off['on']) if off and off['held'] else set()
+        # a node PegaProx took out for maintenance unmounted them on purpose: maint_node_out says so
+        held |= _out_for_maintenance(look)
         filled, df, claimed = False, None, set()
         for n, p in sorted(readable.items()):
             mt = p['mounts']

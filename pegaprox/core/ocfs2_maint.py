@@ -62,6 +62,10 @@ SETTLE = 120                   # a node that just rebooted mounts about 72 s aft
 LOOK_EVERY = 15
 REJOIN_DEADLINE = 600
 REJOIN_POLL = 2
+# Proxmox VE HA shows a node in maintenance a manager round or more after the request (31 s in
+# the lab): the leave of a node without guests to move waits for it, the plan asks for it
+HA_CONFIRM_WAIT = 120
+HA_CONFIRM_POLL = 5
 MIN_OTHERS = 2
 _JOB_RX = re.compile(r'^rejoin job ([0-9a-f]{16})$')
 # a gate that finds a probe of its domain running waits for that one: parallel maintenance
@@ -392,10 +396,33 @@ def _inline(op, mgr, params, who):
                 **({} if got else {'message': (run.row() or {}).get('error') or 'the job ended without a result'}))
 
 
-def leave(mgr, node, who='system'):
+def _ha_holds(mgr, node, wanted=None):
+    """Up to HA_CONFIRM_WAIT seconds until Proxmox VE HA shows `node` in maintenance:
+    'held' then, or when HA manages nothing; 'called_off' once wanted() says no more,
+    'not_yet' at the end of the wait (the plan of the leave then says what HA reads)."""
+    from pegaprox.background import ocfs2_health
+    end = _mono() + HA_CONFIRM_WAIT
+    while True:
+        res = ocfs2_health.pve_list(mgr, '/cluster/ha/resources')
+        if res is not None and not res:
+            return 'held'
+        st, ms = ocfs2_health.pve_read(mgr, '/cluster/ha/status/manager_status')
+        ms = (ms.get('manager_status') if st == 200 and isinstance(ms, dict) else None) or {}
+        ns = ms.get('node_status') if isinstance(ms, dict) else None
+        if isinstance(ns, dict) and ns.get(node) == 'maintenance':
+            return 'held'
+        if wanted is not None and not wanted():
+            return 'called_off'
+        if _mono() >= end:
+            return 'not_yet'
+        _sleep(HA_CONFIRM_POLL)
+
+
+def leave(mgr, node, who='system', ha_asked=False, wanted=None):
     """The node leaves its domain for maintenance: {'state': 'left' | 'busy' | 'skipped' |
     'refused' | 'failed', 'message', 'users', 'job_id'}; None for a node in no managed domain.
-    Never raises."""
+    ha_asked: Proxmox VE HA was asked to hold the node, and the leave waits until it shows it
+    (wanted() False stops the wait: the maintenance was called off). Never raises."""
     try:
         cid = _cid(mgr)
         d = domain_of(cid, node)
@@ -410,6 +437,14 @@ def leave(mgr, node, who='system'):
             # the check holds the claim of the domain and takes the node out itself
             return {'state': 'skipped', 'users': [], 'job_id': job,
                     'message': f'the kernel check (job {job}) takes {node} out of its domain itself'}
+        if ha_asked:
+            ha_state = _ha_holds(mgr, node, wanted)
+            if ha_state == 'called_off':
+                return {'state': 'skipped', 'users': [], 'job_id': None,
+                        'message': 'the maintenance was called off before Proxmox VE HA held the node'}
+            if ha_state == 'not_yet':
+                log.warning(f"[OCFS2] Proxmox VE HA does not show {node} in maintenance after "
+                            f"{HA_CONFIRM_WAIT}s; the plan of its leave decides")
         return _inline('maint-leave', mgr, {'node': node}, who)
     except Exception as e:
         log.error(f"[OCFS2] leave of {node} broke off: {type(e).__name__}: {e}", exc_info=True)
