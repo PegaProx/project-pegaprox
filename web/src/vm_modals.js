@@ -1870,7 +1870,13 @@
                         method: 'POST', headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify({ snapname: snapName, description: snapDesc, vmstate: snapRam ? 1 : 0 })
                     });
-                    if (r?.ok) { addToast?.(t('snapshotCreated') || 'Snapshot created'); setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots(); }
+                    if (r?.ok) {
+                        // LW Dec 2026 - a snapshot inside a qcow2 on OCFS2 comes back with a warning: its images grow again
+                        const body = await r.json().catch(() => null);
+                        addToast?.(t('snapshotCreated') || 'Snapshot created');
+                        if (body && typeof body.warning === 'string' && body.warning) addToast?.(body.warning, 'warning');
+                        setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots();
+                    }
                     else addToast?.(await PegaProxApiErrors.message(r, t('snapshotFailed')), 'error');
                 } catch { addToast?.(t('snapshotFailed'), 'error'); }
             };
@@ -4183,8 +4189,10 @@
                     res = await authFetch(`${base}/config`, json('PUT', next.length ? { tags: next.join(';') } : { delete: 'tags' }));
                 }
                 if (!res) return { state: 'failed', note: t('connectionError') };
-                if (res.ok) return { state: action === 'tags' ? 'done' : 'started' };
+                if (res.ok && action !== 'snapshot') return { state: action === 'tags' ? 'done' : 'started' };
                 const body = await res.json().catch(() => null);
+                // the warning of a snapshot inside a qcow2 on OCFS2 stays on its row
+                if (res.ok) return { state: 'started', warning: body && typeof body.warning === 'string' ? body.warning : '' };
                 return { state: 'failed', note: guestBulkError(body && body.error, `${t('actionFailed')} (HTTP ${res.status})`) };
             };
 
@@ -4206,7 +4214,7 @@
             const boxCls = isCorporate ? 'p-2 space-y-1 overflow-y-auto' : 'p-3 bg-proxmox-dark rounded-lg space-y-1 overflow-y-auto';
             const boxStyle = isCorporate ? { maxHeight: '240px', background: 'var(--corp-surface-2)', border: '1px solid var(--corp-border-medium)' } : { maxHeight: '240px' };
 
-            const guestRow = (g, right, note, key) => (
+            const guestRow = (g, right, note, key, warn) => (
                 <div key={key} className="text-sm" data-guest={g.vmid}>
                     <div className="flex items-center gap-2">
                         <span className="font-mono text-xs text-gray-400">{g.vmid}</span>
@@ -4214,7 +4222,7 @@
                         <span className="text-xs text-gray-500 truncate">{g.node}</span>
                         {right}
                     </div>
-                    {note && <div className="text-xs text-red-400 pl-10 break-all">{note}</div>}
+                    {note && <div className={`text-xs ${warn ? 'text-yellow-400' : 'text-red-400'} pl-10 break-all`} data-guest-bulk-warning={warn ? '1' : undefined}>{note}</div>}
                 </div>
             );
 
@@ -4294,7 +4302,8 @@
                                 {targets.map((g, i) => {
                                     const r = results[i] || { state: 'wait' };
                                     return guestRow(g, <span className={`text-xs ${GUEST_BULK_BADGE[r.state] || ''}`} data-state={r.state}>{stateText(r)}{r.state === 'skipped' && r.note ? ` (${r.note})` : ''}</span>,
-                                        r.state === 'failed' ? r.note : null, `r-${g._clusterId}-${g.vmid}`);
+                                        r.state === 'failed' ? r.note : (r.warning || null), `r-${g._clusterId}-${g.vmid}`,
+                                        r.state !== 'failed' && !!r.warning);
                                 })}
                             </div>
                         )}

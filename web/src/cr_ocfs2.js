@@ -157,6 +157,7 @@
             preallocation_exposes_writes: 'ocfs2CodePreallocExposes',
             preallocation_off_needs_ack: 'ocfs2CodeThinNeedsAck',
             images_growing: 'ocfs2CodeImagesGrowing',
+            snapshots_expose_writes: 'ocfs2CodeSnapshotsExpose',
             kernel_known_issue: 'ocfs2CodeKernelIssue',
             kq_known_issue: 'ocfs2CodeKernelIssue',
         };

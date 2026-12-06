@@ -22067,6 +22067,9 @@
                     const res = await authFetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
                     if (res && res.ok) {
                         addToast(`${t('snapshotCreated') || 'Snapshot created'}: '${snapname}'`);
+                        // the answer warns of a snapshot that lands inside a qcow2 on OCFS2; it goes next to the success
+                        const done = await res.json().catch(() => null);
+                        if (done && typeof done.warning === 'string' && done.warning) addToast(done.warning, 'warning');
                         setDashSnapshotVm(null);
                     } else if (res) {
                         const err = await res.json();
