@@ -2379,8 +2379,9 @@ _undo() {
   if [ "$MADE_DIR" = 1 ]; then rmdir -- "$DST" 2>/dev/null || true; fi
 }
 trap _undo EXIT
+# as Proxmox VE's vdisk_alloc makes it; the images keep the mode of their source
 if [ ! -e "$DST" ] && [ ! -L "$DST" ]; then
-  mkdir -m 0755 -- "$DST" || _fail "$MP/images/$NEWID could not be made"
+  mkdir -m 0740 -- "$DST" || _fail "$MP/images/$NEWID could not be made"
   MADE_DIR=1
 fi
 [[ -d $DST && ! -L $DST ]] || _refuse "dst_dir_bad $MP/images/$NEWID is no directory"
@@ -2742,18 +2743,20 @@ _undo() {
   if [ "$MADE_DIR" = 1 ]; then rmdir -- "$DIR" 2>/dev/null || true; fi
 }
 trap _undo EXIT
+# the modes Proxmox VE's vdisk_alloc gives a directory and an image (umask | 0037): 0740, 0640
 if [ ! -e "$DIR" ] && [ ! -L "$DIR" ]; then
-  mkdir -m 0755 -- "$DIR" || _fail "$MP/images/$VMID could not be made"
+  mkdir -m 0740 -- "$DIR" || _fail "$MP/images/$VMID could not be made"
   MADE_DIR=1
 fi
 [[ -d $DIR && ! -L $DIR ]] || _refuse "dir_bad $MP/images/$VMID is no directory"
 [[ ! -e $DST && ! -L $DST ]] || _refuse "exists $FILE is there already"
 MADE+=("$TMP")
 # shellcheck disable=SC2317,SC2329 # through _bounded
-_create() { qemu-img create -q -f qcow2 -o "cluster_size=131072,extended_l2=on,preallocation=$PRE" "$TMP" "$SIZE" 2>&1; }
+_create() { umask 0037; qemu-img create -q -f qcow2 -o "cluster_size=131072,extended_l2=on,preallocation=$PRE" "$TMP" "$SIZE" 2>&1; }
 _bounded "${DOC[WAIT]}" _create
 [ "$RC" != 124 ] || _fail "qemu-img create did not end within ${DOC[WAIT]} s"
 [ "$RC" = 0 ] || _fail "qemu-img create ended with exit $RC: $(_safe "${OUT%%$'\n'*}")"
+chmod 0640 -- "$TMP" || _fail "the mode of the new image could not be set"
 # the human answer: the child node of the file below carries no virtual size line of its own
 _bounded 20 qemu-img info -U -- "$TMP"
 [ "$RC" = 0 ] || _fail "qemu-img cannot read the new image back"

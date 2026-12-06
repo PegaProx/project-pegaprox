@@ -717,6 +717,9 @@ def _operations():
         (f'{guest}/disks/{{disk_id}}/move', 'post'): {
             'responses': {'409': fill_409, '500': 'The move could not be started'}},
         (f'{guest}/snapshots', 'post'): {'responses': {
+            '200': 'The snapshot task started: {message, task}, and warning (an English text) when the VM has a '
+                   'qcow2 disk on an OCFS2 storage that keeps snapshots inside the qcow2: while the snapshot exists '
+                   'those images grow at their end again',
             '409': 'An OCFS2 datastore with a volume of the guest (or its RAM state) is at its fill limit, or its fill '
                    'level cannot be read (code OCFS2_FILL_LOCKED)',
             '500': 'The snapshot could not be taken'}},

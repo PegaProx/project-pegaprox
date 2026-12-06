@@ -4,7 +4,8 @@ real bash on a made-up node.
 Only where the datastore's LUN is what is mounted at its place, read-write, and qemu-img is
 there. The image goes to a temporary name with 128 KiB clusters, subclusters and the
 preallocation asked for, is read back (cluster size, subclusters, the size asked for) and is
-linked into place, which never replaces a file of that name. Each refusal names its code and
+linked into place, which never replaces a file of that name, with the modes Proxmox VE gives
+its own images and folders (0640, 0740). Each refusal names its code and
 leaves nothing behind: no temporary file, no image, and no directory of the VM that this run
 made. qemu-img is a stub that writes the size into the file and reads it back as qemu-img info
 prints it.
@@ -83,6 +84,21 @@ def test_the_image_is_made_with_subclusters_read_back_and_linked_into_place(node
     assert info.startswith('info -U -- ')
     # the image there before is as it was
     assert node.read(f'{MP}/images/101/vm-101-disk-0.qcow2') == 'an image there before\n'
+
+
+def test_the_image_and_a_folder_it_makes_get_the_modes_proxmox_gives_its_own(node):
+    # vdisk_alloc runs under umask | 0037: images 0640, a new images/<vmid> 0740. The lab
+    # found a subcluster disk at 0644 next to Proxmox VE's own at 0640
+    old = os.umask(0o022)
+    try:
+        assert run(node, call())['ok']
+        assert run(node, call(vmid=102, file='vm-102-disk-0.qcow2'))['ok']
+    finally:
+        os.umask(old)
+    mode = lambda rel: os.stat(node.path(f'{MP}/images/{rel}')).st_mode & 0o7777
+    assert mode('101/vm-101-disk-1.qcow2') == 0o640 and mode('102/vm-102-disk-0.qcow2') == 0o640
+    assert mode('102') == 0o740
+    assert 'umask 0037; qemu-img create' in T.script('subdisk')
 
 
 @pytest.mark.parametrize('mode', ['metadata', 'falloc', 'full'])

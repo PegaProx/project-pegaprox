@@ -392,3 +392,24 @@ def test_runtime_addresses_of_the_wrong_shape_do_not_take_the_header_down(open_a
     ip = head.locator('[data-cr-meta="ip"] dd')
     assert (ip.inner_text().strip() if ip.count() else '') == ('10.0.0.51' if isinstance(ips, list) else '')
     _no_errors(app)
+
+
+# --- a snapshot that lands inside a qcow2 on OCFS2 ---------------------------------------------------
+
+def test_runtime_the_warning_of_a_snapshot_inside_a_qcow2_on_ocfs2_is_shown(open_app):
+    # LW Dec 2026 - pegaprox/api/vms.py adds `warning` to the 200 of such a snapshot
+    said = 'VM 100 has qcow2 disks on the OCFS2 storage(s) san-ds1, which keep snapshots inside the qcow2.'
+    app = open_app()
+    app.server.routes[('GET', f'{Q100}/snapshots')] = (200, [{'name': 'current', 'description': 'You are here!'}])
+    app.server.routes[('GET', f'{Q100}/efficient-snapshots')] = (200, [])
+    app.server.routes[('POST', f'{Q100}/snapshots')] = (200, {'message': 'Snapshot s1 erstellt', 'task': 'UPID:x',
+                                                               'warning': said})
+    page = app.page
+    _open_guest(page, 'web01')
+    page.locator('[data-cr-tabs="guest"] [data-cr-tab="snapshots"]').click()
+    page.locator('button', has_text='Create Snapshot').first.click()
+    page.locator('input[placeholder="snap_2026..."]').fill('s1')
+    page.locator('button.corp-vm-btn-create').first.click()
+    page.get_by_text(said).first.wait_for(timeout=5000)
+    assert page.get_by_text('Snapshot created').count() >= 1
+    _no_errors(app)

@@ -131,16 +131,16 @@ MKFS_FEATURES = frozenset(('unwritten', 'refcount'))
 PREALLOC_TEXT = {
     'metadata': 'Metadata (recommended, what Proxmox VE does on a directory): the qcow2 tables are written when a '
                 'disk is made, so each image has its full length while its data stays thin. That keeps the guests '
-                'clear of a kernel issue of growing images. A first write into empty space is slower that way: '
-                '16384 small writes took 126.5 s against 15.4 s thin, 20.0 s with 128 KiB clusters and '
-                'subclusters (the datastore option Subclusters). After a node crash, writes that allocate wait the '
-                'whole dead time.',
+                'clear of a kernel issue of growing images. A first write into empty space costs a little more that '
+                'way: measured on the lab on 06.12.2026, 16384 small writes took 17.8 to 19.0 s against 13.6 to 14.8 s '
+                'thin, and 128 KiB clusters with subclusters (the datastore option Subclusters) did not make them '
+                'faster. After a node crash, writes that allocate wait the whole dead time.',
     'off': 'Thin: a disk takes space as its guest writes and grows at the end of the image, the quickest way to new '
            'space on OCFS2. After a node crash, writes that allocate wait the whole dead time.',
     'falloc': 'Reserved (falloc): the datastore sets the whole size of a disk aside at once while the array stays '
               'thin, so the datastore cannot run full under a guest, and the image has its full length. On OCFS2 a '
-              'write into the reserved space is much slower, measured 6 times slower than thin for small writes, '
-              'and it still waits the whole dead time after a node crash.',
+              'first write into the reserved space costs about as much as with metadata: 18.3 s against 14.1 s thin '
+              'for 16384 small writes (06.12.2026). It still waits the whole dead time after a node crash.',
     'full': 'Written (full): zeros are written when a disk is made, so the guest only overwrites and sees the short '
             'recovery pause after a node crash. Making a disk takes about 1.4 s per GiB on the test SAN, and the '
             'array allocates the whole size unless it detects zeros.',
@@ -3273,6 +3273,9 @@ def run_scripts_update(run, plan):
                     # the files are new, the units systemd runs are not: not done there
                     run.log('reload', 'failed', f"{n}: {r.get('error')}")
                     done.remove(n)
+            reloaded = [n for n, r in sorted(res.items()) if r.get('ok')]
+            if reloaded:
+                run.log('reload', 'ok', f"systemd reloaded on {', '.join(reloaded)}")
         if done:
             run.check('units')
             res = _on(shells, done, ocfs2_steps.units(units_refresh()))

@@ -112,6 +112,8 @@ def test_the_images_are_copied_under_the_lock_and_linked_into_place(node):
     assert seq[:4] == ['flock', 'sha1sum', 'sha1sum', 'qm']
     assert node.called('qm') == ['status 100']
     assert '--reflink=always --preserve=mode --' in node.called('cp')[0]
+    # the folder of the new VM as Proxmox VE's vdisk_alloc makes one
+    assert os.stat(img(node, 101)).st_mode & 0o7777 == 0o740
 
 
 @pytest.mark.parametrize('what,setup,expect', [

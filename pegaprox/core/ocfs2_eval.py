@@ -76,9 +76,12 @@ CT_DISK_KEY = re.compile(r'^(rootfs|mp[0-9]{1,3})\Z')
 UNMAP_MODES = ('unmap', 'writesame_16', 'writesame_10', 'writesame_10_ubd')
 TRUE = ('1', 'yes', 'true', 'on')
 PTTYPES = ('gpt', 'dos', 'PMBR', 'atari', 'bsd', 'mac', 'sun', 'sgi', 'solaris', 'aix', 'minix')
-# 'Direct IO failed' stays in dmesg until the node reboots: critical while the last one is
-# younger than this or a disk on the datastores still runs io_uring, a warning after that
+# 'Direct IO failed' stays in dmesg until the node reboots: an EIO one is critical while the
+# last is younger than this or a disk on the datastores still runs io_uring, a warning after that
 DIO_QUIET_S = 24 * 3600
+# the errors ocfs2_dio_end_io prints as "bytes = <n>": io_uring over multipath, and a full datastore
+DIO_EIO = -5
+DIO_ENOSPC = -28
 # HA restarts the guests of a dead node about HA_RECOVERY_S after it went; the other nodes
 # need about RECOVERY_MARGIN_S past the dead time to recover its locks and replay its journal
 HA_RECOVERY_S = 120
@@ -1176,17 +1179,20 @@ def storage_prealloc(entry):
     return str(entry.get('preallocation') or '').strip()[:32] or 'metadata'
 
 
-# Measured on OCFS2 (16384 small writes into new space): thin 15.4 s, falloc 93.3 s, metadata
-# 126.5 s, metadata with 128 KiB clusters and subclusters 20.0 s; written (full) has no first
-# write at all. Thin is no mode of these: storage_items calls it a risk
+# Measured on the lab on 06.12.2026 (16384 small writes, each into a new MiB): metadata 17.8 to
+# 19.0 s, thin 13.6 to 14.8 s; with 128 KiB clusters and subclusters metadata 20.3 to 20.9 s and
+# thin 8.4 s. An earlier figure for metadata did not hold when measured again, so falloc gets
+# none until it is measured again; written (full) has no first write at all. Thin is no mode of
+# these: storage_items calls it a risk
 PREALLOC_SAID = {
     'metadata': 'with their qcow2 tables written and the data thin: each image has its full length from the start, '
                 'which keeps the guests clear of the kernel issue of growing images. A first write into empty '
-                'space is slower that way, measured 8 times slower than thin for small writes, 1.3 times with 128 '
-                'KiB clusters and subclusters',
+                'space costs a little more that way, measured on the lab on 06.12.2026 1.2 to 1.4 times thin for '
+                'small writes',
     'falloc': 'with their whole size reserved on the datastore while the array stays thin: the datastore cannot run '
-              'full under a guest and each image has its full length from the start, but a first write into the '
-              'reserved space is slower, measured 6 times slower than thin for small writes',
+              'full under a guest and each image has its full length from the start. A first write into the '
+              'reserved space costs about as much as with metadata, measured on the lab on 06.12.2026 1.3 times '
+              'thin for small writes',
     'full': 'with their whole size written (thick): the guests only overwrite, which needs no new space and sees '
             'only the short pause after a node crash; the array allocates the whole size unless it detects zeros',
 }
@@ -1516,14 +1522,34 @@ def localalloc_items(datastores, probes, nodes, previous=None, full=None):
                 before = ((previous or {}).get(node) or {}).get(uuid)
                 # a remount starts the counter again
                 if before is not None and cur > before:
-                    small = shrunk and state != 0
-                    text = (f"{sid} on {node} moved its local alloc window {cur - before} time(s) since the last "
-                            + ("check, a window the kernel keeps small while free space is low "
-                               "(localalloc_throttled): free space, not a larger localalloc, ends that." if small else
-                               "check: the window is too small for this load."))
-                    out.append(item('localalloc_window_moves', 'info' if small else 'warning', text,
-                                    node=node, storage=sid, moves=cur - before))
+                    out.append(_moves_item(sid, node, cur - before, shrunk and state != 0, mounted, rec))
     return out, moves
+
+
+def _moves_item(sid, node, n, small, mounted, rec):
+    """localalloc_window_moves for n moves since the last look. A window at the size PegaProx
+    sets (the recommendation, at most LA_MAX_MB) moves once per window of new space: a disk
+    move, a restore or a clone of more than that moves it as designed, and nothing can be
+    enlarged. Only a window the mount set below the recommendation is too small for the load."""
+    said = f"{sid} on {node} moved its local alloc window {n} time(s) since the last check"
+    if small:
+        return item('localalloc_window_moves', 'info',
+                    f"{said}, a window the kernel keeps small while free space is low (localalloc_throttled): free "
+                    f"space, not a larger localalloc, ends that.", node=node, storage=sid, moves=n)
+    if mounted is not None and mounted >= min(rec, LA_MAX_MB):
+        return item('localalloc_window_moves', 'info',
+                    f"{said} at its full size of {mounted} MB, about {n * mounted / 1024:.0f} GiB of new space: bulk "
+                    f"allocation, such as a disk move, a restore, a clone or a guest filling new space. A larger "
+                    f"localalloc would not change it ({rec} MB recommended for this datastore, at most {LA_MAX_MB} "
+                    f"MB).", node=node, storage=sid, moves=n, localalloc_mb=mounted, recommended_mb=rec)
+    if mounted is not None:
+        return item('localalloc_window_moves', 'warning',
+                    f"{said}: the window is too small for this load. It mounts with {mounted} MB, {rec} MB "
+                    f"recommended (localalloc_below_recommendation).",
+                    node=node, storage=sid, moves=n, localalloc_mb=mounted, recommended_mb=rec)
+    return item('localalloc_window_moves', 'warning',
+                f"{said}: the window may be too small for this load; its size could not be read.",
+                node=node, storage=sid, moves=n)
 
 
 # ---------------------------------------------------------------------------
@@ -2252,18 +2278,7 @@ def kmsg_items(look):
         c, lasts = ocfs2_probe.kmsg_counts(lines)
         span = kmsg_since(k, lines)
         if c['direct_io_failed']:
-            last = lasts['direct_io_failed']
-            at = kmsg_time(last)
-            if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
-                items.append(item('kmsg_direct_io_failed', 'warning',
-                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s)"
-                                  f"{span or ' since its last boot'}, "
-                                  f"none in the last {DIO_QUIET_S // 3600} h, and no guest disk on these datastores "
-                                  f"uses io_uring now: it goes with the next reboot of {n}. Last: {last[:160]}", node=n))
-            else:
-                items.append(item('kmsg_direct_io_failed', 'critical',
-                                  f"{n} logged {c['direct_io_failed']} 'Direct IO failed' error(s){span}: a guest disk "
-                                  f"most likely runs with io_uring. Last: {last[:160]}", node=n))
+            items.extend(_dio_items(look, n, lines, span, uring_gone))
         for kind, code, what in (('beyond_end', 'kmsg_beyond_end', 'accesses beyond the end of a device'),
                                  ('no_free_slots', 'kmsg_no_free_slots', "'no free slots' errors"),
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
@@ -2274,6 +2289,49 @@ def kmsg_items(look):
         if c['orphan_inode']:
             items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
     return items
+
+
+def _dio_items(look, n, lines, span, uring_gone):
+    """kmsg_direct_io_failed by the error ocfs2_dio_end_io printed as bytes: -5 (EIO) is how
+    io_uring fails on OCFS2 over multipath, -28 (ENOSPC) a datastore that ran out of space
+    during a direct write; any other number is named as it is."""
+    out = []
+    by = ocfs2_probe.dio_errors(lines)
+    eio = by.pop(DIO_EIO, None)
+    if eio:
+        at = kmsg_time(eio['last'])
+        if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
+            out.append(item('kmsg_direct_io_failed', 'warning',
+                            f"{n} logged {eio['count']} 'Direct IO failed' error(s) with EIO"
+                            f"{span or ' since its last boot'}, none in the last {DIO_QUIET_S // 3600} h, and no guest "
+                            f"disk on these datastores uses io_uring now: it goes with the next reboot of {n}. Last: "
+                            f"{eio['last'][:160]}", node=n, errno=DIO_EIO, count=eio['count']))
+        else:
+            out.append(item('kmsg_direct_io_failed', 'critical',
+                            f"{n} logged {eio['count']} 'Direct IO failed' error(s) with EIO{span}: a guest disk most "
+                            f"likely runs with io_uring. Last: {eio['last'][:160]}", node=n, errno=DIO_EIO,
+                            count=eio['count']))
+    full = by.pop(DIO_ENOSPC, None)
+    if full:
+        out.append(item('kmsg_direct_io_failed', 'warning',
+                        f"{n} logged {full['count']} 'Direct IO failed' error(s) with ENOSPC{span}: a datastore ran "
+                        f"out of space during a direct write, and the writer got an error for it (a guest with "
+                        f"werror=stop pauses). PegaProx locks a datastore at its fill limit for the disks, clones and "
+                        f"snapshots it makes (fill_locked), but writes into thin space go on until it is full: free "
+                        f"space there. The line goes with the next reboot of {n}. Last: {full['last'][:160]}",
+                        node=n, errno=DIO_ENOSPC, count=full['count']))
+    if by:
+        last = max(by.values(), key=lambda e: e['at'])['last']
+        count = sum(e['count'] for e in by.values())
+        nums = sorted(e for e in by if e is not None)
+        said = 'error ' + ', '.join(map(str, nums)) if nums else 'no error number'
+        if nums and None in by:
+            said += ' or none'
+        out.append(item('kmsg_direct_io_failed', 'warning',
+                        f"{n} logged {count} 'Direct IO failed' error(s) with {said}{span}: a direct write to an OCFS2 "
+                        f"datastore failed and the writer got the error. Last: {last[:160]}",
+                        node=n, errnos=nums, count=count))
+    return out
 
 
 def _orphan_item(n, lines, count, last, span=''):

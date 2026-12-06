@@ -8655,7 +8655,17 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
     if result['success']:
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'snapshot.created', f"{vm_type.upper()} {vmid} - snapshot '{snapname}' created" + (" (with RAM)" if vmstate else ""), cluster=mgr.config.name)
-        return jsonify({'message': f'Snapshot {snapname} erstellt', 'task': result.get('task')})
+        body = {'message': f'Snapshot {snapname} erstellt', 'task': result.get('task')}
+        # MK Dec 2026 - a snapshot inside a qcow2 on OCFS2 makes its image grow at the end again
+        try:
+            from pegaprox.core import ocfs2_datapath
+            warn = ocfs2_datapath.snapshot_warning(mgr, cluster_id, node, vmid, vm_type)
+        except Exception as e:
+            logging.debug(f"snapshot warning of {vmid} skipped: {type(e).__name__}")
+            warn = None
+        if warn:
+            body['warning'] = warn
+        return jsonify(body)
     else:
         return _manager_failed(result)
 

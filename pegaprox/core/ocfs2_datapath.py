@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """The data path of the OCFS2 datastores: disks, freed space, paths and HA - MK Dec 2026
 
-Three parts, each plugged in where the OCFS2 code takes such parts:
+Four parts, each plugged in where the OCFS2 code takes such parts:
 
   the status   items(look) for ocfs2_eval.health (ocfs2_eval._ITEM_MODULES): whether a
                storage still has the preallocation its datastore was given, the disk
                images that still grow at their end (shorter than their virtual size, which
-               the current kernels can lose writes of), the disks that pass no discards
+               the current kernels can lose writes of) and the VMs whose internal snapshots
+               make their images grow again, the disks that pass no discards
                where the datastore wants guest TRIM and those without an error policy
                where the domain pauses on errors, the daily trim,
                what keeps a node from fencing when it loses its SAN (queueing forever, a
@@ -17,6 +18,8 @@ Three parts, each plugged in where the OCFS2 code takes such parts:
                PUT .../ocfs2/datastores/<storeid>/options (api/ocfs2.py): the reclaim file
                on every node through a job, the storage's preallocation in Proxmox VE first
                and the database second
+  snapshots    snapshot_warning() for the answer of a snapshot just taken
+               (POST .../snapshots, api/vms.py): the same word as the status item
   recovery     the op guests-recover (ocfs2_flows._OP_MODULES): guests of a node that
                lost part of its SAN without fencing, stopped through Proxmox VE, moved
                offline to a healthy node of the domain and started there. A guest that is
@@ -61,6 +64,7 @@ item = ocfs2_eval.item
 TITLES = {
     'storage_preallocation_changed': 'a storage preallocates otherwise than its datastore was set to',
     'images_growing': 'disk images on a datastore still grow at their end',
+    'snapshots_expose_writes': 'internal snapshots make disk images grow at their end again',
     'trim_timer_missing': 'no node runs the daily trim timer',
     'trim_overdue': 'freed space has not been returned to the array for days',
     'trim_failed': 'the daily trim failed on a node',
@@ -170,6 +174,7 @@ def items(look):
     g_items, g_unknown = growing_items(look)
     out.extend(g_items)
     unknown.extend(g_unknown)
+    out.extend(snapshot_items(look))
     a_items, view['apd'] = apd_items(domain, look.readable)
     out.extend(a_items)
     h_items, h_unknown, view['ha_coverage'] = ha_items(look)
@@ -364,6 +369,129 @@ def growing_items(look):
                         guests=[{k: e[k] for k in ('vmid', 'name', 'running')} for e in named][:GROWING_MAX],
                         volumes=sorted(growing)[:GROWING_MAX]))
     return out, unknown
+
+
+def _qcow2_drives(cfg, sids):
+    """[(key, storage, volume, writes directly)] of the qcow2 drives of a VM config on the
+    storages `sids`; cd-roms left out. efidisk0 runs with cache=writeback whatever its drive says."""
+    out = []
+    for key, val in sorted((cfg or {}).items()):
+        if not isinstance(val, str) or not (ocfs2_eval.DISK_KEY.match(key) or ocfs2_eval.SPECIAL_DISK_KEY.match(key)):
+            continue
+        vol, opts = ocfs2_eval.drive_options(val)
+        sid = vol.split(':', 1)[0] if ':' in vol else None
+        if sid not in sids or opts.get('media') == 'cdrom':
+            continue
+        if not (vol.endswith('.qcow2') or opts.get('format') == 'qcow2'):
+            continue
+        direct = bool(ocfs2_eval.DISK_KEY.match(key)) and opts.get('cache') in DIRECT_CACHE
+        out.append((key, sid, vol[:255], direct))
+    return out
+
+
+def snapshot_items(look):
+    """snapshots_expose_writes per datastore: the VMs with a qcow2 disk on a storage of it that
+    keeps snapshots inside the qcow2, and a snapshot (Proxmox VE names the newest as `parent`
+    in the current config, which the look reads anyway). A snapshot shares every cluster of
+    the image, so the first write into one takes a new cluster at the end of the file, also
+    with metadata preallocation, and on the current kernels a growing image written with
+    O_DIRECT can lose writes. Critical while such a guest runs with cache none or directsync
+    on one of those disks, as images_growing. A volume-chain storage is left out: each
+    snapshot there gets an overlay of its own, made with the preallocation of the storage."""
+    out = []
+    if not look.guests:
+        return out
+    for ds in look.domain.get('datastores') or []:
+        mp = ocfs2_eval._norm(ocfs2_eval._mountpoint(ds))
+        sids = {sid for sid, at in (look.on_mounts or {}).items() if at.get('mountpoint') == mp
+                and ocfs2_eval.snapshot_mode(at.get('entry') or {}) == 'internal'}
+        if not mp or not sids:
+            continue
+        named, vols = [], set()
+        for g in look.guests:
+            if not isinstance(g, dict) or (g.get('type') or 'qemu') != 'qemu' or not isinstance(g.get('config'), dict):
+                continue
+            parent = g['config'].get('parent')
+            drives = _qcow2_drives(g['config'], sids) if isinstance(parent, str) and parent.strip() else []
+            if not drives:
+                continue
+            running = g.get('status') in ocfs2_eval.GUEST_RUNS and not g.get('template')
+            name = g['config'].get('name')
+            named.append({'vmid': g.get('vmid'), 'name': name[:64] if isinstance(name, str) else None,
+                          'running': running, 'direct': running and any(d for _k, _s, _v, d in drives),
+                          'snapshot': parent.strip()[:40]})
+            vols.update(v for _k, _s, v, _d in drives)
+        if not named:
+            continue
+        sid = ds.get('storeid')
+        named.sort(key=lambda e: (not e['direct'], not e['running'], str(e['vmid'])))
+        said = [f"VM {e['vmid']} ({e['name'] or '?'}{', running' if e['running'] else ''}, snapshot {e['snapshot']})"
+                for e in named[:GROWING_NAMED]]
+        if len(named) > GROWING_NAMED:
+            said.append(f'{len(named) - GROWING_NAMED} more')
+        out.append(item('snapshots_expose_writes', 'critical' if any(e['direct'] for e in named) else 'warning',
+                        f"{len(named)} VM(s) with internal snapshots have qcow2 disks on {sid}: {', '.join(said)}. "
+                        f"While a snapshot exists, the first write into each cluster it shares takes a new cluster at "
+                        f"the end of the image, also with metadata preallocation (measured on the lab on 06.12.2026: "
+                        f"256 MiB written after a snapshot grew a metadata image 256 MiB past its length), and on the "
+                        f"current kernels a growing image with cache=none or directsync can lose writes. Delete a "
+                        f"snapshot when it is not needed; storages with snapshots as volume chains keep each snapshot "
+                        f"in its own preallocated overlay.",
+                        storage=sid, count=len(named), running=sum(1 for e in named if e['running']),
+                        vmids=sorted((e['vmid'] for e in named), key=str)[:VMIDS_MAX],
+                        guests=[{k: e[k] for k in ('vmid', 'name', 'running', 'snapshot')}
+                                for e in named][:GROWING_MAX],
+                        volumes=sorted(vols)[:GROWING_MAX]))
+    return out
+
+
+# what the answer of a snapshot says when it lands inside a qcow2 on OCFS2
+SNAPSHOT_WARNING = ('VM {vmid} has qcow2 disks on the OCFS2 storage(s) {where}, which keep snapshots inside the qcow2. '
+                    'While this snapshot exists, writes to those disks take new space at the end of each image again, '
+                    'also with metadata preallocation, and on the current kernels a growing image written with '
+                    'cache=none or directsync can lose writes. Delete the snapshot when it is not needed; storages '
+                    'with snapshots as volume chains keep each snapshot in its own preallocated overlay.')
+
+
+def _chain_storage(mgr, cluster_id, sid):
+    """Whether the PVE storage sid keeps snapshots as volume chains: what Proxmox VE says of it,
+    else the managed datastore of that name, else not (internal, the default)."""
+    from pegaprox.background import ocfs2_health
+    st, entry = ocfs2_health.pve_read(mgr, f"/storage/{quote(sid, safe='')}")
+    if st == 200 and isinstance(entry, dict):
+        return ocfs2_eval.snapshot_mode(entry) == 'volume-chain'
+    try:
+        for d in ocfs2_state.list_domains(cluster_id):
+            for ds in d.get('datastores') or ():
+                if ds.get('storeid') == sid:
+                    return ds.get('snapshot_mode') == 'volume-chain'
+    except Exception as e:
+        log.debug(f"[OCFS2] datastores of {cluster_id} unreadable: {e}")
+    return False
+
+
+def snapshot_warning(mgr, cluster_id, node, vmid, vm_type):
+    """The warning for the answer of a snapshot just taken of a VM with a qcow2 disk on an OCFS2
+    storage that keeps snapshots inside the qcow2, None for any other. Asks Proxmox VE nothing
+    on a cluster without OCFS2 storages, and never raises: a snapshot that was taken stays a
+    success whatever this could read."""
+    if vm_type != 'qemu':
+        return None
+    try:
+        from pegaprox.background import ocfs2_aio
+        from pegaprox.core import ocfs2_fill
+        known = ocfs2_aio.ocfs2_storages(cluster_id)
+        if not known:
+            return None
+        cfg = ocfs2_fill._config(mgr, node, vmid, 'qemu')
+        on = sorted({sid for _k, sid, _v, _d in _qcow2_drives(cfg, known)})
+        inside = [sid for sid in on if not _chain_storage(mgr, cluster_id, sid)]
+        if not inside:
+            return None
+        return SNAPSHOT_WARNING.format(vmid=int(vmid), where=', '.join(inside))
+    except Exception as e:
+        log.debug(f"[OCFS2] snapshot warning of {vmid} not worked out: {type(e).__name__}: {e}")
+        return None
 
 
 def disk_option_items(guests, stores, pause_on_error):

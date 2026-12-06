@@ -279,7 +279,8 @@ def test_window_moves_growing_between_two_runs():
     items, _ = E.localalloc_items(DOMAIN['datastores'], domain(la_moves=0, **GOOD), nodes, previous=second)
     assert not [i for i in items if i['code'] == 'localalloc_window_moves']
     res = check(domain(per_node={2: {'la_moves': 7}}, la_moves=1, **GOOD), previous=first)
-    assert 'localalloc_window_moves' in codes(res, 'warning')
+    # the whole window of 4096 MB moved: bulk allocation, a note
+    assert 'localalloc_window_moves' in codes(res, 'info')
 
 
 # --- giving freed space back -----------------------------------------------------------------
@@ -362,8 +363,8 @@ def test_a_lun_that_queues_forever_is_critical_and_named_once():
 
 def test_an_unread_filesystem_state_is_unknown_and_hides_no_window_moves():
     nodes = ['node1', 'node2', 'node3']
-    _i, first = E.localalloc_items(DOMAIN['datastores'], domain(la_moves=1, **GOOD), nodes)
-    probes = domain(la_moves=5, **GOOD)
+    _i, first = E.localalloc_items(DOMAIN['datastores'], domain(la_moves=1, la_bits=256, **GOOD), nodes)
+    probes = domain(la_moves=5, la_bits=256, **GOOD)
     assert 'localalloc_window_moves' in codes(check(probes, previous=first), 'warning')
     for n in nodes:
         _cut(probes, n, 'fs_state')

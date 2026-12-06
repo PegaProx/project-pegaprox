@@ -287,6 +287,32 @@ def test_the_kernel_row_is_the_list_pegaprox_ships():
         assert 'ships no tested kernel' not in row
 
 
+def test_the_kernels_the_lab_ran_are_named_without_calling_any_tested():
+    # the known issue of growing images was seen on these in the lab; that names them as run,
+    # never as tested, and SHIPPED stays as it is
+    matrix = re.search(r'<!-- tested-matrix -->\n(.*?)\n<!-- /tested-matrix -->', _read('docs', 'ocfs2.md'), re.S).group(1)
+    row = next(ln for ln in matrix.splitlines() if ln.startswith('| Kernel |'))
+    for issue in ocfs2_kernels.ISSUES:
+        for rel in issue['seen']:
+            assert rel.replace('-pve', '') in row, rel
+    assert 'tested' not in row.split('|')[3].replace('ships no tested kernel', '')
+
+
+def test_what_the_lab_ran_is_no_longer_listed_as_not_run():
+    guide = _guide()
+    not_run = guide[guide.index('**Not run in the lab yet**'):guide.index('## How it works')]
+    for ran in ('subcluster disks', 'image lengths'):
+        assert ran not in not_run, ran
+    assert 'Subcluster disks made by PegaProx have not run in the lab yet' not in guide
+    assert 'Subcluster disks made by PegaProx ran in the lab on 06.12.2026' in guide
+
+
+def test_the_modes_of_a_disk_pegaprox_makes_are_the_ones_the_guide_names():
+    script = T.script('subdisk')
+    assert 'chmod 0640 -- "$TMP"' in script and 'mkdir -m 0740 -- "$DIR"' in script
+    assert '0640 for the image, and 0740 for a VM folder it has to make' in _guide()
+
+
 def test_a_number_that_moves_turns_this_red(monkeypatch):
     monkeypatch.setattr(E, 'MAX_NODES', E.MAX_NODES + 1)
     assert dict(expected())['node count'] not in _guide()

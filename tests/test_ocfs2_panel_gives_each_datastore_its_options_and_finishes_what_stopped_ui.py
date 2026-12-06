@@ -683,6 +683,29 @@ def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_row(open_app):
     assert not app.errors, app.errors
 
 
+def test_runtime_vms_with_internal_snapshots_get_their_headline_and_the_hints_say_what_was_measured(open_app):
+    items = [{'code': 'snapshots_expose_writes', 'severity': 'critical', 'storage': 'san-ds1', 'count': 1,
+              'message': '1 VM(s) with internal snapshots have qcow2 disks on san-ds1: VM 101 (web1, running, '
+                         'snapshot s1).',
+              'guests': [{'vmid': 101, 'name': 'web1', 'running': True, 'snapshot': 's1'}]}]
+    store = _store(options={'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily', 'fill_limit': 90})
+    app = open_app(extra=_reads(_status([_domain(datastores=[store], items=items)]), {}))
+    page = _open_storage(app)
+    hit = page.locator('[data-cr-oc-item="snapshots_expose_writes"]')
+    hit.wait_for(timeout=8000)
+    assert hit.locator('[data-cr-oc-item-head]').inner_text() == 'Internal snapshots make disk images grow at their end again'
+    assert 'VM 101 (web1, running, snapshot s1)' in hit.inner_text()
+    _menu(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1', 'options')
+    dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
+    dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').wait_for(timeout=5000)
+    meta = dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').inner_text()
+    assert '17.8 to 19.0 s instead of 13.6 to 14.8 s thin' in meta and 'Subclusters do not make it faster' in meta
+    assert '126.5' not in meta
+    sub = dlg.locator('[data-cr-oc-field="subclusters"]').inner_text()
+    assert 'speeds up first writes of thin disks' in sub and 'were no faster with them' in sub
+    assert not app.errors, app.errors
+
+
 def test_runtime_thin_in_the_options_dialog_waits_for_the_box(open_app):
     store = _store(options={'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily', 'fill_limit': 90})
     app = open_app(extra=_reads(_status([_domain(datastores=[store])]), {

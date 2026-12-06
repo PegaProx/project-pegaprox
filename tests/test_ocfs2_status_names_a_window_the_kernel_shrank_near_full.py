@@ -8,7 +8,10 @@ off at 99 %; a node kept a 512 MB window from a mount at 87 % into an empty data
 the size comes back only at the next window move. /proc/mounts shows the current size, so
 the status called that the size the datastore "mounts with" and the moves a window "too
 small for this load". The window the mount set is fs_state's Default; a smaller Size is the
-kernel's doing, and only free space brings it back.
+kernel's doing, and only free space brings it back. A whole window moves once for every
+window of new space a node takes: at the size PegaProx sets (min(4096 MB, ...)) the lab saw
+it move with every disk move, restore and clone of more than that, and called it too small
+each time. Only a window the mount set below the recommendation is that.
 
 fill_locked says where it opens again while it is still at its limit, not only once the hold
 keeps it. The guest write the lab lost at 98 % had nothing to do with the fill level: it was
@@ -103,12 +106,41 @@ def test_a_window_the_mount_really_set_small_is_still_below_the_recommendation()
     assert not _of(res, 'localalloc_throttled')
 
 
-def test_moves_of_a_whole_window_are_still_a_window_too_small_for_the_load():
+def _moved(node1=None, before=1, after=9):
     nodes = ['node1', 'node2', 'node3']
-    _i, first = E.localalloc_items(N.DOMAIN['datastores'], _probes(14600372224, moves=1), nodes)
-    items, _m = E.localalloc_items(N.DOMAIN['datastores'], _probes(14600372224, moves=9), nodes, previous=first)
-    assert {(i['code'], i['severity']) for i in items} == {('localalloc_window_moves', 'warning')}
-    assert all('too small for this load' in i['message'] for i in items)
+    _i, first = E.localalloc_items(N.DOMAIN['datastores'], _probes(14600372224, node1, moves=before), nodes)
+    items, _m = E.localalloc_items(N.DOMAIN['datastores'], _probes(14600372224, node1, moves=after), nodes,
+                                   previous=first)
+    return items
+
+
+def test_moves_of_a_whole_window_are_bulk_allocation_and_no_warning():
+    # the lab: 17 moves of a 4096 MB window on pve2 while 4 x 16 GiB were allocated, the
+    # largest window PegaProx sets; nothing could be enlarged
+    items = _moved(after=18)
+    assert {(i['code'], i['severity']) for i in items} == {('localalloc_window_moves', 'info')}
+    for i in items:
+        assert i['moves'] == 17 and i['localalloc_mb'] == 4096 and i['recommended_mb'] == 4096
+        assert 'too small for this load' not in i['message'] and 'bulk allocation' in i['message']
+        assert 'at its full size of 4096 MB, about 68 GiB of new space' in i['message']
+        assert 'A larger localalloc would not change it' in i['message']
+
+
+def test_a_window_larger_than_the_recommendation_is_never_asked_to_grow():
+    items = _moved({'la_bits': 8192, 'mount_opts': _opts(8192)})
+    (one,) = [i for i in items if i['node'] == 'node1']
+    assert one['severity'] == 'info' and one['localalloc_mb'] == 8192 and 'too small' not in one['message']
+
+
+def test_moves_of_a_window_the_mount_set_small_are_a_window_too_small_for_the_load():
+    items = _moved({'la_bits': 256, 'mount_opts': _opts(256)})
+    (one,) = [i for i in items if i['code'] == 'localalloc_window_moves' and i['node'] == 'node1']
+    assert one['severity'] == 'warning' and one['localalloc_mb'] == 256 and one['recommended_mb'] == 4096
+    assert 'too small for this load' in one['message'] and '4096 MB recommended' in one['message']
+    assert [i for i in items if i['code'] == 'localalloc_below_recommendation' and i['node'] == 'node1']
+    # the other two run their whole window
+    assert {i['severity'] for i in items if i['code'] == 'localalloc_window_moves' and i['node'] != 'node1'} == \
+        {'info'}
 
 
 def test_a_window_the_mount_left_out_is_a_warning_of_its_own():

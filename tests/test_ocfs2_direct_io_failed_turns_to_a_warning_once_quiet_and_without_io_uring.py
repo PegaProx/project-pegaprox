@@ -6,11 +6,17 @@ such line is a day old and no guest disk on the datastores uses io_uring, it is 
 that goes with the next reboot. Whatever is not known keeps it critical: the guests or the
 storages that could not be read, a line without a time.
 
+The number in the line tells what failed. ocfs2_dio_end_io prints the error of the write as
+"bytes = <n>": -5 (EIO) is what io_uring on OCFS2 over multipath fails with, the case above.
+The lab's first status after a datastore in local mode had run full read 32 lines of -28
+(ENOSPC) as "a guest disk most likely runs with io_uring", critical for a day. -28 is a full
+datastore: a warning that says so and names the fill lock; any other number is named as it is.
+
 MK Nov 2026
 """
 import pytest
 
-from pegaprox.core import ocfs2_eval as E
+from pegaprox.core import ocfs2_eval as E, ocfs2_probe as P
 from _ocfs2_node import DOMAIN, STORAGES, cluster_fw, domain
 
 LINE = '2026-11-28T22:10:01,000000+01:00 (kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
@@ -63,3 +69,54 @@ def test_a_line_without_a_time_stays_critical():
 def test_a_pending_aio_change_still_counts_as_io_uring():
     pending = dict(URING, pending={'scsi0': 'ocfsdata:101/vm-101-disk-0.qcow2,aio=native,size=10G'})
     assert _dio(storages=STORAGES, guests=[NATIVE, pending], now=AT + 30 * DAY)['severity'] == 'critical'
+
+
+# --- the error the line names --------------------------------------------------------------------
+
+FULL = LINE.replace('(kvm,4711,0)', '(python3,119170,3)').replace('bytes = -5', 'bytes = -28')
+
+
+def _all(lines, **kw):
+    probes = domain(per_node={2: {'kmsg_extra': list(lines)}}, pve='9.3.1', fw=cluster_fw())
+    return [i for i in E.health(DOMAIN, probes, **kw)['items'] if i['code'] == 'kmsg_direct_io_failed']
+
+
+def test_the_error_number_of_each_line_is_read():
+    probe = LINE.replace('(kvm,4711,0)', '(qemu-io,596806,0)')
+    odd = LINE.replace('bytes = -5', 'bytes = -12')
+    bare = '(kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed'
+    got = P.dio_errors([LINE, FULL, FULL, probe, odd, bare, 'o2hb: something else'])
+    assert {k: v['count'] for k, v in got.items()} == {-5: 1, -28: 2, -12: 1, None: 1}
+    assert got[-28]['last'] == FULL and got[-28]['at'] == 2
+    # the io_uring probe of a job is no line of this kind
+    assert P.kmsg_kind(probe) == 'probe_direct_io' and P.kmsg_kind(LINE) == 'direct_io_failed'
+
+
+@pytest.mark.parametrize('kw', [
+    pytest.param({'storages': STORAGES, 'guests': [NATIVE, URING], 'now': AT + 60}, id='recent, a disk on io_uring'),
+    pytest.param({'storages': None, 'guests': None, 'now': AT + 30 * DAY}, id='nothing known'),
+])
+def test_a_full_datastore_is_a_warning_that_says_so_not_io_uring(kw):
+    (it,) = _all([FULL] * 32, **kw)
+    assert it['severity'] == 'warning' and it['errno'] == -28 and it['count'] == 32
+    assert 'ENOSPC' in it['message'] and 'ran out of space during a direct write' in it['message']
+    assert 'fill_locked' in it['message'] and 'io_uring' not in it['message']
+    assert FULL[:40] in it['message']
+
+
+def test_eio_and_enospc_on_one_node_are_told_apart():
+    found = _all([LINE, FULL, FULL], storages=STORAGES, guests=[NATIVE, URING], now=AT + 60)
+    by = {i['errno']: i for i in found}
+    assert set(by) == {-5, -28}
+    assert by[-5]['severity'] == 'critical' and 'io_uring' in by[-5]['message'] and by[-5]['count'] == 1
+    assert by[-28]['severity'] == 'warning' and by[-28]['count'] == 2
+
+
+@pytest.mark.parametrize('line,said', [
+    (LINE.replace('bytes = -5', 'bytes = -12'), 'with error -12'),
+    ('2026-11-28T22:10:01,000000+01:00 (kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed', 'no error number'),
+])
+def test_any_other_error_is_named_as_it_is(line, said):
+    (it,) = _all([line], storages=STORAGES, guests=[NATIVE, URING], now=AT + 60)
+    assert it['severity'] == 'warning' and said in it['message']
+    assert 'io_uring' not in it['message'] and 'ENOSPC' not in it['message']

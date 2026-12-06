@@ -372,10 +372,11 @@ def test_a_look_that_fails_leaves_the_domain_unknown(loop, monkeypatch):
 def test_the_local_alloc_moves_are_compared_with_the_last_look(loop):
     seed_domain()
     _pve()
-    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=3)
+    # a window the mount set below the recommendation, so the moves are a warning
+    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=3, la_bits=256)
     H.run_cycle()
     assert 'localalloc_window_moves' not in _codes(_one())
-    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=5)
+    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=5, la_bits=256)
     H.run_cycle()
     assert 'localalloc_window_moves' in _codes(_one(), 'warning')
 

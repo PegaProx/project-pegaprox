@@ -163,6 +163,8 @@ ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink
 # what ocfs2_read_locked_inode logs after the line above, as the same task
 _ORPHAN_STATUS = re.compile(r'\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117\b')
 _KTASK = re.compile(r'\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):')
+# ocfs2_dio_end_io: "Direct IO failed, bytes = %lld", the negative error of the write
+_DIO_BYTES = re.compile(r'Direct IO failed, bytes = (-[0-9]{1,4})\b')
 KMSG_KINDS = (
     # (kind, pattern) - the first that matches a line counts it
     # the io_uring probe of a datastore job (qemu-io) fails like this on purpose; a guest logs as kvm
@@ -2178,6 +2180,27 @@ def kmsg_counts(lines):
                     orphan.add(task)
                 break
     return counts, last
+
+
+def kmsg_kind(line):
+    """The kind of KMSG_KINDS a kernel line counts for in kmsg_counts, None for none."""
+    return next((kind for kind, pat in KMSG_KINDS if pat.search(line)), None)
+
+
+def dio_errors(lines):
+    """{error: {'count', 'last', 'at'}} of the lines kmsg_counts counts as direct_io_failed,
+    by the negative error number ocfs2_dio_end_io prints as "bytes = <n>" (None for a line
+    without one); at is the position of the last such line."""
+    out = {}
+    for i, ln in enumerate(lines):
+        if kmsg_kind(ln) != 'direct_io_failed':
+            continue
+        m = _DIO_BYTES.search(ln)
+        e = out.setdefault(int(m.group(1)) if m else None, {'count': 0, 'last': '', 'at': -1})
+        e['count'] += 1
+        e['last'] = ln[:400]
+        e['at'] = i
+    return out
 
 
 @_defaults(enabled=None, running=None, status=None)
