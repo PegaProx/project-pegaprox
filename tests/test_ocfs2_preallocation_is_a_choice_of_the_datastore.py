@@ -107,7 +107,8 @@ def test_an_import_keeps_the_mode_of_the_storage_it_takes_over(lost):
 def test_falloc_on_a_filesystem_without_unwritten_extents_is_refused(lost):
     lost.c.formatted[N.DATA]['features'] = 'sparse refcount'
     p = plan(lost, 'datastore-import', dict(IMPORT, preallocation='falloc')).public()
-    assert _codes(p) == ['falloc_needs_unwritten']
+    # such a volume is no import at all now, whatever its preallocation
+    assert sorted(_codes(p)) == ['falloc_needs_unwritten', 'import_needs_unwritten']
     lost.c.formatted[N.DATA]['features'] = None
     p = plan(lost, 'datastore-import', dict(IMPORT, preallocation='falloc')).public()
     assert _codes(p) == ['falloc_needs_unwritten']
