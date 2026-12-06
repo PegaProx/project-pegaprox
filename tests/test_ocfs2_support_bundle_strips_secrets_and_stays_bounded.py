@@ -109,6 +109,23 @@ def test_the_node_script_sends_its_sections_with_every_secret_taken_out(node):
     assert f'{N.CLUSTER}/heartbeat/dead_threshold 61' in sections['configfs']['text']
 
 
+def test_the_unit_logs_come_from_one_read_of_the_journal(node):
+    # on a node back from a crash each read of its journal took 2 to 3 s, and one read per unit
+    # ran the section out of time at the 8th of 16 units: the HA, corosync, multipath and
+    # iSCSI logs of the crashed node were missing
+    out = node.run(node.rooted(B.BUNDLE_SCRIPT), timeout=120)
+    assert out.returncode == 0, out.stderr
+    reads = [c for c in node.called('journalctl') if ' -u ' in f' {c}']
+    assert len(reads) == 1, reads
+    (read,) = reads
+    for unit in ('o2cb.service', 'pegaprox-ocfs2@*', 'multipathd.service', 'iscsid.service', 'pve-ha-lrm.service',
+                 'corosync.service', 'pve-cluster.service'):
+        assert f'-u {unit}' in read, unit
+    assert read.startswith('-b -o short-iso --no-pager -n 6000 ')
+    sections, _whole, _why = B.split_answer(out.stdout)
+    assert 'pvedaemon' in sections['journal']['text']
+
+
 def test_the_node_script_reads_no_key_and_no_iscsi_secret():
     text = B.BUNDLE_SCRIPT
     for path in B.NEVER_READ:

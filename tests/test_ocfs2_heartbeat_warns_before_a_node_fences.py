@@ -87,6 +87,18 @@ def test_a_stall_that_is_over_by_the_look_is_a_warning_and_no_fence_risk():
     assert ('heartbeat_write_hung', 'critical') in {(i['code'], i['severity']) for i in its}
 
 
+def test_a_region_pending_less_now_than_its_peak_says_both():
+    # the lab: a second stall of 21 s five minutes after one of 35 s read "up to 35 s" alone
+    again = {'p1h': 65000, 'p24h': 65000, 't25': NOW - 20, 't50': NOW - 200, 'n25': 2, 'n50': 1, 'cur': 40000}
+    its, _u, _v, _c = watch(look(per_node={2: {'hbwatch': {'regions': {REGIONS[1]: again}}}}))
+    (hung,) = of(its, 'heartbeat_write_hung')
+    assert hung['severity'] == 'critical' and 'pending up to 65 s' in hung['message']
+    assert 'Pending 40 s now; the peak is of the last hour.' in hung['message']
+    # at its peak now: nothing more to say
+    its, _u, _v, _c = watch(look(per_node={2: {'hbwatch': {'regions': {REGIONS[1]: dict(again, cur=65000)}}}}))
+    assert 'now; the peak' not in of(its, 'heartbeat_write_hung')[0]['message']
+
+
 def test_a_stall_before_the_last_look_is_a_note_of_the_day():
     old = {'regions': {REGIONS[0]: {'p24h': 50000, 't25': SINCE - 3600, 'n25': 3}}}
     its, _u, _v, _c = watch(look(per_node={3: {'hbwatch': old}}))

@@ -398,16 +398,20 @@ _b_kernel() {
   fi
   return 0
 }
+# one read of the journal for every unit: on a node back from a crash each read of its
+# journal took 2 to 3 s (2.5 GB after an unclean stop), one per unit ran out of time half way
 _b_journal() {
   local u
   _have journalctl || return 69
+  set --
   for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service \
       pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service 'pegaprox-ocfs2@*' \
       'pegaprox-ocfs2-fsck@*' multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service \
       pve-ha-crm.service corosync.service pve-cluster.service; do
-    _h "journal of $u"
-    _bnd j 10 journalctl -b -o short-iso --no-pager -n 400 -u "$u"
+    set -- "$@" -u "$u"
   done
+  _h 'journal of the OCFS2, SAN, HA and cluster units of this boot, in time order'
+  _bnd j 35 journalctl -b -o short-iso --no-pager -n 6000 "$@"
   return 0
 }
 _b_locks() {

@@ -167,6 +167,18 @@ def test_fast_is_refused_where_it_gives_nothing_or_nothing_is_known():
     assert (got['allowed'], got['why'], got['threshold']) == (False, 'budget_unknown', None)
 
 
+def test_the_plans_say_what_the_budget_is_made_of():
+    b = budget()
+    said = E.budget_said(b)
+    assert said.startswith('paths hold I/O up to 50 s on node1: iSCSI NOP-out 5 s + 5 s and replacement_timeout 5 s '
+                           'of session')
+    assert said.endswith(', 15 s, then polling_interval 5 s and 6 no_path_retry checks x 5 s')
+    planned = E.fast_planned(b, fast(counts={'a': 1, 'b': 1, 'c': 1}, total=3))
+    assert said in planned['message']
+    (std,) = E.budget_items(b, preflight=True)
+    assert said in std['message']
+
+
 def test_the_view_and_the_texts_say_what_fast_gives():
     got = fast(counts={'a': 1, 'b': 1, 'c': 1}, total=3)
     view = E.dead_time_view('standard', 31, budget(), got)

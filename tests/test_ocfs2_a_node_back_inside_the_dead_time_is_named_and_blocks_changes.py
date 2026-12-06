@@ -12,6 +12,11 @@ stand still on the others. The status names it (dlm_node_not_evicted, core/ocfs2
     still down is evicted after the dead time) or one whose DLM cannot be read
   * it blocks every change of the domain, as the other soundness items do, the mount after a
     hold included
+  * a node that crashed and is back up without its heartbeat (the node bundle holds it back
+    for the dead time after a boot) is the ordinary wait for its eviction at the dead time: no
+    item, and the lock waits on the others are a warning that says so. It is one that was not
+    evicted only once it heartbeats again or has been up longer than the dead time and 30 s;
+    with neither its heartbeat nor its uptime read, it is taken for one
 
 MK Dec 2026
 """
@@ -117,3 +122,63 @@ def test_a_mount_waits_for_the_last_look_when_the_plan_cannot_read_the_others(mo
     monkeypatch.setattr(H, '_cache', {(CID, name): {'items': [dict(item, severity='warning'),
                                                               dict(item, code='datastore_read_only')], 'views': {}}})
     assert plan(env, 'datastore-mount', params).ok
+
+
+# --- the ordinary wait for the eviction after a crash -----------------------------------------
+
+INODE = N.lock_name('M', 0x1a2b)
+
+
+def _back_without_heartbeat(up_s, available=True, waited_s=None):
+    """node3 crashed and is up again for up_s seconds with its heartbeat held back (the node
+    bundle waits the dead time after a boot); the survivors' DLM still counts it. waited_s: node1
+    waits that long for a lock"""
+    per = {3: {'mounted': False}}
+    if waited_s is not None:
+        per[1] = {'waiters': [(INODE, int(waited_s * 1e6), 3, 5)]}
+    probes = N.domain(full=False, per_node=per)
+    o2 = probes['node3']['o2hb']
+    if available:
+        o2.update(live_regions=[], quorum_regions=[], livenodes=[], regions={})
+    else:
+        o2.update(available=False, live_regions=None, quorum_regions=None, failed_regions=None, livenodes=None,
+                  regions={})
+    probes['node3']['dmstat']['uptime_ms'] = up_s * 1000
+    return probes
+
+
+@pytest.mark.parametrize('available', [True, False])
+def test_a_node_back_without_its_heartbeat_inside_the_dead_time_is_the_ordinary_wait(available):
+    # the lab: back 10 s after the crash, o2cb not running, evicted by the others at 64 s; the
+    # look at 37 s named it critical with the way out by hand
+    its, unknown, _v, _c = watch(look(_back_without_heartbeat(27, available)))
+    assert of(its, 'dlm_node_not_evicted') == [] and unknown == []
+
+
+def test_the_lock_waits_meanwhile_say_they_wait_for_its_eviction_as_a_warning():
+    its, _u, _v, _c = watch(look(_back_without_heartbeat(27, waited_s=50)))
+    (it,) = of(its, 'lock_wait_long')
+    assert (it['node'], it['severity']) == ('node1', 'warning')
+    assert 'It waits for the others to evict node3 (up again for 27 s), which crashed and runs no heartbeat yet' \
+        in it['message']
+    # with nobody to evict, a wait that long is critical as before
+    its, _u, _v, _c = watch(look(N.domain(full=False, per_node={1: {'waiters': [(INODE, 50_000_000, 3, 5)]}})))
+    assert [i['severity'] for i in of(its, 'lock_wait_long')] == ['critical']
+
+
+def test_a_node_up_past_the_dead_time_and_the_margin_and_still_counted_was_not_evicted():
+    # dead time 120 s here: up 150 s is the margin, one second more is not
+    assert of(watch(look(_back_without_heartbeat(150)))[0], 'dlm_node_not_evicted') == []
+    (it,) = of(watch(look(_back_without_heartbeat(151)))[0], 'dlm_node_not_evicted')
+    assert it['severity'] == 'critical' and it['node'] == 'node3'
+
+
+def test_a_node_whose_heartbeat_and_uptime_were_not_read_is_taken_for_one_not_evicted():
+    probes = _back_without_heartbeat(27)
+    probes['node3']['o2hb'] = {'state': 'unknown', 'error': 'the probe did not answer this part'}
+    probes['node3']['dmstat'] = {'state': 'unknown', 'error': 'the probe did not answer this part'}
+    assert [i['severity'] for i in of(watch(look(probes))[0], 'dlm_node_not_evicted')] == ['critical']
+    # either one read is enough to tell the ordinary wait
+    probes = _back_without_heartbeat(27)
+    probes['node3']['o2hb'] = {'state': 'unknown', 'error': 'the probe did not answer this part'}
+    assert of(watch(look(probes))[0], 'dlm_node_not_evicted') == []

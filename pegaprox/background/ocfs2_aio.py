@@ -327,7 +327,7 @@ def on_ocfs2(cluster_id, storage, entry=None):
     return storage in ocfs2_storages(cluster_id, [entry] if isinstance(entry, dict) else None)
 
 
-def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
+def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, controller=False):
     """Set aio in the drives of a config PegaProx is about to write, where they land on an
     OCFS2 datastore. Without `keys` only the drives that make a new volume (store:<GiB>,
     import-from); with them the drives of those keys, the volumes PegaProx imported and now
@@ -336,12 +336,18 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
     made below a mount since the last look. Changes `config` in place and returns the keys
     it changed. A drive on a managed datastore also gets discard=on where the datastore takes
     guest TRIM and werror=stop,rerror=stop where its domain pauses guests on an I/O error,
-    each only when the drive names none of its own."""
+    each only when the drive names none of its own.
+
+    controller: the caller (a create) chose no SCSI controller. Then a new VM whose SCSI disks
+    land on an OCFS2 datastore gets VirtIO SCSI single instead of the shared VirtIO SCSI (or
+    none, which Proxmox VE takes for LSI), and those disks iothread=1 where they name no
+    iothread: without one a guest stood still as a whole for 73.7 s after a node crash, with
+    one only its disk waited. The status flags the shared controller (disk_controller_shared)."""
     if not isinstance(config, dict):
         return []
     on = None
     extras = None
-    changed = []
+    changed, scsi = [], []
     for key in sorted(config):
         value = config[key]
         if (keys is not None and key not in keys) or not _is_disk(key, value):
@@ -364,6 +370,20 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
         if new != value:
             config[key] = new
             changed.append(key)
+        if key.startswith('scsi'):
+            scsi.append(key)
+    if controller and keys is None and scsi and config.get('scsihw') in (None, '', 'virtio-scsi-pci'):
+        config['scsihw'] = 'virtio-scsi-single'
+        changed.append('scsihw')
+        for key in scsi:
+            try:
+                have = {k for k, _p in drive_parts(config[key])}
+            except DriveUnreadable:
+                continue
+            if 'iothread' not in have:
+                config[key] += ',iothread=1'
+                if key not in changed:
+                    changed.append(key)
     return changed
 
 

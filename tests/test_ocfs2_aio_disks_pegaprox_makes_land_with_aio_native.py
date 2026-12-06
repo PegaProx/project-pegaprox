@@ -14,7 +14,10 @@ Which storages are on OCFS2 comes from the database (each managed datastore's st
 status cache (storages a look found on a mount, those of a discovered domain), never from a
 login. Elsewhere nothing changes, and a drive that names native or threads keeps it. An
 imported volume also gets the guest TRIM and the error policy of its datastore, each only
-where the import does not write that key itself.
+where the import does not write that key itself. A new VM whose SCSI disks land on OCFS2 gets
+VirtIO SCSI single and iothread=1 on those disks where the create chose no controller (a guest
+without an iothread stood still as a whole for 73.7 s after a node crash in the lab, with one
+only its disk waited); a controller or an iothread the caller names stays.
 
 MK Nov 2026
 """
@@ -145,7 +148,8 @@ def test_create_puts_aio_on_every_disk_on_ocfs2_and_nothing_elsewhere(rig):
     assert res['success'] is True
     (path, data), = rig.posts
     assert path == '/nodes/node1/qemu'
-    assert data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native'
+    assert data['scsihw'] == 'virtio-scsi-single'
+    assert data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native,iothread=1'
     assert data['scsi1'] == 'local-lvm:4'
     assert data['virtio1'] == 'ocfsdata:4,cache=writeback,aio=threads'
     assert data['efidisk0'] == 'ocfsdata:1,efitype=4m'
@@ -154,7 +158,38 @@ def test_create_puts_aio_on_every_disk_on_ocfs2_and_nothing_elsewhere(rig):
 def test_create_on_another_storage_is_sent_as_before(rig):
     m = _manager(rig)
     m.create_vm('node1', dict(VM, storage='local-lvm', bios='seabios'))
-    assert rig.posts[0][1]['scsi0'] == 'local-lvm:16'
+    assert rig.posts[0][1]['scsi0'] == 'local-lvm:16' and rig.posts[0][1]['scsihw'] == 'virtio-scsi-pci'
+
+
+@pytest.mark.parametrize('chosen', ['virtio-scsi-pci', 'lsi', 'virtio-scsi-single'])
+def test_a_controller_the_create_names_stays(rig, chosen):
+    m = _manager(rig)
+    m.create_vm('node1', dict(VM, storage='ocfsdata', disk_format='qcow2', bios='seabios', scsihw=chosen))
+    data = rig.posts[0][1]
+    assert data['scsihw'] == chosen and data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native'
+
+
+@pytest.mark.parametrize('config,want_hw,want', [
+    # the main disk on VirtIO Block: no SCSI disk on OCFS2, the controller is not touched
+    ({'virtio0': 'ocfsdata:16'}, None, {'virtio0': 'ocfsdata:16,aio=native'}),
+    # a SCSI disk there with no controller in the config at all (Proxmox VE would take LSI)
+    ({'scsi0': 'ocfsdata:16'}, 'virtio-scsi-single', {'scsi0': 'ocfsdata:16,aio=native,iothread=1'}),
+    # an iothread the caller wrote, on or off, stays as it is
+    ({'scsihw': 'virtio-scsi-pci', 'scsi0': 'ocfsdata:16,iothread=0', 'scsi1': 'ocfsdata:8,iothread=1'},
+     'virtio-scsi-single', {'scsi0': 'ocfsdata:16,iothread=0,aio=native', 'scsi1': 'ocfsdata:8,iothread=1,aio=native'}),
+    # only the SCSI disks on OCFS2 get one
+    ({'scsihw': 'virtio-scsi-pci', 'scsi0': 'ocfsdata:16', 'scsi1': 'local-lvm:8'}, 'virtio-scsi-single',
+     {'scsi0': 'ocfsdata:16,aio=native,iothread=1', 'scsi1': 'local-lvm:8'}),
+], ids=['virtio-blk', 'no-controller', 'iothread-named', 'scsi-elsewhere'])
+def test_a_create_without_a_controller_gets_virtio_scsi_single_with_iothreads(rig, config, want_hw, want):
+    got = dict(config)
+    changed = A.native_on_ocfs2(CID, got, controller=True)
+    assert got.pop('scsihw', None) == want_hw and got == want
+    assert ('scsihw' in changed) == (want_hw is not None)
+    # an attach of volumes PegaProx imported keeps its controller
+    got = dict(config)
+    A.native_on_ocfs2(CID, got, keys={k for k in config if k != 'scsihw'}, controller=True)
+    assert got.get('scsihw') == config.get('scsihw')
 
 
 @pytest.mark.parametrize('storage,cache,want', [

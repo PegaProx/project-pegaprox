@@ -291,8 +291,8 @@ def items(look):
     if mode != 'fast' and fast['allowed']:
         out.append(ocfs2_eval.item(
             'dead_time_fast_possible', 'info',
-            f"A dead time of {fast['seconds']} s instead of {ocfs2_eval.dead_time(threshold)} s is possible: "
-            f"{ocfs2_eval.FAST_WHY[fast['why']]}. It shortens the stall after a node crash; the change takes the "
+            f"A dead time of {fast['seconds']} s instead of {ocfs2_eval.dead_time(threshold)} s is possible "
+            f"({ocfs2_eval.budget_said(budget)}): {ocfs2_eval.FAST_WHY[fast['why']]}. It shortens the stall after a node crash; the change takes the "
             f"domain down on every node, with every guest on it stopped first.", seconds=fast['seconds'],
             why=fast['why']))
     elif mode == 'fast' and fast['why'] == 'not_spread':

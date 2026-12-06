@@ -13,10 +13,14 @@
   locks       the oldest waiter of each datastore on each node (locking_state, which keeps
               its wait times only with CONFIG_OCFS2_FS_STATS) and the mean lock time since
               the last look. While a dead node is recovered every lock may wait for the
-              dead time, so that is a warning at most. A node the DLM of a datastore still
-              counts as a member on the others, while that node answers and has neither the
-              datastore mounted nor its DLM domain joined, came back inside the dead time
-              and was never evicted: the locks it held keep the datastore standing still
+              dead time, so that is a warning at most; so is a wait while the others have
+              yet to evict a node that crashed and is back up without its heartbeat (the
+              node bundle holds that back for the dead time, lab: back after 10 s, evicted
+              at 64 s). A node the DLM of a datastore still counts as a member on the
+              others, while that node answers and has neither the datastore mounted nor its
+              DLM domain joined, and either heartbeats again or has been up longer than the
+              dead time and EVICT_MARGIN_S, was never evicted: the locks it held keep the
+              datastore standing still
   latency     the mean time an I/O took on each map since the last look, a note only
   MTU         per o2net peer and iSCSI portal the MTU a node sends with, and whether a full
               frame that must not fragment arrives
@@ -55,6 +59,9 @@ KMSG_DAY_S = 24 * 3600
 LOCK_WAIT_SHOW_MS = 1000
 LOCK_WAIT_WARN_MS = 10000
 LOCK_WAIT_CRIT_MS = 30000
+# past the dead time the others evict a silent node and recover its locks (lab: 2 to 10 s);
+# a node up longer than both and still a member of their DLM was not evicted
+EVICT_MARGIN_S = 30
 # a note until a measured load says what a slow mean is
 LOCK_MEAN_INFO_MS = 50
 LOCK_MEAN_MIN_GETS = 100
@@ -433,8 +440,13 @@ def _slow_items(slow, seen, names, starts=None):
                                         'it is not yet a quorum device, its timeout does not count.'))
             elif back:
                 text += f" It writes in time again ({max(r['now_ms'] for r in rows) / 1000:.1f} s now)."
-            elif hung:
-                text += ' The kernel starts its timeout negotiation from half the dead time.'
+            else:
+                # the peak is the watch's of the last hour: a stall a little earlier can be the larger one
+                nows = [r['now_ms'] for r in rows if r['now_ms'] is not None]
+                if nows and max(nows) + 1000 < (top['peak_ms'] or 0):
+                    text += f" Pending {max(nows) / 1000:.0f} s now; the peak is of the last hour."
+                if hung:
+                    text += ' The kernel starts its timeout negotiation from half the dead time.'
             where_kw = {'nodes': group} if everywhere else {'node': group[0]}
             where_kw.update(region=u, wwid=names.get(u, (None, None))[1])
             if hung:
@@ -599,6 +611,7 @@ def _locks(look, before, unknown):
     items, view, totals = [], {}, {}
     dss = [(ds.get('storeid'), _uuid(ds.get('uuid')), ds) for ds in look.domain.get('datastores') or [] if ds.get('uuid')]
     numbers = {v.get('number'): n for n, v in look.domain['nodes'].items()}
+    stuck, evicting = _not_evicted(look, dss)
     for sid, _u, _ds in dss:
         view[sid] = {}
     for n, p in sorted(look.readable.items()):
@@ -650,7 +663,7 @@ def _locks(look, before, unknown):
                             'recovering': [numbers.get(x, x) for x in rec]}
             if stats and v['totals']:
                 kept[u] = {k: v['totals'][k] for k in ('gets_pr', 'gets_ex', 'ns_pr', 'ns_ex')}
-            items.extend(_wait_items(n, sid, v, oldest, rec, numbers, dead))
+            items.extend(_wait_items(n, sid, v, oldest, rec, numbers, dead, evicting.get(sid) or {}))
             items.extend(_dlm_items(n, sid, p, u, numbers))
             slow = [m for m in ('pr', 'ex') if mean[m] is not None and mean['gets'][m] >= LOCK_MEAN_MIN_GETS
                     and mean[m] >= LOCK_MEAN_INFO_MS]
@@ -661,7 +674,7 @@ def _locks(look, before, unknown):
                                                 for m in slow) + '.', node=n, storage=sid))
         if kept:
             totals[n] = kept
-    items.extend(_not_evicted(look, dss))
+    items.extend(stuck)
     # a node not read this time keeps what it had, so its next mean spans two looks
     for n, kept in before.items():
         if n not in totals and n in look.domain['nodes'] and n not in look.readable:
@@ -669,7 +682,7 @@ def _locks(look, before, unknown):
     return items, view, totals
 
 
-def _wait_items(n, sid, v, oldest, rec, numbers, dead):
+def _wait_items(n, sid, v, oldest, rec, numbers, dead, evicting=None):
     if oldest is None or oldest < LOCK_WAIT_WARN_MS:
         return []
     w = next(x for x in v['waiters'] if x['age_us'] is not None and x['age_us'] // 1000 == oldest)
@@ -685,6 +698,13 @@ def _wait_items(n, sid, v, oldest, rec, numbers, dead):
         # every lock of a dead node waits for its recovery; that is no fault of its own
         sev = 'warning'
         text += ' This happens while node ' + ', '.join(str(numbers.get(x, x)) for x in rec) + ' is recovered.'
+    elif evicting:
+        # a node that crashed and is up again without its heartbeat: the others evict it at the
+        # dead time, and what it held waits until then
+        sev = 'warning'
+        text += ' It waits for the others to evict ' + ', '.join(
+            f'{x} (up again for {up} s)' if up is not None else x for x, up in sorted(evicting.items())) + \
+            ', which crashed and runs no heartbeat yet; that happens at the dead time.'
     return [E.item('lock_wait_long', sev, text, node=n, storage=sid, wait_ms=oldest, lock=w['name'])]
 
 
@@ -705,17 +725,39 @@ def _dlm_items(n, sid, p, uuid, numbers):
 _DLM_IN = ('JOINED', 'SHUTDOWN', 'LEAVING')
 
 
+def _heartbeats(p):
+    """Whether the node runs its heartbeat now: True, False, or None when not read."""
+    o2 = _sec(p, 'o2hb')
+    if o2 is None:
+        return None
+    if not o2['available']:
+        return False
+    return None if o2['live_regions'] is None else bool(o2['live_regions'])
+
+
+def _up_s(p):
+    st = _sec(p, 'dmstat')
+    return st['uptime_ms'] // 1000 if st and isinstance(st.get('uptime_ms'), int) else None
+
+
 def _not_evicted(look, dss):
-    """dlm_node_not_evicted: the DLM of a datastore on a node that has it mounted still names
-    another node of the domain in its domain map, while that node answers, has the datastore
-    not mounted and its own DLM of it not joined (none, or one still trying to join). With
-    global heartbeat that is a node that crashed and started its heartbeat again inside the
-    dead time: the others drop it from one region at a time for about 2 s, never from all
-    of them at once, so they see no node go down, never evict it, and every lock it held
-    keeps the datastore standing still on them. Its own mount cannot join. A clean stop of
-    its heartbeat evicts it at once."""
+    """(items, {storeid: {node: seconds up or None}}). dlm_node_not_evicted: the DLM of a
+    datastore on a node that has it mounted still names another node of the domain in its
+    domain map, while that node answers, has the datastore not mounted and its own DLM of it
+    not joined (none, or one still trying to join). With global heartbeat a node that crashed
+    and started its heartbeat again inside the dead time is never evicted: the others drop it
+    from one region at a time for about 2 s, never from all of them at once, so they see no
+    node go down, and every lock it held keeps the datastore standing still on them. Its own
+    mount cannot join. A clean stop of its heartbeat evicts it at once.
+
+    A node that is back without its heartbeat (the node bundle holds it back for the dead time
+    after a boot) is the ordinary wait for the eviction, which comes at the dead time: no item,
+    it goes into the second part for the lock waits. Only once it heartbeats again, or has been
+    up longer than the dead time and EVICT_MARGIN_S, is it one that was not evicted; a node
+    whose heartbeat and uptime were both not read is taken for one too."""
     numbers = {v.get('number'): n for n, v in look.domain['nodes'].items() if v.get('number') is not None}
-    out = []
+    dead = E.dead_time(look.domain.get('threshold')) if isinstance(look.domain.get('threshold'), int) else None
+    out, evicting = [], {}
     for sid, u, ds in dss:
         seen = {}
         for s, p in sorted(look.readable.items()):
@@ -733,6 +775,11 @@ def _not_evicted(look, dss):
             state = (lk['dlm'].get(u) or {}).get('state')
             if state in _DLM_IN:
                 continue
+            hb, up = _heartbeats(p), _up_s(p)
+            late = up is not None and dead is not None and up > dead + EVICT_MARGIN_S
+            if not hb and not late and (hb is False or up is not None):
+                evicting.setdefault(sid, {})[n] = up
+                continue
             out.append(E.item(
                 'dlm_node_not_evicted', 'critical',
                 f"The DLM of {sid} on {', '.join(by)} still counts {n} as a member, while {n} has {sid} not mounted "
@@ -742,7 +789,7 @@ def _not_evicted(look, dss):
                 f"mask o2cb and stop the retry timer, then o2cb.init offline; the others evict it within seconds. "
                 f"Then unmask o2cb and reboot {n} cleanly (Runbooks: A node came back inside the dead time).",
                 node=n, storage=sid, nodes=by))
-    return out
+    return out, evicting
 
 
 # ---------------------------------------------------------------------------

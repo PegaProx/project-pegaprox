@@ -462,14 +462,23 @@ def fast_refusal(fast):
                 f"dead time, or {fix}.", why=fast['why'])
 
 
+def budget_said(budget):
+    """'paths hold I/O up to N s on <node>: <what it is made of>' of a known budget, so the
+    plans and the status say where the number comes from."""
+    w = budget.get('worst') or {}
+    said = f"paths hold I/O up to {budget.get('budget_s')} s on {w.get('node') or '?'}"
+    if w.get('transport'):
+        said += (f": {w['transport']}, {w['transport_s']} s, then polling_interval {w['polling_s']} s and "
+                 f"{w['checks']} no_path_retry checks x {w['polling_s']} s")
+    return said
+
+
 def fast_planned(budget, fast):
     """The info of a plan that sets the fast dead time; the threshold_planned of preflight
     goes by the standard one."""
-    w = budget.get('worst') or {}
     return item('threshold_planned', 'info',
                 f"Threshold {fast['threshold']}, the fast dead time: a node counts as dead after {fast['seconds']} s "
-                f"instead of {fast['standard_seconds']} s (paths hold I/O up to {budget['budget_s']} s on "
-                f"{w.get('node') or '?'}); {FAST_WHY[fast['why']]}.",
+                f"instead of {fast['standard_seconds']} s ({budget_said(budget)}); {FAST_WHY[fast['why']]}.",
                 threshold=fast['threshold'], needed=budget.get('needed'), dead_time_s=fast['seconds'],
                 budget_s=budget['budget_s'], mode='fast')
 
@@ -508,7 +517,7 @@ def budget_items(budget, *, preflight=True, configured=None, chosen=True):
         raised = f", raised from {needed} to o2cb's default" if budget['threshold'] > needed else ''
         return [item('threshold_planned', 'info',
                      f"Threshold {budget['threshold']}{raised}: a node counts as dead after {budget['dead_time_s']} s "
-                     f"(paths hold I/O up to {budget['budget_s']} s on {w['node']}).",
+                     f"({budget_said(budget)}).",
                      threshold=budget['threshold'], needed=needed, dead_time_s=budget['dead_time_s'],
                      budget_s=budget['budget_s'])]
     return []
@@ -2346,7 +2355,7 @@ def kmsg_items(look):
         c, lasts = ocfs2_probe.kmsg_counts(lines)
         span = kmsg_since(k, lines)
         if c['direct_io_failed']:
-            items.extend(_dio_items(look, n, lines, span, uring_gone))
+            items.extend(_dio_items(look, n, lines, span, uring_gone, c['dm_io_error']))
         for kind, code, what in (('beyond_end', 'kmsg_beyond_end', 'accesses beyond the end of a device'),
                                  ('no_free_slots', 'kmsg_no_free_slots', "'no free slots' errors"),
                                  ('ocfs2_error', 'kmsg_ocfs2_error', 'OCFS2 errors'),
@@ -2359,16 +2368,27 @@ def kmsg_items(look):
     return items
 
 
-def _dio_items(look, n, lines, span, uring_gone):
+def _dio_items(look, n, lines, span, uring_gone, dm_errors=0):
     """kmsg_direct_io_failed by the error ocfs2_dio_end_io printed as bytes: -5 (EIO) is how
-    io_uring fails on OCFS2 over multipath, -28 (ENOSPC) a datastore that ran out of space
-    during a direct write; any other number is named as it is."""
+    io_uring fails on OCFS2 over multipath, and how any direct write fails that the node could
+    not get to the LUN (its paths gone, the queueing of multipath over): while no disk on the
+    datastores runs io_uring it is that, a warning (lab: a guest write on a node whose paths of
+    the datastore were cut, aio=native everywhere). -28 (ENOSPC) is a datastore that ran out of
+    space during a direct write; any other number is named as it is."""
     out = []
     by = ocfs2_probe.dio_errors(lines)
     eio = by.pop(DIO_EIO, None)
     if eio:
         at = kmsg_time(eio['last'])
-        if uring_gone and at is not None and look.now - at >= DIO_QUIET_S:
+        if uring_gone and (at is None or look.now - at < DIO_QUIET_S):
+            near = f' with the {dm_errors} I/O error(s) on multipath maps it logged' if dm_errors else ''
+            out.append(item('kmsg_direct_io_failed', 'warning',
+                            f"{n} logged {eio['count']} 'Direct IO failed' error(s) with EIO{span}: direct writes "
+                            f"the node could not get to the LUN{near}, as a path or LUN loss of {n} gives; the writer "
+                            f"got the error (a guest with werror=stop pauses). No guest disk on these datastores uses "
+                            f"io_uring now. The line goes with the next reboot of {n}. Last: {eio['last'][:160]}",
+                            node=n, errno=DIO_EIO, count=eio['count']))
+        elif uring_gone:
             out.append(item('kmsg_direct_io_failed', 'warning',
                             f"{n} logged {eio['count']} 'Direct IO failed' error(s) with EIO"
                             f"{span or ' since its last boot'}, none in the last {DIO_QUIET_S // 3600} h, and no guest "

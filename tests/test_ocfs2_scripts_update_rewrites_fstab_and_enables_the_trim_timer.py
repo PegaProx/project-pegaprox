@@ -89,11 +89,15 @@ def test_a_node_whose_units_or_files_did_not_follow_is_named(env):
 
 def test_newer_node_scripts_on_a_node_are_not_written_over(env):
     ahead = env.c.nodes['node2']
-    ahead.files[F.BUNDLE_CONF] = ahead.files[F.BUNDLE_CONF].replace(f"VERSION=0{F.bundle()['version']}", 'VERSION=9')
+    # the made-up node writes its version with a leading zero, which the reading takes as well
+    newer = F.bundle()['version'] + 1
+    text = ahead.files[F.BUNDLE_CONF]
+    assert f"VERSION=0{newer - 1}\n" in text
+    ahead.files[F.BUNDLE_CONF] = text.replace(f"VERSION=0{newer - 1}\n", f'VERSION={newer}\n')
     p = plan(env, 'scripts-update', {}).public()
     assert [(r['code'], r['node']) for r in p['refusals']] == [('scripts_newer_on_node', 'node2')]
     ship = H.shipped()
-    items = H._script_items({'managed': True}, {'node1': ship, 'node2': (9, ship[1]), 'node3': (1, ship[1])})
+    items = H._script_items({'managed': True}, {'node1': ship, 'node2': (newer, ship[1]), 'node3': (1, ship[1])})
     assert [i['node'] for i in items] == ['node2', 'node3']
     assert 'newer' in items[0]['message'] and 'Update node scripts' in items[1]['message']
 

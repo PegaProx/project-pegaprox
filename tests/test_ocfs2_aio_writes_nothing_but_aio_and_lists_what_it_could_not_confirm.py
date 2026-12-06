@@ -175,7 +175,9 @@ def test_create_and_add_disk_pass_the_manager_along(rig):
     m._api_get, m._api_put, m._api_post = rig.get, rig.put, rig.post
     res = m.create_vm('node1', {'vmid': 410, 'name': 'a', 'cores': 1, 'sockets': 1, 'memory': 512,
                                 'disk_size': '16', 'bios': 'seabios', 'storage': 'ocfschain'})
-    assert res['success'] is True and rig.posts[-1][1]['scsi0'] == 'ocfschain:16,aio=native'
+    # no controller chosen: the disk on OCFS2 comes with VirtIO SCSI single and its iothread
+    assert res['success'] is True and rig.posts[-1][1]['scsi0'] == 'ocfschain:16,aio=native,iothread=1'
+    assert rig.posts[-1][1]['scsihw'] == 'virtio-scsi-single'
     rig.add(411, config={'scsi0': DISK.format(v=411)})
     assert m.add_disk('node1', 411, 'qemu', {'disk_id': 'scsi1', 'storage': 'ocfschain', 'size': 8})['success']
     assert rig.guests[411]['config']['scsi1'] == 'ocfschain:8,aio=native'

@@ -16955,7 +16955,9 @@ echo "AGENT_INSTALLED_OK"
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
             from pegaprox.background import ocfs2_aio
-            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
+            # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
+            # where the caller chose no controller
+            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
             # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill
             fill = ocfs2_fill.config_refusal(self, self.id, data)

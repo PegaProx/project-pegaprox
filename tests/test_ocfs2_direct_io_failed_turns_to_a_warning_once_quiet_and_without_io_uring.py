@@ -1,10 +1,13 @@
-"""'Direct IO failed' in the kernel log is critical while it is recent or a disk still runs io_uring.
+"""'Direct IO failed' in the kernel log is critical while a disk still runs io_uring.
 
 dmesg keeps the line until the node reboots, so the item stayed critical for good, long after
-the disk was switched to aio=native: an alarm that never clears gets ignored. Once the last
-such line is a day old and no guest disk on the datastores uses io_uring, it is a warning
-that goes with the next reboot. Whatever is not known keeps it critical: the guests or the
-storages that could not be read, a line without a time.
+the disk was switched to aio=native: an alarm that never clears gets ignored. While no guest
+disk on the datastores uses io_uring, an EIO is a write the node could not get to the LUN, as
+its path or LUN loss gives (the lab: a guest write on a node whose paths of the datastore were
+cut, every disk aio=native, read as io_uring and critical for a day): a warning that names the
+multipath I/O errors of that node, and once a day old one that only says it goes with the next
+reboot. Whatever is not known keeps it critical: the guests or the storages that could not be
+read.
 
 The number in the line tells what failed. ocfs2_dio_end_io prints the error of the write as
 "bytes = <n>": -5 (EIO) is what io_uring on OCFS2 over multipath fails with, the case above.
@@ -49,21 +52,37 @@ def test_a_day_without_one_and_no_io_uring_disk_is_a_warning():
 
 
 @pytest.mark.parametrize('kw', [
-    pytest.param({'storages': STORAGES, 'guests': [NATIVE], 'now': AT + DAY - 60}, id='younger than a day'),
     pytest.param({'storages': STORAGES, 'guests': [NATIVE, URING], 'now': AT + 30 * DAY}, id='a disk still on io_uring'),
+    pytest.param({'storages': STORAGES, 'guests': [NATIVE, URING], 'now': AT + 60}, id='a recent one with io_uring'),
     pytest.param({'storages': STORAGES, 'guests': None, 'now': AT + 30 * DAY}, id='guests not read'),
     pytest.param({'storages': None, 'guests': [NATIVE], 'now': AT + 30 * DAY}, id='storages not read'),
-    pytest.param({'storages': STORAGES, 'guests': [NATIVE], 'now': AT - 3600}, id='node clock ahead'),
 ])
-def test_it_stays_critical_while_it_is_recent_or_anything_is_not_known(kw):
+def test_it_stays_critical_while_a_disk_runs_io_uring_or_that_is_not_known(kw):
     it = _dio(**kw)
-    assert it['severity'] == 'critical' and 'io_uring' in it['message']
+    assert it['severity'] == 'critical' and 'most likely runs with io_uring' in it['message']
 
 
-def test_a_line_without_a_time_stays_critical():
-    it = _dio(line='(kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5',
-              storages=STORAGES, guests=[NATIVE], now=AT + 30 * DAY)
-    assert it['severity'] == 'critical'
+@pytest.mark.parametrize('now', [AT + DAY - 60, AT + 60, AT - 3600], ids=['younger than a day', 'just now',
+                                                                          'node clock ahead'])
+def test_a_recent_one_without_an_io_uring_disk_is_a_write_the_node_could_not_get_to_its_lun(now):
+    it = _dio(storages=STORAGES, guests=[NATIVE], now=now)
+    assert it['severity'] == 'warning' and 'io_uring now' in it['message']
+    assert "direct writes the node could not get to the LUN, as a path or LUN loss of node2 gives" in it['message']
+    assert 'most likely runs with io_uring' not in it['message']
+
+
+def test_it_names_the_multipath_errors_the_node_logged_with_it():
+    lines = [LINE.replace('(kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5',
+                          f'I/O error, dev dm-10, sector {k} op 0x1:(WRITE) flags 0x8800 phys_seg 1 prio class 2')
+             for k in (8, 16)] + [LINE]
+    (it,) = _all(lines, storages=STORAGES, guests=[NATIVE], now=AT + 60)
+    assert it['severity'] == 'warning' and 'with the 2 I/O error(s) on multipath maps it logged' in it['message']
+
+
+def test_a_line_without_a_time_is_a_warning_without_io_uring_and_critical_with_it():
+    line = '(kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
+    assert _dio(line=line, storages=STORAGES, guests=[NATIVE], now=AT + 30 * DAY)['severity'] == 'warning'
+    assert _dio(line=line, storages=STORAGES, guests=[NATIVE, URING], now=AT + 30 * DAY)['severity'] == 'critical'
 
 
 def test_a_pending_aio_change_still_counts_as_io_uring():

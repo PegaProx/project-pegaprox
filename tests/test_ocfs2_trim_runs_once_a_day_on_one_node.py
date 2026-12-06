@@ -258,10 +258,10 @@ def test_a_large_volume_has_at_most_parts_max_parts(node):
 
 
 def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
-    # a part slower than SLOW_PART (1 s here instead of 30) means an array that takes discards slowly
+    # a part slower than SLOW_PART (1 s here instead of 10) means an array that takes discards slowly
     with open(os.path.join(node.state, 'fstrim-sleep'), 'w') as fh:
         fh.write('2\n')
-    res = _patched(node, 'SLOW_PART=30\n', 'SLOW_PART=1\n')
+    res = _patched(node, 'SLOW_PART=10\n', 'SLOW_PART=1\n')
     assert res.returncode == 0, res.stdout + res.stderr
     assert node.called('fstrim') == PARTS[:1]
     s = _state(node)
