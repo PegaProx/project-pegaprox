@@ -5278,9 +5278,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
                                     user=request.session.get('user', ''), ip=get_client_ip())
         except ocfs2_clone.CloneRefused as e:
             return jsonify({'error': e.message, 'code': e.code}), e.status
-        log_audit(request.session.get('user', 'system'), 'vm.cloned',
-                  f"QEMU {vmid} cloned to {newid}" + (f" as '{data.get('name')}'" if data.get('name') else '')
-                  + ' (fast clone)', cluster=manager.config.name)
+        # vm.cloned is written by the job once the clone exists: a job that fails made none
         push_immediate_update(cluster_id, delay=0.5)
         return jsonify({'success': True, 'method': 'reflink', 'newid': int(newid), 'job_id': job['id'],
                         **({'quota_warning': _qwarn} if _qwarn else {})}), 202

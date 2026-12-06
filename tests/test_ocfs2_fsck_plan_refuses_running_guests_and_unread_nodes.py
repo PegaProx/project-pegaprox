@@ -209,7 +209,11 @@ def test_a_repair_of_a_datastore_that_carries_a_heartbeat_region_needs_the_regio
 def test_a_check_runs_on_a_region_datastore_as_the_lab_did_it(env, monkeypatch):
     # fsck.ocfs2 -n reads only: six of them on a live region changed nothing in the lab
     ocfs2_state.add_regions(N.CLUSTER, CID, [{'wwid': N.DATA, 'uuid': N.DATA_UUID, 'role': 'datastore'}])
-    assert 'offline_needs_region_move' not in _codes(plan(env, 'datastore-fsck', _p()))
+    p = plan(env, 'datastore-fsck', _p())
+    assert 'offline_needs_region_move' not in _codes(p)
+    # it says up front what a check that finds problems leaves: only a release brings it back
+    (said,) = [i['message'] for i in p.public()['infos'] if i['code'] == 'fsck_check_on_region']
+    assert 'a repair is refused until the region moves' in said and 'with release' in said
     monkeypatch.setattr(ocfs2_offline, 'FSCK_CHECK_ON_REGION_OK', False)
     assert 'offline_needs_region_move' in _codes(plan(env, 'datastore-fsck', _p()))
 

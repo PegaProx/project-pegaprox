@@ -68,6 +68,7 @@ TITLES = {
     'trim_timer_missing': 'no node runs the daily trim timer',
     'trim_overdue': 'freed space has not been returned to the array for days',
     'trim_failed': 'the daily trim failed on a node',
+    'trim_slow': 'the daily trim stopped at a slow part of a datastore',
     'apd_queue_forever': 'a node queues I/O forever when it loses its paths',
     'apd_queue_short': 'a path loss turns into I/O errors too soon',
     'mp_queue_without_daemon': 'multipath queues forever while multipathd is stopped',
@@ -582,6 +583,14 @@ def reclaim_items(datastores, readable, now):
                 why = re.sub(r'[^\x20-\x7e]', '?', str(st.get('ERROR') or 'no reason given'))[:160]
                 out.append(item('trim_failed', 'warning', f'The trim of {sid} failed on {n}: {why}', node=n,
                                 storage=sid))
+            elif st.get('RESULT') == 'slow' and at and now - at <= TRIM_FAILED_RECENT_S:
+                why = re.sub(r'[^\x20-\x7e]', '?', str(st.get('ERROR') or 'a part took too long'))[:160]
+                out.append(item('trim_slow', 'warning',
+                                f'The trim of {sid} on {n} stopped early: {why}. Allocating writes on every node '
+                                f'wait while a part is trimmed, and the array takes discards slowly. The next nights '
+                                f'go on with the parts after it; if every night stops early, switch the daily trim '
+                                f'of {sid} off and trim it at a quiet time.',
+                                node=n, storage=sid))
         made = _epoch(ds.get('created_at'))
         if any(known) and made is not None and now - made > TRIM_OVERDUE_S and \
                 (last is None or now - last[0] > TRIM_OVERDUE_S):

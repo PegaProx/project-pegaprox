@@ -1809,7 +1809,9 @@ def _whole(value, high=10 ** 12):
 def fsck_verdict(res, mode=None):
     """(clean, problems, fixed) of a result an fsck unit left of a run: problems the lines
     fsck.ocfs2 asked about (PROBLEMS), fixed those a repair said yes to (FIXED), None where
-    the node scripts did not count them (before bundle 6, or a log that could not be read).
+    the node scripts did not count them (before bundle 6, or a log that could not be read),
+    less those of the kinds a volume in use always shows on the current kernels (COSMETIC,
+    bundle 7: allocator chains the kernel emptied in place, a directory without its index).
     ocfs2-tools 1.8.8 exits 0 also after a check that declined fixes and after a repair that
     made them, so the exit alone does not decide: a check is clean with exit 0 and nothing
     asked, a repair with exit 0 or 1. Without the counts a check goes by its exit, as before.
@@ -1817,6 +1819,10 @@ def fsck_verdict(res, mode=None):
     res = res or {}
     rc = _whole(res.get('RC'), 256)
     problems, fixed = _whole(res.get('PROBLEMS'), 10 ** 9), _whole(res.get('FIXED'), 10 ** 9)
+    # bundle 7 counts apart what a volume in use always shows (COSMETIC): those do not count
+    cosmetic = _whole(res.get('COSMETIC'), 10 ** 9)
+    if problems is not None and cosmetic is not None and cosmetic <= problems:
+        problems -= cosmetic
     if res.get('STATE') in ('refused', 'stopped'):
         return False, problems, fixed
     if res.get('STATE') != 'done' or rc is None:

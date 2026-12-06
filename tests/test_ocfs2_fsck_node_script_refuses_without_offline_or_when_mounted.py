@@ -30,7 +30,8 @@ MP = f'/mnt/pve/{STOREID}'
 DEV = f'/dev/disk/by-id/dm-uuid-mpath-{DATA}'
 RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
 LOG = f'var/log/pegaprox/ocfs2-fsck-{STOREID}.log'
-KEYS = ['FORMAT', 'STATE', 'OFFLINE_ID', 'MODE', 'NODE', 'START', 'END', 'RC', 'PROBLEMS', 'FIXED', 'REASON']
+KEYS = ['FORMAT', 'STATE', 'OFFLINE_ID', 'MODE', 'NODE', 'START', 'END', 'RC', 'PROBLEMS', 'FIXED', 'COSMETIC',
+        'REASON']
 NODE_ROWS = [{'node': n, 'number': num, 'ip': ip} for n, (ip, num) in NODES.items()]
 
 

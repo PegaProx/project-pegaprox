@@ -52,7 +52,7 @@ def test_the_create_takes_no_disk_and_leaves_what_must_be_new_to_proxmox():
     assert create['name'] == 'Copy-of-VM-web' and 'description' not in create
     assert create['net0'] == 'virtio,bridge=vmbr0,firewall=1' and create['net1'] == 'e1000,bridge=vmbr1'
     assert create['smbios1'].endswith(',manufacturer=example') and '1111' not in create['smbios1']
-    assert create['vmgenid'] == '1' and create['ide2'] == 'ocfsdata:cloudinit,media=cdrom'
+    assert 'vmgenid' not in create and create['ide2'] == 'ocfsdata:cloudinit,media=cdrom'
     assert create['ide0'] == 'local:iso/debian-13.iso,media=cdrom'
     # only what has a value goes in, and nothing that is no cloud-init key
     assert create['ciuser'] == 'ops' and 'cipassword' not in create and 'x' not in create

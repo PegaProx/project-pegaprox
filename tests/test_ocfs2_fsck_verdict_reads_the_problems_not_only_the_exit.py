@@ -134,7 +134,28 @@ def test_a_run_with_nothing_to_ask_is_clean(node, mode):
 def test_the_result_keeps_its_keys_in_order(node):
     _got, res = _run(node, 'check', CLEAN_OUT)
     assert list(res) == ['FORMAT', 'STATE', 'OFFLINE_ID', 'MODE', 'NODE', 'START', 'END', 'RC', 'PROBLEMS', 'FIXED',
-                         'REASON']
+                         'COSMETIC', 'REASON']
+
+
+# what a check of a datastore in use found in the lab every time (stage 7 and 8): allocator
+# chains the kernel emptied in place, and the system directory mkfs made without its index
+BUSY_OUT = '''Checking OCFS2 filesystem in /dev/disk/by-id/dm-uuid-mpath-x:
+[DX_TREE_MISSING] Directory 514 is missing index. Rebuild? n
+[CHAIN_EMPTY] Chain 1 in allocator inode 531 is empty.  Remove it from the chain record array in the inode and \
+shift further chains into its place? n
+[CHAIN_EMPTY] Chain 0 in allocator inode 532 is empty.  Remove it from the chain record array in the inode and \
+shift further chains into its place? n
+'''
+
+
+def test_the_kinds_a_datastore_in_use_always_shows_are_counted_apart(node):
+    got, res = _run(node, 'check', BUSY_OUT.replace('\\\n', ''))
+    assert (res['PROBLEMS'], res['COSMETIC'], res['FIXED']) == ('3', '3', '0'), res
+    # and the verdict of PegaProx takes the check as clean
+    assert E.fsck_verdict(res, 'check') == (True, 0, 0)
+    got, res = _run(node, 'check', BUSY_OUT.replace('\\\n', '') + '[INODE_ORPHANED] Inode 1 was found. Delete? n\n')
+    assert (res['PROBLEMS'], res['COSMETIC']) == ('4', '3')
+    assert E.fsck_verdict(res, 'check') == (False, 1, 0)
 
 
 def test_a_slot_map_read_that_hangs_says_it_timed_out(node):
@@ -168,6 +189,10 @@ def test_a_slot_map_read_that_hangs_says_it_timed_out(node):
     (O.result(mode='repair', rc=4, problems=6), 'repair', (False, 6, 6)),
     (O.result(state='stopped', mode='repair', rc=1), 'repair', (False, None, None)),
     (O.result(state='running', problems=None), 'check', (None, None, None)),
+    (dict(O.result(problems=10), COSMETIC='10'), 'check', (True, 0, 0)),
+    (dict(O.result(problems=10), COSMETIC='9'), 'check', (False, 1, 0)),
+    # a count that does not fit is no reason to call it clean
+    (dict(O.result(problems=2), COSMETIC='5'), 'check', (False, 2, 0)),
 ])
 def test_the_verdict_reads_the_counts_next_to_the_exit(res, mode, want):
     assert E.fsck_verdict(res, mode) == want

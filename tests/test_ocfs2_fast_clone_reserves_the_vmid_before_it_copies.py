@@ -96,7 +96,9 @@ def test_the_new_vm_is_made_first_then_copied_then_given_its_disks(world):
     assert create['vmid'] == NEW and create['name'] == 'Copy-of-VM-tmpl'
     assert not {'scsi0', 'efidisk0', 'boot', 'template', 'meta', 'digest'} & set(create)
     assert create['ide2'] == 'ocfsdata:cloudinit,media=cdrom' and create['net0'] == 'virtio,bridge=vmbr0'
-    assert create['vmgenid'] == '1' and create['smbios1'].startswith('uuid=') and '1111' not in create['smbios1']
+    # Proxmox VE lets only root set vmgenid and gives the new VM one of its own (the lab: every clone
+    # failed while it was sent)
+    assert 'vmgenid' not in create and create['smbios1'].startswith('uuid=') and '1111' not in create['smbios1']
     cfg = world.pve.guests[NEW]['config']
     assert cfg['scsi0'] == 'ocfsdata:101/vm-101-disk-0.qcow2,iothread=1,size=32G,aio=native'
     assert cfg['efidisk0'] == 'ocfsdata:101/vm-101-disk-1.qcow2,efitype=4m,size=528K'
@@ -106,7 +108,8 @@ def test_the_new_vm_is_made_first_then_copied_then_given_its_disks(world):
                                                 'base-100-disk-0.qcow2/vm-101-disk-0.qcow2')
     assert doc['CONF_SHA1'] == digest(SRC) and doc['NEW_NODE'] == 'node1'
     assert world.follow == []
-    assert [a for a, _t in world.audit] == ['ocfs2.fastclone'] and 'done' in world.audit[0][1]
+    assert [a for a, _t in world.audit] == ['ocfs2.fastclone', 'vm.cloned'] and 'done' in world.audit[0][1]
+    assert world.audit[1][1] == f'QEMU 100 cloned to {NEW} (fast clone)'
     assert C.view(CID, row['id'], 'root', False)['newid'] == NEW
 
 
@@ -114,6 +117,8 @@ def test_a_refused_copy_destroys_the_empty_vm_and_keeps_nothing(world):
     world.shell['refuse'] = 'reflink_unsupported'
     row = clone(world)
     assert row['state'] == 'failed' and 'reflink_unsupported' in row['error'] and 'nothing kept' in row['error']
+    # a clone that never came to be is not in the audit log as one
+    assert 'vm.cloned' not in [a for a, _t in world.audit]
     assert order(world) == ['create', 'destroy'] and NEW not in world.pve.guests
     _m, _p, params = world.pve.wrote('DELETE')[0]
     assert params == {'purge': 1}

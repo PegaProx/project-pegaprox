@@ -53,9 +53,10 @@ API_TIMEOUT = 30
 TASK_WAIT = 120
 TASK_EVERY = 2
 CI_KEYS = ('ciuser', 'cipassword', 'sshkeys', 'ipconfig0', 'ipconfig1', 'nameserver', 'searchdomain')
-# what a clone never takes over from its source; the disks go in with the attach
+# what a clone never takes over from its source; the disks go in with the attach. vmgenid:
+# Proxmox VE lets only root set it and gives every new VM one of its own
 DENY = frozenset(('digest', 'lock', 'parent', 'snaptime', 'vmstate', 'template', 'meta', 'runningmachine',
-                  'runningcpu'))
+                  'runningcpu', 'vmgenid'))
 LATER = frozenset(('boot', 'bootdisk'))
 _UNUSED = re.compile(r'^unused[0-9]{1,3}\Z')
 _NET = re.compile(r'^net[0-9]{1,2}\Z')
@@ -197,8 +198,6 @@ def clone_config(src, vmid, newid, storeid, name=None, description=None, ci=None
             create[key] = _without_mac(val)
         elif key == 'smbios1' and isinstance(val, str):
             create[key] = _with_uuid(val)
-        elif key == 'vmgenid':
-            create[key] = '1'
         else:
             create[key] = val
     create['name'] = name or f"Copy-of-VM-{src.get('name') or vmid}"
@@ -531,6 +530,15 @@ def _run(run, ctx):
             run.log(step, 'failed' if state != 'done' else 'ok', message)
         FL._audit(run, 'ocfs2.fastclone', f'{what} on {ctx.get("datastore") or "?"}: {state}'
                                           + (f' - {message}' if message else '') + f' ({len(files)} image(s))')
+        if state == 'done':
+            # the clone the audit log lists, once there is one; the route only started the job
+            try:
+                from pegaprox.utils.audit import log_audit
+                log_audit(run.user or 'system', 'vm.cloned',
+                          f"QEMU {vmid} cloned to {newid}" + (f" as '{ctx['name']}'" if ctx.get('name') else '')
+                          + ' (fast clone)', ip_address=run.ip, cluster=FL._label(mgr, cid), cluster_id=cid)
+            except Exception as e:
+                log.warning(f"[OCFS2] audit of the clone {vmid} -> {newid} not written: {e}")
         run.finish(state, nodejobs.short(message, ocfs2_state.MESSAGE_MAX) if state != 'done' else '')
 
     def undo(step, message):

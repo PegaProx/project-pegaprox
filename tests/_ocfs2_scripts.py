@@ -203,6 +203,11 @@ class ScriptNode(NodeRoot):
         # a dm node under the root is a block device with the numbers sysfs has for it
         stub(self.bin, 'stat', f'''\
             for a; do p=$a; done
+            # the size of a filesystem, as the trim reads it: state/fs-size or 10 GiB
+            if [ "$1" = -f ] && [ "$3" = '%b %S' ]; then
+                if [ -f "{st}/fs-size" ]; then cat "{st}/fs-size"; else echo "2621440 4096"; fi
+                exit 0
+            fi
             case $p in
               "{root}"/dev/dm-*)
                 n=${{p##*/}}
@@ -383,6 +388,8 @@ class ScriptNode(NodeRoot):
         self.rec('fstrim', f'''\
             for a; do mp=$a; done
             if [ -e "{st}/fstrim-fail" ]; then echo "fstrim: $mp: the discard operation is not supported" >&2; exit 1; fi
+            # a part of a run takes state/fstrim-sleep seconds when that is there
+            [ ! -f "{st}/fstrim-sleep" ] || sleep "$(cat "{st}/fstrim-sleep")"
             echo "$mp: 1 GiB (1073741824 bytes) trimmed"
         ''')
         self.rec('blkid', 'exit 2\n')

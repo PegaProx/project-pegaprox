@@ -141,6 +141,10 @@ class QemuPve:
             node, vmid = path.split('/')[2], int(d.pop('vmid'))
             if vmid in self.guests:
                 return _resp(500, message=f'VM {vmid} already exists')
+            # as Proxmox VE answers anyone but root@pam; it gives every new VM a vmgenid itself
+            if 'vmgenid' in d:
+                return _resp(500, message="only root can set 'vmgenid' config")
+            d.setdefault('vmgenid', f'00000000-0000-4000-8000-{vmid:012d}')
             upid, ok = self._task(node, 'qmcreate', vmid)
             if ok:
                 self.guests[vmid] = {'node': node, 'status': 'stopped', 'config': d, 'pending': {}, 'snapshots': []}

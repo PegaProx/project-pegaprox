@@ -155,16 +155,30 @@ def _uuid(ds):
     return ocfs2_state.canonical_uuid(ds.get('fs_uuid')) or ''
 
 
+def _region_nodes(ds, probes, nodes):
+    """The nodes whose configfs runs the datastore's volume as a heartbeat region."""
+    uuid = _uuid(ds)
+    return sorted(n for n in nodes if (probes.get(n) or {}).get('readable')
+                  and (probes[n].get('configfs') or {}).get('state') == 'ok'
+                  and any(uuid in (c.get('regions') or {}) for c in probes[n]['configfs']['clusters'].values()))
+
+
+def _carries_region(d, ds, probes, nodes):
+    return ds['wwid'] in {r['wwid'] for r in d.get('regions') or ()} or bool(_region_nodes(ds, probes, nodes))
+
+
 def _region_refusal(p, d, ds, probes, nodes, gated=True, mode=None):
     """offline_needs_region_move when the datastore's LUN heartbeats as a region, as the
     database has it or as configfs of any node runs it. gated: FSCK_ON_REGION_OK lifts it,
     and FSCK_CHECK_ON_REGION_OK for a check (mode 'check')."""
     if gated and (FSCK_ON_REGION_OK or (mode == 'check' and FSCK_CHECK_ON_REGION_OK)):
+        if not FSCK_ON_REGION_OK and _carries_region(d, ds, probes, nodes):
+            p.add(_item('fsck_check_on_region', 'info',
+                        f"{ds['storeid']} carries a heartbeat region: the check runs, but a repair is refused until "
+                        f"the region moves, so a check that finds problems leaves it offline until it is mounted "
+                        f"with release or its region moves and a repair runs."))
         return
-    uuid = _uuid(ds)
-    where = sorted(n for n in nodes if (probes.get(n) or {}).get('readable')
-                   and (probes[n].get('configfs') or {}).get('state') == 'ok'
-                   and any(uuid in (c.get('regions') or {}) for c in probes[n]['configfs']['clusters'].values()))
+    where = _region_nodes(ds, probes, nodes)
     if ds['wwid'] in {r['wwid'] for r in d.get('regions') or ()} or where:
         p.add(_item('offline_needs_region_move', 'refusal',
                     f"{ds['storeid']} carries a heartbeat region of the domain"
@@ -756,6 +770,11 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
         return {'kind': 'never', 'rc': None, 'clean': False, 'result': res, 'why': why}
     clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'])
     clean = bool(clean) and rc in CLEAN_RC.get(res.get('MODE') or hold['mode'], ())
+    cosmetic = res.get('COSMETIC')
+    if isinstance(cosmetic, str) and cosmetic.isdigit() and int(cosmetic):
+        run.log('fsck', 'ok', f'fsck also listed {int(cosmetic)} item(s) of the kinds a datastore in use always '
+                              f'shows (empty allocator chains, a directory without its index): no data at risk, '
+                              f'they do not count')
     return {'kind': state, 'rc': rc, 'clean': clean, 'result': res, 'problems': problems, 'fixed': fixed}
 
 

@@ -5,6 +5,9 @@ through a real bash with stub commands:
     holding the cluster-wide flock trims, the others find it busy or find its stamp of the
     last 20 hours and are done
   * the stamp goes onto the volume whole (written next to it, then renamed)
+  * fstrim goes in parts of 8 GiB (at most 1024 of them), each night beginning one part
+    further on; the next part waits as long as the last one took, and a part slower than
+    SLOW_PART ends the run as slow, with the rest left to the next nights
   * a datastore switched off in /etc/pegaprox/ocfs2/reclaim, one not mounted or not on its
     map, one mounted read-only, one whose map takes no discard and one that hangs are left
     alone, each with its reason; without the reclaim file every datastore is on
@@ -25,6 +28,10 @@ from _ocfs2_node import DATA, dm_of, stub
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
 MP = f'/mnt/pve/{STOREID}'
+GIB8 = 8 * 1024 ** 3
+# the sandbox volume has 10 GiB: two parts, and on day NOW // 86400 (odd) the second comes first
+PARTS = [f'-v -o {GIB8} -l {GIB8} -- {MP}', f'-v -o 0 -l {GIB8} -- {MP}']
+TWO = str(2 * 1073741824)
 NOW = 1764547200
 STAMP = f'mnt/pve/{STOREID}/.pegaprox-trim.last'
 STATE_KEYS = ['FORMAT', 'STOREID', 'AT', 'RESULT', 'LAST_AT', 'LAST_BY', 'LAST_BYTES', 'ERROR']
@@ -59,11 +66,11 @@ def _stamp(node, at, by='node2', nbytes=5):
 def test_the_first_node_trims_and_leaves_its_stamp(node):
     out = _trim(node)
     assert out.returncode == 0 and f'{STOREID}: trimmed' in out.stdout, out.stdout
-    assert node.called('fstrim') == [f'-v -- {MP}']
+    assert node.called('fstrim') == PARTS
     s = _state(node)
-    assert s['RESULT'] == 'trimmed' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == '1073741824'
+    assert s['RESULT'] == 'trimmed' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
     assert s['FORMAT'] == '1' and s['STOREID'] == STOREID and s['ERROR'] == '' and s['AT'] == str(NOW)
-    assert node.read(STAMP) == f'FORMAT=1\nAT={s["AT"]}\nNODE=node1\nBYTES=1073741824\n'
+    assert node.read(STAMP) == f'FORMAT=1\nAT={s["AT"]}\nNODE=node1\nBYTES={TWO}\n'
     # written next to its place, then renamed over it: a node reading it sees all of it or the old one
     moves = [m for m in node.called('mv') if '.pegaprox-trim.last' in m]
     assert moves == [f'-f -T -- {node.path(STAMP)}.node1 {node.path(STAMP)}']
@@ -74,9 +81,9 @@ def test_a_node_after_it_finds_the_stamp_and_trims_nothing(node):
     assert _trim(node).returncode == 0
     out = _trim(node, 'node2')
     assert out.returncode == 0 and f'{STOREID}: done-elsewhere' in out.stdout
-    assert node.called('fstrim') == [f'-v -- {MP}']
+    assert node.called('fstrim') == PARTS
     s = _state(node)
-    assert s['RESULT'] == 'done-elsewhere' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == '1073741824'
+    assert s['RESULT'] == 'done-elsewhere' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
 
 
 @pytest.mark.parametrize('age, trims', [(3600, False), (71999, False), (72000, True), (86400 * 3, True),
@@ -161,7 +168,7 @@ def test_a_failing_fstrim_is_named_and_the_last_trim_kept(node):
     assert out.returncode == 1, out.stdout
     s = _state(node)
     assert s['RESULT'] == 'failed' and s['ERROR'] == f'fstrim: {MP}: the discard operation is not supported'
-    assert (s['LAST_AT'], s['LAST_BY'], s['LAST_BYTES']) == (last['LAST_AT'], 'node1', '1073741824')
+    assert (s['LAST_AT'], s['LAST_BY'], s['LAST_BYTES']) == (last['LAST_AT'], 'node1', TWO)
 
 
 def test_a_conf_it_cannot_read_fails_that_datastore_only(node):
@@ -179,4 +186,49 @@ def test_the_state_keeps_the_last_trim_while_the_datastore_is_away(node):
     node.set_mounts([('/etc/pve', 'fuse')])
     assert _trim(node).returncode == 0
     s = _state(node)
-    assert s['RESULT'] == 'not-mounted' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == '1073741824'
+    assert s['RESULT'] == 'not-mounted' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
+
+
+def test_the_parts_begin_one_further_on_each_night(node):
+    stub(node.bin, 'date', f'echo {NOW + 86400}\n')
+    assert _trim(node).returncode == 0
+    assert node.called('fstrim') == list(reversed(PARTS))
+
+
+def _patched(node, old, new):
+    """ocfs2-trim with one constant changed, written next to the node"""
+    with open(os.path.join(PKG, 'ocfs2-trim')) as fh:
+        text = fh.read()
+    assert old in text
+    path = os.path.join(node.base, 'ocfs2-trim')
+    with open(path, 'w') as fh:
+        fh.write(text.replace(old, new))
+    node.rec('hostname', 'echo node1\n')
+    return subprocess.run([os.path.join(node.real, 'bash'), path], capture_output=True, text=True, env=node.env(),
+                          timeout=120)
+
+
+def test_a_large_volume_has_at_most_parts_max_parts(node):
+    # 100 GiB with at most 4 parts (1024 in the shipped script): 4 parts of 25 GiB, not 13 of 8 GiB
+    with open(os.path.join(node.state, 'fs-size'), 'w') as fh:
+        fh.write(f'{100 * 1024 ** 3 // 4096} 4096\n')
+    res = _patched(node, 'PARTS_MAX=1024\n', 'PARTS_MAX=4\n')
+    assert res.returncode == 0, res.stdout + res.stderr
+    calls = node.called('fstrim')
+    assert len(calls) == 4 and all(f' -l {25 * 1024 ** 3} ' in c for c in calls), calls
+    # every part once, whichever comes first
+    assert sorted(int(c.split(' -o ')[1].split()[0]) for c in calls) == [k * 25 * 1024 ** 3 for k in range(4)]
+
+
+def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
+    # a part slower than SLOW_PART (1 s here instead of 30) means an array that takes discards slowly
+    with open(os.path.join(node.state, 'fstrim-sleep'), 'w') as fh:
+        fh.write('2\n')
+    res = _patched(node, 'SLOW_PART=30\n', 'SLOW_PART=1\n')
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert node.called('fstrim') == PARTS[:1]
+    s = _state(node)
+    assert s['RESULT'] == 'slow' and s['LAST_BYTES'] == '1073741824'
+    assert s['ERROR'].startswith('part 1 of 2 took ') and 'next nights' in s['ERROR']
+    # the night counts as done for the other nodes
+    assert 'BYTES=1073741824' in node.read(STAMP)

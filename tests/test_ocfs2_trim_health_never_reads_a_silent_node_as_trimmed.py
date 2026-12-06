@@ -84,6 +84,20 @@ def test_a_recent_failure_is_a_warning_with_its_reason_and_an_old_one_is_not(pro
     assert 'trim_failed' not in codes(D.reclaim_items(stores(), probes, CLOCK)[0])
 
 
+def test_a_trim_a_slow_part_stopped_is_a_warning_that_says_what_follows(probes):
+    # the lab: at 10 discards a second allocating writes on every node waited up to 36 s
+    state(probes, 'node2', AT=CLOCK - 2 * H, RESULT='slow', LAST_AT=CLOCK - 2 * H, LAST_BY='node2',
+          ERROR='part 3 of 19 took 41s, so the rest follows on the next nights')
+    items = D.reclaim_items(stores(), probes, CLOCK)[0]
+    (slow,) = [i for i in items if i['code'] == 'trim_slow']
+    assert (slow['node'], slow['severity']) == ('node2', 'warning')
+    assert 'part 3 of 19 took 41s' in slow['message'] and 'Allocating writes on every node wait' in slow['message']
+    # the part it did trim counts as the last trim, so it is not overdue
+    assert 'trim_overdue' not in codes(items) and 'trim_failed' not in codes(items)
+    state(probes, 'node2', AT=CLOCK - 49 * H, RESULT='slow', LAST_AT=CLOCK - 49 * H, LAST_BY='node2')
+    assert 'trim_slow' not in codes(D.reclaim_items(stores(), probes, CLOCK)[0])
+
+
 def test_no_trim_timer_anywhere_is_a_warning_unless_a_node_was_not_read(probes):
     for p in probes.values():
         p['units']['units']['pegaprox-ocfs2-trim.timer'] = {'enabled': 'disabled', 'active': 'inactive'}
