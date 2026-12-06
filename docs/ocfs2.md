@@ -390,7 +390,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 8`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 9`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1201,7 +1201,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 8`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 9`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1486,13 +1486,15 @@ Space freed inside a guest goes back to the array in two steps:
    the lab, with discards held to 10 a second, a whole-volume trim took 101 s and
    allocating writes waited 25 to 36 s on all three nodes. So the trim (node bundle 7)
    goes in parts of 8 GiB, at most 1024 of them, and waits as long as a part took before
-   the next. A part that takes longer than 30 s ends the night's run (`trim_slow`). Since
-   node bundle 8 the next night begins right after the last part trimmed (the volume keeps
-   that in `.pegaprox-trim.next`), so a slow array is trimmed over several nights without
-   the same parts again; the journal line names the parts (`data1: trimmed, 19 of 19 part(s)
-   of 8 GiB from part 8`) and the state file keeps them. In the lab, with discards
-   held to 1 a second, the first part took 50 s and ended the run; writers on all three
-   nodes paused 2.5 to 3.0 s, at the end of that part.
+   the next. A part that takes longer than 10 s ends the night's run (`trim_slow`; 30 s
+   before node bundle 9). Since node bundle 8 the next night begins right after the last
+   part trimmed (the volume keeps that in `.pegaprox-trim.next`, counted from 0), so a slow
+   array is trimmed over several nights without the same parts again; the journal line
+   names the parts (`data1: trimmed, 19 of 19 part(s) of 8 GiB from part 8`) and the state
+   file keeps them. A healthy array trims a part in well under a second (20 to 120 ms in the
+   lab). A slow part holds the allocating writes of every node for up to its whole length:
+   in the lab, with discards held back on one node, once 2.5 to 3.0 s of a 50 s part and
+   another time 19.5 to 21.4 s of a 33 s part.
 
 The status shows the last trim (`trim_last`), a failed one (`trim_failed`), one a slow
 part stopped (`trim_slow`), and warns when a datastore was not trimmed for more than three
@@ -1571,7 +1573,10 @@ io_uring on OCFS2 over dm-multipath fails the writes that grow a qcow2
 ([Known Proxmox VE issues](#known-proxmox-ve-issues)), and Proxmox VE gives a disk on a
 directory storage io_uring whenever the drive names no aio of its own. PegaProx gives
 every disk it creates, imports, clones or moves onto a datastore `aio=native` (`threads`
-where the cache mode is not direct). For disks made elsewhere:
+where the cache mode is not direct). A new VM whose SCSI disks land on a datastore gets the
+VirtIO SCSI single controller and `iothread=1` on those disks, where the create names no
+controller of its own: without an iothread a guest stood still as a whole for 73.7 s after a
+node crash in the lab, with one only its disk waited. For disks made elsewhere:
 
 - the **aio auto-fix** (domain option, on by default) switches a stopped guest's disk
   before its next start and keeps every other drive option byte for byte; a running guest
@@ -1683,6 +1688,14 @@ on by itself, not even once the paths are back. The status names it:
 `guests_paused_on_error_back` (critical) until it is resumed. The option suits datastores
 whose LUN can fail on its own without the node fencing: a LUN without a heartbeat region,
 or one on another array than the regions. Guest recovery has not run in the lab yet.
+
+A node that loses the paths of a datastore can also hold up the other nodes on it: a lock
+it holds stays with it while its I/O is queued, so their allocating writes there (appends,
+new files) wait until its queueing gives up, `no_path_retry` x `polling_interval`. In the
+lab (6 x 5 s) the other nodes waited 12.6 and 24.1 s, released at 30 s when the cut node's
+I/O failed; another time 0.06 s, depending on what that node held then. With
+`no_path_retry queue` they would wait as long as its paths stay away, one more reason
+against it and for a short `no_path_retry` x `polling_interval` on data LUNs.
 
 ### HA and the guests on a domain
 
@@ -1813,7 +1826,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_io_uring` | critical | A guest disk runs with `aio=io_uring`, or with no aio key (which means io_uring on a directory storage). | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `disk_no_aio_option` | info | A drive that takes no aio option (EFI disk, TPM state) sits on a datastore. | Nothing. |
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
-| `dlm_node_not_evicted` | critical | The lock manager of a datastore on the other nodes still counts a node as a member, while that node answers, has the datastore not mounted and has not joined its lock domain: it came back inside the dead time and was never evicted, and the locks it held keep the datastore standing still. | [A node came back inside the dead time](#a-node-came-back-inside-the-dead-time) |
+| `dlm_node_not_evicted` | critical | The lock manager of a datastore on the other nodes still counts a node as a member, while that node answers, has the datastore not mounted, has not joined its lock domain, and either runs its heartbeat again or has been up longer than the dead time and 30 s: it came back inside the dead time and was never evicted, and the locks it held keep the datastore standing still. A node back without its heartbeat is the ordinary wait for its eviction at the dead time and is not named. | [A node came back inside the dead time](#a-node-came-back-inside-the-dead-time) |
 | `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
 | `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
 | `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out (the item says until when). | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
@@ -1878,7 +1891,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kernel_pin_guard_pinned` | info | PegaProx pinned the tested kernel of a node while the one it would boot is not tested. | Nothing; the pin goes once that kernel is tested on this cluster. Where the node's own boot default holds it, the message says so: lift it by hand. |
 | `kernel_untested` | warning or info | A node runs a kernel series that is not on the tested list, in a release no check on this cluster rated. Info while PegaProx ships no tested kernel. | Check it on this cluster: [Kernel checks](#kernel-checks) |
 | `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
-| `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed', told by the error it names. EIO (`bytes = -5`) is io_uring on OCFS2 over multipath: critical while the last line is younger than 24 hours or a disk still runs io_uring. ENOSPC (`bytes = -28`) is a datastore that ran out of space during a direct write: a warning. Any other error is a warning that names it. | EIO: [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio); ENOSPC: [A datastore runs full](#a-datastore-runs-full) |
+| `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed', told by the error it names. EIO (`bytes = -5`) is io_uring on OCFS2 over multipath while a disk on the datastores runs io_uring, or the status could not tell: critical. With no io_uring disk it is a write the node could not get to the LUN, as its path or LUN loss gives: a warning that names the multipath I/O errors of that node. ENOSPC (`bytes = -28`) is a datastore that ran out of space during a direct write: a warning. Any other error is a warning that names it. | EIO: [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio); ENOSPC: [A datastore runs full](#a-datastore-runs-full) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -1900,7 +1913,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `localalloc_window_moves` | warning or info | The local alloc window moved since the last look. A warning where the mount set it below the recommendation: it is too small for this load. Info where it runs at its full size (bulk allocation such as a disk move, a restore or a clone, which a larger window would not change) or where the kernel keeps it small while free space is low. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
 | `lock_mean_slow` | info | Cluster locks of a datastore took long on average. | A note only. |
 | `lock_stats_unavailable` | info | The kernel keeps no OCFS2 lock statistics (`CONFIG_OCFS2_FS_STATS`). | Nothing; only busy locks are counted. |
-| `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
+| `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered or while the others wait to evict a node that crashed and is back up without its heartbeat. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
 | `lun_grown` | info | The LUN of a datastore is larger than its filesystem. | [Grow a datastore](#grow-a-datastore) |
 | `lun_missing` | critical | A datastore LUN is no multipath map on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `lun_size_differs` | warning | The nodes see the LUN of a datastore in different sizes. | Rescan it. [Grow a datastore](#grow-a-datastore) |
@@ -1960,7 +1973,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `threshold_drift` | warning | The paths now need more than the threshold the domain runs, or the nodes run different thresholds. | [The dead time](#the-dead-time). |
 | `threshold_planned` | info | The planned heartbeat threshold. | Nothing. |
 | `trim_failed` | warning | The daily trim of a datastore failed on a node. | Read the reason in the item; [Discard and the daily trim](#discard-and-the-daily-trim). |
-| `trim_slow` | warning | A part of the daily trim took longer than 30 s and ended the run: the array takes discards slowly, and allocating writes on every node waited for each part. | Nothing at once: each night goes on where the last one stopped. If every night stops early, switch the daily trim of the datastore off and trim it at a quiet time ([Discard and the daily trim](#discard-and-the-daily-trim)). |
+| `trim_slow` | warning | A part of the daily trim took longer than 10 s and ended the run: the array takes discards slowly, and allocating writes on every node waited for each part. | Nothing at once: each night goes on where the last one stopped. If every night stops early, switch the daily trim of the datastore off and trim it at a quiet time ([Discard and the daily trim](#discard-and-the-daily-trim)). |
 | `trim_last` | info | When freed space of a datastore last went back to the array. | Nothing. |
 | `trim_not_scheduled` | warning | A domain PegaProx only discovered has LUNs that take UNMAP, but no node runs fstrim. | Enable `fstrim.timer`, or manage the domain. |
 | `trim_off` | info | The daily trim of a datastore is off. | Nothing. |
@@ -2314,7 +2327,10 @@ margin for guests that wait through it ([Guest disk timeouts](#guest-disk-timeou
 **Shows as:** `dlm_node_not_evicted` (critical) on the node that came back, with
 `datastore_hanging`, `lock_wait_long` and `o2net_not_connected` on the others, and
 `datastore_not_mounted` on it. In its journal its mount ends with `Timed out joining dlm
-domain`.
+domain`. The item needs the node to heartbeat again, or to be up longer than the dead time
+and 30 s: a node that crashed and is back up with its heartbeat held back, as the node
+bundle does it, is evicted at the dead time as usual (lab: back after 10 s, evicted at 64
+s), and the lock waits on the others meanwhile say that they wait for that eviction.
 
 **Happens by itself:** nothing. With global heartbeat a node that crashed and starts its
 heartbeat again inside the dead time leaves the live list of one region at a time, never of
@@ -2714,14 +2730,15 @@ only then lift the pin with `proxmox-boot-tool kernel unpin`.
 ### Guest disks with the wrong aio
 
 **Shows as:** `disk_io_uring`, `kmsg_direct_io_failed` with EIO (`bytes = -5`; critical
-while the last such line is younger than 24 hours or a disk still runs io_uring, then a
-warning until the node reboots). The same item with ENOSPC (`bytes = -28`) is a full
+while a disk on the datastores still runs io_uring; once none does, a warning until the node
+reboots, and an EIO line younger than 24 hours is then named as a path or LUN loss of that
+node). The same item with ENOSPC (`bytes = -28`) is a full
 datastore, not io_uring ([A datastore runs full](#a-datastore-runs-full)).
 
 **Do:** let the aio auto-fix switch the stopped guests, or use the one-click fix; then
 stop and start each running guest that is listed (a reboot inside it applies nothing,
 neither does a live migration). **Check:** `disk_io_uring` gone; `kmsg_direct_io_failed`
-turns into a warning after 24 hours without new lines.
+turns into a warning.
 
 ### Disk images that still grow
 
@@ -2829,8 +2846,10 @@ Secrets are taken out twice, on the node and again in PegaProx; the bundle never
 Proxmox VE private keys, the Corosync key, SSH keys or the iSCSI node records with their
 CHAP secrets. Look through it before you send it anyway. A bundle is kept one hour on the
 instance that made it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
-Fetch it with `GET .../support-bundles/<id>/download`. The bundle has not run in the lab
-yet.
+Fetch it with `GET .../support-bundles/<id>/download`. In the lab a bundle of three nodes
+took 47 s, and a search through it found no password, key or token. The unit logs come from
+one read of the journal, in time order: on a node back from a crash each read took 2 to 3 s,
+and one read per unit ran out of time half way.
 
 ## Limits
 
