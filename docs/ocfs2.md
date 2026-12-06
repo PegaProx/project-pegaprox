@@ -390,7 +390,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 6`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 7`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1187,7 +1187,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 6`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 7`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1467,10 +1467,23 @@ Space freed inside a guest goes back to the array in two steps:
    appending writer on another node saw at most 3 ms meanwhile. Per datastore it can be
    off (`space_reclaim`).
 
-The status shows the last trim (`trim_last`), a failed one (`trim_failed`), and warns
-when a datastore was not trimmed for more than three days (`trim_overdue`) or no node runs
-the timer (`trim_timer_missing`). The trim unit has not run in the lab yet; `fstrim` by
-hand has.
+   While `fstrim` runs, every write that allocates space waits on every node of the
+   volume, overwrites do not. On an array that takes discards slowly that is minutes: in
+   the lab, with discards held to 10 a second, a whole-volume trim took 101 s and
+   allocating writes waited 25 to 36 s on all three nodes. So the trim (node bundle 7)
+   goes in parts of 8 GiB, at most 1024 of them, and waits as long as a part took before
+   the next. A part that takes longer than 30 s ends the night's run (`trim_slow`): each
+   night begins one part further on, so a slow array is trimmed over several nights.
+
+The status shows the last trim (`trim_last`), a failed one (`trim_failed`), one a slow
+part stopped (`trim_slow`), and warns when a datastore was not trimmed for more than three
+days (`trim_overdue`) or no node runs the timer (`trim_timer_missing`). In the lab the trim
+unit trimmed on one node, a second node found `done-elsewhere`, and a crash of the
+trimming node left no stamp and a free lock, so the next run trimmed cleanly. Guest TRIM
+shrank a guest's qcow2 from 2.03 to 1.03 GiB with its files intact. Space trimmed is new
+space again: a write there waits the dead time on the other nodes after a crash and falls
+under `dio_fill_crash_loss` ([Space allocation](#space-allocation)), which is why guest
+TRIM stays off by default.
 
 ### Fast clone
 
@@ -1479,7 +1492,13 @@ reflink: the clone shares the blocks of its source until either writes them. In 
 reflink took 5 to 35 ms for 1 to 20 GiB, the source stayed unchanged when the clone was
 written, and the other node read the clone byte for byte. The first write to a shared
 block copies one cluster (1 MiB), so a clone that rewrites much of its disk is slower at
-first.
+first. Those first writes of all clones of one source, and of the source itself, take
+turns across the whole cluster, as they change the source's shared refcount tree: in the
+lab, while four clones on two nodes wrote, the first write of a clone on the third node
+waited 117 to 121 s and its guest agent stopped answering; six clones writing together saw
+a median of 400 ms and up to 3.4 s per write. Fast clones suit templates whose clones
+write little at first; give clones that rewrite much a full copy. The new VM gets a VM
+generation id of its own from Proxmox VE, not the source's.
 
 Choose **Fast clone** in the clone dialog (`method reflink`; `GET .../fast-clone` says
 whether a VM qualifies and why not). The job creates the empty VM first, so the new id
@@ -1488,7 +1507,12 @@ lock, then attaches them. A failure removes only what the job made. Refused, amo
 a running or locked VM, a VM with snapshots, a linked clone source, disks on two
 datastores, a target storage outside the datastore, a datastore without refcount
 (`datastore_no_refcount`), a datastore that is unhealthy, full or busy. There is no fall
-back to a full copy: clone normally instead. The fast clone job has not run in the lab yet.
+back to a full copy: clone normally instead. In the lab a fast clone of 8 GiB of random
+data took 2.8 s against 167 s for a full copy, used no space on the array, shared every
+extent and read back byte for byte; copy-on-write kept source and clone apart; crashes of
+the nodes running clones under load lost no acknowledged write and left the images
+clean; a start of the source during a fast clone made the job roll back and leave
+nothing.
 
 ### Import
 
@@ -1908,6 +1932,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `threshold_drift` | warning | The paths now need more than the threshold the domain runs, or the nodes run different thresholds. | [The dead time](#the-dead-time). |
 | `threshold_planned` | info | The planned heartbeat threshold. | Nothing. |
 | `trim_failed` | warning | The daily trim of a datastore failed on a node. | Read the reason in the item; [Discard and the daily trim](#discard-and-the-daily-trim). |
+| `trim_slow` | warning | A part of the daily trim took longer than 30 s and ended the run: the array takes discards slowly, and allocating writes on every node waited for each part. | Nothing at once: the next nights go on with the parts after it. If every night stops early, switch the daily trim of the datastore off and trim it at a quiet time ([Discard and the daily trim](#discard-and-the-daily-trim)). |
 | `trim_last` | info | When freed space of a datastore last went back to the array. | Nothing. |
 | `trim_not_scheduled` | warning | A domain PegaProx only discovered has LUNs that take UNMAP, but no node runs fstrim. | Enable `fstrim.timer`, or manage the domain. |
 | `trim_off` | info | The daily trim of a datastore is off. | Nothing. |
@@ -2401,8 +2426,12 @@ offline on every node with a hold in its `.conf`, so no unit mounts it meanwhile
 `pegaprox-ocfs2-fsck@<storeid>.service`, and mounts it again when the result is clean.
 Clean is not the exit code alone: fsck.ocfs2 1.8.8 exits 0 after a check that declined
 fixes and after a repair that made them. The fsck unit counts each problem fsck.ocfs2 asked
-about (a line `[CODE] ... ? n`, or `y` for a repair) into its result (`PROBLEMS`, `FIXED`),
-and a check that lists any is not clean: the datastore stays offline, the job and the
+about (a line `[CODE] ... ? n`, or `y` for a repair) into its result (`PROBLEMS`, `FIXED`).
+Two kinds a datastore in use always shows on the current kernels are counted apart and do
+not count (`COSMETIC`, node bundle 7): `CHAIN_EMPTY`, allocator chains the kernel emptied in
+place, and `DX_TREE_MISSING`, a directory without its index, such as the system directory
+mkfs makes; no data is at risk with either, and the job log names how many there were.
+A check that lists anything else is not clean: the datastore stays offline, the job and the
 status say how many it found (`fsck_errors_left`), and a repair, or Mount with release,
 brings it back. A repair is clean with exit 0 or 1 and says how many problems it repaired.
 Node scripts before bundle 6 do not count; their results go by the exit code as before.
@@ -2414,7 +2443,9 @@ datastore whose LUN carries a heartbeat region as well: fsck.ocfs2 `-n` only rea
 checks on a live region in the lab changed nothing, logged nothing in the kernel and left
 the heartbeat alone. A repair, and a slot change, of such a datastore is refused until its
 region moves (`offline_needs_region_move`): set its heartbeat preference to **Never** and
-run Rebalance regions first. Where nothing takes its
+run Rebalance regions first. The plan of a check there says so (`fsck_check_on_region`): a
+check that finds problems leaves the datastore offline until Mount with release, or until
+its region moves and a repair runs. Where nothing takes its
 place the domain goes below its region target, at 3 regions with a mount o2cb pins all of
 them, and the numbers of the regions keep a gap that the next reboot of a node turns into
 `heartbeat_region_numbers_differ`: the plan says so (`regions_below_target`,
