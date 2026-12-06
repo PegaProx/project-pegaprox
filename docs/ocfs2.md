@@ -36,7 +36,8 @@ and PegaProx has a planned way for all of them:
   of cluster.conf from a healthy node is the one exception,
   [A node does not mount](#a-node-does-not-mount));
 - no `o2cb add-heartbeat`, `o2cb remove-heartbeat` or `o2cb.init`: they exit 0 even when
-  nothing happened;
+  nothing happened (`o2cb.init offline` on a node that came back inside the dead time is the
+  one exception, [A node came back inside the dead time](#a-node-came-back-inside-the-dead-time));
 - no `fsck.ocfs2 -F`, no `mkfs.ocfs2 --force`, no `tunefs.ocfs2`;
 - no extra iSCSI interfaces;
 - no start of a guest on another node without a confirmed stop or fence of the node it ran
@@ -236,6 +237,19 @@ the **dead time**, (threshold - 1) x 2 s, and the other nodes evict it: they rec
 locks and replay its journal. The threshold is worked out from the path timeouts
 ([The dead time](#the-dead-time)).
 
+A node that crashed and heartbeats again inside the dead time is never evicted: with global
+heartbeat the others drop it from one region at a time, for about 2 s each while it starts
+that region anew, never from all regions at once, so they see no node go down. The lock
+manager keeps it as a member with the locks it held, and every datastore stands still on
+the others until its heartbeat stops (twice in the lab, 18 min and 3 min until it was
+stopped by hand; with the same region numbers on every node as well). A clean stop of its
+heartbeat evicts it within about a second. So the node bundle holds the heartbeat back
+after a boot until the node is up for longer than the dead time and 15 s
+([Boot and shutdown](#boot-and-shutdown)); the status names a node the lock manager keeps
+that way (`dlm_node_not_evicted`, [A node came back inside the dead
+time](#a-node-came-back-inside-the-dead-time)). The kernel behaviour is being reported
+upstream.
+
 A node fences itself, that is it reboots at once, when half or more of its quorum
 regions stop taking its heartbeat for longer than the dead time, or when the cluster
 network leaves it on the smaller side. The kernel decides the second case in
@@ -320,7 +334,14 @@ At boot, in this order:
    LUNs are there.
 2. `o2cb.service` starts the cluster and the heartbeat. A PegaProx drop-in makes it
    require the SAN unit and checks afterwards that every region of cluster.conf really
-   runs: `o2cb.init` exits 0 even when a region did not start.
+   runs: `o2cb.init` exits 0 even when a region did not start. Before the start it waits
+   until the node is up for longer than the dead time and 15 s (`ocfs2-san deadtime`, the
+   threshold from `/etc/default/o2cb`): 75 s at the standard dead time of 60 s, at most
+   135 s. The eviction of a crashed node came 64.5 to 64.8 s after the crash in the lab; a
+   node whose heartbeat started earlier was never evicted
+   ([Heartbeat, dead time and fencing](#heartbeat-dead-time-and-fencing)). The wait logs
+   one line, `up <n>s, the dead time is <n>s: the heartbeat starts in <n>s ...`; a clean
+   reboot waits the same.
 3. `pegaprox-ocfs2@<storeid>.service` mounts each datastore after checking the map, the
    superblock, cluster.conf and the running o2cb configuration against domain.conf.
 4. `pegaprox-ocfs2-gate.service` runs before `pve-ha-lrm` and `pve-guests`, whatever
@@ -357,14 +378,16 @@ that ordering, it unmounted a datastore while its guests still ran and raced o2c
 which then failed ("Heartbeat region in use") and left the heartbeat running until the
 reset. A datastore that stays busy at its stop is still mounted when `blkdeactivate` comes.
 
-Measured on a lab node with the shipped units, in seconds after boot: multipathd 32,
-open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate 72.6, the HA
-LRM 94, and an HA guest started at 101.
+Measured on a lab node with the shipped units of bundle 5, in seconds after boot:
+multipathd 32, open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate
+72.6, the HA LRM 94, and an HA guest started at 101. With bundle 6 the heartbeat starts at
+75 s at the earliest at the standard dead time, and everything after it moves with it; not
+measured yet.
 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 5`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 6`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -380,7 +403,7 @@ units carry the line `PegaProx OCFS2 node bundle 5`. A file that existed before 
 | `/etc/systemd/system/pegaprox-ocfs2-san.service`, `/etc/systemd/system/pegaprox-ocfs2@.service`, `/etc/systemd/system/pegaprox-ocfs2-gate.service` | the boot units |
 | `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
 | `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, check and trim units |
-| `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, checks its regions |
+| `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, starts its heartbeat only once the node is up for longer than the dead time, checks its regions |
 | `/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf` | only while a job stops o2cb: lifts the refusal, removed right after the stop |
 | `/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf` | an empty stop, in case ocfs2.service is unmasked |
 | `/etc/sysctl.d/90-pegaprox-ocfs2.conf` | `kernel.panic_on_oops = 1`, `kernel.panic = 30` |
@@ -545,7 +568,12 @@ after with what each array carries. On their own:
   had before, which Repair regions dropped or Release heartbeat LUNs gave back, carries its
   region still and becomes one again without mkfs, once no node runs it or names it in
   cluster.conf (the LUN list shows it with `former_region`),
-- **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`),
+- **Release heartbeat LUNs** (`POST .../heartbeat-luns/release`); both go ahead while a
+  node's o2cb is plainly stopped (nothing mounted there, no other node sees its heartbeat):
+  they write that node's cluster.conf and domain.conf while it stays stopped
+  (`region_node_stopped`, step `regions-offline`) and format a new heartbeat LUN on a node
+  that runs o2cb. A node that runs o2cb and is not seen, or a stopped one with a mount, is
+  still refused,
 - **Rebalance or Repair regions** (`POST .../regions`): picks the regions again, removes
   a dead one, takes the regions the nodes run into the database (`adopt`), and rewrites
   cluster.conf of a node that was down during a change. Where a dead or failed region
@@ -586,6 +614,15 @@ region the domain runs carries the same label, which older versions could leave 
 the plan says so (`heartbeat_lun_label_shared`, a warning) and takes it back all the same:
 o2cb tells regions apart by their UUID, so nothing breaks. The label stays doubled until
 one of these LUNs is released, wiped and added again.
+
+A change that leaves fewer regions than the target and fewer than before, a LUN set to
+**Never** and nothing to take its place, says so in its plan (`regions_below_target`, a
+warning): the count, the LUN set to Never, that at 3 regions with a mount o2cb lets none of
+them go until one is added, a heartbeat LUN this domain had before that Add heartbeat LUN
+takes back by its WWID and label, and the way back (`facts.regions.below_target`,
+`facts.regions.pinned_after`). A change after which the running nodes number the regions
+with a gap says what the next reboot does (`region_numbers_gap`, a warning,
+[Region numbers](#region-numbers)).
 
 A change runs in this order: regions whose LUN is gone on a running node leave first, one
 node at a time, then failed regions while o2cb lets them go; then the additions on every
@@ -638,7 +675,9 @@ PegaProx writes cluster.conf in the order of the numbers the running nodes give 
 where they run them as 0 to n-1: Repair regions does it while nothing else changes
 (`region_order_numbers`), every region change at its end. Where every node has gaps in its
 numbers (a region was removed and nothing took its number), no order gives those numbers,
-and the regions line up only once every node restarted o2cb, one at a time. A running region
+and the regions line up only once every node restarted o2cb, one at a time, or once a region
+added meanwhile took the free number; the plan of a change that leaves such a gap says so
+(`region_numbers_gap`). A running region
 keeps its number: no region change renumbers a node, and the plans say which regions run
 under different numbers afterwards (`region_numbers_differ`). The way out is a reboot of
 each node that differs, one at a time, once cluster.conf has the order: it comes back with
@@ -1129,7 +1168,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 5`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 6`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1686,6 +1725,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_io_uring` | critical | A guest disk runs with `aio=io_uring`, or with no aio key (which means io_uring on a directory storage). | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `disk_no_aio_option` | info | A drive that takes no aio option (EFI disk, TPM state) sits on a datastore. | Nothing. |
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
+| `dlm_node_not_evicted` | critical | The lock manager of a datastore on the other nodes still counts a node as a member, while that node answers, has the datastore not mounted and has not joined its lock domain: it came back inside the dead time and was never evicted, and the locks it held keep the datastore standing still. | [A node came back inside the dead time](#a-node-came-back-inside-the-dead-time) |
 | `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
 | `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
 | `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out (the item says until when). | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
@@ -1697,7 +1737,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
 | `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
 | `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
-| `fsck_errors_left` | critical | A filesystem check ended with errors left, or a repair was stopped half way. | [Check the filesystem](#check-the-filesystem) |
+| `fsck_errors_left` | critical | A filesystem check ended with errors left, a check listed problems and changed nothing (fsck.ocfs2 1.8.8 exits 0 for that too), or a repair was stopped half way. | [Check the filesystem](#check-the-filesystem) |
 | `fsck_running` | info | fsck runs on a datastore. | Wait for it. [Check the filesystem](#check-the-filesystem) |
 | `guest_timeouts_short` | warning | Guests give up on a disk sooner than a node failure can hold it. | [Guest disk timeouts](#guest-disk-timeouts). |
 | `guest_timeouts_unchecked` | info | The disk timeouts in the guests have not been read by this PegaProx yet. | [Guest disk timeouts](#guest-disk-timeouts). |
@@ -1952,6 +1992,7 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `<file> has the key <key>, which this version does not know` | either unit | Node scripts and PegaProx differ. Update node scripts. |
 | `<file> is not in a format this version reads` | either unit | As above. |
 | `<target> at <portal> has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in` | SAN unit (not a stop) | A portal of the domain's targets did not take a login at boot, three times after the region LUNs were there either. The node runs on the other paths; the retry timer logs in to it while o2cb runs. Check the portal and the network to it. |
+| `up <seconds>s, the dead time is <seconds>s: the heartbeat starts in <seconds>s, so that the other nodes evict this node first if it went down without stopping it` | SAN unit (`deadtime`, before o2cb; not a stop) | The node booted less than the dead time and 15 s ago: o2cb waits the rest before its heartbeat starts ([Boot and shutdown](#boot-and-shutdown)). Nothing to do. With `(/etc/default/o2cb gives no threshold PegaProx sets, 61 counts)` the file lacks the threshold PegaProx writes; Update node scripts or Repair regions writes it again. |
 | `multipathd holds no map over <devices> yet` | SAN unit (not a stop) | A late login brought paths that multipathd had not added to their maps when the wait ended. Check `multipath -ll`. |
 <!-- /unit-messages -->
 
@@ -2143,7 +2184,10 @@ left that the gate set.
 
 **Happens by itself:** the other nodes evict the dead node after the dead time; in the lab
 at 63 to 66 s with a dead time of 60 s, then lock recovery and journal replay within 1 to
-7 s. Until then writers on the other nodes that need something of the dead node wait: in
+7 s. Only while its heartbeat does not run again before that: a node that is back inside
+the dead time is never evicted ([A node came back inside the dead
+time](#a-node-came-back-inside-the-dead-time)); the node bundle holds the heartbeat back
+after a boot for that reason. Until then writers on the other nodes that need something of the dead node wait: in
 the lab 64 to 70 s for appends, new files and writes into thin or reserved space, while
 overwrites of written blocks saw one pause of 6.5 s at the eviction. In an earlier run
 with a dead time of 120 s, a database guest stood still for about 70 s until the eviction
@@ -2163,6 +2207,49 @@ by hand. **Check:** recovery items gone, lock waits gone. To keep the stall shor
 dead time ([The dead time](#the-dead-time)) and `full` for latency-critical guests
 ([Space allocation](#space-allocation)). Guest disk timeouts do not shorten it; they are a
 margin for guests that wait through it ([Guest disk timeouts](#guest-disk-timeouts)).
+
+### A node came back inside the dead time
+
+**Shows as:** `dlm_node_not_evicted` (critical) on the node that came back, with
+`datastore_hanging`, `lock_wait_long` and `o2net_not_connected` on the others, and
+`datastore_not_mounted` on it. In its journal its mount ends with `Timed out joining dlm
+domain`.
+
+**Happens by itself:** nothing. With global heartbeat a node that crashed and starts its
+heartbeat again inside the dead time leaves the live list of one region at a time, never of
+all of them at once: the others see no node go down, never evict it, and the locks it held
+keep every datastore of the domain standing still on them. Every reboot of that node inside
+the dead time starts it over. PegaProx keeps the domain from it for the nodes it manages:
+their heartbeat waits after a boot until the node is up for longer than the dead time and
+15 s (node bundle 6, [Boot and shutdown](#boot-and-shutdown)). A node on older node scripts,
+or one whose heartbeat someone started by hand, can still get there. The kernel behaviour
+is being reported upstream.
+
+**Do:** keep the heartbeat of that node off for longer than the dead time; a clean stop of
+its heartbeat lets the others evict it within about a second. On that node, in this order
+(it worked twice in the lab):
+
+1. A safety unmask first, so a node that hangs does not stay out for good:
+   `systemd-run --on-active=45min systemctl unmask o2cb.service`. It does not outlive a
+   reboot: a node reset before step 6 keeps the mask, unmask it by hand then.
+2. `systemctl mask o2cb.service`. Its unit file is in `/lib`, so the mask holds; the retry
+   run leaves a masked o2cb alone, and the SAN unit starts nothing by itself.
+3. `systemctl stop pegaprox-ocfs2-retry.timer`.
+4. Wait until its hanging mount gives up (`Timed out joining dlm domain` in the journal,
+   90 s at most per try).
+5. `o2cb.init offline <cluster>` (`o2cb.service` refuses a manual stop). The others log
+   `o2dlm has evicted node <n>` within seconds, recover its locks and replay its journal;
+   their datastores go on by themselves.
+6. `systemctl unmask o2cb.service`, then reboot the node cleanly. With node bundle 6 its
+   heartbeat starts only after the dead time, and it mounts again.
+
+The plans of domain changes, the mount after a check included, refuse while the item
+shows. A reset of that node is no way out with node scripts before bundle 6: it comes back
+inside the dead time again.
+
+**Do not:** reboot the node over and over, or remove it as dead while the others still
+count it. **Check:** the item gone, `o2dlm has evicted node <n>` in the kernel log of the
+others, every datastore answering on them, the node mounted again after its reboot.
 
 ### Network split
 
@@ -2274,12 +2361,36 @@ Read the kernel log. If it names a filesystem error, run a check
 offline on every node with a hold in its `.conf`, so no unit mounts it meanwhile, runs
 `fsck.ocfs2 -f -n` (check) or `fsck.ocfs2 -f -y` (repair) once, on one node, through
 `pegaprox-ocfs2-fsck@<storeid>.service`, and mounts it again when the result is clean.
+Clean is not the exit code alone: fsck.ocfs2 1.8.8 exits 0 after a check that declined
+fixes and after a repair that made them. The fsck unit counts each problem fsck.ocfs2 asked
+about (a line `[CODE] ... ? n`, or `y` for a repair) into its result (`PROBLEMS`, `FIXED`),
+and a check that lists any is not clean: the datastore stays offline, the job and the
+status say how many it found (`fsck_errors_left`), and a repair, or Mount with release,
+brings it back. A repair is clean with exit 0 or 1 and says how many problems it repaired.
+Node scripts before bundle 6 do not count; their results go by the exit code as before.
 Every guest with disks there must be stopped first; its storage is disabled meanwhile. The
 job waits up to 10 minutes; a longer check goes on after it, and the status loop mounts
 the datastore when it ends clean. The log is `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`
 on that node. A run cut short by a shutdown never counts as clean. A datastore whose LUN
 carries a region is refused until its region moves (`offline_needs_region_move`): set its
-heartbeat preference to **Never** and run Rebalance regions first.
+heartbeat preference to **Never** and run Rebalance regions first. Where nothing takes its
+place the domain goes below its region target, at 3 regions with a mount o2cb pins all of
+them, and the numbers of the regions keep a gap that the next reboot of a node turns into
+`heartbeat_region_numbers_differ`: the plan says so (`regions_below_target`,
+`region_numbers_gap`). Afterwards set the preference back to Auto and run Rebalance
+regions, or add a heartbeat LUN (a former one of the domain comes back without mkfs), then
+reboot the nodes that differ one at a time ([Region numbers differ between the
+nodes](#region-numbers-differ-between-the-nodes)).
+
+The mount after the check, the one the status loop starts and Mount alike, goes only into
+a sound domain, as every other change does: while a node does not run o2cb, a datastore of
+the domain hangs, a lock waits past 30 s or the lock manager keeps a node that is not there
+(`dlm_node_not_evicted`), it waits and says why. A node that reboots while the job waits for
+fsck gets a new login before the hold is lifted; where a node gives none yet, the hold stays
+on every node and the status loop mounts the datastore once every node answers. Nodes left
+holding it differently (a bring-back that stopped half way) show `datastore_offline` with
+the way out: Mount lifts what is left where fsck ended clean for that hold, Mount with
+release where the holds differ (`offline_state_differs`).
 
 **Do not:** run `fsck.ocfs2 -F`, or stop the fsck unit (it refuses a manual stop).
 **Check:** `datastore_offline` gone, the datastore mounted everywhere. The fsck job has not
@@ -2526,19 +2637,26 @@ refused, because the nodes may stand between two states. **Do:** run the same ch
 (the panel offers **Finish**); for an add, **Take back** removes the node again. Repair
 regions takes over a region change whose job ended. **Check:** the item is gone.
 
-**After a restart or a failover of PegaProx** the job that made the change does not run
-any more, but it keeps the claim of the domain until its lease runs out: up to 5 minutes
-after its last renewal, and longer while a command it sent to a node may still run there
-(the lease is pushed past each command's deadline, and a command runs on on the node
-without PegaProx). PegaProx does not let go of the claim sooner: it cannot tell whether
-that command has ended, and a standby that took over cannot tell whether the process of
-the job is gone. Until then the item stays info and says when the claim runs out, the
+**After a restart of PegaProx** the job that made the change does not run any more. Its row
+names the host and the process that ran it, and each command it sent to a node keeps its
+deadline in the row. The first sweep after the start, right when the status loop starts,
+ends the job `interrupted` at once where that process is gone and its last command is past
+its deadline; where a command may still run on a node (a command runs on there without
+PegaProx), the job keeps the claim until that deadline and the status loop sweeps again
+right after it. The look the sweep asks for comes within seconds, and the mount after a
+clean check follows that look at once.
+
+**After a failover** the job of the other instance keeps the claim of the domain until its
+lease runs out: up to 5 minutes after its last renewal, and longer while a command it sent
+to a node may still run there (the lease is pushed past each command's deadline). A standby
+that took over cannot tell whether the process of the job is gone. Until then the item stays info and says when the claim runs out, the
 panel offers no **Finish**, and the plan of a node change refuses with
 `domain_job_running`, naming the job and the same time. After that the next sweep ends the
 job `interrupted`: the status loop every 5 minutes, the start of another job or a read of
 the job list. A sweep has the domain looked at within seconds, the item turns critical and
-the change can be finished. In the lab the claim ran out 8:29 after PegaProx was killed;
-the next look came 1:45 later, and the finished add took 76 s.
+the change can be finished. In the lab, before a restart ended the jobs of the process that
+was gone, the claim ran out 8:29 after PegaProx was killed (4:47 after a restart in a later
+run); the next look came 1:45 later, and the finished add took 76 s.
 
 ### PegaProx lost its database
 
