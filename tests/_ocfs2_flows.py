@@ -607,6 +607,23 @@ class FakeShell:
             if F.O2CB_DEFAULTS in n.files:
                 n.files[F.O2CB_DEFAULTS] = n.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=true', 'O2CB_ENABLED=false')
             return None
+        if a == 'o2cb-start':
+            # as the step: an o2cb.service systemd holds active with no cluster online is
+            # stopped first, a start alone does nothing for it
+            if n.units['o2cb.service'][1] == 'active' and not n.online:
+                why = self._act('o2cb-stop')
+                if why:
+                    return why
+                said = 'stopped (active with no cluster online), then started'
+            else:
+                said = 'started'
+            why = self._act('start:o2cb.service')
+            if why:
+                return why
+            if not n.online:
+                return 'o2cb.service is active, but no cluster is online'
+            self.said = said
+            return None
         if a == 'o2cb-dropin-restore':
             if n.held_aside:
                 if dropin in n.files:
@@ -648,6 +665,9 @@ class FakeShell:
             st[0] = 'enabled'
         elif verb == 'disable':
             st[0] = 'disabled'
+        elif verb == 'start' and st[1] == 'active':
+            # systemd starts nothing for a unit it holds active, o2cb taken offline by hand too
+            return None
         elif verb in ('start', 'enable-now', 'restart'):
             if unit == 'o2cb.service':
                 name, members, regions = n.conf()

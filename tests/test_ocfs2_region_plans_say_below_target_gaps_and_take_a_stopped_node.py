@@ -156,3 +156,16 @@ def test_a_running_node_the_others_do_not_see_and_a_stopped_node_with_a_mount_ar
     p = plan(env, 'heartbeat-add', params)
     assert {'o2cb_not_running'} <= {i['code'] for i in p.refusals}
     assert not _items(p, 'region_node_stopped')
+
+
+def test_a_datastore_lun_that_could_take_the_place_and_is_set_to_never_is_named_too(env):
+    # the lab: data1 and data2 both set to Never, the note named only data1
+    FR.seed(env.c, regions=[N.DATA] + list(N.HB), heartbeat=list(N.HB), stores=(N.DATA, N.FREE), target=4)
+    ocfs2_state.set_lun(CID, N.DATA, region_pref='exclude')
+    ocfs2_state.set_lun(CID, N.FREE, region_pref='exclude')
+    (it,) = _items(plan(env, 'regions-apply', APPLY), 'regions_below_target')
+    store = FR.STORE_IDS[N.FREE]
+    assert (f'because ocfsdata is set to Never and no other LUN can carry one ({store} is set to Never as well)'
+            in it['message'])
+    assert it['message'].endswith(f'Once ocfsdata, {store} may carry a region again, set it back to Auto and run '
+                                  f'Rebalance regions.')

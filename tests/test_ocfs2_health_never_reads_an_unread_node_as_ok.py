@@ -266,6 +266,10 @@ def test_a_window_below_the_recommendation_or_throttled():
     probes = domain(per_node={3: {'la_state': 2}}, **GOOD)
     items, _m = E.localalloc_items(DOMAIN['datastores'], probes, ['node1', 'node2', 'node3'])
     assert any(i['code'] == 'localalloc_throttled' and i['node'] == 'node3' for i in items)
+    # debugfs lists it, but the mount never finished (it hangs in its DLM join): nothing to judge
+    probes['node3']['mounts']['mounts'] = []
+    items, _m = E.localalloc_items(DOMAIN['datastores'], probes, ['node1', 'node2', 'node3'])
+    assert not [i for i in items if i['node'] == 'node3']
 
 
 def test_window_moves_growing_between_two_runs():

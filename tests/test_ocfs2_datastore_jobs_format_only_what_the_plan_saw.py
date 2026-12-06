@@ -532,10 +532,14 @@ def test_a_storage_delete_that_fails_brings_mounts_files_and_storage_back(env):
 
 # --- mount the missing, update the scripts, options ----------------------------------------
 
-def test_mount_missing_starts_units_and_mounts_where_it_is_missing_only(env):
+@pytest.mark.parametrize('o2cb', ['active', 'inactive'])
+def test_mount_missing_starts_units_and_mounts_where_it_is_missing_only(env, o2cb):
+    # active: taken offline by hand (o2cb.init offline), which leaves o2cb.service active, so
+    # a plain start would do nothing; inactive: stopped through systemd
     n2 = env.c.nodes['node2']
     del n2.mounts['ocfsdata']
     n2.online = False
+    n2.units['o2cb.service'][1] = o2cb
     p = plan(env, 'datastore-mount', {'storeid': 'ocfsdata'}).public()
     assert p['facts']['nodes'] == ['node2'] and p['confirm']['password'] is False
     row = run_job(env, 'datastore-mount', {'storeid': 'ocfsdata'})

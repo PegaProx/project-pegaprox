@@ -24,7 +24,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import CID, WITH_DATASTORE, Cluster, db_domain, make_env, run_job
+from _ocfs2_flows import CID, WITH_DATASTORE, Cluster, db_domain, make_env, plan, run_job
 from pegaprox.core import ocfs2_files as F, ocfs2_maint as M, ocfs2_state
 from pegaprox.core.manager import PegaProxManager
 from pegaprox.models.tasks import MaintenanceTask
@@ -205,6 +205,34 @@ def test_a_node_that_runs_another_cluster_conf_does_not_mount(env):
     env.c.nodes['node2'].files[F.CLUSTER_CONF] += '# changed\n'
     row = run_job(env, 'maint-rejoin', {'node': 'node2'})
     assert row['state'] == 'failed' and SID not in env.c.nodes['node2'].mounts
+    # it stays out of the domain: the marker is back, so its node scripts mount nothing
+    assert env.c.nodes['node2'].maint_marker is not None and 'rolled back' in row['error']
+
+
+def test_o2cb_taken_offline_by_hand_is_stopped_and_started_again(env):
+    # the runbook of a node back inside the dead time, or a stop the region jobs accept:
+    # o2cb.init offline leaves o2cb.service active, and a start alone does nothing
+    M.leave(env.mgr, 'node2')
+    n = env.c.nodes['node2']
+    n.online = False
+    assert n.units['o2cb.service'][1] == 'active'
+    env.c.calls.clear()
+    p = plan(env, 'maint-rejoin', {'node': 'node2'})
+    assert p.ok and p.facts['o2cb_offline'] is True
+    assert any('not online' in s['text'] for s in p.public()['steps'])
+    row = run_job(env, 'maint-rejoin', {'node': 'node2'})
+    assert row['state'] == 'done', row
+    assert 'units:o2cb-start' in _calls(env, 'node2', 'units')
+    assert n.online and SID in n.mounts and n.maint_marker is None
+    assert any('o2cb stopped first' in s['message'] for s in row['steps'] if s['step'] == 'start')
+
+
+def test_a_running_o2cb_is_not_stopped_on_rejoin(env):
+    M.leave(env.mgr, 'node2')
+    env.c.calls.clear()
+    assert plan(env, 'maint-rejoin', {'node': 'node2'}).facts['o2cb_offline'] is False
+    assert run_job(env, 'maint-rejoin', {'node': 'node2'})['state'] == 'done'
+    assert 'units:o2cb-stop' not in _calls(env, 'node2', 'units')
 
 
 def test_a_rejoin_with_the_exit_takes_the_node_out_as_checked(env):

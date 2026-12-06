@@ -186,6 +186,11 @@ class Run:
         self.ended = None
         self._stop = threading.Event()
         self._keeper = None
+        # the deadlines of the commands out on nodes now, so that cover_until says when the
+        # last of them is over and not the longest one the job ever sent
+        self._out, self._out_lock, self._out_seq = {}, threading.Lock(), 0
+        # the command a thread let out last: a fan-out covers each node on its own thread
+        self._mine = threading.local()
 
     def start(self):
         """Take the claim and write the row. Refused 409 when a running job holds it."""
@@ -256,15 +261,43 @@ class Run:
         need = math.ceil(seconds) + COVER_MARGIN
         if need > ocfs2_state.LEASE_MAX:
             return f'A command that may run {math.ceil(seconds)} s outlasts any lease of a job; it is not sent'
+        with self._out_lock:
+            self._out_seq += 1
+            token = self._out_seq
+            self._out[token] = int(time.time()) + need
         try:
             ok = ocfs2_state.renew_lease(self.id, self.holder, need, cover=True)
         except Exception as e:
             log.warning(f"[OCFS2] job {self.id}: lease not pushed out before a command: {e}")
+            self.uncover(token)
             return LEASE_NOT_PUSHED
         if not ok:
             self.lost = True
+            self.uncover(token)
             return LEASE_LOST
+        self._mine.token = token
         return None
+
+    def take_cover(self):
+        """The token of the command this thread's last cover() let out, once; None for none."""
+        token = getattr(self._mine, 'token', None)
+        self._mine.token = None
+        return token
+
+    def uncover(self, token):
+        """A command cover() let out is over on its node: cover_until falls back to the deadline
+        of the ones still out, 0 with none, so that a restart in between lets the job go at once
+        (interrupt_orphans). A write that fails leaves the later deadline; the sweep waits for it."""
+        with self._out_lock:
+            if self._out.pop(token, None) is None:
+                return
+            left = max(self._out.values(), default=0)
+        if self.lost or self.id is None:
+            return
+        try:
+            ocfs2_state.set_cover(self.id, self.holder, left)
+        except Exception as e:
+            log.warning(f"[OCFS2] job {self.id}: the end of a command not written: {e}")
 
     def finish(self, state, error=''):
         """End the row in `state`, once. A write that fails is tried again a few times: a job

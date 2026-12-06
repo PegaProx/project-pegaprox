@@ -1001,12 +1001,19 @@ def plan_rejoin(p, reaches):
         p.add(_item('datastore_offline', 'info', f"{', '.join(held)} {'is' if len(held) == 1 else 'are'} held offline "
                                                  f"on purpose and stay unmounted.", node))
     kernel = _running_kernel(me)
-    p.ctx.update(datastores=todo, kernel=kernel, then_exit=bool(p.params.get('then_exit')))
+    # o2cb taken offline by hand (o2cb.init offline, as the runbook of a node back inside the
+    # dead time does) leaves its unit active: a start does nothing, so it is stopped first
+    offline = _o2cb_offline_by_hand(d, me)
+    p.ctx.update(datastores=todo, kernel=kernel, then_exit=bool(p.params.get('then_exit')), o2cb_offline=offline)
     p.facts.update(node=node, datastores=todo, then_exit=bool(p.params.get('then_exit')),
-                   marker=bool((me.get('units') or {}).get('hold_marker')))
-    p.basis.update(datastores=todo)
+                   marker=bool((me.get('units') or {}).get('hold_marker')), o2cb_offline=offline)
+    p.basis.update(datastores=todo, o2cb_offline=offline)
     p.step('release', f'Remove the maintenance marker on {node}')
-    p.step('start', 'Start the SAN unit and o2cb where they do not run')
+    if offline:
+        p.step('start', f"o2cb.service is active on {node} but not online in {d['name']}: stop the unit, then start "
+                        f"the SAN unit and o2cb")
+    else:
+        p.step('start', 'Start the SAN unit and o2cb where they do not run')
     p.step('verify', "Check cluster.conf and configfs against the domain's")
     if todo:
         p.step('mount', f"Mount {', '.join(todo)} on {node}")
@@ -1015,18 +1022,36 @@ def plan_rejoin(p, reaches):
         p.step('exit', f'Take {node} out of maintenance, Proxmox VE HA maintenance last')
 
 
-def rejoin_steps(run, shells, d, node, datastores, stopped=False):
+def _o2cb_offline_by_hand(d, probe):
+    """Whether o2cb.service is active on the node of `probe` while the domain is not online in
+    its configfs."""
+    cf, units = probe.get('configfs') or {}, probe.get('units') or {}
+    if cf.get('state') != 'ok' or units.get('state') != 'ok':
+        return False
+    active = ((units.get('units') or {}).get('o2cb.service') or {}).get('active') == 'active'
+    return active and d['name'] not in (cf.get('clusters') or {})
+
+
+def rejoin_steps(run, shells, d, node, datastores, stopped=False, trail=None, offline=False):
     """`node` back into its domain on a login of the job: the marker off, the SAN unit and o2cb
     started, held against the domain's files, each of `datastores` mounted and probed. stopped:
-    o2cb was stopped, so its drop-in is made sure of first. Raises StepFailed."""
+    o2cb was stopped, so its drop-in is made sure of first. offline: o2cb.service is active but
+    the domain is not online (o2cb.init offline by hand), so the unit is stopped first. trail:
+    puts the marker back when the node does not run the domain before its first mount. Raises
+    StepFailed."""
     step = 'release'
     run.check(step)
     FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(['leave-release'])), 'Maintenance marker removed')
+    if trail is not None:
+        trail.add('maintenance marker back', lambda: FL._require(run, 'rollback', FL._on(
+            shells, [node], ocfs2_steps.units(['leave-hold'])), 'Maintenance marker back'))
     step = 'start'
     run.check(step)
+    # o2cb-start stops an o2cb taken offline by hand first (offline: the plan saw one)
     FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(
-        (['o2cb-dropin-restore'] if stopped else []) + ['start:pegaprox-ocfs2-san.service', 'start:o2cb.service'])),
-        'SAN unit and o2cb running')
+        (['o2cb-dropin-restore'] if stopped else []) + ['start:pegaprox-ocfs2-san.service', 'o2cb-start'])),
+        'SAN unit and o2cb running' + (' (o2cb stopped first: it was active with the domain not online)'
+                                       if offline else ''))
     step = 'verify'
     gen, _o2, cfs = FL._expected(d)
     r = FL._on(shells, [node], ocfs2_steps.verify(d['name']))[node]
@@ -1034,6 +1059,10 @@ def rejoin_steps(run, shells, d, node, datastores, stopped=False):
         raise nodejobs.StepFailed(step, f"{node} does not run the domain as PegaProx has it"
                                   + ('' if r.get('ok') else f": {r.get('error')}"))
     run.log(step, 'ok', f'{node} runs cluster.conf and configfs of the domain')
+    if trail is not None:
+        # from the first mount on the node is back in: the marker stays off
+        trail.undo.clear()
+        trail.settled = f'{node} runs the domain without its maintenance marker'
     for sid in datastores:
         step = 'mount'
         run.check(step)
@@ -1047,10 +1076,12 @@ def run_rejoin(run, plan):
     d, node = plan.ctx['domain'], plan.ctx['node']
     what = f"{node} of OCFS2 domain {d['name']}"
     shells, step = {}, 'login'
+    trail = FL._Trail(run)
     try:
         shells = FL._open(run, mgr, [node])
         step = 'release'
-        rejoin_steps(run, shells, d, node, plan.ctx['datastores'])
+        rejoin_steps(run, shells, d, node, plan.ctx['datastores'], trail=trail,
+                     offline=bool(plan.ctx.get('o2cb_offline')))
         run.log('kernel', 'ok', f"{node} runs {plan.ctx.get('kernel') or 'a kernel the probe did not name'}")
         FL._audit(run, 'ocfs2.node.rejoin', f"{what}: back in the domain, {', '.join(plan.ctx['datastores']) or 'nothing'} "
                                             f"mounted")
@@ -1076,10 +1107,10 @@ def run_rejoin(run, plan):
             run.log(step, 'ok', f'{node} left maintenance')
         run.finish('done')
     except nodejobs.StepFailed as e:
-        FL._end(run, None, e.step, e.message, 'ocfs2.node.rejoin', what)
+        FL._end(run, trail, e.step, e.message, 'ocfs2.node.rejoin', what)
     except Exception as e:
         log.error(f"[OCFS2] rejoin {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
-        FL._end(run, None, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.node.rejoin', what)
+        FL._end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.node.rejoin', what)
     finally:
         nodejobs.close_all(shells)
 

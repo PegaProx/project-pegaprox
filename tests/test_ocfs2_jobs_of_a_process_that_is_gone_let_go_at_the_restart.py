@@ -2,8 +2,9 @@
 next sweep, which the status loop runs first thing after a start (core/ocfs2_jobs.py sweep,
 core/ocfs2_state.py interrupt_orphans), not only when its lease runs out:
 
-  * every command a job sends to a node keeps its deadline in cover_until as well; a job
-    whose last command is past its deadline ends interrupted at once
+  * every command a job sends to a node keeps its deadline in cover_until as well, until it
+    is over: then cover_until falls back to the commands still out, 0 with none; a job
+    whose last command is over or past its deadline ends interrupted at once
   * one whose command may still run on a node keeps its claim until that deadline, no
     longer: its lease is cut to it, and the status loop sweeps again once it is past
   * a job of another host (a failover), of a process that is still there, or of this process
@@ -70,6 +71,56 @@ def test_a_command_that_may_still_run_keeps_the_claim_until_its_deadline_no_long
     assert J.orphan_due(now) is False and J.orphan_due(now + 106) is True
     assert J.sweep(now + 106) == [jid] and S.get_job(jid)['state'] == 'interrupted'
     assert J.orphan_due(now + 200) is False
+
+
+def test_a_command_that_is_over_leaves_only_the_ones_still_out_in_cover_until(on, monkeypatch):
+    # the lab: a 300 s unmount, then a fsck wait of short looks, then a restart; the old job
+    # waited out the unmount's deadline (5 min 35 s) instead of ending at once
+    run = J.Run(CID, 'datastore-fsck', domain='ppaaaaaaaaaa')
+    run.start()
+    try:
+        assert run.cover(300) is None
+        long_one = run.take_cover()
+        assert S.get_job(run.id)['cover_until'] >= int(time.time()) + 300
+        assert run.cover(20) is None
+        short_one = run.take_cover()
+        assert run.take_cover() is None
+        run.uncover(long_one)
+        # the short one is still out: its deadline, not the long one's
+        assert S.get_job(run.id)['cover_until'] <= int(time.time()) + 20 + J.COVER_MARGIN
+        run.uncover(short_one)
+        run.uncover(short_one)
+        assert S.get_job(run.id)['cover_until'] == 0
+        # its process gone now, the sweep ends it at once
+        pid = int(run.holder.rsplit(':', 1)[1])
+        monkeypatch.setattr(J, '_pid_gone', _gone({pid}))
+        monkeypatch.setattr(H, 'look_soon', lambda cid, d: None)
+        assert run.id in J.sweep()
+    finally:
+        run._stop.set()
+
+
+def test_a_leased_login_hands_the_end_of_each_command_back(on):
+    from pegaprox.core import ocfs2_flows as FL
+    run = J.Run(CID, 'datastore-fsck', domain='ppaaaaaaaaaa')
+    run.start()
+    seen = []
+
+    class Shell:
+        node = 'node1'
+
+        def run(self, script, data=None, timeout=0, limit=0):
+            seen.append(S.get_job(run.id)['cover_until'])
+            return 0, 'ok', ''
+
+        def close(self):
+            pass
+    try:
+        FL._Leased(run, Shell()).run('true', timeout=300)
+        assert seen[0] >= int(time.time()) + 300
+        assert S.get_job(run.id)['cover_until'] == 0
+    finally:
+        run._stop.set()
 
 
 def test_the_keepers_renewal_does_not_count_as_a_command(on):

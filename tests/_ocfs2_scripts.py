@@ -283,6 +283,11 @@ class ScriptNode(NodeRoot):
                 disable) echo "disabled $a" > "$f" ;;
                 start|restart)
                   if [ -e "{st}/fail-$u" ]; then rc=1; continue; fi
+                  # o2cb brings its cluster online when it really starts; systemd starts
+                  # nothing for a unit it holds active
+                  if [ "$u" = o2cb.service ] && {{ [ "$a" != active ] || [ "$v" = restart ]; }}; then
+                    mkdir -p -- "{self.root}/sys/kernel/config/cluster/{CLUSTER}"
+                  fi
                   echo "$e active" > "$f"
                   case $u in pegaprox-ocfs2@*.service)
                     i=${{u#pegaprox-ocfs2@}}; m=/mnt/pve/${{i%.service}}

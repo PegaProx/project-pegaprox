@@ -178,6 +178,31 @@ def test_o2cb_stops_only_with_nothing_mounted_and_its_drop_in_stays(node):
     assert res['ok'] and res['actions'][0]['detail'] == 'in place' and os.path.exists(dropin)
 
 
+def test_o2cb_start_stops_an_o2cb_taken_offline_by_hand_first(node):
+    # o2cb.init offline by hand leaves o2cb.service active with no cluster in configfs: a
+    # start alone does nothing for it
+    import shutil
+    node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
+    shutil.rmtree(node.path(f'sys/kernel/config/cluster/{CLUSTER}'), ignore_errors=True)
+    res = _run(node, T.units([('start', 'o2cb.service')]))
+    assert res['ok'] and not os.path.isdir(node.path(f'sys/kernel/config/cluster/{CLUSTER}')), res
+    res = _run(node, T.units(['o2cb-start']))
+    assert res['ok'] and res['actions'][0]['detail'] == 'stopped (active with no cluster online), then started', res
+    assert os.path.isdir(node.path(f'sys/kernel/config/cluster/{CLUSTER}'))
+    calls = node.called('systemctl')
+    assert calls.index('stop -- o2cb.service') < len(calls) - 1 - calls[::-1].index('start -- o2cb.service')
+    # with its cluster online it is only started, which changes nothing
+    node.calls_before = len(node.called('systemctl'))
+    res = _run(node, T.units(['o2cb-start']))
+    assert res['ok'] and res['actions'][0]['detail'] == 'started', res
+    assert 'stop -- o2cb.service' not in node.called('systemctl')[node.calls_before:]
+    # never while OCFS2 is mounted
+    shutil.rmtree(node.path(f'sys/kernel/config/cluster/{CLUSTER}'))
+    node.f('proc/self/mounts', f'/dev/mapper/x {MP} ocfs2 rw 0 0\n')
+    res = _run(node, T.units(['o2cb-start']))
+    assert not res['ok'] and 'mounted at' in res['error'], res
+
+
 # --- mount ------------------------------------------------------------------------------
 
 def test_mount_starts_the_unit_and_checks_the_mount(node):

@@ -56,6 +56,13 @@ ISSUES = (
             '(preallocation metadata, falloc or full, raw) keep guests clear of it',
      'seen': ('7.0.2-6-pve', '7.0.14-26-pve', '7.0.14-30-pve'),
      'fixed': {}},
+    {'id': 'dio_fill_crash_loss',
+     'title': 'a direct write into unwritten space can be lost when its node crashes',
+     'why': 'a direct write into space a disk had not written before (preallocation metadata or falloc, a thin '
+            'disk) can be lost when its node crashes, although the flush after it was answered: the change that '
+            'maps the space is committed later; disks with preallocation full write in place and keep it',
+     'seen': ('7.0.14-26-pve',),
+     'fixed': {}},
     {'id': 'dead_time_rejoin',
      'title': 'a node back inside the dead time is never evicted',
      'why': 'with global heartbeat a node that crashed and starts its heartbeat again inside the dead time is never '

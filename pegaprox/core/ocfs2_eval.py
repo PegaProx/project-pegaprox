@@ -1486,6 +1486,10 @@ def localalloc_items(datastores, probes, nodes, previous=None, full=None):
             if vol is None:
                 continue
             mnt = next((m for m in p['mounts']['mounts'] if m['maj_min'] == vol['device']), None)
+            if mnt is None:
+                # debugfs lists a mount that has not finished (one hanging in its DLM join) or is
+                # going away: it has no window to judge
+                continue
             now = _bits_mb(vol['la_size_bits'], vol['cluster_size'])
             if now is None and mnt:
                 now = mnt['options']['localalloc_mb']
@@ -2561,6 +2565,16 @@ def _offline_items(sid, off):
                      f"The repair of {sid} on {node} was stopped before it ended (exit {off['rc']}), a shutdown "
                      f"or a stop of its unit: the filesystem may be half repaired. The datastore stays offline; "
                      f"run the repair again.", rc=off['rc'], **where)]
+    if res.get('STATE') == 'running' and off['node'] not in (off.get('unread') or ()):
+        # its unit is not running, and the run never wrote its end: killed, or the node went down
+        if off['mode'] == 'check':
+            return [item('datastore_offline', 'warning',
+                         f"The check of {sid} on {node} ended without writing its result (killed, or the node "
+                         f"went down): run it again.", **where)]
+        return [item('fsck_errors_left', 'critical',
+                     f"The repair of {sid} on {node} ended without writing its result (killed, or the node went "
+                     f"down): the filesystem may be half repaired. The datastore stays offline; run the repair "
+                     f"again.", **where)]
     if off['clean'] is False and off['mode'] == 'check' and off.get('problems') and off['rc'] in (0, 1):
         return [item('fsck_errors_left', 'critical',
                      f"The check of {sid} on {node} {fsck_said(off['rc'], off['problems'], off['fixed'], 'check')}: "

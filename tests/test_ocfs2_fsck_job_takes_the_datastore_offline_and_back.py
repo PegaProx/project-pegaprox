@@ -235,6 +235,43 @@ def test_a_status_that_cannot_be_read_is_logged_once_and_waited_out(env):
     assert len(said) == 1
 
 
+def test_a_reboot_of_the_fsck_node_gets_a_new_login_and_ends_as_cut_short(env, monkeypatch):
+    # the lab: the fsck node rebooted while the job waited; its login broke for good, and the
+    # job waited out its 600 s and said fsck runs on, although that fsck had been killed
+    from _ocfs2_flows import FakeShell
+    from pegaprox.core.nodejobs import NodeError
+    shells, broken = [], []
+    opener, orig_run = env.c.opener, FakeShell.run
+
+    def open_(mgr, node):
+        s = opener(mgr, node)
+        shells.append(s)
+        return s
+
+    def run(self, script, data=None, timeout=None, limit=None):
+        if self in broken:
+            raise NodeError(f'node {self.node}: the connection was reset')
+        out = orig_run(self, script, data, timeout, limit)
+        if self.node == 'node1' and not broken and any(c[1] == 'fsck:start' for c in env.c.calls):
+            # the node goes down right after the start: fsck killed, its unit gone with it
+            broken.extend(s for s in shells if s.node == 'node1')
+            n = env.c.nodes['node1']
+            n.fsck_pending.pop(SID, None)
+            n.fsck_units[SID] = 'inactive'
+        return out
+    monkeypatch.setattr(FL, '_opener', open_)
+    monkeypatch.setattr(FakeShell, 'run', run)
+    began = env.clock[0]
+    row = run_job(env, 'datastore-fsck', _p())
+    assert row['state'] == 'partial' and 'without writing its result' in row['error'], row
+    assert any(s['message'].startswith('New login to node1') for s in row['steps'])
+    assert env.clock[0] - began < ocfs2_offline.FSCK_JOB_WAIT_S
+    assert all(_held(node) for node in env.c.nodes.values())
+    # the status and the mount plan say to run the check again, not a repair
+    said = [r['message'] for r in plan(env, 'datastore-mount', {'storeid': SID}).public()['refusals']]
+    assert said and 'run the check again' in said[0] and 'killed' in said[0]
+
+
 def test_nothing_ever_forces_stops_or_kills_the_check():
     # the step's own text, past the frame every step shares
     code = '\n'.join(ln for ln in ocfs2_steps._FSCK.splitlines() if not ln.lstrip().startswith('#'))

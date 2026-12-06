@@ -55,6 +55,9 @@ FSCK_JOB_WAIT_S = 600
 # how long a started unit may show neither a run nor a result of its hold before the job
 # takes it as one that never started
 FSCK_START_GRACE_S = 60
+# a node whose fsck status cannot be read gets a new login this often: a reboot of the fsck
+# node breaks the job's login, which never comes back by itself
+FSCK_RELOGIN_S = 30
 SLOTS_MIN = 2
 GUESTS_NAMED = 20
 GUEST_SHUTDOWN_S = 300
@@ -464,7 +467,7 @@ def run_fsck(run, plan):
         step = 'offline'
         _take_offline(run, trail, shells, plan, hold)
         step = 'fsck'
-        out = _check(run, trail, shells, ds, hold, rollback=True)
+        out = _check(run, trail, shells, ds, hold, rollback=True, mgr=mgr)
         rc = out['rc']
         took = f'{int(FL._mono() - began)} s'
         how = f'{mode} on {node}, hold {hold["id"]}'
@@ -667,7 +670,23 @@ def _result_rc(res):
     return int(v) if isinstance(v, str) and v.isdigit() and len(v) <= 3 else None
 
 
-def _check(run, trail, shells, ds, hold, rollback):
+def _relogin(run, mgr, shells, node):
+    """A new login to `node` in place of the one in `shells`; False when it gives none."""
+    try:
+        fresh = FL._open(run, mgr, [node])
+    except nodejobs.StepFailed:
+        return False
+    old = shells.get(node)
+    shells[node] = fresh[node]
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+    return True
+
+
+def _check(run, trail, shells, ds, hold, rollback, mgr=None):
     """The fsck unit of `hold` started on its node and followed for up to FSCK_JOB_WAIT_S.
     Returns {'kind': 'done' | 'stopped' | 'lost' | 'running', 'rc', 'clean', 'result'}. A unit
     the node refused to start, or one that never ran (no run and no result of this hold after
@@ -691,10 +710,16 @@ def _check(run, trail, shells, ds, hold, rollback):
         run.log('fsck', 'running', f"fsck.ocfs2 ({hold['mode']}) started on {node} for hold {oid}")
     else:
         run.log('fsck', 'warning', f"Whether fsck started on {node} is not told ({r.get('error')}); its status will")
-    last, res = None, None
+    last, res, tried = None, None, FL._mono()
     while True:
         st = FL._on(shells, [node], ocfs2_steps.fsck('status', sid, offline_id=oid))[node]
         now = FL._mono()
+        if not st.get('ok') and mgr is not None and now - tried >= FSCK_RELOGIN_S:
+            tried = now
+            if _relogin(run, mgr, shells, node):
+                run.log('fsck', 'running', f'New login to {node}: its status could not be read on the old one')
+                st = FL._on(shells, [node], ocfs2_steps.fsck('status', sid, offline_id=oid))[node]
+                now = FL._mono()
         if st.get('ok'):
             unit = st['unit']
             res = st['result'] if st.get('ours') else None
@@ -980,7 +1005,7 @@ def run_slots(run, plan):
                                 f'next')
 
         step = 'fsck'
-        out = _check(run, trail, shells, ds, hold, rollback=False)
+        out = _check(run, trail, shells, ds, hold, rollback=False, mgr=mgr)
         named = _named(g['vmid'] for g in stopped)
         if out['kind'] == 'running':
             text = (f"The check after the slot change runs on {node} since {_when(hold['since'])}; PegaProx mounts "

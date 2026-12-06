@@ -86,3 +86,34 @@ def test_it_blocks_every_change_of_the_domain():
     assert 'dlm_node_not_evicted' in FL.domain_blockers()
     from pegaprox.background import ocfs2_health as H
     assert H.title('dlm_node_not_evicted') == 'a node came back without being evicted'
+
+
+@pytest.fixture
+def mount_env(db, monkeypatch):
+    from _ocfs2_flows import WITH_DATASTORE, Cluster, db_domain, make_env
+    e = make_env(monkeypatch, Cluster(domain=True), storages=[dict(s) for s in WITH_DATASTORE])
+    db_domain()
+    return e
+
+
+def test_a_mount_waits_for_the_last_look_when_the_plan_cannot_read_the_others(mount_env, monkeypatch):
+    # the lab: while the datastores hung, Proxmox VE showed the survivors unknown, the plan left
+    # them out, and the mount of the node back inside the dead time was planned for it alone
+    from _ocfs2_flows import CID, plan
+    from pegaprox.background import ocfs2_health as H
+    from pegaprox.core import ocfs2_state
+    env = mount_env
+    env.c.nodes['node3'].mounts.pop('ocfsdata', None)
+    name = ocfs2_state.list_domains(CID)[0]['name']
+    params = {'storeid': 'ocfsdata'}
+    assert plan(env, 'datastore-mount', params).ok
+    item = {'code': 'dlm_node_not_evicted', 'severity': 'critical', 'node': 'node3', 'storage': 'ocfsdata',
+            'message': 'The DLM of ocfsdata on node1, node2 still counts node3 as a member.'}
+    monkeypatch.setattr(H, '_cache', {(CID, name): {'items': [item], 'views': {}}})
+    p = plan(env, 'datastore-mount', params)
+    (r,) = [r for r in p.public()['refusals'] if r['code'] == 'dlm_node_not_evicted']
+    assert 'last look' in r['message'] and 'would hang' in r['message']
+    # a warning of the same code, or another code, is no reason
+    monkeypatch.setattr(H, '_cache', {(CID, name): {'items': [dict(item, severity='warning'),
+                                                              dict(item, code='datastore_read_only')], 'views': {}}})
+    assert plan(env, 'datastore-mount', params).ok

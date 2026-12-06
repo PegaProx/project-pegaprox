@@ -2130,6 +2130,20 @@ def renew_lease(job_id, holder, lease_seconds, now=None, cover=False):
     return _write(work)
 
 
+def set_cover(job_id, holder, until, now=None):
+    """cover_until of a running job that `holder` has, set to `until` (0: no command of it is
+    out on a node). False when the job is not running any more or another holder has it."""
+    until = _int(until, 'until', 0, 2 ** 40)
+    now = time.time() if now is None else now
+
+    def work(conn):
+        cur = conn.execute("UPDATE ocfs2_jobs SET cover_until = ?, updated_at = ? "
+                           "WHERE id = ? AND state = 'running' AND holder = ?",
+                           (until, _iso(now), job_id, holder))
+        return cur.rowcount == 1
+    return _write(work)
+
+
 INTERRUPTED = ('The job stopped without an end: PegaProx restarted, failed over or lost the job '
                'while it ran. Nothing resumes it; read what the nodes hold now and make a new plan.')
 

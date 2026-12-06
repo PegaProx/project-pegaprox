@@ -1395,8 +1395,14 @@ def _below_target(p, d, rp, cands, current, target, pinned, facts):
         return
     by = {c['wwid']: c for c in cands}
     never = [by[w].get('storeid') or w for w in rp['remove'] if (by.get(w) or {}).get('pref') == 'exclude']
+    # a datastore LUN that could take the place, held back by Never as well
+    held = [c.get('storeid') or c['wwid'] for c in cands if c.get('pref') == 'exclude' and c.get('eligible')
+            and c['wwid'] not in rp['remove'] and c['wwid'] not in current]
     why = (f" because {', '.join(never)} {'is' if len(never) == 1 else 'are'} set to Never and no other LUN can "
            f"carry one" if never else ', as no other LUN can carry one')
+    if held:
+        why += f" ({', '.join(held)} {'is' if len(held) == 1 else 'are'} set to Never as well)"
+    never = never + held
     text = (f"The domain goes from {before} to {after} heartbeat regions, below its target of {target}{why}. It "
             f"tolerates {ocfs2_eval.tolerance(after)} stalled region(s) afterwards.")
     if pinned:

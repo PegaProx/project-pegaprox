@@ -96,7 +96,7 @@ UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegapro
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
          'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
-PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop',
+PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop', 'o2cb-start',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
                  'state-discard')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
@@ -752,7 +752,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|state-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-start|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|state-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -809,6 +809,42 @@ done
 _state() { systemctl "$1" -- "$2" 2>/dev/null || true; }
 _stopped() { [ "$1" = inactive ] || [ "$1" = failed ]; }
 _ok() { printf 'done %s %s\n' "$A" "$(_safe "$*")"; }
+# o2cb.service stopped through a runtime drop-in that lifts its RefuseManualStop for this stop
+# only; SAID says how it went
+SAID=
+_o2cb_stop() {
+  local s v
+  while read -r _ t f _; do
+    [ "$f" = ocfs2 ] && { WHY="an OCFS2 filesystem is mounted at $(_safe "$t")"; return 1; }
+  done < "$ROOT/proc/self/mounts"
+  if ! mkdir -p -- "${STOPPABLE%/*}" || ! printf '[Unit]\nRefuseManualStop=no\n' > "$STOPPABLE"; then
+    rm -f -- "$STOPPABLE"
+    WHY="${STOPPABLE#"$ROOT"} could not be written"
+    return 1
+  fi
+  _bounded 60 _sc daemon-reload
+  _bounded 300 _sc stop -- o2cb.service
+  s=$(_state is-active o2cb.service)
+  # the refusal is back either way, before anything is said
+  rm -f -- "$STOPPABLE"
+  _bounded 60 _sc daemon-reload
+  v=$RC
+  # stopped only where systemd says so; no answer is no stop
+  if ! _stopped "$s"; then
+    WHY="o2cb did not stop (it is $(_safe "${s:-unknown}")); its stop is refused again"
+    return 1
+  fi
+  if [ "$v" = 0 ]; then SAID=stopped; else SAID="stopped; the reload after it ended with exit $v"; fi
+}
+# whether any o2cb cluster is online in configfs: o2cb.init offline takes it away and leaves
+# o2cb.service active
+_o2cb_online() {
+  local c
+  for c in "$ROOT"/sys/kernel/config/cluster/*/; do
+    [ -d "$c" ] && return 0
+  done
+  return 1
+}
 # a stop or disable that failed because systemd has no file for the unit: nothing runs
 # from it and nothing enables it, as on a node a teardown cleaned before
 _no_file() {
@@ -962,27 +998,26 @@ _act() {
       rm -f -- "$UNITS_KEPT" || { WHY="${UNITS_KEPT#"$ROOT"} could not be removed"; return 1; }
       if [ "$was" = kept ]; then _ok "o2cb.service $K_O2CB, ocfs2.service $K_OCFS2"; else _ok "nothing kept"; fi ;;
     o2cb-stop)
-      while read -r _ t f _; do
-        [ "$f" = ocfs2 ] && { WHY="an OCFS2 filesystem is mounted at $(_safe "$t")"; return 1; }
-      done < "$ROOT/proc/self/mounts"
-      if ! mkdir -p -- "${STOPPABLE%/*}" || ! printf '[Unit]\nRefuseManualStop=no\n' > "$STOPPABLE"; then
-        rm -f -- "$STOPPABLE"
-        WHY="${STOPPABLE#"$ROOT"} could not be written"
+      _o2cb_stop || return 1
+      _ok "$SAID" ;;
+    o2cb-start)
+      # a start does nothing for a unit systemd holds active, and o2cb taken offline by hand
+      # stays active: that one is stopped first, then started as any other
+      local how=started
+      if [ "$(_state is-active o2cb.service)" = active ] && ! _o2cb_online; then
+        _o2cb_stop || return 1
+        how="stopped (active with no cluster online), then started"
+      fi
+      _bounded 300 _sc start -- o2cb.service
+      if [ "$RC" != 0 ]; then
+        printf '%s' "$OUT" | _log
+        WHY="systemctl start o2cb.service ended with exit $RC"
         return 1
       fi
-      _bounded 60 _sc daemon-reload
-      _bounded 300 _sc stop -- o2cb.service
       s=$(_state is-active o2cb.service)
-      # the refusal is back either way, before anything is said
-      rm -f -- "$STOPPABLE"
-      _bounded 60 _sc daemon-reload
-      v=$RC
-      # stopped only where systemd says so; no answer is no stop
-      if ! _stopped "$s"; then
-        WHY="o2cb did not stop (it is $(_safe "${s:-unknown}")); its stop is refused again"
-        return 1
-      fi
-      if [ "$v" = 0 ]; then _ok "stopped"; else _ok "stopped; the reload after it ended with exit $v"; fi ;;
+      [ "$s" = active ] || { WHY="o2cb.service is $(_safe "${s:-unknown}") after systemctl start"; return 1; }
+      _o2cb_online || { WHY="o2cb.service is active, but no cluster is online"; return 1; }
+      _ok "$how" ;;
     o2cb-dropin-restore)
       # what a stop that broke off left in /run goes first
       rm -f -- "$STOPPABLE"
@@ -3258,6 +3293,9 @@ def _action(a):
 def _budget(a):
     if a == 'o2cb-stop':
         return O2CB_STOP_BUDGET
+    if a == 'o2cb-start':
+        # a stop first when o2cb was taken offline by hand, then the start
+        return O2CB_STOP_BUDGET + 310
     if a == 'ha-maint-release':
         return HA_RELEASE_BUDGET
     if a == 'units-restore':
@@ -3276,6 +3314,8 @@ def units(actions):
     nothing noted it only unmasks ocfs2.service and answers "nothing kept"), 'o2cb-stop'
     (refused while any OCFS2 is mounted; a runtime drop-in in /run lifts RefuseManualStop for
     the stop and goes again whatever the stop did, the one in /etc stays where it is),
+    'o2cb-start' (starts o2cb.service; one that is active with no cluster online, as o2cb.init
+    offline by hand leaves it, is stopped first: a start alone does nothing for it),
     'o2cb-dropin-restore' (drops what a stop that broke off left in /run and reloads; puts back
     a drop-in an older PegaProx held aside), 'o2cb-dropin-discard' (the domain leaves the node
     for good: neither copy in /run comes back), 'leave-hold'

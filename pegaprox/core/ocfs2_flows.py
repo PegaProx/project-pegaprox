@@ -163,6 +163,10 @@ DOMAIN_BLOCKERS = frozenset((
 # domain that hangs, or a lock that waits past LOCK_WAIT_CRIT_MS. A mount into such a domain
 # would hang with it
 BRING_BACK_BLOCKERS = frozenset(('datastore_hanging', 'lock_wait_long'))
+# what a mount waits for when the last look of the status loop shows it: that loop reads every
+# node, also those Proxmox VE shows unknown while their datastores hang (pvestatd hangs with
+# them), which a plan leaves out and so cannot judge itself
+STATUS_MOUNT_BLOCKERS = frozenset(('dlm_node_not_evicted', 'datastore_hanging', 'lock_wait_long'))
 # what an import accepts of the LUN refusals: it holds an OCFS2, maybe mounted on the domain
 IMPORT_ACCEPTS = frozenset(('lun_has_ocfs2', 'lun_mounted'))
 
@@ -1489,6 +1493,8 @@ def _plan_datastore_mount(p, reaches):
                         f'/etc/ocfs2/cluster.conf on {n} is not the one of the domain: it is not mounted there before '
                         f'that is put right.', n))
         todo.append(n)
+    if todo:
+        _status_blockers(p, d, sid)
     if not todo and not untold:
         p.add(_item('all_mounted', 'info', f'{sid} is mounted on every node that answered.'))
     b = p.ctx.get('bundle')
@@ -1542,18 +1548,24 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
                         + f": no fsck runs on it, so Mount with release lifts what is left on every node."))
     if not off['clean']:
         res = off['result'] or {}
+        cut = res.get('STATE') in ('stopped', 'running')
         why = ('fsck was stopped before it ended' if res.get('STATE') == 'stopped' else
+               'fsck ended without writing its result (killed, or its node went down)'
+               if res.get('STATE') == 'running' else
                f"fsck {ocfs2_eval.fsck_said(off['rc'], off['problems'], off['fixed'], off['mode'])}"
                if off['rc'] is not None and off.get('problems') else
                f"fsck ended with exit {off['rc']}" if off['rc'] is not None else
                'fsck refused to run' if res.get('STATE') == 'refused' else 'fsck did not end')
+        # a run cut short is run again as it was; problems a check found want a repair
+        again = ('run the check again' if cut and off['mode'] == 'check' else
+                 'run the repair again' if cut else 'run a repair')
         if p.params.get('release'):
             p.add(_item('fsck_not_clean', 'warning',
                         f'{why} on {off["node"]}: mounting a damaged filesystem can damage it further, and '
                         f'errors=remount-ro may trip on every node.'))
         else:
             p.add(_item('datastore_offline', 'refusal',
-                        f"{sid} is held offline for {off['reason']} and {why}: run a repair (Check filesystem), or "
+                        f"{sid} is held offline for {off['reason']} and {why}: {again} (Check filesystem), or "
                         f"release it as it is."))
     reenable = [s for s in off['reenable'] if s in {e.get('storage') for e in storages or ()}]
     p.ctx.update(datastore=ds, nodes=nodes, offline=off, reenable=reenable)
@@ -1572,6 +1584,24 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
         p.step('storage-on', f"Enable the storages the hold switched off: {', '.join(reenable)}")
 
 
+def _status_blockers(p, d, sid):
+    """Refusals for the critical STATUS_MOUNT_BLOCKERS of the last look at the domain."""
+    from pegaprox.background import ocfs2_health
+    try:
+        entry = ocfs2_health.cached(p.cid, d['name'])
+    except Exception:
+        entry = None
+    seen = {(i.get('code'), i.get('node')) for i in p.items}
+    for it in (entry or {}).get('items') or ():
+        if it.get('code') not in STATUS_MOUNT_BLOCKERS or it.get('severity') != 'critical':
+            continue
+        if (it['code'], it.get('node')) in seen:
+            continue
+        seen.add((it['code'], it.get('node')))
+        p.add(_item(it['code'], 'refusal', f"{it.get('message')} (the last look of the status): {sid} is not mounted "
+                                           f"while it shows, the mount would hang with it.", it.get('node')))
+
+
 def _sound_for_mount(p, d, probes, storages, cnodes, sid):
     """The refusals of _domain_sound() and of BRING_BACK_BLOCKERS (critical only) for the mount
     of `sid` after a hold, each saying that the mount waits for it."""
@@ -1580,6 +1610,7 @@ def _sound_for_mount(p, d, probes, storages, cnodes, sid):
     for it in res['items']:
         if it['code'] in BRING_BACK_BLOCKERS and it['severity'] == 'critical':
             p.add(_item(it['code'], 'refusal', it['message'], it.get('node')))
+    _status_blockers(p, d, sid)
     # a node that gave no answer at all gets the bring-back's own refusal, which says more
     blind = {n for n, pr in probes.items() if not pr.get('readable')}
     p.items[first:] = [it for it in p.items[first:]
@@ -1714,7 +1745,13 @@ class _Leased:
             # exit 1 and no output: the step and the installer read it as never started
             self.held = why
             return 1, '', why
-        return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+        take = getattr(self._job, 'take_cover', None)
+        token = take() if callable(take) else None
+        try:
+            return self._shell.run(script, data=data, timeout=timeout, limit=limit)
+        finally:
+            if token is not None:
+                self._job.uncover(token)
 
     def close(self):
         self._shell.close()
@@ -3146,7 +3183,7 @@ def _bring_back(run, trail, shells, d, ds, reenable):
     res = _on(shells, nodes, ocfs2_steps.units(['daemon-reload', f'enable:{unit}']))
     _require(run, 'enable', res, f'{unit} enabled')
     run.check('start')
-    res = _on(shells, nodes, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'start:o2cb.service']))
+    res = _on(shells, nodes, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']))
     _require(run, 'start', res, 'SAN unit and o2cb running')
     gen, _o2, cfs = _expected(d)
     res = _on(shells, nodes, ocfs2_steps.verify(d['name']))
@@ -3245,7 +3282,7 @@ def run_datastore_mount(run, plan):
                 left.remove(n)
         step = 'start'
         run.check(step)
-        res = _on(shells, left, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'start:o2cb.service']))
+        res = _on(shells, left, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']))
         for n, r in sorted(res.items()):
             if not r.get('ok'):
                 run.log(step, 'failed', f"{n}: {r.get('error')}")
