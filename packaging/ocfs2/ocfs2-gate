@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 7
+# PegaProx OCFS2 node bundle 8
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when

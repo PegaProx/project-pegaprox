@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 7
+# PegaProx OCFS2 node bundle 8
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -32,7 +32,8 @@ TRIM_FOR=7200
 # fstrim holds every allocating write of every node of the volume until it ends, which on an
 # array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
 # at most PARTS_MAX of them), the next part waits as long as the last one took, and a part
-# slower than SLOW_PART ends the night's run
+# slower than SLOW_PART ends the night's run. <mountpoint>/.pegaprox-trim.next, which every
+# node writes, says where the next night begins: right after the last part trimmed
 PART_BYTES=8589934592
 PARTS_MAX=1024
 SLOW_PART=30
@@ -83,6 +84,16 @@ stamp_key() {
         *) return 1 ;;
     esac
 }
+# where the next night begins, and of how many parts (a grown volume has more)
+# shellcheck disable=SC2317,SC2329
+next_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        NEXT) echo '^(0|[1-9][0-9]{0,3})$' ;;
+        PARTS) echo '^[1-9][0-9]{0,3}$' ;;
+        *) return 1 ;;
+    esac
+}
 # this node's last state of a datastore
 # shellcheck disable=SC2317,SC2329
 state_key() {
@@ -93,6 +104,7 @@ state_key() {
         RESULT) echo '^[a-z-]{1,20}$' ;;
         LAST_BY) echo "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)?$" ;;
         LAST_BYTES) echo '^[0-9]{0,20}$' ;;
+        PARTS|FIRST|DONE) echo '^[0-9]{0,4}$' ;;
         ERROR) echo '^[ -~]{0,200}$' ;;
         *) return 1 ;;
     esac
@@ -191,12 +203,18 @@ ERROR=
 LAST_AT=
 LAST_BY=
 LAST_BYTES=
+# the parts of this run: how many the volume has, the first one trimmed (counted from 1) and
+# how many were trimmed; empty when nothing was
+PARTS=
+FIRST=
+DONE=
+SIZE_TXT=
 put_state() {
     local id=$1 tmp err=${ERROR//[![:print:]]/?}
     mkdir -p -- "$STATE_DIR" 2>/dev/null || { log "${STATE_DIR#"$ROOT"} cannot be made"; return 0; }
     tmp=$(mktemp "$STATE_DIR/.$id.XXXXXX" 2>/dev/null) || { log "no temporary file in ${STATE_DIR#"$ROOT"}"; return 0; }
-    if printf 'FORMAT=1\nSTOREID=%s\nAT=%s\nRESULT=%s\nLAST_AT=%s\nLAST_BY=%s\nLAST_BYTES=%s\nERROR=%s\n' \
-            "$id" "$NOW" "$RESULT" "$LAST_AT" "$LAST_BY" "$LAST_BYTES" "${err:0:200}" > "$tmp" &&
+    if printf 'FORMAT=1\nSTOREID=%s\nAT=%s\nRESULT=%s\nLAST_AT=%s\nLAST_BY=%s\nLAST_BYTES=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\nERROR=%s\n' \
+            "$id" "$NOW" "$RESULT" "$LAST_AT" "$LAST_BY" "$LAST_BYTES" "$PARTS" "$FIRST" "$DONE" "${err:0:200}" > "$tmp" &&
         chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$STATE_DIR/$id.state"; then
         return 0
     fi
@@ -217,9 +235,9 @@ last_from_state() {
 }
 
 trim_one() {
-    local id=$1 f mp what fstype opts got lk max bytes stamp tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut
+    local id=$1 f mp what fstype opts got lk max bytes stamp tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf
     f=$CONF_DIR/$id.conf
-    RESULT=failed; ERROR=
+    RESULT=failed; ERROR=; PARTS=; FIRST=; DONE=; SIZE_TXT=
     last_from_state "$id"
     CONF_ERR=
     if ! read_conf "$f" store_key || ! store_format "$f" || [ "${C[STOREID]:-}" != "$id" ]; then
@@ -272,9 +290,16 @@ trim_one() {
     part=$PART_BYTES
     [ $((size / PARTS_MAX)) -le "$part" ] || part=$(( (size + PARTS_MAX - 1) / PARTS_MAX ))
     parts=$(( (size + part - 1) / part ))
-    # each night begins one part further on: a run a slow part ended leaves the rest to the
-    # nights after it, not the same part again
+    # a night begins where the last one stopped, so a run a slow part ended leaves the parts
+    # after it to the next night, not the same ones again; without a note of it, or one of
+    # another number of parts, the UTC day picks the first part
     first=$(( NOW / 86400 % parts ))
+    nextf=$ROOT$mp/.pegaprox-trim.next
+    if [ -e "$nextf" ] && read_conf "$nextf" next_key && [ "${C[PARTS]:-}" = "$parts" ] &&
+            [ -n "${C[NEXT]:-}" ] && [ "${C[NEXT]}" -lt "$parts" ]; then
+        first=${C[NEXT]}
+    fi
+    if [ $((part % 1073741824)) = 0 ]; then SIZE_TXT="$((part / 1073741824)) GiB"; else SIZE_TXT="$((part / 1048576)) MiB"; fi
     bytes=0; slow=; done_parts=0; began=$SECONDS
     while [ "$done_parts" -lt "$parts" ]; do
         left=$((TRIM_FOR - (SECONDS - began)))
@@ -291,6 +316,7 @@ trim_one() {
         # the writers of every node waited that long; they get as long again before the next part
         if [ "$done_parts" -lt "$parts" ] && [ "$took" -gt 0 ]; then sleep "$took"; fi
     done
+    PARTS=$parts; FIRST=$((first + 1)); DONE=$done_parts
     if [ "$RC" != 0 ]; then
         exec {lk}>&-
         case $RC in
@@ -300,13 +326,20 @@ trim_one() {
         esac
         return 0
     fi
-    # the stamp goes in whole: written next to it, then renamed, which the cluster sees at once
+    # where the next night begins, then the stamp; both go in whole: written next to their
+    # place, then renamed, which the cluster sees at once
+    tmp=$nextf.$HOST
+    if ! { printf 'FORMAT=1\nNEXT=%s\nPARTS=%s\n' "$(( (first + done_parts) % parts ))" "$parts" > "$tmp" &&
+            mv -f -T -- "$tmp" "$nextf"; }; then
+        rm -f -- "$tmp"
+        log "$id: where the next night begins could not be noted on $mp"
+    fi
     tmp=$stamp.$HOST
     if printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes" > "$tmp" && mv -f -T -- "$tmp" "$stamp"; then
         LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
         if [ -n "$slow" ]; then
             RESULT=slow
-            ERROR="part $done_parts of $parts took ${slow}s, so the rest follows on the next nights"
+            ERROR="part $(( (first + done_parts - 1) % parts + 1 )) of $parts took ${slow}s, after $((done_parts - 1)) other(s) tonight; the next night goes on after it"
         else
             RESULT=trimmed
         fi
@@ -352,7 +385,13 @@ for f in "$CONF_DIR"/*.conf; do
     [[ $id =~ $STOREID_RX ]] || continue
     total=$((total + 1))
     trim_one "$id"
-    if [ "$RESULT" = failed ]; then bad=$((bad + 1)); log "$id: $ERROR"; else log "$id: $RESULT"; fi
+    if [ "$RESULT" = failed ]; then
+        bad=$((bad + 1)); log "$id: $ERROR"
+    elif [ -n "$DONE" ]; then
+        log "$id: $RESULT, $DONE of $PARTS part(s) of $SIZE_TXT from part $FIRST"
+    else
+        log "$id: $RESULT"
+    fi
     put_state "$id"
 done
 [ "$total" = 0 ] || [ "$bad" -lt "$total" ] || exit 1

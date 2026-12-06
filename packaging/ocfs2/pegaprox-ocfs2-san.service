@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 7
+# PegaProx OCFS2 node bundle 8
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # The start allows what ocfs2-san waits one after the other: 15 s for the session list,
 # 90 s for the logins, 120 s for the region LUNs (what they leave over goes to the portals

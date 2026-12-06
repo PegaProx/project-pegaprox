@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 7
+# PegaProx OCFS2 node bundle 8
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
