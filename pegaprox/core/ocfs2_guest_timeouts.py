@@ -4,15 +4,19 @@
 When a node of the domain crashes, every guest on the other nodes may wait for its disk until
 the survivors evict that node: the heartbeat dead time, plus what the paths take to fail over.
 By default a Linux guest gives a SCSI command up after 30 s and Windows after 60 s, and one
-that does may see I/O errors (the lab saw a guest with the Linux default sit a 70 s stall out
-without any). The guest tools of ESXi raise these timeouts as a margin (180 s on Linux).
+that does may see I/O errors. Not so a Linux guest on VirtIO SCSI: its driver answers a
+timeout by starting the timer again (virtscsi_eh_timed_out), so such a disk waits however
+long it takes (lab: 68.5 s of stall with the 30 s default, 35 timeouts counted, no error, no
+read-only filesystem), and virtio-blk has no command timeout at all. Those disks are listed
+but not judged; SATA, IDE and LSI controllers and Windows are. The guest tools of ESXi raise
+these timeouts as a margin (180 s on Linux).
 
   recommended()  max(180, dead time + path budget + 60). Without a measured budget the dead
                  time stands in for it, since the threshold is set to cover the budget
   check()        reads the timeouts through the QEMU guest agent, on demand: GUESTS_MAX guests
                  per call at most, FANOUT at a time, GUEST_DEADLINE seconds for each. Linux:
-                 device/timeout of the virtual SCSI and SATA disks (virtio-blk has no command
-                 timeout); Windows: TimeOutValue of the Disk service. A guest without an
+                 device/timeout and the driver of the virtual SCSI and SATA disks (virtio-blk
+                 has no command timeout); Windows: TimeOutValue of the Disk service. A guest without an
                  agent that answers is left unchecked with the reason, never the whole call
   apply()        raises them, never lowers one: on Linux a udev rule for the virtual disks
                  below the value plus such disks there now, on Windows TimeOutValue, which the
@@ -64,7 +68,8 @@ KEPT_DOMAINS = 512
 RULE_FILE = '/etc/udev/rules.d/60-pegaprox-disk-timeout.rules'
 DISK_SERVICE = r'HKLM\SYSTEM\CurrentControlSet\Services\Disk'
 
-# reads only: the SCSI and virtio-blk disks the guest kernel has, the timeout and model of each
+# reads only: the SCSI and virtio-blk disks the guest kernel has, the timeout, the driver of
+# the controller (the SCSI host two levels up) and the model of each
 READ_LINUX = r'''for d in /sys/block/sd* /sys/block/vd*; do
   [ -e "$d" ] || continue
   n=${d##*/}
@@ -72,8 +77,14 @@ READ_LINUX = r'''for d in /sys/block/sd* /sys/block/vd*; do
     vd*) printf 'virtio %s\n' "$n" ;;
     *)
       t=$(cat "$d/device/timeout" 2>/dev/null) || t=
+      h=
+      for p in "$d"/device/../../scsi_host/host*/proc_name; do
+        [ -r "$p" ] && { read -r h < "$p" || h=; }
+        break
+      done
+      case $h in *[!A-Za-z0-9_.-]*) h= ;; esac
       m=$(cat "$d/device/model" 2>/dev/null) || m=
-      printf 'scsi %s %s %s\n' "$n" "${t:--}" "$m" ;;
+      printf 'scsi %s %s %s %s\n' "$n" "${t:--}" "${h:--}" "$m" ;;
   esac
 done
 echo end
@@ -111,7 +122,9 @@ if command -v udevadm >/dev/null 2>&1; then udevadm control --reload-rules >/dev
 echo written
 '''.replace('__RULE__', RULE_FILE)
 
-_SCSI_LINE = re.compile(r'^scsi (sd[a-z]{1,4}) ([0-9]{1,7}|-) ?([\x20-\x7e]{0,64})$')
+_SCSI_LINE = re.compile(r'^scsi (sd[a-z]{1,4}) ([0-9]{1,7}|-) ([A-Za-z0-9_.-]{1,32}) ?([\x20-\x7e]{0,64})$')
+# the guest drivers that never give a command up on a timeout: virtio-scsi resets the timer
+WAITS_FOREVER = ('virtio_scsi',)
 _VIRTIO_LINE = re.compile(r'^virtio (vd[a-z]{1,4})$')
 # reg.exe words its messages in the language of the guest, but the key path, the value names
 # and the types it lists are the same in every one
@@ -269,8 +282,9 @@ def items(look):
             'guest_timeouts_unchecked', 'info',
             f'The disk timeouts inside the guests on these datastores have not been checked by this PegaProx yet. '
             f'When a node of the domain fails, guests on the other nodes can wait {_stall_text(basis)} for their '
-            f'disks; Linux gives up after {LINUX_DEFAULT_S} s and Windows after {WINDOWS_DEFAULT_S} s unless that '
-            f'was raised (recommended {rec} s).', recommended_s=rec)], [], view, {}
+            f'disks; Linux on a SATA, IDE or LSI controller gives up after {LINUX_DEFAULT_S} s (on VirtIO SCSI or '
+            f'VirtIO Block it waits) and Windows after {WINDOWS_DEFAULT_S} s unless that was raised (recommended '
+            f'{rec} s).', recommended_s=rec)], [], view, {}
     rows = {v: r for v, r in got['guests'].items() if vms is None or v in vms}
     short = sorted(v for v, r in rows.items() if type(r.get('min_s')) is int and r['min_s'] < rec)
     view.update(checked_at=got['at'], checked=len(rows), short=len(short),
@@ -474,9 +488,10 @@ def _os_of(mgr, base, cfg, end):
 
 
 def parse_linux(out):
-    """[{'dev', 'seconds', 'kind'}] of READ_LINUX's answer: kind scsi (a virtual disk QEMU
-    gives the guest), virtio (virtio-blk, no command timeout: seconds None) or other (a disk
-    the rule leaves alone). Raises _Skip when the answer is cut or odd."""
+    """[{'dev', 'seconds', 'kind', 'driver'}] of READ_LINUX's answer: kind scsi (a virtual disk
+    QEMU gives the guest on a controller whose driver gives up: SATA, IDE, LSI), virtio-scsi
+    (the same on VirtIO SCSI, which waits), virtio (virtio-blk, no command timeout: seconds
+    None) or other (a disk the rule leaves alone). Raises _Skip when the answer is cut or odd."""
     lines = [ln.rstrip('\r') for ln in str(out or '').split('\n')]
     while lines and not lines[-1]:
         lines.pop()
@@ -486,11 +501,14 @@ def parse_linux(out):
     for ln in lines[:-1]:
         m, v = _SCSI_LINE.match(ln), _VIRTIO_LINE.match(ln)
         if v:
-            disks.append({'dev': v.group(1), 'seconds': None, 'kind': 'virtio'})
+            disks.append({'dev': v.group(1), 'seconds': None, 'kind': 'virtio', 'driver': 'virtio_blk'})
         elif m:
             secs = None if m.group(2) == '-' else int(m.group(2))
-            kind = 'scsi' if m.group(3).strip().startswith('QEMU HARDDISK') else 'other'
-            disks.append({'dev': m.group(1), 'seconds': secs, 'kind': kind})
+            driver = None if m.group(3) == '-' else m.group(3)
+            kind = 'other'
+            if m.group(4).strip().startswith('QEMU HARDDISK'):
+                kind = 'virtio-scsi' if driver in WAITS_FOREVER else 'scsi'
+            disks.append({'dev': m.group(1), 'seconds': secs, 'kind': kind, 'driver': driver})
         else:
             raise _Skip('agent_error', 'the guest answered a line PegaProx does not read')
         if len(disks) > DISKS_MAX:
@@ -527,6 +545,9 @@ def _verdict(osname, disks, rec):
         return False, f"the timeout of {', '.join(unread)} could not be read", \
             min((x['seconds'] for x in counted if x['seconds'] is not None), default=None)
     if not counted:
+        if any(x['kind'] == 'virtio-scsi' for x in disks):
+            return True, ('VirtIO disks only: the guest waits for them however long a node failure holds them '
+                          '(virtio-scsi starts its timeout again, virtio-blk has none)'), None
         return True, 'virtio-blk only: these disks have no command timeout', None
     low = min(x['seconds'] for x in counted)
     below = [x['dev'] for x in counted if x['seconds'] < rec]
@@ -608,7 +629,8 @@ def _check_one(mgr, vmid, where, storages, rec, window=None):
 def _row(vmid, where, osname, disks, rec):
     ok, reason, low = _verdict(osname, disks, rec)
     return {'vmid': vmid, 'node': where['node'], 'name': where.get('name') or '', 'os': osname,
-            'disks': [{k: x[k] for k in ('dev', 'seconds', 'kind')} for x in disks], 'ok': ok, 'reason': reason,
+            'disks': [{k: x.get(k) for k in ('dev', 'seconds', 'kind', 'driver')} for x in disks], 'ok': ok,
+            'reason': reason,
             'min_s': low}
 
 

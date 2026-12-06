@@ -56,7 +56,7 @@ DIRECT_CACHE = (None, '', 'none', 'directsync')
 FIXABLE_MAX = 2000            # guests per list the drive fix may take from one look
 AFFECTED_MAX = 500
 TROUBLE = ('datastore_not_mounted', 'datastore_read_only', 'datastore_hanging', 'paths_failed', 'lun_missing')
-_RUNS = ('running', 'paused', 'suspended', 'prelaunch')
+_RUNS = ocfs2_eval.GUEST_RUNS
 _DIGITS = re.compile(r'[0-9]{1,12}')
 
 item = ocfs2_eval.item
@@ -69,6 +69,8 @@ TITLES = {
     'trim_overdue': 'freed space has not been returned to the array for days',
     'trim_failed': 'the daily trim failed on a node',
     'trim_slow': 'the daily trim stopped at a slow part of a datastore',
+    'guests_paused_on_error': 'QEMU stopped guests after an I/O error on a datastore',
+    'guests_paused_on_error_back': 'guests QEMU stopped after an I/O error wait for a resume',
     'apd_queue_forever': 'a node queues I/O forever when it loses its paths',
     'apd_queue_short': 'a path loss turns into I/O errors too soon',
     'mp_queue_without_daemon': 'multipath queues forever while multipathd is stopped',
@@ -168,6 +170,8 @@ def items(look):
         found, fixable = disk_option_items(look.guests, stores, bool(domain.get('pause_on_error')))
         out.extend(found)
         view['fixable'] = fixable
+    out.extend(paused_items(look, stores))
+    if look.managed:
         r_items, r_unknown, trims = reclaim_items(domain.get('datastores') or [], look.readable, look.now)
         out.extend(r_items)
         unknown.extend(r_unknown)
@@ -496,6 +500,41 @@ def snapshot_warning(mgr, cluster_id, node, vmid, vm_type):
         return None
 
 
+def paused_items(look, stores):
+    """The guests QEMU stopped after an I/O error on a disk on the datastores (werror or
+    rerror stop, which the domain's pause on error sets; Proxmox VE lists them as io-error).
+    Such a guest never goes on by itself: a warning while its node cannot use the datastore,
+    critical once it can and only a resume is missing (lab: VM paused at +31 s of a path loss
+    on its node, still paused 20 s after the paths were back)."""
+    rows = {}
+    for g, _key, _vol, _opts, sid in ocfs2_eval.qemu_drives(look.guests, set(stores)):
+        if g.get('status') != 'io-error' or g.get('template'):
+            continue
+        p = (look.readable or {}).get(g.get('node'))
+        works = p is not None and _trouble(p, stores[sid]) is None
+        row = rows.setdefault(g.get('vmid'), {'node': g.get('node'), 'back': True})
+        row['back'] = row['back'] and works
+    out = []
+    for back in (True, False):
+        ids = sorted(v for v, r in rows.items() if r['back'] is back)
+        if not ids:
+            continue
+        named = ', '.join(f"VM {v} on {rows[v]['node']}" for v in ids[:8]) + (' ...' if len(ids) > 8 else '')
+        if back:
+            out.append(item('guests_paused_on_error_back', 'critical',
+                            f'QEMU stopped {len(ids)} guest(s) after an I/O error on a disk on the datastores, and '
+                            f'their node can use the datastore again: {named}. A guest stopped this way does not go '
+                            f'on by itself: resume it (Resume in its menu, or qm resume on its node).',
+                            vmids=ids[:ocfs2_eval.HINT_VMIDS_MAX], count=len(ids)))
+        else:
+            out.append(item('guests_paused_on_error', 'warning',
+                            f'QEMU stopped {len(ids)} guest(s) after an I/O error on a disk on the datastores: '
+                            f'{named}. They keep their state while their node cannot use the datastore; once it '
+                            f'can, resume each one (Resume in its menu). None goes on by itself.',
+                            vmids=ids[:ocfs2_eval.HINT_VMIDS_MAX], count=len(ids)))
+    return out
+
+
 def disk_option_items(guests, stores, pause_on_error):
     """(items, fixable) for the disks on managed datastores: no discard where the datastore
     takes guest TRIM, no werror or rerror where the domain pauses guests on an I/O error.
@@ -534,6 +573,19 @@ def _int_of(v):
     return int(v) if isinstance(v, str) and _DIGITS.fullmatch(v) else None
 
 
+def _parts_of(states, last_at, by):
+    """{'parts', 'first', 'done'} of the trim the stamp names, from the state of the node
+    that ran it (a node that found the stamp keeps its time but trimmed nothing), or None."""
+    st = states.get(by) if by else None
+    if not st or st.get('RESULT') not in ('trimmed', 'slow') or _int_of(st.get('LAST_AT')) != last_at:
+        return None
+    got = {k: _int_of(st.get(k.upper())) for k in ('parts', 'first', 'done')}
+    if not got['parts'] or not got['first'] or got['first'] > got['parts'] or got['done'] is None \
+            or got['done'] > got['parts']:
+        return None
+    return got
+
+
 def reclaim_items(datastores, readable, now):
     """(items, unknown, {storeid: trim view}) of the daily trim of managed datastores. A node
     that could not be read never makes trim_overdue go away: the newest trim the others
@@ -566,13 +618,19 @@ def reclaim_items(datastores, readable, now):
         last = max(((_int_of(st.get('LAST_AT')), n) for n, st in states.items() if _int_of(st.get('LAST_AT'))),
                    default=None)
         newest = max(((_int_of(st.get('AT')) or 0, n) for n, st in states.items()), default=None)
-        t = {'last_at': None, 'last_by': None, 'last_bytes': None,
+        t = {'last_at': None, 'last_by': None, 'last_bytes': None, 'parts': None,
              'result': states[newest[1]].get('RESULT') if newest else None}
         if last:
             st = states[last[1]]
             by = st.get('LAST_BY') if ocfs2_state.NODE_RE.fullmatch(str(st.get('LAST_BY') or '')) else None
-            t.update(last_at=last[0], last_by=by, last_bytes=_int_of(st.get('LAST_BYTES')))
-            said = f' ({_size(t["last_bytes"])})' if t['last_bytes'] is not None else ''
+            t.update(last_at=last[0], last_by=by, last_bytes=_int_of(st.get('LAST_BYTES')),
+                     parts=_parts_of(states, last[0], by))
+            said = [_size(t['last_bytes'])] if t['last_bytes'] is not None else []
+            if t['parts']:
+                p = t['parts']
+                said.append(f"{p['done']} of {p['parts']} part(s) from part {p['first']}" if p['done'] < p['parts']
+                            else f"all {p['parts']} part(s)")
+            said = f" ({', '.join(said)})" if said else ''
             out.append(item('trim_last', 'info', f"Free space of {sid} went back to the array "
                                                  f"{_ago(max(0, int(now) - last[0]))} by {by or 'a node'}{said}.",
                             storage=sid, last_at=last[0], node=by))
@@ -587,9 +645,9 @@ def reclaim_items(datastores, readable, now):
                 why = re.sub(r'[^\x20-\x7e]', '?', str(st.get('ERROR') or 'a part took too long'))[:160]
                 out.append(item('trim_slow', 'warning',
                                 f'The trim of {sid} on {n} stopped early: {why}. Allocating writes on every node '
-                                f'wait while a part is trimmed, and the array takes discards slowly. The next nights '
-                                f'go on with the parts after it; if every night stops early, switch the daily trim '
-                                f'of {sid} off and trim it at a quiet time.',
+                                f'wait while a part is trimmed, and the array takes discards slowly. Each night goes '
+                                f'on where the last one stopped, so a whole pass takes several nights; if every night '
+                                f'stops early, switch the daily trim of {sid} off and trim it at a quiet time.',
                                 node=n, storage=sid))
         made = _epoch(ds.get('created_at'))
         if any(known) and made is not None and now - made > TRIM_OVERDUE_S and \

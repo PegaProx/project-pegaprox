@@ -46,7 +46,33 @@ def test_a_trim_an_hour_ago_is_told_and_nothing_else(probes):
     items, unknown, view = D.reclaim_items(stores(), probes, CLOCK)
     assert codes(items) == ['trim_last'] and unknown == []
     assert 'by node2' in items[0]['message'] and '85.4 GiB' in items[0]['message']
-    assert view['ocfsdata'] == {'last_at': CLOCK - H, 'last_by': 'node2', 'last_bytes': 91697037312, 'result': 'done'}
+    assert view['ocfsdata'] == {'last_at': CLOCK - H, 'last_by': 'node2', 'last_bytes': 91697037312, 'parts': None,
+                                'result': 'done'}
+
+
+def test_the_parts_of_the_last_trim_come_from_the_node_that_ran_it(probes):
+    for n in probes:
+        state(probes, n, AT=CLOCK - H, RESULT='done-elsewhere', LAST_AT=CLOCK - 2 * H, LAST_BY='node3',
+              LAST_BYTES=8488222720, PARTS='', FIRST='', DONE='')
+    state(probes, 'node3', AT=CLOCK - 2 * H, RESULT='slow', LAST_AT=CLOCK - 2 * H, LAST_BY='node3',
+          LAST_BYTES=8488222720, PARTS=13, FIRST=7, DONE=1, ERROR='part 7 of 13 took 50s')
+    items, _unknown, view = D.reclaim_items(stores(), probes, CLOCK)
+    assert view['ocfsdata']['parts'] == {'parts': 13, 'first': 7, 'done': 1}
+    (last,) = [i for i in items if i['code'] == 'trim_last']
+    assert '(7.9 GiB, 1 of 13 part(s) from part 7)' in last['message'], last['message']
+    state(probes, 'node3', AT=CLOCK - 2 * H, RESULT='trimmed', LAST_AT=CLOCK - 2 * H, LAST_BY='node3',
+          LAST_BYTES=8488222720, PARTS=13, FIRST=7, DONE=13)
+    items, _unknown, view = D.reclaim_items(stores(), probes, CLOCK)
+    assert '(7.9 GiB, all 13 part(s))' in [i for i in items if i['code'] == 'trim_last'][0]['message']
+    # a state that does not add up, or the stamp of a trim the node with the parts did not run, names none
+    state(probes, 'node3', AT=CLOCK - 2 * H, RESULT='trimmed', LAST_AT=CLOCK - 2 * H, LAST_BY='node3',
+          PARTS=13, FIRST=14, DONE=13)
+    assert D.reclaim_items(stores(), probes, CLOCK)[2]['ocfsdata']['parts'] is None
+    state(probes, 'node3', AT=CLOCK - 3 * H, RESULT='trimmed', LAST_AT=CLOCK - 3 * H, LAST_BY='node3',
+          PARTS=13, FIRST=7, DONE=13)
+    for n in ('node1', 'node2'):
+        state(probes, n, AT=CLOCK - H, RESULT='done-elsewhere', LAST_AT=CLOCK - 2 * H, LAST_BY='node3')
+    assert D.reclaim_items(stores(), probes, CLOCK)[2]['ocfsdata']['parts'] is None
 
 
 def test_the_newest_trim_of_any_node_counts(probes):
@@ -87,11 +113,13 @@ def test_a_recent_failure_is_a_warning_with_its_reason_and_an_old_one_is_not(pro
 def test_a_trim_a_slow_part_stopped_is_a_warning_that_says_what_follows(probes):
     # the lab: at 10 discards a second allocating writes on every node waited up to 36 s
     state(probes, 'node2', AT=CLOCK - 2 * H, RESULT='slow', LAST_AT=CLOCK - 2 * H, LAST_BY='node2',
-          ERROR='part 3 of 19 took 41s, so the rest follows on the next nights')
+          ERROR='part 3 of 19 took 41s, after 0 other(s) tonight; the next night goes on after it')
     items = D.reclaim_items(stores(), probes, CLOCK)[0]
     (slow,) = [i for i in items if i['code'] == 'trim_slow']
     assert (slow['node'], slow['severity']) == ('node2', 'warning')
     assert 'part 3 of 19 took 41s' in slow['message'] and 'Allocating writes on every node wait' in slow['message']
+    # each night goes on where the last one stopped (bundle 8), it does not begin a part later
+    assert 'Each night goes on where the last one stopped' in slow['message']
     # the part it did trim counts as the last trim, so it is not overdue
     assert 'trim_overdue' not in codes(items) and 'trim_failed' not in codes(items)
     state(probes, 'node2', AT=CLOCK - 49 * H, RESULT='slow', LAST_AT=CLOCK - 49 * H, LAST_BY='node2')

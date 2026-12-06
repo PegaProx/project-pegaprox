@@ -52,9 +52,9 @@ def test_the_standard_dead_time_is_the_default_and_names_a_fast_one_it_could_hav
     assert p.ok, p.public()['refusals']
     dt = p.facts['dead_time']
     assert (p.facts['threshold'], dt['mode'], dt['threshold'], dt['seconds'], dt['budget_s']) == \
-        (31, 'standard', 31, 60, 40)
+        (31, 'standard', 31, 60, 50)
     # one array, but every node told every path: fast is there with the admin's word
-    assert (dt['fast_allowed'], dt['fast_why'], dt['fast_ack'], dt['fast_seconds']) == (True, 'measured', True, 40)
+    assert (dt['fast_allowed'], dt['fast_why'], dt['fast_ack'], dt['fast_seconds']) == (True, 'measured', True, 50)
     assert 'dead_time_fast_possible' in codes(p, 'info')
     assert p.type_text == [N.DATA[-8:], N.HB[0][-8:], N.HB[1][-8:]]
     row = run_job(env, 'domain-create', FR.create_params(hb=N.HB[:2]))
@@ -69,27 +69,27 @@ def test_fast_on_spread_regions_needs_no_acknowledgement(env):
     assert p.ok, p.public()['refusals']
     dt = p.facts['dead_time']
     assert (p.facts['threshold'], dt['mode'], dt['seconds'], dt['fast_why'], dt['fast_ack']) == \
-        (21, 'fast', 40, 'spread', False)
+        (26, 'fast', 50, 'spread', False)
     assert p.facts['regions']['count_after'] == 4
     assert p.type_text == [w[-8:] for w in [N.DATA] + N.HB[:3]]
     planned = [i for i in p.items if i['code'] == 'threshold_planned']
-    assert len(planned) == 1 and planned[0]['threshold'] == 21 and 'fast dead time' in planned[0]['message']
+    assert len(planned) == 1 and planned[0]['threshold'] == 26 and 'fast dead time' in planned[0]['message']
     row = run_job(env, 'domain-create', FR.create_params(dead_time='fast', **SPREAD))
     assert row['state'] == 'done', row
     d = ocfs2_state.list_domains(CID)[0]
     # what allowed it stays with the row: the status warns once the spread is gone
-    assert (d['threshold'], d['dead_time'], d['dead_time_basis']) == (21, 'fast', 'spread')
+    assert (d['threshold'], d['dead_time'], d['dead_time_basis']) == (26, 'fast', 'spread')
     for name, node in env.c.nodes.items():
-        assert node.threshold() == 21 and 'O2CB_HEARTBEAT_THRESHOLD=21' in node.files['/etc/default/o2cb'], name
+        assert node.threshold() == 26 and 'O2CB_HEARTBEAT_THRESHOLD=26' in node.files['/etc/default/o2cb'], name
 
 
 def test_fast_on_one_array_takes_the_typed_acknowledgement_of_the_measured_paths(env):
     params = FR.create_params(hb=N.HB[:2], dead_time='fast')
     p = plan(env, 'domain-create', params)
     assert p.ok, p.public()['refusals']
-    assert p.facts['threshold'] == 21 and p.facts['dead_time']['fast_why'] == 'measured'
-    assert p.type_text == [N.DATA[-8:], N.HB[0][-8:], N.HB[1][-8:], 'dead time 40 s']
-    assert p.public()['confirm']['type_text'][-1] == 'dead time 40 s'
+    assert p.facts['threshold'] == 26 and p.facts['dead_time']['fast_why'] == 'measured'
+    assert p.type_text == [N.DATA[-8:], N.HB[0][-8:], N.HB[1][-8:], 'dead time 50 s']
+    assert p.public()['confirm']['type_text'][-1] == 'dead time 50 s'
     # the LUN characters alone do not start it
     with pytest.raises(J.Refused) as e:
         FL.start('domain-create', CID, env.mgr, params, p.digest(), typed=p.type_text[:-1])

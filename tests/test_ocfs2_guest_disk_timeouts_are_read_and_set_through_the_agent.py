@@ -107,9 +107,11 @@ def test_a_check_reads_each_running_guest_and_leaves_the_others_unchecked_with_a
     assert got['recommended_s'] == 300 and got['basis']['dead_time_s'] == 120
     rows = by_vmid(got['checked'])
     assert sorted(rows) == [101, 102, 103, 104, 109, 110]
-    assert rows[101]['ok'] is False and rows[101]['disks'] == [{'dev': 'sda', 'seconds': 30, 'kind': 'scsi'}]
+    assert rows[101]['ok'] is False and \
+        rows[101]['disks'] == [{'dev': 'sda', 'seconds': 30, 'kind': 'scsi', 'driver': 'sym53c8xx'}]
     assert rows[101]['os'] == 'linux' and rows[101]['node'] == 'node1' and rows[101]['name'] == 'g101'
-    assert rows[102]['ok'] is True and rows[102]['disks'][1] == {'dev': 'vda', 'seconds': None, 'kind': 'virtio'}
+    assert rows[102]['ok'] is True and \
+        rows[102]['disks'][1] == {'dev': 'vda', 'seconds': None, 'kind': 'virtio', 'driver': 'virtio_blk'}
     assert rows[103]['ok'] is False and rows[103]['os'] == 'windows' and rows[103]['min_s'] == 60
     assert rows[104]['ok'] is True and rows[104]['min_s'] == 400
     assert rows[109]['ok'] is True and 'virtio-blk' in rows[109]['reason']
@@ -192,13 +194,34 @@ def test_a_vm_whose_only_volume_there_is_no_disk_is_none_of_the_domain(world):
     assert not any(v == 112 for v, _a in world.pve.execs)
 
 
+def test_a_linux_guest_on_virtio_scsi_waits_and_is_not_short(world):
+    # the virtio-scsi driver answers a command timeout by starting the timer again: the lab's guest
+    # with the 30 s default waited out 68.5 s with 35 timeouts counted and no error
+    world.pve.guests[101]['disks'] = [['sda', 30, QEMU, 'virtio_scsi'], ['sdb', 30, QEMU, 'virtio_scsi'], ['vda', None, '']]
+    rows = by_vmid(G.check(world.mgr, CID, world.d)['checked'])
+    assert rows[101]['ok'] is True and rows[101]['min_s'] is None and 'virtio-scsi' in rows[101]['reason']
+    assert [d['kind'] for d in rows[101]['disks']] == ['virtio-scsi', 'virtio-scsi', 'virtio']
+    # one disk on a controller that gives up (SATA here) is judged, the VirtIO ones beside it are not
+    world.pve.guests[101]['disks'] = [['sda', 600, QEMU, 'virtio_scsi'], ['sdb', 30, QEMU, 'ahci']]
+    rows = by_vmid(G.check(world.mgr, CID, world.d)['checked'])
+    assert rows[101]['ok'] is False and rows[101]['min_s'] == 30 and rows[101]['reason'].startswith('1 of 1 disk(s)')
+    # a disk whose controller the guest did not name counts as one that gives up
+    world.pve.guests[101]['disks'] = [['sda', 30, QEMU, None]]
+    rows = by_vmid(G.check(world.mgr, CID, world.d)['checked'])
+    assert rows[101]['ok'] is False and rows[101]['disks'][0] == {'dev': 'sda', 'seconds': 30, 'kind': 'scsi',
+                                                                 'driver': None}
+
+
 def test_an_answer_cut_short_or_with_a_strange_line_is_no_reading():
     with pytest.raises(G._Skip):
-        G.parse_linux('scsi sda 30 QEMU HARDDISK\n')
+        G.parse_linux('scsi sda 30 ahci QEMU HARDDISK\n')
     with pytest.raises(G._Skip):
-        G.parse_linux('scsi sda 30 QEMU HARDDISK\nrm -rf /\nend\n')
+        G.parse_linux('scsi sda 30 ahci QEMU HARDDISK\nrm -rf /\nend\n')
     with pytest.raises(G._Skip):
-        G.parse_linux('scsi sda 30 QEMU\nscsi sda 30 QEMU\nend\n')
+        G.parse_linux('scsi sda 30 ahci QEMU\nscsi sda 30 ahci QEMU\nend\n')
+    with pytest.raises(G._Skip):
+        # the answer of an older read script, without the driver
+        G.parse_linux('scsi sda 30\nend\n')
     assert G.parse_linux('end\n') == []
     with pytest.raises(G._Skip):
         G.parse_windows(5, '', 'Access is denied')

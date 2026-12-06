@@ -62,10 +62,10 @@ def test_a_standard_domain_hears_of_the_fast_one_it_could_have(loop):
     v, items = look()
     dt = v['views']['ocfs2_deadtime']
     assert dt == {'mode': 'standard', 'threshold': 61, 'seconds': 120, 'fast_allowed': True, 'fast_why': 'measured',
-                  'fast_ack': True, 'budget_s': 40, 'fast_threshold': 21, 'fast_seconds': 40,
+                  'fast_ack': True, 'budget_s': 50, 'fast_threshold': 26, 'fast_seconds': 50,
                   'standard_threshold': 31, 'standard_seconds': 60}
     it = items['dead_time_fast_possible']
-    assert it['severity'] == 'info' and '40 s instead of 120 s' in it['message']
+    assert it['severity'] == 'info' and '50 s instead of 120 s' in it['message']
     assert 'dead_time_fast_possible' not in H.ALERT_CODES and 'dead_time_fast_unbacked' in H.ALERT_CODES
 
 
@@ -164,7 +164,7 @@ def test_the_status_route_puts_the_row_over_the_look(loop):
     R._status_more(CID, views, None)
     dt = views[0]['dead_time']
     assert (dt['mode'], dt['threshold'], dt['seconds'], dt['fast_why'], dt['budget_s']) == \
-        ('fast', 21, 40, 'measured', 40)
+        ('fast', 21, 40, 'measured', 50)
     assert views[0]['plan_nodes'] == 12
 
 

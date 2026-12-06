@@ -20,6 +20,8 @@ from pegaprox.core import ocfs2_guest_timeouts as G
 from pegaprox.core import ocfs2_steps
 
 QEMU = 'QEMU HARDDISK   '
+# the guest driver of a disk's controller when a test names none: LSI (scsihw lsi), which gives up
+DRIVER = 'sym53c8xx'
 REG_MISSING = {'en': 'ERROR: The system was unable to find the specified registry key or value.\r\n',
                'de': 'FEHLER: Der angegebene Registrierungsschl\u00fcssel bzw. Wert wurde nicht gefunden.\r\n'}
 
@@ -27,7 +29,7 @@ REG_MISSING = {'en': 'ERROR: The system was unable to find the specified registr
 def linux(v, node='node1', status='running', disks=(('sda', 30, QEMU),), agent='1', **cfg):
     return {'node': node, 'status': status, 'os': 'linux', 'agent_state': 'ok',
             'disks': [list(x) for x in disks], 'reg': None,
-            'config': dict({'name': f'g{v}', 'ostype': 'l26', 'agent': agent,
+            'config': dict({'name': f'g{v}', 'ostype': 'l26', 'agent': agent, 'scsihw': 'lsi',
                             'scsi0': f'ocfsdata:{v}/vm-{v}-disk-0.qcow2,aio=native,size=8G'}, **cfg)}
 
 
@@ -160,11 +162,13 @@ class GuestPve:
             self.hold(vmid, argv)
         if argv[:3] == ['/bin/sh', '-c', G.READ_LINUX]:
             out = ''
-            for dev, secs, model in g['disks']:
+            for disk in g['disks']:
+                dev, secs, model = disk[:3]
+                driver = disk[3] if len(disk) > 3 else DRIVER
                 if dev.startswith('vd'):
                     out += f'virtio {dev}\n'
                 else:
-                    out += f"scsi {dev} {'-' if secs is None else secs} {model}\n"
+                    out += f"scsi {dev} {'-' if secs is None else secs} {driver or '-'} {model}\n"
             return 0, out + 'end\n', ''
         if argv[:3] == ['/bin/sh', '-c', G.WRITE_LINUX]:
             # as the script does it: the virtual disks below the number get it, no other

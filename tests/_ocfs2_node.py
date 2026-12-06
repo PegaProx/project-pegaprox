@@ -289,7 +289,7 @@ def cluster_fw(enabled=1, ipset=None, rule=True):
 
 def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, failed='', live='0 1 2',
            quorum='0 1 2', livenodes='1 2 3', mounted=True, mount_opts=DATA_OPTS, check='ok', la_moves=0,
-           la_state=1, la_bits=4096, la_default=None, recovery='None', recovery_tmo=5, queueing='6 chk', polling=5,
+           la_state=1, la_bits=4096, la_default=None, recovery='None', recovery_tmo=5, nop=(5, 5), queueing='6 chk', polling=5,
            ifaces=(), fstrim='enabled', kmsg_extra=(), fw=None, host_fw=('absent',), conf_sha=CLUSTER_CONF_SHA,
            configfs_clusters=None, free_sig=None, sysconfig=False, o2cb_active='active',
            ocfs2_unit='masked', dropins=(1, 1), panic=('1', '30'), pkgs=None, managed_by_pve=False,
@@ -376,12 +376,14 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['iscsi'] = iscsiadm_text(i)
     first = [PATHS[w][0] for w in LUNS]
     second = [PATHS[w][1] for w in LUNS] if paths >= 2 else []
-    b['iscsi_sys'] = [f'session session1 {recovery_tmo} LOGGED_IN default {TARGET}'] + \
+    # nop: the NOP-out interval and timeout of the connections (open-iscsi's defaults), None for none told
+    told = (lambda sid: [f'nop {sid} {nop[0]} {nop[1]}']) if nop else (lambda sid: [])
+    b['iscsi_sys'] = [f'session session1 {recovery_tmo} LOGGED_IN default {TARGET}'] + told('session1') + \
         [f'dev session1 {d}' for d in first]
     if paths >= 2:
-        b['iscsi_sys'] += [f'session session3 {recovery_tmo} LOGGED_IN default {TARGET}'] + \
+        b['iscsi_sys'] += [f'session session3 {recovery_tmo} LOGGED_IN default {TARGET}'] + told('session3') + \
             [f'dev session3 {d}' for d in second]
-    b['iscsi_sys'] += [f'session session2 120 LOGGED_IN default {LVM_TARGET}', 'dev session2 sdh',
+    b['iscsi_sys'] += [f'session session2 120 LOGGED_IN default {LVM_TARGET}'] + told('session2') + ['dev session2 sdh',
                        'ifacedir /var/lib/iscsi/ifaces 1'] + \
         [f'iface /var/lib/iscsi/ifaces {f}' for f in ifaces] + ['ifacedir /etc/iscsi/ifaces 0']
     b['fc'] = ['fc 1'] + list(fc) if fc else ['fc 0']
@@ -716,6 +718,8 @@ class NodeRoot:
         for sess, tmo, target in (('session1', '5', TARGET), ('session3', '5', TARGET), ('session2', '120', LVM_TARGET)):
             for a, v in (('recovery_tmo', tmo), ('state', 'LOGGED_IN'), ('ifacename', 'default'), ('targetname', target)):
                 self.f(f'sys/class/iscsi_session/{sess}/{a}', v + '\n')
+            for a in ('recv_tmo', 'ping_tmo'):
+                self.f(f'sys/class/iscsi_connection/connection{sess[len("session"):]}:0/{a}', '5\n')
         self.f('sys/class/iscsi_session/session2/device/target8:0:0/8:0:0:0/block/sdh/dev', '8:112\n')
         os.makedirs(os.path.join(self.root, 'var/lib/iscsi/ifaces'), exist_ok=True)
         self.f('sys/class/net/lo/operstate', 'unknown\n')

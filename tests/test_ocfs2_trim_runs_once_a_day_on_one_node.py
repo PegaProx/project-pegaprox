@@ -5,9 +5,11 @@ through a real bash with stub commands:
     holding the cluster-wide flock trims, the others find it busy or find its stamp of the
     last 20 hours and are done
   * the stamp goes onto the volume whole (written next to it, then renamed)
-  * fstrim goes in parts of 8 GiB (at most 1024 of them), each night beginning one part
-    further on; the next part waits as long as the last one took, and a part slower than
-    SLOW_PART ends the run as slow, with the rest left to the next nights
+  * fstrim goes in parts of 8 GiB (at most 1024 of them); the next part waits as long as the
+    last one took, and a part slower than SLOW_PART ends the run as slow. A night begins right
+    after the last part the night before trimmed (.pegaprox-trim.next on the volume); without
+    that note, or with one of another number of parts, the UTC day picks the first part. The
+    journal line and the state name the parts
   * a datastore switched off in /etc/pegaprox/ocfs2/reclaim, one not mounted or not on its
     map, one mounted read-only, one whose map takes no discard and one that hangs are left
     alone, each with its reason; without the reclaim file every datastore is on
@@ -34,7 +36,9 @@ PARTS = [f'-v -o {GIB8} -l {GIB8} -- {MP}', f'-v -o 0 -l {GIB8} -- {MP}']
 TWO = str(2 * 1073741824)
 NOW = 1764547200
 STAMP = f'mnt/pve/{STOREID}/.pegaprox-trim.last'
-STATE_KEYS = ['FORMAT', 'STOREID', 'AT', 'RESULT', 'LAST_AT', 'LAST_BY', 'LAST_BYTES', 'ERROR']
+NEXT = f'mnt/pve/{STOREID}/.pegaprox-trim.next'
+STATE_KEYS = ['FORMAT', 'STOREID', 'AT', 'RESULT', 'LAST_AT', 'LAST_BY', 'LAST_BYTES', 'PARTS', 'FIRST', 'DONE',
+              'ERROR']
 
 
 @pytest.fixture
@@ -65,25 +69,32 @@ def _stamp(node, at, by='node2', nbytes=5):
 
 def test_the_first_node_trims_and_leaves_its_stamp(node):
     out = _trim(node)
-    assert out.returncode == 0 and f'{STOREID}: trimmed' in out.stdout, out.stdout
+    assert out.returncode == 0 and f'{STOREID}: trimmed, 2 of 2 part(s) of 8 GiB from part 2' in out.stdout, out.stdout
     assert node.called('fstrim') == PARTS
     s = _state(node)
     assert s['RESULT'] == 'trimmed' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
     assert s['FORMAT'] == '1' and s['STOREID'] == STOREID and s['ERROR'] == '' and s['AT'] == str(NOW)
+    assert (s['PARTS'], s['FIRST'], s['DONE']) == ('2', '2', '2')
     assert node.read(STAMP) == f'FORMAT=1\nAT={s["AT"]}\nNODE=node1\nBYTES={TWO}\n'
-    # written next to its place, then renamed over it: a node reading it sees all of it or the old one
-    moves = [m for m in node.called('mv') if '.pegaprox-trim.last' in m]
-    assert moves == [f'-f -T -- {node.path(STAMP)}.node1 {node.path(STAMP)}']
-    assert sorted(os.listdir(node.path(f'mnt/pve/{STOREID}'))) == ['.pegaprox-trim.last', '.pegaprox-trim.lock']
+    # a whole pass: the next night begins where this one did
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=1\nPARTS=2\n'
+    # written next to their place, then renamed over it: a node reading one sees all of it or the old one
+    moves = [m for m in node.called('mv') if '.pegaprox-trim.' in m]
+    assert moves == [f'-f -T -- {node.path(NEXT)}.node1 {node.path(NEXT)}',
+                     f'-f -T -- {node.path(STAMP)}.node1 {node.path(STAMP)}']
+    assert sorted(os.listdir(node.path(f'mnt/pve/{STOREID}'))) == ['.pegaprox-trim.last', '.pegaprox-trim.lock',
+                                                                  '.pegaprox-trim.next']
 
 
 def test_a_node_after_it_finds_the_stamp_and_trims_nothing(node):
     assert _trim(node).returncode == 0
     out = _trim(node, 'node2')
-    assert out.returncode == 0 and f'{STOREID}: done-elsewhere' in out.stdout
+    assert out.returncode == 0 and f'{STOREID}: done-elsewhere\n' in out.stdout
     assert node.called('fstrim') == PARTS
     s = _state(node)
     assert s['RESULT'] == 'done-elsewhere' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
+    # this node trimmed nothing
+    assert (s['PARTS'], s['FIRST'], s['DONE']) == ('', '', '')
 
 
 @pytest.mark.parametrize('age, trims', [(3600, False), (71999, False), (72000, True), (86400 * 3, True),
@@ -189,10 +200,36 @@ def test_the_state_keeps_the_last_trim_while_the_datastore_is_away(node):
     assert s['RESULT'] == 'not-mounted' and s['LAST_BY'] == 'node1' and s['LAST_BYTES'] == TWO
 
 
-def test_the_parts_begin_one_further_on_each_night(node):
+def test_without_a_note_the_day_picks_the_first_part(node):
     stub(node.bin, 'date', f'echo {NOW + 86400}\n')
     assert _trim(node).returncode == 0
     assert node.called('fstrim') == list(reversed(PARTS))
+
+
+def test_a_night_begins_where_the_note_says(node):
+    # the day would pick part 2; the night before stopped after part 2, so part 1 comes first
+    node.f(NEXT, 'FORMAT=1\nNEXT=0\nPARTS=2\n')
+    out = _trim(node)
+    assert out.returncode == 0 and 'from part 1' in out.stdout, out.stdout
+    assert node.called('fstrim') == list(reversed(PARTS))
+    assert _state(node)['FIRST'] == '1' and node.read(NEXT) == 'FORMAT=1\nNEXT=0\nPARTS=2\n'
+
+
+@pytest.mark.parametrize('note', [
+    'FORMAT=1\nNEXT=0\nPARTS=3\n',           # the volume had another number of parts (grown since)
+    'FORMAT=1\nNEXT=2\nPARTS=2\n',           # no such part
+    'FORMAT=1\nNEXT=00\nPARTS=2\n',          # no number this script writes
+    'FORMAT=1\nPARTS=2\n',                   # no part at all
+    'FORMAT=1\nNEXT=0\nPARTS=2\nX=1\n',      # a key it does not know
+    'NEXT=0\n',
+])
+def test_a_note_that_does_not_fit_the_volume_is_left_to_the_day(node, note):
+    node.f(NEXT, note)
+    out = _trim(node)
+    assert out.returncode == 0 and f'{STOREID}: trimmed' in out.stdout, out.stdout + out.stderr
+    assert node.called('fstrim') == PARTS
+    # and the run notes where the next night begins in its place
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=1\nPARTS=2\n'
 
 
 def _patched(node, old, new):
@@ -229,6 +266,15 @@ def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
     assert node.called('fstrim') == PARTS[:1]
     s = _state(node)
     assert s['RESULT'] == 'slow' and s['LAST_BYTES'] == '1073741824'
-    assert s['ERROR'].startswith('part 1 of 2 took ') and 'next nights' in s['ERROR']
-    # the night counts as done for the other nodes
+    assert (s['PARTS'], s['FIRST'], s['DONE']) == ('2', '2', '1')
+    assert s['ERROR'].startswith('part 2 of 2 took ') and \
+        s['ERROR'].endswith('after 0 other(s) tonight; the next night goes on after it'), s['ERROR']
+    assert f'{STOREID}: slow, 1 of 2 part(s) of 8 GiB from part 2' in res.stdout
+    # the night counts as done for the other nodes, and the next one goes on with the part after the slow one
     assert 'BYTES=1073741824' in node.read(STAMP)
+    assert node.read(NEXT) == 'FORMAT=1\nNEXT=0\nPARTS=2\n'
+    # two days on the day alone would begin at part 2 again; the note makes it part 1
+    stub(node.bin, 'date', f'echo {NOW + 2 * 86400}\n')
+    os.unlink(os.path.join(node.state, 'fstrim-sleep'))
+    assert _trim(node).returncode == 0
+    assert node.called('fstrim')[1:] == list(reversed(PARTS))

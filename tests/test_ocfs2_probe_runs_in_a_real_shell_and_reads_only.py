@@ -69,6 +69,8 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     assert res['fs_state']['volumes'][DATA_UUID]['la_size_bits'] == 4096
     assert sorted(res['iscsi_sys']['sessions']) == ['session1', 'session2', 'session3']
     assert res['iscsi_sys']['sessions']['session2']['recovery_tmo'] == 120
+    # the NOP-out interval and timeout of each session's connection
+    assert {(s['recv_tmo'], s['ping_tmo']) for s in res['iscsi_sys']['sessions'].values()} == {(5, 5)}
     assert {d['wwid'] for d in res['multipath']['devices']} == set(res['blockdev']['maps'])
     assert res['mp_extra']['queueing'][DATA] == {'kind': 'retry', 'checks': 6}
     assert res['mp_extra']['config']['defaults']['polling_interval'] == '5'
@@ -77,9 +79,9 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     assert res['fw_status']['enabled'] is False and res['cluster_fw']['present'] is False
     assert res['net']['addrs']['192.0.2.11'] == 'vmbr0' and res['net']['listen_7777'] == 1
     assert res['pp_conf']['files']['domain.conf']['CLUSTER'] == CLUSTER
-    # what the threshold budget makes of it: 5 s recovery, 5 s polling, 6 checks
+    # what the threshold budget makes of it: 5 + 5 s NOP-out, 5 s recovery, 5 s polling, 6 checks
     b = E.effective_budget({'node1': res}, {DATA} | set(HB))
-    assert b['known'] and b['budget_s'] == 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
+    assert b['known'] and b['complete'] and b['budget_s'] == 10 + 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
     assert res['hb_labels']['regions'] == {r: {'dev': dm_of(1, HB[k]), 'label': f'{CLUSTER}-hb{k + 1}', 'read': True}
                                            for k, r in enumerate(REGIONS)}
     # the image files with their length, the hostile mountpoint not walked

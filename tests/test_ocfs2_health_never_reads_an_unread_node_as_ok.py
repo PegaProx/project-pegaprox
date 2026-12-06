@@ -415,10 +415,10 @@ def test_a_mount_df_gave_no_size_for_is_an_unknown_fill_level():
 
 
 def test_a_domain_running_below_the_floor_but_above_what_its_paths_need_has_no_drift():
-    # paths of 5 + 5 + 6 x 5 = 40 s need 21; PegaProx would plan 31, but 21 holds
-    probes = domain(threshold=21, **GOOD)
-    res = check(probes, dom=dict(DOMAIN, threshold=21))
+    # paths of (5 + 5 NOP-out + 5) + 5 + 6 x 5 = 50 s need 26; PegaProx would plan 31, but 26 holds
+    probes = domain(threshold=26, **GOOD)
+    res = check(probes, dom=dict(DOMAIN, threshold=26))
     assert 'threshold_drift' not in codes(res)
-    res = check(domain(threshold=20, **GOOD), dom=dict(DOMAIN, threshold=20))
+    res = check(domain(threshold=25, **GOOD), dom=dict(DOMAIN, threshold=25))
     item = next(i for i in res['items'] if i['code'] == 'threshold_drift')
-    assert item['threshold'] == 21 and item['configured'] == 20
+    assert item['threshold'] == 26 and item['configured'] == 25

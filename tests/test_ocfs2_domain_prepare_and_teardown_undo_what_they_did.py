@@ -135,7 +135,7 @@ def test_the_plan_tells_the_threshold_numbers_placement_and_what_to_type(env):
     p = plan(env, 'domain-create', dict(DOMAIN_PARAMS, arrays=['array-a', 'array-b', 'array-c'])).public()
     assert p['ok'] and re.fullmatch(r'[0-9a-f]{64}', p['digest'])
     f = p['facts']
-    assert (f['threshold'], f['dead_time_s'], f['budget_s']) == (31, 60, 40)
+    assert (f['threshold'], f['dead_time_s'], f['budget_s']) == (31, 60, 50)
     assert f['numbers'] == {'node1': 1, 'node2': 2, 'node3': 3}
     assert f['placement'] == {'array-a': 1, 'array-b': 1, 'array-c': 1, f'iqn:{N.TARGET}': 1}
     assert p['confirm'] == {'password': True, 'type_text': [w[-8:] for w in MADE]}

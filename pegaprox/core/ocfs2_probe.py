@@ -583,13 +583,21 @@ _iscsi() {
   return "$rc"
 }
 _iscsi_sys() {
-  local s n x d dir f
+  local s n x d dir f c
   for s in /sys/class/iscsi_session/session*; do
     [ -d "$s" ] || continue
     n=${s##*/}; n=${n//[![:graph:]]/?}
     set --
     for x in recovery_tmo state ifacename targetname; do _v "$s/$x"; set -- "$@" "$v"; done
     printf 'session %s %s %s %s %s\n' "$n" "$@"
+    # how soon the session notices a path that went silent: a NOP-out after recv_tmo
+    # seconds without data, given up after ping_tmo (open-iscsi runs one connection each)
+    c=/sys/class/iscsi_connection/connection${n#session}:0
+    if [ -d "$c" ]; then
+      set --
+      for x in recv_tmo ping_tmo; do _v "$c/$x"; set -- "$@" "$v"; done
+      printf 'nop %s %s %s\n' "$n" "$@"
+    fi
     for d in "$s"/device/target*/*/block/*; do
       [ -e "$d" ] || continue
       d=${d##*/}; printf 'dev %s %s\n' "$n" "${d//[![:graph:]]/?}"
@@ -1885,9 +1893,10 @@ def parse_iscsi(sec):
 
 @_defaults(sessions={}, iface_dirs={}, ifaces={})
 def parse_iscsi_sys(sec):
-    """sessions {'sessionN': {'recovery_tmo' int|None, 'state', 'iface', 'target' str|None,
-    'devices' [sdX]}}, iface_dirs {path: bool}, ifaces {path: [file names]} (anything but
-    'default' there is an iSCSI interface record of its own)."""
+    """sessions {'sessionN': {'recovery_tmo' int|None, 'recv_tmo', 'ping_tmo' (the NOP-out
+    interval and timeout of its connection, int|None: None when not told, 0 is off), 'state',
+    'iface', 'target' str|None, 'devices' [sdX]}}, iface_dirs {path: bool}, ifaces {path:
+    [file names]} (anything but 'default' there is an iSCSI interface record of its own)."""
     lines, bad = _body(sec, parse_iscsi_sys.defaults)
     if bad:
         return bad
@@ -1896,10 +1905,13 @@ def parse_iscsi_sys(sec):
         parts = line.split(' ')
         if parts[0] == 'session' and len(parts) == 6 and _SID.match(parts[1]):
             sessions[parts[1]] = {'recovery_tmo': _opt_int(parts[2], 0, 10 ** 6),
+                                  'recv_tmo': None, 'ping_tmo': None,
                                   'state': None if parts[3] == '-' else parts[3][:32],
                                   'iface': None if parts[4] == '-' else parts[4][:64],
                                   'target': parts[5] if _IQN.match(parts[5]) else None,
                                   'devices': []}
+        elif parts[0] == 'nop' and len(parts) == 4 and parts[1] in sessions:
+            sessions[parts[1]].update(recv_tmo=_opt_int(parts[2], 0, 10 ** 6), ping_tmo=_opt_int(parts[3], 0, 10 ** 6))
         elif parts[0] == 'dev' and len(parts) == 3 and parts[1] in sessions and _BLK.match(parts[2]):
             sessions[parts[1]]['devices'].append(parts[2])
         elif parts[0] == 'ifacedir' and len(parts) == 3 and parts[2] in '01':
@@ -2353,7 +2365,8 @@ def parse_pp_conf(sec):
 def parse_trim_state(sec):
     """present (bool: /var/lib/pegaprox/ocfs2-trim is there), states {storeid: {KEY: value}}
     of the <storeid>.state files the node's trim run leaves (FORMAT, STOREID, AT, RESULT,
-    LAST_AT, LAST_BY, LAST_BYTES, ERROR), read the way parse_pp_conf reads its files."""
+    LAST_AT, LAST_BY, LAST_BYTES, ERROR; since bundle 8 also PARTS, FIRST, DONE), read the way
+    parse_pp_conf reads its files."""
     lines, bad = _body(sec, parse_trim_state.defaults)
     if bad:
         return bad

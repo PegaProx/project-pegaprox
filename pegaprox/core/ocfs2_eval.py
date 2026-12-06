@@ -68,7 +68,9 @@ LA_KERNEL_DEFAULT_MB = 256
 FILL_WARN_PCT = 80
 FILL_HARD_PCT = 95
 FILL_LIMIT_DEFAULT = 90
-GUEST_RUNS = ('running', 'paused', 'suspended', 'prelaunch')
+# what /cluster/resources says of a guest whose QEMU runs; io-error is one QEMU stopped after
+# an I/O error on a disk with werror or rerror stop
+GUEST_RUNS = ('running', 'paused', 'suspended', 'prelaunch', 'io-error')
 REGION_TARGET = 4                # what a domain aims for unless its admin set 3 or 5 (ocfs2_state)
 DISK_KEY = re.compile(r'^(ide|sata|scsi|virtio)[0-9]{1,2}\Z')
 SPECIAL_DISK_KEY = re.compile(r'^(efidisk0|tpmstate0)\Z')
@@ -235,10 +237,12 @@ def effective_budget(probes, wwids=None):
     """How long the paths of the domain's LUNs may hold I/O before a node has to be taken
     for dead, from what the nodes run now (not from configuration files).
 
-    Per node and map: the longest transport timeout of its paths (iSCSI recovery_tmo of the
-    session, FC fast_io_fail_tmo, or dev_loss_tmo where fast_io_fail is off) plus one
-    multipathd polling interval to notice it, plus no_path_retry checks x polling_interval
-    of queueing once every path is gone. The budget is the largest of these.
+    Per node and map: the longest transport timeout of its paths (iSCSI: the NOP-out interval
+    and timeout that notice a path gone silent, then recovery_tmo of the session; FC
+    fast_io_fail_tmo, or dev_loss_tmo where fast_io_fail is off) plus one multipathd polling
+    interval to notice it, plus no_path_retry checks x polling_interval of queueing once every
+    path is gone. The budget is the largest of these. (The lab: NOP-out 5 + 5 s and
+    replacement_timeout 5 s failed a dropped path after 15.6 s, not 5.)
 
     Returns {'known' bool, 'budget_s', 'needed' (budget/2 + 1), 'threshold' (needed, never
     below THRESHOLD_FLOOR), 'dead_time_s' (int|None), 'over_cap' bool, 'worst': {node, wwid,
@@ -281,15 +285,24 @@ def effective_budget(probes, wwids=None):
         polling = int(poll_txt) if poll_txt and poll_txt.isdigit() else DEFAULT_POLLING
         if not (poll_txt and poll_txt.isdigit()):
             loose.append(f'{node}: multipathd did not tell its polling_interval, {DEFAULT_POLLING} s assumed')
-        transport = {}
+        # {path device: (seconds, what, (why the time to notice a silent path is missing, session) or None)}
+        transport, nop_off, nop_untold = {}, set(), set()
         for sid, s in p['iscsi_sys']['sessions'].items():
             if s['recovery_tmo'] is None and s['devices']:
                 gap(node, f'{node}: recovery_tmo of {sid} could not be read')
                 continue
+            if not s['devices']:
+                continue
+            recv, ping, tmo = s.get('recv_tmo'), s.get('ping_tmo'), s['recovery_tmo']
+            if recv is None or ping is None or not recv or not ping:
+                miss = ('untold' if recv is None or ping is None else 'off', sid)
+                secs, name = tmo, f"iSCSI replacement_timeout of {sid} ({s['target'] or '?'})"
+            else:
+                miss, secs = None, recv + ping + tmo
+                name = f"iSCSI NOP-out {recv} s + {ping} s and replacement_timeout {tmo} s of {sid} ({s['target'] or '?'})"
             for dev in s['devices']:
-                name = f"iSCSI replacement_timeout of {sid} ({s['target'] or '?'})"
-                if s['recovery_tmo'] > transport.get(dev, (-1,))[0]:
-                    transport[dev] = (s['recovery_tmo'], name)
+                if secs > transport.get(dev, (-1,))[0]:
+                    transport[dev] = (secs, name, miss)
         for rp_name, rp in p['fc']['rports'].items():
             t = rp['fast_io_fail_tmo']
             label = f'FC fast_io_fail_tmo of {rp_name}'
@@ -300,7 +313,7 @@ def effective_budget(probes, wwids=None):
                 continue
             for dev in rp['devices']:
                 if t > transport.get(dev, (-1,))[0]:
-                    transport[dev] = (t, label)
+                    transport[dev] = (t, label, None)
         for wwid, m in sorted(maps.items()):
             q = mpx['queueing'].get(wwid)
             if q is None:
@@ -315,6 +328,9 @@ def effective_budget(probes, wwids=None):
                 continue
             checks = q['checks'] or 0
             found = [transport[s['name']] for s in m['slaves'] if s['name'] in transport]
+            for _secs, _name, miss in found:
+                if miss:
+                    (nop_untold if miss[0] == 'untold' else nop_off).add(miss[1])
             bare = sorted(s['name'] for s in m['slaves'] if s['name'] not in transport)
             if found and bare:
                 loose.append(f"{node}: no timeout for the path(s) {', '.join(bare[:4])} of {wwid}")
@@ -322,7 +338,7 @@ def effective_budget(probes, wwids=None):
                 # a datastore sits on iSCSI or FC; what else carries this map has no timeout here
                 problems.append(f'{node}: no iSCSI session or FC port carries the paths of {wwid}')
                 continue
-            tr = max(found)
+            tr = max(found, key=lambda t: (t[0], t[1]))
             total = tr[0] + polling + checks * polling
             parts.append({'node': node, 'kind': 'transport', 'name': tr[1], 'seconds': tr[0], 'wwid': wwid})
             parts.append({'node': node, 'kind': 'queue', 'name': f'no_path_retry {checks} x polling_interval {polling} s',
@@ -331,6 +347,12 @@ def effective_budget(probes, wwids=None):
                 best = total
                 worst = {'node': node, 'wwid': wwid, 'transport_s': tr[0], 'transport': tr[1],
                          'queue_s': checks * polling, 'checks': checks, 'polling_s': polling}
+        if nop_untold:
+            loose.append(f"{node}: the NOP-out interval and timeout of {', '.join(sorted(nop_untold)[:4])} could not "
+                         f"be read, so the time to notice a silent path is left out")
+        if nop_off:
+            loose.append(f"{node}: NOP-out is off on {', '.join(sorted(nop_off)[:4])}: a path that goes silent is "
+                         f"noticed only when a SCSI command times out")
     known = not problems and worst is not None
     if not known:
         return {'known': False, 'budget_s': None, 'needed': None, 'threshold': None, 'dead_time_s': None,

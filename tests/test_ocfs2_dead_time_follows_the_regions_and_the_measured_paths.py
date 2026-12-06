@@ -60,8 +60,32 @@ def test_a_polling_interval_multipathd_did_not_tell_is_assumed_and_not_measured(
     probes = domain()
     del probes['node2']['mp_extra']['config']['defaults']['polling_interval']
     b = budget(probes)
-    assert b['known'] and b['budget_s'] == 40
+    assert b['known'] and b['budget_s'] == 50
     assert not b['complete'] and b['loose'] == ['node2: multipathd did not tell its polling_interval, 5 s assumed']
+
+
+@pytest.mark.parametrize('recv, ping, said', [(0, 5, 'NOP-out is off on session1, session3'),
+                                              (5, 0, 'NOP-out is off on session1, session3'),
+                                              (None, None, 'NOP-out interval and timeout of session1, session3 could not '
+                                                           'be read')])
+def test_a_session_that_does_not_notice_a_silent_path_in_a_told_time_is_not_measured(recv, ping, said):
+    # a dropped path is noticed by the NOP-out (interval + timeout), only then replacement_timeout runs;
+    # without one the time to notice it is unknown, so the budget is no measurement
+    probes = domain()
+    for s in probes['node2']['iscsi_sys']['sessions'].values():
+        s.update(recv_tmo=recv, ping_tmo=ping)
+    b = budget(probes)
+    assert b['known'] and not b['complete']
+    assert [t for t in b['loose'] if t.startswith('node2: ')] and said in ' '.join(b['loose'])
+    # what the other nodes told still counts in full
+    assert b['budget_s'] == 50 and b['worst']['node'] != 'node2'
+
+
+def test_the_nop_out_time_counts_before_the_replacement_timeout():
+    probes = domain(per_node={3: {'nop': (10, 15)}})
+    b = budget(probes)
+    assert b['budget_s'] == 10 + 15 + 5 + 5 + 30 and b['worst']['node'] == 'node3'
+    assert b['worst']['transport'].startswith('iSCSI NOP-out 10 s + 15 s and replacement_timeout 5 s of session')
 
 
 def test_a_path_without_a_transport_timeout_is_not_measured():
@@ -85,7 +109,7 @@ def fast(b=None, counts=None, total=4, nodes=NODES, probes=None):
 def test_spread_regions_allow_fast_without_a_word_of_the_admin():
     got = fast(counts={'a': 1, 'b': 1, 'c': 1, 'd': 1})
     assert (got['allowed'], got['why'], got['ack']) == (True, 'spread', False)
-    assert (got['threshold'], got['seconds'], got['standard_threshold'], got['standard_seconds']) == (21, 40, 31, 60)
+    assert (got['threshold'], got['seconds'], got['standard_threshold'], got['standard_seconds']) == (26, 50, 31, 60)
 
 
 def _untimed_path(probes):
@@ -112,7 +136,7 @@ def test_spread_regions_allow_fast_only_on_a_measured_budget(spoil):
     assert b['known']
     got = E.fast_dead_time(b, counts={'a': 1, 'b': 1, 'c': 1, 'd': 1}, total=4, nodes=NODES, probes=probes)
     assert (got['allowed'], got['why'], got['ack']) == (False, 'budget_assumed', False)
-    assert (got['threshold'], got['standard_threshold']) == (21, 31)
+    assert (got['threshold'], got['standard_threshold']) == (26, 31)
     no = E.fast_refusal(got)
     assert no['why'] == 'budget_assumed' and 'polling_interval' in no['message'] and 'spread the' not in no['message']
 
@@ -136,9 +160,9 @@ def test_a_node_the_budget_did_not_read_is_no_measured_node():
 def test_fast_is_refused_where_it_gives_nothing_or_nothing_is_known():
     probes = domain(per_node={n: {'recovery_tmo': 30} for n in (1, 2, 3)})
     b = budget(probes)
-    assert b['budget_s'] == 30 + 5 + 30
+    assert b['budget_s'] == 10 + 30 + 5 + 30
     got = E.fast_dead_time(b, counts={'a': 1, 'b': 1, 'c': 1}, total=3, nodes=NODES, probes=probes)
-    assert (got['allowed'], got['why'], got['threshold'], got['standard_threshold']) == (False, 'no_gain', 34, 34)
+    assert (got['allowed'], got['why'], got['threshold'], got['standard_threshold']) == (False, 'no_gain', 39, 39)
     got = E.fast_dead_time({'known': False}, counts={'a': 1, 'b': 1, 'c': 1}, total=3, nodes=NODES, probes=probes)
     assert (got['allowed'], got['why'], got['threshold']) == (False, 'budget_unknown', None)
 
@@ -147,11 +171,11 @@ def test_the_view_and_the_texts_say_what_fast_gives():
     got = fast(counts={'a': 1, 'b': 1, 'c': 1}, total=3)
     view = E.dead_time_view('standard', 31, budget(), got)
     assert view == {'mode': 'standard', 'threshold': 31, 'seconds': 60, 'fast_allowed': True, 'fast_why': 'spread',
-                    'fast_ack': False, 'budget_s': 40, 'fast_threshold': 21, 'fast_seconds': 40,
+                    'fast_ack': False, 'budget_s': 50, 'fast_threshold': 26, 'fast_seconds': 50,
                     'standard_threshold': 31, 'standard_seconds': 60}
     no = E.fast_refusal(fast(probes=None, counts={'a': 2, 'b': 1}, total=3, nodes=NODES + ['node4']))
     assert no['code'] == 'dead_time_fast_refused' and no['severity'] == 'refusal' and no['why'] == 'not_spread'
-    assert '40 s instead of 60 s' in no['message']
+    assert '50 s instead of 60 s' in no['message']
     planned = E.fast_planned(budget(), got)
-    assert planned['code'] == 'threshold_planned' and planned['threshold'] == 21 and planned['mode'] == 'fast'
-    assert E.FAST_ACK.format(seconds=40) == 'dead time 40 s'
+    assert planned['code'] == 'threshold_planned' and planned['threshold'] == 26 and planned['mode'] == 'fast'
+    assert E.FAST_ACK.format(seconds=50) == 'dead time 50 s'

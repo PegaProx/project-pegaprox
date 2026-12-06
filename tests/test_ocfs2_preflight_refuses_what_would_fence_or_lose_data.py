@@ -40,9 +40,9 @@ def test_three_fresh_nodes_pass_with_their_warnings():
     assert {'mixed_pve_versions', 'link0_single_nic'} <= codes(res, 'warning')
     assert {'domain_three_nodes', 'threshold_planned', 'firewall_rule_planned'} <= codes(res, 'info')
     planned = by_code(res, 'threshold_planned')[0]
-    assert planned['threshold'] == E.THRESHOLD_FLOOR and planned['budget_s'] == 40
-    # 40 s of paths need 21; the plan says it took o2cb's default instead
-    assert planned['needed'] == 21 and 'raised from 21' in planned['message']
+    assert planned['threshold'] == E.THRESHOLD_FLOOR and planned['budget_s'] == 50
+    # 50 s of paths need 26; the plan says it took o2cb's default instead
+    assert planned['needed'] == 26 and 'raised from 26' in planned['message']
     assert res['budget']['threshold'] == 31 and res['budget']['dead_time_s'] == 60
     assert res['versions'] == {'node1': '9.2.25', 'node2': '9.3.1', 'node3': '9.2.2'}
 
@@ -219,8 +219,10 @@ def test_something_else_on_port_7777_is_refused():
 
 def test_the_budget_is_transport_timeout_plus_polling_plus_queueing():
     b = E.effective_budget(domain(), set(WWIDS))
-    assert b['known'] and b['budget_s'] == 5 + 5 + 6 * 5
-    assert b['worst']['transport_s'] == 5 and b['worst']['checks'] == 6 and b['worst']['polling_s'] == 5
+    # iSCSI: NOP-out interval and timeout to notice the silent path, then replacement_timeout
+    assert b['known'] and b['budget_s'] == (5 + 5 + 5) + 5 + 6 * 5
+    assert b['worst']['transport_s'] == 15 and b['worst']['checks'] == 6 and b['worst']['polling_s'] == 5
+    assert 'NOP-out 5 s + 5 s and replacement_timeout 5 s' in b['worst']['transport']
     assert E.threshold_for(40) == 31 and E.threshold_for(80) == 41 and E.threshold_for(81) == 42
     assert E.dead_time(61) == 120
 
@@ -235,7 +237,7 @@ def test_a_budget_over_the_cap_is_refused_and_names_the_values():
     res = run(domain(per_node={2: {'recovery_tmo': 120}}, **FRESH), wwids=WWIDS)
     item = by_code(res, 'threshold_budget_exceeded')[0]
     assert item['severity'] == 'refusal' and item['node'] == 'node2'
-    assert item['budget_s'] == 120 + 5 + 30 and item['threshold'] == 79
+    assert item['budget_s'] == 10 + 120 + 5 + 30 and item['threshold'] == 84
     assert 'replacement_timeout' in item['message'] and '61' in item['message']
 
 
@@ -273,7 +275,7 @@ def test_before_any_lun_is_chosen_the_budget_does_not_refuse():
 
 def test_a_running_domain_whose_paths_now_need_more_gets_a_drift_warning():
     b = E.effective_budget(domain(per_node={1: {'recovery_tmo': 60}}), set(WWIDS))
-    assert b['budget_s'] == 95 and b['threshold'] == 49
+    assert b['budget_s'] == 105 and b['threshold'] == 54
     items = E.budget_items(b, preflight=False, configured=31)
     assert items[0]['code'] == 'threshold_drift' and items[0]['severity'] == 'warning'
     assert E.budget_items(b, preflight=False, configured=61) == []
