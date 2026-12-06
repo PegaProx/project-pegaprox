@@ -209,7 +209,7 @@ covered by tests with simulated nodes only.
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
 heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
 off half way, the filesystem check and slot jobs,
-maintenance with leave and rejoin, the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
+the rolling update gate, the fast dead time, taking the domain down for a job,
 the guest disk timeout check and change, the fast clone job, guest recovery, the drive fix, the daily trim unit, the
 heartbeat watch, the lock explanation, the support bundle, the kernel check and the kernel pin guard. The sections on them
 say so again.
@@ -2514,7 +2514,12 @@ is in maintenance the domain is held for it, for a maintenance started by hand, 
 rolling update or by a kernel check alike, so two requests for two nodes of one domain
 cannot both pass (`ocfs2_second_node`). After the evacuation the node **leaves** its
 domain: a marker in `/run/pegaprox/ocfs2-maint`, then every datastore unmounted through
-its unit. o2cb keeps running, so the heartbeat does not change. A leave that was refused,
+its unit. o2cb keeps running, so the heartbeat does not change. The leave needs Proxmox VE
+HA to hold the node in maintenance where HA manages anything; its manager shows that a
+round or more after the request (31 s in the lab), so a node with no guest to move waits
+for it, up to 2 minutes, before its leave is planned (`ha_not_in_maintenance` after that).
+While the node is out, the status shows `maint_node_out` and not its unmounted datastores
+as missing, and guest recovery does not take it as target. A leave that was refused,
 failed or found a mount still busy leaves the node in maintenance with its datastores
 mounted and puts an error on the maintenance task; the node row of the Datacenter view
 shows its maintenance chip as a warning with that error. While the marker is there
@@ -2522,9 +2527,9 @@ the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` 
 maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
 cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
 HA maintenance lifted. The exit only takes the claim of the domain and answers; the job
-reads the node for its plan (the lab waited 19 to 26 s for two plans that read every
-node), and a plan that refuses ends the job failed with the reason while the node stays in
-maintenance. Only a claim another job holds still answers 409 `OCFS2_REJOIN_FAILED`.
+reads the node for its plan (about 5 s in the lab, the whole rejoin 11 to 13 s, and HA
+maintenance lifted 12 to 17 s after the mounts), and a plan that refuses ends the job
+failed with the reason while the node stays in maintenance. Only a claim another job holds still answers 409 `OCFS2_REJOIN_FAILED`.
 
 **Reboots** through PegaProx pass the same gate plus a look at what the node boots next,
 its region LUNs (each with 2 active paths) and any unfinished change; a held reboot
@@ -2546,13 +2551,19 @@ its plan checks the node instead.
 **Rolling updates** take the domain nodes one at a time through the same gates and pause
 with reason `ocfs2` when a gate holds. `ocfs2_busy` (a busy mount) and
 `ocfs2_domain_small` (with the node name typed) can be accepted on resume; the others
-have to be solved. **Also update the held OCFS2 packages** is off by default.
+have to be solved. **Also update the held OCFS2 packages** is off by default; the run
+refreshes the node's package lists right before that step.
 
 **Do not:** reboot a domain node outside PegaProx while another one is out. **Check:**
-every node back in, `mixed_kernel_series` gone. Maintenance, the gates and rolling updates
-with a domain have not run in the lab yet; a planned reboot with the shipped units has:
-the HA guest was stopped and frozen, the node left the domain cleanly with no recovery on
-the others, and the guest was back after 2:23.
+every node back in, `mixed_kernel_series` gone. In the lab: maintenance of a node with an
+HA guest, with the guest idle and writing (live moves of 41 to 68 ms downtime) and with a
+mount held busy (the leave named the process and mounted again within 4 s); a second node
+refused; the node out for 12 minutes with the retry starting nothing; the reboot through
+PegaProx held for an untested kernel (`OCFS2_REBOOT_HELD`). No writer on the other nodes
+paused (worst write 313 ms, a create in the shared directory). A planned reboot with the
+shipped units: the HA guest was stopped and frozen, the node left the domain cleanly with
+no recovery on the others, and the guest was back after 2:23. Rolling updates with a
+domain, the package step and the canary have not run in the lab yet.
 
 ### A node does not come back from its kernel check
 
