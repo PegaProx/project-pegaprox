@@ -651,8 +651,8 @@ again, which clears only a mark below the region count. A reboot of the node cle
 all.
 
 While o2cb runs, region changes need the switch `ocfs2_online_regions` on top of
-`ocfs2_enabled`; without it the regions stay as they are until o2cb is stopped on every
-node. Measured by hand in the lab: adding a region while o2cb ran took 5 to 7 s per node,
+`ocfs2_enabled` (on unless an admin switched it off); without it the regions stay as they
+are until o2cb is stopped on every node. Measured by hand in the lab: adding a region while o2cb ran took 5 to 7 s per node,
 removing one 0.6 to 1.1 s, and writers on every node saw no error (at most 28 ms). The
 region jobs of PegaProx in the lab, three nodes with writers on two datastores: a heartbeat
 LUN taken back in 35 to 37 s, a release in 11 s, the removal of a failed region in 3 s, no
@@ -983,10 +983,21 @@ run an affected kernel (`kernel_known_issue`, info), and the plan of a kernel ch
 that the check does not test for it (`kq_known_issue`): a pass rates the kernel, not the
 issue.
 
-One issue is listed: a direct write that grows a file can be lost, and the cluster it
-allocates can show old data of a deleted file. It was seen on 7.0.2-6, 7.0.14-26 and
-7.0.14-30; a fix is being reported upstream, and no kernel is known to carry one yet. What
-keeps the guests clear of it is in [Space allocation](#space-allocation).
+Three issues are listed, each being reported upstream with a fix, and no kernel is known
+to carry one yet:
+
+- `dio_growth_stale`: a direct write that grows a file can be lost, and the cluster it
+  allocates can show old data of a deleted file. Seen on 7.0.2-6, 7.0.14-26 and 7.0.14-30.
+  What keeps the guests clear of it is in [Space allocation](#space-allocation).
+- `dead_time_rejoin`: with global heartbeat a node that crashed and starts its heartbeat
+  again inside the dead time is never evicted, and every datastore of the domain stands
+  still on the other nodes. Seen on 7.0.14-26 and 7.0.14-30. Node bundle 6 holds the
+  heartbeat back after a boot ([A node came back inside the dead
+  time](#a-node-came-back-inside-the-dead-time)).
+- `region_drop_failed_mark`: a heartbeat region removed after it failed keeps counting as
+  failed, so one more failed region can fence a node while most of its regions run. Seen
+  on 7.0.6-2 and 7.0.14-26. The region a repair takes back in the same job clears the
+  mark, and so does a reboot of the node.
 
 ### The plan refuses
 
@@ -1121,13 +1132,15 @@ curl -X POST https://<pegaprox>/api/settings/server \
 ```
 
 Anyone else gets 403 `OCFS2_ADMIN_ONLY`. A save that does not name a switch leaves it as
-it is. The switches hold for every cluster of the installation:
+it is. The switches hold for every cluster of the installation. All are off on a new
+installation but `ocfs2_online_regions`, which the lab ran in every region stage: it acts
+only once `ocfs2_enabled` is on, and an admin can switch it off like the others.
 
 | Switch | What it allows |
 |---|---|
 | `ocfs2_enabled` | every write: domains, datastores, nodes, regions, jobs, fixes |
 | `ocfs2_online_grow` | rescan and grow of a mounted datastore, on top of `ocfs2_enabled` |
-| `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled` |
+| `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_fast_clone` | clones by reflink, on top of `ocfs2_enabled` |
 
 With `ocfs2_enabled` off, PegaProx writes nothing to the nodes for OCFS2 and formats
@@ -2371,9 +2384,12 @@ Node scripts before bundle 6 do not count; their results go by the exit code as 
 Every guest with disks there must be stopped first; its storage is disabled meanwhile. The
 job waits up to 10 minutes; a longer check goes on after it, and the status loop mounts
 the datastore when it ends clean. The log is `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`
-on that node. A run cut short by a shutdown never counts as clean. A datastore whose LUN
-carries a region is refused until its region moves (`offline_needs_region_move`): set its
-heartbeat preference to **Never** and run Rebalance regions first. Where nothing takes its
+on that node. A run cut short by a shutdown never counts as clean. A check runs on a
+datastore whose LUN carries a heartbeat region as well: fsck.ocfs2 `-n` only reads, and six
+checks on a live region in the lab changed nothing, logged nothing in the kernel and left
+the heartbeat alone. A repair, and a slot change, of such a datastore is refused until its
+region moves (`offline_needs_region_move`): set its heartbeat preference to **Never** and
+run Rebalance regions first. Where nothing takes its
 place the domain goes below its region target, at 3 regions with a mount o2cb pins all of
 them, and the numbers of the regions keep a gap that the next reboot of a node turns into
 `heartbeat_region_numbers_differ`: the plan says so (`regions_below_target`,
