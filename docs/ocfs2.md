@@ -1495,8 +1495,10 @@ back to a full copy: clone normally instead. The fast clone job has not run in t
 **Import datastore** (`POST .../datastores/import`) takes over an OCFS2 of this domain on
 a LUN as a datastore without formatting: after a datastore was removed, or when the
 database lost its row. It refuses a filesystem of another cluster, one with local
-heartbeat, one whose UUID belongs to a domain already, one mounted outside the domain, and
-one with fewer slots than nodes. An existing Proxmox VE directory storage on its
+heartbeat, one whose UUID belongs to a domain already, one mounted outside the domain,
+one with fewer slots than nodes, and one without unwritten extents, which the direct I/O of
+the guests needs (`import_needs_unwritten`; add them with `tunefs.ocfs2
+--fs-features=unwritten` while it is unmounted on every node). An existing Proxmox VE directory storage on its
 mountpoint is taken over, with its snapshot mode, which cannot change.
 
 ### Mount missing
@@ -1745,6 +1747,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `datastore_hanging` | critical | A datastore does not answer on a node: `stat` and `df` hang. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `datastore_latency_high` | info | The I/O of a datastore took long on average since the last look. | Look at the paths and the array; a note only. |
 | `datastore_no_refcount` | info | A datastore was formatted without the refcount feature: no fast clone there. | Nothing; clone normally. |
+| `datastore_no_unwritten` | warning | A datastore was formatted without unwritten extents, which the direct I/O of the guests needs; PegaProx formats every datastore with them, so only an older volume has none. | Stop its guests, run **Check filesystem** with the mount afterwards switched off, so it stays offline on every node; then add them on one node with `tunefs.ocfs2 --fs-features=unwritten` and **Mount** it again. |
 | `datastore_not_mounted` | critical | A datastore is not mounted on a node. | [A node does not mount](#a-node-does-not-mount) |
 | `datastore_offline` | warning or info | PegaProx holds a datastore offline for a filesystem check or a slot change; info while a clean result waits for the automatic mount. | Let the job end, or follow its log. [Check the filesystem](#check-the-filesystem) |
 | `datastore_read_only` | critical | OCFS2 hit an error and remounted a datastore read-only on a node. | [Read-only after an error](#read-only-after-an-error) |
