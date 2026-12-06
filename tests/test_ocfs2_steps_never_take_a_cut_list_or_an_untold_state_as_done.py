@@ -167,9 +167,28 @@ def test_the_region_step_waits_longer_than_its_commands_may_take():
         assert T.region_remove(CLUSTER, uuids).timeout > n * drop + scan + base + per * n + 20 + n * add, n
 
 
+def _shell_fn(name):
+    """The body of a shell function of the units step."""
+    return T.script('units').split(f'{name}() {{\n', 1)[1].split('\n}\n', 1)[0]
+
+
+def _branch(action):
+    return T.script('units').split(f'    {action})\n', 1)[1].split(';;', 1)[0]
+
+
 def test_o2cb_stop_gets_the_time_of_both_reloads_and_the_stop():
-    branch = T.script('units').split('    o2cb-stop)\n', 1)[1].split(';;', 1)[0]
-    need = sum(_waits(branch))
+    assert '_o2cb_stop' in _branch('o2cb-stop')
+    need = sum(_waits(_shell_fn('_o2cb_stop')))
     assert need >= 420
     assert T.units(['o2cb-stop']).timeout > need
     assert T.units(['daemon-reload', 'o2cb-stop']).timeout > need + 60
+
+
+def test_o2cb_start_gets_the_time_of_a_stop_and_the_start():
+    # o2cb taken offline by hand is stopped first, then started
+    branch = _branch('o2cb-start')
+    assert '_o2cb_stop' in branch
+    need = sum(_waits(_shell_fn('_o2cb_stop'))) + sum(_waits(branch))
+    assert need >= 720
+    assert T.units(['o2cb-start']).timeout > need
+    assert T.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']).timeout > need + 300
