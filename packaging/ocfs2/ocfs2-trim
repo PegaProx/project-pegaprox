@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 8
+# PegaProx OCFS2 node bundle 9
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -32,11 +32,13 @@ TRIM_FOR=7200
 # fstrim holds every allocating write of every node of the volume until it ends, which on an
 # array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
 # at most PARTS_MAX of them), the next part waits as long as the last one took, and a part
-# slower than SLOW_PART ends the night's run. <mountpoint>/.pegaprox-trim.next, which every
-# node writes, says where the next night begins: right after the last part trimmed
+# slower than SLOW_PART ends the night's run (a part of 33 s held those writes 20 s of it in
+# the lab; a healthy array trims a part in well under a second). <mountpoint>/.pegaprox-trim.next,
+# which every node writes, says where the next night begins: right after the last part
+# trimmed, counted from 0 (the journal and the state count from 1)
 PART_BYTES=8589934592
 PARTS_MAX=1024
-SLOW_PART=30
+SLOW_PART=10
 
 WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'

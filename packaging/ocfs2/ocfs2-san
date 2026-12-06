@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 8
+# PegaProx OCFS2 node bundle 9
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
