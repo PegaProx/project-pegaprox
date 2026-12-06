@@ -44,7 +44,7 @@ paramiko>=4.0.0
 # new two-argument shape.
 # MK Nov 2026 - nothing imports it any more: the consoles are routes of the main port (flask-sock
 # for the browser, websocket-client towards PVE). It stays until the packages drop it too.
-websockets>=16.1,<18
+websockets>=17.4,<18
 websocket-client>=1.6.0
 h11>=0.16.0
 
