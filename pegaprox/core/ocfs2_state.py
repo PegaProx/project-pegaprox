@@ -54,6 +54,9 @@ SWITCH_ONLINE_GROW = 'ocfs2_online_grow'
 SWITCH_ONLINE_REGIONS = 'ocfs2_online_regions'
 SWITCH_FAST_CLONE = 'ocfs2_fast_clone'
 SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE)
+# a switch nobody saved yet: region changes while o2cb runs passed every region stage of the
+# lab (2, 3 and 3b to 3f), so they are on, under the main switch; the others are off
+SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True}
 
 NAME_PREFIX = 'pp'
 NAME_ALPHABET = string.ascii_lowercase + string.digits
@@ -188,15 +191,18 @@ class ClaimHeld(Exception):
 # ---------------------------------------------------------------------------
 
 def switch_on(key):
-    """Whether the switch `key` is on. Never raises: missing, unreadable, or anything but a
-    stored true is off."""
+    """Whether the switch `key` is on. Never raises: one never saved is its SWITCH_DEFAULTS
+    entry (off without one); unreadable, or anything stored but true, is off."""
     if key not in SWITCHES:
         return False
     try:
-        return get_db().get_server_setting(key, False) is True
+        got = get_db().get_server_setting(key, None)
     except Exception as e:
         log.warning(f"[ocfs2] the setting {key} could not be read, it counts as off: {e}")
         return False
+    if got is None:
+        return SWITCH_DEFAULTS.get(key, False)
+    return got is True
 
 
 def datastores_enabled():

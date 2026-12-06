@@ -2,9 +2,11 @@
 ocfs2_online_regions and ocfs2_fast_clone.
 
   a) All are off on a new installation, in GET /api/settings/server and to the accessors
-     the jobs will ask. An accessor never raises: a setting that is missing, cannot be
-     read, or holds anything but true (the string "true", 1) is off. Online grow, online
-     region changes and fast clone are on only while the main switch is on as well.
+     the jobs will ask, but ocfs2_online_regions: never saved it is on (the lab ran region
+     changes online in every region stage), and acts only under the main switch. An
+     accessor never raises: a setting that cannot be read, or holds anything but true (the
+     string "true", 1), is off. Online grow, online region changes and fast clone are on
+     only while the main switch is on as well.
   b) POST /api/settings/server turns them over, JSON only, like the other switches of the
      form. A value that is not a clear yes or no is refused with 400 before anything of
      that save lands; the string "false" never switches one on.
@@ -28,6 +30,8 @@ from tests.conftest import _seed_tenant, _seed_user
 SETTINGS = '/api/settings/server'
 KEYS = ('ocfs2_enabled', 'ocfs2_online_grow', 'ocfs2_online_regions', 'ocfs2_fast_clone')
 MISSING = dict.fromkeys(KEYS, 'missing')
+# what a new installation reads
+FRESH = dict(dict.fromkeys(KEYS, False), ocfs2_online_regions=True)
 # the switches on top of the main one, with the accessor a job asks and their name in switches()
 ON_TOP = [('ocfs2_online_grow', st.online_grow_enabled, 'online_grow'),
           ('ocfs2_online_regions', st.online_regions_enabled, 'online_regions'),
@@ -55,13 +59,19 @@ def _audit(db):
 
 # --- a) off by default ---------------------------------------------------------------------
 
-def test_all_are_off_on_a_new_installation(admin, db):
+def test_a_new_installation_has_only_online_regions_on_and_that_under_the_main_switch(admin, db):
     r = admin.get(SETTINGS)
     assert r.status_code == 200
     body = r.get_json()
-    assert all(body[k] is False for k in KEYS)
+    assert {k: body[k] for k in KEYS} == FRESH
     assert st.datastores_enabled() is False and not any(fn() for _k, fn, _n in ON_TOP)
     assert st.switches() == {'enabled': False, 'online_grow': False, 'online_regions': False, 'fast_clone': False}
+    db.save_server_setting('ocfs2_enabled', True)
+    assert [fn() for _k, fn, _n in ON_TOP] == [False, True, False]
+    assert st.switches() == {'enabled': True, 'online_grow': False, 'online_regions': True, 'fast_clone': False}
+    # saved off, it stays off
+    db.save_server_setting('ocfs2_online_regions', False)
+    assert st.online_regions_enabled() is False and st.switches()['online_regions'] is False
 
 
 @pytest.mark.parametrize('stored', ['true', 1, 'yes', [True], {'on': True}])
@@ -91,10 +101,10 @@ def test_a_switch_on_top_needs_the_main_switch_as_well(db, key, enabled, name):
     assert enabled() is False and st.switches()[name] is False
     db.save_server_setting('ocfs2_enabled', True)
     assert enabled() is True
-    assert st.switches() == dict({'enabled': True, 'online_grow': False, 'online_regions': False,
-                                  'fast_clone': False}, **{name: True})
+    base = {'enabled': True, 'online_grow': False, 'online_regions': True, 'fast_clone': False}
+    assert st.switches() == dict(base, **{name: True})
     # each sits on the main switch alone, not on another of them
-    assert [fn() for k, fn, _n in ON_TOP if k != key] == [False, False]
+    assert [fn() for k, fn, _n in ON_TOP if k != key] == [base[n] for k, _fn, n in ON_TOP if k != key]
 
 
 # --- b) saving them ------------------------------------------------------------------------
@@ -102,7 +112,8 @@ def test_a_switch_on_top_needs_the_main_switch_as_well(db, key, enabled, name):
 def test_an_admin_turns_them_on_and_off(admin, db):
     r = admin.post(SETTINGS, json=dict.fromkeys(KEYS, True))
     assert r.status_code == 200, r.get_data(as_text=True)
-    assert _stored(db) == dict.fromkeys(KEYS, True)
+    # online regions read on already: that save changes nothing for it
+    assert _stored(db) == dict(dict.fromkeys(KEYS, True), ocfs2_online_regions='missing')
     assert all(fn() for _k, fn, _n in ON_TOP)
     assert all(admin.get(SETTINGS).get_json()[k] is True for k in KEYS)
 
@@ -197,17 +208,17 @@ def test_a_caller_without_admin_settings_never_gets_there(api, db):
 def test_each_change_is_audited_with_who_and_which(admin, db):
     admin.post(SETTINGS, json={'ocfs2_enabled': True})
     admin.post(SETTINGS, json={'ocfs2_enabled': True, 'ocfs2_online_grow': True})
-    admin.post(SETTINGS, json={'ocfs2_online_regions': True, 'ocfs2_fast_clone': True})
+    admin.post(SETTINGS, json={'ocfs2_online_regions': False, 'ocfs2_fast_clone': True})
     admin.post(SETTINGS, json={'ocfs2_enabled': False})
     assert sorted(_audit(db)) == sorted([('root', 'OCFS2 datastores switched on'),
                                          ('root', 'OCFS2 online grow switched on'),
-                                         ('root', 'OCFS2 online region changes switched on'),
+                                         ('root', 'OCFS2 online region changes switched off'),
                                          ('root', 'OCFS2 fast clone switched on'),
                                          ('root', 'OCFS2 datastores switched off')])
 
 
 def test_a_save_that_changes_none_writes_no_entry_for_them(admin, db):
-    admin.post(SETTINGS, json=dict(dict.fromkeys(KEYS, False), smtp_from_name='X'))
+    admin.post(SETTINGS, json=dict(FRESH, smtp_from_name='X'))
     assert _audit(db) == []
 
 

@@ -4,7 +4,8 @@ check say of them.
 An issue counts for every release until a release that carries its fix is marked, by series:
 that release and the later ones of its series are clear, every other release is not. Only a
 release PegaProx's own tests ran (SHIPPED) can be marked, so nobody marks a kernel from
-reading a changelog. No kernel carries a fix of the direct write issue yet: every one has it.
+reading a changelog. No kernel carries a fix of any of them yet: every one has them all (the
+direct write issue, a node back inside the dead time, the failed mark of a removed region).
 
   * the status names each issue once, with the nodes whose running kernel has it, as a note:
     what protects the guests is the image layout, which has its own items
@@ -19,6 +20,7 @@ from _ocfs2_fake_watch import MANAGED, look, of, watch
 from pegaprox.core import ocfs2_kernels as K
 
 ID = 'dio_growth_stale'
+ALL = [i['id'] for i in K.ISSUES]
 RUN = {'release': '7.0.20-1-pve', 'result': 'ok', 'checked': '2026-12-01', 'checks': ('mount', 'reboot', 'crash'),
        'note': ''}
 
@@ -45,17 +47,23 @@ def test_the_direct_write_issue_is_listed_with_the_kernels_it_was_seen_on():
 @pytest.mark.parametrize('release', ['7.0.2-6-pve', '7.0.14-26-pve', '7.0.14-30-pve', '7.0.30-1-pve', '6.17.13-21-pve',
                                      '7.1.0-1-pve', None, 'not a kernel'])
 def test_every_kernel_has_it_until_a_fixed_one_is_marked(release):
-    assert [i['id'] for i in K.issues(release)] == [ID]
+    assert [i['id'] for i in K.issues(release)] == ALL
+
+
+def _has(release):
+    return ID in [i['id'] for i in K.issues(release)]
 
 
 def test_a_marked_release_clears_itself_and_the_later_ones_of_its_series(lists):
     lists(shipped=(RUN,), fixed={'7.0': '7.0.20-1-pve'})
-    assert K.issues('7.0.20-1-pve') == [] and K.issues('7.0.21-3-pve') == []
-    assert [i['id'] for i in K.issues('7.0.19-9-pve')] == [ID]
+    assert not _has('7.0.20-1-pve') and not _has('7.0.21-3-pve')
+    # the others stay, their fix is not marked
+    assert [i['id'] for i in K.issues('7.0.20-1-pve')] == [x for x in ALL if x != ID]
+    assert _has('7.0.19-9-pve')
     # compared by numbers: 7.0.3 comes before 7.0.20
-    assert [i['id'] for i in K.issues('7.0.3-1-pve')] == [ID]
+    assert _has('7.0.3-1-pve')
     # another series is not cleared by it
-    assert [i['id'] for i in K.issues('7.1.0-1-pve')] == [ID]
+    assert _has('7.1.0-1-pve')
 
 
 @pytest.mark.parametrize('fixed', [
@@ -80,29 +88,45 @@ def test_an_issue_without_its_reason_or_with_a_guessed_release_does_not_load(mon
         K._check_lists()
 
 
+def _of_issue(its):
+    return [i for i in of(its, 'kernel_known_issue') if i['issue'] == ID]
+
+
 def test_the_status_names_the_issue_once_with_its_nodes():
     its, _u, view, _c = watch(look(None, MANAGED, kernels=[]))
-    (it,) = of(its, 'kernel_known_issue')
+    (it,) = _of_issue(its)
     assert it['severity'] == 'info' and it['issue'] == ID
     assert it['nodes'] == ['node1', 'node2', 'node3']
     assert 'node1, node2, node3' in it['message'] and 'No kernel is known to carry a fix yet' in it['message']
-    assert view['kernels']['issues'] == {ID: ['node1', 'node2', 'node3']}
+    assert view['kernels']['issues'] == dict.fromkeys(ALL, ['node1', 'node2', 'node3'])
+    assert sorted(i['issue'] for i in of(its, 'kernel_known_issue')) == sorted(ALL)
 
 
 def test_a_node_on_a_fixed_kernel_is_left_out(lists):
     lists(shipped=(dict(RUN, release='7.0.6-2-pve'),), fixed={'7.0': '7.0.6-2-pve'})
     its, _u, view, _c = watch(look(None, MANAGED, kernels=[]))
     # node1 runs 7.0.14-26, node2 7.0.6-2 and node3 7.0.2-6
-    (it,) = of(its, 'kernel_known_issue')
+    (it,) = _of_issue(its)
     assert it['nodes'] == ['node3'] and 'carry its fix from 7.0.6-2-pve' in it['message']
     lists(shipped=(dict(RUN, release='7.0.2-6-pve'),), fixed={'7.0': '7.0.2-6-pve'})
     its, _u, view, _c = watch(look(None, MANAGED, kernels=[]))
-    assert not of(its, 'kernel_known_issue') and view['kernels']['issues'] == {}
+    assert not _of_issue(its) and ID not in view['kernels']['issues']
 
 
 def test_the_code_is_a_note_never_an_alarm():
     from pegaprox.background import ocfs2_health as H
     assert 'kernel_known_issue' in H.info_titles() and 'kernel_known_issue' not in H.ALERT_CODES
+
+
+def test_the_heartbeat_issues_of_the_lab_are_listed_with_their_kernels():
+    by = {i['id']: i for i in K.ISSUES}
+    # a node back inside the dead time (seen on the survivors' kernels) and the failed mark
+    # of a removed region (seen on pve1 and pve2 in the region stage)
+    assert by['dead_time_rejoin']['seen'] == ('7.0.14-26-pve', '7.0.14-30-pve')
+    assert 'bundle 6' in by['dead_time_rejoin']['why']
+    assert by['region_drop_failed_mark']['seen'] == ('7.0.6-2-pve', '7.0.14-26-pve')
+    assert 'fence' in by['region_drop_failed_mark']['why']
+    assert all(by[x]['fixed'] == {} for x in by)
 
 
 def test_the_kernel_list_carries_the_issues():

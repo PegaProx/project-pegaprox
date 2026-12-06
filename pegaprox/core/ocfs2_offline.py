@@ -18,8 +18,9 @@ instead of missing.
                    datastore back. The guests on it are shut down through Proxmox VE first
                    when the admin asks for it, and started again at the end.
 
-Neither runs on a datastore whose LUN is a heartbeat region (offline_needs_region_move): the
-region moves off it first, in a planned job of its own. A run that stops halfway leaves the
+Neither a repair nor a slot change runs on a datastore whose LUN is a heartbeat region
+(offline_needs_region_move): the region moves off it first, in a planned job of its own. A
+check does (FSCK_CHECK_ON_REGION_OK): fsck.ocfs2 -n only reads. A run that stops halfway leaves the
 hold in place. "Check filesystem" works on a held datastore too, and a repair that ends clean
 brings it back; a mount with release takes it back without one. A slot change asked again
 with the same count after one that stopped takes its hold over and skips the tunefs that
@@ -44,7 +45,10 @@ BLOCKERS = frozenset()
 # both take the datastore offline and change the filesystem or may: the password, always
 NO_PASSWORD = ()
 
-# fsck of a volume that heartbeats as a global region is untested: refused until it is
+# fsck of a volume that heartbeats as a global region: a check reads only, and six of them on
+# a live region in the lab changed nothing and left the heartbeat alone; a repair may rewrite
+# system inodes while o2hb writes into the same volume, and stays refused until it is tested
+FSCK_CHECK_ON_REGION_OK = True
 FSCK_ON_REGION_OK = False
 FSCK_POLL_S = 15
 FSCK_JOB_WAIT_S = 600
@@ -148,10 +152,11 @@ def _uuid(ds):
     return ocfs2_state.canonical_uuid(ds.get('fs_uuid')) or ''
 
 
-def _region_refusal(p, d, ds, probes, nodes, gated=True):
+def _region_refusal(p, d, ds, probes, nodes, gated=True, mode=None):
     """offline_needs_region_move when the datastore's LUN heartbeats as a region, as the
-    database has it or as configfs of any node runs it. gated: FSCK_ON_REGION_OK lifts it."""
-    if gated and FSCK_ON_REGION_OK:
+    database has it or as configfs of any node runs it. gated: FSCK_ON_REGION_OK lifts it,
+    and FSCK_CHECK_ON_REGION_OK for a check (mode 'check')."""
+    if gated and (FSCK_ON_REGION_OK or (mode == 'check' and FSCK_CHECK_ON_REGION_OK)):
         return
     uuid = _uuid(ds)
     where = sorted(n for n in nodes if (probes.get(n) or {}).get('readable')
@@ -401,7 +406,7 @@ def _plan_fsck(p, reaches):
                 f"the last run was {str(res.get('STATE')).lower()}" if res.get('STATE') else 'no run of it ended')
         p.add(_item('datastore_offline', 'info', f"{sid} is held offline for {off['reason']} already; {last}. The "
                                                  f"check takes it over with a hold of its own."))
-    _region_refusal(p, d, ds, probes, nodes)
+    _region_refusal(p, d, ds, probes, nodes, mode=mode)
     node = _pick_node(p, d, probes, nodes, p.params['node'], 'fsck')
     guests, sids = _guests(p, ds, storages)
     if guests is not None:

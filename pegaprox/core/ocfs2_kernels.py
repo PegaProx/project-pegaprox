@@ -33,7 +33,7 @@ import re
 from pegaprox.core import ocfs2_probe
 
 # bumped with every change of SHIPPED, BAD or ISSUES, so a status can say which list it used
-LIST_VERSION = '2026-12-05'
+LIST_VERSION = '2026-12-06'
 
 # what a test run covers; an entry needs at least the first three
 CHECKS = ('mount', 'reboot', 'crash', 'path_loss', 'mixed_kernels', 'fence')
@@ -55,6 +55,20 @@ ISSUES = (
             'show old data of a deleted file, also of another guest; images with their full length from the start '
             '(preallocation metadata, falloc or full, raw) keep guests clear of it',
      'seen': ('7.0.2-6-pve', '7.0.14-26-pve', '7.0.14-30-pve'),
+     'fixed': {}},
+    {'id': 'dead_time_rejoin',
+     'title': 'a node back inside the dead time is never evicted',
+     'why': 'with global heartbeat a node that crashed and starts its heartbeat again inside the dead time is never '
+            'evicted, and every datastore of the domain stands still on the other nodes; node bundle 6 holds the '
+            'heartbeat back after a boot until the dead time is over',
+     'seen': ('7.0.14-26-pve', '7.0.14-30-pve'),
+     'fixed': {}},
+    {'id': 'region_drop_failed_mark',
+     'title': 'a removed failed region still counts as failed',
+     'why': 'a heartbeat region removed after it failed keeps counting as failed, so one more failed region can fence '
+            'a node while most of its regions run; the region PegaProx takes back in the same job clears the mark, and '
+            'so does a reboot of the node',
+     'seen': ('7.0.6-2-pve', '7.0.14-26-pve'),
      'fixed': {}},
 )
 ISSUE_ID_RE = re.compile(r'^[a-z][a-z0-9_]{2,40}\Z')

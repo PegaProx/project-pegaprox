@@ -2,7 +2,8 @@
 
   * each refusal on its own: a datastore that is none, a node that does not tell, a running
     fsck, nodes that hold it differently, a hold that could not be put back, a heartbeat
-    region on its LUN (from the database or as configfs runs it), a recovery, node scripts
+    region on its LUN for a repair (from the database or as configfs runs it; a check runs
+    there), a recovery, node scripts
     other than the shipped ones, a node that cannot run it, running guests, HA that wants a
     guest started, another filesystem at the mountpoint, guests that cannot be read, the
     switch, an unfinished domain change, more storages on the mount than a hold keeps (the
@@ -195,14 +196,22 @@ def test_a_hold_that_cannot_be_put_back_whole_refuses(env):
     assert _codes(plan(env, 'datastore-fsck', _p())) == ['offline_state_unknown']
 
 
-def test_a_datastore_that_carries_a_heartbeat_region_needs_the_region_moved_first(env, monkeypatch):
+def test_a_repair_of_a_datastore_that_carries_a_heartbeat_region_needs_the_region_moved_first(env, monkeypatch):
     ocfs2_state.add_regions(N.CLUSTER, CID, [{'wwid': N.DATA, 'uuid': N.DATA_UUID, 'role': 'datastore'}])
-    p = plan(env, 'datastore-fsck', _p())
+    p = plan(env, 'datastore-fsck', _p(mode='repair'))
     said = [r['message'] for r in p.public()['refusals'] if r['code'] == 'offline_needs_region_move']
     assert said and 'Rebalance regions' in said[0]
     # lifted only by the constant the lab test sets
     monkeypatch.setattr(ocfs2_offline, 'FSCK_ON_REGION_OK', True)
+    assert 'offline_needs_region_move' not in _codes(plan(env, 'datastore-fsck', _p(mode='repair')))
+
+
+def test_a_check_runs_on_a_region_datastore_as_the_lab_did_it(env, monkeypatch):
+    # fsck.ocfs2 -n reads only: six of them on a live region changed nothing in the lab
+    ocfs2_state.add_regions(N.CLUSTER, CID, [{'wwid': N.DATA, 'uuid': N.DATA_UUID, 'role': 'datastore'}])
     assert 'offline_needs_region_move' not in _codes(plan(env, 'datastore-fsck', _p()))
+    monkeypatch.setattr(ocfs2_offline, 'FSCK_CHECK_ON_REGION_OK', False)
+    assert 'offline_needs_region_move' in _codes(plan(env, 'datastore-fsck', _p()))
 
 
 def test_a_region_configfs_runs_on_the_volume_counts_as_well(env):
@@ -210,7 +219,7 @@ def test_a_region_configfs_runs_on_the_volume_counts_as_well(env):
         f'|region {N.CLUSTER} {N.REGIONS[0]} ',
         f'|region {N.CLUSTER} {N.DATA_UUID} {N.dm_of(2, N.DATA)} 255 4300 2184 512\n'
         f'|region {N.CLUSTER} {N.REGIONS[0]} ', 1))
-    p = plan(env, 'datastore-fsck', _p())
+    p = plan(env, 'datastore-fsck', _p(mode='repair'))
     said = [r['message'] for r in p.public()['refusals'] if r['code'] == 'offline_needs_region_move']
     assert said and 'running on node2' in said[0]
 

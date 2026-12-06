@@ -52,8 +52,9 @@ def load_server_settings():
         # (core/ocfs2_state.py). Written by their own path, see save_server_settings
         'ocfs2_enabled': False,
         'ocfs2_online_grow': False,
-        # the same for heartbeat regions changed while o2cb runs, and reflink clones
-        'ocfs2_online_regions': False,
+        # the same for heartbeat regions changed while o2cb runs (on until saved: the lab ran
+        # them in every region stage, see ocfs2_state.SWITCH_DEFAULTS), and reflink clones
+        'ocfs2_online_regions': True,
         'ocfs2_fast_clone': False,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
