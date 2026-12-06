@@ -154,6 +154,8 @@ def db():
     # the newest roster per cluster the metrics writer remembers is the last test's
     _metrics_store.forget()
     _metrics_store._mismatches.clear()
+    # and so are the audit rows on the SIEM queue
+    _forget_siem_events()
 
     database = dbmod.get_db()
     _reset_rbac_caches()  # start each test with empty process-global caches
@@ -179,6 +181,7 @@ def db():
         dbcrypto._HEAVY_CACHE.clear()
         _metrics_store.forget()
         _reset_storage_groups()
+        _forget_siem_events()
         shutil.rmtree(tmp, ignore_errors=True)
         _reset_rbac_caches()
     # a snapshot whose parts did not read back as written was kept as JSON and logged; in a
@@ -438,6 +441,22 @@ def _reset_storage_groups():
     if mod is not None:
         mod.storage_clusters_config = {}
         mod._storage_clusters_loaded = True
+
+
+def _forget_siem_events():
+    """MK Dec 2026 - every audit row goes on the SIEM queue, a module global. A test that
+    drives the app through the test client never yields, so the session app's forwarder took
+    its rows at the first yield of a later test: it read that test's database for targets
+    and kept the connection it opened there, which the idle connection tests counted as
+    theirs. What a test left on the queue goes with its database."""
+    q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
+    while q is not None:
+        try:
+            q.get_nowait()
+        except Exception:
+            # empty, or the stand-in of a test that runs the worker loop by hand
+            return
+        q.task_done()
 
 
 def _seed_user(db, username, role='user', tenant_id=DEFAULT_TENANT, enabled=True,

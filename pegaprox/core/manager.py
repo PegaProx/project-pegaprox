@@ -24888,7 +24888,13 @@ echo DONE""",
         self.ha_enabled = False
         self.running = False
         self.is_connected = False
-        self.session = None
+        # its pooled connections to the cluster are closed, not left for the collector
+        held, self.session = getattr(self, 'session', None), None
+        if held is not None:
+            try:
+                held.close()
+            except Exception:
+                pass
         self._ticket = None
         self._csrf_token = None
         self.connection_error = None

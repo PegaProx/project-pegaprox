@@ -66,7 +66,7 @@ def _take(client, monkeypatch, pve, kind='qemu'):
 
 def test_a_qcow2_disk_on_ocfs2_with_internal_snapshots_gets_the_warning(client, monkeypatch):
     body = _take(client, monkeypatch, Pve({'scsi0': QCOW, 'parent': 'nightly'}))
-    assert body['task'] == TASK and body['message'] == 'Snapshot nightly erstellt'
+    assert body['task'] == TASK and body['message'] == 'Snapshot nightly created'
     w = body['warning']
     assert 'VM 100 has qcow2 disks on the OCFS2 storage(s) ocfsdata' in w
     assert 'new space at the end of each image again' in w
@@ -85,7 +85,7 @@ def test_anything_else_answers_as_before(client, monkeypatch, config):
     pve = Pve(config, storages={'ocfsdata': {'storage': 'ocfsdata'},
                                 'ocfschain': {'storage': 'ocfschain', 'snapshot-as-volume-chain': 1}})
     body = _take(client, monkeypatch, pve)
-    assert body == {'message': 'Snapshot nightly erstellt', 'task': TASK}
+    assert body == {'message': 'Snapshot nightly created', 'task': TASK}
 
 
 def test_a_cluster_without_ocfs2_storages_reads_nothing_more(client, monkeypatch):
@@ -125,7 +125,7 @@ def test_nothing_it_cannot_read_turns_the_snapshot_into_an_error(client, monkeyp
             raise RuntimeError('broken')
         monkeypatch.setattr(D, 'snapshot_warning', boom)
     body = _take(client, monkeypatch, pve)
-    assert body == {'message': 'Snapshot nightly erstellt', 'task': TASK}
+    assert body == {'message': 'Snapshot nightly created', 'task': TASK}
     if broken == 'tables':
         assert pve.paths == []
 

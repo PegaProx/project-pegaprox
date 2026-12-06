@@ -223,6 +223,9 @@ def _added_already(pve_id, exclude=None):
             and getattr(getattr(mgr, 'config', None), 'pve_cluster_id', '') == pve_id]
 
 
+_adding = threading.Lock()
+
+
 def _already_added_refusal(manager, exclude=None):
     """409 when the cluster `manager` just connected to is added here already under
     another entry, else None. An API token the connect made for it goes again."""
@@ -323,13 +326,16 @@ def add_cluster():
             # temporarily disable 2FA), not just the English fallback text.
             return jsonify({'error': f'Failed to connect: {error_detail}',
                             'error_code': getattr(manager, 'connection_error_code', None)}), 400
-        # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it
-        refused = _already_added_refusal(manager)
-        if refused:
-            return refused
 
-    manager.start()
-    cluster_managers[cluster_id] = manager
+    # MK Dec 2026 - the same cluster under a second entry, by the id PVE 9.3 gives it. Two
+    # adds of one cluster connect side by side, so the check and the entry go together
+    with _adding:
+        if cluster_type != 'xcpng':
+            refused = _already_added_refusal(manager)
+            if refused:
+                return refused
+        manager.start()
+        cluster_managers[cluster_id] = manager
 
     # Save configuration - also store cluster_type in db
     save_config()
@@ -4402,7 +4408,7 @@ def enable_ha(cluster_id):
     log_audit(usr, 'ha.enabled', f"HA enabled for cluster {mgr.config.name}", cluster=mgr.config.name)
     
     return jsonify({
-        'message': 'High Availability aktiviert',
+        'message': 'High availability enabled',
         'status': mgr.get_ha_status()
     })
 
@@ -4747,7 +4753,7 @@ def update_ha_config(cluster_id):
                                               f"{fencing_change}", cluster=manager.config.name)
 
     return jsonify({
-        'message': 'HA-Konfiguration gespeichert',
+        'message': 'HA settings saved',
         'status': manager.get_ha_status()
     })
 
@@ -5165,7 +5171,7 @@ def set_ha_status(cluster_id):
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'ha.enabled', f"High Availability enabled for cluster {manager.config.name}", cluster=manager.config.name)
         return jsonify({
-            'message': 'High Availability aktiviert',
+            'message': 'High availability enabled',
             'status': manager.get_ha_status()
         })
     else:

@@ -483,6 +483,47 @@ def test_a_replication_job_of_a_paused_cluster_does_not_start(db, managers, monk
     xcrepl._paused_logged.clear()
 
 
+def test_the_replication_loop_forgets_the_paused_mark_of_a_job_that_is_gone(db, managers, monkeypatch):
+    """A job deleted or switched off while its cluster was paused kept its mark for the
+    life of the process; the marks follow the jobs the loop reads."""
+    import pegaprox.background.cross_cluster_replication as xcrepl
+    from unittest.mock import MagicMock
+    from test_ha_loop_gates import _drive
+    job = {'id': 'j1', 'vmid': 100, 'schedule': '0 */6 * * *', 'last_run': '',
+           'source_cluster': 'c1', 'target_cluster': 'c2'}
+    fake_db = MagicMock()
+    fake_db.query.side_effect = lambda *a: [dict(job)]
+    monkeypatch.setattr(xcrepl, 'get_db', lambda: fake_db)
+    monkeypatch.setattr(xcrepl, '_claim_job', lambda jid: False)
+    monkeypatch.setattr(xcrepl, '_xcrepl_running', False)
+    monkeypatch.setattr(xcrepl, '_paused_logged', {'deleted-while-paused'})
+    monkeypatch.setattr(xcrepl, '_held_logged', {'deleted-while-held'})
+    managers['c1'] = _held('c1')
+    managers['c2'] = _up('c2')
+
+    _drive(monkeypatch, xcrepl, xcrepl._xcrepl_loop)
+
+    assert xcrepl._paused_logged == {'j1'}
+    assert xcrepl._held_logged == set()
+
+
+def test_holding_a_manager_closes_its_connections_to_the_cluster():
+    from pegaprox.core.manager import PegaProxManager
+    from pegaprox.models.tasks import PegaProxConfig
+
+    class _Session:
+        closed = False
+
+        def close(self):
+            self.closed = True
+    m = PegaProxManager('c9', PegaProxConfig({'name': 'lab', 'host': '10.9.0.1', 'user': 'root@pam', 'pass': 'x'}))
+    s = m.session = _Session()
+
+    m.hold()
+
+    assert m.session is None and s.closed
+
+
 def test_the_weekly_restore_tests_leave_a_paused_cluster_out(db, managers, monkeypatch):
     """Its guests, never tested, would win the pick every week and be skipped every week."""
     from pegaprox.background import restore_tests as RT

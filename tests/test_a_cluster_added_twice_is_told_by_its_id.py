@@ -159,6 +159,32 @@ def test_adding_a_cluster_that_is_added_already_is_refused(adding):
     assert [m for m, _path, _who in fake.token_calls()] == ['POST', 'DELETE', 'DELETE']
 
 
+def test_two_adds_of_one_cluster_side_by_side_end_in_one_entry(adding, monkeypatch):
+    """Both connect before either is kept: the second must still see the first."""
+    import threading
+    gate = threading.Barrier(2, timeout=3)
+    real = clusters_api._already_added_refusal
+
+    def checked_then_slow(manager, exclude=None):
+        got = real(manager, exclude)
+        try:
+            gate.wait()          # both have checked before either is kept
+        except threading.BrokenBarrierError:
+            pass                 # the other one is held at the lock
+        return got
+    monkeypatch.setattr(clusters_api, '_already_added_refusal', checked_then_slow)
+    codes = []
+    runs = [threading.Thread(target=lambda: codes.append(adding(_Pve(CLUSTER_93)).status_code))
+            for _ in range(2)]
+    for r in runs:
+        r.start()
+    for r in runs:
+        r.join(20)
+
+    assert sorted(codes) == [201, 409]
+    assert len(ppglobals.cluster_managers) == 1
+
+
 def test_a_standalone_node_added_twice_is_refused_by_its_own_id(adding):
     _existing(pve_id='standalonenodeidabcd')
     assert adding(_Pve(STANDALONE_93)).get_json()['code'] == 'cluster_already_added'

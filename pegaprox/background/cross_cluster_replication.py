@@ -136,6 +136,10 @@ def _xcrepl_loop():
             replay_failover_state()
             jobs = db.query('SELECT * FROM cross_cluster_replications r WHERE enabled = 1 '
                             f'AND NOT {HELD_JOB_SQL}') if ha.is_active() else []
+            # a job deleted or switched off while it was held or paused leaves no mark behind
+            live = {j['id'] for j in jobs}
+            _held_logged.intersection_update(live)
+            _paused_logged.intersection_update(live)
 
             if jobs:
                 now = time.time()
