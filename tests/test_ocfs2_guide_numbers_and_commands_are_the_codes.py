@@ -301,9 +301,12 @@ def test_the_kernels_the_lab_ran_are_named_without_calling_any_tested():
 def test_what_the_lab_ran_is_no_longer_listed_as_not_run():
     guide = _guide()
     not_run = guide[guide.index('**Not run in the lab yet**'):guide.index('## How it works')]
-    for ran in ('subcluster disks', 'image lengths'):
+    for ran in ('subcluster disks', 'image lengths', 'region jobs', 'slot jobs', 'timeout check', 'fast clone',
+                'daily trim', 'heartbeat watch', 'lock explanation'):
         assert ran not in not_run, ran
-    assert 'Subcluster disks made by PegaProx have not run in the lab yet' not in guide
+    for said in ('Subcluster disks made by PegaProx have not run in the lab yet', 'The explanation has not run in the lab',
+                 'set\nhas not run there yet', '(not tested in the lab)', 'Node scripts 5 through'):
+        assert said not in guide, said
     assert 'Subcluster disks made by PegaProx ran in the lab on 06.12.2026' in guide
 
 
