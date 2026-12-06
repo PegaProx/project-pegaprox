@@ -390,7 +390,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 7`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 8`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -693,9 +693,15 @@ the numbers of the others.
 The dead time is how long the other nodes wait for a silent node before they evict it:
 (threshold - 1) x 2 s. It has to cover how long the paths of a LUN may hold I/O, or a path
 failover fences a node. PegaProx works out that **path budget** from what each node runs
-now: per map the longest transport timeout of its paths (the iSCSI `replacement_timeout`,
-the Fibre Channel `fast_io_fail_tmo` or `dev_loss_tmo`), plus one multipathd
+now: per map the longest transport timeout of its paths, plus one multipathd
 `polling_interval` to notice it, plus `no_path_retry` x `polling_interval` of queueing.
+For iSCSI the transport timeout is what the session takes to notice a path that went
+silent, a NOP-out after `noop_out_interval` seconds without data given up after
+`noop_out_timeout` (the connection's `recv_tmo` and `ping_tmo`), plus `replacement_timeout`;
+for Fibre Channel it is `fast_io_fail_tmo`, or `dev_loss_tmo` where that is off. In the lab
+(NOP-out 5 + 5 s, `replacement_timeout` 5 s) a dropped path failed after 15.6 s, and with
+every path gone I/O was held 45.7 s. A session with NOP-out off notices a silent path only
+when a SCSI command times out; its budget counts as assumed.
 The threshold is then budget / 2 + 1, rounded up. That makes the dead time the budget
 rounded up to an even number of seconds: as long as the budget, with no margin past it.
 
@@ -715,8 +721,9 @@ rounded up to an even number of seconds: as long as the budget, with no margin p
 - No domain goes above threshold 61 (120 s): a budget that needs more is refused
   (`threshold_budget_exceeded`). A budget that cannot be worked out refuses as well.
 
-An example: `replacement_timeout` 15 s, `polling_interval` 5 s and `no_path_retry` 6 give
-15 + 5 + 30 = 50 s. Standard is threshold 31 (60 s); fast is threshold 26 (50 s).
+An example: NOP-out 5 + 5 s, `replacement_timeout` 5 s, `polling_interval` 5 s and
+`no_path_retry` 6 give 15 + 5 + 30 = 50 s. Standard is threshold 31 (60 s); fast is
+threshold 26 (50 s).
 
 A shorter dead time shortens the stall on the other nodes after a crash
 ([A node crashed](#a-node-crashed)). It does not change what overwrites see. The fast dead
@@ -791,13 +798,18 @@ locks. A dead time where both reach 120 s is a warning (`ha_timing_invariant`).
 
 When a node of the domain crashes, guests on the other nodes may wait for their disks
 until that node is evicted: the dead time plus what the paths take. By default a Linux
-guest gives a SCSI command up after 30 s and Windows after 60 s. A guest whose timeout runs
-out first may see I/O errors, and a Linux filesystem that gets one turns read-only. The lab
-saw no such error: a database guest with the Linux default stood still for about 70 s and
-then went on, with no SCSI timeout in its kernel and no failed transaction
-([A node crashed](#a-node-crashed)). How a guest fares depends on how QEMU holds its I/O,
-which the lab did not measure further. The raised timeout is a margin for that, the same
-one the guest tools of ESXi set inside the guest.
+guest on a SATA, IDE or LSI controller gives a SCSI command up after 30 s and Windows after 60 s.
+A guest whose timeout runs out first may see I/O errors, and a Linux filesystem that gets
+one turns read-only. A Linux guest on VirtIO SCSI, the controller Proxmox VE and
+PegaProx give new VMs, does not: its driver starts the timeout again instead of giving the
+command up, and virtio-blk has no command timeout at all. In the lab a Linux guest on VirtIO
+SCSI with the 30 s default waited 68.5 s for its disk, counted 35 timeouts and went on
+without an error; without an iothread the whole VM stood still for 73.7 s instead, also
+without an error ([A node crashed](#a-node-crashed)). Such a long stall came only when the
+crashed node had read the guest's image just before (a backup, `qemu-img info`); otherwise
+the guest waited 5.6 to 8.7 s. The raised timeout is a margin for the controllers that do
+give up and for Windows, which the lab did not measure, the same one the guest tools of
+ESXi set inside the guest.
 
 PegaProx recommends max(180 s, dead time + path budget + 60 s margin), capped at one
 hour; with the path budget unknown, the dead time stands in for it. It reads and sets the
@@ -805,9 +817,10 @@ timeouts through the QEMU guest agent, on demand:
 
 - **Check** (`GET .../guest-timeouts?domain=<name>`, `cluster.admin` and `vm.config`):
   reads the running guests on the domain's datastores, at most 50 guests per call. Linux:
-  the timeout of each virtual SCSI and SATA disk (virtio-blk disks have no command
-  timeout); Windows: `TimeOutValue` of the Disk service. A guest without an agent that
-  answers is listed as unchecked with the reason.
+  the timeout and the controller driver of each virtual SCSI and SATA disk; disks on
+  VirtIO SCSI and virtio-blk are listed but not judged, since they wait. Windows:
+  `TimeOutValue` of the Disk service. A guest without an agent that answers is listed as
+  unchecked with the reason.
 - **Set** (`POST .../guest-timeouts`, also `vm.console` on each guest, since it writes in
   the guest as root, and the password): on Linux a udev rule
   `/etc/udev/rules.d/60-pegaprox-disk-timeout.rules` that raises the timeout of a virtual
@@ -822,7 +835,8 @@ timeouts through the QEMU guest agent, on demand:
 
 The status shows `guest_timeouts_unchecked` until this PegaProx checked the domain (the
 result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
-guests below the recommendation. Check and set have not run in the lab yet.
+guests below the recommendation. The check ran in the lab and recommended 180 s; set
+has not run there yet.
 
 ## Kernel checks
 
@@ -1187,7 +1201,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 7`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 8`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1472,8 +1486,13 @@ Space freed inside a guest goes back to the array in two steps:
    the lab, with discards held to 10 a second, a whole-volume trim took 101 s and
    allocating writes waited 25 to 36 s on all three nodes. So the trim (node bundle 7)
    goes in parts of 8 GiB, at most 1024 of them, and waits as long as a part took before
-   the next. A part that takes longer than 30 s ends the night's run (`trim_slow`): each
-   night begins one part further on, so a slow array is trimmed over several nights.
+   the next. A part that takes longer than 30 s ends the night's run (`trim_slow`). Since
+   node bundle 8 the next night begins right after the last part trimmed (the volume keeps
+   that in `.pegaprox-trim.next`), so a slow array is trimmed over several nights without
+   the same parts again; the journal line names the parts (`data1: trimmed, 19 of 19 part(s)
+   of 8 GiB from part 8`) and the state file keeps them. In the lab, with discards
+   held to 1 a second, the first part took 50 s and ended the run; writers on all three
+   nodes paused 2.5 to 3.0 s, at the end of that part.
 
 The status shows the last trim (`trim_last`), a failed one (`trim_failed`), one a slow
 part stopped (`trim_slow`), and warns when a datastore was not trimmed for more than three
@@ -1655,8 +1674,15 @@ fence: its guests on those datastores hang or get I/O errors. Two things help th
 Pause on error ran in the lab: new disks got `werror=stop,rerror=stop` in their config and
 on the QEMU command line, a guest that filled its datastore to 100 % paused (`io-error`),
 stayed paused while space was freed and went on with `qm resume`. QEMU pauses on a full
-filesystem by its own default as well; the case of the option is an I/O error. Guest
-recovery has not run in the lab yet.
+filesystem by its own default as well; the case of the option is an I/O error, which ran
+too: with both paths of one datastore offline on one node, its guest paused after 31 s
+instead of seeing the error, the datastore stayed read-write, and 5 minutes later, with the
+paths back, Resume went on with every acknowledged write intact. A paused guest never goes
+on by itself, not even once the paths are back. The status names it:
+`guests_paused_on_error` while its node cannot use the datastore, then
+`guests_paused_on_error_back` (critical) until it is resumed. The option suits datastores
+whose LUN can fail on its own without the node fencing: a LUN without a heartbeat region,
+or one on another array than the regions. Guest recovery has not run in the lab yet.
 
 ### HA and the guests on a domain
 
@@ -1803,6 +1829,8 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `fsck_running` | info | fsck runs on a datastore. | Wait for it. [Check the filesystem](#check-the-filesystem) |
 | `guest_timeouts_short` | warning | Guests give up on a disk sooner than a node failure can hold it. | [Guest disk timeouts](#guest-disk-timeouts). |
 | `guest_timeouts_unchecked` | info | The disk timeouts in the guests have not been read by this PegaProx yet. | [Guest disk timeouts](#guest-disk-timeouts). |
+| `guests_paused_on_error` | warning | QEMU stopped guests after an I/O error on a disk on the datastores (`werror` or `rerror` stop), and their node cannot use the datastore now. | Fix the paths; then resume them ([All paths down and guest recovery](#all-paths-down-and-guest-recovery)). |
+| `guests_paused_on_error_back` | critical | Guests QEMU stopped after an I/O error wait for a resume: their node can use the datastore again, and they do not go on by themselves. | Resume each one (Resume in its menu, or `qm resume <vmid>`); [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone). |
 | `guests_stopped_without_ha` | info | Stopped guests on the datastores are no HA resources. | Add them to HA if they should come back after a fence. |
 | `guests_without_ha` | warning or info | Running guests on the datastores are no HA resources: after a fence they stay down. Info when the domain says it expects no HA. | Add them to HA, or turn the domain option "Expect HA for guests on these datastores" off. |
 | `ha_max_restart_low` | info | HA guests with `max_restart` below 2: a start that fails once during a recovery is not tried again. | Raise `max_restart`. |
@@ -1932,7 +1960,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `threshold_drift` | warning | The paths now need more than the threshold the domain runs, or the nodes run different thresholds. | [The dead time](#the-dead-time). |
 | `threshold_planned` | info | The planned heartbeat threshold. | Nothing. |
 | `trim_failed` | warning | The daily trim of a datastore failed on a node. | Read the reason in the item; [Discard and the daily trim](#discard-and-the-daily-trim). |
-| `trim_slow` | warning | A part of the daily trim took longer than 30 s and ended the run: the array takes discards slowly, and allocating writes on every node waited for each part. | Nothing at once: the next nights go on with the parts after it. If every night stops early, switch the daily trim of the datastore off and trim it at a quiet time ([Discard and the daily trim](#discard-and-the-daily-trim)). |
+| `trim_slow` | warning | A part of the daily trim took longer than 30 s and ended the run: the array takes discards slowly, and allocating writes on every node waited for each part. | Nothing at once: each night goes on where the last one stopped. If every night stops early, switch the daily trim of the datastore off and trim it at a quiet time ([Discard and the daily trim](#discard-and-the-daily-trim)). |
 | `trim_last` | info | When freed space of a datastore last went back to the array. | Nothing. |
 | `trim_not_scheduled` | warning | A domain PegaProx only discovered has LUNs that take UNMAP, but no node runs fstrim. | Enable `fstrim.timer`, or manage the domain. |
 | `trim_off` | info | The daily trim of a datastore is off. | Nothing. |
@@ -2069,10 +2097,12 @@ how to check. Numbers come from the lab ([Tested versions](#tested-versions)).
 **Shows as:** `paths_degraded` (warning), or `heartbeat_lun_degraded` for a region LUN
 (critical when that node may not lose a region); `kmsg_dm_io_error`.
 
-**Happens by itself:** I/O waits for the iSCSI `replacement_timeout`, then multipath fails
-the path and goes on over the other one. In the lab one write waited 15.3 s (the timeout
-was 15 s), then I/O went on with no error and no heartbeat or o2net line; the guest kept
-running. The path came back by itself 5 to 12 s after it was reachable again. A clean
+**Happens by itself:** I/O waits until iSCSI notices the path is gone (a NOP-out after
+`noop_out_interval` seconds without data, given up after `noop_out_timeout`), then for
+`replacement_timeout`; then multipath fails the path and goes on over the other one. In
+the lab (5 + 5 + 5 s) the ping timeout came after 10.5 s, the path failed at 15.6 s and
+writes on the node waited 15.3 s, then I/O went on with no error and no heartbeat or o2net
+line; the guest kept running. The path came back by itself 5 to 12 s after it was reachable again. A clean
 logout of one path caused no pause at all.
 
 A node that booted before its array can come up on fewer paths without any path failing:
@@ -2092,20 +2122,27 @@ paths active.
 `heartbeat_lun_missing`, `heartbeat_quorum_lost`, `heartbeat_fence_risk` (critical), then
 the node unreadable.
 
-**Happens by itself:** I/O queues for `no_path_retry` x `polling_interval`, then fails.
-The node loses its regions and fences itself: in the lab after 40 to 50 s with a dead time
-of 60 s, with every region on the data LUNs. The other nodes evicted it at the dead time
-(63 s), recovered in 1 s, and their writers saw one pause of 1.1 s; only new files in a
-directory the lost node had used waited until the eviction (64 s). HA restarts the HA
-guests of the fenced node elsewhere. The node reboots, which needs the panic sysctl
+**Happens by itself:** iSCSI notices the dead paths (13 to 16 s in the lab, see
+[One path lost](#one-path-lost)), I/O queues for `no_path_retry` x `polling_interval`, then
+fails: in the lab at 45.7 s, when the node's journals on both datastores aborted and a
+guest without pause on error got an I/O error. The heartbeat writes hang as well, and the
+node fences itself once they have hung for about the dead time: in the lab after about 62
+to 66 s with a dead time of 60 s. The other nodes evicted it at 64.4 s and had recovered by
+66 to 74 s; on them, new files in a directory the lost node had used waited 45 to 72 s,
+overwrites up to 10 s, appends not at all. The node reboots, which needs the panic sysctl
 PegaProx ships (a node with `panic_sysctl` halts instead and stays down until it is reset
-by hand); at boot the SAN unit waits 120 s for its LUNs and fails, the gate puts the
-node into HA maintenance, and the retry timer mounts once the paths are back and lifts
-that maintenance.
+by hand). HA restarts the HA guests of the fenced node elsewhere only when it stays out of
+the Proxmox VE cluster longer than HA waits; in the lab it was back after 18 s and HA
+started the guest on the same node, 3:36 after the loss. When the paths stay away, the SAN
+unit waits 120 s for its LUNs at boot and fails, the gate puts the node into HA
+maintenance, and the retry timer mounts once the paths are back and lifts that
+maintenance.
 
 **Do:** fix the SAN side of that node. **Do not:** start its guests elsewhere by hand while
-it is not confirmed down, or set `no_path_retry queue`: a node that queues forever never
-fences, and its guests freeze (`apd_queue_forever`). **Check:** the node rejoins, every
+it is not confirmed down, or set `no_path_retry queue`: a node that queues forever on a LUN
+without a heartbeat region never fences, and its guests freeze (`apd_queue_forever`); one
+that loses its region LUNs too still fences once the heartbeat writes have hung for the
+dead time, so queueing gains nothing there (from the kernel code, not measured). **Check:** the node rejoins, every
 datastore mounted, HA maintenance lifted.
 
 ### A region LUN or an array is gone
@@ -2129,7 +2166,8 @@ on the other datastores saw no error (at most 8 ms), and the region recovered by
 40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
 while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
 retry timer rescan while a LUN of the domain is missing. Datastores on a lost LUN hang, then
-turn read-only; their guests get I/O errors, or pause with pause on error.
+turn read-only; their guests get I/O errors, or pause with pause on error. A paused guest
+stays paused after the LUN is back until it is resumed (`guests_paused_on_error_back`).
 
 While a region is failed, the kernel cannot read the heartbeat of the other nodes on it, so
 it keeps every node that was alive there as alive, and a node counts as alive while any
@@ -2832,7 +2870,7 @@ the speed figures in this guide come from a nested lab and are ratios only.
 | One volume | can span several LUNs (extents) | one whole LUN, no extents |
 | Locks | on disk, with SCSI COMPARE AND WRITE (ATS) where the array has it | the o2dlm lock manager over TCP 7777 on Corosync link 0; the disks carry the heartbeat |
 | Heartbeat | on each volume | global regions on 1 to 32 LUNs of the domain, datastore LUNs among them |
-| A host loses every path | the host stays up; All Paths Down and Permanent Device Loss handling, HA can restart its VMs elsewhere | the node fences itself (40 to 50 s in the lab) and HA restarts its guests elsewhere |
+| A host loses every path | the host stays up; All Paths Down and Permanent Device Loss handling, HA can restart its VMs elsewhere | the node fences itself (62 to 66 s in the lab with a dead time of 60 s) and HA restarts its guests, elsewhere or on the node once it is back |
 | A host loses some LUNs | as above, per volume | no fence while the lost LUNs carry fewer than half of the regions; guests there hang or pause, and can be recovered on a healthy node |
 | A host loses only the network | storage locks unaffected | the smaller side fences after the o2net idle timeout |
 | A host crashes | its locks free once its heartbeat expires | writes that need a lock of the dead node wait until it is evicted (the dead time); overwrites see one short pause |
