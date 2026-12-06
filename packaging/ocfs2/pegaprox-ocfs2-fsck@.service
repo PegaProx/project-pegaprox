@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 5
+# PegaProx OCFS2 node bundle 6
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # One filesystem check of datastore %i, started by PegaProx on one node while the datastore
 # is offline on every node. Never restarted and never stopped by hand: a repair cut off

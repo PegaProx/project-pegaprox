@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 5
+# PegaProx OCFS2 node bundle 6
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Before the gate as well, so the gate runs after every datastore unit without naming one.
 # After blk-availability, so at shutdown it unmounts before blkdeactivate -u would: that one

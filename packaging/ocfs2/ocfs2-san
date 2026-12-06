@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 5
+# PegaProx OCFS2 node bundle 6
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -28,6 +28,14 @@
 # be started, so this waits until every region of cluster.conf has its device and its
 # heartbeat thread in configfs, or fails o2cb.
 #
+# "ocfs2-san deadtime" runs as o2cb's ExecStartPre: no heartbeat before the node is up for
+# longer than the dead time and a margin. With global heartbeat a node that crashed and
+# heartbeats again inside the dead time is never evicted: the others drop it from one region
+# at a time for about 2 s while it starts that region anew, never from all of them at once,
+# so they see no node go down, the DLM keeps the locks it held and their datastores stand
+# still. The up time is the least the node has been silent for, its last heartbeat was
+# written before this boot. A clean shutdown waits the same.
+#
 # A LUN the array maps (again) after the node logged in shows up only after a rescan of the
 # sessions: nothing else tells the node. While region LUNs are missing, the sessions to the
 # domain's targets are rescanned 10 s into the wait and then every 30 s, as long as 30 s are
@@ -55,6 +63,10 @@ PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 WAIT=120
 LIVE_WAIT=60
+# the heartbeat waits for the dead time (threshold - 1) x 2 s and this margin after the boot
+DEAD_MARGIN=15
+THRESHOLD_MIN=3
+THRESHOLD_MAX=61
 case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); LIVE_WAIT=$WAIT ;; esac
 LOGIN_BUDGET=60
 # a rescan inside the region wait takes half its interval at most, the other half is udev's
@@ -87,7 +99,36 @@ UUID_RX='^[0-9A-F]{32}$'
 MODE=${1:-}
 log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
 die() { log "$*"; exit 1; }
-case $MODE in ''|live|rescan|portals) ;; *) echo "usage: ocfs2-san [live | rescan <wwid>... | portals]"; exit 2 ;; esac
+case $MODE in ''|live|deadtime|rescan|portals) ;; *) echo "usage: ocfs2-san [live | deadtime | rescan <wwid>... | portals]"; exit 2 ;; esac
+
+# --- o2cb's ExecStartPre: the others evict this node before it heartbeats again ----------
+# the threshold o2cb starts with, from /etc/default/o2cb; one PegaProx would not set counts as
+# the longest it does. The eviction came 64.5 to 64.8 s after a crash at a dead time of 60 s
+if [ "$MODE" = deadtime ]; then
+    t=
+    f=$ROOT/etc/default/o2cb
+    if [ -f "$f" ] && [ -r "$f" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in O2CB_HEARTBEAT_THRESHOLD=*) t=${line#O2CB_HEARTBEAT_THRESHOLD=} ;; esac
+        done < "$f"
+    fi
+    said=
+    if ! [[ $t =~ ^[0-9]{1,3}$ ]] || [ "$((10#$t))" -lt "$THRESHOLD_MIN" ] || [ "$((10#$t))" -gt "$THRESHOLD_MAX" ]; then
+        t=$THRESHOLD_MAX
+        said=" (/etc/default/o2cb gives no threshold PegaProx sets, $THRESHOLD_MAX counts)"
+    fi
+    dead=$(((10#$t - 1) * 2))
+    up=
+    IFS=' .' read -r up _ 2>/dev/null < "$ROOT/proc/uptime" || true
+    case $up in ''|*[!0-9]*) up=0; said+=", the up time cannot be read" ;; esac
+    need=$((dead + DEAD_MARGIN))
+    if [ "$((10#$up))" -lt "$need" ]; then
+        left=$((need - 10#$up))
+        log "up ${up}s, the dead time is ${dead}s$said: the heartbeat starts in ${left}s, so that the other nodes evict this node first if it went down without stopping it"
+        sleep "$left"
+    fi
+    exit 0
+fi
 
 # One pattern per key; a list key names its bounds and the pattern of each element
 domain_key() {

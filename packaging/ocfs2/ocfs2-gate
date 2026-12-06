@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 5
+# PegaProx OCFS2 node bundle 6
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
@@ -232,9 +232,11 @@ if ! [[ $NODE =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
 fi
 
 # the datastores this node is meant to have: a unit someone disabled (a datastore being
-# removed) is not missing
+# removed) is not missing. One PegaProx holds offline is named, whatever its unit says: whoever
+# reads "all mounted" knows it is not counted
 missing=()
 mps=()
+held=()
 for f in "$CONF_DIR"/*.conf; do
     [ -e "$f" ] || continue
     id=${f##*/}; id=${id%.conf}
@@ -244,7 +246,13 @@ for f in "$CONF_DIR"/*.conf; do
         continue
     fi
     en=$(systemctl is-enabled "pegaprox-ocfs2@$id.service" 2>/dev/null || true)
-    case $en in disabled|masked) continue ;; esac
+    case $en in
+        disabled|masked)
+            if read_conf "$f" store_key 2>/dev/null && store_format "$f" 2>/dev/null && [ -n "${C[OFFLINE]:-}" ]; then
+                held+=("$id (${C[OFFLINE]})")
+            fi
+            continue ;;
+    esac
     CONF_ERR=
     if ! read_conf "$f" store_key || ! store_format "$f" || [ "${C[STOREID]:-}" != "$id" ]; then
         log "${CONF_ERR:-$f describes another datastore}"
@@ -254,6 +262,7 @@ for f in "$CONF_DIR"/*.conf; do
     # taken offline by PegaProx with its guests stopped, also when someone enabled the unit again
     if [ -n "${C[OFFLINE]:-}" ]; then
         log "$id is offline for ${C[OFFLINE]} on purpose, not missing"
+        held+=("$id (${C[OFFLINE]})")
         continue
     fi
     mp=/mnt/pve/$id
@@ -267,6 +276,9 @@ for f in "$CONF_DIR"/*.conf; do
     fi
 done
 
+# what the lines below add about the datastores held offline
+aside=
+[ "${#held[@]}" -eq 0 ] || aside="; held offline on purpose and not counted: ${held[*]}"
 if [ "${#missing[@]}" -eq 0 ]; then
     bad=()
     for mp in "${mps[@]}"; do
@@ -279,7 +291,7 @@ if [ "${#missing[@]}" -eq 0 ]; then
         exit 1
     fi
     if [ ! -e "$MARK" ]; then
-        log "all ${#mps[@]} datastores are mounted"
+        log "all ${#mps[@]} datastores are mounted$aside"
         exit 0
     fi
     _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
@@ -288,11 +300,11 @@ if [ "${#missing[@]}" -eq 0 ]; then
         exit 1
     fi
     rm -f -- "$MARK"
-    log "all ${#mps[@]} datastores are mounted, HA maintenance lifted"
+    log "all ${#mps[@]} datastores are mounted, HA maintenance lifted$aside"
     exit 0
 fi
 
-log "not mounted: ${missing[*]}"
+log "not mounted: ${missing[*]}$aside"
 if [ "$HA" = 0 ]; then
     log "HA maintenance on a missing mount is off for this domain"
     exit 1

@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 5
+# PegaProx OCFS2 node bundle 6
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
@@ -17,6 +17,12 @@
 # before kept as .log.1. A refusal writes STATE=refused with the reason and exits 2; fsck
 # exits 0 for a clean filesystem and 1 for one it fixed, which both end this with 0.
 # Never -F (it skips the cluster check) and never -p.
+#
+# The exit code alone does not tell: ocfs2-tools 1.8.8 exits 0 after a check that declined
+# fixes and after a repair that made them. Each problem fsck.ocfs2 asks about is a line of
+# its own, "[CODE] what it found ... Fix it? n" (y with -y), so the result counts them:
+# PROBLEMS the lines it asked, FIXED those a repair answered yes to (all of them, -y), 0
+# for a check. A log that cannot be read leaves both at -.
 #
 # A stop of the unit (a shutdown) waits for fsck. When one came while fsck ran and fsck
 # then ends with anything but 0, the result says STATE=stopped: fsck.ocfs2 also exits 1 when
@@ -196,6 +202,11 @@ configfs_text() {
 
 one_of() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
 
+# why a bounded read gave no answer: one that hung says so, the exit code means nothing then
+said() {
+    if [ "$RC" = 124 ]; then printf 'mounted.ocfs2 gave no answer within %s s' "$1"; else printf 'exit %s' "$RC"; fi
+}
+
 # --- the result, whole or not at all ----------------------------------------------------
 OID=
 MODE=
@@ -205,8 +216,8 @@ put_result() {
     local tmp why=${3//[![:print:]]/?}
     mkdir -p -- "${RESULT%/*}" 2>/dev/null || return 1
     tmp=$(mktemp "${RESULT%/*}/.ocfs2-fsck-$ID.XXXXXX" 2>/dev/null) || return 1
-    if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nREASON=%s\n' \
-            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${why:0:200}" > "$tmp" &&
+    if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nREASON=%s\n' \
+            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${why:0:200}" > "$tmp" &&
         chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$RESULT"; then
         return 0
     fi
@@ -249,7 +260,7 @@ IFS= read -r size 2>/dev/null < "$ROOT/sys/block/$DM/size" || true
 case $size in ''|*[!0-9]*) refuse "the size of $DM cannot be read" ;; esac
 [ $((size * 512)) -ge "$MIN" ] || refuse "$WWID has $((size * 512)) bytes on this node, the filesystem needs $MIN"
 _bounded 20 mounted.ocfs2 -d "$DEV$WWID"
-[ "$RC" = 0 ] || refuse "the superblock of $WWID could not be read (exit $RC)"
+[ "$RC" = 0 ] || refuse "the superblock of $WWID could not be read ($(said 20))"
 read -r -a fld <<< "$(printf '%s' "$OUT" | sed -n '2p')"
 if [ "${#fld[@]}" -lt 5 ] || [ "${fld[1]}" != o2cb ] || [ "${fld[2]}" != "$CLUSTER" ] || [ "${fld[3]}" != G ]; then
     refuse "$WWID holds no OCFS2 of $CLUSTER with global heartbeat"
@@ -279,7 +290,7 @@ hdr=$(printf '%s' "$OUT" | sed -n '1p')
 row=$(printf '%s' "$OUT" | sed -n '2p')
 col=${hdr%%Nodes*}
 if [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
-    refuse "the slot map of $WWID could not be read (exit $RC)"
+    refuse "the slot map of $WWID could not be read ($(said 20))"
 fi
 nodes=${row:${#col}}
 nodes=${nodes%"${nodes##*[![:space:]]}"}
@@ -310,6 +321,10 @@ trap 'STOPPED=1' TERM INT HUP
 log "fsck.ocfs2 -f $answer of $WWID ($MODE), the output goes to ${LOG#"$ROOT"}"
 rc=0
 fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >> "$LOG" 2>&1 || rc=$?
+# what fsck.ocfs2 asked about, before the line below joins the log
+problems=$(grep -c -E '^\[[A-Z][A-Z0-9_]*\] ' -- "$LOG" 2>/dev/null) || true
+case $problems in ''|*[!0-9]*) problems=- ;; esac
+if [ "$problems" = - ]; then fixed=-; elif [ "$MODE" = repair ]; then fixed=$problems; else fixed=0; fi
 printf 'fsck.ocfs2 ended with exit %s at %s\n' "$rc" "$(date '+%F %T' 2>/dev/null || true)" >> "$LOG" || true
 if [ -n "$STOPPED" ] && [ "$rc" != 0 ]; then
     printf 'the unit was stopped while fsck.ocfs2 ran: exit %s proves no finished run\n' "$rc" >> "$LOG" || true
@@ -318,9 +333,12 @@ if [ -n "$STOPPED" ] && [ "$rc" != 0 ]; then
     log "the unit was stopped while fsck ran on $ID (exit $rc); it needs another check"
     exit 1
 fi
-put_result 'done' "$rc" '' "$(date +%s)" || log "the result could not be written to ${RESULT#"$ROOT"}"
-case $rc in
-    0) log "$ID is clean"; exit 0 ;;
-    1) log "fsck fixed errors on $ID"; exit 0 ;;
+put_result 'done' "$rc" '' "$(date +%s)" "$problems" "$fixed" || log "the result could not be written to ${RESULT#"$ROOT"}"
+case $rc:$problems:$MODE in
+    0:0:*) log "$ID is clean"; exit 0 ;;
+    1:0:*) log "fsck fixed errors on $ID (exit 1)"; exit 0 ;;
+    [01]:-:*) log "fsck ended with exit $rc on $ID; how many problems it found cannot be told, ${LOG#"$ROOT"} can"; exit 0 ;;
+    [01]:*:check) log "fsck reported $problems problem(s) on $ID and changed nothing (check, exit $rc): a repair fixes them"; exit 0 ;;
+    [01]:*:repair) log "fsck repaired $problems problem(s) on $ID (exit $rc)"; exit 0 ;;
     *) log "fsck ended with exit $rc on $ID"; exit 1 ;;
 esac
