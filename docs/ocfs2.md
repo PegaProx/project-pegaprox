@@ -176,7 +176,7 @@ measured; speed figures only as ratios between two setups on the same lab.
 PegaProx keeps a list of kernels OCFS2 ran on, which an administrator extends
 ([Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates)),
 and a kernel check rates a kernel for your own cluster ([Kernel checks](#kernel-checks)).
-The kernels above ran in the lab by hand, so they are not on the list PegaProx ships.
+The kernels above ran in the lab, but none went through a kernel check, so none is on the list PegaProx ships.
 
 ## What the lab covered
 
@@ -204,15 +204,33 @@ covered by tests with simulated nodes only.
 | The image lengths the status reads: a thin disk named as growing (`images_growing`, a warning, critical with its guest running), its storage set to `metadata` through the datastore options, and the disk extended in place with its guest stopped, after which the item cleared | with PegaProx, the extension by hand |
 | Subcluster disks made by PegaProx: made on the node, read back with 128 KiB clusters and subclusters at their full length, and attached; the cost of their first writes against disks Proxmox VE made | with PegaProx |
 | An internal snapshot of a `metadata` disk: the image grew past its preallocated length | with Proxmox VE and QEMU |
-| Node scripts 5 through the update job, and a node with one of its two portals gone logging in again by itself (`pegaprox-ocfs2-retry`) | with the shipped units |
+| Node scripts 3 to 9, each through the update job in 11 to 15 s with nothing remounted, and a node with one of its two portals gone logging in again by itself (`pegaprox-ocfs2-retry`) | with the shipped units |
+| A domain made on one data LUN and three heartbeat LUNs, the data LUN carrying a region from the start | with the node jobs |
+| The region jobs while o2cb runs, with writers on every node: Rebalance to 3, 5 and 4 regions, Release heartbeat LUN, Add heartbeat LUN (a former LUN taken back without mkfs, an empty one formatted) and Repair regions, also with a node down; no write error, the slowest write 81 ms | with the node jobs |
+| Region numbers that differ between the nodes: named in the status, brought in line with one reboot per node | with the node jobs and PegaProx maintenance |
+| Repair regions with the domain down: every datastore unmounted, o2cb started again with the new regions, the datastores away 42 to 46 s | with the node jobs |
+| Check filesystem and repair, offline on every node and back, held through a reboot of the checking node and a restart of PegaProx; a check of a datastore that carries a region; the slots of a datastore raised | with the node jobs |
+| PegaProx restarted while a job ran: the job ended as interrupted and the datastore came back at the next look | with the node jobs |
+| Maintenance of a node: leave and rejoin with an HA guest idle and writing, with a mount held busy and with HA unable to move the guest; a second node refused; the reboot held for an untested kernel | with PegaProx and the shipped units |
+| Node crashes with writers on every node: the node evicted 62 to 66 s after, its heartbeat held back after its boot, allocating writes on the others waiting until the journal replay (up to 76 s), overwrites 5 to 13 s at the eviction | with the shipped units |
+| A node back inside the dead time: never evicted, the others stood still, the status named it, and a clean stop of its heartbeat ended it within 3 s | with the shipped units, the way out by hand |
+| All paths of one node down: it fenced itself and its HA guest ran again with every acknowledged write | with the shipped units, the path loss by hand |
+| The paths of one datastore gone on one node: a guest with pause on error paused, was named in the status and went on after Resume; without it the guest got I/O errors and kept every acknowledged write | with PegaProx, the path loss by hand |
+| The path budget the status works out (50 s), against a path failover of 15.6 s and I/O held 45.7 s with every path gone | with PegaProx |
+| Guest disk timeouts: the check of Linux guests and the set on a guest with a SATA disk, 180 s read back; a Linux guest on VirtIO SCSI through a 68.5 s disk stall without an error | with PegaProx |
+| Fast clone: a VM with 8 GiB of data cloned in under 3 s with every extent shared, copy-on-write keeping source and clone apart, six clones writing at once, nodes running clones crashed with no acknowledged write lost, 66 clones of one template started at once with no lock wait over 1 s | with PegaProx |
+| Guest TRIM: a qcow2 shrank by the space the guest freed, the data that stayed intact | with PegaProx, the trim in the guest |
+| The daily trim: one node trims and the others find it done, a crash during a trim, parts of 8 GiB, a slow part ending the night's run and the next night going on after it | with the shipped units, the slow array by hand |
+| Heartbeat writes held at 0.35 and 0.6 of the dead time, on one region and on two at once: the status named a slow write, a hung one and then the fence risk | with the shipped units, the stalls by hand |
+| Explain during the dead time after a crash, and a support bundle of three nodes (47 s, no password, key or token in it) | with PegaProx |
+| A lowered MTU towards the iSCSI portal on one node (`mtu_differs`) | with PegaProx, the route by hand |
 
-**Not run in the lab yet** with this version of PegaProx: creating a domain whose
-heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
-off half way, the filesystem check and slot jobs,
-the rolling update gate, the fast dead time, taking the domain down for a job,
-the guest disk timeout check and change, the fast clone job, guest recovery, the drive fix, the daily trim unit, the
-heartbeat watch, the lock explanation, the support bundle, the kernel check and the kernel pin guard. The sections on them
-say so again.
+**Not run in the lab yet** with this version of PegaProx: node scripts 10, removing a node
+that is up (at three nodes only its refusal ran), a grow cut off half way, a grow under load
+and the filesystem check after a grow, a change of the dead time and the fast dead time,
+rolling updates with the package step and the canary, guest recovery, the drive fix, the
+journal read of the support bundle on a node back from a crash, the kernel check and the
+kernel pin guard. The sections on them say so again.
 
 ## How it works
 
@@ -241,7 +259,7 @@ A node that crashed and heartbeats again inside the dead time is never evicted: 
 heartbeat the others drop it from one region at a time, for about 2 s each while it starts
 that region anew, never from all regions at once, so they see no node go down. The lock
 manager keeps it as a member with the locks it held, and every datastore stands still on
-the others until its heartbeat stops (twice in the lab, 18 min and 3 min until it was
+the others until its heartbeat stops (three times in the lab, once on purpose: 18 min, 3 min and 7 min until it was
 stopped by hand; with the same region numbers on every node as well). A clean stop of its
 heartbeat evicts it within about a second. So the node bundle holds the heartbeat back
 after a boot until the node is up for longer than the dead time and 15 s
@@ -294,9 +312,9 @@ behind it: free space brings it back, a larger `localalloc` does not.
 That does not remove every stall. Once one metadata change on a node waits for a lock the
 dead node held, the journal of that node waits too, and every other metadata change on
 that volume waits with it: appends, writes into thin or reserved space, new files. In
-the lab these waited 64 to 70 s with a dead time of 60 s. Writes into blocks that are
-already written (overwrites) do not wait; they see one pause at the eviction, 6.5 s in
-the lab. That is why the space allocation mode matters
+the lab these waited 64 to 76 s with a dead time of 60 s, until the journal replay. Writes into
+blocks that are already written (overwrites) do not wait; they see one pause at the
+eviction, 5 to 13 s in the lab. That is why the space allocation mode matters
 ([Space allocation](#space-allocation)).
 
 Each datastore mounts with `errors=remount-ro`: an OCFS2 error turns that mount read-only
@@ -539,13 +557,13 @@ each as the primary array does not acknowledge the outage of the other one.
 
 In the lab one region LUN of four vanished: the region was marked failed, no node fenced,
 and writers on the other datastores saw no error (at most 8 ms). When the LUN came back,
-the region recovered by itself within 8 to 40 s. A region that every node loses at once is
+the region recovered by itself within 3 to 40 s. A region that every node loses at once is
 usually marked failed after about one and a half dead times, not after one, as long as every
 node runs it under the same o2hb number ([Region numbers](#region-numbers)): at half the
 dead time the nodes find that all of them hang on it and the kernel starts the timeout once
 more, and only the I/O errors that follow stop that. Sometimes it fails after one dead time,
 when the negotiation comes too late: the lowest live node, which decides, ran its check 1.5
-to 1.9 s before the other nodes' messages reached it. With a dead time of 60 s, 20 of 21
+to 1.9 s before the other nodes' messages reached it. With a dead time of 60 s, 26 of 27
 such failures in the lab came 91.0 to 96.4 s after the LUN went, one at 61.6 to 64.0 s. Count
 on one dead time where a budget depends on it.
 Where the numbers differ the nodes cannot agree on that, and the region fails after the dead
@@ -835,8 +853,8 @@ timeouts through the QEMU guest agent, on demand:
 
 The status shows `guest_timeouts_unchecked` until this PegaProx checked the domain (the
 result lives in memory and is gone after a restart), then `guest_timeouts_short` for the
-guests below the recommendation. The check ran in the lab and recommended 180 s; set
-has not run there yet.
+guests below the recommendation. The check ran in the lab and recommended 180 s; the set ran on a
+guest with a SATA disk and read back 180 s on all of its disks.
 
 ## Kernel checks
 
@@ -1348,8 +1366,8 @@ disks only. Measured in the lab, 4 KiB writes each into new space, relative to t
 | Mode | What it does | Small first writes | After a node crash |
 |---|---|---|---|
 | `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 1.2 to 1.4 times slower (06.12.2026); subclusters do not make it faster | as thin; the last writes into new space can be lost on the crashed node (below) |
-| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 1.3 times slower (06.12.2026), about as `metadata` | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s; the last writes into reserved space can be lost on the crashed node (below) |
-| `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 6.5 s in the lab |
+| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 1.3 times slower (06.12.2026), about as `metadata` | as thin in one run (writes into reserved space waited 64.6 s with a dead time of 60 s), only the pause at the eviction in another (9.6 s); the last writes into reserved space can be lost on the crashed node (below) |
+| `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 5 to 13 s in the lab |
 | `off`, thin | the disk grows at the end of the image as the guest writes; only with your acknowledgement, see below | 1 | writes into new space wait the whole dead time |
 
 - Overwrites of written blocks cost the same in every mode, and the same as on ext4 on
@@ -1720,7 +1738,9 @@ is critical, and while a dead node is recovered it is a warning at most, since e
 may wait for the dead time then. **Explain** (`GET .../datastores/<storeid>/locks?node=`)
 reads live which file and VM wait, who holds the lock and who else waits on it. The kernel
 keeps lock wait times only with `CONFIG_OCFS2_FS_STATS` (`lock_stats_unavailable`
-otherwise). The explanation has not run in the lab yet.
+otherwise). In the lab, during the dead time after a crash, Explain named the lock the
+writers waited for, its file, the dead node as its holder and the nodes waiting, each call
+in under 2 s.
 
 ## Permissions
 
@@ -2125,7 +2145,7 @@ how to check. Numbers come from the lab ([Tested versions](#tested-versions)).
 `replacement_timeout`; then multipath fails the path and goes on over the other one. In
 the lab (5 + 5 + 5 s) the ping timeout came after 10.5 s, the path failed at 15.6 s and
 writes on the node waited 15.3 s, then I/O went on with no error and no heartbeat or o2net
-line; the guest kept running. The path came back by itself 5 to 12 s after it was reachable again. A clean
+line; the guest kept running. The path came back by itself 5 to about 17 s after it was reachable again. A clean
 logout of one path caused no pause at all.
 
 A node that booted before its array can come up on fewer paths without any path failing:
@@ -2212,10 +2232,10 @@ was removed: `heartbeat_failed_bit_stale` (critical).
 fences. The kernel logs heartbeat I/O errors every 2 s and marks the region failed after
 the dead time, usually after about one and a half dead times when every node lost it and
 runs it under the same o2hb number, sometimes after one dead time when the timeout
-negotiation comes too late (with a dead time of 60 s in the lab 20 of 21 failures came after
+negotiation comes too late (with a dead time of 60 s in the lab 26 of 27 failures came after
 91.0 to 96.4 s, one after 61.6 to 64.0 s; 60.8 to 64.4 s where the numbers differed, see
 [Region numbers](#region-numbers)). In the lab, with one region LUN of four gone, writers
-on the other datastores saw no error (at most 8 ms), and the region recovered by itself 8 to
+on the other datastores saw no error (at most 8 ms), and the region recovered by itself 3 to
 40 s after the LUN came back, on the nodes that had kept its devices. A node that booted
 while the LUN was away sees it only after a rescan of its sessions; the SAN unit and the
 retry timer rescan while a LUN of the domain is missing. Datastores on a lost LUN hang, then
@@ -2325,7 +2345,9 @@ as 0 to n-1, every node needs that reboot. **Check:** the item is gone.
 other storages start again with the nodes; the gate keeps HA in maintenance on each node
 whose datastores are missing. When the SAN is back, the retry timer (about every 4 minutes
 while the SAN unit waits for its LUNs, every 10 minutes once a node is up for half an hour)
-rescans the sessions, mounts and lifts the maintenance. This has not run in the lab.
+rescans the sessions, mounts and lifts the maintenance. The fence of every node has not run
+in the lab. The way back has: after the whole lab restarted, the nodes came up before the
+array, and the retry timer mounted every datastore on each of them 6 to 7 minutes after boot.
 
 **Do:** bring the SAN back, then watch the nodes mount. **Do not:** start OCFS2 guests by
 hand, or mount by hand. **Check:** every datastore mounted on every node, no HA maintenance
@@ -2342,8 +2364,8 @@ at 63 to 66 s with a dead time of 60 s, then lock recovery and journal replay wi
 the dead time is never evicted ([A node came back inside the dead
 time](#a-node-came-back-inside-the-dead-time)); the node bundle holds the heartbeat back
 after a boot for that reason. Until then writers on the other nodes that need something of the dead node wait: in
-the lab 64 to 70 s for appends, new files and writes into thin or reserved space, while
-overwrites of written blocks saw one pause of 6.5 s at the eviction. In an earlier run
+the lab 64 to 76 s for appends, new files and writes into thin or reserved space, while
+overwrites of written blocks saw one pause of 5 to 13 s at the eviction. In an earlier run
 with a dead time of 120 s, a database guest stood still for about 70 s until the eviction
 and then went on with no failed transaction. HA restarts the HA guests of the dead node;
 in the lab the guest was back after 3:28, on the same node, because the node rebooted
@@ -2384,7 +2406,7 @@ is being reported upstream.
 
 **Do:** keep the heartbeat of that node off for longer than the dead time; a clean stop of
 its heartbeat lets the others evict it within about a second. On that node, in this order
-(it worked twice in the lab):
+(it worked three times in the lab):
 
 1. A safety unmask first, so a node that hangs does not stay out for good:
    `systemd-run --on-active=45min systemctl unmask o2cb.service`. It does not outlive a
@@ -2690,7 +2712,7 @@ cannot both pass (`ocfs2_second_node`). After the evacuation the node **leaves**
 domain: a marker in `/run/pegaprox/ocfs2-maint`, then every datastore unmounted through
 its unit. o2cb keeps running, so the heartbeat does not change. The leave needs Proxmox VE
 HA to hold the node in maintenance where HA manages anything; its manager shows that a
-round or more after the request (31 s in the lab), so a node with no guest to move waits
+round or more after the request (18 to 31 s in the lab), so a node with no guest to move waits
 for it, up to 2 minutes, before its leave is planned (`ha_not_in_maintenance` after that).
 While the node is out, the status shows `maint_node_out` and not its unmounted datastores
 as missing, and guest recovery does not take it as target. A leave that was refused,
@@ -2947,7 +2969,7 @@ the speed figures in this guide come from a nested lab and are ratios only.
 | Grow, shrink | grow online, no shrink | grow online behind `ocfs2_online_grow`, no shrink |
 | Hosts | as the ESXi limits say | 3 to 8 per domain, one domain per cluster |
 | Guests per volume | no fixed number of its own | no fixed number; all of them share the stall after a node crash, so several smaller datastores keep it smaller |
-| Out of space | a VM on a thin disk is paused with a question | PegaProx locks its own disk operations at the fill limit; at 100 % QEMU pauses the writing guests (not tested in the lab) |
+| Out of space | a VM on a thin disk is paused with a question | PegaProx locks its own disk operations at the fill limit; at 100 % QEMU pauses the writing guests (in the lab with pause on error on: it went on after a resume once space was freed) |
 | Starting a VM twice | prevented by file locks | not prevented on disk: Proxmox VE config ownership and HA fencing only |
 | Disk timeout in the guest | raised by the guest tools | read and set through the QEMU guest agent |
 | Filesystem check | an offline check of the metadata | Check filesystem: offline on every node, `fsck.ocfs2` on one |
