@@ -14225,7 +14225,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "The snapshot task started: {message, task}, and warning (an English text) when the VM has a qcow2 disk on an OCFS2 storage that keeps snapshots inside the qcow2: while the snapshot exists those images grow at their end again"
           },
           "400": {
             "description": "Bad request"

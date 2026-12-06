@@ -162,7 +162,7 @@ measured; speed figures only as ratios between two setups on the same lab.
 | Part | Needed | Ran in the lab |
 |---|---|---|
 | Proxmox VE | 9.0 or later | 9.2.2, 9.2.25 and 9.3.1, mixed in one domain |
-| Kernel | a Proxmox VE kernel with the OCFS2 modules | 7.0.2-6, 7.0.6-2 and 7.0.14-26, mixed in one domain, crash and journal replay included; PegaProx ships no tested kernel in this version |
+| Kernel | a Proxmox VE kernel with the OCFS2 modules | 7.0.2-6, 7.0.6-2, 7.0.14-26 and 7.0.14-30, mixed in one domain, crash and journal replay included; PegaProx ships no tested kernel in this version |
 | ocfs2-tools | from Debian | 1.8.8-3 |
 | multipath-tools | | 0.11.1-2 |
 | sg3-utils | | 1.48-3+pmx3 |
@@ -193,21 +193,25 @@ covered by tests with simulated nodes only.
 | All paths of one node down | by hand |
 | Space allocation modes, the cost of writing new space, reflink, discard and fstrim | by hand |
 | Snapshot pauses inside the qcow2 and as volume chains | with Proxmox VE |
-| Direct writes that grow a file: the lost write and the old data, and which disk layouts avoid it | by hand, with QEMU |
+| Direct writes that grow a file: the lost write and the old data, and which disk layouts avoid it, also on disks Proxmox VE made with `off` (one write lost) and with `metadata` (none) | by hand, with QEMU |
 | io_uring failing on OCFS2 over multipath | with QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
 | A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers; the grow refused with one path down | with the rescan and grow jobs |
 | The local alloc window of each node in df, and the fill level below the limit | by hand and with PegaProx |
 | A datastore filled to its fill limit and to 100 %: the lock, the 409 of every guest route, a guest paused at ENOSPC with pause on error and resumed, and an evacuation of a running VM | with PegaProx |
+| The image lengths the status reads: a thin disk named as growing (`images_growing`, a warning, critical with its guest running), its storage set to `metadata` through the datastore options, and the disk extended in place with its guest stopped, after which the item cleared | with PegaProx, the extension by hand |
+| Subcluster disks made by PegaProx: made on the node, read back with 128 KiB clusters and subclusters at their full length, and attached; the cost of their first writes against disks Proxmox VE made | with PegaProx |
+| An internal snapshot of a `metadata` disk: the image grew past its preallocated length | with Proxmox VE and QEMU |
+| Node scripts 5 through the update job, and a node with one of its two portals gone logging in again by itself (`pegaprox-ocfs2-retry`) | with the shipped units |
 
 **Not run in the lab yet** with this version of PegaProx: creating a domain whose
 heartbeat sits on the data LUNs, the region jobs, removing a node that is up, a grow cut
 off half way, the filesystem check and slot jobs,
 maintenance with leave and rejoin, the reboot and rolling update gates, the fast dead time, taking the domain down for a job,
-the guest disk timeout check and change, subcluster disks, the fast clone job, guest recovery, the drive fix, the image
-lengths the status reads, the daily trim unit, the heartbeat watch, the lock explanation, the support bundle, the kernel check
-and the kernel pin guard. The sections on them say so again.
+the guest disk timeout check and change, the fast clone job, guest recovery, the drive fix, the daily trim unit, the
+heartbeat watch, the lock explanation, the support bundle, the kernel check and the kernel pin guard. The sections on them
+say so again.
 
 ## How it works
 
@@ -254,8 +258,11 @@ volume is too small for that. df counts the part of a window a node has not used
 used space, and the fill level adds the whole window of a node that holds none yet
 ([Fill level](#fill-level)). In the lab a writer that allocates new space stalled for the
 whole dead time after a node crash when it had to refill a small window; with a 4096 MB
-window the same writers saw one pause of 10.8 to 12.1 s. `localalloc_window_moves` says
-when a window is too small for the load.
+window the same writers saw one pause of 10.8 to 12.1 s. A window moves once for each
+window of new space a node takes. `localalloc_window_moves` is a warning while the window the
+mount set is below the recommendation; a window at its full size that moves is bulk
+allocation (a disk move, a restore, a clone, a guest filling new space) and only a note, since
+a larger window would not change it.
 
 Near full the kernel shrinks the windows by itself (`fs/ocfs2/localalloc.c`): each new
 window that finds too little free space, or no free run of its size, gets half the size
@@ -1245,9 +1252,15 @@ The two differ with the kernel issue of growing images ([Space allocation](#spac
 
 - **Inside the qcow2**, a snapshot shares every cluster of the disk with the image, so each
   later write that changes one takes a new cluster at the end of the file, with `metadata`
-  too. While a snapshot exists the image grows again and its writes are exposed. The same
-  holds for a backup tool that takes a snapshot of the VM first, for as long as the snapshot
-  is there.
+  too. While a snapshot exists the image grows again and its writes are exposed. Measured on
+  the lab on 06.12.2026: taking the snapshot put 64 KiB at the end of a 4 GiB `metadata`
+  image, a 256 MiB direct write after it grew the image 256 MiB past its preallocated length,
+  and deleting the snapshot left that length (the freed clusters lie inside the file). The
+  same holds for a backup tool that takes a snapshot of the VM first, for as long as the
+  snapshot is there. The status names the VMs with such a snapshot
+  (`snapshots_expose_writes`, a warning, critical while one runs with cache none or
+  directsync), and a snapshot taken through PegaProx answers with a `warning` saying so.
+  Delete a snapshot you do not need.
 - **As a volume chain**, the guest writes into a new overlay file. Proxmox VE creates it with
   the preallocation of the storage (and with 128 KiB clusters and subclusters), so with
   `metadata` the overlay has its full length from the start and stays clear of the issue.
@@ -1262,20 +1275,23 @@ disks only. Measured in the lab, 4 KiB writes each into new space, relative to t
 
 | Mode | What it does | Small first writes | After a node crash |
 |---|---|---|---|
-| `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 8.2 times slower; 1.3 times with subclusters | as thin |
-| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 6.1 times slower | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s |
+| `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 1.2 to 1.4 times slower (06.12.2026); subclusters do not make it faster | as thin |
+| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 1.3 times slower (06.12.2026), about as `metadata` | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s |
 | `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 6.5 s in the lab |
 | `off`, thin | the disk grows at the end of the image as the guest writes; only with your acknowledgement, see below | 1 | writes into new space wait the whole dead time |
 
 - Overwrites of written blocks cost the same in every mode, and the same as on ext4 on
   the same array. Sequential first writes of thin reached 93 % of ext4.
-- `metadata` and `falloc` write into scattered holes, the slowest pattern on OCFS2:
-  16384 small writes into empty space took 126.5 s with `metadata`, 93.3 s with `falloc`
-  and 15.4 s thin. With 128 KiB clusters and subclusters `metadata` took 20.0 s, measured on
-  images of that layout made by hand: it is the layout the datastore option **Subclusters**
-  gives the disks PegaProx makes ([Subcluster disks](#subcluster-disks)), and the one
-  Proxmox VE gives every overlay of a volume chain. `metadata` is what Proxmox VE uses for
-  Directory storages by default. The status names the mode of each storage
+- Measured on the lab on 06.12.2026, 16384 small writes each into a new MiB
+  (`qemu-img bench`, cache none, aio native, the guest stopped) on two nodes with two
+  kernels: `metadata` took 17.8 to 19.0 s, thin 13.6 to 14.8 s. With 128 KiB clusters and
+  subclusters `metadata` took 20.3 to 20.9 s, so subclusters do not make a `metadata` disk
+  faster; thin with them took 8.4 s, the fastest layout. That is the layout the datastore
+  option **Subclusters** gives the disks PegaProx makes ([Subcluster disks](#subcluster-disks)),
+  and the one Proxmox VE gives every overlay of a volume chain. `falloc`, measured the same
+  way on one node: 18.3 s against 19.2 s for `metadata` and 14.1 s thin. The figures
+  measured on 01.12.2026 (6 to 8 times thin) did not hold when measured again. `metadata` is what Proxmox VE uses for Directory
+  storages by default. The status names the mode of each storage
   (`storage_preallocation_mode`).
 - `falloc` keeps the datastore from running full under a guest. It needs unwritten extents
   in the filesystem (`falloc_needs_unwritten`).
@@ -1312,7 +1328,10 @@ warning `preallocation_exposes_writes`; the datastore options route asks the sam
 that keeps a storage with `off` says so in its plan. A storage that makes thin disks is
 critical in the status (`preallocation_exposes_writes`), and its datastore row offers
 **Set to qcow2 metadata** (`PUT .../datastores/<storeid>/options` with
-`{"preallocation": "metadata"}`).
+`{"preallocation": "metadata"}`). A change of the preallocation is synchronous and runs no
+job: the route sets the storage in Proxmox VE first and the database second, and answers
+200 (`affects: new disks only`) once both are written; the audit log has it as
+`ocfs2.datastore.options`. Only a change of the daily trim runs a job.
 
 **Images that still grow.** A new preallocation reaches new disks only. The status compares
 the length of every qcow2 and raw file on a datastore with the virtual size Proxmox VE gives
@@ -1330,7 +1349,9 @@ guests. The ways out, as measured in the lab:
   `qemu-img measure -O qcow2 old.qcow2` (its fully allocated size) and extend the file to it
   with `truncate -s <size> old.qcow2`. No data is written; qcow2 takes its next clusters from
   inside the file. This was tested with the image closed only. It repairs nothing that was
-  lost before, and growth past that size, such as internal snapshots, is exposed again.
+  lost before, and growth past that size, such as internal snapshots, is exposed again
+  (`snapshots_expose_writes`, see
+  [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain)).
 
 `qemu-img resize --preallocation=metadata` does not help: it preallocates only the new range.
 PegaProx does not extend images itself in this version.
@@ -1341,14 +1362,22 @@ Proxmox VE makes a new qcow2 disk with 64 KiB clusters, and its API takes no qco
 With the datastore option **Subclusters** (`subclusters`, off by default) PegaProx makes
 the new qcow2 disks of its own calls (create VM, add disk, a config change that adds one)
 on the node itself, with 128 KiB clusters split into subclusters (`extended_l2`), and
-then attaches them. That avoids the zero fill around a first write: in the lab small first
-writes on thin got 1.8 times faster, level with thin on ext4. Whatever refuses or fails on
+then attaches them. That avoids the zero fill around a first write, which helps thin disks:
+in the lab small first writes on thin got 1.8 times faster, level with thin on ext4, and
+on 06.12.2026 thin took 8.4 s with subclusters against 13.6 to 14.8 s without. Disks with
+`metadata`, the default, gain nothing from it: they took 20.3 to 20.9 s with subclusters
+against 17.8 to 19.0 s with 64 KiB clusters ([Space allocation](#space-allocation)), so the
+option stays off by default. Whatever refuses or fails on
 the way falls back to Proxmox VE's own allocation of the same drive, and the answer says
 so. A call that gets no answer, or an answer that does not say how it ended (a proxy that
 lost the node behind it, such as 596 from pveproxy), may still be carried out: PegaProx
 deletes no disk it made then and names each one in the answer. Disks made in the Proxmox
 VE GUI keep 64 KiB; on a volume-chain storage Proxmox VE 9.3 gives every snapshot overlay
-this layout by itself. Subcluster disks made by PegaProx have not run in the lab yet.
+this layout by itself. A disk PegaProx makes gets the modes Proxmox VE gives its own: 0640
+for the image, and 0740 for a VM folder it has to make (`images/<vmid>`). Subcluster disks
+made by PegaProx ran in the lab on 06.12.2026: made on the node, read back with 128 KiB
+clusters and subclusters at their full length, attached, and named in the answer
+(`ocfs2_subclusters`).
 
 ### Discard and the daily trim
 
@@ -1719,7 +1748,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kernel_pin_guard_pinned` | info | PegaProx pinned the tested kernel of a node while the one it would boot is not tested. | Nothing; the pin goes once that kernel is tested on this cluster. Where the node's own boot default holds it, the message says so: lift it by hand. |
 | `kernel_untested` | warning or info | A node runs a kernel series that is not on the tested list, in a release no check on this cluster rated. Info while PegaProx ships no tested kernel. | Check it on this cluster: [Kernel checks](#kernel-checks) |
 | `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
-| `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed': critical while the last line is younger than 24 hours or a disk still runs io_uring. | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
+| `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed', told by the error it names. EIO (`bytes = -5`) is io_uring on OCFS2 over multipath: critical while the last line is younger than 24 hours or a disk still runs io_uring. ENOSPC (`bytes = -28`) is a datastore that ran out of space during a direct write: a warning. Any other error is a warning that names it. | EIO: [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio); ENOSPC: [A datastore runs full](#a-datastore-runs-full) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -1738,7 +1767,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kq_running` | info | A kernel check runs on a node. | Nothing. |
 | `localalloc_below_recommendation` | warning | A datastore mounts with a smaller local alloc window than recommended (the size the mount set, not one the kernel shrank). | The window is set at mount time from the fstab line; after a grow or a node change it can lag. It only costs stall time after a crash ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
 | `localalloc_throttled` | warning or info | The kernel shrank the local alloc window of a datastore or switched it off: too little free space for a whole window, or no free run of its size. It names the fill level where the datastore is filling up; info once the kernel lifted the throttle and the size only waits for the next window move. A datastore mounted without a window is a warning too. | Free space on the datastore; a larger `localalloc` does not help ([Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window)). |
-| `localalloc_window_moves` | warning or info | The local alloc window keeps moving: it is too small for this load. Info where the kernel keeps the window small while free space is low. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
+| `localalloc_window_moves` | warning or info | The local alloc window moved since the last look. A warning where the mount set it below the recommendation: it is too small for this load. Info where it runs at its full size (bulk allocation such as a disk move, a restore or a clone, which a larger window would not change) or where the kernel keeps it small while free space is low. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
 | `lock_mean_slow` | info | Cluster locks of a datastore took long on average. | A note only. |
 | `lock_stats_unavailable` | info | The kernel keeps no OCFS2 lock statistics (`CONFIG_OCFS2_FS_STATS`). | Nothing; only busy locks are counted. |
 | `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
@@ -1782,6 +1811,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `scripts_outdated` | warning | A node runs other node scripts than this PegaProx ships: another version, none, or another build of the same version. | Update node scripts ([The node scripts](#the-node-scripts)). |
 | `slots_no_spare` | warning | A datastore has as many slots as the domain has nodes. | Raise its slots before adding a node ([Growth and node slots](#growth-and-node-slots)). |
 | `slots_too_few` | critical | A datastore has fewer slots than the domain has nodes. | [Add or remove a node](#add-or-remove-a-node) |
+| `snapshots_expose_writes` | critical or warning | VMs with internal snapshots have qcow2 disks on a datastore: while a snapshot exists their images grow at their end again, also with `metadata`, which the current kernels can lose writes of; critical while such a guest runs with cache none or directsync. Storages with volume chains are not counted. | Delete the snapshots you do not need ([Disk images that still grow](#disk-images-that-still-grow)). |
 | `snapshots_internal` | info | A storage keeps snapshots inside the qcow2. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
 | `snapshots_volume_chain` | info | A storage keeps snapshots as volume chains. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
 | `storage_content_unsupported` | warning | A storage on a datastore takes more than images. | Set its content to images. |
@@ -2184,7 +2214,9 @@ lifted its HA maintenance.
 ### A datastore runs full
 
 **Shows as:** `fill_level` (warning from 80 %, critical at 95 %), `fill_locked` (critical,
-at the fill limit), `kmsg_thin_space_exhausted` when the array runs out.
+at the fill limit), `kmsg_thin_space_exhausted` when the array runs out, and
+`kmsg_direct_io_failed` with ENOSPC (`bytes = -28`) once a direct write found the
+datastore full.
 
 **Happens by itself:** at the fill limit PegaProx refuses its own operations that add a
 disk there. When the filesystem is really full, QEMU pauses the guests that write, on every
@@ -2438,9 +2470,10 @@ only then lift the pin with `proxmox-boot-tool kernel unpin`.
 
 ### Guest disks with the wrong aio
 
-**Shows as:** `disk_io_uring`, `kmsg_direct_io_failed` (critical while the last
-"Direct IO failed" line is younger than 24 hours or a disk still runs io_uring, then a
-warning until the node reboots).
+**Shows as:** `disk_io_uring`, `kmsg_direct_io_failed` with EIO (`bytes = -5`; critical
+while the last such line is younger than 24 hours or a disk still runs io_uring, then a
+warning until the node reboots). The same item with ENOSPC (`bytes = -28`) is a full
+datastore, not io_uring ([A datastore runs full](#a-datastore-runs-full)).
 
 **Do:** let the aio auto-fix switch the stopped guests, or use the one-click fix; then
 stop and start each running guest that is listed (a reboot inside it applies nothing,
@@ -2451,7 +2484,8 @@ turns into a warning after 24 hours without new lines.
 
 **Shows as:** `preallocation_exposes_writes` (critical, the storage makes thin disks),
 `images_growing` (critical while a running guest writes to one with cache none or
-directsync, else a warning).
+directsync, else a warning), `snapshots_expose_writes` (VMs with internal snapshots, the
+same severities).
 
 **Happens by itself:** nothing. On the current kernels a write that grows such an image can
 be lost without any error, and the image can show old data of deleted files
@@ -2461,9 +2495,13 @@ be lost without any error, and the image can show old data of deleted files
 `preallocation metadata` in the datastore options; new disks then have their full length.
 Then the images the status lists: move them to a datastore with `metadata` while their guests
 run (**Move disk**), or stop the guest and convert or extend the image as
-[Space allocation](#space-allocation) says. Start with the disks of running guests.
+[Space allocation](#space-allocation) says. Start with the disks of running guests. For
+`snapshots_expose_writes`: delete the snapshots that are not needed (a backup tool that
+leaves its snapshot behind counts too). On a datastore with volume chains each snapshot gets
+an overlay of its own with the preallocation of the storage instead; that was read in the
+Proxmox VE source, not run in the lab yet.
 **Do not:** extend the file of an image whose guest runs, or set cache=unsafe to get away
-from O_DIRECT. **Check:** both items gone in the next look; an image with internal snapshots
+from O_DIRECT. **Check:** the items gone in the next look; an image with internal snapshots
 grows again until they are deleted.
 
 ### A storage setting was changed in Proxmox VE
