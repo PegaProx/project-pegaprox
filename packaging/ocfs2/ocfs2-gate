@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 9
+# PegaProx OCFS2 node bundle 10
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
@@ -191,17 +191,17 @@ on_its_map() {
 }
 
 # 4 KiB with O_DIRECT|O_DSYNC into a file of its own and read back the same way: the IO
-# path the guests take. Run behind _bounded, a write that hangs counts as failed
+# path the guests take. Run behind _bounded, a write that hangs counts as failed. The file
+# stays and is overwritten in place, as a guest overwrites its disk: a new file and a delete
+# each run were metadata changes in the root directory of every datastore, and one that a
+# path loss cut off aborted the node's journal there, which kept the root directory locked
+# for every node until a reboot
 # shellcheck disable=SC2317,SC2329 # through _bounded
 _odirect() {
-    local f=$1 rc=1
-    rm -f -- "$f"
-    if head -c 4096 /dev/zero | tr '\0' P | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync status=none &&
-        dd if="$f" bs=4096 count=1 iflag=direct status=none | cmp -s - <(head -c 4096 /dev/zero | tr '\0' P); then
-        rc=0
-    fi
-    rm -f -- "$f"
-    return "$rc"
+    local f=$1 tok
+    tok="$NODE $EPOCHREALTIME $$"
+    printf '%-4095s\n' "$tok" | dd of="$f" bs=4096 count=1 iflag=fullblock oflag=direct,dsync conv=notrunc status=none &&
+        [ "$(dd if="$f" bs=4096 count=1 iflag=direct status=none)" = "$(printf '%-4095s' "$tok")" ]
 }
 
 ha_state() {
