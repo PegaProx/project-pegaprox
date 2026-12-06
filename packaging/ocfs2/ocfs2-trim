@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 6
+# PegaProx OCFS2 node bundle 7
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -10,7 +10,8 @@
 #
 # Per datastore, in order: off in /etc/pegaprox/ocfs2/reclaim, not mounted (or not on its
 # map), mounted read-only, the map takes no discard, the mount hangs, another node trims it
-# right now (busy), one did within 20 hours (done-elsewhere); then fstrim. What came of it
+# right now (busy), one did within 20 hours (done-elsewhere); then fstrim, in parts (slow when
+# a part took too long and ended the run). What came of it
 # goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx. A
 # .conf it cannot read whole is a failure of that datastore and the next one goes on.
 # Exits 1 only when every datastore failed.
@@ -28,6 +29,13 @@ STATE_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
 # a day minus the timer's spread: tonight's run on another node counts, yesterday's does not
 FRESH=72000
 TRIM_FOR=7200
+# fstrim holds every allocating write of every node of the volume until it ends, which on an
+# array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
+# at most PARTS_MAX of them), the next part waits as long as the last one took, and a part
+# slower than SLOW_PART ends the night's run
+PART_BYTES=8589934592
+PARTS_MAX=1024
+SLOW_PART=30
 
 WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
@@ -170,7 +178,9 @@ dm_of() {
 
 # behind _bounded, which keeps only stdout
 # shellcheck disable=SC2317,SC2329
-_fstrim() { fstrim -v -- "$1" 2>&1; }
+_fstrim_part() { fstrim -v -o "$2" -l "$3" -- "$1" 2>&1; }
+# shellcheck disable=SC2317,SC2329
+_fssize() { stat -f -c '%b %S' -- "$1"; }
 # shellcheck disable=SC2317,SC2329
 _statfs() { stat -f -c %T -- "$1"; }
 
@@ -207,7 +217,7 @@ last_from_state() {
 }
 
 trim_one() {
-    local id=$1 f mp what fstype opts got lk max bytes stamp tmp prev
+    local id=$1 f mp what fstype opts got lk max bytes stamp tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut
     f=$CONF_DIR/$id.conf
     RESULT=failed; ERROR=
     last_from_state "$id"
@@ -250,23 +260,56 @@ trim_one() {
     else
         read -r LAST_AT LAST_BY LAST_BYTES <<< "$prev"
     fi
-    _bounded "$TRIM_FOR" _fstrim "$mp"
-    if [ "$RC" != 0 ]; then
+    _bounded 10 _fssize "$ROOT$mp"
+    blocks=; bsize=
+    read -r blocks bsize <<< "$OUT"
+    if [ "$RC" != 0 ] || ! [[ $blocks =~ ^[1-9][0-9]{0,17}$ ]] || ! [[ $bsize =~ ^[1-9][0-9]{0,8}$ ]]; then
         exec {lk}>&-
-        if [ "$RC" = 124 ]; then ERROR="fstrim did not end within ${TRIM_FOR}s"; else ERROR=$(printf '%s' "$OUT" | head -n 1); fi
+        ERROR="the size of $mp cannot be read"
         return 0
     fi
-    bytes=$(printf '%s' "$OUT" | sed -n 's/.*(\([0-9]\{1,20\}\) bytes) trimmed.*/\1/p' | head -n 1)
-    if [ -z "$bytes" ]; then
+    size=$((blocks * bsize))
+    part=$PART_BYTES
+    [ $((size / PARTS_MAX)) -le "$part" ] || part=$(( (size + PARTS_MAX - 1) / PARTS_MAX ))
+    parts=$(( (size + part - 1) / part ))
+    # each night begins one part further on: a run a slow part ended leaves the rest to the
+    # nights after it, not the same part again
+    first=$(( NOW / 86400 % parts ))
+    bytes=0; slow=; done_parts=0; began=$SECONDS
+    while [ "$done_parts" -lt "$parts" ]; do
+        left=$((TRIM_FOR - (SECONDS - began)))
+        if [ "$left" -le 0 ]; then RC=124; break; fi
+        t0=$SECONDS
+        _bounded "$left" _fstrim_part "$mp" "$(( (first + done_parts) % parts * part ))" "$part"
+        [ "$RC" = 0 ] || break
+        cut=$(printf '%s' "$OUT" | sed -n 's/.*(\([0-9]\{1,20\}\) bytes) trimmed.*/\1/p' | head -n 1)
+        if [ -z "$cut" ]; then RC=silent; break; fi
+        bytes=$((bytes + cut))
+        took=$((SECONDS - t0))
+        done_parts=$((done_parts + 1))
+        if [ "$took" -gt "$SLOW_PART" ]; then slow=$took; break; fi
+        # the writers of every node waited that long; they get as long again before the next part
+        if [ "$done_parts" -lt "$parts" ] && [ "$took" -gt 0 ]; then sleep "$took"; fi
+    done
+    if [ "$RC" != 0 ]; then
         exec {lk}>&-
-        ERROR="fstrim said nothing of what it trimmed"
+        case $RC in
+            124) ERROR="fstrim did not end within ${TRIM_FOR}s" ;;
+            silent) ERROR="fstrim said nothing of what it trimmed" ;;
+            *) ERROR=$(printf '%s' "$OUT" | head -n 1) ;;
+        esac
         return 0
     fi
     # the stamp goes in whole: written next to it, then renamed, which the cluster sees at once
     tmp=$stamp.$HOST
     if printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes" > "$tmp" && mv -f -T -- "$tmp" "$stamp"; then
         LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
-        RESULT=trimmed
+        if [ -n "$slow" ]; then
+            RESULT=slow
+            ERROR="part $done_parts of $parts took ${slow}s, so the rest follows on the next nights"
+        else
+            RESULT=trimmed
+        fi
     else
         rm -f -- "$tmp"
         ERROR="trimmed, but the stamp on $mp could not be written"

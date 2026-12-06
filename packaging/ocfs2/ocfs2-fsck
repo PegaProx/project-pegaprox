@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 6
+# PegaProx OCFS2 node bundle 7
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
@@ -22,7 +22,8 @@
 # fixes and after a repair that made them. Each problem fsck.ocfs2 asks about is a line of
 # its own, "[CODE] what it found ... Fix it? n" (y with -y), so the result counts them:
 # PROBLEMS the lines it asked, FIXED those a repair answered yes to (all of them, -y), 0
-# for a check. A log that cannot be read leaves both at -.
+# for a check, COSMETIC those of PROBLEMS of the kinds a volume in use always shows
+# (CHAIN_EMPTY, DX_TREE_MISSING). A log that cannot be read leaves them at -.
 #
 # A stop of the unit (a shutdown) waits for fsck. When one came while fsck ran and fsck
 # then ends with anything but 0, the result says STATE=stopped: fsck.ocfs2 also exits 1 when
@@ -216,8 +217,8 @@ put_result() {
     local tmp why=${3//[![:print:]]/?}
     mkdir -p -- "${RESULT%/*}" 2>/dev/null || return 1
     tmp=$(mktemp "${RESULT%/*}/.ocfs2-fsck-$ID.XXXXXX" 2>/dev/null) || return 1
-    if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nREASON=%s\n' \
-            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${why:0:200}" > "$tmp" &&
+    if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nCOSMETIC=%s\nREASON=%s\n' \
+            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${7:-}" "${why:0:200}" > "$tmp" &&
         chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$RESULT"; then
         return 0
     fi
@@ -324,6 +325,11 @@ fsck.ocfs2 -f "$answer" "$DEV$WWID" < /dev/null >> "$LOG" 2>&1 || rc=$?
 # what fsck.ocfs2 asked about, before the line below joins the log
 problems=$(grep -c -E '^\[[A-Z][A-Z0-9_]*\] ' -- "$LOG" 2>/dev/null) || true
 case $problems in ''|*[!0-9]*) problems=- ;; esac
+# of those, the kinds a volume in use always shows on the current kernels: allocator chains
+# the kernel emptied in place, and a directory without its index (the system directory mkfs
+# makes). fsck asks about them, but no data is at risk
+cosmetic=$(grep -c -E '^\[(CHAIN_EMPTY|DX_TREE_MISSING)\] ' -- "$LOG" 2>/dev/null) || true
+case $cosmetic in ''|*[!0-9]*) cosmetic=- ;; esac
 if [ "$problems" = - ]; then fixed=-; elif [ "$MODE" = repair ]; then fixed=$problems; else fixed=0; fi
 printf 'fsck.ocfs2 ended with exit %s at %s\n' "$rc" "$(date '+%F %T' 2>/dev/null || true)" >> "$LOG" || true
 if [ -n "$STOPPED" ] && [ "$rc" != 0 ]; then
@@ -333,7 +339,7 @@ if [ -n "$STOPPED" ] && [ "$rc" != 0 ]; then
     log "the unit was stopped while fsck ran on $ID (exit $rc); it needs another check"
     exit 1
 fi
-put_result 'done' "$rc" '' "$(date +%s)" "$problems" "$fixed" || log "the result could not be written to ${RESULT#"$ROOT"}"
+put_result 'done' "$rc" '' "$(date +%s)" "$problems" "$fixed" "$cosmetic" || log "the result could not be written to ${RESULT#"$ROOT"}"
 case $rc:$problems:$MODE in
     0:0:*) log "$ID is clean"; exit 0 ;;
     1:0:*) log "fsck fixed errors on $ID (exit 1)"; exit 0 ;;
