@@ -1235,6 +1235,14 @@ def _import_items(p, d, nodes, sbs, size, kept=None):
                     f"takes over only a filesystem of this domain."))
     if not fs['global']:
         p.add(_item('import_not_global', 'refusal', 'The OCFS2 was formatted for local heartbeat, not global.'))
+    # the direct I/O of the guests needs unwritten extents; one whose features were not told is
+    # left to the status after the import, which reads them from the mount
+    feats = first.get('features')
+    if isinstance(feats, str) and feats.strip() and 'unwritten' not in feats.split():
+        p.add(_item('import_needs_unwritten', 'refusal',
+                    'The OCFS2 was formatted without unwritten extents, which the direct I/O of the guests needs '
+                    '(mkfs.ocfs2 sets them by default). Add them with tunefs.ocfs2 --fs-features=unwritten while '
+                    'it is unmounted on every node, then import it.'))
     # heartbeat regions count: a region volume taken over as a datastore twice is the same disaster
     in_db = ocfs2_state.uuids_in_use()
     if fs['uuid'] in in_db and not (kept and kept['uuid'] == fs['uuid']):

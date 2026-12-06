@@ -79,6 +79,7 @@ TITLES = {
     'mp_prio_flat': 'path priorities do not follow the ALUA states',
     'mp_group_switching': 'path groups keep switching',
     'paths_differ_between_nodes': 'the nodes see a LUN on different numbers of paths',
+    'datastore_no_unwritten': 'a datastore has no unwritten extents',
 }
 INFO_TITLES = {
     'datastore_disks_without_discard': 'guest disks pass no discards to a datastore with guest TRIM',
@@ -965,6 +966,11 @@ def refcount_items(domain, readable):
             out.append(item('datastore_no_refcount', 'info',
                             f"{ds.get('storeid')} was formatted without the refcount feature: no fast clone there.",
                             storage=ds.get('storeid')))
+        if feats and feats.get('unwritten') is False:
+            out.append(item('datastore_no_unwritten', 'warning',
+                            f"{ds.get('storeid')} was formatted without unwritten extents, which the direct I/O of "
+                            f"the guests needs: add them with tunefs.ocfs2 --fs-features=unwritten while it is "
+                            f"unmounted on every node.", storage=ds.get('storeid')))
     return out, view
 
 

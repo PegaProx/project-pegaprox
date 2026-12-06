@@ -641,6 +641,29 @@ def test_a_storage_inside_the_new_mountpoint_refuses_its_id(db, monkeypatch):
     assert 'mountpoint_taken' in {r['code'] for r in p['refusals']}
 
 
+@pytest.mark.parametrize('features,refused', [('sparse refcount', True), ('sparse refcount unwritten', False),
+                                              ('', False)])
+def test_an_ocfs2_without_unwritten_extents_is_not_taken_over(lost, features, refused):
+    # the direct I/O of the guests needs them; features nobody told are left to the status
+    lost.c.formatted[N.DATA]['features'] = features
+    p = plan(lost, 'datastore-import', IMPORT).public()
+    said = [r['message'] for r in p['refusals'] if r['code'] == 'import_needs_unwritten']
+    assert bool(said) is refused
+    if refused:
+        assert 'tunefs.ocfs2 --fs-features=unwritten' in said[0]
+
+
+def test_a_datastore_without_unwritten_extents_is_named_in_the_status():
+    from pegaprox.core import ocfs2_datapath as DP
+    dom = {'datastores': [{'storeid': 'old', 'uuid': 'A' * 32, 'fs_features': 'sparse refcount'},
+                          {'storeid': 'new', 'uuid': 'B' * 32, 'fs_features': 'sparse refcount unwritten'}]}
+    items, view = DP.refcount_items(dom, {})
+    assert [(i['code'], i['severity'], i['storage']) for i in items] == [('datastore_no_unwritten', 'warning', 'old')]
+    assert view['old']['unwritten'] is False and view['new']['unwritten'] is True
+    from pegaprox.background import ocfs2_health as H
+    assert 'datastore_no_unwritten' in H.titles()
+
+
 def test_an_ocfs2_for_local_heartbeat_is_not_taken_over(lost):
     lost.c.formatted[N.DATA]['global'] = False
     p = plan(lost, 'datastore-import', IMPORT).public()
