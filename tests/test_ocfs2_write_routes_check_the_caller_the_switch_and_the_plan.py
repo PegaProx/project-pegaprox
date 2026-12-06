@@ -79,6 +79,9 @@ def world(api, seed, monkeypatch):
         seed.db.save_user(name, {**seed.db.get_user(name), 'password_salt': salt, 'password_hash': digest})
     c = Cluster(domain=True)
     env = make_env(monkeypatch, c, storages=WITH_DATASTORE)
+    # the datastore job alone: with online region changes on, a create also moves the regions,
+    # which the region tests cover
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     api.set_manager(CID, env.mgr)
     db_domain()
     w = type('W', (), {})()

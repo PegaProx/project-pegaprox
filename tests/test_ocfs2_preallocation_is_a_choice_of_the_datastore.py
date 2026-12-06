@@ -37,6 +37,9 @@ IMPORT = {'wwid': N.DATA, 'storeid': 'ocfsdata', 'snapshot_mode': 'internal'}
 def env(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=WITH_DATASTORE)
     db_domain()
+    # the datastore job alone: with online region changes on, a create also moves the regions,
+    # which the region tests cover
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 
@@ -44,6 +47,7 @@ def env(db, monkeypatch):
 def lost(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=[dict(s) for s in WITH_DATASTORE])
     db_domain(datastore=False)
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 

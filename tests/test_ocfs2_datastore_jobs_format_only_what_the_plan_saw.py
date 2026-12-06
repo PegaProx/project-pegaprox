@@ -30,6 +30,9 @@ NEW = {'wwid': N.FREE, 'storeid': 'ocfsnew', 'slots': 0, 'snapshot_mode': 'inter
 def env(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=WITH_DATASTORE)
     db_domain()
+    # the datastore job alone: with online region changes on, a create also moves the regions,
+    # which the region tests cover
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 
@@ -212,6 +215,7 @@ def lost(db, monkeypatch):
     """The database lost the datastore; the nodes and Proxmox VE still have it."""
     e = make_env(monkeypatch, Cluster(domain=True), storages=WITH_DATASTORE)
     db_domain(datastore=False)
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 
@@ -358,6 +362,7 @@ def test_another_ocfs2_at_the_mountpoint_refuses_an_import(lost):
 def test_an_import_onto_a_new_storage_creates_it(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=PLAIN)
     db_domain(datastore=False)
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     row = run_job(e, 'datastore-import', IMPORT)
     assert row['state'] == 'done', row
     assert _storage(e, 'ocfsdata')['path'] == '/mnt/pve/ocfsdata'
