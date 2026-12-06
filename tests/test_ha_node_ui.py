@@ -233,7 +233,7 @@ class _NodeHaServer(_FakeServer):
             self.unsafe = False
         if fencing is not None:
             self.fencing = fencing
-        return 200, {'message': 'HA-Konfiguration gespeichert', 'status': self.ha_status()}
+        return 200, {'message': 'HA settings saved', 'status': self.ha_status()}
 
     def agent_check(self):
         if self.check_refusal:
@@ -305,7 +305,7 @@ class _NodeHaServer(_FakeServer):
                              **(self.disable or {}))
         if method == 'POST' and sub == '/enable':
             self.ha_enabled = True
-            return 200, {'message': 'High Availability aktiviert', 'status': self.ha_status()}
+            return 200, {'message': 'High availability enabled', 'status': self.ha_status()}
         return 404, {'error': 'not mocked'}
 
     def handle(self, route):

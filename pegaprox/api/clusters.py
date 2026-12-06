@@ -4408,7 +4408,7 @@ def enable_ha(cluster_id):
     log_audit(usr, 'ha.enabled', f"HA enabled for cluster {mgr.config.name}", cluster=mgr.config.name)
     
     return jsonify({
-        'message': 'High Availability aktiviert',
+        'message': 'High availability enabled',
         'status': mgr.get_ha_status()
     })
 
@@ -4753,7 +4753,7 @@ def update_ha_config(cluster_id):
                                               f"{fencing_change}", cluster=manager.config.name)
 
     return jsonify({
-        'message': 'HA-Konfiguration gespeichert',
+        'message': 'HA settings saved',
         'status': manager.get_ha_status()
     })
 
@@ -5171,7 +5171,7 @@ def set_ha_status(cluster_id):
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'ha.enabled', f"High Availability enabled for cluster {manager.config.name}", cluster=manager.config.name)
         return jsonify({
-            'message': 'High Availability aktiviert',
+            'message': 'High availability enabled',
             'status': manager.get_ha_status()
         })
     else:

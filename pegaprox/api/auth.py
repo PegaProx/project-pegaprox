@@ -2078,7 +2078,7 @@ def verify_2fa_setup():
     logging.info(f"User '{username}' enabled 2FA")
     log_audit(username, '2fa.enabled', "User enabled 2FA")
     
-    return jsonify({'success': True, 'message': '2FA erfolgreich aktiviert'})
+    return jsonify({'success': True, 'message': '2FA enabled'})
 
 
 @bp.route('/api/auth/2fa/disable', methods=['POST'])

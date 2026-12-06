@@ -5265,7 +5265,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
         push_immediate_update(cluster_id, delay=0.5)
 
         return jsonify({
-            'message': f'Clone gestartet: {vmid} -> {newid}',
+            'message': f'Clone started: {vmid} -> {newid}',
             'newid': newid,
             'data': result.get('data'),
             **({'quota_warning': _qwarn} if _qwarn else {}),
@@ -8559,7 +8559,7 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
     if result['success']:
         usr = getattr(request, 'session', {}).get('user', 'system')
         log_audit(usr, 'snapshot.created', f"{vm_type.upper()} {vmid} - snapshot '{snapname}' created" + (" (with RAM)" if vmstate else ""), cluster=mgr.config.name)
-        return jsonify({'message': f'Snapshot {snapname} erstellt', 'task': result.get('task')})
+        return jsonify({'message': f'Snapshot {snapname} created', 'task': result.get('task')})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -8626,7 +8626,7 @@ def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'snapshot.restored', f"{vm_type.upper()} {vmid} - rolled back to snapshot '{snapname}'", cluster=mgr.config.name)
-        return jsonify({'message': f'Rollback zu {snapname} gestartet', 'task': result.get('task'),
+        return jsonify({'message': f'Rollback to {snapname} started', 'task': result.get('task'),
                         **({'quota_warning': _qwarn} if _qwarn else {})})
     else:
         return jsonify({'error': result['error']}), 500
@@ -8795,7 +8795,7 @@ def create_efficient_snapshot_api(cluster_id, node, vm_type, vmid):
                   f"{savings.get('savings_percent', 0)}% savings)",
                   cluster=mgr.config.name)
         return jsonify({
-            'message': f'Platzsparender Snapshot {snapname} erstellt',
+            'message': f'Space-efficient snapshot {snapname} created',
             'snap_id': result['snap_id'],
             'space_savings': result['space_savings']
         })
@@ -8829,7 +8829,7 @@ def delete_efficient_snapshot_api(cluster_id, node, vm_type, vmid, snap_id):
         log_audit(usr, 'snapshot.efficient_deleted',
                   f"{vm_type.upper()} {vmid} - efficient snapshot deleted",
                   cluster=mgr.config.name)
-        return jsonify({'message': 'Platzsparender Snapshot gelöscht'})
+        return jsonify({'message': 'Space-efficient snapshot deleted'})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -8860,7 +8860,7 @@ def rollback_efficient_snapshot_api(cluster_id, node, vm_type, vmid, snap_id):
         log_audit(usr, 'snapshot.efficient_rollback',
                   f"{vm_type.upper()} {vmid} - efficient snapshot rollback started",
                   cluster=mgr.config.name)
-        return jsonify({'message': result.get('message', 'Rollback gestartet')})
+        return jsonify({'message': result.get('message', 'Rollback started')})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -9176,7 +9176,7 @@ def create_replication_job_api(cluster_id):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'replication.created', f"VM {vmid} replication to {target_node} (schedule: {schedule})", cluster=manager.config.name)
-        return jsonify({'message': 'Replication Job erstellt', 'job_id': result.get('job_id')})
+        return jsonify({'message': 'Replication job created', 'job_id': result.get('job_id')})
     else:
         return jsonify({'error': result['error']}), 500
 
@@ -9241,7 +9241,7 @@ def run_replication_now_api(cluster_id, job_id):
         # Audit log
         user = getattr(request, 'session', {}).get('user', 'system')
         log_audit(user, 'replication.triggered', f"Replication job {job_id} manually triggered", cluster=manager.config.name)
-        return jsonify({'message': 'Replication gestartet'})
+        return jsonify({'message': 'Replication started'})
     else:
         return jsonify({'error': result['error']}), 500
 
