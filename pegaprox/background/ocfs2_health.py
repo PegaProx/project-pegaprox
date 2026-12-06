@@ -63,6 +63,7 @@ _cache = {}                       # (cluster id, domain) -> what the last look f
 _discovered = {}                  # cluster id -> {'at', 'domains': {name: record}}
 _inflight = set()                 # clusters a look of this loop is under way on
 _due = {}                         # (cluster id, domain) -> when an OCFS2 job on it ended
+_followed = {}                    # cluster id -> when the status loop last started a mount after a check
 _cycle = {'running': False, 'started': None, 'finished': None, 'duration_s': None, 'domains': 0,
           'skipped': 0}
 _active_since = [None]
@@ -1052,18 +1053,18 @@ def look_soon(cluster_id, domain):
 
 def _look_due():
     """The looks look_soon() asked for, each managed domain once; one whose cluster a cycle
-    looks at right now stays due for the next tick."""
+    looks at right now stays due for the next tick. True when it looked at one."""
     with _lock:
         for key in [k for k, at in _due.items() if (_cache.get(k) or {}).get('checked_at', 0) >= at]:
             _due.pop(key, None)
         due = dict(_due)
     if not due:
-        return
+        return False
     try:
         managed = ocfs2_state.list_domains()
     except Exception as e:
         log.warning(f"[OCFS2] domains unreadable, the look after a job waits: {e}")
-        return
+        return False
     with _lock:
         for key in [k for k in due if k not in {(d['cluster_id'], d['name']) for d in managed}]:
             _due.pop(key, None)
@@ -1073,8 +1074,9 @@ def _look_due():
             by.setdefault(d['cluster_id'], []).append((0, _managed_target(d)))
     for cid, items in sorted(by.items()):
         if _stop.is_set():
-            return
+            return bool(by)
         _cluster_run(cid, items, _mono())
+    return bool(by)
 
 
 def _view(e, now):
@@ -1230,10 +1232,13 @@ def alert_view(cid, now=None):
 # the loop
 # ---------------------------------------------------------------------------
 
-def _follow():
+def _follow(soon=False):
     """After a cycle: the mount of each datastore whose check went on past its job and has
     ended clean since (core/ocfs2_offline.py follow), at most one start per cluster. Only
-    with OCFS2 changes switched on; what breaks is logged and the next cycle tries again."""
+    with OCFS2 changes switched on; what breaks is logged and the next cycle tries again.
+    soon: after the look a job's end asked for, where a cluster whose last such mount started
+    less than an interval ago waits for the cycle (a mount that fails does not start again
+    every few seconds)."""
     if not ocfs2_state.datastores_enabled():
         return
     from pegaprox.core import ocfs2_offline
@@ -1241,8 +1246,11 @@ def _follow():
         entries = sorted(((cid, dict(e)) for (cid, _n), e in _cache.items() if e.get('managed')),
                          key=lambda x: (x[0], x[1]['domain']))
     asked = set()
+    now = _now()
     for cid, e in entries:
         if cid in asked or _stop.is_set() or not ha.is_active():
+            continue
+        if soon and now - _followed.get(cid, float('-inf')) < INTERVAL:
             continue
         try:
             due, started = ocfs2_offline.follow(cid, e, now=_now())
@@ -1252,6 +1260,7 @@ def _follow():
         if due:
             asked.add(cid)
             if started:
+                _followed[cid] = now
                 log.info(f"[OCFS2] mount job {started.get('id')} started on {cid} after a clean check")
 
 
@@ -1317,7 +1326,13 @@ def _loop():
             _stop.wait(min(TICK, max(0.0, INTERVAL - (_mono() - began))))
             try:
                 if ha.is_active():
-                    _look_due()
+                    from pegaprox.core import ocfs2_jobs
+                    if ocfs2_jobs.orphan_due():
+                        ocfs2_jobs.sweep()
+                    # a job that ended asks for a look: the mount a clean check waits for
+                    # follows right after it, not a cycle later
+                    if _look_due():
+                        _follow(soon=True)
             except Exception as e:
                 log.error(f"[OCFS2] the look after a job failed: {e}")
 

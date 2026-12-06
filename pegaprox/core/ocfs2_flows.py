@@ -152,12 +152,17 @@ THIN_RISK = ('Thin disks grow at their end as their guests write. On the current
              'files, also of other guests. Metadata avoids it at a cost on first writes into empty space.')
 
 # what blocks a change on a domain that is not sound: anything that keeps the nodes from
-# agreeing on the cluster or from heartbeating, and a node or region change left half way
+# agreeing on the cluster or from heartbeating, a node or region change left half way, and a
+# node the DLM keeps as a member without its being there (it came back inside the dead time)
 DOMAIN_BLOCKERS = frozenset((
     'cluster_conf_missing', 'cluster_conf_differs', 'cluster_conf_drift', 'o2cb_other_cluster',
     'o2cb_not_running', 'heartbeat_mode', 'node_identity_changed', 'configfs_nodes_differ',
     'heartbeat_region_failed', 'heartbeat_region_missing', 'heartbeat_quorum_lost', 'heartbeat_node_missing',
-    'domain_change_pending'))
+    'domain_change_pending', 'dlm_node_not_evicted'))
+# what keeps a datastore from coming back after a hold on top of those: a datastore of the
+# domain that hangs, or a lock that waits past LOCK_WAIT_CRIT_MS. A mount into such a domain
+# would hang with it
+BRING_BACK_BLOCKERS = frozenset(('datastore_hanging', 'lock_wait_long'))
 # what an import accepts of the LUN refusals: it holds an OCFS2, maybe mounted on the domain
 IMPORT_ACCEPTS = frozenset(('lun_has_ocfs2', 'lun_mounted'))
 
@@ -1443,7 +1448,7 @@ def _plan_datastore_mount(p, reaches):
     probes = _probe(p.ctx['mgr'], nodes, online, full=False)
     off = ocfs2_eval.offline_of(ds, {n: pr for n, pr in probes.items() if pr.get('readable')})
     if off is not None and (off['held'] or off['running']):
-        _plan_bring_back(p, d, ds, nodes, probes, storages, off)
+        _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes)
         return
     from pegaprox.core import ocfs2_regions
     gen, _o2, _cfs = _expected(d)
@@ -1501,26 +1506,45 @@ def _plan_datastore_mount(p, reaches):
         p.step('mount', f'Start pegaprox-ocfs2@{sid} on those nodes; nothing is formatted or written')
 
 
-def _plan_bring_back(p, d, ds, nodes, probes, storages, off):
+def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
     """The mount of a datastore an fsck or slot job holds offline: back on every node at once,
     without a password once fsck ended clean for this hold; otherwise only as a release, with
-    the password and a warning."""
+    the password and a warning. Only into a sound domain, as every other change of it: the
+    mount after a long check comes unattended (core/ocfs2_offline.py follow), and a mount into
+    a domain whose DLM keeps a node that is not there hangs on every node."""
     sid = ds['storeid']
     if off['running']:
         p.add(_item('fsck_running', 'refusal', f"fsck runs on {', '.join(off['running'])} for {sid}; it is mounted "
                                                f"again once it has ended."))
         return
+    _sound_for_mount(p, d, probes, storages, cnodes, sid)
     blind = sorted(set(n for n in nodes if not probes[n].get('readable')) | set(off['unread']))
     for n in blind:
         p.add(_item('node_unreadable', 'refusal', f"Whether {n} holds {sid} offline cannot be told: the hold goes "
                                                   f"on every node at once or not at all.", n))
     if off['differs']:
-        p.add(_item('offline_state_differs', 'refusal',
-                    f"The nodes hold {sid} offline differently ({', '.join(off['on'])} with a hold"
-                    + (f", {', '.join(off['without'])} without" if off['without'] else '') + '): check them first.'))
+        said = (f"{', '.join(off['on'])} with a hold" + (f", {', '.join(off['without'])} without" if off['without']
+                                                          else ''))
+        if off['clean'] and not off['mixed']:
+            # what a bring-back that stopped half way leaves (a node it could not reach): the
+            # same hold where it is left, and fsck ended clean for it
+            p.add(_item('offline_state_differs', 'info',
+                        f"The nodes hold {sid} offline differently ({said}), the same hold where one is left, and "
+                        f"fsck ended clean for it: this mount lifts it there and brings {sid} back on every node."))
+        elif p.params.get('release'):
+            p.add(_item('offline_state_differs', 'warning',
+                        f"The nodes hold {sid} offline differently ({said}): the release writes "
+                        f"{ocfs2_files.datastore_conf_path(sid)} without a hold on every node, whichever hold it had."))
+        else:
+            p.add(_item('offline_state_differs', 'refusal',
+                        f"The nodes hold {sid} offline differently ({said})"
+                        + (', with different holds' if off['mixed'] else '')
+                        + f": no fsck runs on it, so Mount with release lifts what is left on every node."))
     if not off['clean']:
         res = off['result'] or {}
         why = ('fsck was stopped before it ended' if res.get('STATE') == 'stopped' else
+               f"fsck {ocfs2_eval.fsck_said(off['rc'], off['problems'], off['fixed'], off['mode'])}"
+               if off['rc'] is not None and off.get('problems') else
                f"fsck ended with exit {off['rc']}" if off['rc'] is not None else
                'fsck refused to run' if res.get('STATE') == 'refused' else 'fsck did not end')
         if p.params.get('release'):
@@ -1546,6 +1570,23 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off):
     p.step('probe', 'O_DIRECT probe on every node')
     if reenable:
         p.step('storage-on', f"Enable the storages the hold switched off: {', '.join(reenable)}")
+
+
+def _sound_for_mount(p, d, probes, storages, cnodes, sid):
+    """The refusals of _domain_sound() and of BRING_BACK_BLOCKERS (critical only) for the mount
+    of `sid` after a hold, each saying that the mount waits for it."""
+    first = len(p.items)
+    res = _domain_sound(p, d, probes, storages, cnodes)
+    for it in res['items']:
+        if it['code'] in BRING_BACK_BLOCKERS and it['severity'] == 'critical':
+            p.add(_item(it['code'], 'refusal', it['message'], it.get('node')))
+    # a node that gave no answer at all gets the bring-back's own refusal, which says more
+    blind = {n for n, pr in probes.items() if not pr.get('readable')}
+    p.items[first:] = [it for it in p.items[first:]
+                       if not (it['code'] == 'node_unreadable' and it.get('node') in blind)]
+    for it in p.items[first:]:
+        if it.get('severity') == 'refusal':
+            it['message'] = f"{it['message']} {sid} is mounted again once the domain is sound."
 
 
 def _stamp_of(probe):
@@ -3128,7 +3169,11 @@ def _run_bring_back(run, plan):
     off = plan.ctx['offline']
     trail = _Trail(run)
     step, shells = 'login', {}
-    released = '' if off['clean'] else f" released without a clean check (fsck exit {off['rc']})"
+    released = ''
+    if not off['clean']:
+        said = (ocfs2_eval.fsck_said(off['rc'], off['problems'], off['fixed'], off['mode'])
+                if off['rc'] is not None and off.get('problems') else f"exit {off['rc']}")
+        released = f' released without a clean check (fsck {said})'
     what = f"OCFS2 datastore {sid} of domain {d['name']}"
     try:
         shells = _open(run, mgr, plan.ctx['nodes'])

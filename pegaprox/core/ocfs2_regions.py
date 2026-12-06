@@ -51,6 +51,10 @@ HB_SIZE_MIN = 32 * 1024 ** 2         # what mkfs of a heartbeat LUN takes at lea
 HB_PICK_MAX = 16 * 1024 ** 3         # a free LUN an offline repair formats on its own: small ones only, as the wizard picks
 SWITCH_TEXT = ('Online heartbeat changes are off on this server (Settings, OCFS2 datastores): the regions stay as '
                'they are while o2cb runs.')
+# what Add and Release heartbeat LUN let pass of the soundness check where a node with o2cb
+# plainly stopped explains it: the change writes that node's files while it stays stopped
+# (regions-offline), as Rebalance and Repair regions do
+STOPPED_ALLOW = frozenset(('o2cb_not_running', 'heartbeat_node_missing', 'heartbeat_quorum_lost'))
 # the way to a third region of a plan that o2cb's pin refuses: no heartbeat LUN is added then
 PINNED_TWO = ('bring the LUN of the failed or gone region back, or run Repair regions with Take the domain down for '
               'it, which fills up from free LUNs in the same job (no heartbeat LUN is added while o2cb keeps a '
@@ -1297,6 +1301,9 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
     if touches:
         FL.scripts_refusals(p, probes, list(facts), 'a region change')
     _numbers_plan(p, d, rp, keys, walks, renumber if touches else None, moves)
+    if moves:
+        _below_target(p, d, rp, cands, current, target, mounted_after and bool(running), facts)
+        _number_gap(p, walks, rp['count'])
     if off:
         p.add(_item('region_files_rewritten', 'info',
                     f"cluster.conf or domain.conf on {', '.join(resettle)} lists the regions otherwise than the "
@@ -1316,6 +1323,8 @@ def plan_change(p, d, nodes, probes, online, *, mode, leaving=(), extra=(), extr
                                       outcome=outcome if moves else 'none',
                                       bits_before=max([len(b['before']) for b in bits.values()] or [0]),
                                       bits_after=max([len(b['after']) for b in bits.values()] or [0]))
+    p.facts['regions']['below_target'] = bool(moves) and rp['count'] < target
+    p.facts['regions']['pinned_after'] = bool(moves and mounted_after and running and rp['count'] <= PIN_CUT)
     p.facts['regions']['failed_bits'] = {n: {'before': b['before'], 'after': b['after'], 'cleared': b['cleared']}
                                          for n, b in sorted(bits.items())}
     adds = [_entry_for(by[w]) for w in rp['add']]
@@ -1360,6 +1369,70 @@ def _numbers_plan(p, d, rp, keys, walks, renumber, moves):
                     f"cluster.conf order, so a reboot of the nodes that differ, one node at a time, brings them in "
                     f"line. Until then these regions get no timeout extension when their writes hang on every node "
                     f"at once: they fail after the dead time."))
+
+
+def _former_free(d, facts):
+    """[(wwid, label, uuid)] of the LUNs that carried a region of this domain before and left it
+    (known_regions), which every node that tells sees as a map and which are no LUN of the
+    domain now: what Add heartbeat LUN takes back without formatting, once its checks pass."""
+    mine = {lun['wwid'] for lun in d.get('luns') or ()} | {r['wwid'] for r in d.get('regions') or ()}
+    live = {r['uuid'] for r in d.get('regions') or ()}
+    told = [f for f in facts.values() if f and f.get('maps') is not None]
+    out = []
+    for k in d.get('known_regions') or ():
+        if k['uuid'] in live or k['wwid'] in mine or not told or any(k['wwid'] not in f['maps'] for f in told):
+            continue
+        out.append((k['wwid'], f"{d['name']}-hb{k['n']}" if k.get('n') else f"region {k['uuid'][:8]}", k['uuid']))
+    return out
+
+
+def _below_target(p, d, rp, cands, current, target, pinned, facts):
+    """regions_below_target: a change that leaves fewer regions than the domain's target and
+    fewer than it has now (a LUN set to Never and nothing to take its place), with the pin
+    that follows, a former heartbeat LUN of the domain to take back, and the way back."""
+    before, after = len(current), rp['count']
+    if after >= target or after >= before:
+        return
+    by = {c['wwid']: c for c in cands}
+    never = [by[w].get('storeid') or w for w in rp['remove'] if (by.get(w) or {}).get('pref') == 'exclude']
+    why = (f" because {', '.join(never)} {'is' if len(never) == 1 else 'are'} set to Never and no other LUN can "
+           f"carry one" if never else ', as no other LUN can carry one')
+    text = (f"The domain goes from {before} to {after} heartbeat regions, below its target of {target}{why}. It "
+            f"tolerates {ocfs2_eval.tolerance(after)} stalled region(s) afterwards.")
+    if pinned:
+        text += (f" At {after} regions with a mount o2cb pins every region: none of them can leave until one is "
+                 f"added.")
+    former = _former_free(d, facts)
+    if former:
+        text += (' ' + '; '.join(f"{w} ({label}) carried a region of this domain before" for w, label, _u in former)
+                 + ": Add heartbeat LUN takes it back as it is, without formatting, and brings the domain back to "
+                   "its target.")
+    else:
+        text += ' Add heartbeat LUN with a free LUN brings the domain back to its target.'
+    if never:
+        text += (f" Once {', '.join(never)} may carry a region again, set it back to Auto and run Rebalance regions.")
+    p.add(_item('regions_below_target', 'warning', text))
+
+
+def _number_gap(p, walks, count):
+    """region_numbers_gap: running nodes that run the regions under o2hb numbers with a gap
+    after the change (a region left between others). A node that starts o2cb numbers them 0 to
+    n-1 in cluster.conf order, so after a reboot it runs them under other numbers than the
+    nodes that did not reboot, until each one did."""
+    gaps = {}
+    for n, w in sorted(walks.items()):
+        got = sorted(v for v in w['nums'].values() if type(v) is int)
+        if len(got) == count and got != list(range(count)):
+            gaps.setdefault(tuple(got), []).append(n)
+    if not gaps:
+        return
+    said = '; '.join(f"{', '.join(ns)} as {', '.join(map(str, k))}" for k, ns in sorted(gaps.items()))
+    p.add(_item('region_numbers_gap', 'warning',
+                f"After this change the nodes run the regions under o2hb numbers with a gap ({said}). A node that "
+                f"starts o2cb, at a reboot, numbers them 0 to {count - 1} in cluster.conf order: it then runs them "
+                f"under other numbers than the nodes that did not reboot (heartbeat_region_numbers_differ, critical) "
+                f"until each node has rebooted once, one at a time. A region added before that takes the lowest free "
+                f"number and closes the gap (Add heartbeat LUN)."))
 
 
 def _files_off(d, f, probe):
@@ -1696,6 +1769,53 @@ def _former_items(items, former):
                                                                        or i.get('types') == ['ocfs2']))]
 
 
+def _stopped(d, probes, nodes):
+    """The nodes with o2cb plainly stopped: readable, no cluster in configfs, nothing mounted,
+    and no node that runs o2cb sees their heartbeat."""
+    facts = {n: facts_from_probe(d['name'], probes.get(n)) for n in nodes}
+    live = set()
+    for n, f in facts.items():
+        hb = (probes.get(n) or {}).get('o2hb') or {}
+        if f and f['running'] and hb.get('state') == 'ok':
+            live |= set(hb.get('livenodes') or ())
+    number = {x['node']: x['number'] for x in d['nodes']}
+    return {n for n, f in facts.items() if f and not f['running'] and not f['mounts'] and number.get(n) not in live}
+
+
+def _stopped_items(p, d, probes, nodes, held_back):
+    """After plan_change: each item of STOPPED_ALLOW the soundness check held back passes only
+    where a node with o2cb plainly stopped explains it and the change rewrites that node
+    offline (regions-offline); any other is the refusal it would have been."""
+    down = set((p.ctx.get('region_change') or {}).get('down') or ())
+    ok = _stopped(d, probes, nodes) & down
+    nums = {x['number']: x['node'] for x in d['nodes']}
+    passed = set()
+    for it in held_back:
+        if it.get('node') in ok or (it['code'] == 'heartbeat_node_missing' and it.get('numbers')
+                                    and all(nums.get(k) in ok for k in it['numbers'])):
+            passed |= {it['node']} if it.get('node') in ok else {nums[k] for k in it['numbers']}
+            continue
+        p.add(_item(it['code'], 'refusal', it['message'], it.get('node')))
+    for n in sorted(passed):
+        p.add(_item('region_node_stopped', 'info',
+                    f"{n} runs no o2cb (stopped, nothing mounted, no other node sees its heartbeat): the change "
+                    f"writes its cluster.conf and domain.conf while it stays stopped, and it starts with the new "
+                    f"regions.", n))
+
+
+def _sound_but_stopped(p, d, probes, storages, cnodes):
+    """_domain_sound() with STOPPED_ALLOW held back for _stopped_items()."""
+    res = FL._domain_sound(p, d, probes, storages, cnodes, allow=STOPPED_ALLOW)
+    return [i for i in res['items'] if i['code'] in STOPPED_ALLOW and i['severity'] in ('critical', 'warning')]
+
+
+def _mkfs_node(p, nodes):
+    """The node that formats a new heartbeat LUN: one that runs o2cb, the first of the domain
+    where all do."""
+    running = (p.ctx.get('region_change') or {}).get('running') or ()
+    return next((n for n in nodes if n in running), nodes[0] if nodes else None)
+
+
 def _plan_heartbeat_add(p, reaches):
     got = FL._plan_on_domain(p, True)
     if got is None:
@@ -1705,7 +1825,7 @@ def _plan_heartbeat_add(p, reaches):
     evidence, probes = FL.lun_evidence(p.ctx['mgr'], p.cid, nodes, [wwid], storages, online, reaches)
     former = former_region(d, probes, wwid)
     p.add(_former_items(evidence[wwid]['items'], former))
-    FL._domain_sound(p, d, probes, storages, cnodes)
+    held_back = _sound_but_stopped(p, d, probes, storages, cnodes)
     size = evidence[wwid]['size_bytes']
     if isinstance(size, int) and size < HB_SIZE_MIN:
         p.add(_item('lun_too_small', 'refusal', f'{wwid} has {FL._gib(size)}; a heartbeat LUN needs 32 MiB at least.'))
@@ -1724,9 +1844,10 @@ def _plan_heartbeat_add(p, reaches):
                      outcome='added')
     if rp is None:
         return
+    _stopped_items(p, d, probes, nodes, held_back)
     FL._targets_plan(p, d, probes, wwid)
     p.ctx.update(probes=probes, evidence=evidence, storages=storages, nodes=nodes, hb_index=index, former=former,
-                 labels=read_labels(d, probes))
+                 labels=read_labels(d, probes), mkfs_node=_mkfs_node(p, nodes))
     if p.ctx.get('region_change'):
         p.ctx['region_change']['targets'] = p.ctx['targets']
     p.facts.update(wwid=wwid, label=former['label'] if former else f"{d['name']}-hb{index}", size_bytes=size,
@@ -1764,13 +1885,14 @@ def _plan_heartbeat_release(p, reaches):
     if p.refusals:
         return
     probes = FL._probe(p.ctx['mgr'], nodes, online, full=False)
-    FL._domain_sound(p, d, probes, storages, cnodes)
+    held_back = _sound_but_stopped(p, d, probes, storages, cnodes)
     facts = {n: facts_from_probe(d['name'], probes.get(n)) for n in nodes}
     mounted = _mounted_now({n: f for n, f in facts.items() if f})
     rp = plan_change(p, d, nodes, probes, online, mode='fill', leaving=p.params['wwids'],
                      ack=p.params['placement_ack'], mounted_after=mounted, outcome='removed')
     if rp is None:
         return
+    _stopped_items(p, d, probes, nodes, held_back)
     # how many of them could go now: each removal needs more than PIN_CUT regions right then,
     # counting the LUNs that come first; the others wait for LUNs that can take their place
     if rp['count'] >= PIN_CUT or not mounted:
@@ -2426,16 +2548,16 @@ def run_heartbeat_add(run, plan):
             step[0] = 'mkfs_heartbeat'
             run.check(step[0])
             FL._confirm(step[0], f'OCFS2 mkfs of heartbeat LUN {wwid}')
-            r = FL._mkfs_on(shells, nodes[0], ocfs2_steps.mkfs_heartbeat(wwid, d['name'], index,
-                                                                         plan.facts['size_bytes']))
+            on = plan.ctx.get('mkfs_node') or nodes[0]
+            r = FL._mkfs_on(shells, on, ocfs2_steps.mkfs_heartbeat(wwid, d['name'], index, plan.facts['size_bytes']))
             if r.get('formatted') is True:
                 trail.formatted.append(wwid)
             elif r.get('formatted') is None:
                 trail.maybe.append(wwid)
             if not r.get('ok'):
-                raise nodejobs.StepFailed(step[0], f"{nodes[0]}: {r.get('error') or 'mkfs failed'}")
+                raise nodejobs.StepFailed(step[0], f"{on}: {r.get('error') or 'mkfs failed'}")
             uuid = r['sb']['uuid']
-            run.log(step[0], 'ok', f"{wwid} formatted as {plan.facts['label']} on {nodes[0]}")
+            run.log(step[0], 'ok', f"{wwid} formatted as {plan.facts['label']} on {on}")
         step[0] = 'superblock'
         sbs = FL._on(shells, nodes, ocfs2_steps.superblock(wwid))
         bad = sorted(n for n, x in sbs.items() if not x.get('ok') or (x.get('fs') or {}).get('uuid') != uuid)

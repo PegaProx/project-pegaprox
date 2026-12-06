@@ -455,7 +455,7 @@ VOLATILE_COLUMNS = {
     # a log line of a rolling update; its phases step the config version and take the log along
     'rolling_update_runs': ('logs', 'updated_at'),
     # the same for an OCFS2 job, and the lease it renews while it runs
-    'ocfs2_jobs': ('steps', 'updated_at', 'lease_until'),
+    'ocfs2_jobs': ('steps', 'updated_at', 'lease_until', 'cover_until'),
 }
 
 # Encrypted columns, the same inventory db.rotate_encryption_key walks. A value

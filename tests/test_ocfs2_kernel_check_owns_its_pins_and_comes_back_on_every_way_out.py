@@ -354,10 +354,10 @@ def test_a_boot_the_reboot_read_could_not_tell_is_read_with_the_checks(env, monk
 def test_a_check_the_lease_held_back_rates_nothing(env, monkeypatch, how):
     real, held = ocfs2_state.renew_lease, []
 
-    def renew(job_id, holder, seconds):
+    def renew(job_id, holder, seconds, **kw):
         if held:
             raise ocfs2_state.Ocfs2StateError('database is locked', 'lease')
-        return real(job_id, holder, seconds)
+        return real(job_id, holder, seconds, **kw)
     monkeypatch.setattr(ocfs2_state, 'renew_lease', renew)
     kq = ocfs2_steps.SCRIPTS['kq']
 

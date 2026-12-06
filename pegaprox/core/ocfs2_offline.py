@@ -62,7 +62,9 @@ _SLOTS_RX = re.compile(r'[0-9]{1,3}')
 _HA_SID = re.compile(r'^(?:vm|ct):([0-9]{1,9})$')
 
 # what each fsck exit means to a run of a mode: fsck.ocfs2 exits 0 for a clean volume, 1 for
-# errors it corrected, 4 for errors left as they are, 8 and up when it could not finish
+# errors it corrected, 4 for errors left as they are, 8 and up when it could not finish. The
+# exit is not all of it: 1.8.8 exits 0 after a check that declined fixes, too, and the
+# verdict reads the problems the node script counted (ocfs2_eval.fsck_verdict)
 CLEAN_RC = {'check': (0,), 'repair': (0, 1)}
 
 
@@ -385,14 +387,17 @@ def _plan_fsck(p, reaches):
     elif off and off['differs']:
         p.add(_item('offline_state_differs', 'refusal',
                     f"The nodes hold {sid} offline differently ({', '.join(off['on'])} with a hold"
-                    + (f", {', '.join(off['without'])} without" if off['without'] else '') + '): check them first.'))
+                    + (f", {', '.join(off['without'])} without" if off['without'] else '') + '): bring it back on '
+                    'every node first with Mount (with release where fsck did not end clean for that hold).'))
     elif held and _hold_of(d, ds, off) is None:
         p.add(_item('offline_state_unknown', 'refusal',
                     f"The hold the nodes keep for {sid} cannot be read whole, so a check could not put it back if it "
                     f"stopped early: look at {ocfs2_files.datastore_conf_path(sid)} on {', '.join(off['on'])}."))
     elif held:
         res = off['result'] or {}
-        last = (f"the last run ended with exit {off['rc']}" if off['rc'] is not None else
+        last = (f"the last run {ocfs2_eval.fsck_said(off['rc'], off['problems'], off['fixed'], off['mode'])}"
+                if off['rc'] is not None and off.get('problems') else
+                f"the last run ended with exit {off['rc']}" if off['rc'] is not None else
                 f"the last run was {str(res.get('STATE')).lower()}" if res.get('STATE') else 'no run of it ended')
         p.add(_item('datastore_offline', 'info', f"{sid} is held offline for {off['reason']} already; {last}. The "
                                                  f"check takes it over with a hold of its own."))
@@ -467,15 +472,26 @@ def run_fsck(run, plan):
             run.finish('done')
             return
         if out['clean']:
+            said = ocfs2_eval.fsck_said(rc, out.get('problems'), out.get('fixed'), mode)
             if remount:
                 step = 'mount'
+                why = _not_back_yet(run, mgr, sid)
+                if why:
+                    text = (f'fsck {said}; {sid} stays offline under its hold, as the mount after it waits: {why} '
+                            f'PegaProx mounts it once that is put right')
+                    run.log('result', 'warning', text)
+                    _audit(run, f'{what}: fsck ({how}) {said} after {took}; {text}')
+                    run.finish('partial', nodejobs.short(text, ocfs2_state.MESSAGE_MAX))
+                    return
+                step = 'login'
+                shells = _fresh_logins(run, trail, mgr, plan.ctx['nodes'], shells, sid, said)
+                step = 'mount'
                 FL._bring_back(run, trail, shells, d, ds, hold['reenable'])
-                run.log('result', 'ok', f'fsck ended clean (exit {rc}); {sid} is back on every node')
-                _audit(run, f'{what}: fsck ({how}) ended clean with exit {rc} after {took}; mounted again')
+                run.log('result', 'ok', f'fsck {said}; {sid} is back on every node')
+                _audit(run, f'{what}: fsck ({how}) {said} after {took}; mounted again')
             else:
-                run.log('result', 'ok', f'fsck ended clean (exit {rc}); {sid} stays offline as asked: mount it when '
-                                        f'you are done')
-                _audit(run, f'{what}: fsck ({how}) ended clean with exit {rc} after {took}; stays offline')
+                run.log('result', 'ok', f'fsck {said}; {sid} stays offline as asked: mount it when you are done')
+                _audit(run, f'{what}: fsck ({how}) {said} after {took}; stays offline')
             run.finish('done')
             return
         text = _unclean_text(out, mode, sid, node)
@@ -492,6 +508,31 @@ def run_fsck(run, plan):
         nodejobs.close_all(shells)
 
 
+def _not_back_yet(run, mgr, sid):
+    """Why the datastore may not come back right now, '' when it may: the refusals of the plan
+    of the mount after a hold, made now. The domain was sound when the job started, but a node
+    may have crashed and come back meanwhile, and the mount would hang on every node with it;
+    the status loop mounts it once the plan goes through (follow())."""
+    try:
+        p = FL.make_plan('datastore-mount', run.cluster_id, mgr, {'storeid': sid})
+    except FL.PlanError as e:
+        return f'{e.message}.'
+    return ' '.join(i['message'] for i in p.refusals[:3])
+
+
+def _fresh_logins(run, trail, mgr, nodes, shells, sid, said):
+    """New logins to every node right before the datastore comes back. A node that rebooted
+    while the job waited for fsck broke its login, which never comes back by itself: the
+    bring-back would lift the hold where the old logins still answer and fail on that node,
+    and the nodes would disagree. Without a login to every node nothing is written: the hold
+    stays on all of them next to the result of this run, and the status loop mounts it once
+    every node answers (follow()), or Mount does."""
+    trail.settled = (f'fsck {said}; {sid} stays offline under its hold until every node answers again, then '
+                     f'PegaProx mounts it, or Mount does')
+    nodejobs.close_all(shells)
+    return FL._open(run, mgr, nodes)
+
+
 def _when(epoch):
     return time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(epoch))
 
@@ -503,6 +544,9 @@ def _audit(run, text):
 def _unclean_text(out, mode, sid, node):
     rc, kind = out['rc'], out['kind']
     log_path = f'/var/log/pegaprox/ocfs2-fsck-{sid}.log'
+    if kind == 'done' and mode == 'check' and out.get('problems') and rc in (0, 1):
+        return (f"fsck {ocfs2_eval.fsck_said(rc, out['problems'], out.get('fixed'), 'check')}: {sid} stays offline; "
+                f"run a repair, or mount it with release. The log is {log_path} on {node}.")
     if kind == 'stopped':
         return (f'The unit was stopped before fsck ended (exit {rc}): {sid} stays offline; run the '
                 + ('check' if mode == 'check' else 'repair') + ' again.')
@@ -680,8 +724,9 @@ def _check(run, trail, shells, ds, hold, rollback):
             trail.undo, trail.settled = saved, None
             raise nodejobs.StepFailed('fsck', why)
         return {'kind': 'never', 'rc': None, 'clean': False, 'result': res, 'why': why}
-    clean = state == 'done' and rc in CLEAN_RC.get(res.get('MODE') or hold['mode'], ())
-    return {'kind': state, 'rc': rc, 'clean': clean, 'result': res}
+    clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'])
+    clean = bool(clean) and rc in CLEAN_RC.get(res.get('MODE') or hold['mode'], ())
+    return {'kind': state, 'rc': rc, 'clean': clean, 'result': res, 'problems': problems, 'fixed': fixed}
 
 
 # ---------------------------------------------------------------------------
@@ -818,7 +863,8 @@ def _plan_slots(p, reaches):
         p.step('tunefs', f"Read the node slots back on {node or '?'}: tunefs.ocfs2 does not run again")
     else:
         p.step('tunefs', f"tunefs.ocfs2 -N {want} on {node or '?'}")
-    p.step('database', f'Keep {want} node slots for {sid} in the database')
+    # the superblock has the new count once tunefs ran, whatever the check finds after it
+    p.step('database', f'Keep {want} node slots for {sid} in the database, as the superblock has them from tunefs on')
     p.step('fsck', f'Check the volume with fsck.ocfs2 -fn through pegaprox-ocfs2-fsck@{sid} on {node or "?"}')
     p.step('mount', f'Once the check ends clean: lift the hold, enable the unit, mount {sid} on every node, probe it')
     if reenable:
@@ -925,7 +971,8 @@ def run_slots(run, plan):
             step = 'database'
             ocfs2_state.update_datastore(run.cluster_id, sid, slots=want)
             ds = dict(ds, slots=want)
-            run.log(step, 'ok', f'{want} node slots kept for {sid}')
+            run.log(step, 'ok', f'{want} node slots kept for {sid}, as its superblock has them now; the check comes '
+                                f'next')
 
         step = 'fsck'
         out = _check(run, trail, shells, ds, hold, rollback=False)
@@ -948,6 +995,22 @@ def run_slots(run, plan):
             _audit(run, f'{what}: slot change to {want} parked; {text}')
             run.finish('failed', nodejobs.short(text, ocfs2_state.MESSAGE_MAX))
             return
+        step = 'mount'
+        said = ocfs2_eval.fsck_said(out['rc'], out.get('problems'), out.get('fixed'), 'check')
+        why = _not_back_yet(run, mgr, sid)
+        if why:
+            text = (f"{sid} has {want} node slots and its check {said}; it stays offline under its hold, as the "
+                    f"mount after it waits: {why} PegaProx mounts it once that is put right."
+                    + (f' The guests it shut down stay stopped: {_named(g["vmid"] for g in stopped)}.' if stopped
+                       else ''))
+            run.log('result', 'warning', text)
+            _audit(run, f'{what}: {text}')
+            run.finish('partial', nodejobs.short(text, ocfs2_state.MESSAGE_MAX))
+            return
+        step = 'login'
+        shells = _fresh_logins(run, trail, mgr, plan.ctx['nodes'], shells, sid, said)
+        if stopped:
+            trail.settled += '; the guests PegaProx shut down stay stopped'
         step = 'mount'
         FL._bring_back(run, trail, shells, d, ds, hold['reenable'])
         bad = []
@@ -1003,7 +1066,9 @@ def follow(cid, entry, now=None):
         return False, None
     for ds in entry.get('datastores') or ():
         off = ds.get('offline') or {}
-        if off.get('reason') not in ocfs2_files.OFFLINE_REASONS or off.get('running') or off.get('differs') \
+        # nodes that disagree with one hold left, clean: a bring-back that stopped half way,
+        # which the mount finishes; different holds wait for an admin
+        if off.get('reason') not in ocfs2_files.OFFLINE_REASONS or off.get('running') or off.get('mixed') \
                 or off.get('clean') is not True or off.get('remount') is not True:
             continue
         try:

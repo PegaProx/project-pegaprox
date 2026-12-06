@@ -1802,6 +1802,40 @@ def _whole(value, high=10 ** 12):
         else None
 
 
+def fsck_verdict(res, mode=None):
+    """(clean, problems, fixed) of a result an fsck unit left of a run: problems the lines
+    fsck.ocfs2 asked about (PROBLEMS), fixed those a repair said yes to (FIXED), None where
+    the node scripts did not count them (before bundle 6, or a log that could not be read).
+    ocfs2-tools 1.8.8 exits 0 also after a check that declined fixes and after a repair that
+    made them, so the exit alone does not decide: a check is clean with exit 0 and nothing
+    asked, a repair with exit 0 or 1. Without the counts a check goes by its exit, as before.
+    clean is False for a run refused or stopped, None for one that did not end."""
+    res = res or {}
+    rc = _whole(res.get('RC'), 256)
+    problems, fixed = _whole(res.get('PROBLEMS'), 10 ** 9), _whole(res.get('FIXED'), 10 ** 9)
+    if res.get('STATE') in ('refused', 'stopped'):
+        return False, problems, fixed
+    if res.get('STATE') != 'done' or rc is None:
+        return None, problems, fixed
+    if (res.get('MODE') or mode) == 'check':
+        return rc == 0 and not problems, problems, fixed
+    return rc in (0, 1), problems, fixed
+
+
+def fsck_said(rc, problems, fixed, mode):
+    """What a finished fsck run did, in words: 'found no problems (exit 0)', 'found 5
+    problems and changed nothing (exit 0)', 'repaired 6 problems (exit 0)'."""
+    ex = f'exit {rc}'
+    if problems:
+        if mode == 'check':
+            return f"found {problems} problem{'s' if problems != 1 else ''} and changed nothing ({ex})"
+        n = fixed if fixed is not None else problems
+        return f"repaired {n} problem{'s' if n != 1 else ''} ({ex})"
+    if problems == 0:
+        return f'fixed errors ({ex})' if rc == 1 else f'found no problems ({ex})'
+    return f'ended with {ex}; the node scripts did not count the problems it listed'
+
+
 def offline_of(ds, readable):
     """What keeps a datastore offline, from the probes of the readable nodes: the hold its
     <storeid>.conf carries, its fsck unit where that runs, and the result the fsck node keeps
@@ -1810,12 +1844,14 @@ def offline_of(ds, readable):
 
       {'held' bool, 'reason', 'id', 'since' int|None, 'mode', 'node', 'remount' bool|None,
        'reenable' [storage], 'on' [nodes with the hold], 'without' [nodes without it],
-       'differs' bool, 'running' [nodes whose fsck unit runs], 'result' {KEY: value}|None (the
-       run of this hold only), 'clean' bool|None, 'rc' int|None, 'ended_at' int|None, 'log',
+       'differs' bool, 'mixed' bool (the nodes with a hold do not all have the same one), 'running' [nodes whose fsck unit runs], 'result' {KEY: value}|None (the
+       run of this hold only), 'clean' bool|None, 'rc' int|None, 'problems' int|None,
+       'fixed' int|None, 'ended_at' int|None, 'log',
        'unread' [nodes whose conf files or fsck units could not be read]}
 
-    clean: a check that found nothing (exit 0) or a repair that fixed what it found (0 or 1);
-    False for any other exit, for a run the node script refused and for one its unit was
+    clean: a check that found nothing (exit 0, no problem asked about) or a repair that fixed
+    what it found (0 or 1), as fsck_verdict() reads the result; False for any other exit, for
+    a check that declined fixes, for a run the node script refused and for one its unit was
     stopped under (STATE=stopped: fsck.ocfs2 exits 1 when interrupted, too)."""
     sid = ds.get('storeid')
     holds, without, running, unread = {}, [], [], []
@@ -1842,18 +1878,17 @@ def offline_of(ds, readable):
            'reenable': [s for s in (reenable or '').split(',') if s],
            'on': sorted(holds), 'without': without,
            'differs': len(set(holds.values())) > 1 or bool(holds and without),
-           'running': running, 'result': None, 'clean': None, 'rc': None, 'ended_at': None,
-           'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
+           'mixed': len(set(holds.values())) > 1,
+           'running': running, 'result': None, 'clean': None, 'rc': None, 'problems': None, 'fixed': None,
+           'ended_at': None, 'log': f'/var/log/pegaprox/ocfs2-fsck-{sid}.log', 'unread': unread}
     at = readable.get(node) if node else None
     if at is not None and (at.get('pp_conf') or {}).get('state') == 'ok':
         res = (at['pp_conf'].get('results') or {}).get(sid)
         # an older run's result says nothing about this hold
         if res and oid and res.get('OFFLINE_ID') == oid:
-            out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')))
-            if res.get('STATE') in ('refused', 'stopped'):
-                out['clean'] = False
-            elif res.get('STATE') == 'done' and out['rc'] is not None:
-                out['clean'] = out['rc'] in ((0,) if res.get('MODE') == 'check' else (0, 1))
+            clean, problems, fixed = fsck_verdict(res, mode)
+            out.update(result=res, rc=_whole(res.get('RC'), 256), ended_at=_whole(res.get('END')), clean=clean,
+                       problems=problems, fixed=fixed)
     return out
 
 
@@ -1864,7 +1899,8 @@ def offline_view(off):
     return {'reason': off['reason'], 'mode': off['mode'], 'node': off['node'], 'since': off['since'],
             'running': bool(off['running']), 'rc': off['rc'], 'ended_at': off['ended_at'],
             'remount': off['remount'], 'log': off['log'], 'clean': off['clean'], 'differs': off['differs'],
-            'id': off['id']}
+            'id': off['id'], 'problems': off.get('problems'), 'fixed': off.get('fixed'),
+            'mixed': bool(off.get('mixed'))}
 
 
 def datastore_held(d, readable, storeid):
@@ -2506,7 +2542,9 @@ def _offline_items(sid, off):
     if off['differs']:
         said = (f"{', '.join(off['on'])} hold it, {', '.join(off['without'])} do not" if off['without']
                 else f"{', '.join(off['on'])} hold it with different holds")
-        return [item('datastore_offline', 'warning', f'The nodes do not agree that {sid} is offline: {said}.',
+        way = ('Mount brings it back on every node, as fsck ended clean for that hold' if off['clean'] and
+               not off.get('mixed') else 'Mount with release lifts the holds left and brings it back on every node')
+        return [item('datastore_offline', 'warning', f'The nodes do not agree that {sid} is offline: {said}. {way}.',
                      **where)]
     since, node = _when(off['since']), off['node'] or 'the fsck node'
     res = off['result'] or {}
@@ -2523,18 +2561,24 @@ def _offline_items(sid, off):
                      f"The repair of {sid} on {node} was stopped before it ended (exit {off['rc']}), a shutdown "
                      f"or a stop of its unit: the filesystem may be half repaired. The datastore stays offline; "
                      f"run the repair again.", rc=off['rc'], **where)]
+    if off['clean'] is False and off['mode'] == 'check' and off.get('problems') and off['rc'] in (0, 1):
+        return [item('fsck_errors_left', 'critical',
+                     f"The check of {sid} on {node} {fsck_said(off['rc'], off['problems'], off['fixed'], 'check')}: "
+                     f"the problems are still there. The datastore stays offline; run a repair, or mount it with "
+                     f"release. Its log is {off['log']} on {node}.", rc=off['rc'], problems=off['problems'], **where)]
     if off['clean'] is False:
         return [item('fsck_errors_left', 'critical',
                      f"fsck {off['mode'] or ''} of {sid} on {node} ended with exit {off['rc']}: errors are left. The "
                      f"datastore stays offline; " + ('run a repair.' if off['mode'] == 'check' else
                                                      f"its log is {off['log']} on {node}; open a support bundle."),
                      rc=off['rc'], **where)]
+    said = fsck_said(off['rc'], off.get('problems'), off.get('fixed'), off['mode'])
     if off['clean'] and not off['remount']:
         return [item('datastore_offline', 'warning',
-                     f'{sid} is offline on purpose since {since} and fsck ended clean; mount it again when done.',
+                     f'{sid} is offline on purpose since {since}; fsck {said}: mount it again when done.',
                      **where)]
     if off['clean']:
-        return [item('datastore_offline', 'info', f'{sid} is offline since {since}; fsck ended clean and PegaProx '
+        return [item('datastore_offline', 'info', f'{sid} is offline since {since}; fsck {said}, and PegaProx '
                                                   f'mounts it again.', **where)]
     return [item('datastore_offline', 'warning',
                  f"{sid} is held offline for {off['reason']} since {since}, and fsck did not end: check "

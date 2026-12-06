@@ -60,6 +60,9 @@ REGION_KINDS = frozenset(('domain-create', 'datastore-create', 'datastore-import
                           'heartbeat-add', 'heartbeat-release', 'regions-apply'))
 
 _board = nodejobs.Board('ocfs2')
+# the deadline of a command a job of a process that is gone may still run (sweep()); the
+# status loop sweeps again once it is past
+_orphan_due = [None]
 
 # the clocks of the keeper and of finish(); the tests set them
 _mono = time.monotonic
@@ -83,17 +86,43 @@ def claim_of(cluster_id, domain=None):
     return f'domain:{domain}' if domain else f'cluster:{cluster_id}'
 
 
+def _pid_gone(pid):
+    """Whether no process has the id `pid` on this host; one this process cannot signal is
+    there. A pid a new process took over reads as there, and its job waits for its lease."""
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OSError):
+        return False
+    return False
+
+
 def sweep(now=None):
     """Mark every running job whose lease ran out interrupted, and have the status loop look
     at its domain at its next tick: the last look still says its change is under way, and
-    from now on it is unfinished. Never raises."""
+    from now on it is unfinished. A job this host ran in a process that is gone (PegaProx
+    restarted) ends at once, unless a command it sent may still run on a node: then at that
+    command's deadline. Never raises."""
+    host = holder().rsplit(':', 1)[0]
+    try:
+        orphans, _orphan_due[0] = ocfs2_state.interrupt_orphans(host, _pid_gone, now)
+    except Exception as e:
+        log.warning(f"[OCFS2] jobs of a process that is gone could not be marked: {e}")
+        orphans = []
+    for jid in orphans:
+        log.warning(f"[OCFS2] job {jid} ran in a PegaProx process that is gone and is interrupted; nothing resumes it")
     try:
         gone = ocfs2_state.interrupt_expired(now)
     except Exception as e:
         log.warning(f"[OCFS2] jobs with a lapsed lease could not be marked: {e}")
-        return []
+        gone = []
     for jid in gone:
         log.warning(f"[OCFS2] job {jid} lost its lease and is interrupted; nothing resumes it")
+    gone = orphans + gone
+    for jid in gone:
         try:
             row = ocfs2_state.get_job(jid)
             if row and row.get('domain'):
@@ -102,6 +131,13 @@ def sweep(now=None):
         except Exception as e:
             log.warning(f"[OCFS2] job {jid}: no look asked for after it was interrupted: {e}")
     return gone
+
+
+def orphan_due(now=None):
+    """Whether a job of a process that is gone waits for a command deadline that is past now:
+    the status loop then sweeps at its next tick, not at its next cycle."""
+    due = _orphan_due[0]
+    return due is not None and due < int(time.time() if now is None else now)
 
 
 def write_refusal():
@@ -221,7 +257,7 @@ class Run:
         if need > ocfs2_state.LEASE_MAX:
             return f'A command that may run {math.ceil(seconds)} s outlasts any lease of a job; it is not sent'
         try:
-            ok = ocfs2_state.renew_lease(self.id, self.holder, need)
+            ok = ocfs2_state.renew_lease(self.id, self.holder, need, cover=True)
         except Exception as e:
             log.warning(f"[OCFS2] job {self.id}: lease not pushed out before a command: {e}")
             return LEASE_NOT_PUSHED

@@ -6,7 +6,9 @@ API, and a mount unit that refuses a datastore its conf holds offline, as ocfs2-
                 the node that asks the slot map while any node (or mounted_elsewhere) has it
   fsck start    refused unless the conf holds this very OFFLINE_ID for this node and the unit
                 is idle; then the unit runs as Cluster.fsck_run says: {'rc', 'polls' (status
-                reads it still runs for), 'state' (done | refused | stopped | lost | never)}
+                reads it still runs for), 'state' (done | refused | stopped | lost | never),
+                'problems' (the lines fsck asked about, 0 by default; None leaves PROBLEMS and
+                FIXED out, as node scripts before bundle 6 did)}
   fsck status   the unit's state, the result file (FORMAT=1 keys) or noresult
 
 Cluster.fsck_confs keeps (node, conf) as each start saw it, Cluster.fsck_started (node,
@@ -50,6 +52,10 @@ def _finish(c, node, sid):
         return
     node.results[sid] = dict(node.results[sid], STATE=state, RC=str(rc), END=str(FF.EPOCH + 600),
                              REASON='the unit was stopped while fsck ran' if state == 'stopped' else '')
+    problems = run.get('problems', 0)
+    if state == 'done' and problems is not None:
+        repair = node.results[sid].get('MODE') == 'repair'
+        node.results[sid].update(PROBLEMS=str(problems), FIXED=str(problems if repair else 0))
     node.fsck_units[sid] = 'inactive' if state == 'done' and rc in (0, 1) else 'failed'
 
 
@@ -173,9 +179,14 @@ def hold(env, sid='ocfsdata', **over):
     return h
 
 
-def result(oid='0123456789abcdef', rc=0, state='done', mode='check', node='node1'):
-    return {'FORMAT': '1', 'STATE': state, 'OFFLINE_ID': oid, 'MODE': mode, 'NODE': node, 'START': '1764500100',
-            'END': '1764500700', 'RC': str(rc), 'REASON': ''}
+def result(oid='0123456789abcdef', rc=0, state='done', mode='check', node='node1', problems=0):
+    """A result file as the fsck unit leaves it; problems None leaves out PROBLEMS and FIXED,
+    as node scripts before bundle 6 did."""
+    out = {'FORMAT': '1', 'STATE': state, 'OFFLINE_ID': oid, 'MODE': mode, 'NODE': node, 'START': '1764500100',
+           'END': '1764500700', 'RC': str(rc), 'REASON': ''}
+    if problems is not None and state == 'done':
+        out.update(PROBLEMS=str(problems), FIXED=str(problems if mode == 'repair' else 0))
+    return out
 
 
 def guests(env, rows, stubborn=()):

@@ -2560,7 +2560,9 @@ case ${DOC[ACTION]} in
       row=$(printf '%s' "$OUT" | sed -n '2p')
       hdr=$(printf '%s' "$OUT" | sed -n '1p')
       col=${hdr%%Nodes*}
-      if [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
+      if [ "$RC" = 124 ]; then
+        _fail "the slot map of $WWID could not be read: mounted.ocfs2 -f gave no answer within 20 s"
+      elif [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
         _fail "the slot map of $WWID could not be read (exit $RC)"
       fi
       nodes=${row:${#col}}
@@ -2660,7 +2662,9 @@ _bounded 20 mounted.ocfs2 -f "$DEV"
 row=$(printf '%s' "$OUT" | sed -n '2p')
 hdr=$(printf '%s' "$OUT" | sed -n '1p')
 col=${hdr%%Nodes*}
-if [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
+if [ "$RC" = 124 ]; then
+  _refuse "the slot map of $WWID could not be read: mounted.ocfs2 -f gave no answer within 20 s"
+elif [ "$RC" != 0 ] || [ "$col" = "$hdr" ] || [ -z "$row" ]; then
   _refuse "the slot map of $WWID could not be read (exit $RC)"
 fi
 nodes=${row:${#col}}

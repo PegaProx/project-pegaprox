@@ -88,6 +88,29 @@ def test_a_dlm_domain_or_a_running_unit_is_no_free_volume(node):
     assert not res['ok'] and f'{UNIT} is activating' in res['error'], res
 
 
+def _slot_map_hangs(node):
+    # the superblock reads, the slot map read gives up the way the bound of the step does
+    node.rec('mounted.ocfs2', f'''\
+        for a; do d=$a; done
+        [ "$1" = -f ] && exit 124
+        grep -v '^-$' "{node.state}/sb/${{d##*/dm-uuid-mpath-}}"
+    ''')
+
+
+def test_a_slot_map_read_that_hangs_says_it_timed_out(node):
+    _down(node)
+    _slot_map_hangs(node)
+    res = _run(node, _free())
+    assert not res['ok'] and res['error'].endswith(
+        f'the slot map of {DATA} could not be read: mounted.ocfs2 -f gave no answer within 20 s'), res
+    _slots(node)
+    _down(node)
+    _slot_map_hangs(node)
+    res = _run(node, _set())
+    assert res['status'] == 'refused' and not res['started'], res
+    assert res['error'].endswith('mounted.ocfs2 -f gave no answer within 20 s'), res
+
+
 def test_the_slot_map_counts_only_on_the_node_that_runs_the_check(node):
     _down(node)
     node.f('../state/fnodes', 'node3')

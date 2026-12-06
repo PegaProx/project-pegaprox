@@ -5,8 +5,10 @@ _follow, core/ocfs2_offline.py follow):
     PegaProx starts the mount on its own, as system, without a password; the view a real
     look of the nodes keeps is the one it reads
   * not before: errors left, a hold that stays offline on purpose, fsck still running, nodes
-    that disagree, a look that is too old, a job on the domain, the switch off; and the plan
-    read now decides, so a result of another hold on the nodes starts nothing
+    with different holds, a look that is too old, a job on the domain, the switch off; and the
+    plan read now decides, so a result of another hold on the nodes starts nothing. Nodes left
+    with and without one hold whose fsck ended clean are a bring-back that stopped half way,
+    which the mount finishes
   * at most one start per cluster and cycle
   * the loop runs it after each cycle on the active instance and sweeps the support bundles on
     any instance
@@ -91,7 +93,7 @@ def test_a_real_look_of_the_nodes_is_what_the_mount_follows(env, monkeypatch):
 
 
 @pytest.mark.parametrize('over', [{'clean': False, 'rc': 4}, {'remount': False}, {'running': True},
-                                  {'differs': True}, {'clean': None}, {'reason': None}])
+                                  {'differs': True, 'mixed': True}, {'clean': None}, {'reason': None}])
 def test_nothing_starts_before_it_is_due(env, over):
     _store(_entry(**over))
     H._follow()

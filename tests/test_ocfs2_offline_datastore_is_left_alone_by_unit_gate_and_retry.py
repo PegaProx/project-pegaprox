@@ -4,7 +4,8 @@ node scripts, through a real bash:
   * its mount unit refuses with exit 3 and the reason; one still mounted stays mounted
   * the gate does not count it as missing, whether its unit is disabled (as PegaProx leaves
     it) or someone enabled it again: its guests were stopped before, HA maintenance for it
-    would only keep the node from running the others
+    would only keep the node from running the others. Its lines name it as held, so "all
+    mounted" never reads as if it were one of them
   * the retry starts no disabled unit, this one included
   * the hold comes only with format 2 and only with its reason, id and start; anything less
     is a .conf the scripts cannot read, never a datastore to mount
@@ -56,6 +57,7 @@ def test_the_gate_does_not_count_it_as_missing(node, unit):
     assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-ha-maint'))
     if unit[0] == 'enabled':
         assert f'{STOREID} is offline for fsck on purpose, not missing' in out.stdout
+    assert f'all 0 datastores are mounted; held offline on purpose and not counted: {STOREID} (fsck)' in out.stdout
 
 
 def test_the_gate_lifts_its_own_maintenance_with_an_offline_datastore_left_out(node):
@@ -70,6 +72,18 @@ def test_the_gate_lifts_its_own_maintenance_with_an_offline_datastore_left_out(n
     node.f('etc/pve/ha/manager_status', '{"node_status":{"node1":"maintenance"}}\n')
     out = node.run_file('ocfs2-gate', wait=2)
     assert out.returncode == 0 and 'HA maintenance lifted' in out.stdout, out.stdout
+    assert (f'all 1 datastores are mounted, HA maintenance lifted; held offline on purpose and not counted: '
+            f'{STOREID} (fsck)') in out.stdout
+
+
+def test_the_gate_names_the_held_one_next_to_one_that_is_missing(node):
+    node.f('etc/pegaprox/ocfs2/other.conf', store_conf_v2('other', offline=None, oid=None, since=None, mode=None,
+                                                          node=None, remount=None, reenable=None).replace(
+        'FORMAT=2', 'FORMAT=1'))
+    node.set_unit('pegaprox-ocfs2@other.service', 'enabled', 'failed')
+    node.f(CONF, store_conf_v2(offline='slots'))
+    out = node.run_file('ocfs2-gate', wait=2)
+    assert f'not mounted: other; held offline on purpose and not counted: {STOREID} (slots)' in out.stdout, out.stdout
 
 
 def test_the_retry_does_not_start_it(node):

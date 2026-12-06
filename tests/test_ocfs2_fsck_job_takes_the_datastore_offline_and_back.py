@@ -91,7 +91,7 @@ def test_a_clean_check_takes_it_down_everywhere_runs_fsck_on_one_node_and_brings
     # the mount of each node comes after the conf without the hold, and the probe after it
     assert max(i for i, k in enumerate(kinds) if k == f'mount:{SID}') < kinds.index('probe')
     assert confirmed == [f'OCFS2 fsck of {SID}']
-    assert [a for a, _t in env.audits] == ['ocfs2.datastore.fsck'] and 'ended clean with exit 0' in env.audits[0][1]
+    assert [a for a, _t in env.audits] == ['ocfs2.datastore.fsck'] and 'found no problems (exit 0)' in env.audits[0][1]
 
 
 def test_a_repair_that_fixed_errors_comes_back(env):

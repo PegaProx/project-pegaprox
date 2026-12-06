@@ -3161,6 +3161,7 @@ class PegaProxDB:
                         CHECK (state IN ('running', 'done', 'failed', 'partial', 'interrupted')),
                     holder TEXT NOT NULL DEFAULT '',
                     lease_until INTEGER NOT NULL DEFAULT 0,
+                    cover_until INTEGER NOT NULL DEFAULT 0,
                     digest TEXT NOT NULL DEFAULT '' CHECK (digest = '' OR
                         (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')),
                     started_by TEXT NOT NULL DEFAULT '',
@@ -3172,6 +3173,12 @@ class PegaProxDB:
                     finished_at TEXT
                 )
             ''')
+            # the deadline of the last command a job sent to a node: after a restart a job of
+            # this host whose process is gone lets go of its claim once that is past, not only
+            # when its lease runs out. Tables made before get it here
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_jobs)').fetchall()}
+            if 'cover_until' not in have:
+                cursor.execute('ALTER TABLE ocfs2_jobs ADD COLUMN cover_until INTEGER NOT NULL DEFAULT 0')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_jobs_cluster '
                            'ON ocfs2_jobs(cluster_id, created_at)')
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ocfs2_jobs_claim "

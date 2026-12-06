@@ -7,8 +7,10 @@ is no shellcheck; CI has one), and the units are units systemd would take.
   * nothing is sourced or eval'd
   * the units order the boot as the domain needs it: the SAN unit before o2cb, the
     datastores after o2cb and before the guests and the gate, the gate before HA and the
-    guests without requiring anything; o2cb requires the SAN unit, refuses a manual stop and
-    is up only once its regions heartbeat (the SAN unit's live check after the start)
+    guests without requiring anything; o2cb requires the SAN unit, refuses a manual stop,
+    starts its heartbeat only once the node is up for longer than the dead time (the SAN
+    unit's deadtime wait before the start) and is up only once its regions heartbeat (its
+    live check after the start)
   * the heartbeat watch runs after o2cb without needing it and keeps its directory, the fsck
     unit needs o2cb and is never stopped by hand, the trim runs from a nightly timer
   * a unit gives its script the time the script's own waits add up to, the slot guard of the
@@ -24,6 +26,7 @@ import subprocess
 import pytest
 
 from pegaprox.core import ocfs2_files as F
+from pegaprox.core import ocfs2_state
 from pegaprox.core import ocfs2_steps as T
 from _ocfs2_scripts import PKG
 
@@ -88,10 +91,11 @@ def test_the_units_order_the_boot_as_the_domain_needs_it():
     assert san['Before'] == ['o2cb.service'] and 'multipathd.service' in san['After'][0]
     assert san['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-san'] and san['Type'] == ['oneshot']
     o2cb = _unit('o2cb.service.d-50-pegaprox.conf')
+    # the heartbeat waits for the dead time after a boot before o2cb starts it
     assert o2cb == {'Requires': ['pegaprox-ocfs2-san.service'],
                     'After': ['pegaprox-ocfs2-san.service blk-availability.service'],
-                    'RefuseManualStop': ['yes'], 'ExecStartPost': ['/usr/lib/pegaprox/ocfs2-san live'],
-                    'TimeoutStartSec': ['300']}
+                    'RefuseManualStop': ['yes'], 'ExecStartPre': ['/usr/lib/pegaprox/ocfs2-san deadtime'],
+                    'ExecStartPost': ['/usr/lib/pegaprox/ocfs2-san live'], 'TimeoutStartSec': ['435']}
     ds = _unit('pegaprox-ocfs2@.service')
     assert ds['Requires'] == ['o2cb.service'] and 'o2cb.service' in ds['After'][0].split()
     assert set(ds['Before'][0].split()) == {'pve-guests.service', 'pve-ha-lrm.service', 'pegaprox-ocfs2-gate.service'}
@@ -183,8 +187,11 @@ def test_the_san_unit_gives_its_script_the_time_of_every_wait():
     assert 'spare=$((deadline - SECONDS))' in text and '[ "$spare" -ge 5 ] || spare=5' in text
     assert 'portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"' in text
     assert _seconds('pegaprox-ocfs2-san.service', 'TimeoutStartSec') >= 15 + budget + 30 + wait + 60 + slots + 5
-    # o2cb.init with its regions, then the live check
-    assert _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec') >= live + 120
+    # the wait for the longest dead time PegaProx sets and its margin, o2cb.init with its
+    # regions, then the live check
+    margin, high = _consts('ocfs2-san', 'DEAD_MARGIN', 'THRESHOLD_MAX')
+    assert high == ocfs2_state.THRESHOLD_MAX and margin == 15
+    assert _seconds('o2cb.service.d-50-pegaprox.conf', 'TimeoutStartSec') >= (high - 1) * 2 + margin + live + 120
 
 
 def test_a_retry_run_has_time_for_every_unit_it_waits_on():

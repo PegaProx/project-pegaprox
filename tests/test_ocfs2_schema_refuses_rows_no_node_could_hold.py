@@ -320,7 +320,8 @@ def test_a_standby_gets_the_domains_whole(env, db, seed):
 
 
 def test_the_job_log_and_the_lease_step_no_config_version():
-    assert set(ha.VOLATILE_COLUMNS['ocfs2_jobs']) == {'steps', 'updated_at', 'lease_until'}
+    # cover_until moves with the lease before every command a job sends
+    assert set(ha.VOLATILE_COLUMNS['ocfs2_jobs']) == {'steps', 'updated_at', 'lease_until', 'cover_until'}
 
 
 # --- d) no route writes them ---------------------------------------------------------------

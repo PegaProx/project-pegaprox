@@ -827,6 +827,7 @@ def _check_job(f):
         'state': f['state'],
         'holder': _text(f.get('holder', ''), 'holder'),
         'lease_until': _int(f.get('lease_until', 0), 'lease_until', 0, 2 ** 40),
+        'cover_until': _int(f.get('cover_until', 0), 'cover_until', 0, 2 ** 40),
         'digest': digest,
         'started_by': _text(f.get('started_by', ''), 'started_by', USER_MAX),
         'steps': [_step(s) for s in steps],
@@ -857,8 +858,8 @@ _LUN_COLS = ('wwid', 'uuid', 'role', 'origin', 'former_storeid', 'array_key', 'a
 # what d['regions'] holds of each region, in o2cb's order
 REGION_KEYS = ('uuid', 'wwid', 'role', 'origin', 'storeid', 'former_storeid', 'array_key', 'array_source',
                'region_pref', 'position')
-_JOB_COLS = ('id', 'cluster_id', 'domain', 'kind', 'claim', 'state', 'holder', 'lease_until', 'digest',
-             'started_by', 'steps', 'error', 'created_at', 'updated_at', 'finished_at')
+_JOB_COLS = ('id', 'cluster_id', 'domain', 'kind', 'claim', 'state', 'holder', 'lease_until', 'cover_until',
+             'digest', 'started_by', 'steps', 'error', 'created_at', 'updated_at', 'finished_at')
 
 
 def _domain_out(r, nodes, datastores, luns):
@@ -2096,32 +2097,45 @@ def finish_job(job_id, state, error='', hidden=()):
 
     def work(conn):
         cur = conn.execute("UPDATE ocfs2_jobs SET state = ?, error = ?, holder = '', lease_until = 0, "
-                           "finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                           "cover_until = 0, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
                            (state, text, now, now, job_id))
         return cur.rowcount == 1
     return _write(work)
 
 
-def renew_lease(job_id, holder, lease_seconds, now=None):
+def renew_lease(job_id, holder, lease_seconds, now=None, cover=False):
     """Push the lease of a running job out to at least `lease_seconds` from now; a lease
     that runs longer already (it covers a command still out on a node) stays as it is.
-    False when the job is not running any more, another holder has it, or its lease ran
-    out already (the sweep may have let go of the claim by then): whoever runs it must
-    stop then."""
+    cover=True: a command goes out that may run that long, and cover_until keeps its end as
+    well (interrupt_orphans). False when the job is not running any more, another holder has
+    it, or its lease ran out already (the sweep may have let go of the claim by then):
+    whoever runs it must stop then."""
     lease = _int(lease_seconds, 'lease_seconds', LEASE_MIN, LEASE_MAX)
     now = time.time() if now is None else now
+    until = int(now) + lease
 
     def work(conn):
         # the sweep's boundary: a lease below int(now) is gone, never revived
-        cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = MAX(lease_until, ?), updated_at = ? "
+        cur = conn.execute("UPDATE ocfs2_jobs SET lease_until = MAX(lease_until, ?), "
+                           "cover_until = CASE WHEN ? THEN MAX(cover_until, ?) ELSE cover_until END, updated_at = ? "
                            "WHERE id = ? AND state = 'running' AND holder = ? AND lease_until >= ?",
-                           (int(now) + lease, _iso(now), job_id, holder, int(now)))
+                           (until, 1 if cover else 0, until, _iso(now), job_id, holder, int(now)))
         return cur.rowcount == 1
     return _write(work)
 
 
 INTERRUPTED = ('The job stopped without an end: PegaProx restarted, failed over or lost the job '
                'while it ran. Nothing resumes it; read what the nodes hold now and make a new plan.')
+
+
+def _interrupt(conn, job_id, steps_json, stamp):
+    steps = json.loads(steps_json)
+    if len(steps) < LOG_MAX:
+        steps.append({'at': stamp, 'step': 'interrupted', 'state': 'failed', 'message': INTERRUPTED[:MESSAGE_MAX]})
+    cur = conn.execute("UPDATE ocfs2_jobs SET state = 'interrupted', error = ?, holder = '', lease_until = 0, "
+                       "cover_until = 0, steps = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                       (INTERRUPTED[:MESSAGE_MAX], json.dumps(steps, separators=(',', ':')), stamp, stamp, job_id))
+    return cur.rowcount == 1
 
 
 def interrupt_expired(now=None):
@@ -2134,15 +2148,40 @@ def interrupt_expired(now=None):
         gone = []
         for r in conn.execute("SELECT id, steps FROM ocfs2_jobs WHERE state = 'running' AND lease_until < ?",
                               (int(now),)).fetchall():
-            steps = json.loads(r['steps'])
-            if len(steps) < LOG_MAX:
-                steps.append({'at': stamp, 'step': 'interrupted', 'state': 'failed', 'message': INTERRUPTED[:MESSAGE_MAX]})
-            conn.execute("UPDATE ocfs2_jobs SET state = 'interrupted', error = ?, holder = '', lease_until = 0, "
-                         "steps = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'",
-                         (INTERRUPTED[:MESSAGE_MAX], json.dumps(steps, separators=(',', ':')), stamp, stamp,
-                          r['id']))
+            _interrupt(conn, r['id'], r['steps'], stamp)
             gone.append(r['id'])
         return gone
+    return _write(work)
+
+
+def interrupt_orphans(host, gone, now=None):
+    """The running jobs of `host` whose process is gone (gone(pid) is True for it): each one
+    whose last command on a node is past its deadline (cover_until) ends 'interrupted' now
+    instead of when its lease runs out, so a restart hands its claim on at once. One with a
+    command that may still run keeps its claim until that deadline, no longer. Returns (the
+    ids it ended, the earliest deadline it waits for or None)."""
+    now = time.time() if now is None else now
+    stamp = _iso(now)
+    prefix = f'{host}:'
+
+    def work(conn):
+        ended, waits = [], []
+        for r in conn.execute("SELECT id, holder, lease_until, cover_until, steps FROM ocfs2_jobs "
+                              "WHERE state = 'running'").fetchall():
+            holder = r['holder'] or ''
+            pid = holder[len(prefix):]
+            if not holder.startswith(prefix) or not pid.isdigit() or not gone(int(pid)):
+                continue
+            if (r['cover_until'] or 0) < int(now):
+                if _interrupt(conn, r['id'], r['steps'], stamp):
+                    ended.append(r['id'])
+                continue
+            waits.append(r['cover_until'])
+            if r['cover_until'] < (r['lease_until'] or 0):
+                # the claim lasts as long as the command may: the sweep after it ends the job
+                conn.execute("UPDATE ocfs2_jobs SET lease_until = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                             (r['cover_until'], stamp, r['id']))
+        return ended, (min(waits) if waits else None)
     return _write(work)
 
 
@@ -2311,7 +2350,7 @@ def restore_rows(data, cluster_known, mode='merge', dry_run=False):
             if j['id'] in jobs_here or not cluster_known(j['cluster_id']):
                 continue
             if j['state'] == 'running':
-                j.update(state='interrupted', holder='', lease_until=0,
+                j.update(state='interrupted', holder='', lease_until=0, cover_until=0,
                          finished_at=j['updated_at'],
                          error=j['error'] or 'It was running when the backup was made')
             jobs_here.add(j['id'])

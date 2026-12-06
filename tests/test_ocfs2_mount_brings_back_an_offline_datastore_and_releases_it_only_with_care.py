@@ -6,7 +6,9 @@ and job, start_unattended; api/ocfs2.py, the mount route):
     the storages the hold switched off
   * without one it is refused; released all the same it warns, wants the caller's password
     and storage.config
-  * fsck still running, nodes that hold it differently, or a node that does not tell refuse
+  * fsck still running, nodes that hold it with different holds, or a node that does not tell
+    refuse; nodes left with and without one hold whose fsck ended clean (a bring back that
+    stopped half way) come back
   * a bring back that fails on a node leaves the hold lifted and the storages off, and says so
   * PegaProx starts a mount on its own only where no password and nothing typed is needed
 
@@ -116,6 +118,10 @@ def test_a_running_fsck_holds_the_datastore_down(env):
 
 def test_nodes_that_hold_it_differently_or_do_not_tell_refuse(env):
     _hold(env, nodes=('node1', 'node2'))
+    # one hold, fsck clean for it: what a bring back left half way, which this one finishes
+    p = plan(env, 'datastore-mount', {'storeid': SID}).public()
+    assert p['ok'] and 'offline_state_differs' in _codes(p, 'infos'), p['refusals']
+    _hold(env, rc=4, nodes=('node1', 'node2'))
     p = plan(env, 'datastore-mount', {'storeid': SID}).public()
     assert 'offline_state_differs' in _codes(p)
     _hold(env)

@@ -13,7 +13,10 @@
   locks       the oldest waiter of each datastore on each node (locking_state, which keeps
               its wait times only with CONFIG_OCFS2_FS_STATS) and the mean lock time since
               the last look. While a dead node is recovered every lock may wait for the
-              dead time, so that is a warning at most
+              dead time, so that is a warning at most. A node the DLM of a datastore still
+              counts as a member on the others, while that node answers and has neither the
+              datastore mounted nor its DLM domain joined, came back inside the dead time
+              and was never evicted: the locks it held keep the datastore standing still
   latency     the mean time an I/O took on each map since the last look, a note only
   MTU         per o2net peer and iSCSI portal the MTU a node sends with, and whether a full
               frame that must not fragment arrives
@@ -78,6 +81,7 @@ TITLES = {
     'kmsg_lun_lost_permanently': 'the array reports a LUN as gone for good',
     'lock_wait_long': 'a cluster lock wait is long',
     'dlm_recovery_running': 'the DLM of a datastore is recovering',
+    'dlm_node_not_evicted': 'a node came back without being evicted',
     'mtu_differs': 'the MTU differs between the nodes',
     'mtu_path_blocked': 'full-size frames are dropped on a path',
     'kernel_known_bad': 'a node runs a kernel with a known OCFS2 problem',
@@ -657,6 +661,7 @@ def _locks(look, before, unknown):
                                                 for m in slow) + '.', node=n, storage=sid))
         if kept:
             totals[n] = kept
+    items.extend(_not_evicted(look, dss))
     # a node not read this time keeps what it had, so its next mean spans two looks
     for n, kept in before.items():
         if n not in totals and n in look.domain['nodes'] and n not in look.readable:
@@ -693,6 +698,51 @@ def _dlm_items(n, sid, p, uuid, numbers):
     who = ', '.join(str(numbers.get(x, x)) for x in dead) or 'a node'
     return [E.item('dlm_recovery_running', 'warning', f'The DLM of {sid} on {n} recovers {who}.', node=n,
                    storage=sid)]
+
+
+# the DLM states (dlm_state, Thread Pid line) of a node that has joined a domain or leaves it
+# on its own: an unmount takes the node out of the others' maps only at its very end
+_DLM_IN = ('JOINED', 'SHUTDOWN', 'LEAVING')
+
+
+def _not_evicted(look, dss):
+    """dlm_node_not_evicted: the DLM of a datastore on a node that has it mounted still names
+    another node of the domain in its domain map, while that node answers, has the datastore
+    not mounted and its own DLM of it not joined (none, or one still trying to join). With
+    global heartbeat that is a node that crashed and started its heartbeat again inside the
+    dead time: the others drop it from one region at a time for about 2 s, never from all
+    of them at once, so they see no node go down, never evict it, and every lock it held
+    keeps the datastore standing still on them. Its own mount cannot join. A clean stop of
+    its heartbeat evicts it at once."""
+    numbers = {v.get('number'): n for n, v in look.domain['nodes'].items() if v.get('number') is not None}
+    out = []
+    for sid, u, ds in dss:
+        seen = {}
+        for s, p in sorted(look.readable.items()):
+            lk = _sec(p, 'locks')
+            dlm = (lk['dlm'].get(u) if lk else None) or {}
+            for num in dlm.get('domain_map') or ():
+                n = numbers.get(num)
+                if n and n != s:
+                    seen.setdefault(n, []).append(s)
+        for n, by in sorted(seen.items()):
+            p = look.readable.get(n)
+            lk = _sec(p, 'locks') if p else None
+            if lk is None or not lk['debugfs'] or _mounted(p, ds) is not False:
+                continue
+            state = (lk['dlm'].get(u) or {}).get('state')
+            if state in _DLM_IN:
+                continue
+            out.append(E.item(
+                'dlm_node_not_evicted', 'critical',
+                f"The DLM of {sid} on {', '.join(by)} still counts {n} as a member, while {n} has {sid} not mounted "
+                f"and " + ('is still trying to join its DLM domain' if state else 'has not joined its DLM domain')
+                + f": {n} came back inside the dead time and was never evicted, and every lock it held keeps {sid} "
+                f"standing still on the others. Keep the heartbeat of {n} off for longer than the dead time: on {n} "
+                f"mask o2cb and stop the retry timer, then o2cb.init offline; the others evict it within seconds. "
+                f"Then unmask o2cb and reboot {n} cleanly (Runbooks: A node came back inside the dead time).",
+                node=n, storage=sid, nodes=by))
+    return out
 
 
 # ---------------------------------------------------------------------------
