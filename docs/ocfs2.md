@@ -390,7 +390,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 9`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 10`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1201,7 +1201,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 9`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 10`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1576,7 +1576,10 @@ every disk it creates, imports, clones or moves onto a datastore `aio=native` (`
 where the cache mode is not direct). A new VM whose SCSI disks land on a datastore gets the
 VirtIO SCSI single controller and `iothread=1` on those disks, where the create names no
 controller of its own: without an iothread a guest stood still as a whole for 73.7 s after a
-node crash in the lab, with one only its disk waited. For disks made elsewhere:
+node crash in the lab, with one only its disk waited. A SCSI disk added to a datastore
+(Add disk) on a VM with VirtIO SCSI single, or created on one whose create names that
+controller, gets `iothread=1` as well; an iothread the dialog names stays. For disks made
+elsewhere:
 
 - the **aio auto-fix** (domain option, on by default) switches a stopped guest's disk
   before its next start and keeps every other drive option byte for byte; a running guest
@@ -1592,7 +1595,10 @@ applies nothing, and neither does a live migration. Every change is audited per 
 
 PegaProx looks at every managed domain every 5 minutes, one login per node that only
 reads, and keeps the result; the panel and `GET .../status` read that cache and log in
-nowhere. A part that could not be read is **unknown**, never ok. An alert rule on the
+nowhere. A part that could not be read is **unknown**, never ok. A node Proxmox VE has
+offline is not logged in to; one it lists as unknown (in the cluster, but its stats stopped
+coming, as when its pvestatd hangs on a datastore) is read all the same: in the lab two
+nodes looked like that while a datastore hung on them. An alert rule on the
 metric `ocfs2_health` raises an alarm for the critical codes, or for the warnings as well
 ([Status codes](#status-codes)). Callers without `cluster.admin` see the codes, nodes and
 storages, not the WWIDs, paths or kernel lines.
@@ -1695,7 +1701,10 @@ new files) wait until its queueing gives up, `no_path_retry` x `polling_interval
 lab (6 x 5 s) the other nodes waited 12.6 and 24.1 s, released at 30 s when the cut node's
 I/O failed; another time 0.06 s, depending on what that node held then. With
 `no_path_retry queue` they would wait as long as its paths stay away, one more reason
-against it and for a short `no_path_retry` x `polling_interval` on data LUNs.
+against it and for a short `no_path_retry` x `polling_interval` on data LUNs. When that node
+had a metadata change of its own in flight on the datastore, its journal there aborts as the
+queueing gives up, and then the others wait until it is rebooted
+([A node aborted its journal](#a-node-aborted-its-journal)): 1001 s in the lab.
 
 ### HA and the guests on a domain
 
@@ -1807,7 +1816,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `configfs_nodes_differ` | critical | The nodes run o2cb with different node lists: a node whose list differs cannot mount. | [A node does not mount](#a-node-does-not-mount) |
 | `container_on_ocfs2` | warning | A container has a volume on an OCFS2 datastore. | Move it to another storage: containers on OCFS2 are not supported. |
 | `datastore_disks_without_discard` | info | Guest disks on a datastore with guest TRIM pass no discards. | The drive fix sets `discard=on` ([Discard and the daily trim](#discard-and-the-daily-trim)). |
-| `datastore_hanging` | critical | A datastore does not answer on a node: `stat` and `df` hang. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `datastore_hanging` | critical | A datastore does not answer on a node: `stat` and `df` hang. Where a node aborted its journal there, it names that node and its reboot. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone), [A node aborted its journal](#a-node-aborted-its-journal) |
 | `datastore_latency_high` | info | The I/O of a datastore took long on average since the last look. | Look at the paths and the array; a note only. |
 | `datastore_no_refcount` | info | A datastore was formatted without the refcount feature: no fast clone there. | Nothing; clone normally. |
 | `datastore_no_unwritten` | warning | A datastore was formatted without unwritten extents, which the direct I/O of the guests needs; PegaProx formats every datastore with them, so only an older volume has none. | Stop its guests, run **Check filesystem** with the mount afterwards switched off, so it stays offline on every node; then add them on one node with `tunefs.ocfs2 --fs-features=unwritten` and **Mount** it again. |
@@ -1897,6 +1906,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or usually after about one and a half dead times when every node lost it at once and runs it under the same o2hb number (sometimes after one, when the timeout negotiation comes too late). | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
+| `kmsg_journal_aborted` | critical | A node aborted its journal of a datastore: a metadata write of it (a new file, a delete, a size change) could not reach the LUN. It keeps its cluster locks there, and the other nodes wait on what it touched until it is rebooted; with its heartbeat on other LUNs it does not fence. The commit errors that follow, every few seconds, keep it in sight. `datastore_hanging` and `lock_wait_long` on the others name that node. | [A node aborted its journal](#a-node-aborted-its-journal) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
@@ -1913,7 +1923,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `localalloc_window_moves` | warning or info | The local alloc window moved since the last look. A warning where the mount set it below the recommendation: it is too small for this load. Info where it runs at its full size (bulk allocation such as a disk move, a restore or a clone, which a larger window would not change) or where the kernel keeps it small while free space is low. | [Locks, journals and the local alloc window](#locks-journals-and-the-local-alloc-window). |
 | `lock_mean_slow` | info | Cluster locks of a datastore took long on average. | A note only. |
 | `lock_stats_unavailable` | info | The kernel keeps no OCFS2 lock statistics (`CONFIG_OCFS2_FS_STATS`). | Nothing; only busy locks are counted. |
-| `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered or while the others wait to evict a node that crashed and is back up without its heartbeat. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
+| `lock_wait_long` | critical or warning | A cluster lock wait is long: 10 s warns, 30 s is critical, a warning at most while a dead node is recovered or while the others wait to evict a node that crashed and is back up without its heartbeat. Where a node aborted its journal of that datastore, it names that node and its reboot instead of the dead time. | [Lock waits](#lock-waits), [A node crashed](#a-node-crashed) |
 | `lun_grown` | info | The LUN of a datastore is larger than its filesystem. | [Grow a datastore](#grow-a-datastore) |
 | `lun_missing` | critical | A datastore LUN is no multipath map on a node. | [All paths of one node lost](#all-paths-of-one-node-lost) |
 | `lun_size_differs` | warning | The nodes see the LUN of a datastore in different sizes. | Rescan it. [Grow a datastore](#grow-a-datastore) |
@@ -2157,6 +2167,36 @@ without a heartbeat region never fences, and its guests freeze (`apd_queue_forev
 that loses its region LUNs too still fences once the heartbeat writes have hung for the
 dead time, so queueing gains nothing there (from the kernel code, not measured). **Check:** the node rejoins, every
 datastore mounted, HA maintenance lifted.
+
+### A node aborted its journal
+
+**Shows as:** `kmsg_journal_aborted` (critical) on that node, often with `paths_failed` and
+`kmsg_dm_io_error` there; on the other nodes `datastore_hanging` and `lock_wait_long`
+(critical), which name it.
+
+**Happens:** a node lost the paths of a datastore whose LUN carries no heartbeat region (or
+the LUN failed) while a metadata change of its own was in flight there: a new file, a
+delete, a size change. When multipath gave up (`no_path_retry` x `polling_interval`), the
+journal write failed and JBD2 aborted the node's journal of that volume ("Aborting journal
+on device dm-N-..."). The node can no longer write metadata there, and the commit thread
+fails every few seconds from then on. It keeps every cluster lock it held on that
+datastore, since it cannot write back what they cover, and it does not fence, because its
+heartbeat runs on other LUNs. The other nodes wait on every file and directory it held,
+without limit; a lock on the root directory stops every path lookup there, and their
+pvestatd with it (in the lab Proxmox VE then no longer listed them as online, and the
+status reads such a node all the same). Nothing clears by itself, not even
+the paths coming back. Guest writes into space already allocated go on through it. In the
+lab the other nodes stood still on the datastore for 1001 s, until that node was rebooted;
+the others replayed its journal, and every acknowledged guest write was there. Up to node bundle 9 the gate made such a change on
+every datastore at each of its runs (a probe file created and removed every 2 to 10
+minutes); from node bundle 10 on it writes over one file per node in place.
+
+**Do:** migrate what can still move off that node (guests whose disks are on other
+datastores), then reboot it. The others evict it and replay its journal; the node mounts
+again once its paths are back. **Do not:** unmount by hand on that node or wait for it to
+recover: it cannot write back what its locks cover, so nothing but the reboot lets them go.
+**Check:** `kmsg_journal_aborted` is gone after the reboot, the datastore answers on every
+node, no `lock_wait_long` left.
 
 ### A region LUN or an array is gone
 
@@ -2835,7 +2875,8 @@ version does not take over a whole domain it did not create.
 ### Collect data for support
 
 **Support bundle** (`POST .../support-bundles` with `{"domain": "<name>"}`,
-`cluster.admin`) collects from every domain node that Proxmox VE has online: the o2cb,
+`cluster.admin`) collects from every domain node that Proxmox VE has online or lists as
+unknown (its stats stopped coming, as when its pvestatd hangs on a datastore): the o2cb,
 heartbeat, lock, multipath, iSCSI and unit state, the configuration files, the kernel and
 unit logs of this boot and the kernel log of the boot before (a fence shows there), next to
 what PegaProx keeps of the domain, its last status look, its jobs and the OCFS2 lines of
@@ -2848,8 +2889,12 @@ CHAP secrets. Look through it before you send it anyway. A bundle is kept one ho
 instance that made it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
 Fetch it with `GET .../support-bundles/<id>/download`. In the lab a bundle of three nodes
 took 47 s, and a search through it found no password, key or token. The unit logs come from
-one read of the journal, in time order: on a node back from a crash each read took 2 to 3 s,
-and one read per unit ran out of time half way.
+one read of the journal, the newest 3900 lines in time order, with the instances of the
+datastore and check units named one by one from the units of this boot: a pattern there
+made journalctl go through every unit name of the whole journal, and the read took 100 s on
+a node back from a crash (33 s on one up for a day) before it gave a line; named, 9 and 13
+s. MANIFEST.txt calls a section partial, and names the read, where a read inside it hung or
+was cut off.
 
 ## Limits
 
