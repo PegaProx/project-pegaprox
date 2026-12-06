@@ -381,8 +381,11 @@ reset. A datastore that stays busy at its stop is still mounted when `blkdeactiv
 Measured on a lab node with the shipped units of bundle 5, in seconds after boot:
 multipathd 32, open-iscsi 44, the SAN unit 44 to 49, o2cb 49 to 71, the mount 72, the gate
 72.6, the HA LRM 94, and an HA guest started at 101. With bundle 6 the heartbeat starts at
-75 s at the earliest at the standard dead time, and everything after it moves with it; not
-measured yet.
+75 s at the earliest at the standard dead time, and everything after it moves with it.
+Measured over four crashes with bundle 6: the wait ended 75.8 to 75.9 s after boot, the
+first region ran at 88.3 s and all four at 100.5 to 100.6 s, the datastores were mounted
+at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 101.8 to
+102.0 s. The other nodes had evicted the crashed one 63.1 to 65.5 s after the crash.
 
 ### What PegaProx writes on a node
 
@@ -983,12 +986,15 @@ run an affected kernel (`kernel_known_issue`, info), and the plan of a kernel ch
 that the check does not test for it (`kq_known_issue`): a pass rates the kernel, not the
 issue.
 
-Three issues are listed, each being reported upstream with a fix, and no kernel is known
+Four issues are listed, each being reported upstream with a fix, and no kernel is known
 to carry one yet:
 
 - `dio_growth_stale`: a direct write that grows a file can be lost, and the cluster it
   allocates can show old data of a deleted file. Seen on 7.0.2-6, 7.0.14-26 and 7.0.14-30.
   What keeps the guests clear of it is in [Space allocation](#space-allocation).
+- `dio_fill_crash_loss`: a direct write into space a disk had not written before can be
+  lost when its node crashes, although the flush after it was answered. Seen on 7.0.14-26.
+  Disks with preallocation `full` keep it ([Space allocation](#space-allocation)).
 - `dead_time_rejoin`: with global heartbeat a node that crashed and starts its heartbeat
   again inside the dead time is never evicted, and every datastore of the domain stands
   still on the other nodes. Seen on 7.0.14-26 and 7.0.14-30. Node bundle 6 holds the
@@ -1327,8 +1333,8 @@ disks only. Measured in the lab, 4 KiB writes each into new space, relative to t
 
 | Mode | What it does | Small first writes | After a node crash |
 |---|---|---|---|
-| `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 1.2 to 1.4 times slower (06.12.2026); subclusters do not make it faster | as thin |
-| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 1.3 times slower (06.12.2026), about as `metadata` | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s |
+| `metadata` (default) | the qcow2 tables are written at creation, so the image has its full length; the data stays thin | 1.2 to 1.4 times slower (06.12.2026); subclusters do not make it faster | as thin; the last writes into new space can be lost on the crashed node (below) |
+| `falloc`, reserved (lazy zeroed) | the whole size is reserved on the datastore at once; the array stays thin | 1.3 times slower (06.12.2026), about as `metadata` | as thin: writes into reserved space waited 64.6 s with a dead time of 60 s; the last writes into reserved space can be lost on the crashed node (below) |
 | `full`, written (eager zeroed) | zeros are written at creation, so the guest only overwrites | about 20 times faster than thin | only the short pause at the eviction, 6.5 s in the lab |
 | `off`, thin | the disk grows at the end of the image as the guest writes; only with your acknowledgement, see below | 1 | writes into new space wait the whole dead time |
 
@@ -1368,7 +1374,20 @@ Proxmox VE default: a thin qcow2, and a raw file that grows. A fix is being repo
 upstream; until a kernel is known to carry it, every kernel counts as affected
 ([Known issues of a kernel](#known-issues-of-a-kernel)).
 
-What avoids it, as measured in the lab: an image that has its full length before the guest
+**Writes into new space and a node crash.** On the same kernels a direct write into space a
+disk has not written before, a hole of a `metadata` or thin image or reserved space of a
+`falloc` one, is on the array when the guest's flush is answered, but the change that maps
+that space to the file is committed only with the node's next journal commit. When the node
+crashes before it, the write is lost although the guest was told it is stable: the space
+reads as zeros again. In the lab the last write before a crash was lost on a `metadata` and
+on a `falloc` disk, and nothing on a `full` one, which overwrites in place
+(`dio_fill_crash_loss`, [Known issues of a kernel](#known-issues-of-a-kernel)). Other
+writers on the same node commit the journal often and keep the window short; without them
+it is up to the journal's commit interval. Put guests that must not lose a write they
+flushed, databases above all, on `full`; Guest TRIM makes space new again and brings them
+back into the window. A fix is being reported upstream.
+
+What avoids the lost growing write, as measured in the lab: an image that has its full length before the guest
 writes. That is qcow2 with `metadata` (it stays thin), `falloc` or `full`, and raw disks,
 which Proxmox VE creates at their full length. So `metadata` is the default. cache=writeback
 avoids it too, since it writes without O_DIRECT, but it changes how every guest caches, and
@@ -1483,8 +1502,11 @@ mountpoint is taken over, with its snapshot mode, which cannot change.
 ### Mount missing
 
 **Mount missing** (`POST .../datastores/<storeid>/mount`) starts the SAN unit, o2cb and the
-datastore unit where the datastore is not mounted. It never formats and never writes the
-filesystem. It also brings a datastore back from an offline hold (**Mount again**); one
+datastore unit where the datastore is not mounted; an o2cb taken offline by hand
+(`o2cb.init offline`, which leaves `o2cb.service` active) is stopped first, as a start alone
+does nothing for it. It waits while the last look of the status shows a node the lock
+manager still counts, a hanging datastore or a lock that waits past 30 s. It never formats
+and never writes the filesystem. It also brings a datastore back from an offline hold (**Mount again**); one
 whose check was not clean comes back only as a **release**, with `storage.config` and
 your password.
 
@@ -2401,16 +2423,24 @@ nodes](#region-numbers-differ-between-the-nodes)).
 The mount after the check, the one the status loop starts and Mount alike, goes only into
 a sound domain, as every other change does: while a node does not run o2cb, a datastore of
 the domain hangs, a lock waits past 30 s or the lock manager keeps a node that is not there
-(`dlm_node_not_evicted`), it waits and says why. A node that reboots while the job waits for
-fsck gets a new login before the hold is lifted; where a node gives none yet, the hold stays
-on every node and the status loop mounts the datastore once every node answers. Nodes left
+(`dlm_node_not_evicted`), it waits and says why. It goes by the last look of the status
+loop as well, which reads every node, also the ones Proxmox VE shows unknown while their
+datastores hang: a plan leaves those out and cannot judge them itself. When the fsck node
+does not answer while the job waits, the job logs in to it again every 30 s; a node that
+rebooted shows the run cut short ("ended without writing its result"), the job ends at once
+and the status and Mount say to run the same check or repair again. A node that reboots
+while the job waits for fsck gets a new login before the hold is lifted; where a node gives
+none yet, the hold stays on every node and the status loop mounts the datastore once every
+node answers. Nodes left
 holding it differently (a bring-back that stopped half way) show `datastore_offline` with
 the way out: Mount lifts what is left where fsck ended clean for that hold, Mount with
 release where the holds differ (`offline_state_differs`).
 
 **Do not:** run `fsck.ocfs2 -F`, or stop the fsck unit (it refuses a manual stop).
-**Check:** `datastore_offline` gone, the datastore mounted everywhere. The fsck job has not
-run in the lab yet.
+**Check:** `datastore_offline` gone, the datastore mounted everywhere. In the lab a check
+found no problems and the datastore was back after 24 s offline; a reboot of the fsck node
+and a restart of PegaProx during a check both left the datastore held and brought it back
+after a clean run.
 
 Kernels from 6.19 on refuse the link count of 0 of a file that was deleted while still
 open: the orphan scan logs `Invalid dinode #N: Corrupt state (nlink = 0 ...)` and
@@ -2542,7 +2572,10 @@ shows its maintenance chip as a warning with that error. While the marker is the
 the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` of the
 maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
 cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
-HA maintenance lifted. The exit only takes the claim of the domain and answers; the job
+HA maintenance lifted. A node whose o2cb was taken offline by hand (`o2cb.init offline`, as
+the runbook of a node back inside the dead time does) keeps `o2cb.service` active, so the
+rejoin stops the unit first and starts it again. A rejoin that fails before the first mount
+puts the marker back, and the node stays out of the domain. The exit only takes the claim of the domain and answers; the job
 reads the node for its plan (about 5 s in the lab, the whole rejoin 11 to 13 s, and HA
 maintenance lifted 12 to 17 s after the mounts), and a plan that refuses ends the job
 failed with the reason while the node stays in maintenance. Only a claim another job holds still answers 409 `OCFS2_REJOIN_FAILED`.
