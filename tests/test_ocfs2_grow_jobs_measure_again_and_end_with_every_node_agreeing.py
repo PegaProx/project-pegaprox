@@ -178,14 +178,16 @@ def test_a_conf_that_cannot_be_written_leaves_the_job_partial(env):
     assert _row()['size_bytes'] == 150 * GIB
 
 
-@pytest.mark.parametrize('left,said', [(None, 'nothing grew'), (120 * 1024, 'grew partly, to 120.0 GiB')])
-def test_a_failing_tunefs_says_whether_anything_grew(env, left, said):
+@pytest.mark.parametrize('left,said,kept', [(None, 'nothing grew', 100 * GIB),
+                                             (120 * 1024, 'grew partly, to 120.0 GiB', 120 * GIB)])
+def test_a_failing_tunefs_says_whether_anything_grew(env, left, said, kept):
     _grown(env, 150 * GIB)
     st = G.state(env.c)
     st['tunefs_rc'], st['clusters_left'] = 1, left
     row = run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})
     assert row['state'] == 'failed' and said in row['error']
-    assert _row()['size_bytes'] == 100 * GIB
+    # what grew is the size of the datastore now
+    assert _row()['size_bytes'] == kept
 
 
 def test_the_files_only_path_writes_no_tunefs(env):

@@ -10,6 +10,8 @@ state(c) holds, per cluster:
                      'recovery', 'tunefs', 'kmsg', 'orphans', 'clock', 'df'}}; orphans are the times of
              the refused reads of a deleted inode the node logged
   tunefs_rc  an exit code tunefs.ocfs2 ends with instead of 0, clusters_left what it left
+             (what df shows after it); clusters_read what debugfs.ocfs2 reads of the device
+             right after it, when that is behind
   order      the node of each resize, in the order they came
 
 Every call is in c.calls as (node, 'grow:<action>', doc). The answer is the one the real
@@ -98,7 +100,8 @@ def answer(shell, doc):
             left = st['clusters_left'] if st['clusters_left'] is not None else st['fs'] // MIB
             st['fs'] = left * MIB
             N.SIZES[N.DATA] = st['fs']
-            lines += [f"tunefs rc {st['tunefs_rc']}", 'log tunefs.ocfs2: Online resize failed', f'clusters {left}',
+            read = st.get('clusters_read') if st.get('clusters_read') is not None else left
+            lines += [f"tunefs rc {st['tunefs_rc']}", 'log tunefs.ocfs2: Online resize failed', f'clusters {read}',
                       f"failed tunefs.ocfs2 ended with exit {st['tunefs_rc']}"]
             return shell._frame('grow', lines, 'failed')
         st['fs'] = blocks * 4096

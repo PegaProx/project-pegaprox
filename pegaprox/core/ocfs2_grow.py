@@ -462,6 +462,8 @@ def run_grow(run, plan):
     la_changed = la_new != ds['localalloc_mb']
     what = f"OCFS2 datastore {sid} of domain {d['name']}"
     shells, step = {}, 'login'
+    # nothing to take back: it only says what a failure left, instead of "nothing changed"
+    trail = FL._Trail(run)
     try:
         shells = FL._open(run, mgr, plan.ctx['nodes'])
         if plan.ctx['files_only']:
@@ -491,19 +493,17 @@ def run_grow(run, plan):
                                                              timeout))[tnode]
         if not res.get('ok'):
             t = res.get('tunefs') or {}
-            before = plan.ctx.get('clusters_before')
             if t.get('timeout') or (t.get('started') and t.get('rc') is None):
+                trail.settled = 'its size shows at the next look'
                 raise nodejobs.StepFailed(step, f"tunefs did not finish within {timeout} s on {tnode}; it may still run "
                                                 f"there. The filesystem grows group by group and stays consistent: read "
                                                 f"the status again later and start nothing on {sid} until it is over")
             if not t.get('started'):
                 raise nodejobs.StepFailed(step, f"tunefs.ocfs2 did not start on {tnode}: {res.get('error')}; nothing grew")
-            got = res.get('clusters')
-            grew = ('nothing grew' if got is None or got == before else
-                    f"it grew partly, to {FL._gib(got * plan.ctx['cluster_size'])}")
             after = _measure(shells, sorted(shells), ds)
             run.log(step, 'failed', 'After it: ' + ', '.join(
                 f"{n} df {FL._gib((r.get('df') or {}).get('size'))}" for n, r in sorted(after.items())))
+            grew = _cut_grow(run, shells, d, ds, plan, res, after, trail)
             raise nodejobs.StepFailed(step, f"tunefs.ocfs2 ended with exit {t.get('rc')} on {tnode}: {grew}. "
                                             f"{res.get('error') or ''}".strip())
         run.log(step, 'ok', f"tunefs.ocfs2 grew {sid} to {res['clusters']} clusters on {tnode}")
@@ -537,12 +537,48 @@ def run_grow(run, plan):
         else:
             run.finish('done')
     except nodejobs.StepFailed as e:
-        FL._end(run, None, e.step, e.message, 'ocfs2.datastore.grow', what)
+        FL._end(run, trail, e.step, e.message, 'ocfs2.datastore.grow', what)
     except Exception as e:
         log.error(f"[OCFS2] grow {run.id} broke off at {step}: {type(e).__name__}: {e}", exc_info=True)
-        FL._end(run, None, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.grow', what)
+        FL._end(run, trail, step, f'{type(e).__name__} - see the PegaProx log', 'ocfs2.datastore.grow', what)
     finally:
         nodejobs.close_all(shells)
+
+
+def _df_size(after):
+    """The size df gives the filesystem, when every node answered it alike; else None."""
+    sizes = {((r.get('df') or {}).get('size') if r.get('ok') else None) for r in after.values()}
+    size = next(iter(sizes)) if len(sizes) == 1 else None
+    return size if isinstance(size, int) and size > 0 else None
+
+
+def _cut_grow(run, shells, d, ds, plan, res, after, trail):
+    """What a tunefs.ocfs2 that ended with an error left, in words for the job's error.
+
+    MK Dec 2026 - the size is the one df gives on every node, which the kernel reads from the
+    global bitmap under its cluster lock. debugfs.ocfs2 reads the device, where the last group
+    tunefs added can still sit in the journal: in the lab, after a kill, it read 1228.5 GiB
+    while every node had 1260 GiB, the job said it grew to the first and "nothing changed",
+    and the row kept the old size, so the status said the LUN had 200 GiB more than the
+    filesystem where 164 GiB were left. What grew is kept as the size of the datastore now,
+    in the row and in MIN_SIZE, as a whole grow does; the next Grow goes on from there."""
+    sid, before = ds['storeid'], plan.ctx['fs_before']
+    now = _df_size(after)
+    if now is not None and now <= before:
+        return 'nothing grew'
+    if now is None:
+        trail.settled = 'its size shows at the next look'
+        got = res.get('clusters')
+        if got is not None and got * plan.ctx['cluster_size'] > before:
+            return (f"it grew partly, to {FL._gib(got * plan.ctx['cluster_size'])} or more (the device read; df did "
+                    f"not answer alike on every node)")
+        return 'whether it grew is not known: df did not answer alike on every node'
+    ocfs2_state.update_datastore(run.cluster_id, sid, size_bytes=now)
+    run.log('database', 'ok', f'{FL._gib(now)} kept as the size of {sid}')
+    trail.settled = f'{sid} is {FL._gib(now)} now, kept as its size'
+    run.check('files')
+    _grow_files(run, shells, d, ds, dict(ds, size_bytes=now), False)
+    return f'it grew partly, to {FL._gib(now)} on every node'
 
 
 # ---------------------------------------------------------------------------
