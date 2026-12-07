@@ -108,6 +108,19 @@ SECTIONS = (
     ('locks', 40, 2 * MIB, '_b_locks'),
 )
 
+# the journal section (_b_journal): the names of the template units, the newest lines of the
+# units' own and the start of the boot, each read within its seconds. Together, with the kill
+# grace of a second each, they stay inside the section's 40 s
+JOURNAL_NAMES_S = 4
+JOURNAL_NEW_S = 20
+JOURNAL_BOOT_S = 10
+JOURNAL_NEW = 3000
+JOURNAL_BOOT = 600
+JOURNAL_UNITS_MAX = 80
+# systemd's records of a unit: failed, a process that exited with an error, a restart scheduled
+JOURNAL_FAILED_IDS = ('d9b373ed55a64feb8242e02dbe79a49c', '98e322203f7a4ed290d09fe03c09fe15',
+                      '5eb03494b6584870a536b337290809b3')
+
 _FUNCS = r'''# every section passes this on the node; the server takes the same out once more
 _red() {
   sed -E '%%NODE_REDACTION%%'
@@ -398,28 +411,62 @@ _b_kernel() {
   fi
   return 0
 }
-# one read of the journal for every unit: on a node back from a crash each read of its
-# journal took 2 to 3 s (2.5 GB after an unclean stop), one per unit ran out of time half way.
-# The instances of the two templates are named one by one: a pattern in -u makes journalctl go
-# through every unit name the whole journal holds (30 s of 33 on a node with 2.4 GB of it, 2 s
-# for all the others), and -F lists the names of this boot at once
+# MK Dec 2026 - the journal of the units in two reads, each with a time of its own inside that
+# of the section, so a slow read leaves "<tag> hanging" or "<tag> rc 124" and the lines it got,
+# never a section the bundle had to give up. The instances of the two templates come from the
+# datastores this node keeps a .conf of and the units systemd has loaded: -F listed the values
+# of the whole journal, every boot of it, and ran past 60 s on a node back from a crash (2.6
+# GB, 26 files of unclean stops). A pattern in -u went through every unit name the same way.
+# The newest lines are those the units log themselves (_SYSTEMD_UNIT=) and the failure records
+# systemd keeps of them: -u also takes the start and stop lines systemd logs of each unit, and
+# on a node up for a day the retry timer and the gate filled 3552 of 3900 lines with them, and
+# no HA, corosync, multipath, iSCSI or o2cb line was left. The start of the boot is read apart,
+# with those lines, as it brings the SAN, o2cb and the mounts up.
+_jfirst() {
+  local n=$1 t=$2
+  local -a st
+  shift 2
+  timeout -k 1 "$t" "$@" | head -n "$n"
+  st=("${PIPESTATUS[@]}")
+  case ${st[0]} in 124|137) return "${st[0]}" ;; esac
+  return 0
+}
 _b_journal() {
-  local u
+  local u f id
+  local -a units own sd
+  local -A seen
   _have journalctl || return 69
-  set --
-  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service \
-      pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service \
-      multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service \
-      pve-ha-crm.service corosync.service pve-cluster.service; do
-    set -- "$@" -u "$u"
+  units=(o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service
+    pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service
+    multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service
+    pve-ha-crm.service corosync.service pve-cluster.service)
+  for f in /etc/pegaprox/ocfs2/*.conf; do
+    id=${f##*/}
+    id=${id%.conf}
+    case $id in domain|bundle) continue ;; esac
+    [[ $id =~ ^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$ ]] || continue
+    units+=("pegaprox-ocfs2@$id.service" "pegaprox-ocfs2-fsck@$id.service")
   done
-  while IFS= read -r u; do
-    set -- "$@" -u "$u"
-  done < <(timeout -k 2 10 journalctl -b -F _SYSTEMD_UNIT 2>/dev/null |
-    grep -E '^pegaprox-ocfs2(-fsck)?@[A-Za-z0-9_.:\\-]{1,100}\.service$' | head -n 64)
-  _h 'journal of the OCFS2, SAN, HA and cluster units of this boot, in time order'
-  # the newest lines, fewer than the 4000 _bnd passes on: past that it cuts off the newest
-  _bnd j 35 journalctl -b -o short-iso --no-pager -n 3900 "$@"
+  while read -r u _; do
+    [[ $u =~ ^pegaprox-ocfs2(-fsck)?@[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]\.service$ ]] && units+=("$u")
+  done < <(timeout -k 1 %%JOURNAL_NAMES_S%% systemctl list-units --all --no-legend --plain 'pegaprox-ocfs2@*' \
+    'pegaprox-ocfs2-fsck@*' 2>/dev/null)
+  own=(); sd=()
+  for u in "${units[@]}"; do
+    [ -z "${seen[$u]:-}" ] || continue
+    [ "${#seen[@]}" -lt %%JOURNAL_UNITS_MAX%% ] || break
+    seen[$u]=1
+    own+=("_SYSTEMD_UNIT=$u")
+    sd+=(-u "$u")
+  done
+  # the same units again for the records systemd keeps of a unit that failed, of a process
+  # that exited with an error and of a restart
+  own+=(+ MESSAGE_ID=%%JOURNAL_FAILED_IDS%%)
+  for u in "${!seen[@]}"; do own+=("UNIT=$u"); done
+  _h 'journal of the OCFS2, SAN, HA and cluster units of this boot: the newest %%JOURNAL_NEW%% of their own lines and of what systemd logged of their failures, in time order'
+  _bnd jn %%JOURNAL_NEW_S%% timeout -k 1 %%JOURNAL_NEW_S%% journalctl -b -o short-iso --no-pager -n %%JOURNAL_NEW%% "${own[@]}"
+  _h 'the start of this boot: the first %%JOURNAL_BOOT%% lines of the same units, with what systemd logged of them'
+  _bnd jb %%JOURNAL_BOOT_S%% _jfirst %%JOURNAL_BOOT%% %%JOURNAL_BOOT_S%% journalctl -b -o short-iso --no-pager "${sd[@]}"
   return 0
 }
 _b_locks() {
@@ -455,6 +502,11 @@ _b_locks() {
 def _script():
     funcs = _FUNCS.replace('%%NODE_REDACTION%%', NODE_REDACTION) \
         .replace('%%LOCKSTATE_AWK%%', ocfs2_probe.LOCKSTATE_AWK)
+    for key, value in (('JOURNAL_NAMES_S', JOURNAL_NAMES_S), ('JOURNAL_UNITS_MAX', JOURNAL_UNITS_MAX),
+                       ('JOURNAL_NEW_S', JOURNAL_NEW_S), ('JOURNAL_NEW', JOURNAL_NEW),
+                       ('JOURNAL_BOOT_S', JOURNAL_BOOT_S), ('JOURNAL_BOOT', JOURNAL_BOOT),
+                       ('JOURNAL_FAILED_IDS', ' MESSAGE_ID='.join(JOURNAL_FAILED_IDS))):
+        funcs = funcs.replace(f'%%{key}%%', str(value))
     if re.search(r'%%[A-Z_]+%%', funcs) or "'" in NODE_REDACTION:
         raise ValueError('the bundle script cannot be put together')
     names = ocfs2_probe._functions(ocfs2_probe._FRAME) + ocfs2_probe._functions(funcs)
@@ -764,13 +816,16 @@ def _manifest(e, nodes, files, dropped, rules):
     return '\n'.join(lines) + '\n'
 
 
-_SHORT_READ = re.compile(r'^([A-Za-z0-9_.@:-]{1,64}) (hanging|noend|cut)$', re.M)
+_SHORT_READ = re.compile(r'^([A-Za-z0-9_.@:-]{1,64}) (hanging|noend|cut|rc 124|rc 137)$', re.M)
 
 
 def _short_reads(text):
     """[(tag, how)] of the bounded reads in a section's text that did not end with an exit
-    code: 'hanging' (no line for their time), 'noend' or 'cut'."""
-    return [(m.group(1), m.group(2)) for m in _SHORT_READ.finditer(text)]
+    code: 'hanging' (no line for their time), 'noend' or 'cut'; and 'timeout' for one whose
+    own time limit ended it (exit 124, or 137 when it had to be killed), with what it read
+    until then in the section."""
+    return [(m.group(1), 'timeout' if m.group(2).startswith('rc ') else m.group(2))
+            for m in _SHORT_READ.finditer(text)]
 
 
 def _iso(epoch):

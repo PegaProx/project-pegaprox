@@ -110,6 +110,12 @@ def expected():
         ('maintenance others', f'{ocfs2_maint.MIN_OTHERS} other members healthy'),
         ('fsck wait', f'waits up to {ocfs2_offline.FSCK_JOB_WAIT_S // 60} minutes'),
         ('recover max', f'at most {ocfs2_datapath.RECOVER_MAX} VMs'),
+        ('bundle journal', f'both within the {dict((n, t) for n, t, _c, _f in ocfs2_bundle.SECTIONS)["journal"]} s of '
+                           f'the section: the newest {ocfs2_bundle.JOURNAL_NEW} lines the units log themselves, with '
+                           f'the failure records systemd keeps of them ({ocfs2_bundle.JOURNAL_NEW_S} s), then the first '
+                           f'{ocfs2_bundle.JOURNAL_BOOT} lines of the boot, with the start and stop lines systemd logs '
+                           f'of each unit ({ocfs2_bundle.JOURNAL_BOOT_S} s)'),
+        ('bundle journal names', f'the units systemd has loaded ({ocfs2_bundle.JOURNAL_NAMES_S} s)'),
         ('bundle kept', f'kept one hour on the instance that made it, {ocfs2_bundle.KEEP_PER_CLUSTER} per cluster, '
                         f'at most {ocfs2_bundle.PER_HOUR} per hour per cluster, and up to '
                         f'{ocfs2_bundle.GZ_MAX // 1024 ** 2} MiB'),

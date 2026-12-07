@@ -86,12 +86,6 @@ def node(tmp_path):
         esac
     ''')
     n.rec('journalctl', '''\
-        case " $* " in
-          *" -F _SYSTEMD_UNIT "*)
-            printf '%s\\n' pvedaemon.service 'pegaprox-ocfs2@ocfsdata.service' 'pegaprox-ocfs2-fsck@ocfschain.service' \\
-              'pegaprox-ocfs2@a*b.service' 'pegaprox-ocfs2@two\\x2dparts.service' sshd.service
-            exit 0 ;;
-        esac
         echo "Dec 01 10:00:00 node1 pvedaemon[1]: auth PVEAPIToken=root@pam!ci=deadbeef-1234-5678-9abc-def012345678"
     ''')
     return n
@@ -115,36 +109,15 @@ def test_the_node_script_sends_its_sections_with_every_secret_taken_out(node):
     assert f'{N.CLUSTER}/heartbeat/dead_threshold 61' in sections['configfs']['text']
 
 
-def test_the_unit_logs_come_from_one_read_of_the_journal(node):
-    # on a node back from a crash each read of its journal took 2 to 3 s, and one read per unit
-    # ran the section out of time at the 8th of 16 units: the HA, corosync, multipath and
-    # iSCSI logs of the crashed node were missing
+def test_the_unit_logs_come_from_the_journal_of_this_boot(node):
+    # how the section reads the journal: test_ocfs2_support_bundle_reads_the_units_own_journal_
+    # lines_and_the_boot_inside_the_section_time.py
     out = node.run(node.rooted(B.BUNDLE_SCRIPT), timeout=120)
     assert out.returncode == 0, out.stderr
-    reads = [c for c in node.called('journalctl') if ' -u ' in f' {c}']
-    assert len(reads) == 1, reads
-    (read,) = reads
-    for unit in ('o2cb.service', 'multipathd.service', 'iscsid.service', 'pve-ha-lrm.service',
-                 'corosync.service', 'pve-cluster.service'):
-        assert f'-u {unit}' in read, unit
-    # the newest lines, fewer than the 4000 the bounded read passes on (6000 lost the newest 2000)
-    assert read.startswith('-b -o short-iso --no-pager -n 3900 ')
+    reads = [c for c in node.called('journalctl') if c.startswith('-b -o short-iso --no-pager ')]
+    assert len(reads) == 2 and not [c for c in node.called('journalctl') if ' -F ' in f' {c} ']
     sections, _whole, _why = B.split_answer(out.stdout)
     assert 'pvedaemon' in sections['journal']['text']
-
-
-def test_the_template_units_are_named_one_by_one_from_the_units_of_this_boot(node):
-    # a pattern in -u made journalctl go through every unit name of the whole journal: 30 s of
-    # the 33 s the read took on a node with 2.4 GB of it, and the bundle gave the section up
-    # (100 s on a node back from a crash); the names of this boot come at once with -F
-    out = node.run(node.rooted(B.BUNDLE_SCRIPT), timeout=120)
-    assert out.returncode == 0, out.stderr
-    assert '-b -F _SYSTEMD_UNIT' in node.called('journalctl')
-    (read,) = [c for c in node.called('journalctl') if ' -u ' in f' {c}']
-    assert '-u pegaprox-ocfs2@ocfsdata.service' in read and '-u pegaprox-ocfs2-fsck@ocfschain.service' in read
-    assert '-u pegaprox-ocfs2@two\\x2dparts.service' in read
-    # a name that would read as a pattern again is left out, and so is every other unit
-    assert '*' not in read and 'sshd' not in read and '-u pvedaemon' not in read
 
 
 def test_a_read_that_hung_inside_a_section_makes_it_partial_in_the_manifest():
