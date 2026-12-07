@@ -1790,10 +1790,11 @@ def main(debug_mode=False):
         print(f"  ✓ SSH key exchange {_kx['ssh']['method']} (post-quantum hybrid)")
     else:
         print(f"  ⚠ SSH key exchange classical only - {_kx['ssh']['reason']}")
-    if _kx['https']['post_quantum']:
-        print(f"  ✓ HTTPS key exchange {_kx['https']['group']} (post-quantum hybrid, {_kx['https']['library']})")
+    # what this host's OpenSSL offers; behind a reverse proxy the browsers get what that one does
+    if _kx['https_out']['post_quantum']:
+        print(f"  ✓ HTTPS key exchange {_kx['https_out']['group']} (post-quantum hybrid, {_kx['https_out']['library']})")
     else:
-        print(f"  ⚠ HTTPS key exchange classical only - {_kx['https']['reason']}")
+        print(f"  ⚠ HTTPS key exchange classical only - {_kx['https_out']['reason']}")
 
     GEVENT_AVAILABLE = False
     try:

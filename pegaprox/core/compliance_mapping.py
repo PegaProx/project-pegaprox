@@ -966,7 +966,7 @@ REMEDIATION = {
     },
     'ssh_crypto': {
         'summary': 'Restrict SSH to strong ciphers, KEX algorithms and MACs only.',
-        'how_to_fix': 'Append to /etc/ssh/sshd_config (or drop into /etc/ssh/sshd_config.d/): KexAlgorithms with the post-quantum hybrids the node has in front (mlkem768x25519-sha256 from OpenSSH 9.9, sntrup761x25519-sha512@openssh.com from 8.5), then curve25519-sha256,curve25519-sha256@libssh.org; Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com; MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com. Reload sshd.',
+        'how_to_fix': 'Set these once, near the top of /etc/ssh/sshd_config ahead of its Include line (sshd keeps the first value it reads, a drop-in or a Match block before them wins), replacing any earlier line of the same name: KexAlgorithms with the post-quantum hybrids `ssh -Q kex` lists first, e.g. on OpenSSH 10 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org (OpenSSH 8.5 to 9.8: sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org); Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com; MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com. Check with sshd -t and sshd -T | grep kexalgorithms, then reload sshd.',
     },
     'ssh_perms': {
         'summary': 'sshd_config and host keys must be 0600 owned by root:root.',

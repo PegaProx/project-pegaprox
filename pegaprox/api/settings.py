@@ -1602,8 +1602,8 @@ def get_server_settings():
         settings['cert_info'] = None
     # MK Dec 2026 - whether HTTPS here and SSH to the nodes offer a post-quantum key exchange
     try:
-        from pegaprox.utils.pq_kex import key_exchange_status
-        settings['key_exchange'] = key_exchange_status()
+        from pegaprox.utils.pq_kex import key_exchange_status, behind_reverse_proxy
+        settings['key_exchange'] = key_exchange_status(behind_proxy=behind_reverse_proxy(settings))
     except Exception:
         settings['key_exchange'] = None
     # Don't return actual cert/key content or sensitive passwords

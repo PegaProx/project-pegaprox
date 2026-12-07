@@ -23,6 +23,7 @@ from pegaprox.core import ha
 from pegaprox.core import ha_transport
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.ssh import read_capped as _read_capped
+from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import scrub_session_id
 
 # XenAPI is optional - only needed for XCP-ng clusters
@@ -4056,18 +4057,21 @@ chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': "grep -q 'CIS SSH Cryptographic Hardening' /etc/ssh/sshd_config 2>/dev/null && echo OK || echo FAIL",
+            # MK Dec 2026 - what the running sshd uses, as on Proxmox VE (utils/pq_kex.py): the
+            # comment of ours read the same for the old classical list and the one with the hybrids
+            'check': SSHD_CRYPTO_CHECK,
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
 sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
   -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' /etc/ssh/sshd_config
+  -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
 # MK Dec 2026 - the post-quantum hybrids the host's OpenSSH has go in front, only those it lists
 PQ_KEX=''
 for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
   ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
 done
-cat >> /etc/ssh/sshd_config << 'SSHEOF'
-
+# at the top, ahead of any Include: sshd keeps the first value it reads
+{
+cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
@@ -4075,7 +4079,10 @@ GSSAPIAuthentication no
 HostbasedAuthentication no
 IgnoreRhosts yes
 SSHEOF
-printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n' "$PQ_KEX" >> /etc/ssh/sshd_config
+printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+cat /etc/ssh/sshd_config
+} > /etc/ssh/sshd_config.pegaprox-new && cat /etc/ssh/sshd_config.pegaprox-new > /etc/ssh/sshd_config
+rm -f /etc/ssh/sshd_config.pegaprox-new
 sshd -t 2>/dev/null && systemctl restart sshd || { cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config; systemctl restart sshd; }
 echo DONE""",
         },

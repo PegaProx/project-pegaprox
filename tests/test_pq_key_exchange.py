@@ -43,8 +43,13 @@ def keep_paramiko(monkeypatch):
     monkeypatch.setattr(pq_kex, '_registered', None)
 
 
+needs_mlkem = pytest.mark.skipif(not pq_kex._check_available(), reason='this cryptography has no ML-KEM-768')
+
+
 @pytest.fixture
 def registered(keep_paramiko):
+    if not pq_kex._check_available():
+        pytest.skip('this cryptography has no ML-KEM-768')
     assert pq_kex.register_pq_kex() == pq_kex.NAME
     return pq_kex.NAME
 
@@ -60,12 +65,12 @@ class _Server(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def _handshake(server_kex=None):
+def _handshake(host_key, server_kex=None):
     """A paramiko client and server over a socket pair; the client logs in with a password,
     which only works when both sides derived the same keys."""
     a, b = socket.socketpair()
     server = Transport(b)
-    server.add_server_key(paramiko.Ed25519Key.from_private_key_file(str(_host_key())))
+    server.add_server_key(paramiko.Ed25519Key.from_private_key_file(str(host_key)))
     if server_kex is not None:
         server.get_security_options().kex = server_kex
     done = threading.Event()
@@ -78,19 +83,14 @@ def _handshake(server_kex=None):
     return client, server
 
 
-_KEY = {}
-
-
-def _host_key():
-    if 'path' not in _KEY:
-        import tempfile
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        path = pathlib.Path(tempfile.mkdtemp()) / 'host_ed25519'
-        path.write_bytes(Ed25519PrivateKey.generate().private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
-        _KEY['path'] = path
-    return _KEY['path']
+@pytest.fixture(scope='module')
+def host_key(tmp_path_factory):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    path = tmp_path_factory.mktemp('hostkey') / 'host_ed25519'
+    path.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
+    return path
 
 
 def _spy(monkeypatch):
@@ -116,9 +116,9 @@ def _string(b):
     return struct.pack('>I', len(b)) + b
 
 
-def test_both_sides_agree_on_the_hybrid_and_h_and_the_keys_are_rfc_10042(registered, monkeypatch):
+def test_both_sides_agree_on_the_hybrid_and_h_and_the_keys_are_rfc_10042(registered, host_key, monkeypatch):
     seen = _spy(monkeypatch)
-    client, server = _handshake()
+    client, server = _handshake(host_key)
     try:
         assert seen, 'the hybrid exchange did not run'
         assert Transport._preferred_kex[0] == registered
@@ -185,10 +185,10 @@ def test_a_classical_k_is_still_derived_as_an_mpint(registered):
     assert Transport._compute_key(_T(), 'A', 32) == hashlib.sha256(mpint + _T.H + b'A' + _T.session_id).digest()
 
 
-def test_a_peer_without_it_gets_curve25519(registered, monkeypatch):
+def test_a_peer_without_it_gets_curve25519(registered, host_key, monkeypatch):
     seen = _spy(monkeypatch)
     classical = [k for k in Transport._preferred_kex if k != registered]
-    client, server = _handshake(server_kex=classical)
+    client, server = _handshake(host_key, server_kex=classical)
     try:
         assert seen == {} and client.is_authenticated()
     finally:
@@ -218,6 +218,7 @@ def _reply(s_reply):
     return m
 
 
+@needs_mlkem
 @pytest.mark.parametrize('length', [0, 1088 + 31, 1088 + 33, 2000])
 def test_a_server_message_of_the_wrong_length_ends_it(length):
     kex = pq_kex.KexMLKEM768X25519(_FakeTransport())
@@ -226,6 +227,7 @@ def test_a_server_message_of_the_wrong_length_ends_it(length):
         kex.parse_next(31, _reply(b'\x01' * length))
 
 
+@needs_mlkem
 @pytest.mark.parametrize('length', [0, 1184 + 31, 1184 + 33, 32])
 def test_a_client_message_of_the_wrong_length_ends_it(length):
     t = _FakeTransport()
@@ -239,6 +241,7 @@ def test_a_client_message_of_the_wrong_length_ends_it(length):
         kex.parse_next(30, m)
 
 
+@needs_mlkem
 def test_an_x25519_value_of_low_order_ends_it():
     kex = pq_kex.KexMLKEM768X25519(_FakeTransport())
     kex.start_kex()
@@ -274,6 +277,7 @@ def test_a_missing_ml_kem_module_is_found_out(monkeypatch):
     assert 'has no ML-KEM-768 (ImportError)' in pq_kex._why_not
 
 
+@needs_mlkem
 def test_get_paramiko_registers_it(keep_paramiko):
     from pegaprox.utils.ssh import get_paramiko
     assert get_paramiko() is paramiko
@@ -287,15 +291,59 @@ def test_get_paramiko_registers_it(keep_paramiko):
     ('OpenSSL 4.0.1 9 Jun 2026', (4, 0, 1, 0, 0), True),
     ('LibreSSL 4.1.0', (4, 1, 0, 0, 0), False),
 ])
-def test_https_counts_openssl_3_5_and_newer(keep_paramiko, monkeypatch, version, info, pq):
+def test_https_counts_openssl_3_5_and_newer(keep_paramiko, monkeypatch, tmp_path, version, info, pq):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
     monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
     monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
-    https = pq_kex.key_exchange_status()['https']
+    status = pq_kex.key_exchange_status()
+    https = status['https']
+    assert https == status['https_out']
     assert https['post_quantum'] is pq and https['library'] == version
     assert https['group'] == ('X25519MLKEM768' if pq else None)
     assert (https['reason'] == '') is pq
     if not pq:
         assert https['reason'] == f'{version} has no ML-KEM; it takes OpenSSL 3.5 or newer'
+
+
+@pytest.fixture
+def openssl_3_5(monkeypatch):
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.5.6 7 Apr 2026')
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 5, 6, 0, 0))
+
+
+@pytest.mark.parametrize('groups, pq', [
+    ('X25519:secp256r1:secp384r1', False),
+    ('?*X25519MLKEM768 / ?*X25519:?secp256r1', True),
+    ('DEFAULT:-secp521r1', True),
+    (None, True),
+], ids=['classical list', 'with the hybrid', 'the default list', 'no groups line'])
+def test_a_groups_line_of_the_openssl_configuration_counts(keep_paramiko, openssl_3_5, monkeypatch, tmp_path,
+                                                            groups, pq):
+    # the line sits in a file the main configuration includes, as a distribution would place it
+    (tmp_path / 'conf.d').mkdir()
+    main = tmp_path / 'openssl.cnf'
+    main.write_text('openssl_conf = init\n.include conf.d\n[init]\nssl_conf = ssl_sect\n')
+    (tmp_path / 'conf.d' / 'tls.cnf').write_text(
+        '[ssl_sect]\nsystem_default = sys\n[sys]\n# Groups = X25519\n' + (f'Groups = {groups}\n' if groups else ''))
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    pq_now, why = pq_kex.tls_offers_pq()
+    assert pq_now is pq
+    if not pq:
+        assert why == f'{tmp_path / "conf.d" / "tls.cnf"} sets the TLS groups to {groups}, without X25519MLKEM768'
+
+
+def test_behind_a_reverse_proxy_the_served_https_is_up_to_it(keep_paramiko, openssl_3_5, monkeypatch, tmp_path):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
+    status = pq_kex.key_exchange_status(behind_proxy=True)
+    assert status['https'] == {'post_quantum': None, 'group': None, 'library': None,
+                               'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it'}
+    assert status['https_out']['post_quantum'] is True
+    # both ways app.py takes to plain HTTP behind a proxy
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    assert pq_kex.behind_reverse_proxy({'reverse_proxy_enabled': True})
+    assert not pq_kex.behind_reverse_proxy({'reverse_proxy_enabled': False})
+    monkeypatch.setenv('PEGAPROX_BEHIND_PROXY', 'true')
+    assert pq_kex.behind_reverse_proxy({})
 
 
 def test_nothing_in_pegaprox_narrows_the_tls_groups():
@@ -314,7 +362,9 @@ def admin(api, db, seed):
     return api.as_user(seed.user('root', role='admin'))
 
 
-def test_the_server_settings_tell_the_admin(admin, keep_paramiko, monkeypatch):
+def test_the_server_settings_tell_the_admin(admin, keep_paramiko, monkeypatch, tmp_path):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
     monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.0.13 30 Jan 2024')
     monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 0, 13, 0, 0))
     r = admin.get('/api/settings/server')
@@ -323,3 +373,8 @@ def test_the_server_settings_tell_the_admin(admin, keep_paramiko, monkeypatch):
     assert kx['https'] == {'post_quantum': False, 'group': None, 'library': 'OpenSSL 3.0.13 30 Jan 2024',
                            'reason': 'OpenSSL 3.0.13 30 Jan 2024 has no ML-KEM; it takes OpenSSL 3.5 or newer'}
     assert kx['ssh']['post_quantum'] is pq_kex._check_available()
+    # behind a reverse proxy the served HTTPS is that one's
+    from pegaprox.core.db import get_db
+    get_db().save_server_setting('reverse_proxy_enabled', True)
+    kx = admin.get('/api/settings/server').get_json()['key_exchange']
+    assert kx['https']['post_quantum'] is None and kx['https_out']['post_quantum'] is False
