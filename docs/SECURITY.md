@@ -477,6 +477,8 @@ in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`, the latter for t
 OpenSSL). Behind a reverse proxy (`reverse_proxy_enabled` or `PEGAPROX_BEHIND_PROXY`) the
 proxy serves HTTPS to the browsers, so the settings say it is up to that one and add a line
 for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
+Both say what this host offers first, read from its libraries and their configuration;
+neither is a handshake. A browser or node without the hybrid gets X25519 or curve25519.
 
 - **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. In the lab,
   PegaProx's SSH and a Proxmox VE 9 node agreed on it.
@@ -495,14 +497,16 @@ for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
     list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
     files they `.include`, and reports HTTPS as classical where such a line leaves
     `X25519MLKEM768` out.
-- **Node hardening** (Compliance, control `ssh_crypto`, Proxmox VE and XCP-ng) writes
+- **Node hardening** (Compliance, control `ssh_crypto`) writes
   `KexAlgorithms` with the hybrids the node's OpenSSH lists in `ssh -Q kex` in front:
   `mlkem768x25519-sha256` from OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5.
   Its block goes to the top of `sshd_config`, ahead of the `Include` of `sshd_config.d`:
   sshd keeps the first value it reads, so a drop-in that sets one of these no longer wins.
   Until now it appended a fixed classical list that took the hybrids away. The check asks
   the running sshd (`sshd -T`) and fails a node that could offer a hybrid and offers none,
-  so applying the control again puts them back.
+  so applying the control again puts them back. On XCP-ng the same check runs, but Apply is
+  off for XCP-ng pools: put the hybrids `ssh -Q kex` lists in front of `KexAlgorithms` by
+  hand, near the top of `sshd_config` ahead of its `Include` (the control's hint has the line).
 - **Signatures** (host keys, certificates, the Ed25519 keys of HA and federation) stay
   classical. They only matter once a quantum computer exists, not for traffic recorded
   today.
