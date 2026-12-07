@@ -30,7 +30,10 @@ sqlcipher3-binary>=0.6.0; sys_platform == "linux" and platform_machine == "x86_6
 sqlcipher3>=0.6.4; (sys_platform == "linux" and platform_machine == "aarch64") or sys_platform == "darwin" or sys_platform == "win32"
 
 # === SSH & Console ===
-paramiko>=4.0.0
+# MK Dec 2026 - 5.1 brings mlkem768x25519-sha256, the post-quantum hybrid OpenSSH 10 (Proxmox
+# VE 9) offers first, and offers it first itself where cryptography does ML-KEM (50 does).
+# It takes Python 3.9 or newer, so 3.10 keeps one line (utils/pq_kex.py, docs/SECURITY.md)
+paramiko>=5.1.0
 # MK Sep 2026 - 16.1 fixes two advisories against the 11.x line. The client one applies
 # to us directly: api/vms.py and the generated .ssh_ws_server.py both call
 # websockets.connect() with a live PVEAuthCookie in additional_headers, and the bug replays
