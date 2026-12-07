@@ -1005,7 +1005,7 @@ _mtu() {
 # Lock waits of every OCFS2 on the node (locking_state, read by LOCKSTATE_AWK up to a byte
 # budget for all of them together) and the state of each DLM domain
 _locks() {
-  local d u f k fs=- now left used=0 line
+  local d u f k fs=- now left used=0 line t n
   if grep -qs ' /sys/kernel/debug debugfs ' /proc/self/mounts; then echo 'debugfs 1'; else echo 'debugfs 0'; fi
   # without CONFIG_OCFS2_FS_STATS every wait reads 0, which is no "nobody waits"
   k=$(uname -r 2>/dev/null)
@@ -1038,6 +1038,23 @@ _locks() {
   else
     echo 'ocfs2 0'
   fi
+  # MK Dec 2026 - the lock domains OCFS2 tools keep in dlmfs while they run, and whether one
+  # runs, asked before and after: a domain no tool holds is one a tool left that did not end.
+  # The brackets keep the names of those tools apart from the commands that write, which
+  # this script is checked never to hold
+  t=0
+  pgrep -x '[t]unefs\.ocfs2|[f]sck\.ocfs2|[m]kfs\.ocfs2' >/dev/null 2>&1 && t=1
+  if [ -d /dlm/ ]; then
+    for d in /dlm/*/; do
+      u=${d%/}; u=${u##*/}
+      [[ $u =~ ^[0-9A-Fa-f]{32}$ ]] || continue
+      n=0
+      for f in "$d"* "$d".[!.]* "$d"..?*; do [ -e "$f" ] && n=$((n + 1)); done
+      printf 'dlmfs %s %s\n' "$u" "$n"
+    done
+  fi
+  pgrep -x '[t]unefs\.ocfs2|[f]sck\.ocfs2|[m]kfs\.ocfs2' >/dev/null 2>&1 && t=1
+  printf 'ocfs2tool %s\n' "$t"
   [ -d /sys/kernel/debug/o2dlm ] || return 0
   for d in /sys/kernel/debug/o2dlm/*/; do
     u=${d%/}; u=${u##*/}
@@ -2839,7 +2856,7 @@ def _vol():
             'totals': None, 'waiters': [], 'slow': [], 'bytes': None}
 
 
-@_defaults(debugfs=None, available=None, fs_stats=None, now_us=None, volumes={}, dlm={})
+@_defaults(debugfs=None, available=None, fs_stats=None, now_us=None, volumes={}, dlm={}, dlmfs={}, ocfs2_tool=None)
 def parse_locks(sec):
     """Lock waits per OCFS2 volume of the node (UUID as debugfs names it). debugfs (bool),
     available (bool: OCFS2 has its debugfs directory), fs_stats (True/False from the kernel
@@ -2851,13 +2868,15 @@ def parse_locks(sec):
     without a clock), 'level', 'requested', 'blocking', 'ro', 'ex'}] oldest first, 'slow'
     [{'name', 'type', 'inode', 'max_pr_us', 'max_ex_us'}], 'bytes'}}, dlm {UUID: {'domain',
     'node', 'state', 'domain_map', 'live_map', 'lockres', 'lockres_total', 'lists', 'dead_node',
-    'reco_master', 'reco_state' ('ACTIVE' while it recovers a node), 'reco_map'}}.
+    'reco_master', 'reco_state' ('ACTIVE' while it recovers a node), 'reco_map'}}, dlmfs
+    {UUID: lock files} of the lock domains OCFS2 tools keep in dlmfs, ocfs2_tool (whether
+    tunefs.ocfs2, fsck.ocfs2 or mkfs.ocfs2 ran around that read; None from an older probe).
     A volume without its end line, a lock name that is none, or a line the script does not
     print makes the section unknown."""
     lines, bad = _body(sec, parse_locks.defaults)
     if bad:
         return bad
-    head, vols, dlm = {}, {}, {}
+    head, vols, dlm, dlmfs, tool = {}, {}, {}, {}, None
     cur = dcur = None
     for line in lines:
         parts = line.split(' ')
@@ -2902,6 +2921,12 @@ def parse_locks(sec):
         elif key == 'end' and len(parts) == 2 and cur is not None and cur['totals'] is not None:
             cur['bytes'] = _int(parts[1])
             cur = None
+        elif key == 'dlmfs' and len(parts) == 3:
+            if not _UUID32.match(parts[1]) or parts[1].upper() in dlmfs or not parts[2].isdigit():
+                raise _Odd('dlmfs domain')
+            dlmfs[parts[1].upper()] = int(parts[2])
+        elif key == 'ocfs2tool' and len(parts) == 2 and parts[1] in ('0', '1') and tool is None:
+            tool = parts[1] == '1'
         elif key == 'dlm' and len(parts) == 2:
             if not _UUID32.match(parts[1]) or parts[1].upper() in dlm:
                 raise _Odd('dlm domain')
@@ -2915,7 +2940,7 @@ def parse_locks(sec):
     if set(head) != {'debugfs', 'fs_stats', 'now', 'ocfs2'}:
         raise _Odd('a line is missing')
     return _blank('ok', debugfs=head['debugfs'], available=head['ocfs2'], fs_stats=head['fs_stats'],
-                  now_us=head['now'], volumes=vols, dlm=dlm)
+                  now_us=head['now'], volumes=vols, dlm=dlm, dlmfs=dlmfs, ocfs2_tool=tool)
 
 
 def kmsg_device(line):

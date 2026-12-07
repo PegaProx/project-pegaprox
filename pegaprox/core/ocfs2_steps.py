@@ -293,6 +293,38 @@ _sb() {
   [ "$t" = ocfs2 ]
 }
 '''),
+    ('dlmfs', r'''# MK Dec 2026 - the lock domain an OCFS2 tool keeps in dlmfs while it runs: /dlm/<UUID>, one
+# file per lock (libo2dlm). A tool that does not end, such as a tunefs.ocfs2 killed during an
+# online grow, leaves it behind, and the node stays in the DLM domain of the volume after its
+# unmount. _dlmfs_left <UUID> names it and its files in DLMFS_LEFT, with the way out
+DLMFS_LEFT=
+# shellcheck disable=SC2317,SC2329 # a step that never refuses for it leaves it be
+_dlmfs_left() {
+  local d=$ROOT/dlm/$1 f n=0
+  DLMFS_LEFT=
+  [ -d "$d" ] || return 1
+  for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+    [ -e "$f" ] && n=$((n + 1))
+  done
+  # shellcheck disable=SC2034 # read by the step that refuses with it
+  DLMFS_LEFT=": dlmfs still holds its lock domain /dlm/$1 ($n lock file(s)), which a tunefs.ocfs2 or another OCFS2 tool left that did not end. With no OCFS2 tool running here, rm -r /dlm/$1 takes it away, as o2cb does when it goes offline; or reboot the node"
+}
+# whether an OCFS2 tool that takes cluster locks runs on this node
+# shellcheck disable=SC2317,SC2329
+_ocfs2_tool() { pgrep -x 'tunefs\.ocfs2|fsck\.ocfs2|mkfs\.ocfs2' >/dev/null 2>&1; }
+# DLMFS_DID: none (nothing left), removed, or kept (a tool runs, or the kernel kept a lock a
+# process holds; DLMFS_LEFT says what)
+DLMFS_DID=
+# shellcheck disable=SC2317,SC2329
+_dlmfs_clear() {
+  local d=$ROOT/dlm/$1
+  DLMFS_DID=none
+  [ -d "$d" ] || return 0
+  if ! _ocfs2_tool; then rm -r -- "$d" 2>/dev/null || true; fi
+  # shellcheck disable=SC2034 # read by the step that clears it
+  if [ -d "$d" ]; then DLMFS_DID=kept; _dlmfs_left "$1" || true; else DLMFS_DID=removed; fi
+}
+'''),
     ('orphan', r'''# A file deleted while still open, which the orphan scan reads: kernels from 6.19 on refuse
 # its link count of 0 until a kernel fix for orphaned inodes is in, and nothing on the
 # filesystem is wrong (ocfs2_probe orphan_inode). _orphan "<line>" answers 0 for the line that
@@ -2338,7 +2370,15 @@ case $A in
     _bounded 30 debugfs.ocfs2 -R 'stat //global_bitmap' "$DEV"
     cl=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Bitmap Total: \([0-9]\{1,12\}\)[[:space:]].*/\1/p' | head -n 1)
     if [ -n "$cl" ]; then printf 'clusters %s\n' "$cl"; fi
-    [ "$TRC" = 0 ] || _fail "tunefs.ocfs2 ended with exit $TRC"
+    if [ "$TRC" != 0 ]; then
+      # one that did not end cleanly leaves its lock domain in dlmfs, which kept the node in the
+      # DLM domain after the unmount of the next filesystem check; tunefs.ocfs2 itself takes it
+      # away at its end, and so does o2cb when it goes offline
+      _dlmfs_clear "${DOC[UUID]}"
+      printf 'dlmfs %s\n' "$DLMFS_DID"
+      [ -z "$DLMFS_LEFT" ] || printf 'log %s\n' "$(_safe "${DLMFS_LEFT#: }")"
+      _fail "tunefs.ocfs2 ended with exit $TRC"
+    fi
     [ -n "$cl" ] || _fail "tunefs.ocfs2 ended, but debugfs.ocfs2 did not tell the size it left" ;;
 esac
 _facts
@@ -2586,8 +2626,12 @@ case ${DOC[ACTION]} in
     elif [ "${DOC[SLOTMAP]}" = 1 ]; then
       _fail "the multipath map of $WWID is not there"
     fi
-    # the DLM domain stays while anything of the volume is mounted, whatever the device
-    [ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || _fail "this node is still in the DLM domain of $ID"
+    # the DLM domain stays while anything of the volume is mounted, whatever the device, and
+    # while dlmfs holds a lock domain of it that a tool left
+    if [ -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ]; then
+      _dlmfs_left "$UUID" || true
+      _fail "this node is still in the DLM domain of $ID$DLMFS_LEFT"
+    fi
     s=$(_state)
     ! _runs "$s" || _fail "$UNIT is $s"
     if [ "${DOC[SLOTMAP]}" = 1 ]; then
@@ -2686,7 +2730,10 @@ t=$(findmnt -rn -o FSTYPE --mountpoint "$MP" 2>/dev/null || true)
 while read -r _ _ mm _ at _; do
   [ "$mm" != "$dev" ] || _refuse "$WWID is mounted on this node at $(_safe "$at")"
 done < "$ROOT/proc/self/mountinfo"
-[ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || _refuse "this node is still in the DLM domain of $ID"
+if [ -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ]; then
+  _dlmfs_left "$UUID" || true
+  _refuse "this node is still in the DLM domain of $ID$DLMFS_LEFT"
+fi
 [ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER" ] || _refuse "o2cb runs no cluster $CLUSTER on this node"
 rc=0
 _sb "$DEV" || rc=$?
@@ -3124,11 +3171,11 @@ _USES = {
     'slotwatch': ('rx_cluster', 'dm'),
     'san-setup': ('rx_wwid', 'dm'),
     'reach': (),
-    'grow': ('rx_wwid', 'rx_storeid', 'dm', 'orphan'),
+    'grow': ('rx_wwid', 'rx_storeid', 'dm', 'dlmfs', 'orphan'),
     'clone': ('rx_storeid', 'mounted'),
     'locks': ('rx_wwid', 'rx_storeid', 'dm'),
-    'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm'),
-    'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb'),
+    'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm', 'dlmfs'),
+    'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb', 'dlmfs'),
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),
     'kq': ('rx_storeid', 'mounted', 'orphan'),
@@ -3942,6 +3989,7 @@ _LINES = {
         'resized': re.compile(r'^resized ([0-9]{1,19})$'),
         'tunefs': re.compile(r'^tunefs (start|timeout|rc ([0-9]{1,3}))$'),
         'clusters': re.compile(r'^clusters ([0-9]{1,12})$'),
+        'dlmfs': re.compile(r'^dlmfs (none|removed|kept)$'),
     },
     'clone': {
         'cloned': re.compile(r'^cloned (vm-[0-9]{1,9}-disk-[0-9]{1,3}\.(?:qcow2|raw)) ([0-9]{1,20}) ([0-9]{1,20})$'),
@@ -4536,7 +4584,7 @@ _GROW_FACTS = ('clock', 'map', 'mount', 'fs', 'recovery', 'df', 'tunefsproc', 'k
 def _p_grow(call, res, got):
     res.update(clock=None, map=None, paths=[], mount=None, maj_min=None, fs=None, recovery=None, df=None,
                tunefs_running=None, kmsg=None, kmsg_orphans=0, kmsg_lines=[], kernel=None, rescanned={}, resized=None,
-               tunefs={'started': False, 'rc': None, 'timeout': False}, clusters=None)
+               tunefs={'started': False, 'rc': None, 'timeout': False}, clusters=None, dlmfs=None)
     action = call.values['action']
     told = collections.Counter()
     for v, m in got:
@@ -4589,12 +4637,15 @@ def _p_grow(call, res, got):
                 res['tunefs']['rc'] = int(m.group(2))
         elif v == 'clusters':
             res['clusters'] = int(m.group(1))
+        elif v == 'dlmfs':
+            res['dlmfs'] = m.group(1)
     if len(res['kmsg_lines']) > 5 or (res['kmsg_lines'] and not res['kmsg']):
         raise _Odd('more kernel lines than counted')
     if told[('kmsgorphan',)] and res['kmsg'] is None:
         raise _Odd('refused orphans counted in a kernel log that was not read')
     t = res['tunefs']
-    if action != 'tunefs' and (t['started'] or told[('tunefs', 'end')] or res['clusters'] is not None):
+    if action != 'tunefs' and (t['started'] or told[('tunefs', 'end')] or res['clusters'] is not None
+                               or res['dlmfs'] is not None):
         raise _Odd('a grow step that did not run tunefs.ocfs2 tells of it')
     if told[('tunefs', 'end')] and not t['started']:
         raise _Odd('tunefs.ocfs2 ended without a start')

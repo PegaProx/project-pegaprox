@@ -504,7 +504,13 @@ def run_grow(run, plan):
             run.log(step, 'failed', 'After it: ' + ', '.join(
                 f"{n} df {FL._gib((r.get('df') or {}).get('size'))}" for n, r in sorted(after.items())))
             grew = _cut_grow(run, shells, d, ds, plan, res, after, trail)
-            raise nodejobs.StepFailed(step, f"tunefs.ocfs2 ended with exit {t.get('rc')} on {tnode}: {grew}. "
+            # MK Dec 2026 - the lock domain it left in dlmfs kept that node in the DLM domain after
+            # an unmount: the next filesystem check stopped at its free check without a hint
+            left = {'removed': f' The lock domain it left in dlmfs on {tnode} was taken away.',
+                    'kept': f' It left its lock domain in dlmfs on {tnode}, which keeps {tnode} in the DLM domain of '
+                            f'{sid} after an unmount, so a filesystem check or a slot change stops at it: the status '
+                            f'names it with the way out.'}.get(res.get('dlmfs'), '')
+            raise nodejobs.StepFailed(step, f"tunefs.ocfs2 ended with exit {t.get('rc')} on {tnode}: {grew}.{left} "
                                             f"{res.get('error') or ''}".strip())
         run.log(step, 'ok', f"tunefs.ocfs2 grew {sid} to {res['clusters']} clusters on {tnode}")
         step = 'verify'

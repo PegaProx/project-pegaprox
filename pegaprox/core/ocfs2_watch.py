@@ -89,6 +89,7 @@ TITLES = {
     'lock_wait_long': 'a cluster lock wait is long',
     'dlm_recovery_running': 'the DLM of a datastore is recovering',
     'dlm_node_not_evicted': 'a node came back without being evicted',
+    'dlmfs_domain_left': 'an OCFS2 tool left its lock domain on a node',
     'mtu_differs': 'the MTU differs between the nodes',
     'mtu_path_blocked': 'full-size frames are dropped on a path',
     'kernel_known_bad': 'a node runs a kernel with a known OCFS2 problem',
@@ -618,6 +619,8 @@ def _locks(look, before, unknown):
     for n, p in sorted(look.readable.items()):
         lk = p.get('locks') or {}
         mounted = {sid: _mounted(p, ds) for sid, _u, ds in dss}
+        if lk.get('state') == 'ok':
+            items.extend(_dlmfs_items(n, lk, dss))
         if lk.get('state') != 'ok' or not lk['debugfs']:
             for sid in view:
                 view[sid][n] = None
@@ -738,6 +741,29 @@ def evictions(look):
         got = _not_evicted(look, _datastores(look))
         look._evictions = got
     return got
+
+
+def _dlmfs_items(n, lk, dss):
+    """dlmfs_domain_left: a lock domain of a datastore in dlmfs on a node where no OCFS2 tool
+    runs. ocfs2-tools keep one there while they run and take it away at their end; in the lab
+    a tunefs.ocfs2 killed during an online grow left it, the node stayed in the DLM domain
+    after the unmount, and the next filesystem check stopped at its free check. A tool that
+    runs, or a probe that cannot tell, says nothing."""
+    if lk.get('ocfs2_tool') is not False:
+        return []
+    out = []
+    for sid, u, _ds in dss:
+        files = (lk.get('dlmfs') or {}).get(u)
+        if files is None:
+            continue
+        out.append(E.item(
+            'dlmfs_domain_left', 'warning',
+            f'{n} keeps the lock domain of {sid} in dlmfs (/dlm/{u}, {files} lock file(s)), which a tunefs.ocfs2 or '
+            f'another OCFS2 tool left that did not end: {n} stays in the DLM domain of {sid} after an unmount, so a '
+            f'filesystem check or a slot change stops at it. With no OCFS2 tool running on {n}, rm -r /dlm/{u} on {n} '
+            f'takes it away (the kernel keeps a lock a process still holds), or reboot {n} (Runbooks: A lock domain '
+            f'left in dlmfs).', node=n, storage=sid, files=files))
+    return out
 
 
 def _dlm_items(n, sid, p, uuid, numbers):
