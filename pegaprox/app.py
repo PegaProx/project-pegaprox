@@ -1783,6 +1783,18 @@ def main(debug_mode=False):
         missing_libs.append('paramiko')
         print("  ✗ paramiko - SSH features disabled")
 
+    # MK Dec 2026 - the post-quantum key exchanges, offered first where this host has them
+    from pegaprox.utils.pq_kex import key_exchange_status
+    _kx = key_exchange_status()
+    if _kx['ssh']['post_quantum']:
+        print(f"  ✓ SSH key exchange {_kx['ssh']['method']} (post-quantum hybrid)")
+    else:
+        print(f"  ⚠ SSH key exchange classical only - {_kx['ssh']['reason']}")
+    if _kx['https']['post_quantum']:
+        print(f"  ✓ HTTPS key exchange {_kx['https']['group']} (post-quantum hybrid, {_kx['https']['library']})")
+    else:
+        print(f"  ⚠ HTTPS key exchange classical only - {_kx['https']['reason']}")
+
     GEVENT_AVAILABLE = False
     try:
         from gevent.pywsgi import WSGIServer

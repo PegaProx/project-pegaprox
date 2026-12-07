@@ -1600,6 +1600,12 @@ def get_server_settings():
         settings['cert_info'] = get_cert_info(_ssl_dir)
     except Exception:
         settings['cert_info'] = None
+    # MK Dec 2026 - whether HTTPS here and SSH to the nodes offer a post-quantum key exchange
+    try:
+        from pegaprox.utils.pq_kex import key_exchange_status
+        settings['key_exchange'] = key_exchange_status()
+    except Exception:
+        settings['key_exchange'] = None
     # Don't return actual cert/key content or sensitive passwords
     # Mask SMTP password if set
     if settings.get('smtp_password'):

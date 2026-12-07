@@ -23,9 +23,12 @@ from pegaprox.globals import (
 def get_paramiko():
     try:
         import paramiko
-        return paramiko
     except ImportError:
         return None
+    # MK Dec 2026 - mlkem768x25519-sha256 first wherever this host can (utils/pq_kex.py)
+    from pegaprox.utils.pq_kex import register_pq_kex
+    register_pq_kex()
+    return paramiko
 
 def get_ssh_connection_stats():
     """Get current SSH connection statistics"""
