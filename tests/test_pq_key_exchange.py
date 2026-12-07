@@ -148,6 +148,31 @@ def test_both_sides_agree_on_the_hybrid_and_h_and_the_keys_are_rfc_10042(registe
         server.close()
 
 
+def test_a_reply_signed_over_anything_but_h_is_refused(registered, host_key, monkeypatch):
+    """The client checks the host key's signature on its own H before it switches keys; a
+    server whose signature does not cover that H never gets a session."""
+    plain = paramiko.Ed25519Key.sign_ssh_data
+    monkeypatch.setattr(paramiko.Ed25519Key, 'sign_ssh_data',
+                        lambda self, data, algorithm=None: plain(self, b'not the exchange hash ' + data, algorithm))
+    switched = []
+    activate = Transport._activate_outbound
+    monkeypatch.setattr(Transport, '_activate_outbound',
+                        lambda self: (switched.append(self.server_mode), activate(self))[1])
+    a, b = socket.socketpair()
+    server = Transport(b)
+    server.add_server_key(paramiko.Ed25519Key.from_private_key_file(str(host_key)))
+    threading.Thread(target=lambda: server.start_server(server=_Server()), daemon=True).start()
+    client = Transport(a)
+    try:
+        with pytest.raises(paramiko.SSHException, match='Signature verification'):
+            client.start_client(timeout=10)
+        assert False not in switched, 'the client switched keys on a bad signature'
+        assert not client.is_authenticated()
+    finally:
+        client.close()
+        server.close()
+
+
 # a random K encodes the same as a string and as an mpint about half the time; these two do not
 @pytest.mark.parametrize('K', [b'\x80' + b'\x11' * 31, b'\x00\x00' + b'\x22' * 30], ids=['top bit', 'leading zeros'])
 def test_k_is_a_string_where_an_mpint_would_differ(registered, K):
@@ -254,12 +279,14 @@ def test_an_x25519_value_of_low_order_ends_it():
 def test_without_ml_kem_nothing_is_registered_and_the_reason_is_told(keep_paramiko, monkeypatch):
     monkeypatch.setattr(pq_kex, '_available', False)
     monkeypatch.setattr(pq_kex, '_why_not', 'python cryptography 43.0.0 has no ML-KEM-768 (ImportError)')
+    monkeypatch.setattr(pq_kex, '_why_code', ('no_mlkem', {'version': '43.0.0', 'error': 'ImportError'}))
     before = Transport._preferred_kex
     assert pq_kex.register_pq_kex() is None
     assert Transport._preferred_kex == before and pq_kex.NAME not in Transport._kex_info
     ssh = pq_kex.key_exchange_status()['ssh']
     assert ssh == {'post_quantum': False, 'method': None,
-                   'reason': 'python cryptography 43.0.0 has no ML-KEM-768 (ImportError)'}
+                   'reason': 'python cryptography 43.0.0 has no ML-KEM-768 (ImportError)',
+                   'reason_code': 'no_mlkem', 'reason_args': {'version': '43.0.0', 'error': 'ImportError'}}
 
 
 def test_a_missing_ml_kem_module_is_found_out(monkeypatch):
@@ -272,9 +299,12 @@ def test_a_missing_ml_kem_module_is_found_out(monkeypatch):
         return plain(name, *a, **kw)
 
     monkeypatch.setattr(pq_kex, '_available', None)
+    monkeypatch.setattr(pq_kex, '_why_not', '')
+    monkeypatch.setattr(pq_kex, '_why_code', ('', {}))
     monkeypatch.setattr(builtins, '__import__', no_mlkem)
     assert pq_kex._check_available() is False
     assert 'has no ML-KEM-768 (ImportError)' in pq_kex._why_not
+    assert pq_kex._why_code[0] == 'no_mlkem' and pq_kex._why_code[1]['error'] == 'ImportError'
 
 
 @needs_mlkem
@@ -303,6 +333,7 @@ def test_https_counts_openssl_3_5_and_newer(keep_paramiko, monkeypatch, tmp_path
     assert (https['reason'] == '') is pq
     if not pq:
         assert https['reason'] == f'{version} has no ML-KEM; it takes OpenSSL 3.5 or newer'
+        assert (https['reason_code'], https['reason_args']) == ('openssl_old', {'library': version})
 
 
 @pytest.fixture
@@ -326,17 +357,20 @@ def test_a_groups_line_of_the_openssl_configuration_counts(keep_paramiko, openss
     (tmp_path / 'conf.d' / 'tls.cnf').write_text(
         '[ssl_sect]\nsystem_default = sys\n[sys]\n# Groups = X25519\n' + (f'Groups = {groups}\n' if groups else ''))
     monkeypatch.setenv('OPENSSL_CONF', str(main))
-    pq_now, why = pq_kex.tls_offers_pq()
+    pq_now, why, (code, args) = pq_kex.tls_offers_pq()
     assert pq_now is pq
     if not pq:
-        assert why == f'{tmp_path / "conf.d" / "tls.cnf"} sets the TLS groups to {groups}, without X25519MLKEM768'
+        cnf = str(tmp_path / 'conf.d' / 'tls.cnf')
+        assert why == f'{cnf} sets the TLS groups to {groups}, without X25519MLKEM768'
+        assert (code, args) == ('groups_config', {'file': cnf, 'groups': groups})
 
 
 def test_behind_a_reverse_proxy_the_served_https_is_up_to_it(keep_paramiko, openssl_3_5, monkeypatch, tmp_path):
     monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
     status = pq_kex.key_exchange_status(behind_proxy=True)
     assert status['https'] == {'post_quantum': None, 'group': None, 'library': None,
-                               'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it'}
+                               'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it',
+                               'reason_code': 'proxy', 'reason_args': {}}
     assert status['https_out']['post_quantum'] is True
     # both ways app.py takes to plain HTTP behind a proxy
     monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
@@ -371,7 +405,8 @@ def test_the_server_settings_tell_the_admin(admin, keep_paramiko, monkeypatch, t
     assert r.status_code == 200
     kx = r.get_json()['key_exchange']
     assert kx['https'] == {'post_quantum': False, 'group': None, 'library': 'OpenSSL 3.0.13 30 Jan 2024',
-                           'reason': 'OpenSSL 3.0.13 30 Jan 2024 has no ML-KEM; it takes OpenSSL 3.5 or newer'}
+                           'reason': 'OpenSSL 3.0.13 30 Jan 2024 has no ML-KEM; it takes OpenSSL 3.5 or newer',
+                           'reason_code': 'openssl_old', 'reason_args': {'library': 'OpenSSL 3.0.13 30 Jan 2024'}}
     assert kx['ssh']['post_quantum'] is pq_kex._check_available()
     # behind a reverse proxy the served HTTPS is that one's
     from pegaprox.core.db import get_db

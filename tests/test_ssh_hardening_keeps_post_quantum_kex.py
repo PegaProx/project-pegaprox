@@ -17,6 +17,7 @@ offered exactly that list, the third mlkem768x25519-sha256 first).
 MK Dec 2026
 """
 import os
+import shlex
 import shutil
 import subprocess
 import textwrap
@@ -52,7 +53,7 @@ def _bin(tmp_path, kex, sshd_t_ok=True, kexalgorithms=None):
     (tmp_path / 'kex.txt').write_text('\n'.join(kex) + '\n')
     _stub(d, 'ssh', f"""\
         #!/bin/bash
-        [ "$1" = "-Q" ] && [ "$2" = "kex" ] && exec cat {tmp_path / 'kex.txt'}
+        [ "$1" = "-Q" ] && [ "$2" = "kex" ] && exec cat {shlex.quote(str(tmp_path / 'kex.txt'))}
         exit 1
         """)
     line = f'kexalgorithms {kexalgorithms}' if kexalgorithms else ''
@@ -80,7 +81,8 @@ def _apply(tmp_path, script, kex, sshd_t_ok=True, config=None):
     (etc / 'sshd_config').write_text(config or 'Include /etc/ssh/sshd_config.d/*.conf\nKexAlgorithms curve25519-sha256\n'
                                                'PermitRootLogin prohibit-password\n')
     d = _bin(tmp_path, kex, sshd_t_ok)
-    p = subprocess.run(['bash', '-c', script.replace('/etc/ssh/', f'{etc}/')], capture_output=True, text=True,
+    # quoted: a temp dir with a space stays one word (every /etc/ssh/ of the scripts is outside quotes)
+    p = subprocess.run(['bash', '-c', script.replace('/etc/ssh/', shlex.quote(f'{etc}/'))], capture_output=True, text=True,
                        timeout=30, env=dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'))
     assert p.returncode == 0 and p.stdout.strip().endswith('DONE'), (p.stdout, p.stderr)
     return (etc / 'sshd_config').read_text()
@@ -119,18 +121,18 @@ def test_the_line_for_this_hosts_openssh_passes_its_sshd(tmp_path):
     key = tmp_path / 'hostkey'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
     cfg = tmp_path / 'test_sshd_config'
-    cfg.write_text(f'HostKey {key}\nKexAlgorithms {line}\n')
+    cfg.write_text(f'HostKey "{key}"\nKexAlgorithms {line}\n')
     p = subprocess.run(['/usr/sbin/sshd', '-t', '-f', str(cfg)], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     # and one name it does not know is refused, which is why apply asks first
-    cfg.write_text(f'HostKey {key}\nKexAlgorithms not-a-kex-pegaprox,{line}\n')
+    cfg.write_text(f'HostKey "{key}"\nKexAlgorithms not-a-kex-pegaprox,{line}\n')
     assert subprocess.run(['/usr/sbin/sshd', '-t', '-f', str(cfg)], capture_output=True).returncode != 0
 
 
 # a node hardened before: the old block at the end, a drop-in that pins a classical list read
 # first through the Include, and a Match block the end of the file would have fallen into
-OLD_NODE = """Include {etc}/sshd_config.d/*.conf
-HostKey {key}
+OLD_NODE = """Include "{etc}/sshd_config.d/*.conf"
+HostKey "{key}"
 PermitRootLogin prohibit-password
 Match User backup
     X11Forwarding no
@@ -173,7 +175,7 @@ def _check(tmp_path, kex, kexalgorithms):
     # the check asks /usr/sbin/sshd first: point that at the stub too, or a host whose own
     # sshd -T works would answer for the fixture
     d = _bin(tmp_path, kex, kexalgorithms=kexalgorithms)
-    p = subprocess.run(['bash', '-c', CHECK.replace('/usr/sbin/sshd', str(d / 'sshd'))], capture_output=True,
+    p = subprocess.run(['bash', '-c', CHECK.replace('/usr/sbin/sshd', shlex.quote(str(d / 'sshd')))], capture_output=True,
                        text=True, timeout=30, env=dict(os.environ, PATH=f'{d}:{os.environ["PATH"]}'))
     return p.stdout.strip()
 

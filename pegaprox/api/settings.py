@@ -1604,8 +1604,10 @@ def get_server_settings():
     try:
         from pegaprox.utils.pq_kex import key_exchange_status, behind_reverse_proxy
         settings['key_exchange'] = key_exchange_status(behind_proxy=behind_reverse_proxy(settings))
-    except Exception:
-        settings['key_exchange'] = None
+    except Exception as e:
+        # the panel says the check failed instead of showing nothing
+        logging.warning(f"[SETTINGS] key exchange status failed: {e}")
+        settings['key_exchange'] = {'error': f'{type(e).__name__}: {e}'}
     # Don't return actual cert/key content or sensitive passwords
     # Mask SMTP password if set
     if settings.get('smtp_password'):

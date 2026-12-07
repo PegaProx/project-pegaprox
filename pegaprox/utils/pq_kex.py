@@ -31,6 +31,7 @@ _lock = threading.Lock()
 _registered = None  # NAME once register_pq_kex() put it in place
 _available = None   # cached is_available() answer
 _why_not = ''
+_why_code = ('', {})  # the reason as a code and its values, for the UI to translate
 
 
 class StringSecret(bytes):
@@ -214,14 +215,14 @@ def _install_string_k(transport_cls):
 def _check_available():
     """True where this cryptography can do ML-KEM-768 and X25519 and this paramiko has the
     Transport hooks the method plugs into. Asked once per process."""
-    global _available, _why_not
+    global _available, _why_not, _why_code
     if _available is not None:
         return _available
     try:
         import cryptography
         version = getattr(cryptography, '__version__', '?')
     except ImportError:
-        _available, _why_not = False, 'the python cryptography package is missing'
+        _available, _why_not, _why_code = False, 'the python cryptography package is missing', ('no_cryptography', {})
         return False
     try:
         from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
@@ -234,17 +235,18 @@ def _check_available():
     except Exception as e:  # ImportError, UnsupportedAlgorithm, anything the backend says
         _available = False
         _why_not = f'python cryptography {version} has no ML-KEM-768 ({type(e).__name__})'
+        _why_code = ('no_mlkem', {'version': version, 'error': type(e).__name__})
         return False
     try:
         from paramiko.transport import Transport
     except ImportError:
-        _available, _why_not = False, 'paramiko is missing'
+        _available, _why_not, _why_code = False, 'paramiko is missing', ('no_paramiko', {})
         return False
     hooks = ('_compute_key', '_set_K_H', '_expect_packet', '_activate_outbound', '_verify_key')
     if not isinstance(getattr(Transport, '_kex_info', None), dict) or not all(hasattr(Transport, h) for h in hooks):
-        _available, _why_not = False, 'this paramiko has no key exchange hooks PegaProx knows'
+        _available, _why_not, _why_code = False, 'this paramiko has no key exchange hooks PegaProx knows', ('paramiko_hooks', {})
         return False
-    _available, _why_not = True, ''
+    _available, _why_not, _why_code = True, '', ('', {})
     return True
 
 
@@ -322,19 +324,21 @@ def _openssl_config_groups():
 
 
 def tls_offers_pq():
-    """(True, '') where HTTPS through the ssl module offers X25519MLKEM768: OpenSSL 3.5 or
-    newer, and no Groups line of the OpenSSL configuration that leaves it out. Else (False,
-    why). LibreSSL and others are not counted."""
+    """(True, '', ('', {})) where HTTPS through the ssl module offers X25519MLKEM768: OpenSSL
+    3.5 or newer, and no Groups line of the OpenSSL configuration that leaves it out. Else
+    (False, why, (code, values)). This reads the library and its configuration; it is not a
+    handshake. LibreSSL and others are not counted."""
     lib = ssl.OPENSSL_VERSION or ''
     if not (lib.startswith('OpenSSL ') and tuple(ssl.OPENSSL_VERSION_INFO[:3]) >= (3, 5, 0)):
-        return False, f'{lib} has no ML-KEM; it takes OpenSSL 3.5 or newer'
+        return False, f'{lib} has no ML-KEM; it takes OpenSSL 3.5 or newer', ('openssl_old', {'library': lib})
     narrowed = _openssl_config_groups()
     if narrowed:
         path, value = narrowed
         names = {g.strip().lstrip('?*').lower() for g in re.split(r'[:/,]', value)}
         if TLS_GROUP.lower() not in names and 'default' not in names:
-            return False, f'{path} sets the TLS groups to {value}, without {TLS_GROUP}'
-    return True, ''
+            return False, f'{path} sets the TLS groups to {value}, without {TLS_GROUP}', \
+                ('groups_config', {'file': path, 'groups': value})
+    return True, '', ('', {})
 
 
 def behind_reverse_proxy(settings):
@@ -344,22 +348,27 @@ def behind_reverse_proxy(settings):
 
 
 def key_exchange_status(behind_proxy=False):
-    """What this host offers, with the reason where it is classical only:
+    """What this host offers first, with the reason where it is classical only (reason in
+    English, reason_code and reason_args for the UI to translate). An offer, not what a peer
+    agreed on: a browser or node without the hybrid gets X25519 or curve25519.
       https      the HTTPS PegaProx serves; behind a reverse proxy that one serves it, and
                  post_quantum is None
       https_out  HTTPS from PegaProx to Proxmox VE, PBS and the other PegaProx instances
       ssh        SSH to the nodes"""
-    tls_pq, tls_why = tls_offers_pq()
+    tls_pq, tls_why, (tls_code, tls_args) = tls_offers_pq()
     out = {
         'post_quantum': tls_pq,
         'group': TLS_GROUP if tls_pq else None,
         'library': ssl.OPENSSL_VERSION,
         'reason': tls_why,
+        'reason_code': tls_code,
+        'reason_args': tls_args,
     }
     served = dict(out)
     if behind_proxy:
         served = {'post_quantum': None, 'group': None, 'library': None,
-                  'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it'}
+                  'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it',
+                  'reason_code': 'proxy', 'reason_args': {}}
     ssh_pq = bool(_registered) or bool(register_pq_kex())
     return {
         'https': served,
@@ -368,5 +377,7 @@ def key_exchange_status(behind_proxy=False):
             'post_quantum': ssh_pq,
             'method': NAME if ssh_pq else None,
             'reason': '' if ssh_pq else _why_not,
+            'reason_code': '' if ssh_pq else _why_code[0],
+            'reason_args': {} if ssh_pq else dict(_why_code[1]),
         },
     }
