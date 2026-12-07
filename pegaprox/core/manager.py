@@ -47,6 +47,27 @@ class _NoHostnameCheckAdapter(HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)
 
 
+class _StaleKeepAliveRetry(urllib3.util.Retry):
+    """MK Dec 2026 - pveproxy closes a kept-alive connection after its idle time; the next
+    request on it got RemoteDisconnected, as the pool had max_retries=0, and a route answered
+    500 for it ("Could not get cluster nodes: RemoteDisconnected"). A GET or HEAD whose
+    connection broke before an answer goes once more, on a new one. A read that timed out
+    is no broken connection and is not tried again (a hung node would hold the caller twice
+    as long), nor is a connect that failed or anything that changes state. Every error the
+    callers knew keeps its type: a read timeout still comes back as ReadTimeout."""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if isinstance(error, urllib3.exceptions.ReadTimeoutError):
+            raise error
+        return super().increment(method=method, url=url, response=response, error=error, _pool=_pool,
+                                 _stacktrace=_stacktrace)
+
+
+def _api_retries():
+    return _StaleKeepAliveRetry(total=1, connect=0, read=1, status=0, other=0, redirect=0,
+                                allowed_methods=frozenset({'GET', 'HEAD'}), raise_on_status=False)
+
+
 class LoginNotTaken(Exception):
     """A password login PVE answered with neither a ticket nor a no (a 5xx while pveproxy
     restarts): nothing to remember as refused."""
@@ -1463,7 +1484,7 @@ class PegaProxManager:
         # cannot drift again — that drift is what produced the "Connection pool is full,
         # discarding connection … pool size: 64" storm at 100-way fan-out.
         _pool_kw = dict(pool_connections=8, pool_maxsize=NODE_FANOUT_CONCURRENCY,
-                        pool_block=False, max_retries=0)
+                        pool_block=False, max_retries=_api_retries())
         # NS: use system CA store when verifying - certifi bundle doesn't include custom CAs (#246)
         if self._ssl_verify:
             _ca = ssl.get_default_verify_paths()
