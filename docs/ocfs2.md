@@ -198,7 +198,9 @@ covered by tests with simulated nodes only.
 | io_uring failing on OCFS2 over multipath | with QEMU |
 | Booting another kernel once with a one-time pin, and back to the pinned one | by hand, on one node |
 | A crashed node removed as dead, that node back with its old files and cleaned up, a node added (once with TCP 7777 blocked, once with PegaProx killed half way and the add finished after the restart) | with the node jobs |
-| A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers; the grow refused with one path down | with the rescan and grow jobs |
+| A LUN grown on the array, rescanned with the maps resized node by node, and the datastore grown online under writers and under fio on every node; a `tunefs.ocfs2` killed half way, finished by the next Grow, and the filesystem check after a grow; the grow refused with one path down | with the rescan and grow jobs |
+| A change of the dead time to fast (50 s) and back, every datastore away 36 to 47 s per node; with the datastores busy the job stopped at the unmount and rolled back | with the node jobs |
+| The drive fix setting `werror=stop,rerror=stop` on the disks of a running VM, which QEMU took at its stop and start | with PegaProx |
 | The local alloc window of each node in df, and the fill level below the limit | by hand and with PegaProx |
 | A datastore filled to its fill limit and to 100 %: the lock, the 409 of every guest route, a guest paused at ENOSPC with pause on error and resumed, and an evacuation of a running VM | with PegaProx |
 | The image lengths the status reads: a thin disk named as growing (`images_growing`, a warning, critical with its guest running), its storage set to `metadata` through the datastore options, and the disk extended in place with its guest stopped, after which the item cleared | with PegaProx, the extension by hand |
@@ -226,11 +228,10 @@ covered by tests with simulated nodes only.
 | A lowered MTU towards the iSCSI portal on one node (`mtu_differs`) | with PegaProx, the route by hand |
 
 **Not run in the lab yet** with this version of PegaProx: node scripts 10, removing a node
-that is up (at three nodes only its refusal ran), a grow cut off half way, a grow under load
-and the filesystem check after a grow, a change of the dead time and the fast dead time,
-rolling updates with the package step and the canary, guest recovery, the drive fix, the
-journal read of the support bundle on a node back from a crash, the kernel check and the
-kernel pin guard. The sections on them say so again.
+that is up (at three nodes only its refusal ran), rolling updates with the package step and
+the canary, guest recovery to its end, the journal read of the support bundle on a node back
+from a crash since its fix, the kernel check and the kernel pin guard. The sections on them
+say so again.
 
 ## How it works
 
@@ -744,8 +745,9 @@ An example: NOP-out 5 + 5 s, `replacement_timeout` 5 s, `polling_interval` 5 s a
 threshold 26 (50 s).
 
 A shorter dead time shortens the stall on the other nodes after a crash
-([A node crashed](#a-node-crashed)). It does not change what overwrites see. The fast dead
-time has not run in the lab yet; the standard one is what the lab measured with.
+([A node crashed](#a-node-crashed)). It does not change what overwrites see. The change to
+the fast dead time ran in the lab (54 s for the job, 60 s back to standard, every datastore
+away 36 to 47 s per node); the crashes were measured with the standard one.
 
 ### Why it is chosen at creation
 
@@ -1171,13 +1173,15 @@ curl -X POST https://<pegaprox>/api/settings/server \
 
 Anyone else gets 403 `OCFS2_ADMIN_ONLY`. A save that does not name a switch leaves it as
 it is. The switches hold for every cluster of the installation. All are off on a new
-installation but `ocfs2_online_regions`, which the lab ran in every region stage: it acts
-only once `ocfs2_enabled` is on, and an admin can switch it off like the others.
+installation but `ocfs2_online_regions` and `ocfs2_online_grow`, which the lab ran: region
+changes in every region stage, and grows under load and one cut off half way, which the next
+Grow finished ([Grow a datastore](#grow-a-datastore)). They act only once `ocfs2_enabled` is
+on, and an admin can switch them off like the others.
 
 | Switch | What it allows |
 |---|---|
 | `ocfs2_enabled` | every write: domains, datastores, nodes, regions, jobs, fixes |
-| `ocfs2_online_grow` | rescan and grow of a mounted datastore, on top of `ocfs2_enabled` |
+| `ocfs2_online_grow` | rescan and grow of a mounted datastore, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_fast_clone` | clones by reflink, on top of `ocfs2_enabled` |
 
