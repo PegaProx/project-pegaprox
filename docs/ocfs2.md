@@ -1844,7 +1844,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `configfs_nodes_differ` | critical | The nodes run o2cb with different node lists: a node whose list differs cannot mount. | [A node does not mount](#a-node-does-not-mount) |
 | `container_on_ocfs2` | warning | A container has a volume on an OCFS2 datastore. | Move it to another storage: containers on OCFS2 are not supported. |
 | `datastore_disks_without_discard` | info | Guest disks on a datastore with guest TRIM pass no discards. | The drive fix sets `discard=on` ([Discard and the daily trim](#discard-and-the-daily-trim)). |
-| `datastore_hanging` | critical | A datastore does not answer on a node: `stat` and `df` hang. Where a node aborted its journal there, it names that node and its reboot. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone), [A node aborted its journal](#a-node-aborted-its-journal) |
+| `datastore_hanging` | critical or warning | A datastore does not answer on a node: `stat` and `df` hang. Where a node aborted its journal there, it names that node and its reboot. A warning while the others wait to evict a node that crashed and is up again without its heartbeat: it says so, as `lock_wait_long` does, and ends at the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone), [A node aborted its journal](#a-node-aborted-its-journal), [A node crashed](#a-node-crashed) |
 | `datastore_latency_high` | info | The I/O of a datastore took long on average since the last look. | Look at the paths and the array; a note only. |
 | `datastore_no_refcount` | info | A datastore was formatted without the refcount feature: no fast clone there. | Nothing; clone normally. |
 | `datastore_no_unwritten` | warning | A datastore was formatted without unwritten extents, which the direct I/O of the guests needs; PegaProx formats every datastore with them, so only an older volume has none. | Stop its guests, run **Check filesystem** with the mount afterwards switched off, so it stays offline on every node; then add them on one node with `tunefs.ocfs2 --fs-features=unwritten` and **Mount** it again. |
@@ -2364,7 +2364,10 @@ left that the gate set.
 ### A node crashed
 
 **Shows as:** `heartbeat_node_missing`, `recovery_running`, `dlm_recovery_running`,
-`lock_wait_long`.
+`lock_wait_long`, and `datastore_hanging` on the others where `stat` and `df` wait for what
+the dead node held. While the crashed node is up again with its heartbeat held back, both
+are warnings that say they wait for the others to evict it (lab: 46 s after the crash, the
+node up again for 35 s).
 
 **Happens by itself:** the other nodes evict the dead node after the dead time; in the lab
 at 63 to 66 s with a dead time of 60 s, then lock recovery and journal replay within 1 to
