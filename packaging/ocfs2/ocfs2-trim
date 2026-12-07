@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 10
+# PegaProx OCFS2 node bundle 11
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -10,8 +10,9 @@
 #
 # Per datastore, in order: off in /etc/pegaprox/ocfs2/reclaim, not mounted (or not on its
 # map), mounted read-only, the map takes no discard, the mount hangs, another node trims it
-# right now (busy), one did within 20 hours (done-elsewhere); then fstrim, in parts (slow when
-# a part took too long and ended the run). What came of it
+# right now (busy), one did within 20 hours (done-elsewhere; a pass a slow part ended counts
+# for 6 hours, the rest of that night); then fstrim, in parts (slow when a part took too long
+# and ended the run). What came of it
 # goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx. A
 # .conf it cannot read whole is a failure of that datastore and the next one goes on.
 # Exits 1 only when every datastore failed.
@@ -28,6 +29,11 @@ CONF_DIR=$ROOT/etc/pegaprox/ocfs2
 STATE_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
 # a day minus the timer's spread: tonight's run on another node counts, yesterday's does not
 FRESH=72000
+# a pass a slow part ended (<mountpoint>/.pegaprox-trim.open names it) holds the others back
+# for the rest of that night only (the timer spreads the nodes over 02:00 to 06:00): the array
+# took a part slowly once tonight, the parts left go on the next night. With FRESH it held a
+# pass stopped during the day over the whole next night as well (NS Dec 2026)
+SLOW_FRESH=21600
 TRIM_FOR=7200
 # fstrim holds every allocating write of every node of the volume until it ends, which on an
 # array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
@@ -83,6 +89,19 @@ stamp_key() {
         AT) echo '^[0-9]{1,12}$' ;;
         NODE) echo "$NODE_RX" ;;
         BYTES) echo '^[0-9]{1,20}$' ;;
+        *) return 1 ;;
+    esac
+}
+# the pass a slow part ended: when it ran (the AT of the stamp it left), who ran it, of how
+# many parts, from which (counted from 1) and how many it trimmed
+# shellcheck disable=SC2317,SC2329
+open_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        AT) echo '^[0-9]{1,12}$' ;;
+        NODE) echo "$NODE_RX" ;;
+        PARTS|FIRST) echo '^[1-9][0-9]{0,3}$' ;;
+        DONE) echo '^(0|[1-9][0-9]{0,3})$' ;;
         *) return 1 ;;
     esac
 }
@@ -237,7 +256,7 @@ last_from_state() {
 }
 
 trim_one() {
-    local id=$1 f mp what fstype opts got lk max bytes stamp tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf
+    local id=$1 f mp what fstype opts got lk max bytes stamp openf fresh unfinished tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf
     f=$CONF_DIR/$id.conf
     RESULT=failed; ERROR=; PARTS=; FIRST=; DONE=; SIZE_TXT=
     last_from_state "$id"
@@ -269,12 +288,21 @@ trim_one() {
         return 0
     fi
     stamp=$ROOT$mp/.pegaprox-trim.last
+    openf=$ROOT$mp/.pegaprox-trim.open
     prev="$LAST_AT $LAST_BY $LAST_BYTES"
     if last_from_stamp "$stamp"; then
+        fresh=$FRESH; unfinished=
+        if [ -e "$openf" ] && read_conf "$openf" open_key && [ "${C[AT]:-}" = "$LAST_AT" ] &&
+                [ -n "${C[PARTS]:-}" ] && [ -n "${C[FIRST]:-}" ] && [ -n "${C[DONE]:-}" ]; then
+            fresh=$SLOW_FRESH; unfinished="${C[PARTS]} ${C[FIRST]} ${C[DONE]}"
+        fi
         # a stamp a little ahead of this clock is another node's; one far ahead is no stamp
-        if [ "$LAST_AT" -le $((NOW + 3600)) ] && [ $((NOW - LAST_AT)) -lt "$FRESH" ]; then
+        if [ "$LAST_AT" -le $((NOW + 3600)) ] && [ $((NOW - LAST_AT)) -lt "$fresh" ]; then
             exec {lk}>&-
             RESULT=done-elsewhere
+            # how far the pass the stamp names got, for the status: the node that ran it keeps
+            # it in its own state only until its next run
+            [ -z "$unfinished" ] || read -r PARTS FIRST DONE <<< "$unfinished"
             return 0
         fi
     else
@@ -336,6 +364,18 @@ trim_one() {
         rm -f -- "$tmp"
         log "$id: where the next night begins could not be noted on $mp"
     fi
+    # a pass a slow part ended is named on the volume, a whole one takes that note away; the
+    # note goes before the stamp, so no node reads a stamp without it
+    if [ -n "$slow" ]; then
+        tmp=$openf.$HOST
+        if ! { printf 'FORMAT=1\nAT=%s\nNODE=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\n' "$NOW" "$HOST" "$parts" \
+                "$((first + 1))" "$done_parts" > "$tmp" && mv -f -T -- "$tmp" "$openf"; }; then
+            rm -f -- "$tmp"
+            log "$id: that the pass stopped early could not be noted on $mp"
+        fi
+    else
+        rm -f -- "$openf"
+    fi
     tmp=$stamp.$HOST
     if printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes" > "$tmp" && mv -f -T -- "$tmp" "$stamp"; then
         LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
@@ -389,8 +429,10 @@ for f in "$CONF_DIR"/*.conf; do
     trim_one "$id"
     if [ "$RESULT" = failed ]; then
         bad=$((bad + 1)); log "$id: $ERROR"
-    elif [ -n "$DONE" ]; then
+    elif [ -n "$DONE" ] && [ -n "$SIZE_TXT" ]; then
         log "$id: $RESULT, $DONE of $PARTS part(s) of $SIZE_TXT from part $FIRST"
+    elif [ -n "$DONE" ]; then
+        log "$id: $RESULT, its pass stopped after $DONE of $PARTS part(s) from part $FIRST"
     else
         log "$id: $RESULT"
     fi
