@@ -1865,6 +1865,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
 | `dlm_node_not_evicted` | critical | The lock manager of a datastore on the other nodes still counts a node as a member, while that node answers, has the datastore not mounted, has not joined its lock domain, and either runs its heartbeat again or has been up longer than the dead time and 30 s: it came back inside the dead time and was never evicted, and the locks it held keep the datastore standing still. A node back without its heartbeat is the ordinary wait for its eviction at the dead time and is not named. | [A node came back inside the dead time](#a-node-came-back-inside-the-dead-time) |
 | `dlm_recovery_running` | warning | The lock manager of a datastore recovers a node. | Wait; lock waits are expected meanwhile. [A node crashed](#a-node-crashed) |
+| `dlmfs_domain_left` | warning | A node keeps the lock domain of a datastore in dlmfs (`/dlm/<UUID>`) while no OCFS2 tool runs there: one that did not end left it, such as a `tunefs.ocfs2` cut off during a grow. The node stays in the DLM domain of the datastore after an unmount, so a filesystem check or a slot change stops at it. | [A lock domain left in dlmfs](#a-lock-domain-left-in-dlmfs) |
 | `domain_below_three` | critical | The domain runs with fewer than 3 nodes. | [Add or remove a node](#add-or-remove-a-node) |
 | `domain_change_pending` | critical or info | A node or region change of the domain did not finish; info while its job still holds the claim of the domain, after a restart of PegaProx until its lease runs out (the item says until when). | [A change of the domain did not finish](#a-change-of-the-domain-did-not-finish) |
 | `domain_unmanaged` | info | An OCFS2 domain runs on the nodes that PegaProx does not manage. | Nothing; it is watched read-only. [PegaProx lost its database](#pegaprox-lost-its-database) |
@@ -2634,8 +2635,40 @@ by node, each under a second after the one before; the heartbeat on that LUN, a 
 paused less than 50 ms. The grow job took 11 s, `tunefs.ocfs2` about 1 s of it; the worst
 write waited 60 ms, and every node showed 150 GiB at the end. With one path of one node
 dropped, the plan refused (`grow_paths`), and a grow sent with the digest of a plan from
-before the drop failed at its plan step, with nothing changed. Not run yet: `tunefs.ocfs2`
-killed half way, `fsck.ocfs2 -fn` after a grow, and a grow under fio load.
+before the drop failed at its plan step, with nothing changed.
+
+Under fio on every node, which saturated the lab array, the rescan resized the maps of a LUN
+grown from 150 to 200 GiB one node after the other within 3 s, `tunefs.ocfs2` took 9 s, and
+every node showed 200 GiB within the job; no write in either window waited longer than under
+the load alone, and the filesystem check after it found no problems. Unloaded, a grow by
+1 TiB took under a second. A `tunefs.ocfs2` killed 2 s into a grow from 1224 to 1424 GiB left
+1260 GiB, consistent and the same on every node; the next Grow finished it, and the check
+after it found no problems. A grow cut off like that is reported with the size df gives on
+every node, which is kept as the size of the datastore in PegaProx and in `MIN_SIZE`, so the
+next Grow goes on from there (the device read right after the kill can still lag the kernel
+by a group). The lock domain the killed `tunefs.ocfs2` left in dlmfs is taken away ([A lock
+domain left in dlmfs](#a-lock-domain-left-in-dlmfs)).
+
+### A lock domain left in dlmfs
+
+**Shows as:** `dlmfs_domain_left` (warning) on that node; a filesystem check or a slot change
+stops at its free check with "this node is still in the DLM domain of <storeid>: dlmfs still
+holds its lock domain /dlm/<UUID> ...".
+
+An OCFS2 tool that takes cluster locks (`tunefs.ocfs2`, `fsck.ocfs2`, `mkfs.ocfs2`) keeps a
+lock domain in dlmfs while it runs: `/dlm/<UUID>` of the volume, one file per lock. It takes
+it away at its end. One that did not end leaves it, and the node stays in the DLM domain of
+that volume after its unmount. In the lab a `tunefs.ocfs2` killed during a grow left the
+online resize lock, the superblock lock and the lock of its own context there; the next
+filesystem check failed at its free check, and the next grow that ran to its end took it
+away. The Grow job now takes it away itself after a `tunefs.ocfs2` that ended with an error
+and says so; while another OCFS2 tool runs on the node it leaves it and says that too.
+
+**Do:** on that node, with no OCFS2 tool running there (`pgrep -a 'tunefs.ocfs2|fsck.ocfs2|mkfs.ocfs2'`
+shows nothing), `rm -r /dlm/<UUID>`: what ocfs2-tools do at their end and o2cb does when it
+goes offline. The kernel refuses to take away a lock a process still holds. Or reboot the
+node. **Check:** `dlmfs_domain_left` is gone, and `/sys/kernel/debug/o2dlm/<UUID>` is gone
+on that node while the datastore is unmounted there.
 
 ### Add or remove a node
 
