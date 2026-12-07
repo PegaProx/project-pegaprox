@@ -23076,7 +23076,10 @@ chown root:root /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': """{ /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk '/^ciphers /{seen=1; if ($0 ~ /cbc|arcfour|3des/) bad=1} /^macs /{if ($0 ~ /md5|-96/) bad=1} /^gssapiauthentication yes/{bad=1} /^hostbasedauthentication yes/{bad=1} /^ignorerhosts no/{bad=1} /^permituserenvironment yes/{bad=1} END{print (seen && !bad) ? \"OK\" : \"FAIL\"}'""",
+            # MK Dec 2026 - a daemon whose OpenSSH has a post-quantum hybrid (ssh -Q kex of the same
+            # package) and offers none of them fails too: a fixed classical list, ours included until
+            # now, takes away what OpenSSH 10 offers first
+            'check': """pq=$(ssh -Q kex 2>/dev/null | grep -c -x -E 'mlkem768x25519-sha256|sntrup761x25519-sha512|sntrup761x25519-sha512@openssh\\.com'); { /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk -v pq="${pq:-0}" '/^ciphers /{seen=1; if ($0 ~ /cbc|arcfour|3des/) bad=1} /^macs /{if ($0 ~ /md5|-96/) bad=1} /^kexalgorithms /{if (pq > 0 && $0 !~ /mlkem768x25519|sntrup761x25519/) bad=1} /^gssapiauthentication yes/{bad=1} /^hostbasedauthentication yes/{bad=1} /^ignorerhosts no/{bad=1} /^permituserenvironment yes/{bad=1} END{print (seen && !bad) ? \"OK\" : \"FAIL\"}'""",
             'verbose_check': """grep -E '^(Ciphers|KexAlgorithms|MACs|GSSAPIAuthentication|HostbasedAuthentication|IgnoreRhosts|PermitUserEnvironment|Banner) ' /etc/ssh/sshd_config 2>/dev/null || echo '(no hardening directives found)'""",
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
 # remove existing crypto directives to avoid conflicts
@@ -23084,11 +23087,16 @@ sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
   -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
   -e '/^IgnoreRhosts /d' -e '/^PermitUserEnvironment /d' \
   -e '/^Banner /d' /etc/ssh/sshd_config
+# the post-quantum hybrids this node's OpenSSH has go in front (ML-KEM since 9.9, sntrup761
+# since 8.5); a name sshd does not know would keep it from starting, so only those it lists
+PQ_KEX=''
+for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
+done
 cat >> /etc/ssh/sshd_config << 'SSHEOF'
 
 # CIS SSH Cryptographic Hardening (5.1.4-5.1.22) - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
 GSSAPIAuthentication no
 HostbasedAuthentication no
@@ -23096,6 +23104,7 @@ IgnoreRhosts yes
 PermitUserEnvironment no
 Banner /etc/issue.net
 SSHEOF
+printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n' "$PQ_KEX" >> /etc/ssh/sshd_config
 if sshd -t 2>/dev/null; then
   systemctl restart sshd
 else
