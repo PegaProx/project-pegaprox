@@ -460,7 +460,47 @@ exactly this case.
 
 ---
 
-## 6. Known limitations
+## 6. Key exchange on the wire (post-quantum)
+
+Whoever records encrypted traffic today can read it later if a quantum computer ever breaks
+the classical key exchanges (X25519, ECDH). Both of PegaProx's wire protocols offer a hybrid
+of ML-KEM-768 and X25519 where the host can do it: a session is only readable if both halves
+are broken, so the hybrid is never weaker than X25519 alone.
+
+| Path | Method | Needs | Falls back to |
+|------|--------|-------|---------------|
+| SSH to the nodes (paramiko) | `mlkem768x25519-sha256` (RFC 10042), offered first | python `cryptography` with ML-KEM: the pip install of `requirements.txt` has it | `curve25519-sha256` on a node whose OpenSSH does not offer it (before 9.9) |
+| HTTPS served by PegaProx, and HTTPS from it to Proxmox VE, PBS and the other PegaProx instances | TLS group `X25519MLKEM768` | the OpenSSL behind Python's `ssl` module, 3.5 or newer | X25519 |
+
+Settings → Server → SSL/TLS shows both for the running host, and the startup log says it
+in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`).
+
+- **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. In the lab,
+  PegaProx's SSH and a Proxmox VE 9 node agreed on it.
+- **HTTPS** needs no setting. PegaProx never narrows the TLS groups, so OpenSSL 3.5's default
+  applies, which puts `X25519MLKEM768` first. On Debian 13 (Python 3.13, OpenSSL 3.5) a TLS
+  context built like PegaProx's agreed on `X25519MLKEM768` with `openssl s_client`. Chromium
+  147 agreed on `X25519MLKEM768` with a Proxmox VE 9 node's port 8006 and on X25519 with a
+  PegaProx running on OpenSSL 3.0; whether a browser offers it is up to the browser.
+- **Where it stays classical:**
+  - HTTPS on a host with an older OpenSSL: Ubuntu 22.04 and 24.04 and Debian 12 (OpenSSL 3.0).
+    Run PegaProx on Debian 13 or from the Docker image (Debian 13 based), or put a reverse
+    proxy with OpenSSL 3.5 or newer in front.
+  - SSH with the Debian package: it takes Debian 13's `python3-cryptography` (43.0), which
+    has no ML-KEM. The git and Docker installs take `cryptography` from pip and have it.
+  - An OpenSSL configuration that narrows `Groups` on the host overrides the default.
+- **Node hardening** (Compliance, control `ssh_crypto`) writes `KexAlgorithms` with the
+  hybrids the node's OpenSSH lists in `ssh -Q kex` in front: `mlkem768x25519-sha256` from
+  OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5. Until now it wrote a fixed
+  classical list that took them away; the check fails a node that could offer a hybrid and
+  offers none, so applying the control again puts them back.
+- **Signatures** (host keys, certificates, the Ed25519 keys of HA and federation) stay
+  classical. They only matter once a quantum computer exists, not for traffic recorded
+  today.
+
+---
+
+## 7. Known limitations
 
 1. **No automatic key rotation.** Auto-migration encrypts a plain DB once;
    rotating an existing encryption key still means: stop service, re-encrypt
