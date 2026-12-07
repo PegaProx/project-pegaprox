@@ -473,7 +473,10 @@ are broken, so the hybrid is never weaker than X25519 alone.
 | HTTPS served by PegaProx, and HTTPS from it to Proxmox VE, PBS and the other PegaProx instances | TLS group `X25519MLKEM768` | the OpenSSL behind Python's `ssl` module, 3.5 or newer | X25519 |
 
 Settings → Server → SSL/TLS shows both for the running host, and the startup log says it
-in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`).
+in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`, the latter for this host's
+OpenSSL). Behind a reverse proxy (`reverse_proxy_enabled` or `PEGAPROX_BEHIND_PROXY`) the
+proxy serves HTTPS to the browsers, so the settings say it is up to that one and add a line
+for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
 
 - **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. In the lab,
   PegaProx's SSH and a Proxmox VE 9 node agreed on it.
@@ -488,12 +491,18 @@ in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`).
     proxy with OpenSSL 3.5 or newer in front.
   - SSH with the Debian package: it takes Debian 13's `python3-cryptography` (43.0), which
     has no ML-KEM. The git and Docker installs take `cryptography` from pip and have it.
-  - An OpenSSL configuration that narrows `Groups` on the host overrides the default.
-- **Node hardening** (Compliance, control `ssh_crypto`) writes `KexAlgorithms` with the
-  hybrids the node's OpenSSH lists in `ssh -Q kex` in front: `mlkem768x25519-sha256` from
-  OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5. Until now it wrote a fixed
-  classical list that took them away; the check fails a node that could offer a hybrid and
-  offers none, so applying the control again puts them back.
+  - A `Groups` (or `Curves`) line in the host's OpenSSL configuration replaces the default
+    list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
+    files they `.include`, and reports HTTPS as classical where such a line leaves
+    `X25519MLKEM768` out.
+- **Node hardening** (Compliance, control `ssh_crypto`, Proxmox VE and XCP-ng) writes
+  `KexAlgorithms` with the hybrids the node's OpenSSH lists in `ssh -Q kex` in front:
+  `mlkem768x25519-sha256` from OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5.
+  Its block goes to the top of `sshd_config`, ahead of the `Include` of `sshd_config.d`:
+  sshd keeps the first value it reads, so a drop-in that sets one of these no longer wins.
+  Until now it appended a fixed classical list that took the hybrids away. The check asks
+  the running sshd (`sshd -T`) and fails a node that could offer a hybrid and offers none,
+  so applying the control again puts them back.
 - **Signatures** (host keys, certificates, the Ed25519 keys of HA and federation) stay
   classical. They only matter once a quantum computer exists, not for traffic recorded
   today.
