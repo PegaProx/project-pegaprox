@@ -609,9 +609,9 @@ def _mean(now, before):
 
 def _locks(look, before, unknown):
     items, view, totals = [], {}, {}
-    dss = [(ds.get('storeid'), _uuid(ds.get('uuid')), ds) for ds in look.domain.get('datastores') or [] if ds.get('uuid')]
+    dss = _datastores(look)
     numbers = {v.get('number'): n for n, v in look.domain['nodes'].items()}
-    stuck, evicting = _not_evicted(look, dss)
+    stuck, evicting = evictions(look)
     aborts = E.journal_aborts(look)
     for sid, _u, _ds in dss:
         view[sid] = {}
@@ -707,10 +707,37 @@ def _wait_items(n, sid, v, oldest, rec, numbers, dead, evicting=None, aborted=''
         # a node that crashed and is up again without its heartbeat: the others evict it at the
         # dead time, and what it held waits until then
         sev = 'warning'
-        text += ' It waits for the others to evict ' + ', '.join(
-            f'{x} (up again for {up} s)' if up is not None else x for x, up in sorted(evicting.items())) + \
-            ', which crashed and runs no heartbeat yet; that happens at the dead time.'
+        text += eviction_words(evicting)
     return [E.item('lock_wait_long', sev, text, node=n, storage=sid, wait_ms=oldest, lock=w['name'])]
+
+
+def eviction_words(evicting):
+    """The sentence of a wait that ends when the others evict the nodes of `evicting` {node:
+    seconds up or None}: lock_wait_long and datastore_hanging (ocfs2_eval) say the same."""
+    return ' It waits for the others to evict ' + ', '.join(
+        f'{x} (up again for {up} s)' if up is not None else x for x, up in sorted(evicting.items())) + \
+        ', which crashed and runs no heartbeat yet; that happens at the dead time.'
+
+
+def dead_time_words(look, p):
+    """' The dead time is N s.' of the node's probe p, or '' when it is not known."""
+    dead = _dead_ms(look, p)
+    return f' The dead time is {dead // 1000} s.' if dead else ''
+
+
+def _datastores(look):
+    return [(ds.get('storeid'), _uuid(ds.get('uuid')), ds) for ds in look.domain.get('datastores') or []
+            if ds.get('uuid')]
+
+
+def evictions(look):
+    """_not_evicted of the datastores of a look, worked out once for it: the mount items of
+    ocfs2_eval ask for the nodes the others wait to evict as well."""
+    got = getattr(look, '_evictions', None)
+    if got is None:
+        got = _not_evicted(look, _datastores(look))
+        look._evictions = got
+    return got
 
 
 def _dlm_items(n, sid, p, uuid, numbers):

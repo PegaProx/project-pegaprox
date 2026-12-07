@@ -2774,8 +2774,19 @@ def _datastore_health(look):
             if m['check'] == 'hanging':
                 if aborts is None:
                     aborts = journal_aborts(look)
-                out.append(item('datastore_hanging', 'critical', f'{sid} does not answer on {n}: stat and df hang.'
-                                + aborted_words(aborts, sid, n), node=n, storage=sid))
+                said, sev = aborted_words(aborts, sid, n), 'critical'
+                if not said:
+                    # MK Dec 2026 - inside the dead time after a crash, with the node up again
+                    # and its heartbeat held back, stat and df wait for what it held, as the
+                    # lock waits do: a warning that says so, as lock_wait_long has it. The lab
+                    # showed it critical and without a word, next to those lock waits
+                    from pegaprox.core import ocfs2_watch
+                    waits = {x: up for x, up in (ocfs2_watch.evictions(look)[1].get(sid) or {}).items() if x != n}
+                    if waits:
+                        sev = 'warning'
+                        said = ocfs2_watch.dead_time_words(look, p) + ocfs2_watch.eviction_words(waits)
+                out.append(item('datastore_hanging', sev, f'{sid} does not answer on {n}: stat and df hang.' + said,
+                                node=n, storage=sid))
                 continue
             if m['check'] != 'ok':
                 unknown.append(_unknown(n, f'mount of {sid}', f"the check {m['check']}"))
