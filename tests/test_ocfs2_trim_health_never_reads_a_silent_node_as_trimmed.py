@@ -150,3 +150,35 @@ def test_only_a_managed_domain_is_judged_by_the_daily_trim(probes):
     assert 'trim_last' in {i['code'] for i in res['items']}
     res = E.health(DOMAIN, probes, storages=STORAGES, now=CLOCK)
     assert not {'trim_last', 'trim_overdue'} & {i['code'] for i in res['items']}
+
+
+def test_a_pass_a_slow_part_ended_stays_in_sight_after_its_node_ran_again(probes):
+    # the lab: node3's own next run said done-elsewhere over the stamp of its slow pass, and the
+    # status forgot both the warning and how far the pass got. Bundle 11 notes the pass on the
+    # volume and every node's done-elsewhere keeps its parts
+    for n in probes:
+        state(probes, n, AT=CLOCK - H, RESULT='done-elsewhere', LAST_AT=CLOCK - 3 * H, LAST_BY='node3',
+              LAST_BYTES=8589934592, PARTS=13, FIRST=8, DONE=1)
+    items, _unknown, view = D.reclaim_items(stores(), probes, CLOCK)
+    assert view['ocfsdata']['parts'] == {'parts': 13, 'first': 8, 'done': 1}
+    (last,) = [i for i in items if i['code'] == 'trim_last']
+    assert '(8.0 GiB, 1 of 13 part(s) from part 8)' in last['message'], last['message']
+    (slow,) = [i for i in items if i['code'] == 'trim_slow']
+    assert (slow['node'], slow['severity']) == ('node3', 'warning')
+    assert 'stopped early after 1 of 13 part(s) from part 8; the next night goes on after it' in slow['message']
+    # while node3 still says slow there is one warning, its own
+    state(probes, 'node3', AT=CLOCK - 3 * H, RESULT='slow', LAST_AT=CLOCK - 3 * H, LAST_BY='node3',
+          LAST_BYTES=8589934592, PARTS=13, FIRST=8, DONE=1, ERROR='part 8 of 13 took 17s')
+    slows = [i for i in D.reclaim_items(stores(), probes, CLOCK)[0] if i['code'] == 'trim_slow']
+    assert len(slows) == 1 and 'part 8 of 13 took 17s' in slows[0]['message']
+    # a whole pass after it ends the warning
+    state(probes, 'node1', AT=CLOCK - 600, RESULT='trimmed', LAST_AT=CLOCK - 600, LAST_BY='node1',
+          LAST_BYTES=8589934592, PARTS=13, FIRST=9, DONE=13)
+    state(probes, 'node3', AT=CLOCK - 300, RESULT='done-elsewhere', LAST_AT=CLOCK - 600, LAST_BY='node1')
+    items = D.reclaim_items(stores(), probes, CLOCK)[0]
+    assert 'trim_slow' not in codes(items)
+    # an old open pass is no warning any more, as a slow state of that age is none
+    for n in probes:
+        state(probes, n, AT=CLOCK - 49 * H, RESULT='done-elsewhere', LAST_AT=CLOCK - 49 * H, LAST_BY='node3',
+              PARTS=13, FIRST=8, DONE=1)
+    assert 'trim_slow' not in codes(D.reclaim_items(stores(), probes, CLOCK)[0])

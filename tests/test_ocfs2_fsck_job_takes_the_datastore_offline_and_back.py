@@ -284,3 +284,12 @@ def test_nothing_ever_forces_stops_or_kills_the_check():
     # no unit action of a job may name the fsck unit
     with pytest.raises(ocfs2_steps.StepError):
         ocfs2_steps.units([f'stop:pegaprox-ocfs2-fsck@{SID}.service'])
+
+
+def test_one_status_read_that_does_not_come_through_is_no_warning(env):
+    # the lab: a clean check logged "could not be read: the step did not come to its end" for
+    # its first read, in the second the unit started; the next read 15 s later was whole
+    env.c.fail[('node1', 'fsck:status')] = ['the step did not come to its end (exit code 0, last line: unit active)']
+    row = run_job(env, 'datastore-fsck', _p())
+    assert row['state'] == 'done', row
+    assert not [s for s in row['steps'] if s['state'] == 'warning'], row['steps']

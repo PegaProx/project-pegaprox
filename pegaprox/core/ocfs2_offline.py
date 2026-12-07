@@ -724,7 +724,7 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
         run.log('fsck', 'running', f"fsck.ocfs2 ({hold['mode']}) started on {node} for hold {oid}")
     else:
         run.log('fsck', 'warning', f"Whether fsck started on {node} is not told ({r.get('error')}); its status will")
-    last, res, tried = None, None, FL._mono()
+    last, res, tried, unread = None, None, FL._mono(), 0
     while True:
         st = FL._on(shells, [node], ocfs2_steps.fsck('status', sid, offline_id=oid))[node]
         now = FL._mono()
@@ -735,6 +735,7 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
                 st = FL._on(shells, [node], ocfs2_steps.fsck('status', sid, offline_id=oid))[node]
                 now = FL._mono()
         if st.get('ok'):
+            unread = 0
             unit = st['unit']
             res = st['result'] if st.get('ours') else None
             state = (res or {}).get('STATE')
@@ -754,9 +755,14 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
                         trail.undo, trail.settled = saved, None
                         raise nodejobs.StepFailed('fsck', f'fsck never started: {why}')
                     return {'kind': 'never', 'rc': None, 'clean': False, 'result': None, 'why': why}
-        elif last != ('unread', st.get('error')):
-            last = ('unread', st.get('error'))
-            run.log('fsck', 'warning', f"The status of fsck on {node} could not be read: {st.get('error')}")
+        else:
+            # MK Dec 2026 - one read that does not come through is no news: in the lab the first
+            # read, in the second the unit started, came back cut once in a clean run and the next
+            # one was whole. Two in a row are worth a warning, once per reason
+            unread += 1
+            if unread >= 2 and last != ('unread', st.get('error')):
+                last = ('unread', st.get('error'))
+                run.log('fsck', 'warning', f"The status of fsck on {node} could not be read: {st.get('error')}")
         if now - began >= FSCK_JOB_WAIT_S:
             return {'kind': 'running', 'rc': None, 'clean': None, 'result': res}
         FL._sleep(FSCK_POLL_S)

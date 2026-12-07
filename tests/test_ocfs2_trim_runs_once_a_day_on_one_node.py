@@ -278,3 +278,49 @@ def test_a_slow_part_ends_the_run_as_slow_and_stamps_the_night(node):
     os.unlink(os.path.join(node.state, 'fstrim-sleep'))
     assert _trim(node).returncode == 0
     assert node.called('fstrim')[1:] == list(reversed(PARTS))
+
+
+# --- a pass a slow part ended holds the others back for the rest of that night only ------------
+OPEN = f'mnt/pve/{STOREID}/.pegaprox-trim.open'
+
+
+def _slow_pass(node):
+    with open(os.path.join(node.state, 'fstrim-sleep'), 'w') as fh:
+        fh.write('2\n')
+    res = _patched(node, 'SLOW_PART=10\n', 'SLOW_PART=1\n')
+    assert res.returncode == 0 and _state(node)['RESULT'] == 'slow', res.stdout + res.stderr
+    os.unlink(os.path.join(node.state, 'fstrim-sleep'))
+
+
+def test_a_slow_pass_is_named_on_the_volume_and_a_whole_one_takes_the_note_away(node):
+    _slow_pass(node)
+    assert node.read(OPEN) == f'FORMAT=1\nAT={NOW}\nNODE=node1\nPARTS=2\nFIRST=2\nDONE=1\n'
+    stub(node.bin, 'date', f'echo {NOW + 21600}\n')
+    assert _trim(node, 'node2').returncode == 0 and _state(node)['RESULT'] == 'trimmed'
+    assert not os.path.exists(node.path(OPEN))
+
+
+@pytest.mark.parametrize('later, trims', [(3600, False), (21599, False), (21600, True), (7 * 3600, True)])
+def test_after_a_slow_pass_the_others_wait_out_that_night_only(node, later, trims):
+    # the lab: a pass a slow part stopped at 18:33 kept every node from trimming the next night
+    _slow_pass(node)
+    stub(node.bin, 'date', f'echo {NOW + later}\n')
+    out = _trim(node, 'node2')
+    assert out.returncode == 0, out.stdout
+    s = _state(node)
+    if trims:
+        # it goes on where the slow one stopped
+        assert s['RESULT'] == 'trimmed' and node.called('fstrim')[1:] == list(reversed(PARTS))
+    else:
+        assert s['RESULT'] == 'done-elsewhere' and node.called('fstrim') == PARTS[:1]
+        # the state says how far that pass got, and the journal says it stopped
+        assert (s['PARTS'], s['FIRST'], s['DONE'], s['LAST_AT'], s['LAST_BY']) == ('2', '2', '1', str(NOW), 'node1')
+        assert f'{STOREID}: done-elsewhere, its pass stopped after 1 of 2 part(s) from part 2' in out.stdout
+
+
+def test_a_note_of_another_pass_counts_for_nothing(node):
+    # left by a pass before the stamp's: the stamp is of a whole pass, which counts for 20 hours
+    _stamp(node, NOW - 7 * 3600)
+    node.f(OPEN, f'FORMAT=1\nAT={NOW - 86400}\nNODE=node2\nPARTS=2\nFIRST=1\nDONE=1\n')
+    assert _trim(node).returncode == 0 and _state(node)['RESULT'] == 'done-elsewhere'
+    assert node.called('fstrim') == [] and _state(node)['DONE'] == ''

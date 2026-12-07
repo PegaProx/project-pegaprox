@@ -4034,7 +4034,9 @@ def _frame(step, rc, out, err):
         body.pop()
     m = re.match(rf'^~~end pp-ocfs2-step {re.escape(step)} (ok|refused|failed)$', body[-1]) if body else None
     if not m:
-        return None, None, None, 'the step did not come to its end'
+        # what it did end with, so a cut answer can be told from a step that stopped
+        tail = nodejobs.short(body[-1], 80) if body else 'nothing after its start'
+        return None, None, None, f'the step did not come to its end (exit code {rc}, last line: {tail})'
     status = m.group(1)
     if (status == 'ok') != (rc == 0):
         return None, None, None, f'the step ended {status} with exit code {rc}'

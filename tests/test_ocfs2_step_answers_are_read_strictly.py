@@ -245,3 +245,13 @@ def test_run_sends_the_fixed_script_with_the_document_and_its_deadline():
     assert res['ok'] is False and res['formatted'] is None
     with pytest.raises(T.StepError):
         T.run(shell, ('probe', 'x'))
+
+
+def test_an_answer_cut_after_its_start_says_how_it_ended():
+    # a cut answer is to be told from a step that stopped, so the error names its exit
+    # code and its last line
+    head = f'~~pp-ocfs2-step fsck {T.FORMAT}'
+    assert T._frame('fsck', 0, f'{head}\nunit active\nresult STATE=runn', '')[3] == \
+        'the step did not come to its end (exit code 0, last line: result STATE=runn)'
+    assert T._frame('fsck', 1, f'{head}\n', '')[3] == \
+        'the step did not come to its end (exit code 1, last line: nothing after its start)'

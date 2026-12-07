@@ -575,15 +575,25 @@ def _int_of(v):
 
 def _parts_of(states, last_at, by):
     """{'parts', 'first', 'done'} of the trim the stamp names, from the state of the node
-    that ran it (a node that found the stamp keeps its time but trimmed nothing), or None."""
+    that ran it, or None. A node that found the stamp keeps its time but trimmed nothing; of
+    a pass a slow part ended it notes how far that one got (node bundle 11), which keeps the
+    pass in sight once the node that ran it has run again."""
+    def parts(st):
+        got = {k: _int_of(st.get(k.upper())) for k in ('parts', 'first', 'done')}
+        if not got['parts'] or not got['first'] or got['first'] > got['parts'] or got['done'] is None \
+                or got['done'] > got['parts']:
+            return None
+        return got
     st = states.get(by) if by else None
-    if not st or st.get('RESULT') not in ('trimmed', 'slow') or _int_of(st.get('LAST_AT')) != last_at:
-        return None
-    got = {k: _int_of(st.get(k.upper())) for k in ('parts', 'first', 'done')}
-    if not got['parts'] or not got['first'] or got['first'] > got['parts'] or got['done'] is None \
-            or got['done'] > got['parts']:
-        return None
-    return got
+    if st and st.get('RESULT') in ('trimmed', 'slow') and _int_of(st.get('LAST_AT')) == last_at:
+        return parts(st)
+    for n, st in sorted(states.items()):
+        if st.get('RESULT') == 'done-elsewhere' and _int_of(st.get('LAST_AT')) == last_at and \
+                (st.get('LAST_BY') or None) == by:
+            got = parts(st)
+            if got and got['done'] < got['parts']:
+                return got
+    return None
 
 
 def reclaim_items(datastores, readable, now):
@@ -635,6 +645,17 @@ def reclaim_items(datastores, readable, now):
                                                  f"{_ago(max(0, int(now) - last[0]))} by {by or 'a node'}{said}.",
                             storage=sid, last_at=last[0], node=by))
         view[sid] = t
+        # the node that ran a pass a slow part ended has run again since (the others' runs keep
+        # its parts): the pass is still open, and the warning stays until one ends whole
+        p = t['parts']
+        if last and p and p['done'] < p['parts'] and now - last[0] <= TRIM_FAILED_RECENT_S and \
+                not any(st.get('RESULT') == 'slow' and _int_of(st.get('LAST_AT')) == last[0] for st in states.values()):
+            out.append(item('trim_slow', 'warning',
+                            f"The trim of {sid} by {t['last_by'] or 'a node'} stopped early after {p['done']} of "
+                            f"{p['parts']} part(s) from part {p['first']}; the next night goes on after it. "
+                            f"Allocating writes on every node wait while a part is trimmed, and the array takes "
+                            f"discards slowly; if every night stops early, switch the daily trim of {sid} off and "
+                            f"trim it at a quiet time.", node=t['last_by'], storage=sid))
         for n, st in sorted(states.items()):
             at = _int_of(st.get('AT'))
             if st.get('RESULT') == 'failed' and at and now - at <= TRIM_FAILED_RECENT_S:
