@@ -2919,12 +2919,17 @@ CHAP secrets. Look through it before you send it anyway. A bundle is kept one ho
 instance that made it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
 Fetch it with `GET .../support-bundles/<id>/download`. In the lab a bundle of three nodes
 took 47 s, and a search through it found no password, key or token. The unit logs come from
-one read of the journal, the newest 3900 lines in time order, with the instances of the
-datastore and check units named one by one from the units of this boot: a pattern there
-made journalctl go through every unit name of the whole journal, and the read took 100 s on
-a node back from a crash (33 s on one up for a day) before it gave a line; named, 9 and 13
-s. MANIFEST.txt calls a section partial, and names the read, where a read inside it hung or
-was cut off.
+two reads of the journal of this boot, each within its own time and both within the 40 s of
+the section: the newest 3000 lines the units log themselves, with the failure records
+systemd keeps of them (20 s), then the first 600 lines of the boot, with the start and stop
+lines systemd logs of each unit (10 s). On a node up for a day those start and stop lines of
+the retry timer and the gate took 3552 of 3900 lines when they were read with the rest, and
+no HA, Corosync, multipath, iSCSI or o2cb line was left. The datastore and check units are
+named from the datastores the node keeps a `.conf` of and the units systemd has loaded
+(4 s): listing the unit names the journal holds went through every boot of it and took more
+than 60 s on a node back from a crash, which left the section empty. MANIFEST.txt calls a
+section partial, and names the read, where a read inside it hung, ran out of its time or was
+cut off; what it read until then is in the section.
 
 ## Limits
 
