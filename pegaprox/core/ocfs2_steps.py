@@ -296,7 +296,7 @@ _sb() {
     ('dlmfs', r'''# MK Dec 2026 - the lock domain an OCFS2 tool keeps in dlmfs while it runs: /dlm/<UUID>, one
 # file per lock (libo2dlm). A tool that does not end, such as a tunefs.ocfs2 killed during an
 # online grow, leaves it behind, and the node stays in the DLM domain of the volume after its
-# unmount. _dlmfs_left <UUID> names it and its files in DLMFS_LEFT, with the way out
+# unmount. _dlmfs_left <UUID> says in DLMFS_LEFT what is left there, with the way out
 DLMFS_LEFT=
 # shellcheck disable=SC2317,SC2329 # a step that never refuses for it leaves it be
 _dlmfs_left() {

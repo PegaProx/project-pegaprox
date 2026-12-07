@@ -514,6 +514,8 @@ def run_grow(run, plan):
             raise nodejobs.StepFailed(step, f"tunefs.ocfs2 ended with exit {t.get('rc')} on {tnode}: {grew}.{left} "
                                             f"{res.get('error') or ''}".strip())
         run.log(step, 'ok', f"tunefs.ocfs2 grew {sid} to {res['clusters']} clusters on {tnode}")
+        # a step after this one that fails ends a job whose filesystem grew
+        trail.settled = f'{sid} grew to {FL._gib(target)} on disk'
         step = 'verify'
         behind = _verify_grow(run, shells, d, ds, target, since)
         if behind:
@@ -585,7 +587,9 @@ def _cut_grow(run, shells, d, ds, plan, res, after, trail):
     trail.settled = f'{sid} is {FL._gib(now)} now, kept as its size'
     run.check('files')
     _grow_files(run, shells, d, ds, dict(ds, size_bytes=now), False)
-    return f'it grew partly, to {FL._gib(now)} on every node'
+    # cut off after its last group, it grew whole all the same
+    how = 'it grew to the size asked for' if now >= plan.ctx['target'] else f'it grew partly, to {FL._gib(now)}'
+    return f'{how} on every node'
 
 
 # ---------------------------------------------------------------------------

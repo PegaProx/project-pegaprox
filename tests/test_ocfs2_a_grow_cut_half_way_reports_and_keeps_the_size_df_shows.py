@@ -9,8 +9,9 @@ status said the LUN had 200 GiB more than its filesystem, where 164 GiB were lef
 
 Now the size is the one df gives on every node. What grew is said, kept as the size of the
 datastore in the row and in MIN_SIZE on the nodes, and the job no longer says that nothing
-changed. Where df does not answer alike on every node, it says so and keeps nothing; a
-tunefs that grew nothing still says nothing grew.
+changed; nor does a grow whose tunefs.ocfs2 went through and a later step failed. Where df
+does not answer alike on every node, it says so and keeps nothing; a tunefs that grew
+nothing still says nothing grew.
 
 MK Dec 2026
 """
@@ -76,6 +77,26 @@ def test_where_df_does_not_answer_alike_nothing_is_kept_and_the_job_says_so(env)
         in row['error']
     assert row['error'].endswith('(its size shows at the next look).')
     assert _row()['size_bytes'] == 100 * GIB
+
+
+def test_one_cut_off_after_its_last_group_grew_whole(env):
+    row = _killed(env, 200, 168.5)
+    assert 'it grew to the size asked for on every node.' in row['error']
+    assert _row()['size_bytes'] == 200 * GIB
+
+
+def test_a_later_step_that_fails_does_not_say_that_nothing_changed(env, monkeypatch):
+    from pegaprox.core import nodejobs, ocfs2_jobs
+    real = ocfs2_jobs.Run.check
+
+    def check(self, step):
+        if step == 'files':
+            raise nodejobs.StepFailed(step, 'the lease of this job was lost')
+        return real(self, step)
+    monkeypatch.setattr(ocfs2_jobs.Run, 'check', check)
+    row = run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})
+    assert row['state'] == 'failed' and 'nothing changed' not in row['error']
+    assert row['error'].endswith('(ocfsdata grew to 200.0 GiB on disk).')
 
 
 def test_a_tunefs_that_grew_nothing_still_says_so(env):
