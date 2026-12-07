@@ -469,7 +469,7 @@ are broken, so the hybrid is never weaker than X25519 alone.
 
 | Path | Method | Needs | Falls back to |
 |------|--------|-------|---------------|
-| SSH to the nodes (paramiko) | `mlkem768x25519-sha256` (RFC 10042), offered first | python `cryptography` with ML-KEM: the pip install of `requirements.txt` has it | `curve25519-sha256` on a node whose OpenSSH does not offer it (before 9.9) |
+| SSH to the nodes (paramiko) | `mlkem768x25519-sha256` (RFC 10042), offered first | paramiko 5.1 or newer and python `cryptography` with ML-KEM: the pip install of `requirements.txt` has both | `curve25519-sha256` on a node whose OpenSSH does not offer it (before 9.9) |
 | HTTPS served by PegaProx, and HTTPS from it to Proxmox VE, PBS and the other PegaProx instances | TLS group `X25519MLKEM768` | the OpenSSL behind Python's `ssl` module, 3.5 or newer | X25519 |
 
 Settings → Server → SSL/TLS shows both for the running host, and the startup log says it
@@ -480,8 +480,11 @@ for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
 Both say what this host offers first, read from its libraries and their configuration;
 neither is a handshake. A browser or node without the hybrid gets X25519 or curve25519.
 
-- **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. In the lab,
-  PegaProx's SSH and a Proxmox VE 9 node agreed on it.
+- **Proxmox VE 9** ships OpenSSH 10 and offers `mlkem768x25519-sha256` first. The key
+  exchange is paramiko's own since 5.1; PegaProx asks for that version and leaves the list
+  of key exchanges as paramiko orders it. In the lab a client of the same RFC 10042 hybrid
+  agreed on it with a Proxmox VE 9 node (OpenSSH 10.0p2) and ran an encrypted login round
+  trip over it.
 - **HTTPS** needs no setting. PegaProx never narrows the TLS groups, so OpenSSL 3.5's default
   applies, which puts `X25519MLKEM768` first. On Debian 13 (Python 3.13, OpenSSL 3.5) a TLS
   context built like PegaProx's agreed on `X25519MLKEM768` with `openssl s_client`. Chromium
@@ -491,8 +494,9 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
   - HTTPS on a host with an older OpenSSL: Ubuntu 22.04 and 24.04 and Debian 12 (OpenSSL 3.0).
     Run PegaProx on Debian 13 or from the Docker image (Debian 13 based), or put a reverse
     proxy with OpenSSL 3.5 or newer in front.
-  - SSH with the Debian package: it takes Debian 13's `python3-cryptography` (43.0), which
-    has no ML-KEM. The git and Docker installs take `cryptography` from pip and have it.
+  - SSH with the Debian package: it takes Debian 13's `python3-paramiko` (3.5) and
+    `python3-cryptography` (43.0); neither has the hybrid. The git and Docker installs take
+    both from pip and have it.
   - A `Groups` (or `Curves`) line in the host's OpenSSL configuration replaces the default
     list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
     files they `.include`, and reports HTTPS as classical where such a line leaves
