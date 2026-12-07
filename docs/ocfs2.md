@@ -1701,12 +1701,18 @@ fence: its guests on those datastores hang or get I/O errors. Two things help th
 
 - the domain option **Pause a guest on a disk error instead of passing the error on**
   (off by default) gives new disks `werror=stop,rerror=stop`, so a guest pauses instead of
-  seeing the error; the drive fix sets it on existing disks (`disk_error_policy`);
+  seeing the error; the drive fix sets it on existing disks (`disk_error_policy`). A running
+  VM takes it only at its next stop and start: Proxmox VE writes it into the config at once,
+  with no pending change, while QEMU keeps what it was started with. Until then the status
+  lists those disks as `disk_error_policy_restart`, read from the QEMU command line on the
+  node (in the lab the running VM had neither until its stop and start);
 - **Recover guests** (`POST .../guests-recover`, `cluster.admin` and `vm.migrate`, the
   password, at most 20 VMs) stops each listed guest through Proxmox VE, moves it offline
   to a healthy node of the domain and starts it there. A guest that is
   not confirmed stopped stays where it is and is never started elsewhere. HA-managed
-  guests are refused: HA moves them.
+  guests are refused: HA moves them. Where the answer to the stop gives no task to follow,
+  the guest's own state decides, read until it reads stopped or the 150 s of the stop are
+  up; the job says how a guest it leaves reads.
 
 Pause on error ran in the lab: new disks got `werror=stop,rerror=stop` in their config and
 on the QEMU command line, a guest that filled its datastore to 100 % paused (`io-error`),
@@ -1719,7 +1725,10 @@ on by itself, not even once the paths are back. The status names it:
 `guests_paused_on_error` while its node cannot use the datastore, then
 `guests_paused_on_error_back` (critical) until it is resumed. The option suits datastores
 whose LUN can fail on its own without the node fencing: a LUN without a heartbeat region,
-or one on another array than the regions. Guest recovery has not run in the lab yet.
+or one on another array than the regions. In the lab guest recovery stopped the paused
+guest, but on a cluster PegaProx reached through an API token it did not take the task id of
+that stop (the token user's `!`), and said the guest was not stopped while it was; that is
+fixed and has not run in the lab again since.
 
 A node that loses the paths of a datastore can also hold up the other nodes on it: a lock
 it holds stays with it while its I/O is queued, so their allocating writes there (appends,
@@ -1860,6 +1869,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `disk_controller_shared` | info | SCSI disks sit on a controller other than VirtIO SCSI single: one lock wait reaches all of them. | Use VirtIO SCSI single. |
 | `disk_emulated_bus` | info | Guest disks use an emulated SATA or IDE bus. | Use VirtIO SCSI. |
 | `disk_error_policy` | info | Guest disks have no `werror`/`rerror` while the domain pauses guests on an I/O error. | The drive fix sets `werror=stop,rerror=stop`. |
+| `disk_error_policy_restart` | info | Guest disks have `werror` and `rerror` in their config, but their QEMU was started without them: Proxmox VE writes them into the config of a running VM at once, and the device keeps what it was started with. Read from the QEMU command line on the node. | Stop and start the VM (a reboot inside the guest applies nothing). |
 | `disk_io_uring` | critical | A guest disk runs with `aio=io_uring`, or with no aio key (which means io_uring on a directory storage). | [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio) |
 | `disk_no_aio_option` | info | A drive that takes no aio option (EFI disk, TPM state) sits on a datastore. | Nothing. |
 | `disk_no_iothread` | info | Guest disks run without `iothread=1`. | Turn the iothread on. |
