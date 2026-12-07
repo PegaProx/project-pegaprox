@@ -8556,12 +8556,20 @@
                                             it, which is fair — a toggle shouldn't need the source to understand. */}
                                         <p className="text-xs text-gray-500 -mt-2">{t('sslAlwaysOnNote') || 'HTTPS is always on. This switch only controls whether your own certificate is used.'}</p>
                                         {/* LW Dec 2026 - whether this host offers a post-quantum key exchange, for
-                                            HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography) */}
+                                            HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography). Behind
+                                            a reverse proxy that one serves HTTPS, so the line says so and the one for
+                                            PegaProx's own HTTPS to the nodes follows. data-kex: the light themes take
+                                            darker shades of the two colours (index.html.original) */}
                                         {serverSettings.key_exchange && (
-                                            <div className="text-xs space-y-1">
-                                                {[['https', t('kexHttps')], ['ssh', t('kexSsh')]].map(([which, label]) => {
+                                            <div data-kex="" className="text-xs space-y-1">
+                                                {[['https', t('kexHttps')], ['https_out', t('kexHttpsOut')], ['ssh', t('kexSsh')]].map(([which, label]) => {
                                                     const kx = serverSettings.key_exchange[which];
                                                     if (!kx) return null;
+                                                    const byProxy = serverSettings.key_exchange.https?.post_quantum === null;
+                                                    if (which === 'https_out' && !byProxy) return null;
+                                                    if (kx.post_quantum === null) {
+                                                        return <p key={which} className="text-gray-500">{label}: {t('kexByProxy')}</p>;
+                                                    }
                                                     return (
                                                         <p key={which} className={kx.post_quantum ? 'text-emerald-400' : 'text-yellow-400'}>
                                                             {label}: {kx.post_quantum
@@ -8570,7 +8578,8 @@
                                                         </p>
                                                     );
                                                 })}
-                                                {serverSettings.key_exchange.https && !serverSettings.key_exchange.https.post_quantum && (
+                                                {(serverSettings.key_exchange.https_out || serverSettings.key_exchange.https) &&
+                                                    (serverSettings.key_exchange.https_out || serverSettings.key_exchange.https).post_quantum === false && (
                                                     <p className="text-gray-500">{t('kexHttpsHint')}</p>
                                                 )}
                                                 {serverSettings.key_exchange.ssh && !serverSettings.key_exchange.ssh.post_quantum && (
