@@ -110,6 +110,7 @@ TITLES = {
     'kmsg_ocfs2_error': 'the kernel logged OCFS2 errors',
     'kmsg_dm_io_error': 'the kernel logged I/O errors on multipath maps',
     'kmsg_journal_aborted': 'a node aborted its journal of a datastore',
+    'kmsg_dlm_slab_leak': "the kernel's ocfs2_dlm leaked lock resources when o2cb stopped",
     'ocfs2_service_not_masked': 'ocfs2.service is not masked',
     'dropin_missing': 'a PegaProx drop-in is missing',
     'panic_sysctl': 'the kernel panic settings do not fence',

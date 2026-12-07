@@ -191,6 +191,12 @@ KMSG_KINDS = (
     # thread of that volume (ocfs2cmt-<the first six of its UUID>) fails from then on, every few
     # seconds until a reboot. ext4 says the first two as well: journal_aborts tells them apart
     ('journal_aborted', JOURNAL_ABORT),
+    # MK Dec 2026 - ocfs2_dlm, unloaded when o2cb stops, found lock resources it never freed in
+    # its slab caches: "BUG o2dlm_lockname (Tainted: ...): Objects remaining on
+    # __kmem_cache_shutdown()" and "kmem_cache_destroy o2dlm_lockres: Slab cache still has
+    # objects ...". The kernel is tainted (B) from then on, until a reboot
+    ('dlm_slab_leak', re.compile(r'\bBUG o2dlm_[a-z_]{1,32} \(|kmem_cache_destroy o2dlm_[a-z_]{1,32}: Slab cache '
+                                 r'still has objects')),
     ('ocfs2_error', re.compile(r'OCFS2: ERROR|\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR')),
     # heartbeat.c says all three when two nodes write one slot: a doubled node number or a
     # foreign cluster on the LUN

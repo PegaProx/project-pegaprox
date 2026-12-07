@@ -2365,6 +2365,15 @@ def kmsg_items(look):
                                   node=n, count=c[kind]))
         if c['orphan_inode']:
             items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
+        if c['dlm_slab_leak']:
+            # MK Dec 2026 - seen at the o2cb stop of a dead time change, on two kernels of the
+            # lab; no look said so
+            items.append(item('kmsg_dlm_slab_leak', 'warning',
+                              f"{n} logged {c['dlm_slab_leak']} line(s) of the kernel's ocfs2_dlm leaking lock "
+                              f"resources when o2cb stopped{span}: the module left objects in its slab caches, and "
+                              f"the kernel of {n} is tainted (B) until it reboots. Nothing to do for the data; the "
+                              f"taint goes with the next reboot. Last: {lasts['dlm_slab_leak'][:160]}",
+                              node=n, count=c['dlm_slab_leak']))
     items.extend(_journal_items(look))
     return items
 
