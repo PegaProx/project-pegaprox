@@ -35,9 +35,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def keep_paramiko(monkeypatch):
-    """paramiko's class state and the module's come back after the test, whatever registered."""
-    monkeypatch.setattr(Transport, '_preferred_kex', Transport._preferred_kex)
-    monkeypatch.setattr(Transport, '_kex_info', dict(Transport._kex_info))
+    """A paramiko without the hybrid for the test, whatever registered it before in this
+    process (get_paramiko() does, from any test that reaches it); all of it comes back after."""
+    monkeypatch.setattr(Transport, '_preferred_kex', tuple(k for k in Transport._preferred_kex if k != pq_kex.NAME))
+    monkeypatch.setattr(Transport, '_kex_info', {k: v for k, v in Transport._kex_info.items() if k != pq_kex.NAME})
     monkeypatch.setattr(Transport, '_compute_key', Transport._compute_key)
     monkeypatch.setattr(pq_kex, '_registered', None)
 
