@@ -14,6 +14,7 @@ it since 5.1, which requirements.txt asks for.
 
 MK Dec 2026
 """
+import os
 import pathlib
 import re
 import socket
@@ -149,14 +150,17 @@ def openssl_3_5(monkeypatch):
     ('X25519:secp256r1:secp384r1', False),
     ('?*X25519MLKEM768 / ?*X25519:?secp256r1', True),
     ('DEFAULT:-secp521r1', True),
+    ('DEFAULT:-X25519MLKEM768', False),
+    ('?*X25519MLKEM768:-X25519MLKEM768', False),
     (None, True),
-], ids=['classical list', 'with the hybrid', 'the default list', 'no groups line'])
+], ids=['classical list', 'with the hybrid', 'the default list', 'the default without it', 'named then taken out',
+        'no groups line'])
 def test_a_groups_line_of_the_openssl_configuration_counts(openssl_3_5, monkeypatch, tmp_path,
                                                             groups, pq):
     # the line sits in a file the main configuration includes, as a distribution would place it
     (tmp_path / 'conf.d').mkdir()
     main = tmp_path / 'openssl.cnf'
-    main.write_text('openssl_conf = init\n.include conf.d\n[init]\nssl_conf = ssl_sect\n')
+    main.write_text(f'openssl_conf = init\n.include {tmp_path / "conf.d"}\n[init]\nssl_conf = ssl_sect\n')
     (tmp_path / 'conf.d' / 'tls.cnf').write_text(
         '[ssl_sect]\nsystem_default = sys\n[sys]\n# Groups = X25519\n' + (f'Groups = {groups}\n' if groups else ''))
     monkeypatch.setenv('OPENSSL_CONF', str(main))
@@ -166,6 +170,41 @@ def test_a_groups_line_of_the_openssl_configuration_counts(openssl_3_5, monkeypa
         cnf = str(tmp_path / 'conf.d' / 'tls.cnf')
         assert why == f'{cnf} sets the TLS groups to {groups}, without X25519MLKEM768'
         assert (code, args) == ('groups_config', {'file': cnf, 'groups': groups})
+
+
+@pytest.mark.parametrize('how', ['OPENSSL_CONF_INCLUDE', 'includedir pragma', 'working directory'])
+def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypatch, tmp_path, how):
+    # config(5): OPENSSL_CONF_INCLUDE goes before a relative path, else the includedir pragma,
+    # else it is the working directory's; never the directory of the file that includes it
+    base, conf = tmp_path / 'base', tmp_path / 'etc'
+    for d in (base, conf):
+        (d / 'conf.d').mkdir(parents=True)
+    (base / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519:secp256r1\n')
+    (conf / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519MLKEM768\n')
+    pragma = f'.pragma includedir:{base}\n' if how == 'includedir pragma' else ''
+    (conf / 'openssl.cnf').write_text(f'{pragma}.include conf.d\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(conf / 'openssl.cnf'))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    if how == 'OPENSSL_CONF_INCLUDE':
+        monkeypatch.setenv('OPENSSL_CONF_INCLUDE', str(base))
+    monkeypatch.chdir(base if how == 'working directory' else tmp_path)
+    assert pq_kex.tls_offers_pq()[:2] == (False, f'{base / "conf.d" / "tls.cnf"} sets the TLS groups to '
+                                                 f'X25519:secp256r1, without X25519MLKEM768')
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root reads every directory')
+def test_an_include_directory_it_cannot_read_never_stops_it(openssl_3_5, monkeypatch, tmp_path):
+    # the status runs at startup: an unreadable directory must not keep PegaProx from starting
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    (tmp_path / 'openssl.cnf').write_text(f'.include {locked}\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'openssl.cnf'))
+    locked.chmod(0)
+    try:
+        assert pq_kex.tls_offers_pq()[0] is True
+        assert pq_kex.key_exchange_status()['https']['post_quantum'] is True
+    finally:
+        locked.chmod(0o755)
 
 
 def test_behind_a_reverse_proxy_the_served_https_is_up_to_it(openssl_3_5, monkeypatch, tmp_path):

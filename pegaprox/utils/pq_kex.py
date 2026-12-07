@@ -66,12 +66,15 @@ SSHD_CRYPTO_CHECK = (
 def _openssl_config_groups():
     """(file, value) of the first Groups or Curves line in the OpenSSL configuration the ssl
     module reads (OPENSSL_CONF, else openssl.cnf next to its CA file, and what they .include),
-    or None. Such a line replaces the default groups, X25519MLKEM768 with them."""
+    or None. Such a line replaces the default groups, X25519MLKEM768 with them. A relative
+    .include is read as OpenSSL does: after OPENSSL_CONF_INCLUDE, else the includedir pragma,
+    else the working directory. What cannot be read is skipped, it never stops the caller."""
     start = os.environ.get('OPENSSL_CONF')
     if not start:
         cafile = ssl.get_default_verify_paths().openssl_cafile or ''
         start = os.path.join(os.path.dirname(cafile), 'openssl.cnf') if cafile else ''
-    todo, seen = [start] if start else [], set()
+    prefix = os.environ.get('OPENSSL_CONF_INCLUDE')
+    todo, seen, includedir = [start] if start else [], set(), None
     while todo and len(seen) < 32:
         path = todo.pop(0)
         if path in seen:
@@ -84,11 +87,20 @@ def _openssl_config_groups():
             continue
         for raw in text.splitlines():
             line = raw.split('#', 1)[0].strip()
+            pragma = re.match(r'\.pragma\s*=?\s*includedir\s*:\s*(\S+)$', line)
+            if pragma:
+                includedir = pragma.group(1)
+                continue
             inc = re.match(r'\.include\s*=?\s*(\S+)$', line)
             if inc:
-                target = os.path.join(os.path.dirname(path), inc.group(1))
+                target = inc.group(1)
+                if not os.path.isabs(target):
+                    target = os.path.join(prefix or includedir or os.getcwd(), target)
                 if os.path.isdir(target):
-                    todo += sorted(os.path.join(target, f) for f in os.listdir(target))
+                    try:
+                        todo += sorted(os.path.join(target, f) for f in os.listdir(target))
+                    except OSError:
+                        pass
                 else:
                     todo.append(target)
                 continue
@@ -96,6 +108,19 @@ def _openssl_config_groups():
             if m:
                 return path, m.group(2).strip()
     return None
+
+
+def _groups_keep_hybrid(value):
+    """Whether a Groups list of OpenSSL 3.5 keeps X25519MLKEM768: named, or DEFAULT without a
+    '-X25519MLKEM768' that takes it out again ('?' and '*' only mark how a name is used)."""
+    want, named, removed = TLS_GROUP.lower(), set(), set()
+    for entry in filter(None, (e.strip() for e in re.split(r'[:/,\s]+', value))):
+        name = entry.lstrip('?*')
+        if name.startswith('-'):
+            removed.add(name[1:].lstrip('?*').lower())
+        else:
+            named.add(name.lower())
+    return want not in removed and (want in named or 'default' in named)
 
 
 def tls_offers_pq():
@@ -109,8 +134,7 @@ def tls_offers_pq():
     narrowed = _openssl_config_groups()
     if narrowed:
         path, value = narrowed
-        names = {g.strip().lstrip('?*').lower() for g in re.split(r'[:/,]', value)}
-        if TLS_GROUP.lower() not in names and 'default' not in names:
+        if not _groups_keep_hybrid(value):
             return False, f'{path} sets the TLS groups to {value}, without {TLS_GROUP}', \
                 ('groups_config', {'file': path, 'groups': value})
     return True, '', ('', {})

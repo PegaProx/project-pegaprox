@@ -108,9 +108,22 @@ def test_apply_keeps_the_hybrids_the_node_has_in_front(tmp_path, where, kex, fro
 
 
 @pytest.mark.parametrize('where', APPLIES)
-def test_a_config_sshd_refuses_is_put_back(tmp_path, where):
+def test_a_config_sshd_refuses_never_becomes_the_live_one(tmp_path, where):
     config = _apply(tmp_path, APPLIES[where], OPENSSH_10, sshd_t_ok=False)
     assert _kex_lines(config) == ['curve25519-sha256']
+    assert not (tmp_path / 'etc_ssh' / 'sshd_config.pegaprox-new').exists()
+
+
+@pytest.mark.parametrize('where', APPLIES)
+def test_a_new_file_that_cannot_be_made_whole_leaves_the_live_one_as_it_was(tmp_path, where):
+    # the copy over the live file used to truncate it first: a write cut short left a part of
+    # it, which sshd -t takes (an empty file too). Now nothing touches it before the check
+    d = tmp_path / 'bin'
+    d.mkdir()
+    _stub(d, 'chmod', '#!/bin/bash\necho "chmod: No space left on device" >&2\nexit 1\n')
+    before = 'Include /etc/ssh/sshd_config.d/*.conf\nKexAlgorithms curve25519-sha256\nPermitRootLogin prohibit-password\n'
+    assert _apply(tmp_path, APPLIES[where], OPENSSH_10) == before
+    assert not (tmp_path / 'etc_ssh' / 'sshd_config.pegaprox-new').exists()
 
 
 @pytest.mark.skipif(not os.path.exists('/usr/sbin/sshd') or not shutil.which('ssh'), reason='no OpenSSH here')

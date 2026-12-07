@@ -4061,17 +4061,16 @@ echo DONE""",
             # comment of ours read the same for the old classical list and the one with the hybrids
             'check': SSHD_CRYPTO_CHECK,
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
-sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
-  -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
 # MK Dec 2026 - the post-quantum hybrids the host's OpenSSH has go in front, only those it lists
 PQ_KEX=''
 for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
   ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
 done
-# at the top, ahead of any Include: sshd keeps the first value it reads
-{
-cat << 'SSHEOF'
+# at the top, ahead of any Include (sshd keeps the first value it reads); made next to the live
+# file, checked with sshd -t, then renamed over it, as on Proxmox VE (core/manager.py)
+NEW=/etc/ssh/sshd_config.pegaprox-new
+rm -f -- "$NEW"
+if { cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
@@ -4079,11 +4078,16 @@ GSSAPIAuthentication no
 HostbasedAuthentication no
 IgnoreRhosts yes
 SSHEOF
-printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
-cat /etc/ssh/sshd_config
-} > /etc/ssh/sshd_config.pegaprox-new && cat /etc/ssh/sshd_config.pegaprox-new > /etc/ssh/sshd_config
-rm -f /etc/ssh/sshd_config.pegaprox-new
-sshd -t 2>/dev/null && systemctl restart sshd || { cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config; systemctl restart sshd; }
+    printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+    sed -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
+      -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
+      -e '/^IgnoreRhosts /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
+  } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
+    sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
+  systemctl restart sshd
+else
+  rm -f -- "$NEW"
+fi
 echo DONE""",
         },
         'shell_timeout': {
