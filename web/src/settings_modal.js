@@ -8565,7 +8565,7 @@
                                             // the reason in the UI language: a code and its values from the server
                                             const WHY = { openssl_old: 'kexWhyOpensslOld', groups_config: 'kexWhyGroupsConfig',
                                                 no_mlkem: 'kexWhyNoMlkem', no_cryptography: 'kexWhyNoCryptography',
-                                                no_paramiko: 'kexWhyNoParamiko', paramiko_hooks: 'kexWhyParamikoHooks' };
+                                                no_paramiko: 'kexWhyNoParamiko', paramiko_old: 'kexWhyParamikoOld' };
                                             const why = kx => WHY[kx.reason_code]
                                                 ? Object.entries(kx.reason_args || {}).reduce((txt, [k, v]) => txt.replace(`{${k}}`, String(v)), t(WHY[kx.reason_code]))
                                                 : kx.reason;
