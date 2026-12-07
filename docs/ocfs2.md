@@ -408,7 +408,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 10`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 11`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1219,7 +1219,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 10`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 11`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1494,8 +1494,9 @@ Space freed inside a guest goes back to the array in two steps:
 2. **The daily trim**: OCFS2 does not discard online, so `pegaprox-ocfs2-trim.timer` runs
    on every node once a night at a random time from 02:00 to 06:00. The first node that
    takes the cluster-wide lock of a datastore runs `fstrim` on it, and the others skip it
-   when it was trimmed within 20 hours: one `fstrim` trims the whole shared volume. It
-   runs at idle I/O priority. In the lab `fstrim` returned 85.4 GiB in 0.6 s, and an
+   when it was trimmed within 20 hours: one `fstrim` trims the whole shared volume. A
+   trim at any time of the day counts the same way, so after a trim by hand (or by the
+   unit started by hand) every node skips the next night. It runs at idle I/O priority. In the lab `fstrim` returned 85.4 GiB in 0.6 s, and an
    appending writer on another node saw at most 3 ms meanwhile. Per datastore it can be
    off (`space_reclaim`).
 
@@ -1513,6 +1514,13 @@ Space freed inside a guest goes back to the array in two steps:
    lab). A slow part holds the allocating writes of every node for up to its whole length:
    in the lab, with discards held back on one node, once 2.5 to 3.0 s of a 50 s part and
    another time 19.5 to 21.4 s of a 33 s part.
+
+   A pass a slow part ended counts as done for 6 hours only, the rest of that night, not
+   20 (node bundle 11): the volume names it in `.pegaprox-trim.open`, the nodes after it
+   note how far it got, and the status keeps `trim_slow` and the parts in `trim_last` until
+   a pass ends whole. Before, a pass stopped during the day kept every node from trimming
+   the next night, and the node that ran it forgot it was unfinished (in the lab a slow pass
+   at 18:33 left 12 of 13 parts untrimmed that night).
 
 The status shows the last trim (`trim_last`), a failed one (`trim_failed`), one a slow
 part stopped (`trim_slow`), and warns when a datastore was not trimmed for more than three
