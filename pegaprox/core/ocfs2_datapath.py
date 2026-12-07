@@ -38,6 +38,7 @@ from urllib.parse import quote
 
 from pegaprox.globals import cluster_managers
 from pegaprox.core import ha, nodejobs, ocfs2_eval, ocfs2_files, ocfs2_jobs, ocfs2_state
+from pegaprox.utils.sanitization import valid_upid
 
 log = logging.getLogger(__name__)
 
@@ -1214,8 +1215,10 @@ MOVE_WAIT = 300
 START_WAIT = 150
 TASK_EVERY = 2
 API_TIMEOUT = 30
-_UPID = re.compile(r'UPID:[A-Za-z0-9.-]{1,63}:[0-9A-Fa-f]{8}:[0-9A-Fa-f]{8}:[0-9A-Fa-f]{8}:[a-z0-9_]{1,40}:'
-                   r'[A-Za-z0-9._-]{0,64}:[A-Za-z0-9@._-]{1,128}:')
+# MK Dec 2026 - a task id is checked the way every other task id of PegaProx is: the user part of
+# one started through an API token reads root@pam!<token>, and a closer pattern took that "!"
+# for no task at all
+NO_TASK = 'Proxmox VE answered without a task'
 _GUESTS = re.compile(r'[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,19}')
 
 # the clock of the waits; the tests set it
@@ -1365,8 +1368,8 @@ def _post(mgr, path, data):
         upid = (resp.json() or {}).get('data')
     except Exception:
         upid = None
-    if not isinstance(upid, str) or not _UPID.match(upid):
-        return None, 'Proxmox VE answered without a task'
+    if not valid_upid(upid):
+        return None, NO_TASK
     return upid, None
 
 
@@ -1388,6 +1391,17 @@ def _state(mgr, node, vmid):
     return data.get('status') if st == 200 and isinstance(data, dict) else None
 
 
+def _stopped_by(mgr, node, vmid, deadline):
+    """The state of a guest read until it reads stopped or `deadline` seconds passed; None
+    when it could not be read."""
+    end = _mono() + deadline
+    while True:
+        now = _state(mgr, node, vmid)
+        if now == 'stopped' or _mono() >= end:
+            return now
+        _sleep(TASK_EVERY)
+
+
 def run_guests_recover(run, plan):
     from pegaprox.core import ocfs2_flows as FL
     mgr = cluster_managers.get(run.cluster_id)
@@ -1402,14 +1416,20 @@ def run_guests_recover(run, plan):
             base = f"/nodes/{quote(node, safe='')}/qemu/{v}"
             run.check(f'stop-{v}')
             upid, why = _post(mgr, f'{base}/status/stop', {'timeout': STOP_TIMEOUT})
+            # MK Dec 2026 - a stop whose answer gave no task id to follow may run all the same
+            # (in the lab it had stopped the guest a second later): then the guest's own state
+            # decides, read until it reads stopped or the stop's time is up. A refused stop, or
+            # a task that ended, is read once. The job never says "not stopped" of a guest it
+            # did not read.
+            unsure = upid is None and (why == NO_TASK or why.startswith('no answer'))
             why = why or _wait(mgr, node, upid, STOP_WAIT)
-            now = _state(mgr, node, v)
+            now = _stopped_by(mgr, node, v, STOP_WAIT if unsure else 0)
             if now != 'stopped':
                 # a guest that may still run is never started a second time elsewhere
-                said = f"VM {v} is not confirmed stopped on {node} ({why or 'it reads ' + str(now or 'unknown')}): " \
-                       f"it stays there and is not started on {target}"
+                said = f"VM {v} is not confirmed stopped on {node} ({why + '; ' if why else ''}it reads " \
+                       f"{now or 'unknown'}): it stays there and is not started on {target}"
                 run.log(f'stop-{v}', 'failed', said)
-                left.append(f'{v} (not stopped)')
+                left.append(f"{v} ({'not stopped' if now else 'its state not read'})")
                 continue
             run.log(f'stop-{v}', 'ok', f'VM {v} reads stopped on {node}')
             run.check(f'move-{v}')

@@ -38,6 +38,7 @@ import time
 from urllib.parse import quote
 
 from pegaprox.core import nodejobs, ocfs2_files, ocfs2_state, ocfs2_steps
+from pegaprox.utils.sanitization import valid_upid
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +53,6 @@ CREATED_FORMAT = 'qcow2'
 _ALLOCATE = re.compile(r'([A-Za-z][A-Za-z0-9_.-]*):([0-9]+(?:\.[0-9]+)?)')
 _WHOLE = re.compile(r'[1-9][0-9]{0,5}')
 _VOLNAME = re.compile(r'(?:vm|base)-([0-9]{1,9})-disk-([0-9]{1,3})\.[a-z0-9]{1,8}')
-_UPID = re.compile(r'UPID:[A-Za-z0-9.-]{1,63}:[0-9A-Fa-f]{8}:[0-9A-Fa-f]{8}:[0-9A-Fa-f]{8}:[a-z0-9_]{1,40}:')
 
 # the node logins; the tests set it
 _opener = None
@@ -320,7 +320,9 @@ def _upid(resp):
         u = (resp.json() or {}).get('data')
     except Exception:
         u = None
-    return u if isinstance(u, str) and _UPID.match(u) else None
+    # MK Dec 2026 - checked the way every task id of PegaProx is: a closer pattern wanted eight
+    # hex digits for the process start, which a node up for more than 497 days goes past
+    return u if valid_upid(u) else None
 
 
 def verify(place):
