@@ -192,7 +192,8 @@ def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypa
                                                  f'X25519:secp256r1, without X25519MLKEM768')
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason='root reads every directory')
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                    reason='root reads every directory; Windows has no mode 000 that keeps the owner out')
 def test_an_include_directory_it_cannot_read_never_stops_it(openssl_3_5, monkeypatch, tmp_path):
     # the status runs at startup: an unreadable directory must not keep PegaProx from starting
     locked = tmp_path / 'locked'
