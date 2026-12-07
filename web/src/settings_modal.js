@@ -3015,6 +3015,7 @@
                 acme_directory_url: '',
                 acme_allow_private_ca: false,
                 cert_info: null,
+                key_exchange: null,
                 reverse_proxy_enabled: false,
                 // NS Apr 2026 — compliance / hardened-environment settings
                 audit_retention_days: 90,
@@ -3897,6 +3898,7 @@
                             acme_dns_cloudflare_zone_id: acmeDnsConfig.zone_id || data.acme_dns_cloudflare_zone_id || '',
                             acme_dns_cloudflare_account_id: acmeDnsConfig.account_id || data.acme_dns_cloudflare_account_id || '',
                             cert_info: data.cert_info || null,
+                            key_exchange: data.key_exchange || null,
                             http_redirect_port: data.http_redirect_port || 0,
                             http_redirect_state: data.http_redirect_state || null,
                             reverse_proxy_enabled: data.reverse_proxy_enabled || false,
@@ -8553,6 +8555,29 @@
                                             code expecting the off position to do something and filed a bug about
                                             it, which is fair — a toggle shouldn't need the source to understand. */}
                                         <p className="text-xs text-gray-500 -mt-2">{t('sslAlwaysOnNote') || 'HTTPS is always on. This switch only controls whether your own certificate is used.'}</p>
+                                        {/* LW Dec 2026 - whether this host offers a post-quantum key exchange, for
+                                            HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography) */}
+                                        {serverSettings.key_exchange && (
+                                            <div className="text-xs space-y-1">
+                                                {[['https', t('kexHttps')], ['ssh', t('kexSsh')]].map(([which, label]) => {
+                                                    const kx = serverSettings.key_exchange[which];
+                                                    if (!kx) return null;
+                                                    return (
+                                                        <p key={which} className={kx.post_quantum ? 'text-emerald-400' : 'text-yellow-400'}>
+                                                            {label}: {kx.post_quantum
+                                                                ? `${t('kexPostQuantum')} (${kx.group || kx.method})`
+                                                                : `${t('kexClassicalOnly')} (${kx.reason})`}
+                                                        </p>
+                                                    );
+                                                })}
+                                                {serverSettings.key_exchange.https && !serverSettings.key_exchange.https.post_quantum && (
+                                                    <p className="text-gray-500">{t('kexHttpsHint')}</p>
+                                                )}
+                                                {serverSettings.key_exchange.ssh && !serverSettings.key_exchange.ssh.post_quantum && (
+                                                    <p className="text-gray-500">{t('kexSshHint')}</p>
+                                                )}
+                                            </div>
+                                        )}
                                         
                                         {serverSettings.ssl_enabled && (
                                             <div className="space-y-4 pt-2">
