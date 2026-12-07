@@ -499,15 +499,17 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
     both from pip and have it.
   - A `Groups` (or `Curves`) line in the host's OpenSSL configuration replaces the default
     list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
-    files they `.include`, and reports HTTPS as classical where such a line leaves
-    `X25519MLKEM768` out.
+    files they `.include` (a relative one as OpenSSL does), and reports HTTPS as classical
+    where such a line leaves `X25519MLKEM768` out or takes it out of `DEFAULT`.
 - **Node hardening** (Compliance, control `ssh_crypto`) writes
   `KexAlgorithms` with the hybrids the node's OpenSSH lists in `ssh -Q kex` in front:
   `mlkem768x25519-sha256` from OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5.
   Its block goes to the top of `sshd_config`, ahead of the `Include` of `sshd_config.d`:
   sshd keeps the first value it reads, so a drop-in that sets one of these no longer wins.
-  Until now it appended a fixed classical list that took the hybrids away. The check asks
-  the running sshd (`sshd -T`) and fails a node that could offer a hybrid and offers none,
+  Until now it appended a fixed classical list that took the hybrids away. The new file is
+  made next to the live one, checked with `sshd -t` and only then renamed over it. The check
+  reads the effective configuration (`sshd -T`; sshd uses it after its next reload) and fails
+  a node that could offer a hybrid and offers none,
   so applying the control again puts them back. On XCP-ng the same check runs, but Apply is
   off for XCP-ng pools: put the hybrids `ssh -Q kex` lists in front of `KexAlgorithms` by
   hand, near the top of `sshd_config` ahead of its `Include` (the control's hint has the line).
