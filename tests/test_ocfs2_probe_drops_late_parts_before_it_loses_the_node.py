@@ -16,7 +16,7 @@ import pytest
 from pegaprox.core import ocfs2_probe as P
 from _ocfs2_node import NodeRoot, bodies, frame, stub
 
-LATE = ('hbwatch', 'trim_state', 'dmstat', 'boot', 'mp_policy', 'mtu', 'locks', 'hb_labels', 'images')
+LATE = ('hbwatch', 'trim_state', 'dmstat', 'boot', 'mp_policy', 'mtu', 'locks', 'hb_labels', 'images', 'qemu')
 
 
 def test_a_skipped_part_is_unknown_and_only_that_part():
@@ -80,9 +80,10 @@ def test_a_hanging_mount_and_slow_late_parts_cost_only_the_late_parts(tmp_path):
     assert took < stop + 4, took
     assert res['mounts']['state'] == 'ok' and res['mounts']['mounts'][0]['check'] == 'hanging'
     assert res['boot']['state'] == 'unknown' and 'in time' in res['boot']['error']
-    for s in ('mp_policy', 'mtu', 'locks', 'hb_labels', 'images'):
+    for s in ('mp_policy', 'mtu', 'locks', 'hb_labels', 'images', 'qemu'):
         assert res[s]['state'] == 'unknown' and 'no time left' in res[s]['error'], s
-    early = [s for s in P.HEALTH_SECTIONS if s not in ('boot', 'mp_policy', 'mtu', 'locks', 'hb_labels', 'images')]
+    early = [s for s in P.HEALTH_SECTIONS if s not in ('boot', 'mp_policy', 'mtu', 'locks', 'hb_labels', 'images',
+                                                       'qemu')]
     assert [s for s in early if res[s]['state'] != 'ok'] == []
     assert res['o2hb']['live_regions'] == [0, 1, 2] and res['hbwatch']['present'] is True
 

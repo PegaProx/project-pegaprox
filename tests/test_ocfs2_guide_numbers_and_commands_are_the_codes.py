@@ -115,6 +115,7 @@ def expected():
                            f'the failure records systemd keeps of them ({ocfs2_bundle.JOURNAL_NEW_S} s), then the first '
                            f'{ocfs2_bundle.JOURNAL_BOOT} lines of the boot, with the start and stop lines systemd logs '
                            f'of each unit ({ocfs2_bundle.JOURNAL_BOOT_S} s)'),
+        ('recover stop wait', f'read until it reads stopped or the {ocfs2_datapath.STOP_WAIT} s of the stop are up'),
         ('bundle journal names', f'the units systemd has loaded ({ocfs2_bundle.JOURNAL_NAMES_S} s)'),
         ('bundle kept', f'kept one hour on the instance that made it, {ocfs2_bundle.KEEP_PER_CLUSTER} per cluster, '
                         f'at most {ocfs2_bundle.PER_HOUR} per hour per cluster, and up to '

@@ -88,6 +88,7 @@ TITLES = {
 INFO_TITLES = {
     'datastore_disks_without_discard': 'guest disks pass no discards to a datastore with guest TRIM',
     'disk_error_policy': 'guest disks have no error policy',
+    'disk_error_policy_restart': 'guest disks run without the error policy of their config',
     'disk_cache_buffered': 'guest disks use the host page cache',
     'disk_controller_shared': 'guest disks share one SCSI controller',
     'disk_no_iothread': 'guest disks run without an iothread',
@@ -112,6 +113,11 @@ DISK_TEXT = {
     'disk_error_policy': '{n} guest disk(s) on {sid} have no werror or rerror: on an I/O error the guest sees the '
                          'error instead of pausing until the path is back. The drive fix sets werror=stop and '
                          'rerror=stop.',
+    'disk_error_policy_restart': '{n} guest disk(s) on {sid} have werror and rerror in their config, but their QEMU '
+                                 'runs without them: Proxmox VE writes them into the config of a running VM at '
+                                 'once, and the device keeps what it was started with. Until the VM is stopped and '
+                                 'started (a reboot inside the guest applies nothing) an I/O error reaches the guest '
+                                 'instead of pausing it.',
 }
 
 
@@ -168,7 +174,8 @@ def items(look):
     stores = _store_of(look)
     if look.managed:
         out.extend(prealloc_items(domain.get('datastores') or [], look.on_mounts or {}))
-        found, fixable = disk_option_items(look.guests, stores, bool(domain.get('pause_on_error')))
+        found, fixable = disk_option_items(look.guests, stores, bool(domain.get('pause_on_error')),
+                                           {n: p.get('qemu') for n, p in (look.readable or {}).items()})
         out.extend(found)
         view['fixable'] = fixable
     out.extend(paused_items(look, stores))
@@ -536,12 +543,14 @@ def paused_items(look, stores):
     return out
 
 
-def disk_option_items(guests, stores, pause_on_error):
+def disk_option_items(guests, stores, pause_on_error, running=None):
     """(items, fixable) for the disks on managed datastores: no discard where the datastore
     takes guest TRIM, no werror or rerror where the domain pauses guests on an I/O error.
     An explicit discard=ignore, or an error policy the admin set to something else, stays
     the admin's and is neither counted nor fixed. fixable {'discard'|'error_policy':
-    {vmid: [drive]}} is what the drive fix may change."""
+    {vmid: [drive]}} is what the drive fix may change. running {node: the probe's qemu
+    section}: a disk whose config names both, but whose QEMU was started without them, waits
+    for a stop and start (disk_error_policy_restart); nothing to fix in its config."""
     found, fix = {}, {'discard': {}, 'error_policy': {}}
     for g, key, _vol, opts, sid in ocfs2_eval.qemu_drives(guests, set(stores)):
         vmid = g.get('vmid')
@@ -553,7 +562,25 @@ def disk_option_items(guests, stores, pause_on_error):
             found.setdefault(('disk_error_policy', sid), []).append(vmid)
             if len(fix['error_policy']) < FIXABLE_MAX or vmid in fix['error_policy']:
                 fix['error_policy'].setdefault(vmid, []).append(key)
+        elif pause_on_error and _runs_without(g, key, opts, running):
+            found.setdefault(('disk_error_policy_restart', sid), []).append(vmid)
     return ocfs2_eval.counted_items(found, DISK_TEXT), fix
+
+
+def _runs_without(g, key, opts, running):
+    """Whether the QEMU of a guest runs drive `key` with another werror or rerror than its
+    config names. MK Dec 2026 - after the drive fix of a running VM in the lab the config had
+    werror=stop and rerror=stop at once (Proxmox VE keeps no pending change for them), the
+    status stopped listing the disks, and QEMU ran on with neither until a stop and start.
+    False where it cannot be told: the node not read, the VM not running there, a drive
+    plugged in after the start (it is not on the command line)."""
+    q = (running or {}).get(g.get('node'))
+    if not isinstance(q, dict) or q.get('state') != 'ok':
+        return False
+    drive = ((q.get('vms') or {}).get(g.get('vmid')) or {}).get(key)
+    if drive is None:
+        return False
+    return drive['werror'] != opts.get('werror') or drive['rerror'] != opts.get('rerror')
 
 
 def _states(readable, sid, unknown):

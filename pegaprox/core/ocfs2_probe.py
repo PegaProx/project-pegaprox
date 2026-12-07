@@ -103,6 +103,7 @@ _HEALTH_SECTIONS = (
     ('hb_labels', 15, 64 * 1024, '_hb_labels'),
     # a few thousand image names per datastore
     ('images', 30, 1024 * 1024, '_images'),
+    ('qemu', 10, 256 * 1024, '_qemu'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -216,6 +217,32 @@ KMSG_KINDS = (
 )
 # the device a kernel line is about: "[sdc]" of a SCSI line, "dev dm-7," of the block layer
 _KMSG_DEV = re.compile(r'\[(sd[a-z]{1,4})\]|\bdev (sd[a-z]{1,4}|dm-[0-9]{1,6})\b|\((dm-[0-9]{1,6})\)')
+
+# the QEMUs of a node the qemu section reads, and the line each drive of one gives: werror and
+# rerror of the device (-device, Proxmox VE 9) or of the drive (-drive, before), "-" for none
+QEMU_MAX = 1000
+QEMU_AWK = r'''function opt(s, k,   a, i, n) {
+  n = split(s, a, ",")
+  for (i = 1; i <= n; i++) if (index(a[i], k "=") == 1) return substr(a[i], length(k) + 2)
+  return ""
+}
+{
+  if (prev == "-id" && $0 == vmid) ok = 1
+  if (prev == "-device" || prev == "-drive") {
+    id = opt($0, "id")
+    if (prev == "-drive") sub(/^drive-/, "", id)
+    if (id ~ /^(scsi|virtio|sata|ide)[0-9]+$/ && length(id) <= 12) {
+      seen[id] = 1
+      x = opt($0, "werror"); if (x ~ /^[a-z]+$/ && length(x) <= 16) we[id] = x
+      x = opt($0, "rerror"); if (x ~ /^[a-z]+$/ && length(x) <= 16) re[id] = x
+    }
+  }
+  prev = $0
+}
+END {
+  if (!ok) exit
+  for (id in seen) printf "drive %s %s %s %s\n", vmid, id, ((id in we) ? we[id] : "-"), ((id in re) ? re[id] : "-")
+}'''
 
 # /etc/pegaprox/ocfs2/*.conf: a region list of 32 WWIDs or UUIDs, or two hashes, is longer
 # than any other value. Longer than this is no value PegaProx wrote, and is read as unknown
@@ -1114,6 +1141,29 @@ _images() {
   done <<< "$out"
   printf 'walked %s\n' "$n"
 }
+# MK Dec 2026 - the werror and rerror each QEMU on the node was started with, per drive, from its
+# command line: Proxmox VE writes them into the config of a running VM at once, and the device
+# keeps what it was started with until the VM is stopped and started. The config alone made a
+# guest look as if it paused on an I/O error that it would have been handed. The process is
+# the VM's only where its command line names that VM id; a drive plugged in later is not on it
+_qemu() {
+  local f v pid n=0
+  [ -d /run/qemu-server/ ] || return 0
+  for f in /run/qemu-server/*.pid; do
+    [ -f "$f" ] || continue
+    v=${f##*/}
+    v=${v%.pid}
+    [[ $v =~ ^[1-9][0-9]{0,8}$ ]] || continue
+    n=$((n + 1))
+    if [ "$n" -gt %%QEMU_MAX%% ]; then echo 'more'; break; fi
+    pid=
+    IFS= read -r pid < "$f" 2>/dev/null || true
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    [ -r "/proc/$pid/cmdline" ] || continue
+    head -c 262144 -- "/proc/$pid/cmdline" 2>/dev/null | tr '\000' '\n' | awk -v vmid="$v" '%%QEMU_AWK%%'
+  done
+  return 0
+}
 '''
 
 _FULL_FUNCS = r'''_signatures() {
@@ -1160,8 +1210,8 @@ def _filled(text):
                      ('BOOT_KERNELS_MAX', BOOT_KERNELS_MAX), ('BOOT_MODULES', ' '.join(BOOT_MODULES)),
                      ('MTU_DESTS_MAX', MTU_DESTS_MAX), ('LOCKS_READ_MAX', LOCKS_READ_MAX),
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
-                     ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS),
-                     ('LOCKSTATE_AWK', LOCKSTATE_AWK)):
+                     ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS), ('QEMU_MAX', QEMU_MAX),
+                     ('LOCKSTATE_AWK', LOCKSTATE_AWK), ('QEMU_AWK', QEMU_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
     left = re.search(r'%%[A-Z_]+%%', text)
     if left:
@@ -3220,6 +3270,34 @@ def parse_images(sec):
     return _blank('ok', mounts=out, more=more)
 
 
+_QEMU_DRIVE = re.compile(r'^drive ([1-9][0-9]{0,8}) ((?:scsi|virtio|sata|ide)[0-9]{1,3}) ([a-z]{1,16}|-) '
+                         r'([a-z]{1,16}|-)\Z')
+
+
+@_defaults(vms={}, more=False)
+def parse_qemu(sec):
+    """vms {vmid: {drive: {'werror', 'rerror'}}} of the QEMUs running on the node, from their
+    command lines: what each drive was started with, None where it names none. A VM without
+    a drive on its command line is not listed. more: past QEMU_MAX, the list is cut."""
+    lines, bad = _body(sec, parse_qemu.defaults)
+    if bad:
+        return bad
+    vms, more = {}, False
+    for line in lines:
+        if line == 'more' and not more:
+            more = True
+            continue
+        m = _QEMU_DRIVE.match(line)
+        if not m:
+            raise _Odd(line[:20])
+        drives = vms.setdefault(int(m.group(1)), {})
+        if m.group(2) in drives:
+            raise _Odd('a drive twice')
+        drives[m.group(2)] = {'werror': None if m.group(3) == '-' else m.group(3),
+                              'rerror': None if m.group(4) == '-' else m.group(4)}
+    return _blank('ok', vms=vms, more=more)
+
+
 PARSERS = {
     'host': parse_host, 'packages': parse_packages, 'modules': parse_modules,
     'cluster_conf': parse_cluster_conf, 'o2cb_conf': parse_o2cb_conf, 'configfs': parse_configfs,
@@ -3230,7 +3308,7 @@ PARSERS = {
     'net': parse_net, 'pp_conf': parse_pp_conf, 'hbwatch': parse_hbwatch, 'trim_state': parse_trim_state,
     'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
     'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
-    'hb_labels': parse_hb_labels, 'images': parse_images,
+    'hb_labels': parse_hb_labels, 'images': parse_images, 'qemu': parse_qemu,
 }
 
 
