@@ -8,8 +8,10 @@ datastores formatted for it, and LUNs that only heartbeat.
   switches  ocfs2_enabled lets PegaProx write to nodes and format LUNs at all. On top of it
             ocfs2_online_grow grows a mounted datastore, ocfs2_online_regions changes the
             heartbeat regions while o2cb runs, ocfs2_fast_clone clones a guest by reflink.
-            Server settings, off until an admin turns them on (api/settings.py). A setting
-            that is missing, is anything but true, or cannot be read is off.
+            Server settings, off until an admin turns them on (api/settings.py), but online
+            regions and online grow, which are on until an admin saves them and act only
+            under the main switch. A setting that is anything but true, or cannot be read,
+            is off.
   state     ocfs2_domains, ocfs2_luns, ocfs2_domain_nodes, ocfs2_datastores, ocfs2_jobs and
             ocfs2_kernels (core/db.py). What the nodes hold (cluster.conf, configfs, the
             superblocks) and storage.cfg stay what counts; a row is what PegaProx expects
@@ -55,8 +57,12 @@ SWITCH_ONLINE_REGIONS = 'ocfs2_online_regions'
 SWITCH_FAST_CLONE = 'ocfs2_fast_clone'
 SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE)
 # a switch nobody saved yet: region changes while o2cb runs passed every region stage of the
-# lab (2, 3 and 3b to 3f), so they are on, under the main switch; the others are off
-SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True}
+# lab (2, 3 and 3b to 3f), so they are on, under the main switch; the others are off.
+# MK Dec 2026 - online grow too: the lab grew a datastore under fio on every node (rescan and
+# tunefs.ocfs2 no slower than the load alone, the check after it clean), and a tunefs.ocfs2
+# killed half way left the same consistent size on every node, finished by the next Grow,
+# whose report and lock domain are now taken care of (ocfs2_grow, ocfs2_steps)
+SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True, SWITCH_ONLINE_GROW: True}
 
 NAME_PREFIX = 'pp'
 NAME_ALPHABET = string.ascii_lowercase + string.digits

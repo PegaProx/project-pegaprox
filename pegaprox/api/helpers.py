@@ -49,9 +49,11 @@ def load_server_settings():
         'multi_sdn_drift_reconcile': False,
         # MK Nov 2026 - OCFS2 datastores: nothing is written to a node or formatted while the
         # first is off, and a mounted datastore is not grown online unless both are on
-        # (core/ocfs2_state.py). Written by their own path, see save_server_settings
+        # (core/ocfs2_state.py). Written by their own path, see save_server_settings.
+        # Online grow is on until saved, as ocfs2_state.SWITCH_DEFAULTS has it: the lab ran
+        # it under load and cut off half way
         'ocfs2_enabled': False,
-        'ocfs2_online_grow': False,
+        'ocfs2_online_grow': True,
         # the same for heartbeat regions changed while o2cb runs (on until saved: the lab ran
         # them in every region stage, see ocfs2_state.SWITCH_DEFAULTS), and reflink clones
         'ocfs2_online_regions': True,

@@ -21,8 +21,9 @@ Three ops of the OCFS2 jobs (core/ocfs2_flows.py):
                       (core/ocfs2_fill.py) and to the aio rule of a running copy. fsck, slots
                       or a removal can then go without downtime.
 
-Rescan and grow sit behind ocfs2_online_grow on top of the main switch: the map reload under
-load is the part nobody measured on many nodes yet. A region LUN at a tolerance of 0 grows
+Rescan and grow sit behind ocfs2_online_grow on top of the main switch, on until an admin
+saves it (ocfs2_state.SWITCH_DEFAULTS): the lab ran them under load on three nodes, the map
+reload under load on many nodes is not measured yet. A region LUN at a tolerance of 0 grows
 not at all until that is measured.
 
 The status gets the size items of each datastore from here as well (items(look)): a LUN
