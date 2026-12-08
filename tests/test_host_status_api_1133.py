@@ -498,6 +498,55 @@ def test_a_refused_token_is_said_once_until_its_reason_changes(api, seed, reads,
         assert len(said) == 1 and 'no longer admin' in said[0], 'not said again for another reason'
 
 
+def _scrape_role(seed, there):
+    """The role 'scrape' of the metrics.view scraper, put back or deleted under its token."""
+    from pegaprox.utils import rbac
+    if there:
+        seed.db.conn.execute("INSERT OR REPLACE INTO custom_roles (name, permissions, description, "
+                             "tenant_id, created_at) VALUES (?,?,?,?,?)",
+                             ('scrape', json.dumps(['metrics.view']), 'scrape', '', '2026-12-01'))
+    else:
+        seed.db.conn.execute("DELETE FROM custom_roles WHERE name = 'scrape'")
+    seed.db.conn.commit()
+    rbac.invalidate_roles_cache()
+
+
+def test_a_token_whose_role_does_not_resolve_is_said_once_too(api, seed, reads, monkeypatch, caplog):
+    """validate_api_token refuses a token whose role no longer resolves in its owner's tenant,
+    on every use, before the exporter sees it. With metrics_public on the scrape is answered
+    all the same, so a scraper whose role was deleted would put that line in the log every 15
+    seconds. It is said once, and again after the role resolved in between; the token itself
+    is refused on every scrape."""
+    from pegaprox.utils import auth
+    _public(monkeypatch, True)
+    monkeypatch.setattr(_mod(), 'latest', _aged)
+    monkeypatch.setattr(auth, '_role_refusal_said', {}, raising=False)
+    client, headers = _scraper(api, seed, 'metrics.view')
+
+    def scrapes(times):
+        caplog.clear()
+        named = []
+        for _ in range(times):
+            r = client.get('/api/metrics', headers=headers)
+            assert r.status_code == 200, r.get_data(as_text=True)[:300]
+            named.append(bool(_find_samples(r.get_data(as_text=True))))
+        return named, [rec.getMessage() for rec in caplog.records
+                       if rec.getMessage().startswith('[APIToken] refused token')]
+
+    with caplog.at_level(logging.WARNING):
+        _scrape_role(seed, False)
+        named, said = scrapes(4)
+        assert named == [False] * 4, 'a token whose role is gone scraped as itself'
+        assert len(said) == 1 and 'does not resolve' in said[0], said
+        _scrape_role(seed, True)
+        named, said = scrapes(2)
+        assert named == [True, True] and said == []
+        _scrape_role(seed, False)
+        named, said = scrapes(3)
+        assert named == [False] * 3
+        assert len(said) == 1, 'not said again after the role resolved in between'
+
+
 def test_the_host_series_are_documented_with_the_others():
     with open(os.path.join(ROOT, 'misc', 'grafana', 'README.md'), encoding='utf-8') as fh:
         doc = fh.read()

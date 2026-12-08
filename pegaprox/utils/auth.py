@@ -1385,6 +1385,13 @@ def revoke_user_api_tokens(username: str) -> int:
         return 0
 
 
+# MK Dec 2026 (#1133) - token id -> (owner, role) of the last "does not resolve" line.
+# A scraper keeps sending the same refused token every 15 s, and with metrics_public on
+# the scrape is still answered, so nobody stops it. Said again for another owner or role,
+# or once the role resolved in between. Only the line: the token is refused every time.
+_role_refusal_said = {}
+
+
 def validate_api_token(token: str) -> dict:
     """Validate an API token and return user info if valid
     
@@ -1427,10 +1434,14 @@ def validate_api_token(token: str) -> dict:
             from pegaprox.utils.rbac import token_role_tenant
             _owner = db.get_user(row_dict['username'])
             if _owner and token_role_tenant(_owner, _role) is None:
-                logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
-                                f"{row_dict['username']!r}: its role does not resolve in "
-                                f"the owner's tenant")
+                said = (row_dict['username'], _role)
+                if _role_refusal_said.get(row_dict['id']) != said:
+                    _role_refusal_said[row_dict['id']] = said
+                    logging.warning(f"[APIToken] refused token id={row_dict['id']} of "
+                                    f"{row_dict['username']!r}: its role does not resolve in "
+                                    f"the owner's tenant")
                 return None
+            _role_refusal_said.pop(row_dict['id'], None)
 
         # Update last used timestamp
         cursor.execute('''
