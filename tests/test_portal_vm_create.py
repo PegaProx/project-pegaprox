@@ -1106,9 +1106,47 @@ def test_the_form_offers_templates_with_their_minimums(api, estate, monkeypatch)
     with _as(api, 'cust', None):
         out = portal._vm_create_options()
 
-    assert out['templates'] == [{'vmid': 9000, 'name': 'tpl-9000', 'disk_gb': 4, 'sockets': 1},
-                                {'vmid': 9005, 'name': 'tpl-9005', 'disk_gb': 32, 'sockets': 1}], out
+    assert out['templates'] == [
+        {'vmid': 9000, 'name': 'tpl-9000', 'disk_gb': 4, 'disk_max_gb': 32, 'other_disks_gb': 0, 'sockets': 1},
+        {'vmid': 9005, 'name': 'tpl-9005', 'disk_gb': 32, 'disk_max_gb': 32, 'other_disks_gb': 0, 'sockets': 1}], out
     assert out['max_disk_gb'] == 32
+
+
+def test_the_disk_cap_is_for_every_disk_of_the_vm(api, estate, monkeypatch):
+    """A full clone copies the template's other disks too. max_disk_gb is the whole VM: the form
+    offers a template's boot disk up to what its other disks leave, and not at all when they
+    leave less than its boot disk."""
+    m = estate['cluster_a']
+    m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, vmid=v, name=f'tpl-{v}') for v in (9000, 9001)]
+    configs = {9000: dict(TEMPLATE_RAW, scsi1='local-lvm:base-9000-disk-1,size=10G'),
+               9001: dict(TEMPLATE_RAW, scsi1='local-lvm:base-9001-disk-1,size=30G')}
+    m._api_get.side_effect = lambda url, **kw: _ok(data=next(
+        (raw for v, raw in configs.items() if url.endswith(f'/qemu/{v}/config')), None))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a', templates=(9000, 9001)))
+    with _as(api, 'cust', None):
+        out = portal._vm_create_options()
+
+    assert out['templates'] == [{'vmid': 9000, 'name': 'tpl-9000', 'disk_gb': 3, 'disk_max_gb': 22,
+                                 'other_disks_gb': 10, 'sockets': 1}], out
+
+
+@pytest.mark.parametrize('data_gb,disk_gb,said', [
+    (10, 22, None),
+    (10, 23, 'This template has 10 GB on other disks, so the disk can be at most 22 GB'),
+    (30, 3, "This template's disks are larger than the 32 GB allowed - contact your administrator")],
+    ids=['fits', 'one_gb_over', 'template_alone_over'])
+def test_the_create_counts_the_other_disks_against_the_cap(api, estate, monkeypatch, quota, data_gb, disk_gb, said):
+    _template_config(estate['cluster_a'], dict(TEMPLATE_RAW, scsi1=f'local-lvm:base-9000-disk-1,size={data_gb}G'))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, disk_gb=disk_gb)):
+        res = portal._create_vm()
+
+    if said is None:
+        assert not isinstance(res, tuple) and res['success'] is True, res
+        assert quota[-1]['add_disk_gb'] == 32.0, quota
+    else:
+        assert res == ({'error': said}, 400), res
+        estate['cluster_a'].clone_vm.assert_not_called()
 
 
 # --- what is left behind ------------------------------------------------------------------------
@@ -1302,3 +1340,26 @@ def test_a_template_that_grew_before_the_clone_is_removed(api, estate, monkeypat
     assert isinstance(res, tuple) and res[1] == 500 and 'grew' in res[0]['error'], res
     m.update_vm_config.assert_not_called()
     assert m.delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
+
+
+@pytest.mark.parametrize('change', ['grown', 'added'])
+def test_a_template_whose_other_disks_grew_before_the_clone_is_removed(api, estate, monkeypatch, audits, change):
+    """The cap and the quota hold counted the other disks as checked; a disk added to the
+    template or grown before PVE copied it makes the VM larger than both."""
+    m = estate['cluster_a']
+    raw = dict(TEMPLATE_RAW, scsi1='local-lvm:base-9000-disk-1,size=2G')
+    copied = {k: v for k, v in raw.items() if k != 'template'}
+    if change == 'grown':
+        copied['scsi1'] = 'local-lvm:vm-105-disk-1,size=20G'
+    else:
+        copied['scsi2'] = 'local-lvm:vm-105-disk-2,size=20G'
+    _template_config(m, raw, clone=copied)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == ({'error': "VM creation failed (the template's other disks grew after it was checked, so the "
+                             "VM is larger than allowed) - try again shortly"}, 500), res
+    m.update_vm_config.assert_not_called()
+    assert m.delete_vm.call_args.args[:3] == ('pve1', 105, 'qemu')
+    assert [d for a, d in audits if a == 'portal.vm_create_failed' and 'so it was removed' in d], audits

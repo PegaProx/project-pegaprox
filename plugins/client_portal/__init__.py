@@ -1063,9 +1063,15 @@ def _vm_target_in_tenant(user, cluster_id):
 
 
 def _vm_caps(vc):
-    """The hoster's caps on a portal VM: (cores, memory MB, disk GB)."""
+    """The hoster's caps on a portal VM: (cores, memory MB, disk GB). The disk cap is for all of
+    the VM's disks together: a full clone copies the template's other disks as well."""
     return (int(vc.get('max_cores', 2) or 2), int(vc.get('max_memory_mb', 2048) or 2048),
             int(vc.get('max_disk_gb', 32) or 32))
+
+
+def _other_disks_gb(facts):
+    """What a template's (or a clone's) disks other than the boot disk hold, in GB"""
+    return max(0.0, (facts.get('_disk_gb') or 0) - (facts.get('_boot_gb') or 0))
 
 
 def _vm_create_options():
@@ -1105,10 +1111,13 @@ def _vm_create_options():
                 # the row's maxdisk, which PVE takes from the boot disk's size=, when the config
                 # cannot be read
                 disk_gb = math.ceil(facts.get('_boot_gb') or (r.get('maxdisk') or 0) / 1024 ** 3)
-                if disk_gb > max_disk:
-                    continue   # every disk the hoster allows would be smaller than the template's
+                other = _other_disks_gb(facts)
+                if disk_gb + other > max_disk:
+                    continue   # the template's disks alone are more than the hoster allows
+                # disk_gb..disk_max_gb is what the form offers for the boot disk
                 templates.append({'vmid': vmid, 'name': r.get('name') or f'Template {vmid}',
-                                  'disk_gb': disk_gb, 'sockets': facts.get('_sockets') or 1})
+                                  'disk_gb': disk_gb, 'disk_max_gb': math.floor(max_disk - other),
+                                  'other_disks_gb': math.ceil(other), 'sockets': facts.get('_sockets') or 1})
         except Exception:
             logging.exception('[client_portal] could not list the VM templates')
     out = {'enabled': enabled, 'templates': templates,
@@ -1214,6 +1223,16 @@ def _vm_template_check(mgr, vc, form):
         return None, ({'error': "This template's boot disk has no size in its config - contact your administrator"}, 400)
     if disk < boot_gb:
         return None, ({'error': f'Disk must be at least {math.ceil(boot_gb)} GB for this template'}, 400)
+    # max_disk_gb is for all of the VM's disks: the clone gets the template's other disks too
+    max_disk = _vm_caps(vc)[2]
+    other = _other_disks_gb(facts)
+    if disk + other > max_disk:
+        room = math.floor(max_disk - other)
+        if room < math.ceil(boot_gb):
+            return None, ({'error': f"This template's disks are larger than the {max_disk} GB allowed "
+                                    f"- contact your administrator"}, 400)
+        return None, ({'error': f'This template has {round(other, 1):g} GB on other disks, so the disk '
+                                f'can be at most {room} GB'}, 400)
     return facts, None
 
 
@@ -1235,6 +1254,9 @@ def _configure_new_vm(mgr, node, cluster_id, new_vmid, form, facts, username):
     if form['disk'] < boot_gb:
         # PVE cannot shrink it, and the quota holds only the disk asked for
         return 'the template grew after it was checked, so the VM is larger than the disk asked for'
+    if max(0.0, (cloned.get('_disk_gb') or 0) - boot_gb) > _other_disks_gb(facts) + 1e-6:
+        # a disk added to the template or grown since its check: more than the cap and the hold
+        return "the template's other disks grew after it was checked, so the VM is larger than allowed"
     # no bridge is set: the VM keeps the template's NIC. sockets as checked and counted: the
     # template's may have changed before the clone copied them
     ci = {'cores': form['cores'], 'sockets': facts['_sockets'], 'memory': form['memory'],
