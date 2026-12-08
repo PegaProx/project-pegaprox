@@ -183,8 +183,10 @@ memory, disk size and the root password, within `max_cores`, `max_memory_mb` and
 `max_disk_gb`. The container goes to `storage` with one network card on `bridge`, set to
 DHCP. The form has no SSH key field.
 
-- The cluster has to be one the customer can reach (any cluster for the default tenant);
-  without that the create is refused.
+- The cluster has to be one their tenant's quota counts, as for a VM: one of the tenant's
+  clusters, or any cluster for the default tenant, and one the customer can reach. A
+  cluster they reach only through a pool does not count. Without that the create is
+  refused with 403, and with 503 when the tenant table cannot be read.
 - **Its ID comes from the tenant's VMID range**, or the cluster's next free one when the
   tenant has none, picked the way a portal VM's is: Proxmox VE confirms it, and an ID a
   portal VM create or an ESXi migration of this PegaProx is about to use is skipped. A
