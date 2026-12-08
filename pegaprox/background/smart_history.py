@@ -111,15 +111,18 @@ _FIRST_NUMBER = re.compile(r'\d+')
 # 1234 printed as 1,234
 _THOUSANDS = re.compile(r'(?<=\d),(?=\d)')
 _NUMBER = re.compile(r'[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$')
-# the labels of smartctl's text for an NVMe disk; the first is the line Proxmox VE reads
-# the wear of an SSD from (PVE::Diskmanage::get_smart_data)
-_USED = re.compile(r'^[ \t]*Percentage Used(?: [Ee]ndurance [Ii]ndicator)?:[ \t]*(\d+(?:\.\d+)?)'
-                   r'[ \t]*%', re.M)
+# the labels of smartctl's text for an NVMe or a SAS disk; the first is the line Proxmox VE
+# reads the wear of an SSD from (PVE::Diskmanage::get_smart_data), ignoring the case: a SAS
+# SSD has 'Percentage used endurance indicator'
+_USED = re.compile(r'^[ \t]*Percentage Used(?: endurance indicator)?:[ \t]*(\d+(?:\.\d+)?)'
+                   r'[ \t]*%', re.M | re.I)
 _TEXT_VALUES = (
     ('media_errors', re.compile(r'^[ \t]*Media and Data Integrity Errors:[ \t]*([+-]?[\d,]+)', re.M)),
     # the line of an NVMe disk, and the one of a SAS disk
     ('temperature', re.compile(r'^[ \t]*(?:Temperature|Current Drive Temperature):[ \t]*([+-]?[\d,]+)', re.M)),
-    ('hours', re.compile(r'^[ \t]*Power On Hours:[ \t]*([+-]?[\d,]+)', re.M)),
+    # an NVMe disk, and a SAS one, whose -A output has 'hours:minutes 34521:12' (scsiprint.cpp)
+    ('hours', re.compile(r'^[ \t]*(?:Power On Hours:|Accumulated power on time, hours:minutes)'
+                         r'[ \t]*([+-]?[\d,]+)', re.M)),
 )
 
 

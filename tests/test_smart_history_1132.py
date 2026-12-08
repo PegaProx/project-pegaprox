@@ -90,17 +90,36 @@ NVME_TEXT = {
 # an answer that names the type and carries the values as keys
 NVME_KEYS = {'health': 'PASSED', 'type': 'nvme', 'percentage_used': 2, 'media_errors': 0,
              'temperature': 40, 'power_on_hours': 1234}
+# a SAS disk: what smartctl -H -A prints after the section header (scsiprint.cpp), as
+# get_smart_data keeps it; the health line went into health
 SAS_TEXT = {
     'health': 'OK', 'type': 'text', 'text': (
-        'Vendor: SEAGATE\n'
-        'Product: ST3600057SS\n'
-        '\n'
-        'SMART Health Status: OK\n'
         '\n'
         'Current Drive Temperature:     37 C\n'
-        'Accumulated power on time: 34h+32m\n'
+        'Drive Trip Temperature:        68 C\n'
+        '\n'
+        'Accumulated power on time, hours:minutes 34521:12\n'
+        'Manufactured in week 32 of year 2017\n'
+        'Specified cycle count over device lifetime:  50000\n'
+        'Accumulated start-stop cycles:  95\n'
+        'Specified load-unload count over device lifetime:  600000\n'
+        'Accumulated load-unload cycles:  1490\n'
         'Elements in grown defect list: 0\n'
-        'Non-medium error count: 12\n'
+    ),
+}
+# a SAS SSD: the endurance line in the lower case smartctl writes it in, and the wearout
+# Proxmox VE works out from it
+SAS_SSD_TEXT = {
+    'health': 'OK', 'type': 'text', 'wearout': 99, 'text': (
+        '\n'
+        'Percentage used endurance indicator: 1%\n'
+        'Current Drive Temperature:     29 C\n'
+        'Drive Trip Temperature:        70 C\n'
+        '\n'
+        'Accumulated power on time, hours:minutes 20733:33\n'
+        'Manufactured in week 47 of year 2018\n'
+        'Accumulated start-stop cycles:  130\n'
+        'Elements in grown defect list: 0\n'
     ),
 }
 SAMPLE_KEYS = {'health', 'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'}
@@ -202,16 +221,21 @@ def test_the_text_block_of_an_nvme_disk_is_read_as_proxmox_ve_hands_it_out():
     assert (parse(sensors)['temperature'], parse(sensors)['wearout']) == (None, 97)
 
 
-def test_the_text_block_of_a_sas_disk_gives_health_temperature_and_the_listed_wearout():
+def test_the_text_block_of_a_sas_disk_gives_health_temperature_hours_and_wear():
     parse = _parse()
     assert parse(SAS_TEXT) == {'health': 'OK', 'wearout': None, 'reallocated': None, 'pending': None,
-                               'media_errors': None, 'temperature': 37, 'hours': None}
-    assert parse(SAS_TEXT, 'hdd')['wearout'] is None
-    assert parse(dict(SAS_TEXT, wearout=91), 'ssd')['wearout'] == 91
-    # the endurance indicator of a SAS SSD, the line Proxmox VE reads wearout from as well
-    ssd = dict(SAS_TEXT, text='Percentage Used Endurance Indicator: 0.00 %\n'
-                             'Accumulated power on time: 1234h+0m\n')
-    assert (parse(ssd)['wearout'], parse(ssd)['hours']) == (100, None)
+                               'media_errors': None, 'temperature': 37, 'hours': 34521}
+    assert parse(SAS_TEXT, 'hdd') == parse(SAS_TEXT)
+    assert parse(SAS_SSD_TEXT, 'ssd') == {'health': 'OK', 'wearout': 99, 'reallocated': None, 'pending': None,
+                                          'media_errors': None, 'temperature': 29, 'hours': 20733}
+    # the endurance line itself, where the answer carries no wearout: in the lower case of
+    # smartctl, matched ignoring the case as Proxmox VE does
+    without = {k: v for k, v in SAS_SSD_TEXT.items() if k != 'wearout'}
+    assert parse(without, 'ssd')['wearout'] == 99
+    assert parse(dict(without, text='Percentage used endurance indicator: 2.5%\n'), 'ssd')['wearout'] == 97
+    # the line of smartctl -l background, with the minutes after it
+    background = dict(SAS_TEXT, text='    Accumulated power on time, hours:minutes 41556:49 [2493409 minutes]\n')
+    assert parse(background)['hours'] == 41556
 
 
 def test_health_is_what_proxmox_ve_wrote_cut_to_forty_characters():
