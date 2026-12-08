@@ -64,9 +64,16 @@ BID_RE = re.compile(r'[0-9a-f]{16}')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 REMOVED = '<removed>'
 
-# the node's sed, as a pattern of this side: one line at a time, never past its end
-NODE_REDACTION = r's/((pass(word|wd)?|secret|chap|token|auth\.username(_in)?)[^=:]*[=:][[:space:]]*).*/\1<removed>/I'
-_NODE_RX = re.compile(r'((pass(?:word|wd)?|secret|chap|token|auth\.username(?:_in)?)[^=:\n]*[=:][ \t]*).*', re.I)
+# the node's sed, as a pattern of this side: one line at a time, never past its end. The
+# keyword is a word of its own or the last part of a key (password_in, client_secret,
+# PVEAPIToken), right before its = or :, so passive, bypass or passthrough in a log line stay.
+# MK Dec 2026 - "pass" anywhere took the link number of corosync's "(passive) best link: 0"
+_KEY_END = r'([_.-][[:alnum:]_.-]*)?"?[[:space:]]*[=:][[:space:]]*'
+NODE_REDACTION = (r's/((^|[^[:alnum:]])(pass(word|wd)?|secret|chap|token|auth\.username)' + _KEY_END
+                  + r').*/\1<removed>/I;s/([[:alpha:]](Pass(word|wd)?|Secret|Token)' + _KEY_END + r').*/\1<removed>/')
+_NODE_RX = re.compile(r'((?:(?:^|[^0-9A-Za-z\n])(?i:pass(?:word|wd)?|secret|chap|token|auth\.username)'
+                      r'|[A-Za-z](?:Pass(?:word|wd)?|Secret|Token))'
+                      r'(?:[_.-][0-9A-Za-z_.-]*)?"?[^\S\n]*[=:][^\S\n]*).*', re.M)
 _SERVER_RX = (
     ('PVE API tokens', re.compile(r'PVEAPIToken=\S+', re.I)),
     ('PVE auth cookies', re.compile(r'PVEAuthCookie=\S+', re.I)),

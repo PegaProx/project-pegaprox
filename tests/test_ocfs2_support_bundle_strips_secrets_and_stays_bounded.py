@@ -3,6 +3,9 @@
   * no secret leaves: CHAP passwords in iscsiadm -P 3 and iscsid.conf, an API token in a
     journal line, a private key, tickets and CSRF tokens are taken out on the node and once
     more here; a line that still reads like a password goes whole and is counted
+  * a key is its keyword as a word or the last part of a key, right before its = or :; a word
+    that only holds one stays, such as the "(passive)" of corosync's link lines, whose link
+    number went with it
   * the node script runs in a real bash, reads none of the paths that hold keys, and only the
     iSCSI attributes that are no secret; it parses with bash -n and passes shellcheck
   * each node's answer is cut at its cap and MANIFEST.txt says so; a node that does not answer
@@ -47,13 +50,53 @@ def test_the_server_takes_every_kind_of_secret_out():
         '\t\tpassword_in: An0therChapIn', 'node.session.auth.password = Sup3rS3cretChap',
         'Dec 01 10:00:00 node1 pvedaemon[1]: Authorization: PVEAPIToken=root@pam!ci=deadbeef-1234-5678-9abc-def012345678',
         'Cookie: PVEAuthCookie=PVE:root@pam:65A1B2C3::sigsig', 'CSRFPreventionToken: 65A1B2C3:f00ba7c5rf',
-        'ticket=PVE:root@pam:65A1B2C3::sigsig', KEY, 'plain line stays',
+        'ticket=PVE:root@pam:65A1B2C3::sigsig', KEY, 'plain line stays', KEPT[0],
     ])
     out, dropped = B.redact(text)
     for s in SECRETS[:6]:
         assert s not in out, s
     assert 'plain line stays' in out and B.REMOVED in out and dropped == 0
+    assert out.endswith('\n' + KEPT[0])
     assert 'node.session.auth.password = <removed>' in out
+
+
+# words that only hold a keyword, and keys that end in one
+KEPT = ['Dec 08 00:44:39 node2 corosync[1871]:   [KNET  ] host: host: 1 (passive) best link: 0 (pri: 1)',
+        'link mode: passive', 'bypass: on', 'compass: north', 'passwd-less login: enabled', 'iommu.passthrough=1',
+        'tokens: 5', 'chapter: 2', 'secretary: none']
+TAKEN = [('\t\tpassword: Sup3rS3cretChap', '\t\tpassword: <removed>'),
+         ('\t\tpassword_in: An0therChapIn', '\t\tpassword_in: <removed>'),
+         ('node.session.auth.password = Sup3rS3cretChap', 'node.session.auth.password = <removed>'),
+         ('node.session.auth.username_in = chapuser', 'node.session.auth.username_in = <removed>'),
+         ('auth PVEAPIToken=root@pam!ci=deadbeef-1234-5678-9abc-def012345678', 'auth PVEAPIToken=<removed>'),
+         ('CSRFPreventionToken: 65A1B2C3:f00ba7c5rf', 'CSRFPreventionToken: <removed>'),
+         ('client_secret=hunter2-in-a-log', 'client_secret=<removed>'),
+         ('{"password": "hunter2-in-a-log"}', '{"password": <removed>'),
+         ('DB_PASSWORD=hunter2-in-a-log', 'DB_PASSWORD=<removed>'),
+         ('api-token: hunter2-in-a-log', 'api-token: <removed>'),
+         ('Secret = hunter2-in-a-log', 'Secret = <removed>'),
+         ('passwd:hunter2-in-a-log', 'passwd:<removed>')]
+
+
+def _node_rule(lines):
+    out = subprocess.run(['sed', '-E', B.NODE_REDACTION], input=''.join(ln + '\n' for ln in lines),
+                         capture_output=True, text=True, env={'LC_ALL': 'C', 'PATH': os.environ.get('PATH', '')},
+                         timeout=10)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.split('\n')[:-1]
+
+
+def test_a_word_that_only_holds_a_keyword_stays_on_the_node_and_here():
+    assert _node_rule(KEPT) == KEPT
+    assert B.redact('\n'.join(KEPT)) == ('\n'.join(KEPT), 0)
+
+
+def test_every_form_of_a_key_goes_on_the_node_and_here():
+    assert _node_rule([ln for ln, _w in TAKEN]) == [w for _ln, w in TAKEN]
+    out, dropped = B.redact('\n'.join(ln for ln, _w in TAKEN))
+    assert dropped == 0 and len(out.split('\n')) == len(TAKEN)
+    for s in ('Sup3rS3cretChap', 'An0therChapIn', 'chapuser', 'deadbeef', 'f00ba7c5rf', 'hunter2'):
+        assert s not in out, s
 
 
 def test_a_key_cut_off_by_a_cap_goes_to_the_end_of_the_text():
@@ -87,6 +130,7 @@ def node(tmp_path):
     ''')
     n.rec('journalctl', '''\
         echo "Dec 01 10:00:00 node1 pvedaemon[1]: auth PVEAPIToken=root@pam!ci=deadbeef-1234-5678-9abc-def012345678"
+        echo "Dec 01 10:00:01 node1 corosync[1871]:   [KNET  ] host: host: 2 (passive) best link: 0 (pri: 1)"
     ''')
     return n
 
@@ -105,6 +149,7 @@ def test_the_node_script_sends_its_sections_with_every_secret_taken_out(node):
     # the session attributes that say how it runs, never the CHAP pair sysfs shows to root
     assert 'session1 targetname' in iscsi and 'sysfsonlyuser' not in out.stdout
     assert 'password: <removed>' in iscsi and 'PVEAPIToken=<removed>' in sections['journal']['text']
+    assert 'host: 2 (passive) best link: 0 (pri: 1)' in sections['journal']['text']
     assert f'name = {N.CLUSTER}' in sections['files']['text']
     assert f'{N.CLUSTER}/heartbeat/dead_threshold 61' in sections['configfs']['text']
 
