@@ -3972,19 +3972,25 @@ def get_guest_inventory():
 
     Of one cluster (?cluster=<id>) or of every cluster the caller reaches, as far as
     they may see each guest. One read per cluster and nothing per guest, unless
-    ?disks=1 (or true) asks for every volume of the Proxmox guests: each guest then
-    carries `disks` (slot, storage, volume, size_bytes) and `disks_state` (ok, pending
-    or unsupported), and `disks_pending` counts the guests without a list: not read
-    yet, the read failed, or their node is down. The lists come from the guest search
-    index, as the index last read them. At most 100 configs are read per call: guests
-    without a list first, then those read more than five minutes ago, the oldest
-    first. A guest asked about less than five minutes ago is left alone, whatever many
-    exports ask. A guest whose config changed since the index read it is listed as it
-    was, until it is read again; a guest that started since then, or is stopped now
-    after running at the read, is not listed with those disks, for another guest may
-    have its id now. A list holds at most 1024 volumes of a guest, more than any guest
-    of Proxmox VE has drives; a list cut there lacks the volumes the guest no longer
-    uses only, which come last."""
+    ?disks=1 (or true) asks for every volume of the Proxmox guests, EFI vars, TPM
+    state and unused volumes included: each guest then carries `disks` (slot,
+    storage, volume, size_bytes) and `disks_state` (ok, partial, pending or
+    unsupported). partial: a volume whose name the export does not take is listed
+    with volume null. `disks_pending` counts the guests without a list: not read yet,
+    the read failed, their node is down and the index holds no list of them, or the
+    list it holds may be another guest's. The lists come from the guest search index,
+    as the index last read them. At most 100 configs are read per call: guests
+    without a usable list first, then those read more than five minutes ago, the
+    oldest first. A guest is normally read at most once in five minutes; one renamed
+    or started since its read, or in another state now, is read at once. A guest
+    whose config changed since the index read it is listed as it was, until it is
+    read again. A guest that started more than two minutes after the read (a move to
+    another node starts it anew), or is stopped now after running at the read, is
+    not listed with those disks, for another guest may have its id now. A stopped
+    guest whose id went to a new stopped guest outside PegaProx, under the same name
+    or with neither named, keeps the old list until it is read again. A list holds
+    at most 1024 volumes of a guest, more than any guest of Proxmox VE has; a list
+    cut there is partial."""
     from pegaprox.background import alert_events, guest_index
     from pegaprox.utils.concurrent import run_concurrent
     only = request.args.get('cluster') or None

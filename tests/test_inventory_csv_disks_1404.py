@@ -1060,6 +1060,10 @@ def test_the_route_says_what_it_reads_at_most_and_the_reference_says_what_the_fl
     assert 'started since' in op['description'], 'the API reference says nothing of a guest that started since'
     assert f"at most {guest_index.VOLUMES_MAX} volumes" in said, 'the route says nothing of how long a list is'
     assert f"at most {guest_index.VOLUMES_MAX} volumes" in op['description']
+    # what it does not promise: a moved guest is read again, and two minutes of slack
+    flat = ' '.join(said.split())
+    assert 'a move to another node' in flat and 'more than two minutes after the read' in flat
+    assert 'whatever many exports ask' not in flat
     # the query of the route is named where a client and a generated SDK look: the generator
     # derives path parameters, the query is filled in by hand
     query = {p['name']: p for p in op.get('parameters', []) if p.get('in') == 'query'}
