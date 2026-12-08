@@ -291,6 +291,21 @@ def test_a_whitelisted_id_that_is_no_template_is_refused(api, estate, monkeypatc
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
+def test_a_template_on_another_node_is_not_offered_or_cloned(api, estate, monkeypatch):
+    """The hoster's node is where the clone runs; a whitelisted template elsewhere in the cluster
+    is not the one the config names."""
+    m = estate['cluster_a']
+    m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, node='pve2')]
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['enabled'] is True and out['templates'] == [], out
+    assert res == ({'error': 'Selected template is not allowed'}, 400), res
+    m.clone_vm.assert_not_called()
+
+
 @pytest.mark.parametrize('flag,cloned', [('1', True), ('0', False), ('missing', False)],
                          ids=['str_1', 'str_0', 'missing'])
 def test_only_a_live_config_marked_template_is_cloned(api, estate, monkeypatch, flag, cloned):
@@ -478,6 +493,30 @@ def test_a_text_field_that_is_no_string_is_refused(api, estate, monkeypatch, fie
 
     assert res == ({'error': f'{label} must be a string'}, 400), res
     estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('hostname', ['', 'a.b', '-web', 'web-', 'web_01', 'w' * 64, 'web\n01', 'wéb01'],
+                         ids=['empty', 'dot', 'leading_hyphen', 'trailing_hyphen', 'underscore', '64_chars',
+                              'newline', 'not_ascii'])
+def test_a_hostname_that_is_no_dns_label_is_refused(api, estate, monkeypatch, hostname):
+    """It becomes the VM's name and its Cloud-Init hostname: one DNS label, as _create_ct asks."""
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, hostname=hostname)):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Invalid hostname - letters/digits/hyphens only, must start and end alphanumeric'},
+                   400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('hostname', ['w', 'web-01', 'W' * 63])
+def test_a_hostname_that_is_one_dns_label_is_taken(api, estate, monkeypatch, hostname):
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, hostname=hostname)):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['hostname'] == hostname, res
+    assert estate['cluster_a'].clone_vm.call_args.kwargs['name'] == hostname
 
 
 @pytest.mark.parametrize('blank', ['missing', None, ''], ids=['missing', 'null', 'empty'])
