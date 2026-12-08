@@ -444,7 +444,13 @@ timer off the volume ([Discard and the daily trim](#discard-and-the-daily-trim))
 
 On top of the files: `ocfs2.service` masked, `o2cb.service` enabled, ocfs2-tools held with
 apt, and the units enabled. PegaProx notes what was enabled and masked before the first
-domain, so a teardown sets it back.
+domain, so a teardown sets it back. The SAN unit and the gate run once and stay active
+afterwards, so a teardown stops them once o2cb is down. An older PegaProx only disabled
+them, and systemd kept them loaded as `not-found active (exited)` until the node rebooted.
+A start runs nothing for a unit systemd holds active: the jobs that bring a domain up on
+a node (a create, a node add, Mount missing, leaving maintenance) run the SAN unit again
+where o2cb is stopped, so it reads the domain.conf there now. The gate holds nothing; the
+retry timer runs it again at each of its runs.
 
 The node scripts and the jobs keep state and notes of their own next to the files. A
 teardown (Remove node, the cleanup of a node removed as dead, Remove domain) takes them
@@ -1514,8 +1520,17 @@ Space freed inside a guest goes back to the array in two steps:
    part trimmed (the volume keeps that in `.pegaprox-trim.next`, counted from 0), so a slow
    array is trimmed over several nights without the same parts again; the journal line
    names the parts (`data1: trimmed, 19 of 19 part(s) of 8 GiB from part 8`) and the state
-   file keeps them. A healthy array trims a part in well under a second (20 to 120 ms in the
-   lab). A slow part holds the allocating writes of every node for up to its whole length:
+   file keeps them. That note holds only for the number of parts it was written with. A
+   grow adds parts of 8 GiB, so after most grows the note no longer fits: the next run
+   starts at the part the UTC day picks (the days since 1970 modulo the number of parts)
+   and goes over every part from there to the last and on from the first to the one
+   before it, as a run without a note does, instead of going on where the stopped pass
+   ended. Above 8 TiB the volume is
+   cut into 1024 parts whatever its size, so their number stays, and the run goes on at
+   the noted part, now of the new part size. In the lab a pass that a slow part had
+   stopped after 1 of 13 parts was followed, after a grow to 178 parts, by a run that
+   started at part 148 and trimmed all 178 in 4 s. A healthy array trims a part in well
+   under a second (20 to 120 ms in the lab). A slow part holds the allocating writes of every node for up to its whole length:
    in the lab, with discards held back on one node, once 2.5 to 3.0 s of a 50 s part and
    another time 19.5 to 21.4 s of a 33 s part.
 
@@ -1578,7 +1593,8 @@ mountpoint is taken over, with its snapshot mode, which cannot change.
 
 ### Mount missing
 
-**Mount missing** (`POST .../datastores/<storeid>/mount`) starts the SAN unit, o2cb and the
+**Mount missing** (`POST .../datastores/<storeid>/mount`) runs the SAN unit (again where
+o2cb is stopped and the unit is still active from its last run), then starts o2cb and the
 datastore unit where the datastore is not mounted; an o2cb taken offline by hand
 (`o2cb.init offline`, which leaves `o2cb.service` active) is stopped first, as a start alone
 does nothing for it. It waits while the last look of the status shows a node the lock
@@ -1595,7 +1611,8 @@ fstab line, deletes the storage and forgets the datastore. It refuses while a gu
 backup job, an HA resource or another storage inside the mountpoint uses it, and while it
 is held offline. Its region is removed or moved first, unless you keep the LUN as a
 heartbeat LUN (`keep_as_heartbeat`). The LUN keeps its filesystem; wiping it is up to the
-array.
+array. To use it again, clear it on the array or with `blkdiscard`; `wipefs -a` is not
+enough ([Remove everything](#remove-everything)).
 
 ### The aio mode of guest disks
 
@@ -2047,7 +2064,7 @@ one is a refusal unless the meaning says otherwise.
 | Code | Meaning | What to do |
 |---|---|---|
 | `deep_edges_unread` | The first or last 16 MiB could not be read on a node. | Look at the paths of that node and check again. |
-| `deep_head_not_zero` | The first 16 MiB of the LUN hold data. | Clear the LUN on the array if it is really free. |
+| `deep_head_not_zero` | The first 16 MiB of the LUN hold data. | Clear the LUN on the array or with `blkdiscard` if it is really free; `wipefs` alone leaves the old structures ([Remove everything](#remove-everything)). |
 | `deep_holders` | Something on a node holds the map (LVM, another map). | Find the holder under `/sys/block/dm-N/holders`. |
 | `deep_masking` | Info only: the checks find data where they read; only LUN masking on the array rules out use by another host. | Mask the LUN to exactly the domain nodes. |
 | `deep_no_map` | The LUN is no multipath map on a node. | [SAN, LUNs and multipath](#san-luns-and-multipath). |
@@ -2055,16 +2072,16 @@ one is a refusal unless the meaning says otherwise.
 | `deep_pr_reservation` | The LUN has a SCSI-3 reservation: another host holds it. | Find that host; never take the LUN. |
 | `deep_pr_unknown` | The SCSI-3 registrations could not be read (sg3-utils missing, or no answer). | Install sg3-utils, check again. |
 | `deep_pr_unsupported` | Warning only: the LUN does not answer SCSI-3 queries, so registrations cannot be checked. | Make sure by masking that no other host sees it. |
-| `deep_samples_not_zero` | Some of the 256 samples of 1 MiB hold data. | Clear the LUN on the array if it is really free. |
+| `deep_samples_not_zero` | Some of the 256 samples of 1 MiB hold data. | Clear the LUN on the array or with `blkdiscard` if it is really free; `wipefs` alone leaves the old structures. |
 | `deep_samples_unread` | Not every sample could be read on a node. | Look at the paths and check again. |
 | `deep_signature` | `wipefs` or `blkid` find a signature (filesystem, LVM, RAID, partition table). | Clear the LUN on the array if it is really free. |
 | `deep_signature_unread` | The signatures could not be read on a node. | Check again. |
 | `deep_size_differs` | The LUN has another size than the LUN list showed. | Rescan the LUN on every node. |
 | `deep_size_unknown` | The size could not be read on a node. | Check again. |
-| `deep_tail_not_zero` | The last 16 MiB of the LUN hold data. | Clear the LUN on the array if it is really free. |
+| `deep_tail_not_zero` | The last 16 MiB of the LUN hold data. | Clear the LUN on the array or with `blkdiscard` if it is really free; `wipefs` alone leaves the old structures. |
 | `deep_unreadable` | The deep check got no answer from a node. | Check the node, then again. |
 | `lun_has_holders` | Something on a node holds the map. | Find the holder. |
-| `lun_has_ocfs2` | The LUN holds an OCFS2 already. | Import it if it belongs to this domain; otherwise clear it on the array. A heartbeat LUN this domain had before (its cluster name, labelled `<cluster>-hbN`, run by no node) is no refusal for Add heartbeat LUN: it becomes a region again as it is. |
+| `lun_has_ocfs2` | The LUN holds an OCFS2 already. | Import it if it belongs to this domain; otherwise clear it on the array or with `blkdiscard`. A heartbeat LUN this domain had before (its cluster name, labelled `<cluster>-hbN`, run by no node) is no refusal for Add heartbeat LUN: it becomes a region again as it is. |
 | `lun_has_partition_table` | The LUN has a partition table. | Whole LUNs only: clear it on the array. |
 | `lun_has_signature` | The LUN carries a signature (filesystem, RAID). | Clear it on the array if it is really free. |
 | `lun_identity_differs` | The paths or the nodes report different vendors, models or serials. | A copy or a wrong mapping: fix it on the array. |
@@ -2072,7 +2089,7 @@ one is a refusal unless the meaning says otherwise.
 | `lun_in_storage_cfg` | A Proxmox VE storage uses the LUN. | Never take it. |
 | `lun_is_lvm_pv` | The LUN is an LVM physical volume. | Never take it: mkfs.ocfs2 would overwrite it without asking. |
 | `lun_is_region` | The LUN carries a heartbeat region of a cluster. | Never take it. |
-| `lun_keeps_filesystem` | Info of a datastore removal: the LUN keeps its filesystem. | Clear it on the array when it is free. |
+| `lun_keeps_filesystem` | Info of a datastore removal: the LUN keeps its filesystem. | Clear it on the array or with `blkdiscard` when it is free. |
 | `lun_missing` | The LUN is no multipath map on any node. | [SAN, LUNs and multipath](#san-luns-and-multipath). |
 | `lun_missing_on_node` | The LUN is no multipath map on a node, or multipathd does not list it. | Map it to that node and add its WWID to multipath. |
 | `lun_mounted` | The LUN is mounted, or swap, on a node. | Never take it. |
@@ -2707,10 +2724,11 @@ on that node while the datastore is unmounted there.
   stops there and takes back what it did on the new node.
 - **Remove** (`DELETE .../domain/nodes/<node>`, the Admin role, the password): a node that
   is up. Its storages leave it, its datastores are unmounted (a busy one stops the job),
-  o2cb stops there, and only then the members drop it. A domain keeps at least 3 nodes
-  this way. Remove a node from the domain before it leaves the Proxmox VE cluster:
-  PegaProx refuses to remove a domain member from the cluster (`OCFS2_DOMAIN_MEMBER`);
-  `pvecm delnode` on a node does not know that.
+  o2cb stops there, and only then the members drop it; last its SAN and gate units stop
+  and its files go. A domain keeps at least 3 nodes this way. Remove a node from the
+  domain before it leaves the Proxmox VE cluster: PegaProx refuses to remove a domain
+  member from the cluster (`OCFS2_DOMAIN_MEMBER`); `pvecm delnode` on a node does not know
+  that.
 - **Remove as dead** (`POST .../domain/nodes/<node>/dead`, the node name typed): a node
   that is gone for good, out of the Corosync membership, silent on every region and with
   its journals recovered. Only the members change. This can leave fewer than 3 nodes
@@ -2724,8 +2742,9 @@ on that node while the datastore is unmounted there.
   connections as an unknown node, and its mounts fail after 60 s ("Cluster check failed").
   It does not fence itself and goes on heartbeating in its old slot. The status calls it
   `dead_node_back`. **Remove** on that node takes away only what PegaProx left there
-  (`cleanup_only`): it stops o2cb where it still runs the domain, removes the files and
-  the state of the node scripts (originals back), unmasks `ocfs2.service`, and sets the
+  (`cleanup_only`): it stops o2cb where it still runs the domain, then the SAN and gate
+  units (where o2cb runs without the domain, that stop is left to you), removes the files
+  and the state of the node scripts (originals back), unmasks `ocfs2.service`, and sets the
   panic settings, the apt hold and the unit states back. The members do not change. It is
   refused while an OCFS2 is mounted there (`ocfs2_mounted`). To have the node in the
   domain again, **Add** it afterwards: it gets a new o2cb number, never its old one (its
@@ -2784,7 +2803,8 @@ failed or found a mount still busy leaves the node in maintenance with its datas
 mounted and puts an error on the maintenance task; the node row of the Datacenter view
 shows its maintenance chip as a warning with that error. While the marker is there
 the node scripts mount nothing. Leaving maintenance **rejoins** first (`DELETE` of the
-maintenance answers 202 while the rejoin job runs): marker off, SAN unit and o2cb started,
+maintenance answers 202 while the rejoin job runs): marker off, SAN unit run (again where
+o2cb is stopped) and o2cb started,
 cluster.conf and o2cb held against the domain, every datastore mounted and probed, then
 HA maintenance lifted. A node whose o2cb was taken offline by hand (`o2cb.init offline`, as
 the runbook of a node back inside the dead time does) keeps `o2cb.service` active, so the
@@ -2951,11 +2971,19 @@ version does not take over a whole domain it did not create.
 2. Remove each datastore ([Remove](#remove)).
 3. **Remove domain** (`DELETE .../domain`, the Admin role, the password): refused while it
    has a datastore or anything OCFS2 is mounted. It stops the timers and the watch, stops
-   o2cb, removes what PegaProx wrote (originals come back) and what its node scripts kept,
-   lifts the HA maintenance their gate set, releases the apt hold, deletes
-   the firewall rule and the IPSet, and sets o2cb and `ocfs2.service` back to what they
-   were. Packages stay installed. The LUNs keep their filesystems and are named.
-4. Clear the LUNs on the array.
+   o2cb and then the SAN and gate units, removes what PegaProx wrote (originals come back)
+   and what its node scripts kept, lifts the HA maintenance their gate set, releases the
+   apt hold, deletes the firewall rule and the IPSet, and sets o2cb and `ocfs2.service`
+   back to what they were. Packages stay installed. The LUNs keep their filesystems and
+   are named.
+4. Clear the LUNs before a new domain uses them: on the array (a new volume, or its own
+   way to zero or unmap one), or on one node with `blkdiscard -f /dev/mapper/<wwid>` once
+   no node uses it. Where the array does not read discarded blocks back as zeros, the
+   deep check still finds data afterwards; `blkdiscard -z` writes zeros instead, which
+   takes as long as writing the whole LUN. `wipefs -a` is not enough: it erases only the
+   6-byte OCFS2 magic, the superblock area, the system files and the heartbeat blocks stay,
+   and the deep check refuses the LUN (`deep_head_not_zero`, `deep_samples_not_zero`,
+   `deep_tail_not_zero`).
 5. Turn `ocfs2_enabled` off.
 
 ### Collect data for support
