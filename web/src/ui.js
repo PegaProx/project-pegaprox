@@ -1857,13 +1857,16 @@
             }, [position]);
 
             // NS: auto-focus menu on mount so keyboard nav works immediately
-            React.useEffect(() => { menuRef.current?.focus(); }, []);
+            // LW: the focus and the Escape below are layout effects, set before the menu is painted.
+            // The app runs on the legacy root, where a passive effect may only run after the next
+            // key: an Escape pressed as the menu showed went to the row, the menu stayed open and
+            // took the focus a moment later
+            React.useLayoutEffect(() => { menuRef.current?.focus(); }, []);
 
             // esc to close
-            React.useEffect(() => {
+            React.useLayoutEffect(() => {
                 const onKey = (e) => {
-                    // a menu that just closed is gone from the page before this listener is removed,
-                    // and its Escape belongs to whatever the menu opened (the task log of a row)
+                    // an Escape once the menu is gone belongs to whatever the menu opened (the task log of a row)
                     if (e.key === 'Escape' && menuRef.current) { e.stopPropagation(); onClose(); }
                 };
                 document.addEventListener('keydown', onKey, true);
