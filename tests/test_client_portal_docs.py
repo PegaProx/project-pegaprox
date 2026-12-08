@@ -39,6 +39,9 @@ def test_the_page_says_what_the_container_create_does_and_when_the_template_is_a
 
     assert '## Customers create containers' in doc
     assert "**Its ID comes from the tenant's VMID range**" in doc
+    # the button follows the create's cluster check, a pool's cluster not counting
+    assert ('A\n  cluster they reach only through a pool does not count. Without that the button is not\n'
+            '  shown and the create is refused with 403.') in doc
     assert 'a quota that cannot be checked refuses the create with 503' in doc
     assert 'has a `portal.ct_create_failed` line with its ID' in doc
     assert 'Whose template it is is asked once more\n  right before the clone' in doc

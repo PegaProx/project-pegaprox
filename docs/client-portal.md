@@ -185,8 +185,9 @@ DHCP. The form has no SSH key field.
 
 - The cluster has to be one their tenant's quota counts, as for a VM: one of the tenant's
   clusters, or any cluster for the default tenant, and one the customer can reach. A
-  cluster they reach only through a pool does not count. Without that the create is
-  refused with 403, and with 503 when the tenant table cannot be read.
+  cluster they reach only through a pool does not count. Without that the button is not
+  shown and the create is refused with 403. While the tenant table cannot be read the
+  button is not shown either, and the create answers 503.
 - **Its ID comes from the tenant's VMID range**, or the cluster's next free one when the
   tenant has none, picked the way a portal VM's is: Proxmox VE confirms it, and an ID a
   portal VM create or an ESXi migration of this PegaProx is about to use is skipped. A

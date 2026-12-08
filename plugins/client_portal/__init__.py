@@ -860,7 +860,14 @@ def _ct_create_options():
     if user.get('effective_role', user.get('role')) == ROLE_ADMIN:
         return {'redirect': '/', 'reason': 'admin'}
     cfg = _load_config(); cc = cfg.get('ct_create') or {}
+    # no button for a caller the create refuses: a cluster outside its tenant, or one it
+    # reaches only through a pool (the create answers 403, or 503 when that cannot be asked)
     enabled = bool(cfg.get('allow_ct_create')) and bool(cc.get('cluster_id')) and bool(cc.get('node'))
+    try:
+        enabled = enabled and _vm_target_in_tenant(user, cc['cluster_id'])
+    except Exception:
+        logging.exception('[client_portal] could not resolve the caller\'s clusters')
+        enabled = False
     out = {
         'enabled': enabled,
         'templates': cc.get('templates') or [],          # admin whitelist of ostemplate volids
@@ -1180,10 +1187,11 @@ def _template_facts(mgr, node, vmid):
 
 
 def _vm_target_in_tenant(user, cluster_id):
-    """Whether the caller may create on the hoster's VM-create (or container-create) cluster: its
-    tenant's quota counts that cluster (see _create_ct) and the caller can reach it. get_user_clusters alone is not
-    enough: it also answers the caller's pool clusters, whose guests the quota does not count.
-    Raises when the tenant table cannot be read, which rbac answers as no clusters."""
+    """Whether the caller may create on the hoster's VM-create (or container-create) cluster:
+    its tenant's quota counts that cluster (see _create_ct) and the caller can reach it.
+    get_user_clusters alone is not enough: it also answers the caller's pool clusters, whose
+    guests the quota does not count. Raises when the tenant table cannot be read, which rbac
+    answers as no clusters."""
     from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, get_user_clusters, load_tenants,
                                      store_unavailable, tenant_counts_cluster)
     if store_unavailable(load_tenants()):
