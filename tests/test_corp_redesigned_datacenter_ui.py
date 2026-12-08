@@ -756,6 +756,29 @@ def test_runtime_refresh_reads_again_and_never_twice_at_once(open_app):
     assert app.errors == []
 
 
+# the cells and tiles as one frame has them: one bounding_box() per element is a read of its own,
+# and an answer that lands between two reads can put a line above the tiles, so on a busy machine
+# six tiles in two rows read as three tops (505, 658, 688)
+_LAYOUT = '''() => ({
+    cells: ['connection', 'quorum', 'infra'].map(c => {
+        const r = document.querySelector(`[data-cr-dc-cell="${c}"]`).getBoundingClientRect();
+        return [r.x, r.y]; }),
+    tops: ['nodes', 'vms', 'cts', 'cpu', 'mem', 'storage'].map(t =>
+        Math.round(document.querySelector(`[data-cr-dc-tile="${t}"]`).getBoundingClientRect().top))})'''
+
+
+def _settled_layout(page):
+    """The cells and tiles once two reads 250 ms apart agree (the last read after 5 s)."""
+    last = None
+    for _ in range(20):
+        now = page.evaluate(_LAYOUT)
+        if now == last:
+            break
+        last = now
+        page.wait_for_timeout(250)
+    return last
+
+
 @pytest.mark.parametrize('engine,size,theme', [('chromium', (1600, 1000), ''), ('chromium', (1280, 800), ''),
                                                ('firefox', (1600, 1000), ''), ('firefox', (1280, 800), ''),
                                                ('chromium', (1600, 1000), 'light')],
@@ -767,11 +790,11 @@ def test_runtime_it_fits_without_sideways_scroll(open_app, engine, size, theme):
     inner = page.locator('[data-cr-table="dc-nodes"] .cr-table-scroll').evaluate('e => e.scrollWidth - e.clientWidth')
     assert inner <= 1, inner
     # the three answers sit side by side, the tiles in one row (1600) or two rows of three (1280)
-    boxes = [page.locator(f'[data-cr-dc-cell="{c}"]').bounding_box() for c in ('connection', 'quorum', 'infra')]
-    assert boxes[0]['y'] == boxes[1]['y'] == boxes[2]['y'] and boxes[0]['x'] < boxes[1]['x'] < boxes[2]['x']
-    tops = sorted({round(page.locator(f'[data-cr-dc-tile="{t}"]').bounding_box()['y']) for t in
-                   ('nodes', 'vms', 'cts', 'cpu', 'mem', 'storage')})
-    assert len(tops) == (1 if size[0] >= 1500 else 2), tops
+    seen = _settled_layout(page)
+    cells = seen['cells']
+    assert cells[0][1] == cells[1][1] == cells[2][1] and cells[0][0] < cells[1][0] < cells[2][0], cells
+    tops = sorted(set(seen['tops']))
+    assert len(tops) == (1 if size[0] >= 1500 else 2), seen['tops']
     # the table stays inside the window
     tb = page.locator('[data-cr-table="dc-nodes"] .cr-table-scroll').bounding_box()
     assert tb['height'] <= size[1]
