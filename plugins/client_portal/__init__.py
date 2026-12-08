@@ -949,14 +949,16 @@ def _create_ct():
     # enforced quota silently stops enforcing on the one path a customer can call in a
     # loop. Same cluster resolver the quota uses, so they cannot disagree. A default-tenant
     # account answers None ("all clusters") and is unaffected.
-    from pegaprox.utils.rbac import get_user_clusters as _get_user_clusters
+    # MK Dec 2026 - the caller's clusters also hold its pool clusters, whose guests the quota
+    # does not count, and an unread tenant table came back as no clusters, so a 403. The VM
+    # create's check asks the quota's own question and raises on an unread table.
     _target_cid = cc['cluster_id']
     try:
-        _allowed = _get_user_clusters(dict(user, tenant_id=tenant_id))
+        _in_tenant = _vm_target_in_tenant(user, _target_cid)
     except Exception:
         logging.exception('[client_portal] could not resolve the caller\'s clusters')
         return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
-    if _allowed is not None and _target_cid not in _allowed:
+    if not _in_tenant:
         logging.error(f"[client_portal] ct_create targets {_target_cid!r}, which is outside "
                       f"tenant {tenant_id!r} - refusing, because that tenant's quota would "
                       f"never account for the container")
@@ -1178,8 +1180,8 @@ def _template_facts(mgr, node, vmid):
 
 
 def _vm_target_in_tenant(user, cluster_id):
-    """Whether the caller may create on the hoster's VM-create cluster: its tenant's quota counts
-    that cluster (see _create_ct) and the caller can reach it. get_user_clusters alone is not
+    """Whether the caller may create on the hoster's VM-create (or container-create) cluster: its
+    tenant's quota counts that cluster (see _create_ct) and the caller can reach it. get_user_clusters alone is not
     enough: it also answers the caller's pool clusters, whose guests the quota does not count.
     Raises when the tenant table cannot be read, which rbac answers as no clusters."""
     from pegaprox.utils.rbac import (DEFAULT_TENANT_ID, get_user_clusters, load_tenants,

@@ -119,3 +119,38 @@ def test_a_default_tenant_customer_is_unaffected(api, estate, seed, monkeypatch)
 
     assert not isinstance(res, tuple), res
     assert res.get('success') is True, res
+
+
+UNVERIFIED = ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+
+
+def test_a_pool_cluster_outside_the_tenant_is_refused(api, estate, seed, monkeypatch):
+    """The caller's clusters hold its pool clusters too, but the tenant's quota does not count
+    their guests. The gate asks what the VM create asks."""
+    seed.pool('cluster_b', 'pool1', 'cust', ['vm.view'])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == ({'error': 'Container creation is not configured for your account'}, 403), res
+    for m in estate.values():
+        m.create_container.assert_not_called()
+
+
+def test_a_tenant_table_that_cannot_be_read_is_a_503(api, estate, monkeypatch, caplog):
+    """rbac answers an unread tenant table as no clusters, which is not "outside the tenant"."""
+    from pegaprox.core.db import get_db
+
+    def boom():
+        raise RuntimeError('database disk image is malformed')
+    monkeypatch.setattr(get_db(), 'get_all_tenants', boom)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with caplog.at_level('ERROR'), _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == UNVERIFIED, res
+    # refused by the target check, not by the quota check after it
+    assert "could not resolve the caller's clusters" in caplog.text
+    assert 'the tenant table could not be read' in caplog.text
+    for m in estate.values():
+        m.create_container.assert_not_called()
