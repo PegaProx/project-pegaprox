@@ -556,7 +556,7 @@ def test_a_token_whose_role_does_not_resolve_is_said_once_too(api, seed, reads, 
     from pegaprox.utils import auth
     _public(monkeypatch, True)
     monkeypatch.setattr(_mod(), 'latest', _aged)
-    monkeypatch.setattr(auth, '_role_refusal_said', {}, raising=False)
+    monkeypatch.setattr(auth, '_role_refusal_said', set(), raising=False)
     client, headers = _scraper(api, seed, 'metrics.view')
 
     def scrapes(times):
