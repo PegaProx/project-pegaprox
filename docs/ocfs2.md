@@ -409,7 +409,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 11`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 12`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1223,7 +1223,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 11`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 12`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1945,7 +1945,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed', told by the error it names. EIO (`bytes = -5`) is io_uring on OCFS2 over multipath while a disk on the datastores runs io_uring, or the status could not tell: critical. With no io_uring disk it is a write the node could not get to the LUN, as its path or LUN loss gives: a warning that names the multipath I/O errors of that node. ENOSPC (`bytes = -28`) is a datastore that ran out of space during a direct write: a warning. Any other error is a warning that names it. | EIO: [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio); ENOSPC: [A datastore runs full](#a-datastore-runs-full) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
-| `kmsg_dlm_slab_leak` | warning | The kernel's `ocfs2_dlm` leaked lock resources when o2cb stopped: "BUG o2dlm_lockname" or "o2dlm_lockres ... Objects remaining on __kmem_cache_shutdown()". The kernel is tainted (B) until the node reboots. In the lab at the o2cb stop of a dead time change, on 7.0.14-26 and 7.0.14-30, not on 7.0.2-6. | Nothing to do for the data; the taint goes with the next reboot of the node. [The dead time](#the-dead-time) |
+| `kmsg_dlm_slab_leak` | warning | The kernel's `ocfs2_dlm` leaked lock resources when o2cb stopped: "BUG o2dlm_lockname" or "o2dlm_lockres ... Objects remaining on __kmem_cache_shutdown()". The kernel is tainted (B) until the node reboots, and the item stays as long: the status reads the taint flags and the boot id of every node, counts the leak lines over the whole kernel ring buffer of a kernel tainted B, and keeps what it saw for that boot while PegaProx runs, after newer lines pushed them out of the 300 it reads. The taint alone never shows it (B has other causes); a reboot ends it. In the lab at the o2cb stop of a dead time change, on 7.0.14-26 and 7.0.14-30, not on 7.0.2-6. | Nothing to do for the data; the taint goes with the next reboot of the node. [The dead time](#the-dead-time) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -2638,7 +2638,8 @@ and will not mount it again).
    again, then each map is resized, one node after the other.
 3. **Grow** (`POST .../datastores/<storeid>/grow`, the password): every node, path, mount
    and the heartbeat are measured again right before; then `tunefs.ocfs2 -S` on one node,
-   online, and df and the superblock checked on every node. A filesystem never shrinks:
+   online, and df and the superblock checked on every node, again until both show the new
+   size or a minute is over; the job names the size they show. A filesystem never shrinks:
    this is the point of no return.
 
 Both need `ocfs2_online_grow` on top of `ocfs2_enabled`. A region LUN on a node that may
@@ -2661,14 +2662,18 @@ the load alone, and the filesystem check after it found no problems. Unloaded, a
 after it found no problems. A grow cut off like that is reported with the size df gives on
 every node, which is kept as the size of the datastore in PegaProx and in `MIN_SIZE`, so the
 next Grow goes on from there (the device read right after the kill can still lag the kernel
-by a group). The lock domain the killed `tunefs.ocfs2` left in dlmfs is taken away ([A lock
-domain left in dlmfs](#a-lock-domain-left-in-dlmfs)).
+by a group). So can the read right after a grow that went through: in the lab it gave 1323 GiB
+where every node had 1424 GiB, so the job names no size of its own for `tunefs.ocfs2` and
+says what df and the superblock showed on every node. The lock domain the killed
+`tunefs.ocfs2` left in dlmfs is taken away ([A lock domain left in
+dlmfs](#a-lock-domain-left-in-dlmfs)).
 
 ### A lock domain left in dlmfs
 
 **Shows as:** `dlmfs_domain_left` (warning) on that node; a filesystem check or a slot change
 stops at its free check with "this node is still in the DLM domain of <storeid>: dlmfs still
-holds its lock domain /dlm/<UUID> ...".
+holds its lock domain /dlm/<UUID> ...", and the fsck unit itself (node bundle 12) refuses
+with the same words and the way out.
 
 An OCFS2 tool that takes cluster locks (`tunefs.ocfs2`, `fsck.ocfs2`, `mkfs.ocfs2`) keeps a
 lock domain in dlmfs while it runs: `/dlm/<UUID>` of the volume, one file per lock. It takes
@@ -2966,8 +2971,12 @@ bundle is made all the same. It works with the switch off and for a discovered d
 
 Secrets are taken out twice, on the node and again in PegaProx; the bundle never reads the
 Proxmox VE private keys, the Corosync key, SSH keys or the iSCSI node records with their
-CHAP secrets. Look through it before you send it anyway. A bundle is kept one hour on the
-instance that made it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
+CHAP secrets. A key is a keyword (password, passwd, pass, secret, chap, token,
+auth.username) right before its `=` or `:`, alone or as the last part of a key
+(`password_in`, `client_secret`, `PVEAPIToken`); a word that only holds one stays, such as
+the `(passive)` of Corosync's link lines, which once took the link number with it. Look
+through it before you send it anyway. A bundle is kept one hour on the instance that made
+it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
 Fetch it with `GET .../support-bundles/<id>/download`. In the lab a bundle of three nodes
 took 47 s, and a search through it found no password, key or token. The unit logs come from
 two reads of the journal of this boot, each within its own time and both within the 40 s of
