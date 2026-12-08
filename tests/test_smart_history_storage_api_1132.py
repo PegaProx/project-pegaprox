@@ -18,7 +18,6 @@ MK Dec 2026
 import inspect
 import json
 import os
-import time
 import types
 
 import pytest
@@ -343,13 +342,17 @@ def test_the_lookup_of_a_device_path_runs_over_its_index(db, monkeypatch):
 # --- the read API -----------------------------------------------------------------------
 
 @pytest.fixture
-def estate(api, seed, db):
-    """An admin and two clusters with a manager. The samples are stored by _sampled(), in
-    the test, so that a tree without the table fails there and not at the setup."""
+def estate(api, seed, db, monkeypatch):
+    """An admin and two clusters with a manager, on a clock that stands: the route counts
+    its window on the clock of the collector, which the samples are stamped with. The
+    samples are stored by _sampled(), in the test, so that a tree without the table fails
+    there and not at the setup."""
+    if smart_history is not None:
+        monkeypatch.setattr(smart_history, '_now', lambda: float(NOW))
     admin = api.as_user(seed.user('root', role='admin'))
     c1 = api.set_manager('c1', api.make_fake_manager('c1'))
     api.set_manager('c2', api.make_fake_manager('c2'))
-    return types.SimpleNamespace(api=api, seed=seed, db=db, admin=admin, now=int(time.time()), c1=c1)
+    return types.SimpleNamespace(api=api, seed=seed, db=db, admin=admin, now=NOW, c1=c1)
 
 
 def _sampled(es):
@@ -357,8 +360,6 @@ def _sampled(es):
     one on another node, one on another cluster."""
     add = _add(es.db)
     now = es.now
-    # a second under an hour ago: a row exactly an hour old would drop out when the wall
-    # clock turns between this and the request under load
     add('c1', 'n1', [_row('serial:d1', now - 3599), _row('serial:d1', now - 1800), _row('serial:d1', now - 60)])
     add('c1', 'n1', [_row('serial:old', now - 7200, '/dev/nvme0n1'), _row('serial:new', now - 300, '/dev/nvme0n1')])
     add('c1', 'n2', [_row('serial:d1', now - 60)])
@@ -463,6 +464,48 @@ def test_hours_are_clamped_between_one_and_thirty_days(estate):
         assert (got['hours'], [s['ts'] for s in got['samples']]) == (24, day), junk
 
 
+def test_the_window_is_counted_on_the_clock_of_the_samples_and_ends_now(estate, monkeypatch):
+    """The window of `hours` is counted on the clock the collector stamps the samples with,
+    so a request a second later on a busy runner does not lose the sample at its edge. And
+    it ends now: after the wall clock went back, samples dated ahead would take the newest
+    places of a small limit and push out the ones of now."""
+    stored = _sampled(estate)
+    add = _add(stored.db)
+    add('c1', 'n1', [_row('serial:edge', NOW - 3600), _row('serial:edge', NOW - 3601),
+                     _row('serial:ahead', NOW - 600), _row('serial:ahead', NOW - 60),
+                     _row('serial:ahead', NOW + 3600), _row('serial:ahead', NOW + 7200)])
+    got = _body(stored.admin, query='key=serial:edge&hours=1')
+    assert [s['ts'] for s in got['samples']] == [NOW - 3600]
+    got = _body(stored.admin, query='key=serial:ahead&limit=1')
+    assert [s['ts'] for s in got['samples']] == [NOW - 60]
+    assert _body(stored.admin, query='key=serial:ahead')['count'] == 2
+    # the clock moves on: the window with it
+    monkeypatch.setattr(smart_history, '_now', lambda: float(NOW + 3 * 3600))
+    got = _body(stored.admin, query='key=serial:ahead&hours=4')
+    assert [s['ts'] for s in got['samples']] == [NOW - 600, NOW - 60, NOW + 3600, NOW + 7200]
+
+
+def test_a_health_nobody_said_is_null(estate):
+    """The table keeps '' for a sample without a health text; the answer says null, as for
+    every other value a disk does not report."""
+    stored = _sampled(estate)
+    _add(stored.db)('c1', 'n1', [_row('serial:quiet', NOW - 60, health=None), _row('serial:quiet', NOW - 30, health='')])
+    got = _body(stored.admin, query='key=serial:quiet')
+    assert [s['health'] for s in got['samples']] == [None, None]
+    assert _body(stored.admin, query='key=serial:d1')['samples'][0]['health'] == 'PASSED'
+
+
+def test_the_hours_reach_as_far_as_the_retention(estate, monkeypatch):
+    """With PEGAPROX_SMART_HISTORY_RETENTION_DAYS the samples stay longer than thirty days,
+    and the read reaches as far back as they stay."""
+    stored = _sampled(estate)
+    _add(stored.db)('c1', 'n1', [_row('serial:long', NOW - 50 * DAY), _row('serial:long', NOW - 70 * DAY)])
+    assert _body(stored.admin, query='key=serial:long&hours=99999')['hours'] == 720
+    monkeypatch.setenv('PEGAPROX_SMART_HISTORY_RETENTION_DAYS', '60')
+    got = _body(stored.admin, query='key=serial:long&hours=99999')
+    assert (got['hours'], [s['ts'] for s in got['samples']]) == (1440, [NOW - 50 * DAY])
+
+
 def test_the_limit_is_at_most_five_thousand(estate):
     stored = _sampled(estate)
     add = _add(stored.db)
@@ -488,7 +531,8 @@ def test_the_limit_is_at_most_five_thousand(estate):
         assert _body(stored.admin, query='key=serial:many&limit=' + junk)['count'] == 2000, junk
 
 
-def test_a_confined_caller_is_refused_the_history_like_the_disk_reads(who, mgr, db):
+def test_a_confined_caller_is_refused_the_history_like_the_disk_reads(who, mgr, db, monkeypatch):
+    monkeypatch.setattr(_mod(), '_now', lambda: float(NOW))
     _add(db)(CID, 'n1', [_row('serial:d1', NOW), _row('serial:d2', NOW - 60, health='FAILED!')])
     for kind in CONFINED:
         for query in ('key=serial:d1', 'disk=sda', 'key=serial:d2', ''):

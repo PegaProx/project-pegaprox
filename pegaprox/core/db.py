@@ -4943,14 +4943,18 @@ class PegaProxDB:
             raise
         self.conn.commit()
 
-    def smart_history(self, cluster_id, node, disk, since, limit=2000):
-        """The newest `limit` samples of one disk with ts >= since, oldest first: asked for
-        thirty days with a small limit, the answer is the latest days, not the first ones."""
+    def smart_history(self, cluster_id, node, disk, since, limit=2000, until=None):
+        """The newest `limit` samples of one disk with ts >= since, and <= until where given,
+        oldest first: asked for thirty days with a small limit, the answer is the latest days,
+        not the first ones. until keeps rows dated ahead by a clock that went back from
+        taking the newest places."""
+        upper, params = ('', ()) if until is None else (' AND ts <= ?', (int(until),))
         return [dict(r) for r in self.query(
             'SELECT ts, health, wearout, reallocated, pending, media_errors, temperature, hours FROM ('
             'SELECT id, ts, health, wearout, reallocated, pending, media_errors, temperature, hours '
-            'FROM smart_history WHERE cluster_id = ? AND node = ? AND disk = ? AND ts >= ? '
-            'ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id', (cluster_id, node, disk, since, int(limit)))]
+            f'FROM smart_history WHERE cluster_id = ? AND node = ? AND disk = ? AND ts >= ?{upper} '
+            'ORDER BY ts DESC, id DESC LIMIT ?) ORDER BY ts, id',
+            (cluster_id, node, disk, since, *params, int(limit)))]
 
     def smart_history_disk_of(self, cluster_id, node, devpath=None, disk=None):
         """(disk, devpath) of the newest sample of a node stored under a device path

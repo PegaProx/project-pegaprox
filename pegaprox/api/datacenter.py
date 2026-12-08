@@ -2509,25 +2509,28 @@ def get_node_disk_smart_history_api(cluster_id, node):
     """The stored SMART history of one disk of a node
 
     The samples the SMART history collector (background/smart_history.py) stored for the
-    disk, oldest first: those of the last `hours` hours (1 to 720, 24 by default) and at most
-    `limit` of them (1 to 5000, 2000 by default); a value out of range is clamped, one that
-    is no number is the default.
-
-    The disk is asked for by `key`, the name it goes by in the history (its by-id link, else
-    serial: and its serial, else its device path), or by `disk`, a device path such as sda
-    or /dev/sda: that is the disk of the newest sample stored under it on this node. An
-    unknown disk is an empty list.
+    disk, oldest first. Query parameters:
+      key    the name the disk goes by in the history: its by-id link, else serial: and its
+             serial, else its device path
+      disk   instead of key, a device path such as sda or /dev/sda: the disk of the newest
+             sample stored under it on this node. One of the two is required (400)
+      hours  the last hours to answer, 24 by default, 1 up to the retention (720 hours at
+             the default 30 days, PEGAPROX_SMART_HISTORY_RETENTION_DAYS)
+      limit  at most this many samples, the newest of them, 2000 by default, 1 to 5000
+    A value out of range is clamped, one that is no number is the default. An unknown disk
+    is an empty list, an unknown cluster 404.
 
     A sample is {'ts', 'health', 'wearout', 'reallocated', 'pending', 'media_errors',
     'temperature', 'hours'}: ts is the epoch second of the pass that read it; health is the
-    text Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled); wearout is the
-    percent of life left, 0 to 100, the one GET /nodes/<n>/disks/list says of an ATA disk and
-    the one Proxmox VE reads of an NVMe disk's SMART text, null where the number lies outside
-    that; the others are the reallocated and the pending sectors, the media errors, the
-    temperature in degrees Celsius and the hours run, from what Proxmox VE answers to GET
-    /nodes/<n>/disks/smart. What a disk does not say is null, never 0. The answer carries no
-    server setting: whether the collector is on (the server setting smart_history_enabled)
-    and how often it passes is in GET /api/settings/server, for an administrator.
+    text Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled, or UNKNOWN beside
+    values where smartctl gave none); wearout is the percent of life left, 0 to 100, as the
+    disk list of Proxmox VE (GET /nodes/<n>/disks/list) works it out for an SSD or NVMe disk,
+    here from its SMART answer; the others are the reallocated and the pending sectors, the
+    media errors, the temperature in degrees Celsius and the hours run, from what Proxmox VE
+    answers to GET /nodes/<n>/disks/smart. What a disk does not say is null, never 0. The
+    answer carries no server setting: whether the collector is on (the server setting
+    smart_history_enabled) and how often it passes is in GET /api/settings/server, for an
+    administrator. A standby reads the history from the active, whose table it is.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -2540,12 +2543,12 @@ def get_node_disk_smart_history_api(cluster_id, node):
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
 
-    from pegaprox.background.smart_history import KEY_MAX
+    from pegaprox.background import smart_history as _smart
     from pegaprox.utils.sanitization import sanitize_int
     db = get_db()
     key = (request.args.get('key') or '').strip()
     # a name longer than any disk goes by is asked for nowhere
-    named, devpath = bool(key) and len(key) <= KEY_MAX, ''
+    named, devpath = bool(key) and len(key) <= _smart.KEY_MAX, ''
     if named:
         # the device path of the newest sample under the key, where there is one
         devpath = db.smart_history_disk_of(cluster_id, node, disk=key)[1] or ''
@@ -2559,9 +2562,14 @@ def get_node_disk_smart_history_api(cluster_id, node):
         # the key the path goes by now, where anything was stored under it
         named = bool(key)
         key, devpath = key or '', devpath or ''
-    hours = sanitize_int(request.args.get('hours'), default=24, min_val=1, max_val=24 * 30)
+    hours = sanitize_int(request.args.get('hours'), default=24, min_val=1, max_val=24 * _smart.retention_days())
     limit = sanitize_int(request.args.get('limit'), default=2000, min_val=1, max_val=5000)
-    samples = db.smart_history(cluster_id, node, key, int(time.time()) - hours * 3600, limit) if named else []
+    # MK Dec 2026 (#1132) - the window on the clock the samples are stamped with, and closed at
+    # now: after the wall clock went back, rows dated ahead would take the newest places
+    now = int(_smart._now())
+    samples = db.smart_history(cluster_id, node, key, now - hours * 3600, limit, until=now) if named else []
+    for sample in samples:
+        sample['health'] = sample['health'] or None
     return jsonify({
         'cluster_id': cluster_id, 'node': node, 'disk': key, 'devpath': devpath,
         'hours': hours, 'count': len(samples), 'samples': samples
