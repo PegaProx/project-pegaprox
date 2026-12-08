@@ -418,6 +418,56 @@ def test_a_password_with_a_nul_is_refused(api, estate, monkeypatch, password):
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
+@pytest.mark.parametrize('password', ['$6$abcdefgh$xyz', '$1$salt$hash', '$2y$10$abcdefghijklmnop',
+                                      '$5$salt$hashvalue'],
+                         ids=['sha512', 'md5', 'bcrypt', 'sha256'])
+def test_a_password_shaped_like_a_hash_is_refused(api, estate, monkeypatch, password):
+    """PVE stores a cipassword shaped like a crypt() hash as that hash, so the customer could never
+    log in with what they typed."""
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, password=password)):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Password must not look like a password hash (such as one that starts with $6$)'},
+                   400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('password', ['$hunter2hunter2', 'pa$6$word42', '$6hunter2hunter2'])
+def test_a_password_with_a_dollar_that_is_no_hash_is_fine(api, estate, monkeypatch, password):
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, password=password)):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert estate['cluster_a'].update_vm_config.call_args.args[3]['cipassword'] == password
+
+
+@pytest.mark.parametrize('password', ['hunter2\nhunter2', 'hunter2hunter2\r', '\r\nhunter2hunter2'],
+                         ids=['lf', 'cr', 'crlf'])
+def test_a_password_with_a_line_break_is_refused(api, estate, monkeypatch, password):
+    """cipassword is a line of the VM config: PVE refuses a line break in it, but only once the
+    full clone is done."""
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, password=password)):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Password must not contain a line break'}, 400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('value', [float('inf'), float('-inf'), float('nan')], ids=['inf', 'minus_inf', 'nan'])
+@pytest.mark.parametrize('field', ['template', 'cores', 'memory', 'disk_gb'])
+def test_a_number_that_is_not_finite_is_a_400(api, estate, monkeypatch, field, value):
+    """JSON's Infinity reaches the form as float('inf'), which int() answers with OverflowError."""
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, **{field: value})):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Template / cores / memory / disk must be numbers'}, 400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
 @pytest.mark.parametrize('field,value,label', [
     ('hostname', ['web01'], 'Hostname'), ('hostname', {}, 'Hostname'),
     ('username', 1, 'User name'), ('ssh_key', False, 'SSH key')])

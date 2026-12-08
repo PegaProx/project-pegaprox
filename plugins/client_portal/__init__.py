@@ -799,6 +799,13 @@ def _portal_snapshot_policies():
     return {'policies': policies_out}
 
 
+# MK Dec 2026 - PVE takes a password shaped like a crypt() hash for that hash and stores it as
+# given (cipassword in qemu-server, the root password in pve-container), so the customer could
+# never log in with what they typed. The ids of both PVE patterns, and only their start.
+_HASH_SHAPED = re.compile(r'\$(?:1|2[axy]?|5|6)\$')
+_HASH_SHAPED_SAYS = 'Password must not look like a password hash (such as one that starts with $6$)'
+
+
 def _ct_create_options():
     """#556 — expose what a portal user is allowed to create (templates + limits) and
     their current tenant-quota usage, so the create form can render + pre-validate."""
@@ -859,7 +866,8 @@ def _create_ct():
         return {'error': 'Selected template is not allowed'}, 400
     try:
         cores = int(data.get('cores', 1)); memory = int(data.get('memory', 512)); disk = int(data.get('disk_gb', 8))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # OverflowError: JSON's Infinity, which int() cannot take
         return {'error': 'Cores / memory / disk must be numbers'}, 400
     max_cores = int(cc.get('max_cores', 2) or 2)
     max_mem = int(cc.get('max_memory_mb', 2048) or 2048)
@@ -879,6 +887,8 @@ def _create_ct():
     # PVE's crypt() would end the password at a NUL, root would get another one
     if '\x00' in password:
         return {'error': 'Password must not contain a NUL character'}, 400
+    if _HASH_SHAPED.match(password):
+        return {'error': _HASH_SHAPED_SAYS}, 400
 
     # --- tenant quota (block if enforced) ---
     # MK Sep 2026 - two ways past this. `if tenant_id:` skipped the whole check for an
@@ -1124,7 +1134,8 @@ def _vm_form(data, vc):
     try:
         template = int(data.get('template'))
         cores = int(data.get('cores', 1)); memory = int(data.get('memory', 1024)); disk = int(data.get('disk_gb', 8))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        # OverflowError: JSON's Infinity, which int() cannot take
         return None, ({'error': 'Template / cores / memory / disk must be numbers'}, 400)
     max_cores, max_mem, max_disk = _vm_caps(vc)
     if not (1 <= cores <= max_cores):   return None, ({'error': f'Cores must be between 1 and {max_cores}'}, 400)
@@ -1147,6 +1158,11 @@ def _vm_form(data, vc):
     # PVE's crypt() stops at a NUL, so the guest would get a shorter password
     if '\x00' in password:
         return None, ({'error': 'Password must not contain a NUL character'}, 400)
+    if _HASH_SHAPED.match(password):
+        return None, ({'error': _HASH_SHAPED_SAYS}, 400)
+    # cipassword is a line of the VM config, and PVE refuses one with a line break only after the clone
+    if '\r' in password or '\n' in password:
+        return None, ({'error': 'Password must not contain a line break'}, 400)
     sshkey = (data.get('ssh_key') or '').strip()
     # one OpenSSH public key on one line: cloud-init writes it to authorized_keys as is
     if sshkey and (len(sshkey) > 4096 or
