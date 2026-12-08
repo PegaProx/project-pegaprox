@@ -170,6 +170,7 @@ def estate(api, seed, monkeypatch):
 
     import pegaprox.utils.rbac as rbac
     monkeypatch.setattr(rbac, 'tenants_db', {}, raising=False)
+    monkeypatch.setattr(portal, '_vm_creates_running', {})
     target_vmid.reset_for_tests()
     yield made
     target_vmid.reset_for_tests()
@@ -642,6 +643,7 @@ def test_every_failure_drops_the_clone_holds_and_the_vmid(api, estate, monkeypat
     # a grow hold of a deleted VM goes by itself once its row is gone; nothing else stays
     assert [h for h in _holds() if not h['grow']] == []
     assert target_vmid.claimed('cluster_a') == set()
+    assert portal._vm_creates_running == {}
 
 
 def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
@@ -849,6 +851,43 @@ def test_two_creates_at_once_get_different_vmids(api, estate, seed, monkeypatch,
     first_id, second_id = (1000, 1001) if ranged else (105, 106)
     assert first['vmid'] == first_id and second[0]['vmid'] == second_id, (first, second)
     assert target_vmid.claimed('cluster_a') == set()
+
+
+def test_a_third_create_of_a_tenant_at_once_is_a_429(api, estate, seed, monkeypatch):
+    """A tenant without a quota could start any number of full clones, each holding its request
+    for up to 40 minutes. Two at once per tenant; another tenant is not held up by them."""
+    seed.tenant('t_two', ['cluster_a'])
+    seed.user('cust2', role='user', tenant_id='t_two')
+    m = estate['cluster_a']
+    inner = {}
+
+    def clone(*a, **kw):
+        if 'second' not in inner:
+            inner['second'] = None
+            with _as(api, 'cust', dict(VM_FORM, hostname='web02')):
+                inner['second'] = portal._create_vm()
+        elif 'third' not in inner:
+            # the first and the second are both cloning now
+            inner['third'] = None
+            inner['running'] = dict(portal._vm_creates_running)
+            with _as(api, 'cust', dict(VM_FORM, hostname='web03')):
+                inner['third'] = portal._create_vm()
+            with _as(api, 'cust2', dict(VM_FORM, hostname='other01')):
+                inner['other'] = portal._create_vm()
+        return {'success': True, 'data': 'UPID:pve1:clone'}
+    m.clone_vm.side_effect = clone
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        first = portal._create_vm()
+
+    assert inner['running'] == {'t_cust': 2}, inner
+    assert inner['third'] == ({'error': '2 VMs are already being created for your account - wait until '
+                                        'one of them is done', 'code': 'VM_CREATES_BUSY'}, 429), inner
+    assert inner['other']['success'] is True, inner
+    assert first['success'] is True and inner['second']['success'] is True, (first, inner)
+    # the third one cloned nothing: the first, the second and the other tenant's
+    assert [c.kwargs['name'] for c in m.clone_vm.call_args_list] == ['web01', 'web02', 'other01']
+    assert portal._vm_creates_running == {} and target_vmid.claimed('cluster_a') == set()
 
 
 @pytest.mark.parametrize('ranged', [False, True], ids=['pve_next_id', 'tenant_range'])

@@ -37,6 +37,34 @@ def _tenant_create_lock(tenant_id):
         return lk
 
 
+# MK Dec 2026 - a portal VM create is a full clone, and its request lasts until the clone and
+# the resize are done (up to 40 minutes). A tenant without a quota could start any number of
+# them, and a customer whose proxy timed out the first one starts another. So at most this
+# many per tenant at once, whatever the quota says.
+_VM_CREATES_AT_ONCE = 2
+_vm_creates_running = {}
+_vm_creates_guard = threading.Lock()
+
+
+def _vm_create_slot(tenant_id):
+    """Take one of the tenant's portal VM create slots; False when all of them are taken."""
+    with _vm_creates_guard:
+        n = _vm_creates_running.get(tenant_id, 0)
+        if n >= _VM_CREATES_AT_ONCE:
+            return False
+        _vm_creates_running[tenant_id] = n + 1
+        return True
+
+
+def _vm_create_slot_free(tenant_id):
+    with _vm_creates_guard:
+        n = _vm_creates_running.get(tenant_id, 0) - 1
+        if n > 0:
+            _vm_creates_running[tenant_id] = n
+        else:
+            _vm_creates_running.pop(tenant_id, None)
+
+
 PLUGIN_NAME = "Client Portal"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1263,11 +1291,10 @@ def _create_vm():
     form, refused = _vm_form(request.get_json(silent=True) or {}, vc)
     if refused:
         return refused
-    template, hostname = form['template'], form['hostname']
 
     from pegaprox.utils import rbac
     tenant_id = rbac.quota_tenant(user)
-    cluster_id = vc['cluster_id']; node = vc['node']
+    cluster_id = vc['cluster_id']
     try:
         in_tenant = _vm_target_in_tenant(user, cluster_id)
     except Exception:
@@ -1278,6 +1305,20 @@ def _create_vm():
                       f"tenant {tenant_id!r} - refusing")
         return {'error': 'VM creation is not configured for your account'}, 403
 
+    if not _vm_create_slot(tenant_id):
+        return {'error': f'{_VM_CREATES_AT_ONCE} VMs are already being created for your account - '
+                         f'wait until one of them is done', 'code': 'VM_CREATES_BUSY'}, 429
+    try:
+        return _clone_for_customer(username, tenant_id, vc, form)
+    finally:
+        _vm_create_slot_free(tenant_id)
+
+
+def _clone_for_customer(username, tenant_id, vc, form):
+    """_create_vm from the template check on, in one of the tenant's slots."""
+    from pegaprox.utils import rbac
+    template, hostname = form['template'], form['hostname']
+    cluster_id = vc['cluster_id']; node = vc['node']
     mgr = cluster_managers.get(cluster_id)
     if not mgr or not mgr.is_connected:
         return {'error': 'Target cluster is currently unavailable - try again shortly'}, 503
