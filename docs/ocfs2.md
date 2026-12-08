@@ -2675,8 +2675,13 @@ logged after the end of the newest repair of any datastore of the domain that ra
 (exit 0 or 1, also one that printed an error of its own), and says since when it counts. An
 inode still left, on that datastore or on another one, is logged again at the next orphan
 scan and shows again. A check frees nothing (with `-n` fsck.ocfs2 skips the orphan
-directories and asks nothing about them) and ends no count. In the lab a repair freed six
-orphans of 1257 MiB in 5 s, and no node logged a refusal after it.
+directories and asks nothing about them) and ends no count. The end of the repair comes
+from what the fsck node keeps: the result of its last run and the logs of its last two runs
+(`ocfs2-fsck-<storeid>.log` and `.log.1`, the end being when a log was written last). So it
+holds over a check afterwards and a restart of PegaProx. After two more runs of the same
+datastore on that node, the status keeps it only until PegaProx restarts; then the older
+refusals count again until the next repair or a reboot of the nodes. In the lab a repair
+freed six orphans of 1257 MiB in 5 s, and no node logged a refusal after it.
 
 ### Grow a datastore
 
