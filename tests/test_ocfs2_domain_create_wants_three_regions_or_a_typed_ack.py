@@ -88,3 +88,23 @@ def test_four_heartbeat_luns_at_half_on_each_of_two_arrays_name_both(env):
         'East and west would each carry half of the regions, and the outage of either one fences every node')
     p = plan(env, 'domain-create', dict(params, placement_ack=True))
     assert p.ok and p.facts['regions']['half_on_arrays'] == ['east', 'west']
+
+
+@pytest.mark.parametrize('target,arrays,count', [
+    # the target asked for: the heartbeat LUNs alone, the datastore LUN carries none
+    (3, ['', '', ''], 3),
+    # the default target, but an odd count over two arrays
+    (4, ['east', 'west', 'west'], 3),
+    (4, ['', '', ''], 4),
+    (5, ['', '', ''], 4),
+], ids=['target-3', 'two-arrays', 'target-4', 'target-5'])
+def test_the_plan_names_the_regions_its_own_region_plan_gives(env, target, arrays, count):
+    # the preflight counts with the default target and takes every LUN as able; the plan says
+    # what it adds, as its facts do
+    p = plan(env, 'domain-create', FR.create_params(hb=list(N.HB), arrays=arrays, array='east' if 'east' in arrays
+                                                    else '', region_target=target, placement_ack=True))
+    assert p.facts['regions']['count_after'] == count
+    (it,) = [i for i in p.items if i['code'] == 'regions_planned']
+    assert (it['count'], it['tolerance']) == (count, p.facts['regions']['tolerance_after'])
+    assert it['message'] == (f'{count} of these 4 LUN(s) would carry a heartbeat region; the domain then may lose '
+                             f'{p.facts["regions"]["tolerance_after"]} of them without fencing.')

@@ -695,12 +695,18 @@ def preflight(nodes, probes, cluster_nodes, *, cluster_name=None, max_nodes=MAX_
     if wwids:
         items.extend(_pve_allowlist_items(readable, wwids))
         from pegaprox.core import ocfs2_regions
-        k = ocfs2_regions.want_count(len(set(wwids)), REGION_TARGET)
-        items.append(item('regions_planned', 'info',
-                          f'{k} of these {len(set(wwids))} LUN(s) would carry a heartbeat region; the domain then may '
-                          f'lose {max(tolerance(k), 0)} of them without fencing.', count=k, tolerance=tolerance(k)))
+        items.append(regions_planned(ocfs2_regions.want_count(len(set(wwids)), REGION_TARGET), len(set(wwids))))
     return {'ok': not refused(items), 'items': items, 'budget': budget,
             'versions': {n: _vstr(v) for n, v in vers.items()}}
+
+
+def regions_planned(k, luns):
+    """The info that k of `luns` LUNs would carry a heartbeat region. The preflight counts with
+    the default target and takes every LUN as able to; a create plan says what its own region
+    plan chose (MK Dec 2026)."""
+    return item('regions_planned', 'info',
+                f'{k} of these {luns} LUN(s) would carry a heartbeat region; the domain then may lose '
+                f'{max(tolerance(k), 0)} of them without fencing.', count=k, tolerance=tolerance(k))
 
 
 def _node_preflight(node, p, ip, cluster_name):

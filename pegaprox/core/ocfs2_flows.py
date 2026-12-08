@@ -748,6 +748,10 @@ def _plan_domain_create(p, reaches):
     # the regions are picked with the standard threshold: a LUN's own paths fit the fast one
     # whenever they fit the standard one, since fast covers the budget of every LUN
     chosen, rp = ocfs2_regions.plan_domain_create(p, nodes, probes, threshold, data, hb, labels)
+    # the preflight's count takes the default region target and every LUN as able: the plan
+    # names what it chose, with the target asked for, in its place
+    planned = [ocfs2_eval.regions_planned(rp['count'], len(set(wwids)))] if rp['count'] else []
+    p.items = [x for i in p.items for x in (planned if i.get('code') == 'regions_planned' else [i])]
     dead = p.params.get('dead_time') or ocfs2_eval.DEAD_TIME_DEFAULT
     fast = ocfs2_eval.fast_dead_time(budget, counts=rp['per_array'], total=rp['count'], nodes=nodes,
                                      probes=probes)
