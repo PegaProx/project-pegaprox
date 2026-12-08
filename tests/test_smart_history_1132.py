@@ -848,6 +848,36 @@ def test_an_answer_that_says_nothing_is_no_sample(estate, db):
     assert _history(db)('lab', 'pve1', 'serial:ssda', 0) == []
 
 
+def test_a_disk_without_smart_and_a_failed_read_store_no_row(estate, db):
+    """What Proxmox VE really answers for them: API2/Disks.pm fills in health UNKNOWN where
+    smartctl said none, and since pve-storage 0d2df304 a failed read is 200 with only that.
+    A RAID volume, a USB bridge or a virtual disk would store a row of nulls every pass."""
+    pve = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
+    said = {
+        '/dev/sda': {'health': 'UNKNOWN'},                                     # the read failed
+        '/dev/sdb': {'health': 'UNKNOWN', 'type': None},                       # smartctl said nothing
+        '/dev/sdc': {'health': 'UNKNOWN', 'type': 'text',
+                     'text': 'Read SMART Data failed: scsi error badly formed scsi parameters\n'},
+        '/dev/sdd': {'health': 'unknown', 'type': 'ata', 'attributes': []},
+        # no health line, but values: a sample, with the health Proxmox VE filled in
+        '/dev/sde': dict(ATA, health='UNKNOWN'),
+        # a disk that says its SMART is off says something
+        '/dev/sdf': {'health': 'SMART Disabled', 'type': None},
+    }
+    pve.disks['pve1'] = [_disk(devpath) for devpath in said]
+    for devpath, answer in said.items():
+        pve.smart[('pve1', devpath)] = answer
+    estate.use(lab=pve)
+    summary = _pass(estate, settings=ON)
+    assert (summary['disks'], summary['rows'], summary['silent']) == (6, 2, 4)
+    history = _history(db)
+    for gone in ('sda', 'sdb', 'sdc', 'sdd'):
+        assert history('lab', 'pve1', 'serial:s' + gone, 0) == [], gone
+    sde, = history('lab', 'pve1', 'serial:ssde', 0)
+    assert (sde['health'], sde['reallocated']) == ('UNKNOWN', 37)
+    assert [r['health'] for r in history('lab', 'pve1', 'serial:ssdf', 0)] == ['SMART Disabled']
+
+
 def test_two_disks_of_a_node_that_go_by_one_name_are_left_out(estate, db):
     """Two disks with one serial, or one that is swapped for another under the same device
     name: one history would hold two disks, so neither gets a sample."""

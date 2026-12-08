@@ -26,7 +26,9 @@ answer comes, where the loop runs on gevent's hub.
 One request gives one sample (parse_smart): the health text, the percent of life left, the
 reallocated and the pending sectors, the media errors, the temperature and the hours run.
 What a disk does not say stays NULL, never 0; an answer that says nothing is no sample. A
-disk whose answer is empty or failed gets no sample in that pass. A disk goes by a name
+disk whose answer is empty or failed gets no sample in that pass, and neither does one that
+answers only health UNKNOWN: Proxmox VE says that of a disk without SMART and of a read
+that failed (_says_something). A disk goes by a name
 that survives a restart (disk_key): its by-id link, else its serial, else its device path;
 two disks of a node that would go by one name get no sample, the history would hold two.
 
@@ -401,9 +403,17 @@ _CUT = (_Timeout,) if _Timeout else ()
 
 
 def _says_something(sample):
-    """Whether an answer holds more than its shape: a disk that says nothing is no sample."""
-    return bool(sample['health']) or any(sample[k] is not None for k in (
-        'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'))
+    """Whether an answer holds more than its shape: a disk that says nothing is no sample.
+
+    UNKNOWN is the health Proxmox VE fills in where smartctl gave none, and since
+    pve-storage 0d2df304 also where the read failed (API2/Disks.pm smart answers 200 with
+    only that). Alone it says nothing of the disk: a RAID volume, a USB bridge or a virtual
+    disk would get a row of nulls every pass."""
+    if any(sample[k] is not None for k in (
+            'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours')):
+        return True
+    health = sample['health']
+    return bool(health) and health.upper() != 'UNKNOWN'
 
 
 def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
