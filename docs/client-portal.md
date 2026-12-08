@@ -21,7 +21,7 @@ change counts at once, no restart needed.
 | `custom_logo_url`, `theme_color` | none, `#e57000` | The look of the page |
 | `allow_iso_mount`, `iso_storage`, `allowed_isos` | off | Mounting an ISO: every ISO on the storage `iso_storage`, or the volumes listed |
 | `allow_destroy` | off | A customer may delete a guest of their own, after typing its name |
-| `allow_ct_create`, `ct_create` | off | Containers from the templates listed, on the cluster, node, storage and bridge given |
+| `allow_ct_create`, `ct_create` | off | Containers from the templates listed, on the cluster, node, storage and bridge given, see below |
 | `allow_vm_create`, `vm_create` | off | VMs cloned from the templates listed, see below |
 
 ## Customers create VMs from your templates
@@ -77,7 +77,7 @@ the create is refused.
 ### What a template needs
 
 The form offers a template when all of this holds, and the create checks it again on a
-fresh read of the cluster before it clones. (A template whose config cannot be read when
+fresh read of the cluster when it starts. (A template whose config cannot be read when
 the form loads is listed anyway; the create refuses it until it can be read.)
 
 - It is a QEMU template on the configured node, and its VMID is in `templates`.
@@ -89,7 +89,10 @@ the form loads is listed anyway; the create refuses it until it can be read.)
 - **It is yours.** No VM ACL row names it, it lies in no tenant's VMID range
   (`vmid_range_start` to `vmid_range_end` of any tenant), and it is in no pool. A template
   that is someone else's is left out, and the PegaProx log says why
-  (`vm_create template 9000 is left out: ...`).
+  (`vm_create template 9000 is left out: ...`). Whose template it is is asked once more
+  right before the clone, with the ACL table, the tenant table and the template's row read
+  again, so an ACL row, a range or a pool that came in while the create checked the quota
+  and picked the VMID still stops it.
 
 The list holds bare VMIDs. **Take a template out of `vm_create.templates` before you
 delete it or give its VMID to something else.** Until then a tenant that may create guests
@@ -103,8 +106,10 @@ range, outside the IDs of your templates, closes that too.
 - A full clone of the template (or a linked one), named after the hostname, with the
   description *Created via Client Portal by* and the customer's user name.
 - Its VMID from the tenant's VMID range, or the cluster's next free one when the tenant has
-  none. Proxmox VE confirms each ID before it is taken, and an ID another portal create or
-  an ESXi migration of this PegaProx is about to use is skipped.
+  none. Proxmox VE confirms each ID before it is taken, and an ID another portal create (of
+  a VM or a container) or an ESXi migration of this PegaProx is about to use is skipped. An
+  ESXi migration that asks for an ID a portal create holds is told that a client portal
+  create has it.
 - The cores and memory asked for, the template's sockets, the boot disk grown to the size
   asked for. The template's `vcpus` and its SSH keys are removed; the customer's key, if
   given, takes the place of the keys.
@@ -127,7 +132,8 @@ refuses the create with 503, in either mode.
 
 At most **two portal VM creates of one tenant run at the same time**, with a quota or
 without. A third gets 429 and the portal says that two are being created. For the default
-tenant that is two for all of its accounts together.
+tenant that is two for all of its accounts together. Any other 429, such as the API rate
+limit's, is shown with its own reason.
 
 ### The create takes as long as the clone
 
@@ -162,6 +168,35 @@ cluster, a failed one as failed.
 - A password shorter than 8 characters, with a NUL or a line break, or one that looks like a
   password hash (one that starts with `$6$`, `$5$`, `$1$` or `$2y$`, for example): Proxmox
   VE would store such a password as the hash, and the customer could not log in with it.
-- An SSH key that is not one OpenSSH public key on one line.
+- An SSH key that is not one OpenSSH public key on one line, and one with a control
+  character or a Unicode line or paragraph separator in it. Proxmox VE writes the key into
+  the Cloud-Init user data as a YAML line, and YAML ends a line at those too.
 - Cores, memory or disk outside the limits above, or a disk smaller than the template's
   boot disk.
+
+## Customers create containers
+
+With `allow_ct_create` on and `cluster_id` and `node` set in `ct_create`, the portal shows a
+**+ Container** button. The customer picks one of the container templates listed in
+`templates` (their volume IDs, `storage:vztmpl/file.tar.zst`) and sets the hostname, cores,
+memory, disk size and the root password, within `max_cores`, `max_memory_mb` and
+`max_disk_gb`. The container goes to `storage` with one network card on `bridge`, set to
+DHCP. The form has no SSH key field.
+
+- The cluster has to be one the customer can reach (any cluster for the default tenant);
+  without that the create is refused.
+- **Its ID comes from the tenant's VMID range**, or the cluster's next free one when the
+  tenant has none, picked the way a portal VM's is: Proxmox VE confirms it, and an ID a
+  portal VM create or an ESXi migration of this PegaProx is about to use is skipped. A
+  range with no free ID left refuses the create with 403.
+- It counts against the tenant quota from the check on, as a VM does. A blocking quota
+  refuses what does not fit, and a quota that cannot be checked refuses the create with 503,
+  in either mode: the check failed, or, with a blocking quota, a cluster the quota counts
+  did not answer.
+- It gets a VM ACL row of its own for the customer, so it shows in their portal. If writing
+  that row fails, the container stays without an owner: Proxmox VE is still creating it,
+  so PegaProx does not remove it as it removes a VM. The customer is told to contact you,
+  and the audit log has a `portal.ct_create_failed` line with its ID. Every container that
+  worked leaves a `portal.ct_created` line.
+- The portal's request ends once Proxmox VE has taken the create, not when the container
+  is ready, so no proxy timeout gets in the way.
