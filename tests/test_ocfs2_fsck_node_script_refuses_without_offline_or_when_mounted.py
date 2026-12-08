@@ -13,6 +13,9 @@ bash with stub commands:
     with anything but 0 the run is stopped, never done: fsck.ocfs2 exits 1 when interrupted
   * the result is one file written whole with the hold's id: running, then done with the
     exit of fsck, stopped, or refused with the reason; the log of the run before is kept
+  * a lock domain an OCFS2 tool left in dlmfs, which keeps the node in the DLM domain of the
+    volume, is named with its lock files and the way out, as the free check of the job names
+    it; the whole reason reaches the job and the status
 
 MK Dec 2026
 """
@@ -24,7 +27,7 @@ import pytest
 
 from _ocfs2_node import CLUSTER, DATA, DATA_UUID, HB, NODES, REGIONS, THICK, dm_of
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, domain_conf_v2, store_conf_v2
-from pegaprox.core import ocfs2_files as F
+from pegaprox.core import ocfs2_eval as E, ocfs2_files as F, ocfs2_probe as P, ocfs2_steps as T
 
 MP = f'/mnt/pve/{STOREID}'
 DEV = f'/dev/disk/by-id/dm-uuid-mpath-{DATA}'
@@ -217,3 +220,63 @@ def test_the_cluster_conf_of_a_region_change_is_taken_with_either_hash(node):
         [old_conf, F.sha256(conf)], [old_cfs, F.sha256(F.configfs_text(CLUSTER, 61, NODE_ROWS, regions))]))
     out = _fsck(node)
     assert out.returncode == 0, out.stdout
+
+
+# --- a lock domain left in dlmfs ---------------------------------------------------------------
+
+# what a tunefs.ocfs2 killed during an online grow left: the online resize lock, the superblock
+# lock and the lock of its own context
+LEFT = ('tunefs-online-resize-lock', 'S000000000000000000000200000000', '.25a50d1ba69e70e2')
+WAY_OUT = (f'this node is still in the DLM domain of {STOREID}: dlmfs still holds its lock domain /dlm/{DATA_UUID} '
+           f'(3 lock file(s)), which a tunefs.ocfs2 or another OCFS2 tool left that did not end. With no OCFS2 tool '
+           f'running here, rm -r /dlm/{DATA_UUID} takes it away, as o2cb does when it goes offline; or reboot the node')
+
+
+def _left(node):
+    node.f(f'sys/kernel/debug/o2dlm/{DATA_UUID}/dlm_state', '')
+    for name in LEFT:
+        node.f(f'dlm/{DATA_UUID}/{name}', '')
+
+
+def _step(node, call):
+    out = node.run_text(T.script(call.step), data=call.data, timeout=120)
+    return T.parse(call, out.returncode, out.stdout, out.stderr)
+
+
+def test_a_lock_domain_left_in_dlmfs_is_named_with_the_way_out_and_left_alone(node):
+    _left(node)
+    out = _fsck(node)
+    assert out.returncode == 2 and WAY_OUT in out.stdout and node.called('fsck.ocfs2') == [], out.stdout
+    assert _result(node)['REASON'] == WAY_OUT
+    # the unit only reads: the lock domain stays for whoever takes it away
+    assert sorted(os.listdir(node.path(f'dlm/{DATA_UUID}'))) == sorted(LEFT)
+    # the free check of the job says the same
+    free = _step(node, T.fsck('free', STOREID, wwid=DATA, uuid=DATA_UUID, slotmap=True))
+    assert not free['ok'] and free['error'] == WAY_OUT
+
+
+def test_a_dlm_domain_without_one_in_dlmfs_is_refused_as_before(node):
+    node.f(f'sys/kernel/debug/o2dlm/{DATA_UUID}/dlm_state', '')
+    out = _fsck(node)
+    assert out.returncode == 2 and _result(node)['REASON'] == f'this node is still in the DLM domain of {STOREID}'
+
+
+def test_the_whole_reason_reaches_the_status_step_and_the_status(node):
+    _left(node)
+    _fsck(node)
+    res = _step(node, T.fsck('status', STOREID, offline_id='0123456789abcdef'))
+    assert res['ok'] and res['ours'] and res['result']['REASON'] == WAY_OUT, res
+    off = {'held': True, 'running': [], 'differs': False, 'since': 1764547200, 'node': 'node1', 'reason': 'fsck',
+           'mode': 'check', 'result': res['result']}
+    (it,) = E._offline_items(STOREID, off)
+    assert it['message'].endswith(f'fsck refused to run on node1: {WAY_OUT}'), it['message']
+    # the unit cuts a reason where the status step stops reading one
+    reason = 'x' * P.FSCK_REASON_MAX
+    with open(node.path(RESULT)) as fh:
+        text = fh.read()
+    for extra, ok in (('', True), ('x', False)):
+        with open(node.path(RESULT), 'w') as fh:
+            fh.write(re.sub(r'(?m)^REASON=.*$', 'REASON=' + reason + extra, text))
+        assert _step(node, T.fsck('status', STOREID, offline_id='0123456789abcdef'))['ok'] is ok
+    with open(os.path.join(PKG, 'ocfs2-fsck')) as fh:
+        assert '"${why:0:%d}"' % P.FSCK_REASON_MAX in fh.read()

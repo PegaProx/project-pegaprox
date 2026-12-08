@@ -35,7 +35,8 @@ import secrets
 import time
 from urllib.parse import quote
 
-from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_files, ocfs2_flows as FL, ocfs2_jobs, ocfs2_state, ocfs2_steps
+from pegaprox.core import nodejobs, ocfs2_eval, ocfs2_files, ocfs2_flows as FL, ocfs2_jobs, ocfs2_probe, ocfs2_state
+from pegaprox.core import ocfs2_steps
 from pegaprox.background import ocfs2_health
 
 log = logging.getLogger(__name__)
@@ -768,7 +769,7 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
         FL._sleep(FSCK_POLL_S)
     state, rc = res.get('STATE'), _result_rc(res)
     if state == 'refused':
-        why = f"fsck refused on {node}: {str(res.get('REASON') or 'see its log')[:200]}"
+        why = f"fsck refused on {node}: {str(res.get('REASON') or 'see its log')[:ocfs2_probe.FSCK_REASON_MAX]}"
         if rollback:
             # the node script refuses before fsck.ocfs2 runs: nothing was changed
             trail.undo, trail.settled = saved, None

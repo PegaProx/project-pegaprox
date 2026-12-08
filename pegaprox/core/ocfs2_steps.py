@@ -2685,7 +2685,7 @@ case ${DOC[ACTION]} in
       while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
         [ "$n" -le 16 ] || _fail "$RESULT is longer than the fsck unit writes it"
-        [[ $line =~ ^[A-Z][A-Z0-9_]{0,31}=[[:print:]]{0,200}$ ]] || _fail "line $n of $RESULT is none the fsck unit writes"
+        [[ $line =~ ^[A-Z][A-Z0-9_]{0,31}=[[:print:]]{0,__REASON_MAX__}$ ]] || _fail "line $n of $RESULT is none the fsck unit writes"
         printf 'result %s\n' "$line"
       done < <(head -c 4096 -- "$ROOT$RESULT")
     else
@@ -2694,7 +2694,7 @@ case ${DOC[ACTION]} in
     if [ -f "$ROOT$FLOG" ]; then tail -n 30 -- "$ROOT$FLOG" 2>/dev/null | _log; fi
     _end ok 0 ;;
 esac
-'''
+'''.replace('__REASON_MAX__', str(P.FSCK_REASON_MAX))
 
 # More node slots on a datastore that no node has mounted: tunefs.ocfs2 -N on the one node
 # the job picked, after the same proof the fsck unit asks for (map, superblock, no mount here,
@@ -4009,7 +4009,7 @@ _LINES = {
         'free': re.compile(rf'^free ({_SID})$'),
         'started': re.compile(rf'^started ({_SID})$'),
         'unit': re.compile(r'^unit ([a-z-]{1,20})$'),
-        'result': re.compile(rf'^result ([A-Z][A-Z0-9_]{{0,31}})=({_SAFE}{{0,200}})$'),
+        'result': re.compile(rf'^result ([A-Z][A-Z0-9_]{{0,31}})=({_SAFE}{{0,{P.FSCK_REASON_MAX}}})$'),
         'noresult': re.compile(r'^noresult$'),
     },
     'subdisk': {

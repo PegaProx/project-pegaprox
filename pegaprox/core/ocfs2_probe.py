@@ -255,6 +255,9 @@ PP_FILE_MAX = 32768
 PP_KEYS_MAX = 64
 RESULT_FILE_MAX = 4096          # an fsck result, a trim state
 RESULT_KEYS_MAX = 16
+# the reason of a refused fsck as its unit writes it: the lock domain left in dlmfs, with the
+# way out, takes about 400 characters
+FSCK_REASON_MAX = 512
 
 # what the next boot of a node needs of OCFS2 (modinfo resolves them through modules.dep)
 BOOT_MODULES = ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm',

@@ -7,8 +7,8 @@ API, and a mount unit that refuses a datastore its conf holds offline, as ocfs2-
   fsck start    refused unless the conf holds this very OFFLINE_ID for this node and the unit
                 is idle; then the unit runs as Cluster.fsck_run says: {'rc', 'polls' (status
                 reads it still runs for), 'state' (done | refused | stopped | lost | never),
-                'problems' (the lines fsck asked about, 0 by default; None leaves PROBLEMS and
-                FIXED out, as node scripts before bundle 6 did)}
+                'reason' (of a refusal), 'problems' (the lines fsck asked about, 0 by default;
+                None leaves PROBLEMS and FIXED out, as node scripts before bundle 6 did)}
   fsck status   the unit's state, the result file (FORMAT=1 keys) or noresult
 
 Cluster.fsck_confs keeps (node, conf) as each start saw it, Cluster.fsck_started (node,
@@ -100,7 +100,8 @@ def _fsck(shell, doc):
                     'MODE': conf.get('FSCK_MODE'), 'NODE': node, 'START': str(FF.EPOCH), 'END': '', 'RC': '',
                     'REASON': ''}
             if run['state'] == 'refused':
-                n.results[sid] = dict(base, STATE='refused', REASON='the slot map names node3', END=str(FF.EPOCH))
+                n.results[sid] = dict(base, STATE='refused', REASON=run.get('reason', 'the slot map names node3'),
+                                       END=str(FF.EPOCH))
                 n.fsck_units[sid] = 'failed'
             else:
                 n.results[sid] = base

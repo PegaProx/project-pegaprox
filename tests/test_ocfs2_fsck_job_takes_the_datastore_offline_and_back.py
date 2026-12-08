@@ -161,6 +161,19 @@ def test_a_run_the_node_script_refuses_takes_everything_back(env):
     _back(env)
 
 
+def test_a_refusal_with_the_way_out_reaches_the_job_whole(env):
+    # the unit's reason of a lock domain left in dlmfs, which ends with what to do
+    way = ('this node is still in the DLM domain of ocfsdata: dlmfs still holds its lock domain /dlm/'
+           + 'B' * 32 + ' (3 lock file(s)), which a tunefs.ocfs2 or another OCFS2 tool left that did not end. With '
+           'no OCFS2 tool running here, rm -r /dlm/' + 'B' * 32 + ' takes it away, as o2cb does when it goes '
+           'offline; or reboot the node')
+    env.c.fsck_run = {'state': 'refused', 'reason': way}
+    row = run_job(env, 'datastore-fsck', _p())
+    assert row['state'] == 'failed' and 'rolled back' in row['error'], row
+    assert any(s['step'] == 'fsck' and s['message'].endswith(way) for s in row['steps']), row['steps']
+    assert 'rm -r /dlm/' + 'B' * 32 + ' takes it away' in row['error']
+
+
 def test_a_unit_that_never_runs_is_taken_back_after_its_grace(env):
     env.c.fsck_run = {'state': 'never'}
     # a clean result of an earlier hold is no run of this one

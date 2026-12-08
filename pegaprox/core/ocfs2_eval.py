@@ -2739,7 +2739,7 @@ def _offline_items(sid, off):
     if res.get('STATE') == 'refused':
         return [item('datastore_offline', 'warning',
                      f"{sid} is offline for {off['reason']} since {since}, and fsck refused to run on {node}: "
-                     f"{str(res.get('REASON') or 'see its log')[:160]}", **where)]
+                     f"{str(res.get('REASON') or 'see its log')[:ocfs2_probe.FSCK_REASON_MAX]}", **where)]
     if res.get('STATE') == 'stopped':
         if off['mode'] == 'check':
             return [item('datastore_offline', 'warning',
