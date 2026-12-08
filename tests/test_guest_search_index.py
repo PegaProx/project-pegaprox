@@ -476,6 +476,20 @@ def test_the_nics_come_in_their_order():
     assert got['ips'] == [('net2', '10.0.2.1'), ('net10', '10.0.10.1')]
 
 
+def test_a_key_of_thousands_of_digits_does_not_cost_the_guest_its_entry(index):
+    """Python reads no number of more than 4300 digits. A config key that long (no
+    Proxmox VE writes one) is put last; the MAC, the notes and the disks of the config
+    are taken as from any other."""
+    from pegaprox.background.guest_index import parse_config
+    cfg = {'net0': 'virtio=BC:24:11:00:00:01,bridge=vmbr0', 'description': 'kept',
+           'scsi0': 'local-lvm:vm-100-disk-0,size=8G', 'net' + '9' * 5000: 'virtio=BC:24:11:00:00:02'}
+    got = parse_config('qemu', cfg)
+    assert [m[0] for m in got['macs']][0] == 'net0' and got['notes'] == 'kept'
+    index.ingest('c1', 'qemu', 100, cfg)
+    entry = index.snapshot('c1').get(('qemu', 100))
+    assert entry and entry['notes'] == 'kept' and [d['slot'] for d in entry['disks']] == ['scsi0']
+
+
 def test_long_notes_are_cut(index):
     index.ingest('c1', 'qemu', 100, {'description': 'x' * 10000})
     assert len(index.snapshot('c1')[('qemu', 100)]['notes']) == index.NOTES_MAX

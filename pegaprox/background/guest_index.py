@@ -139,8 +139,9 @@ def _addresses(value, keys):
 
 
 def _in_order(key):
-    # net2 before net10
-    m = re.match(r'(\D*)(\d+)$', key)
+    # net2 before net10. A key of more digits than Proxmox writes sorts by its text:
+    # int() refuses a number of thousands of digits
+    m = re.match(r'(\D*)(\d{1,18})$', key)
     return (m.group(1), int(m.group(2))) if m else (key, -1)
 
 
