@@ -264,6 +264,20 @@ RESULT_KEYS_MAX = 16
 # the reason of a refused fsck as its unit writes it: the lock domain left in dlmfs, with the
 # way out, takes about 400 characters
 FSCK_REASON_MAX = 512
+# MK Dec 2026 - an error fsck.ocfs2 1.8.8 prints of its own, outside the "[CODE] ... ? y" lines
+# of the problems it asks about, and goes on after: com_err's "<who>: <error> <what>", the who
+# a pass (pass0 to pass5, pass1b to pass1d), a source file (extent.c), a function
+# (o2fsck_icount_delta) or fsck.ocfs2 itself, and the two plain lines it prints when fix_dot_dot
+# found no '..' and when journals could not be replayed. In the lab a repair logged
+# "o2fsck_icount_delta: Internal logic failure while droping icount from 0 bt -1 for inode N"
+# for the '..' of an orphaned directory whose parent was gone, and still exited 0. A form
+# both re and grep -E take, without a quote: the step scripts and the probe put it in quotes
+FSCK_OWN_ERROR = (r'^([a-z_][a-z0-9_]*(\.[a-z0-9]+)?|journal recovery): '
+                  r'|^Didn.t find a .\.\.. entry to fix'
+                  r'|^\*\*\* There were problems replaying journals')
+# how many of those lines the fsck status hands the job, each cut to this many characters
+FSCK_OWN_NAMED = 5
+FSCK_OWN_LINE_MAX = 200
 
 # what the next boot of a node needs of OCFS2 (modinfo resolves them through modules.dep)
 BOOT_MODULES = ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm',
@@ -831,12 +845,19 @@ _pp_conf() {
   else
     echo 'dir 0'
   fi
-  # what the fsck unit left of its last run
+  # what the fsck unit left of its last run, and how many errors of its own fsck.ocfs2 printed
+  # in the log of that run (- where it cannot be read)
+  local l c
   for f in /var/lib/pegaprox/ocfs2-fsck-*.result; do
     [ -f "$f" ] || continue
     n=${f##*/ocfs2-fsck-}; n=${n%.result}
     printf 'result %s\n' "${n//[![:graph:]]/?}"
     _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+    l=/var/log/pegaprox/ocfs2-fsck-$n.log
+    [ -f "$l" ] || continue
+    c=$(grep -c -E -e '%%FSCK_OWN_ERROR%%' -- "$l" 2>/dev/null) || true
+    case $c in ''|*[!0-9]*) c=- ;; esac
+    printf 'ownerr %s %s\n' "${n//[![:graph:]]/?}" "$c"
   done
 }
 # the state file of the heartbeat watch, as it is; the clock is the node's own, to tell a
@@ -1238,6 +1259,7 @@ def _filled(text):
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
                      ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS), ('QEMU_MAX', QEMU_MAX),
                      ('TAINT_BAD_PAGE', TAINT_BAD_PAGE), ('DLM_SLAB_LEAK', DLM_SLAB_LEAK),
+                     ('FSCK_OWN_ERROR', FSCK_OWN_ERROR),
                      ('LOCKSTATE_AWK', LOCKSTATE_AWK), ('QEMU_AWK', QEMU_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
     left = re.search(r'%%[A-Z_]+%%', text)
@@ -2507,19 +2529,29 @@ def _kv_files(lines, heads):
     return out
 
 
-@_defaults(files={}, results={})
+@_defaults(files={}, results={}, own_errors={})
 def parse_pp_conf(sec):
     """files {name: {KEY: value}} of /etc/pegaprox/ocfs2/*.conf ({} when the directory is not
     there), results {storeid: {KEY: value}} of what the fsck unit left of its last run
-    (/var/lib/pegaprox/ocfs2-fsck-<storeid>.result). A value longer than PP_VALUE_MAX is None
-    (unknown), never cut short; a file over PP_FILE_MAX bytes or PP_KEYS_MAX keys makes the
-    section unknown."""
+    (/var/lib/pegaprox/ocfs2-fsck-<storeid>.result), own_errors {storeid: int|None} the lines
+    of FSCK_OWN_ERROR in the log of that run, for each result whose log is there (None: it
+    could not be read). A value longer than PP_VALUE_MAX is None (unknown), never cut short; a
+    file over PP_FILE_MAX bytes or PP_KEYS_MAX keys makes the section unknown."""
     lines, bad = _body(sec, parse_pp_conf.defaults)
     if bad:
         return bad
     if not lines or lines[0] not in ('dir 0', 'dir 1'):
         raise _Odd('first line')
-    got = _kv_files(lines[1:], ('file', 'result') if lines[0] == 'dir 1' else ('result',))
+    own, rest = {}, []
+    for line in lines[1:]:
+        parts = line.split(' ')
+        if parts[0] != 'ownerr':
+            rest.append(line)
+        elif len(parts) != 3 or not _STOREID.match(parts[1]) or parts[1] in own:
+            raise _Odd('ownerr')
+        else:
+            own[parts[1]] = int(parts[2]) if parts[2].isdigit() and len(parts[2]) <= 9 else None
+    got = _kv_files(rest, ('file', 'result') if lines[0] == 'dir 1' else ('result',))
     files, results = {}, {}
     for (head, name), kv in got.items():
         if head == 'file':
@@ -2528,7 +2560,7 @@ def parse_pp_conf(sec):
             raise _Odd('result file')
         else:
             results[name] = kv
-    return _blank('ok', files=files, results=results)
+    return _blank('ok', files=files, results=results, own_errors={s: n for s, n in own.items() if s in results})
 
 
 @_defaults(present=None, states={})

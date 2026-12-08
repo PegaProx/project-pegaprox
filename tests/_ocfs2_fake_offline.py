@@ -9,8 +9,9 @@ API, and a mount unit that refuses a datastore its conf holds offline, as ocfs2-
                 reads it still runs for), 'state' (done | refused | stopped | lost | never),
                 'reason' (of a refusal), 'problems' (the lines fsck asked about, 0 by default;
                 None leaves PROBLEMS and FIXED out, as node scripts before bundle 6 did),
-                'cosmetic' (COSMETIC, of those)}
-  fsck status   the unit's state, the result file (FORMAT=1 keys) or noresult
+                'cosmetic' (COSMETIC, of those), 'own' (the lines fsck.ocfs2 printed of its own)}
+  fsck status   the unit's state, the result file (FORMAT=1 keys) or noresult, and once a run
+                started the errors of its own in its log (ownerrs, the first ones as ownerr)
 
 Cluster.fsck_confs keeps (node, conf) as each start saw it, Cluster.fsck_started (node,
 storeid, mode) of each run, and Cluster.fsck_start_refuse makes the start refuse.
@@ -59,6 +60,7 @@ def _finish(c, node, sid):
         node.results[sid].update(PROBLEMS=str(problems), FIXED=str(problems if repair else 0))
         if run.get('cosmetic') is not None:
             node.results[sid]['COSMETIC'] = str(run['cosmetic'])
+    node.fsck_own[sid] = list(run.get('own') or ())
     node.fsck_units[sid] = 'inactive' if state == 'done' and rc in (0, 1) else 'failed'
 
 
@@ -110,6 +112,8 @@ def _fsck(shell, doc):
                 n.results[sid] = base
                 n.fsck_units[sid] = 'activating'
                 n.fsck_pending[sid] = run
+                # the unit starts a new log
+                n.fsck_own[sid] = []
         return shell._frame('fsck', [f'started {sid}', f"unit {n.fsck_units.get(sid, 'inactive')}"])
     run = n.fsck_pending.get(sid)
     if run is not None:
@@ -117,7 +121,9 @@ def _fsck(shell, doc):
             _finish(c, n, sid)
         else:
             run['polls'] -= 1
-    return shell._frame('fsck', [f"unit {n.fsck_units.get(sid, 'inactive')}"] + _result_lines(n, sid))
+    own = n.fsck_own.get(sid)
+    told = [] if own is None else [f'ownerrs {len(own)}'] + [f'ownerr {ln}' for ln in own[:5]]
+    return shell._frame('fsck', [f"unit {n.fsck_units.get(sid, 'inactive')}"] + _result_lines(n, sid) + told)
 
 
 def _slots(shell, doc):

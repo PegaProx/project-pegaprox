@@ -422,6 +422,8 @@ def _plan_fsck(p, reaches):
                 if off['rc'] is not None and off.get('problems') else
                 f"the last run ended with exit {off['rc']}" if off['rc'] is not None else
                 f"the last run was {str(res.get('STATE')).lower()}" if res.get('STATE') else 'no run of it ended')
+        if off.get('own_errors'):
+            last += f", and {ocfs2_eval.own_said(off['own_errors'])}"
         p.add(_item('datastore_offline', 'info', f"{sid} is held offline for {off['reason']} already; {last}. The "
                                                  f"check takes it over with a hold of its own."))
     _region_refusal(p, d, ds, probes, nodes, mode=mode)
@@ -570,6 +572,15 @@ def _unclean_text(out, mode, sid, node):
     if kind == 'done' and mode == 'check' and out.get('problems') and rc in (0, 1):
         return (f"fsck {ocfs2_eval.fsck_said(rc, out['problems'], out.get('fixed'), 'check')}: {sid} stays offline; "
                 f"run a repair, or mount it with release. The log is {log_path} on {node}.")
+    if kind == 'done' and out.get('own_errors') and rc in (0, 1):
+        # a repair that ends as if all went well, but with an error of fsck.ocfs2 itself: the
+        # check that follows tells, and brings it back when it finds nothing
+        way = ('run a repair, or mount it with release' if mode == 'check' else
+               'run Check filesystem on it (a check, which changes nothing), and PegaProx mounts it again once the '
+               'check finds nothing and logs no such error')
+        return (f"fsck {ocfs2_eval.fsck_said(rc, out.get('problems'), out.get('fixed'), mode)}, but "
+                f"{ocfs2_eval.own_said(out['own_errors'])} besides the problems it asked about, so whether {sid} is "
+                f"sound is not told: it stays offline; {way}. The log is {log_path} on {node}.")
     if kind == 'stopped':
         return (f'The unit was stopped before fsck ended (exit {rc}): {sid} stays offline; run the '
                 + ('check' if mode == 'check' else 'repair') + ' again.')
@@ -775,14 +786,23 @@ def _check(run, trail, shells, ds, hold, rollback, mgr=None):
             trail.undo, trail.settled = saved, None
             raise nodejobs.StepFailed('fsck', why)
         return {'kind': 'never', 'rc': None, 'clean': False, 'result': res, 'why': why}
-    clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'])
+    # MK Dec 2026 - the unit counts only the problems fsck asked about; an error fsck.ocfs2
+    # printed of its own (an internal logic failure) the status read from the whole log
+    own = st.get('own_errors') if state == 'done' else None
+    clean, problems, fixed = ocfs2_eval.fsck_verdict(res, hold['mode'], own)
     clean = bool(clean) and rc in CLEAN_RC.get(res.get('MODE') or hold['mode'], ())
     cosmetic = res.get('COSMETIC')
     if isinstance(cosmetic, str) and cosmetic.isdigit() and int(cosmetic):
         run.log('fsck', 'ok', f'fsck also listed {int(cosmetic)} item(s) of the kinds a datastore in use always '
                               f'shows (empty allocator chains, a directory without its index): no data at risk, '
                               f'they do not count')
-    return {'kind': state, 'rc': rc, 'clean': clean, 'result': res, 'problems': problems, 'fixed': fixed}
+    if own:
+        named = list(st.get('own_lines') or ())
+        more = f' (and {own - len(named)} more)' if own > len(named) else ''
+        run.log('fsck', 'warning', f"{ocfs2_eval.own_said(own)} besides the problems it asked about: "
+                                   f"{'; '.join(named) or 'see its log'}{more}")
+    return {'kind': state, 'rc': rc, 'clean': clean, 'result': res, 'problems': problems, 'fixed': fixed,
+            'own_errors': own}
 
 
 # ---------------------------------------------------------------------------

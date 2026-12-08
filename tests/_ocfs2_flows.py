@@ -116,6 +116,7 @@ class Node:
         self.ha_marker = False         # the gate asked HA for maintenance of this node
         self.fsck_units = {}           # storeid -> active state of its pegaprox-ocfs2-fsck@ unit
         self.results = {}              # storeid -> {KEY: value} of its last fsck run here
+        self.fsck_own = {}             # storeid -> the errors fsck.ocfs2 printed of its own in that run's log
         self.trim_states = {}          # storeid -> what its last daily trim here kept
         self.san_runs = 0              # how often the SAN unit ran its script, not a start of an active one
 
@@ -208,6 +209,8 @@ class Node:
             o['pp_conf'] += [f'kv {ln}' for ln in self.files[f].splitlines() if re.match(r'^[A-Z][A-Z0-9_]*=', ln)]
         for sid, kv in sorted(self.results.items()):
             o['pp_conf'] += [f'result {sid}'] + [f'kv {k}={v}' for k, v in kv.items()]
+            if sid in self.fsck_own:
+                o['pp_conf'].append(f'ownerr {sid} {len(self.fsck_own[sid])}')
         base = N.bodies(self.i, mounted=False, pkgs={p: None for p in c.missing.get(self.name, ())}, pve=c.pve.get(self.name))
         bd = [ln for ln in base['blockdev'] if ln != 'done' and not ln.startswith('mnt 0:25')]
         bd += [f"mnt 252:{N.dm_of(self.i, w).split('-')[1]}" for w in self.mounts.values()] + ['done']

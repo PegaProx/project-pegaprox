@@ -2616,7 +2616,8 @@ _end ok 0
 # the volume (no mount at the mountpoint or of the map, no DLM domain of it, no fsck unit
 # running), and on the node that runs the check the slot map on the LUN says no node anywhere
 # has it mounted. start: the fsck unit of this very hold, on the node the hold names; it never
-# stops one. status: the unit's state, the result file and the tail of the log.
+# stops one. status: the unit's state, the result file, how many errors of its own fsck.ocfs2
+# printed in the whole log (P.FSCK_OWN_ERROR) with the first of them, and the tail of the log.
 _FSCK = r'''_key() {
   case $1 in
     ACTION) echo '^(free|start|status)$' ;;
@@ -2727,10 +2728,21 @@ case ${DOC[ACTION]} in
     else
       printf 'noresult\n'
     fi
-    if [ -f "$ROOT$FLOG" ]; then tail -n 30 -- "$ROOT$FLOG" 2>/dev/null | _log; fi
+    if [ -f "$ROOT$FLOG" ]; then
+      # the errors fsck.ocfs2 printed of its own, besides the problems it asked about: the
+      # unit counts only those, and the tail below may not reach back to them
+      c=$(grep -c -E -e '__OWN__' -- "$ROOT$FLOG" 2>/dev/null) || true
+      case $c in ''|*[!0-9]*) c=- ;; esac
+      printf 'ownerrs %s\n' "$c"
+      while IFS= read -r line; do
+        printf 'ownerr %s\n' "$(_safe "${line:0:__OWN_LINE__}")"
+      done < <(grep -m __OWN_NAMED__ -E -e '__OWN__' -- "$ROOT$FLOG" 2>/dev/null || true)
+      tail -n 30 -- "$ROOT$FLOG" 2>/dev/null | _log
+    fi
     _end ok 0 ;;
 esac
-'''.replace('__REASON_MAX__', str(P.FSCK_REASON_MAX))
+'''.replace('__REASON_MAX__', str(P.FSCK_REASON_MAX)).replace('__OWN_NAMED__', str(P.FSCK_OWN_NAMED)) \
+    .replace('__OWN_LINE__', str(P.FSCK_OWN_LINE_MAX)).replace('__OWN__', P.FSCK_OWN_ERROR)
 
 # More node slots on a datastore that no node has mounted: tunefs.ocfs2 -N on the one node
 # the job picked, after the same proof the fsck unit asks for (map, superblock, no mount here,
@@ -3737,7 +3749,9 @@ def fsck(action, storeid, *, wwid=None, uuid=None, slotmap=False, offline_id=Non
     """The offline work of a datastore on one node: 'free' (wwid and uuid of its volume;
     slotmap also asks the slot map on the LUN, on the node that runs the check), 'start' (the
     fsck unit of the hold offline_id, on the node it names) or 'status' (the unit, the result,
-    the log; offline_id tells the parser which result is this hold's)."""
+    the log; offline_id tells the parser which result is this hold's; own_errors the lines of
+    P.FSCK_OWN_ERROR in the whole log, None where it could not be read or there is none, and
+    own_lines the first P.FSCK_OWN_NAMED of them)."""
     sid = _checked(F.check_storeid, storeid)
     if action == 'free':
         w, u = _checked(F.check_wwid, wwid), _checked(F.check_region, uuid)
@@ -4050,6 +4064,8 @@ _LINES = {
         'unit': re.compile(r'^unit ([a-z-]{1,20})$'),
         'result': re.compile(rf'^result ([A-Z][A-Z0-9_]{{0,31}})=({_SAFE}{{0,{P.FSCK_REASON_MAX}}})$'),
         'noresult': re.compile(r'^noresult$'),
+        'ownerrs': re.compile(r'^ownerrs ([0-9]{1,9}|-)$'),
+        'ownerr': re.compile(rf'^ownerr ({_SAFE}{{1,{P.FSCK_OWN_LINE_MAX}}})$'),
     },
     'subdisk': {
         'made': re.compile(r'^made (vm-[0-9]{1,9}-disk-[0-9]{1,3}\.qcow2) ([0-9]{1,20}) ([0-9]{1,20})$'),
@@ -4772,12 +4788,19 @@ FSCK_RUNNING = ('active', 'activating', 'deactivating', 'reloading', 'unknown')
 
 
 def _p_fsck(call, res, got):
-    res.update(free=False, started=False, unit=None, result=None, ours=False)
+    res.update(free=False, started=False, unit=None, result=None, ours=False, own_errors=None, own_lines=[])
     action, sid = call.values['action'], call.values['storeid']
     told, result, empty = collections.Counter(), {}, False
     for v, m in got:
         if v in ('free', 'started') and m.group(1) != sid:
             raise _Odd('the answer is for another datastore')
+        if v == 'ownerr':
+            # the first P.FSCK_OWN_NAMED of the lines ownerrs counts
+            res['own_lines'].append(m.group(1))
+            if len(res['own_lines']) > P.FSCK_OWN_NAMED:
+                raise _Odd('more errors of fsck.ocfs2 named than the status names')
+            told[(v,)] = 1
+            continue
         key = (v, m.group(1)) if v == 'result' else (v,)
         told[key] += 1
         if told[key] > 1:
@@ -4792,12 +4815,19 @@ def _p_fsck(call, res, got):
             empty = True
         elif v == 'result':
             result[m.group(1)] = m.group(2)
+        elif v == 'ownerrs':
+            res['own_errors'] = None if m.group(1) == '-' else int(m.group(1))
     # each action prints its own lines and none of another's
-    mine = {'free': {'free'}, 'start': {'started', 'unit'}, 'status': {'unit', 'result', 'noresult'}}[action]
+    mine = {'free': {'free'}, 'start': {'started', 'unit'},
+            'status': {'unit', 'result', 'noresult', 'ownerrs', 'ownerr'}}[action]
     if {k[0] for k in told} - mine:
         raise _Odd(f'the {action} answer carries lines of another action')
     if empty and result:
         raise _Odd('a result and none at once')
+    if res['own_lines'] and not told[('ownerrs',)]:
+        raise _Odd('errors of fsck.ocfs2 named without their count')
+    if res['own_errors'] is not None and len(res['own_lines']) > res['own_errors']:
+        raise _Odd('more errors of fsck.ocfs2 named than counted')
     if action == 'free':
         res['_complete'] = res['free']
     elif action == 'start':

@@ -1569,9 +1569,14 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
                if off['rc'] is not None and off.get('problems') else
                f"fsck ended with exit {off['rc']}" if off['rc'] is not None else
                'fsck refused to run' if res.get('STATE') == 'refused' else 'fsck did not end')
-        # a run cut short is run again as it was; problems a check found want a repair
+        own = off.get('own_errors') if res.get('STATE') == 'done' else None
+        if own:
+            why += f", but {ocfs2_eval.own_said(own)}"
+        # a run cut short is run again as it was; problems a check found want a repair, and a
+        # repair that printed errors of its own a check that tells
         again = ('run the check again' if cut and off['mode'] == 'check' else
-                 'run the repair again' if cut else 'run a repair')
+                 'run the repair again' if cut else
+                 'run a check' if own and off['mode'] == 'repair' else 'run a repair')
         if p.params.get('release'):
             p.add(_item('fsck_not_clean', 'warning',
                         f'{why} on {off["node"]}: mounting a damaged filesystem can damage it further, and '
@@ -3262,7 +3267,8 @@ def _run_bring_back(run, plan):
     if not off['clean']:
         said = (ocfs2_eval.fsck_said(off['rc'], off['problems'], off['fixed'], off['mode'])
                 if off['rc'] is not None and off.get('problems') else f"exit {off['rc']}")
-        released = f' released without a clean check (fsck {said})'
+        own = ocfs2_eval.own_said(off.get('own_errors'))
+        released = f" released without a clean check (fsck {said}{'; ' + own if own else ''})"
     what = f"OCFS2 datastore {sid} of domain {d['name']}"
     try:
         shells = _open(run, mgr, plan.ctx['nodes'])

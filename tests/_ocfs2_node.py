@@ -616,7 +616,7 @@ IMAGE_FILES = {'images/101/vm-101-disk-0.qcow2': 2 * GIB + 196608, 'chain/images
 REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', 'cat', 'find', 'sha256sum',
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
 _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
-                     r'|run/pegaprox-ocfs2|var/lib/pegaprox|dlm|run/qemu-server)/')
+                     r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/log/pegaprox|dlm|run/qemu-server)/')
 
 
 def _write(path, text='', mode=None):
