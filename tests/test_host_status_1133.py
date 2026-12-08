@@ -473,20 +473,24 @@ def test_a_database_file_nobody_can_look_at_has_no_size_and_not_zero(tmp_path, m
 
 
 def test_greenlets_are_counted_from_their_start_to_their_end():
-    from gevent import sleep, spawn, spawn_later
+    from gevent import Greenlet, sleep, spawn, spawn_later
     counter = _mod()._Greenlets()
     assert counter.install() is True, 'gevent is there and counts'
-    base = counter.alive
-    three = [spawn(lambda: sleep(0.3)) for _ in range(3)]
-    assert counter.alive == base + 3, 'counted from the start, before they ran'
-    late = spawn_later(5, lambda: None)
-    assert counter.alive == base + 4
-    late.kill()
-    sleep(0.02)
-    assert counter.alive == base + 3, 'one killed before it ran is not counted any more'
-    del three
-    sleep(0.4)
-    assert counter.alive <= base, 'the three ran to their end'
+    try:
+        base = counter.alive
+        three = [spawn(lambda: sleep(0.3)) for _ in range(3)]
+        assert counter.alive == base + 3, 'counted from the start, before they ran'
+        late = spawn_later(5, lambda: None)
+        assert counter.alive == base + 4
+        late.kill()
+        sleep(0.02)
+        assert counter.alive == base + 3, 'one killed before it ran is not counted any more'
+        del three
+        sleep(0.4)
+        assert counter.alive <= base, 'the three ran to their end'
+    finally:
+        # the counter of this test only: every later spawn of the worker would call it
+        Greenlet.remove_spawn_callback(counter.born)
 
 
 def test_nothing_the_counting_of_a_greenlet_fails_reaches_who_started_it():
