@@ -161,8 +161,13 @@ UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service',
 O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_THRESHOLD',
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
 ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)')
-# what ocfs2_read_locked_inode logs after the line above, as the same task
-_ORPHAN_STATUS = re.compile(r'\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117\b')
+# what the task of the line above logs right after it, one line per function the -117 passes
+# up through: the reader of the orphan scan one (ocfs2_read_locked_inode), a delete three
+# (ocfs2_assign_bh, ocfs2_inode_lock_full_nested, ocfs2_delete_inode)
+_ORPHAN_STATUS = re.compile(r'\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR: status = -117\b')
+# those by name, for the oldest lines of a window whose refusal line dropped out
+_ORPHAN_TAIL = re.compile(r'\):ocfs2_(?:read_locked_inode|assign_bh|inode_lock_full_nested|delete_inode):[0-9]+ '
+                          r'ERROR: status = -117\b')
 _KTASK = re.compile(r'\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):')
 JOURNAL_ABORT = re.compile(r'Aborting journal on device (?P<dev>dm-[0-9]{1,6}|sd[a-z]{1,4})-[0-9]{1,20}\b'
                            r'|JBD2: I/O error when updating journal superblock for (?P<sdev>dm-[0-9]{1,6}|sd[a-z]{1,4})-'
@@ -190,8 +195,9 @@ KMSG_KINDS = (
     ('lun_lost_permanently', re.compile(r'Logical unit not supported|ASC=0x25 ASCQ=0x0\b')),
     ('dm_io_error', re.compile(r'I/O error, dev dm-[0-9]+|Buffer I/O error on dev dm-[0-9]+')),
     # the orphan scan reads an inode that was deleted while still open, and the kernel refuses
-    # its link count of 0 (from 6.19 on, until a kernel fix for orphaned inodes is in). The
-    # status line its reader logs right after it belongs to it (kmsg_counts)
+    # its link count of 0 (from 6.19 on, until a kernel fix for orphaned inodes is in); a
+    # delete that reads such an inode meets the same refusal. The status lines its task logs
+    # right after it belong to it (kmsg_counts)
     ('orphan_inode', ORPHAN_INODE),
     # a node whose journal of a volume could not be written: JBD2 aborts it, and the commit
     # thread of that volume (ocfs2cmt-<the first six of its UUID>) fails from then on, every few
@@ -2277,10 +2283,10 @@ def parse_kmsg(sec):
         raise _Odd('the kernel log could not be read')
     kept = [ln for ln in lines[:-1] if ln.strip()]
     full = len(kept) >= KMSG_KEEP
-    # the oldest line of a full window may be the status line of a refused orphan whose own
-    # line dropped out: alone it would count as an OCFS2 error
-    if full and _ORPHAN_STATUS.search(kept[0]):
-        kept = kept[1:]
+    # the oldest lines of a full window may be the status lines of a refused orphan whose own
+    # line dropped out: alone they would count as OCFS2 errors
+    if full:
+        kept = _orphan_tail_off(kept)
     if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
         kept = [_shifted(ln, drift) for ln in kept]
         if slab and slab['last']:
@@ -2295,26 +2301,55 @@ def _task(line):
     return m.groups() if m else None
 
 
+def _untasked_error(task, line):
+    # ocfs2_error() names the device, not the task: the status lines after it may be its own
+    return task is None and 'OCFS2: ERROR' in line
+
+
+def _orphan_tail_off(lines):
+    """`lines` without the status lines at their start that the task of the first one logged
+    for a refused orphan whose own line is no longer among them: the lines of that task of
+    the functions _ORPHAN_TAIL names, up to its first other line."""
+    task = _task(lines[0]) if lines and _ORPHAN_TAIL.search(lines[0]) else None
+    if task is None:
+        return lines
+    drop = set()
+    for i, ln in enumerate(lines):
+        t = _task(ln)
+        if _untasked_error(t, ln):
+            break
+        if t != task:
+            continue
+        if not _ORPHAN_TAIL.search(ln):
+            break
+        drop.add(i)
+    return [ln for i, ln in enumerate(lines) if i not in drop]
+
+
 def kmsg_counts(lines):
     """counts {kind: int} and last {kind: line} of kernel lines: each line counts for the first
-    kind of KMSG_KINDS that matches it. The status line the reader of an orphan_inode line logs
-    next, as the same task, is part of that line and counts for nothing."""
+    kind of KMSG_KINDS that matches it. The -117 status lines the task of an orphan_inode line
+    logs next (the reader's one, the three of a delete) are part of that line and count for
+    nothing. Any other line of that task ends them, and so does an OCFS2 error that names no
+    task: the status lines after that one may be its own."""
     counts = {k: 0 for k, _p in KMSG_KINDS}
     last = {}
     orphan = set()
     for ln in lines:
         task = _task(ln)
         if task in orphan:
-            orphan.discard(task)
             if _ORPHAN_STATUS.search(ln):
                 continue
-        for kind, pat in KMSG_KINDS:
-            if pat.search(ln):
-                counts[kind] += 1
-                last[kind] = ln[:400]
-                if kind == 'orphan_inode' and task:
-                    orphan.add(task)
-                break
+            orphan.discard(task)
+        elif _untasked_error(task, ln):
+            orphan.clear()
+        kind = kmsg_kind(ln)
+        if kind is None:
+            continue
+        counts[kind] += 1
+        last[kind] = ln[:400]
+        if kind == 'orphan_inode' and task:
+            orphan.add(task)
     return counts, last
 
 

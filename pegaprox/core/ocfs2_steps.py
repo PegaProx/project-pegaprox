@@ -327,21 +327,26 @@ _dlmfs_clear() {
 '''),
     ('orphan', r'''# A file deleted while still open, which the orphan scan reads: kernels from 6.19 on refuse
 # its link count of 0 until a kernel fix for orphaned inodes is in, and nothing on the
-# filesystem is wrong (ocfs2_probe orphan_inode). _orphan "<line>" answers 0 for the line that
-# names the inode, 2 for the status line its reader logs next as the same task, 1 for others
+# filesystem is wrong (ocfs2_probe orphan_inode); a delete that reads such an inode meets the
+# same refusal. _orphan "<line>" answers 0 for the line that names the inode, 2 for the -117
+# status lines its task logs next (the reader's one, the three of a delete), 1 for others.
+# Any other line of that task ends them, and so does an OCFS2 error that names no task
 ORPHAN_RX='Invalid dinode #[0-9]{1,20}: Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)'
-ORPHAN_NEXT_RX='\):ocfs2_read_locked_inode:[0-9]+ ERROR: status = -117([^0-9]|$)'
+ORPHAN_NEXT_RX='\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR: status = -117([^0-9]|$)'
 KTASK_RX='\(([^,()]{1,64}),([0-9]{1,10}),[0-9]{1,6}\):'
-ORPHAN_TASK=
+# the tasks whose status lines of a refused orphan may come next, each as (comm,pid)
+ORPHAN_TASKS=
 _orphan() {
   local task=
-  if [[ $1 =~ $KTASK_RX ]]; then task="${BASH_REMATCH[1]},${BASH_REMATCH[2]}"; fi
-  if [ -n "$task" ] && [ "$task" = "$ORPHAN_TASK" ]; then
-    ORPHAN_TASK=
+  if [[ $1 =~ $KTASK_RX ]]; then task="(${BASH_REMATCH[1]},${BASH_REMATCH[2]})"; fi
+  if [ -n "$task" ] && [[ $ORPHAN_TASKS == *"$task"* ]]; then
     if [[ $1 =~ $ORPHAN_NEXT_RX ]]; then return 2; fi
+    ORPHAN_TASKS=${ORPHAN_TASKS//"$task"/}
+  elif [ -z "$task" ] && [[ $1 == *'OCFS2: ERROR'* ]]; then
+    ORPHAN_TASKS=
   fi
   if [[ $1 =~ $ORPHAN_RX ]]; then
-    ORPHAN_TASK=$task
+    [ -z "$task" ] || ORPHAN_TASKS+=$task
     return 0
   fi
   return 1
