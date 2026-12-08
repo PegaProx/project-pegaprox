@@ -719,20 +719,26 @@ def _ident():
     return monkey.get_original('_thread', 'get_ident')()
 
 
-def test_the_database_is_named_by_the_starting_thread_never_by_the_loop(host, monkeypatch):
+def test_the_database_is_named_by_the_starting_thread_and_sized_by_the_helper(host, monkeypatch):
     """get_db() makes the database where it is first asked: that is the thread that starts
-    the loop, so the loop never makes it in its own thread."""
+    the loop, so the loop never makes it in its own thread. The start only names it: its
+    size is a stat of a file system, taken by the helper that is waited for no longer than
+    SIZES_WAIT and never on the thread that starts the app."""
     mod = _mod()
     real_paths, real_bytes = mod.paths, mod._db_bytes   # before the fixture puts its own in
     host.mod                                             # the kernel of the test is in place
     monkeypatch.setattr(mod, 'paths', real_paths)
-    monkeypatch.setattr(mod, '_db_bytes', real_bytes)
-    asked = []
+    asked, sized = [], []
 
     def get_db():
         asked.append(_ident())
         return types.SimpleNamespace(db_path=os.path.join(str(host.places['database']), 'pegaprox.db'))
+
+    def db_bytes():
+        sized.append(_ident())
+        return real_bytes()
     monkeypatch.setattr('pegaprox.core.db.get_db', get_db)
+    monkeypatch.setattr(mod, '_db_bytes', db_bytes)
     monkeypatch.setattr(mod, '_stop', mod._Event())
     monkeypatch.setattr(mod, 'INTERVAL', 3600)
     starter = _ident()
@@ -744,6 +750,7 @@ def test_the_database_is_named_by_the_starting_thread_never_by_the_loop(host, mo
         _wait_until(lambda: not mod._running)
     assert asked and asked[0] == starter, 'the database was not named by the thread that starts the loop'
     assert [ident for ident in asked if ident != starter], 'the loop asked for the database path itself'
+    assert sized and starter not in sized, 'the database was sized on the thread that starts the loop'
 
 
 def test_the_loop_runs_on_a_thread_of_its_own_that_never_gets_a_hub(host, monkeypatch):

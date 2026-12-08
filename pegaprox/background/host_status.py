@@ -551,7 +551,6 @@ def start_host_status_thread():
     # the database is named through get_db(), which makes it where it is first asked: on
     # the thread that starts the loop, never in a helper of the sizes
     _safe(paths)
-    _safe(_db_bytes)
     _stop.clear()
     _running = True
     try:
