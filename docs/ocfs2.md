@@ -449,8 +449,11 @@ afterwards, so a teardown stops them once o2cb is down. An older PegaProx only d
 them, and systemd kept them loaded as `not-found active (exited)` until the node rebooted.
 A start runs nothing for a unit systemd holds active: the jobs that bring a domain up on
 a node (a create, a node add, Mount missing, leaving maintenance) run the SAN unit again
-where o2cb is stopped, so it reads the domain.conf there now. The gate holds nothing; the
-retry timer runs it again at each of its runs.
+where o2cb is stopped, so it reads the domain.conf there now. The job log names each node
+where it ran the unit again, left it as it was because o2cb runs on that run, or stopped an
+o2cb with no cluster online first, also in the undo of a teardown or a node removal; a
+plain start shows as the step's line alone. The gate holds nothing; the retry timer runs it
+again at each of its runs.
 
 The node scripts and the jobs keep state and notes of their own next to the files. A
 teardown (Remove node, the cleanup of a node removed as dead, Remove domain) takes them
@@ -945,10 +948,10 @@ its result, and the pin a failed check kept.
      discard path);
    - `kmsg`: no ERROR line of o2hb, o2net, o2cb, the DLM or OCFS2 in the kernel log since
      boot, the boot into the kernel to check, its join of the domain included; a refused
-     read of a deleted inode by the orphan scan and its status line count apart, as a note
-     ([Check the filesystem](#check-the-filesystem)). The node picks these lines out of
-     the whole log before it caps its answer at 64 KiB; when they alone pass that, or
-     `dmesg` does not answer, the check has no answer (below);
+     read of a deleted inode, by the orphan scan or a delete, and the status lines of its
+     task count apart, as a note ([Check the filesystem](#check-the-filesystem)). The node
+     picks these lines out of the whole log before it caps its answer at 64 KiB; when they
+     alone pass that, or `dmesg` does not answer, the check has no answer (below);
    - `remount`: every datastore unmounted, mounted again and probed.
 
    The I/O checks run on the datastore whose id sorts first, with the first other healthy
@@ -1855,7 +1858,9 @@ the look before, a warning for a day, then info until the node reboots;
 within the newest 300 lines of the cluster stack and the SAN that PegaProx reads of a
 node's kernel log. When those do not reach back to its boot or to the creation of the
 domain, the item says since when it counted: a burst of one kind, such as heartbeat I/O
-errors, pushes older lines out. Every code that can be critical links to its runbook.
+errors, pushes older lines out. Lines a node logged before the domain was created count
+for no `kmsg_*` item: they are about another domain or a test. Every code that can be
+critical links to its runbook.
 
 <!-- status-codes -->
 | Code | Severity | Meaning | What to do |
@@ -1962,7 +1967,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kmsg_beyond_end` | warning | The kernel logged accesses beyond the end of a device. | Look at the LUN sizes on every node. |
 | `kmsg_direct_io_failed` | critical or warning | The kernel logged 'Direct IO failed', told by the error it names. EIO (`bytes = -5`) is io_uring on OCFS2 over multipath while a disk on the datastores runs io_uring, or the status could not tell: critical. With no io_uring disk it is a write the node could not get to the LUN, as its path or LUN loss gives: a warning that names the multipath I/O errors of that node. ENOSPC (`bytes = -28`) is a datastore that ran out of space during a direct write: a warning. Any other error is a warning that names it. | EIO: [Guest disks with the wrong aio](#guest-disks-with-the-wrong-aio); ENOSPC: [A datastore runs full](#a-datastore-runs-full) |
 | `kmsg_dm_io_error` | warning | The kernel logged I/O errors on multipath maps. | [One path lost](#one-path-lost) |
-| `kmsg_dlm_slab_leak` | warning | The kernel's `ocfs2_dlm` leaked lock resources when o2cb stopped: "BUG o2dlm_lockname" or "o2dlm_lockres ... Objects remaining on __kmem_cache_shutdown()". The kernel is tainted (B) until the node reboots, and the item stays as long: the status reads the taint flags and the boot id of every node, counts the leak lines over the whole kernel ring buffer of a kernel tainted B, and keeps what it saw for that boot while PegaProx runs, after newer lines pushed them out of the 300 it reads. The taint alone never shows it (B has other causes); a reboot ends it. In the lab at the o2cb stop of a dead time change, on 7.0.14-26 and 7.0.14-30, not on 7.0.2-6. | Nothing to do for the data; the taint goes with the next reboot of the node. [The dead time](#the-dead-time) |
+| `kmsg_dlm_slab_leak` | warning | The kernel's `ocfs2_dlm` leaked lock resources when o2cb stopped: "BUG o2dlm_lockname" or "o2dlm_lockres ... Objects remaining on __kmem_cache_shutdown()". The kernel is tainted (B) until the node reboots, and the item stays as long: the status reads the taint flags and the boot id of every node, counts the leak lines over the whole kernel ring buffer of a kernel tainted B, and keeps what it saw for that boot while PegaProx runs, after newer lines pushed them out of the 300 it reads. Only lines from the domain's creation on count, as for every `kmsg_*` item: a node still tainted B by the leak of an earlier domain shows none for a new one, unless it leaks again. The taint alone never shows it (B has other causes); a reboot ends it. In the lab at the o2cb stop of a dead time change, on 7.0.14-26 and 7.0.14-30, not on 7.0.2-6. | Nothing to do for the data; the taint goes with the next reboot of the node. [The dead time](#the-dead-time) |
 | `kmsg_hb_all_hung` | critical or warning or info | The kernel logged a region down for every node. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
@@ -1973,7 +1978,7 @@ errors, pushes older lines out. Every code that can be critical links to its run
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
 | `kmsg_o2net_no_conn` | critical or warning or info | o2net could not connect to a node. | [Network split](#network-split) |
 | `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
-| `kmsg_orphan_inode` | info | The orphan scan reads an inode that was deleted while still open, and the kernel refuses its link count of 0 (kernels from 6.19 on, until a kernel fix for orphaned inodes, pending upstream, is in). Every node logs it about every 15 to 20 minutes; it stays a note. Nothing is damaged and the datastore stays writable; the inode and its space stay until a repair. | [Check the filesystem](#check-the-filesystem) with repair, when the space matters |
+| `kmsg_orphan_inode` | info | The orphan scan reads an inode that was deleted while still open, and the kernel refuses its link count of 0 (kernels from 6.19 on, until a kernel fix for orphaned inodes, pending upstream, is in). Every node logs it about every 15 to 20 minutes, and a delete that meets such an inode logs it once with three status lines of its task, which count with it; it stays a note. Nothing is damaged and the datastore stays writable; the inode and its space stay until a repair. | [Check the filesystem](#check-the-filesystem) with repair, when the space matters |
 | `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
 | `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
 | `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
@@ -2640,9 +2645,12 @@ Kernels from 6.19 on refuse the link count of 0 of a file that was deleted while
 open: the orphan scan logs `Invalid dinode #N: Corrupt state (nlink = 0 ...)` and
 `status = -117` for it on every node, in the lab on 7.0 kernels about every 20 minutes.
 Nothing is damaged and the datastore stays writable; the file keeps its space until a
-repair frees it. A kernel fix for orphaned inodes is pending upstream. The status shows
+repair frees it. A kernel fix for orphaned inodes is pending upstream. A delete that
+meets such an inode logs the same line, then `status = -117` of `ocfs2_assign_bh`,
+`ocfs2_inode_lock_full_nested` and `ocfs2_delete_inode`, all of its task. The status shows
 these lines as `kmsg_orphan_inode`, a note that names the inode, not as `kmsg_ocfs2_error`;
-the kernel check and a grow count them apart as well, and hold for neither.
+the kernel check and a grow count them apart as well, and hold for neither. A
+`status = -117` of another task, or one that follows no such line, is an OCFS2 error.
 
 ### Grow a datastore
 
