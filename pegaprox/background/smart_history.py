@@ -411,16 +411,23 @@ def switch(settings=None):
 # ---------------------------------------------------------------------------
 
 _OPTICAL = re.compile(r'(sr|scd|cdrom)\d*$')
+# MK Dec 2026 (#1132) - NVMe namespaces over a fabric: PVE::Diskmanage::get_disks asks no
+# SMART of them (is_remote_transport), as a query over a fabric can stall while a path
+# recovers, and the collector does not either
+_FABRICS = ('nvme-fc', 'nvme-tcp', 'nvme-rdma')
 
 
 def _whole_disk(entry):
     """The device path of a whole disk with bytes to read, else None: not a partition, not
-    an optical drive, not of size 0, not a path longer than PATH_MAX."""
+    an optical drive, not an NVMe namespace over a fabric, not of size 0, not a path longer
+    than PATH_MAX."""
     devpath = entry.get('devpath')
     if not isinstance(devpath, str) or not devpath.startswith('/dev/') or len(devpath) > PATH_MAX:
         return None
     # Proxmox VE writes 'part' for a partition; the parent says it too
     if entry.get('parent') or entry.get('type') in ('part', 'partition', 'cdrom'):
+        return None
+    if entry.get('transport') in _FABRICS:
         return None
     if _OPTICAL.search(devpath.rsplit('/', 1)[-1]):
         return None

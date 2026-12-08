@@ -906,6 +906,24 @@ def test_the_wear_comes_from_the_smart_answer_since_the_list_runs_no_smartctl(es
     assert got == {'serial:ssda': [93], 'serial:ssdb': [None], 'serial:snvme0n1': [98]}, got
 
 
+def test_an_nvme_namespace_over_a_fabric_is_not_asked(estate, db):
+    """PVE::Diskmanage::get_disks asks no SMART of an NVMe namespace over a fabric, as a
+    query there can stall while a path recovers; the collector does not either. A local
+    NVMe disk and a SAS disk are asked."""
+    pve = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
+    pve.disks['pve1'] = [_disk('/dev/nvme0n1', type='nvme', transport='nvme'),
+                         _disk('/dev/nvme1n1', type='nvme', transport='nvme-fc'),
+                         _disk('/dev/nvme2n1', type='nvme', transport='nvme-tcp'),
+                         _disk('/dev/nvme3n1', type='nvme', transport='nvme-rdma'),
+                         _disk('/dev/sda', transport='sas')]
+    for entry in pve.disks['pve1']:
+        pve.smart[('pve1', entry['devpath'])] = NVME_TEXT if 'nvme' in entry['devpath'] else ATA
+    estate.use(lab=pve)
+    summary = _pass(estate, settings=ON)
+    assert [r[2] for r in pve.reads if r[0] == 'smart'] == ['/dev/nvme0n1', '/dev/sda']
+    assert (summary['disks'], summary['rows']) == (2, 2)
+
+
 def test_an_answer_that_says_nothing_is_no_sample(estate, db):
     pve = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
     pve.disks['pve1'] = [_disk('/dev/sda'), _disk('/dev/sdb')]
