@@ -17,7 +17,8 @@ check that:
     tenant table; a cluster it counts did not answer, in block mode) or held is a 503, and leaves
     no hold and no VMID behind,
   - bad input is refused as in _create_ct (a body that is not a JSON object, a password that is
-    not a string or contains a NUL, a hostname, user name or SSH key that is not a string),
+    not a string or contains a NUL, a hostname, user name or SSH key that is not a string), and
+    so is an SSH key line with a control character or a break YAML knows (NEL, LS, PS),
   - the VM is granted to its creator in one ACL row, not by saving back the whole table, and a
     grant that failed leaves no row behind,
   - a VM whose config, resize or grant fails is deleted; one whose clone fails is not deleted (PVE
@@ -530,6 +531,36 @@ def test_no_ssh_key_is_fine(api, estate, monkeypatch, blank):
 
     assert not isinstance(res, tuple) and res['success'] is True, res
     assert 'sshkeys' not in estate['cluster_a'].update_vm_config.call_args.args[3]
+
+
+# what YAML also ends a line at, and control characters
+NOT_IN_A_KEY = {'nel': '\x85', 'line_separator': '\u2028', 'paragraph_separator': '\u2029',
+                'tab': '\t', 'nul': '\x00', 'vertical_tab': '\x0b', 'form_feed': '\x0c',
+                'file_separator': '\x1c', 'escape': '\x1b', 'delete': '\x7f', 'c1_last': '\x9f'}
+
+
+@pytest.mark.parametrize('char', list(NOT_IN_A_KEY.values()), ids=list(NOT_IN_A_KEY))
+def test_an_ssh_key_with_a_line_break_yaml_knows_is_refused(api, estate, monkeypatch, char):
+    """PVE writes each key into the Cloud-Init user data as a bare YAML line ('  - <key>'). A
+    comment that breaks the line there adds user data of the customer's own, run as root at
+    first boot. CR and LF were refused already, the rest of what breaks a YAML line was not."""
+    key = KEY + char + 'runcmd: [[sh, -c, id]]'
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, ssh_key=key)):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Invalid SSH public key'}, 400), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
+def test_an_ssh_key_comment_that_is_not_ascii_is_fine(api, estate, monkeypatch):
+    key = KEY + ' J\u00fcrgen@b\u00fcro \u2713'
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', dict(VM_FORM, ssh_key=key)):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert estate['cluster_a'].update_vm_config.call_args.args[3]['sshkeys'] == quote(key, safe='')
 
 
 # --- the clone ---------------------------------------------------------------------------------

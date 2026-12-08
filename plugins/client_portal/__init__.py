@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import threading
+import unicodedata
 import uuid
 from flask import request, jsonify, send_file
 
@@ -1176,6 +1177,18 @@ def _vm_create_options():
     return out
 
 
+# MK Dec 2026 - PVE writes each SSH key into the Cloud-Init user data as a bare YAML line, and
+# YAML ends a line at NEL, LS and PS too (U+0085, U+2028, U+2029), not only at CR and LF. A key
+# comment holding one of them would add user data of the customer's own, a runcmd for one.
+# Control characters have no business in a key line either.
+_NOT_IN_A_LINE = ('Cc', 'Zl', 'Zp')
+
+
+def _one_line(text):
+    """Whether text holds no control character and no Unicode line or paragraph separator"""
+    return not any(unicodedata.category(c) in _NOT_IN_A_LINE for c in text)
+
+
 def _vm_form(data, vc):
     """The customer's VM form, checked against the hoster's caps: (form, None), or (None, the 400
     answer)."""
@@ -1215,7 +1228,7 @@ def _vm_form(data, vc):
         return None, ({'error': 'Password must not contain a line break'}, 400)
     sshkey = (data.get('ssh_key') or '').strip()
     # one OpenSSH public key on one line: cloud-init writes it to authorized_keys as is
-    if sshkey and (len(sshkey) > 4096 or
+    if sshkey and (len(sshkey) > 4096 or not _one_line(sshkey) or
                    not re.fullmatch(r'(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-\S+) [A-Za-z0-9+/=]+( [^\r\n]*)?', sshkey)):
         return None, ({'error': 'Invalid SSH public key'}, 400)
     return {'template': template, 'cores': cores, 'memory': memory, 'disk': disk, 'hostname': hostname,

@@ -3,7 +3,8 @@
 The customer picks a whitelisted template, cores, memory, disk, a hostname and the root
 password; the hoster's ct_create config fixes the rest. These tests check what the form
 refuses before anything reaches PVE: a number that is not finite (JSON's Infinity) and a
-password shaped like a crypt() hash, which PVE would store as that hash. And that the
+password shaped like a crypt() hash, which PVE would store as that hash. That an SSH key sent
+along never reaches PVE: the form has no key field. And that the
 quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
 portal VM create takes them, the size traded for a grow hold once PVE has the container.
 """
@@ -87,6 +88,22 @@ def test_a_password_shaped_like_a_hash_is_refused(api, mgr, password):
     assert res == ({'error': 'Password must not look like a password hash (such as one that starts with $6$)'},
                    400), res
     mgr.create_container.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['ssh_key', 'ssh_public_keys'])
+@pytest.mark.parametrize('char', ['\x85', '\u2028', '\u2029', '\x0b'],
+                         ids=['nel', 'line_separator', 'paragraph_separator', 'vertical_tab'])
+def test_the_container_form_passes_no_ssh_key_on(api, mgr, field, char):
+    """The portal VM form refuses a key line that YAML or a control character would break. The
+    container form has no key field: the root password is the login, and a key sent along
+    anyway never reaches create_container, which would hand it to PVE."""
+    key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2ZJIBiWHI6Ni8irVLL5jlM2abNk1r1dj9Bz+iWkA7D lab' + char + 'x'
+    with _as(api, 'cust', dict(CT_FORM, **{field: key})):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    sent = mgr.create_container.call_args.args[1]
+    assert not {'ssh_key', 'ssh_public_keys', 'ssh-public-keys'} & set(sent), sent
 
 
 # --- the quota holds -----------------------------------------------------------------------------
