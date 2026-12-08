@@ -266,6 +266,7 @@
     "pegaprox/utils/ldap.py",
     "pegaprox/utils/log_handler.py",
     "pegaprox/utils/oidc.py",
+    "pegaprox/utils/pq_kex.py",
     "pegaprox/utils/ratelimit.py",
     "pegaprox/utils/rbac.py",
     "pegaprox/utils/realtime.py",
