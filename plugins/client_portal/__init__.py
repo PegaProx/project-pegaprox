@@ -928,34 +928,75 @@ def _create_ct():
     # is racing, and creates for different tenants never need to wait on each other. Keyed
     # by tenant id, which comes from a stored user record rather than from the request, so
     # this map is bounded by the install and not by anyone calling it.
+    # MK Dec 2026 - the check took no hold, so the container counted only once the cluster
+    # showed it at its size. A dashboard create, a clone or a portal VM create of the same tenant
+    # checked in between measured the world without it. Two holds now, as the VM create takes
+    # them, under rbac.quota_tenant_lock: the container itself and its size.
+    from pegaprox.utils import rbac
+    size = {'cores': cores, 'memory_gb': memory / 1024.0, 'disk_gb': float(disk)}
+    holds = []
     with _tenant_create_lock(tenant_id):
-        try:
-            from pegaprox.utils.rbac import check_tenant_quota
-            # `disk` is the already-validated disk_gb from the form above, in GB
-            q = check_tenant_quota(tenant_id, add_cores=cores, add_mem_gb=memory / 1024.0,
-                                   add_vms=1, add_disk_gb=float(disk))
-        except Exception:
-            logging.exception('[client_portal] quota check failed')
-            return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
-        if q.get('violations') and q.get('enforce') == 'block':
-            return {'error': 'Quota exceeded (' + ', '.join(q['violations']) + ')',
-                    'quota': q.get('quota'), 'usage': q.get('usage')}, 403
+        with rbac.quota_tenant_lock(tenant_id):
+            try:
+                # `disk` is the already-validated disk_gb from the form above, in GB
+                q = rbac.check_tenant_quota(tenant_id, add_cores=cores, add_mem_gb=memory / 1024.0,
+                                            add_vms=1, add_disk_gb=float(disk))
+            except Exception:
+                logging.exception('[client_portal] quota check failed')
+                return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
+            if q.get('violations') and q.get('enforce') == 'block':
+                return {'error': 'Quota exceeded (' + ', '.join(q['violations']) + ')',
+                        'quota': q.get('quota'), 'usage': q.get('usage')}, 403
+            if q.get('quota'):
+                try:
+                    holds.append(rbac.quota_hold(tenant_id, _target_cid, {'vms': 1}))
+                    # bounded: it is traded for a grow hold below, and must not outlive a create
+                    # that never got that far by hours
+                    holds.append(rbac.quota_hold(tenant_id, _target_cid, size, ttl=1800))
+                except Exception:
+                    logging.exception('[client_portal] could not hold the quota for the new container')
+                    for tok in holds:
+                        rbac.quota_release(tok)
+                    return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
         cluster_id = _target_cid; node = cc['node']
-        mgr = cluster_managers.get(cluster_id)
-        if not mgr or not mgr.is_connected:
-            return {'error': 'Target cluster is currently unavailable'}, 503
+        res = {}
+        try:
+            mgr = cluster_managers.get(cluster_id)
+            if not mgr or not mgr.is_connected:
+                return {'error': 'Target cluster is currently unavailable'}, 503
 
-        ct_config = {
-            'template': template, 'hostname': hostname, 'name': hostname,
-            'memory': memory, 'cores': cores, 'password': password,
-            'storage': cc.get('storage', 'local-lvm'), 'disk_size': str(disk),
-            'net_bridge': cc.get('bridge', 'vmbr0'),
-        }
-        res = mgr.create_container(node, ct_config)
-        if not res.get('success'):
-            return {'error': res.get('error', 'Container creation failed')}, 500
-        new_vmid = res.get('vmid') or ct_config.get('vmid')
+            ct_config = {
+                'template': template, 'hostname': hostname, 'name': hostname,
+                'memory': memory, 'cores': cores, 'password': password,
+                'storage': cc.get('storage', 'local-lvm'), 'disk_size': str(disk),
+                'net_bridge': cc.get('bridge', 'vmbr0'),
+            }
+            res = mgr.create_container(node, ct_config)
+            if not res.get('success'):
+                return {'error': res.get('error', 'Container creation failed')}, 500
+            new_vmid = res.get('vmid') or ct_config.get('vmid')
+        finally:
+            if holds and not res.get('success'):
+                for tok in holds:
+                    rbac.quota_release(tok)
+
+    if holds:
+        # PVE wrote the container's config (locked) before it answered, so the cluster shows it
+        # now, at its size once the create task is done. The container's hold goes once it
+        # shows; its size is traded for a grow hold that goes once the row has all of it.
+        try:
+            with rbac.quota_tenant_lock(tenant_id):
+                if str(new_vmid).isdigit():
+                    rbac.quota_hold_update(holds[0], vmids=[int(new_vmid)])
+                    rbac.quota_hold(tenant_id, cluster_id, size, vmids=[int(new_vmid)], grow=True,
+                                    base={}, ttl=1800)
+                else:
+                    # one it cannot tell apart from the others would count twice
+                    rbac.quota_release(holds[0])
+                rbac.quota_release(holds[1])
+        except Exception:
+            logging.exception(f'[client_portal] CT {new_vmid}: could not trade the quota hold')
 
     # grant the creator access to their new CT (portal scopes on VM-ACL / pool)
     try:

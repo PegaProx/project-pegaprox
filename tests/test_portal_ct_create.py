@@ -3,13 +3,16 @@
 The customer picks a whitelisted template, cores, memory, disk, a hostname and the root
 password; the hoster's ct_create config fixes the rest. These tests check what the form
 refuses before anything reaches PVE: a number that is not finite (JSON's Infinity) and a
-password shaped like a crypt() hash, which PVE would store as that hash.
+password shaped like a crypt() hash, which PVE would store as that hash. And that the
+quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
+portal VM create takes them, the size traded for a grow hold once PVE has the container.
 """
 import contextlib
 
 import pytest
 
 import plugins.client_portal as portal
+from pegaprox.utils import rbac
 
 
 CT_FORM = {'template': 'local:vztmpl/debian-13.tar.zst', 'cores': 1, 'memory': 512,
@@ -58,6 +61,7 @@ def test_the_form_as_sent_creates_the_container(api, mgr):
 
     assert not isinstance(res, tuple) and res['success'] is True and res['vmid'] == 200, res
     assert mgr.create_container.call_args.args[1]['password'] == 'hunter2hunter2'
+    assert _holds() == []      # no quota, nothing to hold
 
 
 @pytest.mark.parametrize('value', [float('inf'), float('-inf'), float('nan')], ids=['inf', 'minus_inf', 'nan'])
@@ -83,3 +87,94 @@ def test_a_password_shaped_like_a_hash_is_refused(api, mgr, password):
     assert res == ({'error': 'Password must not look like a password hash (such as one that starts with $6$)'},
                    400), res
     mgr.create_container.assert_not_called()
+
+
+# --- the quota holds -----------------------------------------------------------------------------
+
+OTHER = {'vmid': 150, 'type': 'lxc', 'node': 'pve1', 'name': 'old', 'maxcpu': 1,
+         'maxmem': 1024 ** 3, 'maxdisk': 8 * 1024 ** 3}
+# what the cluster shows of the new container while PVE's task runs: its config is there,
+# locked, without the size it gets at the end
+CT_STARTED = {'vmid': 200, 'type': 'lxc', 'node': 'pve1', 'name': 'web01', 'maxcpu': 0,
+              'maxmem': 512 * 1024 ** 2, 'maxdisk': 0}
+CT_DONE = dict(CT_STARTED, maxcpu=1, maxmem=2 * 1024 ** 3, maxdisk=8 * 1024 ** 3)
+
+
+def _holds():
+    return [h for h in rbac._quota_holds.values() if h['tenant'] == 't_cust']
+
+
+def _with_quota(seed, **quota):
+    seed.db.save_tenant('t_cust', dict({'name': 't_cust', 'clusters': ['cluster_a'],
+                                        'quota_enforcement': 'block'}, **quota))
+
+
+def _fits(mem_gb):
+    """What another create of the tenant that adds mem_gb would hear from the quota now"""
+    return rbac.check_tenant_quota('t_cust', add_vms=0, add_mem_gb=mem_gb)['ok']
+
+
+def test_the_container_counts_from_the_check_until_the_cluster_shows_its_size(api, mgr, seed):
+    """A dashboard create, a clone or a portal VM create of the tenant that checks while this one
+    runs must count the container: before PVE answers, and after it until the cluster shows the
+    container at its size."""
+    _with_quota(seed, quota_max_memory_gb=3)
+    mgr.get_vm_resources.return_value = [OTHER]
+    during = []
+
+    def create(node, config):
+        during.append(_fits(0.5))
+        mgr.get_vm_resources.return_value = [OTHER, CT_STARTED]
+        return {'success': True, 'vmid': 200, 'task': 'UPID:pve1:create'}
+    mgr.create_container.side_effect = create
+    with _as(api, 'cust', dict(CT_FORM, memory=2048)):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    # 1 GB in use and 2 GB held: half a GB more is over 3 GB
+    assert during == [False]
+    # the cluster shows the container with 512 MB so far, the grow hold the other 1.5 GB
+    assert _fits(0.5) is False
+    assert [(h['vmids'], h['grow']) for h in _holds()] == [({200}, True)]
+    # PVE's task is done: the row has all of it and the hold goes
+    mgr.get_vm_resources.return_value = [OTHER, CT_DONE]
+    assert _fits(0.0) is True and _holds() == []
+
+
+def test_the_check_and_the_holds_are_under_the_quota_lock_and_the_create_is_not(api, mgr, seed, monkeypatch):
+    """The lock the dashboard create, the clone and the blueprint deploy take for their check."""
+    _with_quota(seed, quota_max_vms=5)
+    real, locked, during = rbac.check_tenant_quota, [], []
+
+    def check(*a, **kw):
+        locked.append(rbac.quota_tenant_lock('t_cust')._is_owned())
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'check_tenant_quota', check)
+    mgr.create_container.side_effect = lambda node, config: (
+        during.append((rbac.quota_tenant_lock('t_cust')._is_owned(), len(_holds()))),
+        {'success': True, 'vmid': 200})[1]
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert locked == [True] and during == [(False, 2)], (locked, during)
+
+
+@pytest.mark.parametrize('fail', ['refused', 'exception', 'cluster_gone'])
+def test_a_create_that_fails_leaves_no_hold(api, mgr, seed, fail):
+    _with_quota(seed, quota_max_vms=5)
+    if fail == 'refused':
+        mgr.create_container.return_value = {'success': False, 'error': 'storage full'}
+    elif fail == 'exception':
+        mgr.create_container.side_effect = RuntimeError('boom')
+    else:
+        mgr.is_connected = False
+    with _as(api, 'cust', CT_FORM):
+        if fail == 'exception':
+            with pytest.raises(RuntimeError):
+                portal._create_ct()
+        else:
+            res = portal._create_ct()
+            assert isinstance(res, tuple) and res[1] in (500, 503), res
+
+    assert _holds() == []
