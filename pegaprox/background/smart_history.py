@@ -41,8 +41,8 @@ pass stores its rows it prunes the table (core/db.py prune_smart_history): a sam
 than the retention (retention_days, RETENTION_DAYS by default) goes, one older than RAW_HOURS
 stays only as the first of its disk in its hour. Where no pass runs, switched off or on a
 standby, the loop prunes once every PRUNE_IDLE seconds all the same. At 200 nodes with 8
-disks each that is about 150,000 rows for the last day and 38,000 for each one before, 1.3
-million rows for the 30 days.
+disks each and the default interval that is about 150,000 rows for the last day and 38,000
+for each one before, 1.3 million rows for the 30 days of the default retention.
 
 The loop wakes every TICK seconds and passes when the switch is on and the interval is
 over, counted on the monotonic clock. It reads the settings on every look, so a change

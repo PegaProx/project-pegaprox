@@ -87,6 +87,27 @@ def test_the_module_and_its_doc_have_no_unicode_dashes():
         assert not [c for c in text if c in DASHES], rel
 
 
+def test_the_row_estimate_of_the_module_says_it_is_for_the_defaults():
+    """The docstring counted 1.3 million rows 'for the 30 days', while
+    PEGAPROX_SMART_HISTORY_RETENTION_DAYS keeps them anything from 7 to 365 days. The figures
+    are those of the default interval and retention, and the sentence says so."""
+    mod = _mod()
+    doc = ' '.join((mod.__doc__ or '').split())
+    said = [s for s in doc.split('. ') if 'million rows' in s]
+    assert len(said) == 1, said
+    said = said[0]
+    assert 'default interval' in said and 'default retention' in said, said
+    assert f'{mod.RETENTION_DAYS} days' in said, said
+    disks = 200 * 8
+    first_day = disks * 24 * 60 // mod.INTERVAL_DEFAULT
+    each_after = disks * 24
+    total = first_day + (mod.RETENTION_DAYS - 1) * each_after
+    # about: the docstring rounds them
+    assert '150,000' in said and abs(first_day - 150_000) < 0.05 * first_day, first_day
+    assert '38,000' in said and abs(each_after - 38_000) < 0.05 * each_after, each_after
+    assert '1.3 million' in said and round(total / 1e6, 1) == 1.3, total
+
+
 def test_the_table_has_its_columns_and_its_indexes(db):
     columns = [r['name'] for r in db.query('PRAGMA table_info(smart_history)')]
     assert columns == COLUMNS, 'the table smart_history has not the columns of the design'
