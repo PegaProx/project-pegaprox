@@ -16,7 +16,7 @@ dnspython>=2.7.0
 
 # === Encryption & Security ===
 # These three interlock — bump together: pyopenssl caps cryptography <51, fido2 caps <52.
-cryptography>=50.0.0,<52
+cryptography>=51.0.0,<52
 pyopenssl>=26.4.0
 argon2-cffi>=23.0.0
 pyasn1>=0.6.4
