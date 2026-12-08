@@ -1899,6 +1899,107 @@ def _external_role_changes(data, settings):
     return sorted(changed + [k for k, v in after.items() if v != settings.get(k)])
 
 
+def _smart_history_minutes(value):
+    """The interval of the SMART history as it is stored: whole minutes from 5 to 120, the
+    default for what is no number (background/smart_history.py)."""
+    from pegaprox.background.smart_history import clamp_interval
+    return clamp_interval(value)
+
+
+def _smart_history_switch(value):
+    """True or False for smart_history_enabled as JSON or as a form field, None for anything
+    else. bool() reads the string "false" as on, and on starts SMART reads that can wake a
+    disk from standby, so a string is read and never cast."""
+    from pegaprox.api.helpers import _checkbox
+    return _checkbox(value)
+
+
+def _refuse_smart_history_switch(value):
+    """None for a clear yes or no for smart_history_enabled, else the refusal of the save, to
+    be returned before anything of it lands."""
+    if _smart_history_switch(value) is not None:
+        return None
+    return jsonify({'error': 'smart_history_enabled is true or false', 'code': 'INVALID_FIELD',
+                    'field': 'smart_history_enabled'}), 400
+
+
+def _refuse_smart_history_interval(value):
+    """None for a number of minutes for smart_history_interval (a number, or text holding
+    one), else the refusal of the save. Junk saved as the default would read a stored hour
+    as fifteen minutes, four times the SMART reads."""
+    from pegaprox.background.smart_history import clamp_interval
+    if clamp_interval(value, default=None) is not None:
+        return None
+    return jsonify({'error': 'smart_history_interval is a number of minutes', 'code': 'INVALID_FIELD',
+                    'field': 'smart_history_interval'}), 400
+
+
+def _smart_history_turns_on(value, settings):
+    """Whether a save that carries smart_history_enabled=value switches the collector on:
+    from off to on. A save that carries the switch as it stands does not ask, as with the
+    OCFS2 switches, so a form that saves every field back goes through for anyone the
+    route lets in."""
+    return _smart_history_switch(value) is True and settings.get('smart_history_enabled') is not True
+
+
+def _smart_history_shortens(value, settings):
+    """Whether a save that carries smart_history_interval=value shortens the interval: more
+    SMART reads on every cluster of the installation, which is what the gate of the switch
+    keeps from an administrator a tenant or a cluster list limits. The interval as it stands
+    is the default where none is stored."""
+    from pegaprox.background.smart_history import clamp_interval
+    new = clamp_interval(value, default=None)
+    old = clamp_interval(settings.get('smart_history_interval'))
+    return new is not None and old is not None and new < old
+
+
+def _smart_history_may_turn_on():
+    """Whether the caller is an admin whom no tenant or cluster list limits: the one a save
+    or a restore needs to switch the SMART history on. Fails closed."""
+    try:
+        from pegaprox.api.ha import unconfined_admin
+        session = getattr(request, 'session', None) or {}
+        return unconfined_admin(session.get('user', ''), session) is True
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve who switches the SMART history on: {e}")
+        return False
+
+
+def _refuse_confined_for_smart_history():
+    """403 unless the caller is an admin whom no tenant or cluster list limits, for a save
+    that switches the SMART history on: it starts reads on every cluster of the
+    installation, as the OCFS2 switches hold for every cluster. A save that only switches
+    it off, or carries the switch as it stands, does not ask. Fails closed."""
+    if _smart_history_may_turn_on():
+        return None
+    return jsonify({'error': 'The SMART history is switched on by administrators who are not '
+                             'limited to a tenant or to specific clusters',
+                    'code': 'SMART_HISTORY_ADMIN_ONLY'}), 403
+
+
+def _smart_history_restored(settings, live_on=False, may_turn_on=True, live_minutes=None):
+    """A restored backup carries the two settings of the SMART history as a save would
+    write them: anything but a clear yes is off, and the interval is a number of minutes or
+    the default. The switch comes on only for whom a save may switch it on
+    (may_turn_on), and the interval shortens only for them: anyone else keeps live_on and
+    live_minutes, the two as this instance has them. Nothing else of the backup is looked
+    at."""
+    if not isinstance(settings, dict):
+        return
+    # MK Dec 2026 (#1132) - a restore must not switch the collector on with a value no save
+    # would take, nor for someone a save would refuse; nor shorten the interval for them
+    from pegaprox.api.helpers import _checkbox
+    from pegaprox.background.smart_history import clamp_interval
+    on = _checkbox(settings.get('smart_history_enabled')) is True
+    if on and not may_turn_on:
+        on = live_on
+    settings['smart_history_enabled'] = on
+    minutes = clamp_interval(settings.get('smart_history_interval'))
+    if not may_turn_on and live_minutes is not None and minutes < live_minutes:
+        minutes = live_minutes
+    settings['smart_history_interval'] = minutes
+
+
 @bp.route('/api/settings/server', methods=['POST'])
 @require_auth(perms=['admin.settings'])
 def update_server_settings():
@@ -1910,6 +2011,10 @@ def update_server_settings():
         settings = load_server_settings()
         restart_required = False
         ocfs2_changes = {}
+        # MK Dec 2026 (#1132) - the turn of the SMART history switch is audited after the save
+        # took it, not where the save only set it in memory: a form refused further down must
+        # not leave a line for a turn that never happened
+        _smart_turn = None
         
         # check if JSON or form-data
         if request.is_json:
@@ -1922,6 +2027,24 @@ def update_server_settings():
                 refused = _refuse_ocfs2_switch()
                 if refused:
                     return refused
+            # MK Dec 2026 (#1132) - the switch of the SMART history, refused as a whole like the
+            # OCFS2 switches above; switching it on asks the same unconfined administrator
+            if isinstance(data, dict) and 'smart_history_enabled' in data:
+                refused = _refuse_smart_history_switch(data['smart_history_enabled'])
+                if refused:
+                    return refused
+                if _smart_history_turns_on(data['smart_history_enabled'], settings):
+                    refused = _refuse_confined_for_smart_history()
+                    if refused:
+                        return refused
+            if isinstance(data, dict) and 'smart_history_interval' in data:
+                refused = _refuse_smart_history_interval(data['smart_history_interval'])
+                if refused:
+                    return refused
+                if _smart_history_shortens(data['smart_history_interval'], settings):
+                    refused = _refuse_confined_for_smart_history()
+                    if refused:
+                        return refused
             # NS Oct 2026 (#1149) - a username claim outside the list is refused before anything
             # is saved, rather than stored as the old order without a word
             if 'oidc_username_claim' in data:
@@ -2184,6 +2307,15 @@ def update_server_settings():
                 settings['alert_cooldown'] = max(60, min(86400, int(data['alert_cooldown'])))
             if 'alert_update_available' in data:
                 settings['alert_update_available'] = bool(data['alert_update_available'])
+            # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py);
+            # on starts reads on every cluster, so the turn is audited
+            if isinstance(data, dict) and 'smart_history_enabled' in data:
+                old_val = settings.get('smart_history_enabled', False)
+                settings['smart_history_enabled'] = _smart_history_switch(data['smart_history_enabled'])
+                if old_val != settings['smart_history_enabled']:
+                    _smart_turn = 'on' if settings['smart_history_enabled'] else 'off'
+            if isinstance(data, dict) and 'smart_history_interval' in data:
+                settings['smart_history_interval'] = _smart_history_minutes(data['smart_history_interval'])
             if 'metrics_public' in data:
                 settings['metrics_public'] = bool(data['metrics_public'])
             if 'syslog_filter_by_selected_cluster' in data:
@@ -2199,9 +2331,16 @@ def update_server_settings():
                 if old_se != settings['syslog_enabled']:
                     # persist before (re)start so the boot gate agrees. The lock lands with this
                     # save, whatever the rest of the request does, so its audit line goes now
-                    if save_server_settings(settings) and lock_note:
+                    _landed = save_server_settings(settings)
+                    if _landed and lock_note:
                         log_audit(request.session.get('user', 'admin'), 'settings.interface_lock', lock_note)
                         lock_note = ''
+                    # MK Dec 2026 (#1132) - and so does a turn of the SMART history the request
+                    # carries: its line goes where the turn lands
+                    if _landed and _smart_turn:
+                        log_audit(request.session.get('user', 'admin'), 'settings.smart_history',
+                                  f"SMART history switched {_smart_turn}")
+                        _smart_turn = None
                     try:
                         from pegaprox.background.syslog_server import start_syslog_server, stop_syslog_server
                         start_syslog_server() if settings['syslog_enabled'] else stop_syslog_server()
@@ -2367,6 +2506,24 @@ def update_server_settings():
             refused = _refuse_confined_lock() if lock_note else None
             if refused:
                 return refused
+            # MK Dec 2026 (#1132) - as in the JSON branch: before the uploads and the syslog
+            # toggle of this branch save anything
+            if 'smart_history_enabled' in request.form:
+                refused = _refuse_smart_history_switch(request.form['smart_history_enabled'])
+                if refused:
+                    return refused
+                if _smart_history_turns_on(request.form['smart_history_enabled'], settings):
+                    refused = _refuse_confined_for_smart_history()
+                    if refused:
+                        return refused
+            if 'smart_history_interval' in request.form:
+                refused = _refuse_smart_history_interval(request.form['smart_history_interval'])
+                if refused:
+                    return refused
+                if _smart_history_shortens(request.form['smart_history_interval'], settings):
+                    refused = _refuse_confined_for_smart_history()
+                    if refused:
+                        return refused
             domain = request.form.get('domain', '')
             port = request.form.get('port', '5000')
             # MK Nov 2026 - no fallback for this one: 0 opens port 80 where that is allowed, so
@@ -2451,6 +2608,15 @@ def update_server_settings():
                 settings['alert_cooldown'] = max(60, min(86400, int(request.form['alert_cooldown'])))
             if 'alert_update_available' in request.form:
                 settings['alert_update_available'] = request.form['alert_update_available'] in ('true', '1', 'on')
+            # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py);
+            # the turn is audited as in the JSON branch
+            if 'smart_history_enabled' in request.form:
+                old_val = settings.get('smart_history_enabled', False)
+                settings['smart_history_enabled'] = _smart_history_switch(request.form['smart_history_enabled'])
+                if old_val != settings['smart_history_enabled']:
+                    _smart_turn = 'on' if settings['smart_history_enabled'] else 'off'
+            if 'smart_history_interval' in request.form:
+                settings['smart_history_interval'] = _smart_history_minutes(request.form['smart_history_interval'])
             if 'syslog_filter_by_selected_cluster' in request.form:
                 old_syslog_filter = settings.get('syslog_filter_by_selected_cluster', False)
                 settings['syslog_filter_by_selected_cluster'] = request.form['syslog_filter_by_selected_cluster'] in ('true', '1', 'on')
@@ -2464,9 +2630,16 @@ def update_server_settings():
                 settings['syslog_enabled'] = request.form['syslog_enabled'] in ('true', '1', 'on')
                 if old_syslog_enabled != settings['syslog_enabled']:
                     # persist before (re)starting so the boot-time gate agrees (#1189: with the lock)
-                    if save_server_settings(settings) and lock_note:
+                    _landed = save_server_settings(settings)
+                    if _landed and lock_note:
                         log_audit(request.session.get('user', 'admin'), 'settings.interface_lock', lock_note)
                         lock_note = ''
+                    # MK Dec 2026 (#1132) - and a turn of the SMART history the form carries
+                    # lands with it: its line goes where the turn lands
+                    if _landed and _smart_turn:
+                        log_audit(request.session.get('user', 'admin'), 'settings.smart_history',
+                                  f"SMART history switched {_smart_turn}")
+                        _smart_turn = None
                     try:
                         from pegaprox.background.syslog_server import start_syslog_server, stop_syslog_server
                         if settings['syslog_enabled']:
@@ -2548,6 +2721,8 @@ def update_server_settings():
             logging.info("[Settings] Settings saved successfully")
             usr = getattr(request, 'session', {}).get('user', 'system')
             log_audit(usr, 'settings.server_updated', f"Settings updated (restart_required={restart_required})")
+            if _smart_turn:
+                log_audit(usr, 'settings.smart_history', f"SMART history switched {_smart_turn}")
             if lock_note:
                 log_audit(usr, 'settings.interface_lock', lock_note)
             
@@ -3598,19 +3773,31 @@ def restore_config():
                     if _ca_error:
                         results['errors'].append(_ca_error)
                     _secrets, _to_enter = _restored_secrets(incoming_ss, current, mode)
+                    # MK Dec 2026 (#1132) - a restore switches the SMART history on only for whom
+                    # a save may; anyone else keeps the switch as this instance has it
+                    _live_on, _may = current.get('smart_history_enabled') is True, _smart_history_may_turn_on()
+                    _live_minutes = _smart_history_minutes(current.get('smart_history_interval'))
                     if mode == 'merge':
                         # Only update non-empty values
                         for key, value in incoming_ss.items():
                             if value not in [None, '', []]:
                                 current[key] = value
                         current.update(_secrets)
+                        _smart_history_restored(current, _live_on, _may, _live_minutes)
                         save_server_settings(current)
+                        saved = current
                     else:
                         for _k in _PROTECTED_CONSENT:
                             if (current or {}).get(_k) is not None:
                                 incoming_ss[_k] = current[_k]
                         incoming_ss.update(_secrets)
+                        _smart_history_restored(incoming_ss, _live_on, _may, _live_minutes)
                         save_server_settings(incoming_ss)
+                        saved = incoming_ss
+                    # the turn of the switch by a restore is audited as the one by a save
+                    if saved['smart_history_enabled'] != _live_on:
+                        log_audit(username, 'settings.smart_history',
+                                  f"SMART history switched {'on' if saved['smart_history_enabled'] else 'off'} by a restore")
                 else:
                     # the dry run names them as well, it is what the restore dialog shows first
                     _ca_error = _restored_ldap_ca(dict(data['server_settings'] or {}))
@@ -3618,6 +3805,22 @@ def restore_config():
                         results['errors'].append(_ca_error)
                     _to_enter = _restored_secrets(dict(data['server_settings'] or {}),
                                                   load_server_settings(), mode)[1]
+                    # MK Dec 2026 (#1132) - and what it would do to the switch of the SMART history,
+                    # which is what the dialog shows first
+                    _would = dict(data['server_settings'] or {})
+                    _live = load_server_settings()
+                    # MK Dec 2026 (#1132) - a merge keeps what the backup carries empty or not at
+                    # all, as the real restore does, and the dry run says what comes of it
+                    if mode == 'merge':
+                        _merged = dict(_live or {})
+                        for _k, _v in _would.items():
+                            if _v not in [None, '', []]:
+                                _merged[_k] = _v
+                        _would = _merged
+                    _smart_history_restored(_would, _live.get('smart_history_enabled') is True,
+                                            _smart_history_may_turn_on(),
+                                            _smart_history_minutes(_live.get('smart_history_interval')))
+                    results['smart_history'] = 'on' if _would['smart_history_enabled'] else 'off'
                 if _to_enter:
                     results['secrets_to_enter'] = _to_enter
                 results['restored']['server_settings'] = True

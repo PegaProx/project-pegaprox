@@ -21504,38 +21504,75 @@ echo "AGENT_INSTALLED_OK"
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def get_node_disks(self, node: str) -> List[Dict]:
-        """Get physical disks on node"""
+    # MK Dec 2026 (#1132) - an answer read in full, at most max_bytes; None past the cap or
+    # when it breaks off. For a caller that asks on its own, without a user waiting for it
+    def _json_within(self, response, max_bytes):
+        try:
+            chunks, size = [], 0
+            try:
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        return None
+                    chunks.append(chunk)
+                return json.loads(b''.join(chunks).decode('utf-8'))
+            finally:
+                response.close()
+        except Exception as e:
+            self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
+            return None
+
+    def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False) -> List[Dict]:
+        """Get physical disks on node. With max_bytes (a read of the SMART history collector)
+        the answer is read streamed up to that many bytes and past the cap it is none; the
+        request goes out directly, so it is no sample of the cluster's API latency and says
+        nothing about the cluster being connected. A failed call is logged at debug level
+        when quiet is set."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
-            response = self._api_get(url)
+            response = (self._create_session().get(url, timeout=self.api_timeout, stream=True) if max_bytes
+                        else self._api_get(url))
             
-            if response.status_code == 200:
+            if response.status_code != 200:
+                # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
+                if max_bytes:
+                    response.close()
+                return []
+            if not max_bytes:
                 return response.json().get('data', [])
-            return []
+            body = self._json_within(response, max_bytes)
+            data = body.get('data') if isinstance(body, dict) else None
+            return [disk for disk in data if isinstance(disk, dict)] if isinstance(data, list) else []
         except Exception as e:
-            self.logger.error(f"Error getting disks: {e}")
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting disks: {e}")
             return []
     
-    def get_node_disk_smart(self, node: str, disk: str) -> Dict[str, Any]:
-        """Get SMART data for a disk"""
+    def get_node_disk_smart(self, node: str, disk: str, max_bytes: int = 0, quiet: bool = False) -> Dict[str, Any]:
+        """Get SMART data for a disk. max_bytes and quiet as in get_node_disks."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {}
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/smart"
-            response = self._create_session().get(url, params={'disk': disk})
+            response = self._create_session().get(
+                url, params={'disk': disk}, **({'stream': True, 'timeout': self.api_timeout} if max_bytes else {}))
             
-            if response.status_code == 200:
+            if response.status_code != 200:
+                if max_bytes:
+                    response.close()
+                return {}
+            if not max_bytes:
                 return response.json().get('data', {})
-            return {}
+            body = self._json_within(response, max_bytes)
+            data = body.get('data') if isinstance(body, dict) else None
+            return data if isinstance(data, dict) else {}
         except Exception as e:
-            self.logger.error(f"Error getting SMART data: {e}")
+            self.logger.log(logging.DEBUG if quiet else logging.ERROR, f"Error getting SMART data: {e}")
             return {}
     
     def get_node_lvm(self, node: str) -> List[Dict]:

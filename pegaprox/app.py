@@ -2016,6 +2016,12 @@ def main(debug_mode=False):
     start_guest_index_thread()
     print("Started guest search index thread")
 
+    # MK Dec 2026 (#1132) - the SMART values of every disk as a history, a pass every
+    # smart_history_interval minutes on the active while an admin has switched it on
+    from pegaprox.background.smart_history import start_smart_history_thread
+    start_smart_history_thread()
+    print("Started SMART history thread")
+
     # a PBS that was not up when its manager connected is tried again (#1156). On a
     # standby without the live view there is no PBS manager, and the loop idles
     from pegaprox.core.pbs import start_reconnect_loop
