@@ -2,8 +2,10 @@
 
 The answer of a restore whose save of the server settings failed carried the error
 'Server settings: could not be saved' and next to it restored.server_settings true, and the
-restore dialog lists what is under restored with a check mark. Now that is false where the
-save failed; a save that went through and a dry run still say true.
+restore dialog lists every key under restored beneath its green Restored heading, a true one
+with a check mark and a false one with nothing after it. Where the save failed the key is
+now left out and only the error names the server settings; a save that went through and a
+dry run still say true.
 """
 import io
 import json
@@ -35,7 +37,7 @@ def test_a_save_that_failed_is_not_named_restored(api, seed, monkeypatch, mode):
     res = _restore(admin, mode)
 
     assert 'Server settings: could not be saved' in res['errors'], res
-    assert res['restored'].get('server_settings') is False, res
+    assert 'server_settings' not in res['restored'], res
 
 
 @pytest.mark.parametrize('mode', ['merge', 'overwrite'])

@@ -3764,7 +3764,9 @@ def restore_config():
                     results['smart_history'] = 'on' if _on else 'off'
                 if _to_enter:
                     results['secrets_to_enter'] = _to_enter
-                results['restored']['server_settings'] = landed
+                # the dialog lists every key under Restored, so a save that failed names none
+                if landed:
+                    results['restored']['server_settings'] = True
             except Exception as e:
                 results['errors'].append(f"Server settings: {str(e)}")
         

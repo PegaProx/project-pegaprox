@@ -1031,6 +1031,7 @@ def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, s
                              'dry_run': 'false', 'backup_file': (io.BytesIO(blob), 'x.pegabackup')})
         assert r.status_code == 200, r.get_data(as_text=True)[:300]
         assert 'Server settings: could not be saved' in r.get_json()['errors'], (mode, r.get_json())
+        assert 'server_settings' not in r.get_json()['restored'], (mode, r.get_json())
     assert _settings() == (False, 15)
     assert db.get_audit_log(limit=20, action='settings.smart_history') == []
 
