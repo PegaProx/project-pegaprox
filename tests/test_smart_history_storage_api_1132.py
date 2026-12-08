@@ -1152,13 +1152,26 @@ def test_the_doc_exists_is_ascii_and_is_linked_from_the_readme():
 
 
 def test_the_api_description_describes_the_route_as_the_app_serves_it(api):
+    """What the generator derives is as the app serves it; the query parameters and the 404
+    are written by hand into docs/openapi.json, as for the OCFS2 plan, since the generator
+    does not know them. Without them a generated client cannot send the disk it asks for."""
     from pegaprox.cli.gen_openapi import build
     path = '/api/clusters/{cluster_id}/nodes/{node}/disks/smart-history'
     with open(os.path.join(ROOT, 'docs', 'openapi.json'), encoding='utf-8') as fh:
         committed = json.load(fh)
     op = committed['paths'].get(path, {}).get('get')
     assert op, 'docs/openapi.json does not describe GET ' + path
-    assert op == build(api.app)[path]['get']
+    built = build(api.app)[path]['get']
+    assert {k: v for k, v in op.items() if k not in ('parameters', 'responses')} == \
+        {k: v for k, v in built.items() if k not in ('parameters', 'responses')}
+    assert [p for p in op['parameters'] if p['in'] == 'path'] == built['parameters']
+    query = {p['name']: p for p in op['parameters'] if p['in'] == 'query'}
+    assert sorted(query) == ['disk', 'hours', 'key', 'limit'], sorted(query)
+    assert all(p['required'] is False and p.get('description') for p in query.values())
+    assert (query['hours']['schema'], query['limit']['schema']) == (
+        {'type': 'integer', 'default': 24}, {'type': 'integer', 'default': 2000})
+    assert {k: v for k, v in op['responses'].items() if k != '404'} == built['responses']
+    assert op['responses']['404'] == {'description': 'Cluster not found'}
     assert op['x-pegaprox-permissions'] == ['node.view'] and op['x-pegaprox-auth'] == 'decorator'
     assert op['summary'] and '\n' not in op['summary'] and len(op['summary']) <= 120
     description = op.get('description') or ''
