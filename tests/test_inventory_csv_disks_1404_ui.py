@@ -24,8 +24,13 @@ LANGS = ['de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru']
 KEYS = ['inventoryCsvDisks', 'inventoryCsvDisksPending']
 HEADER = ['Cluster', 'VMID', 'Name', 'Type', 'Node', 'Status', 'Template', 'vCPU', 'CPU%', 'Mem (MiB)',
           'MemMax (MiB)', 'Disk allocated (GiB)', 'Disk used (GiB)', 'IP addresses', 'HA state', 'Pool', 'Tags']
-HEADER_WITH_DISKS = HEADER + ['Disks (count)', 'Disks']
+# the count takes in every volume, EFI vars, TPM state and unused ones too, and says so
+HEADER_WITH_DISKS = HEADER + ['Disks (count incl. EFI/TPM/unused)', 'Disks']
 UNICODE_DASHES = re.compile(r'[\u2010-\u2015\u2212]')
+# a guest that started, stopped or moved since its read is read again before its disks
+# are handed out: the toast names it with the other reasons
+PENDING_TOAST = ('Guests without a disk list: 1. Not read yet, not read again since the guest started, stopped '
+                 'or moved, the read failed or the node is down. An export a little later may read more.')
 START = '// LW Dec 2026 (#1404) - one cell listing'
 
 
@@ -150,6 +155,7 @@ def test_columns_without_and_with_disks():
                 two: countCol.map({ disks_state: 'ok', disks: [{}, {}] }),
                 zero: countCol.map({ disks_state: 'ok', disks: [] }),
                 pending: countCol.map({ disks_state: 'pending', disks: null }),
+                partial: countCol.map({ disks_state: 'partial', disks: [{}, {}, {}] }),
                 unsupported: countCol.map({ disks_state: 'unsupported', disks: null }),
                 missing: countCol.map({}),
             },
@@ -162,7 +168,7 @@ def test_columns_without_and_with_disks():
     assert out['off'] == HEADER
     assert out['on'] == HEADER_WITH_DISKS
     assert out['tailKeys'] == ['disk_count', 'disks']
-    assert out['counts'] == {'two': 2, 'zero': 0, 'pending': '', 'unsupported': '', 'missing': ''}
+    assert out['counts'] == {'two': 2, 'zero': 0, 'pending': '', 'partial': 3, 'unsupported': '', 'missing': ''}
     assert out['hasDisksMap'] is True
 
 
@@ -180,6 +186,22 @@ def test_disk_cell_writes_a_volume_under_a_kib_in_bytes():
     assert _run_node(script)['cell'] == (
         'scsi0 local-lvm:vm-101-disk-0 512 B; scsi1 local-lvm:vm-101-disk-1 0 B; '
         'scsi2 local-lvm:vm-101-disk-2 1023 B; scsi3 local-lvm:vm-101-disk-3 1 KiB')
+
+
+def test_disk_cell_lists_a_partial_guest_and_says_so():
+    """A volume whose name the server keeps back is listed with its slot, storage and
+    size, and a partial list says that it is one."""
+    script = _helpers_js() + """
+        const guest = { disks_state: 'partial', disks: [
+            { slot: 'scsi0', storage: 'local', volume: null, size_bytes: 1073741824 },
+            { slot: 'scsi1', storage: 'local-lvm', volume: 'vm-100-disk-1', size_bytes: null },
+        ] };
+        process.stdout.write(JSON.stringify({cell: inventoryDiskCell(guest),
+                                             empty: inventoryDiskCell({ disks_state: 'partial', disks: [] })}));
+    """
+    out = _run_node(script)
+    assert out['cell'] == 'scsi0 local:(name left out) 1.0 GiB; scsi1 local-lvm:vm-100-disk-1; (partly read)'
+    assert out['empty'] == '(partly read)'
 
 
 def test_disk_cell_formats_ok_pending_unsupported_and_missing_size():
@@ -420,8 +442,7 @@ def test_runtime_overview_export_without_and_with_disks(open_app, layout):
     assert inv_urls[-1].endswith('/api/inventory/guests?disks=1')
     page.wait_for_timeout(300)
     toasts = _toasts(page)
-    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later may read more.'
-               in x for x in toasts), toasts
+    assert any(PENDING_TOAST in x for x in toasts), toasts
     assert not app.errors, app.errors
 
 
@@ -453,8 +474,7 @@ def test_runtime_cluster_export_without_and_with_disks(open_app, layout):
     assert inv_urls[-1].endswith('/api/inventory/guests?cluster=c1&disks=1')
     page.wait_for_timeout(300)
     toasts = _toasts(page)
-    assert any('Guests without a disk list: 1. Not read yet, the read failed or the node is down. An export a little later may read more.'
-               in x for x in toasts), toasts
+    assert any(PENDING_TOAST in x for x in toasts), toasts
     assert not app.errors, app.errors
 
 
