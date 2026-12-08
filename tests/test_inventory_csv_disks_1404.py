@@ -830,6 +830,84 @@ def test_the_refresher_reads_moved_guests_after_new_ones_and_gives_its_list_the_
         (('qemu', 200), 'pve2'), (('qemu', 100), 'pve2'), (('qemu', 300), 'pve2')]
 
 
+def _listed_pve(guests, configs, age):
+    """A manager whose guest list came `age` seconds ago and is kept the way
+    get_vm_resources keeps it: (the wall clock time it came, the list)."""
+    from test_guest_search_index import _Pve as _ListPve
+
+    class _Listed(_ListPve):
+        def get_vm_resources(self, max_age=0.0):
+            rows = super().get_vm_resources(max_age)
+            self._vm_resources_cache = (time.time() - age, rows)
+            return rows
+    return _Listed(guests, configs)
+
+
+def _moved(vmid, uptime):
+    return {'vmid': vmid, 'type': 'qemu', 'node': 'pve2', 'name': f'g{vmid}', 'status': 'running',
+            'uptime': uptime}
+
+
+def _held_for(*rows):
+    """Each guest of `rows` read half an hour ago, while it ran; their configs."""
+    configs = {}
+    for r in rows:
+        configs[('qemu', r['vmid'])] = {'name': r['name'], 'scsi0': f'local-lvm:vm-{r["vmid"]}-disk-0,size=8G'}
+        _ingest_in_state('c1', 'qemu', r['vmid'], configs[('qemu', r['vmid'])], 'running')
+        _read_earlier('c1', ('qemu', r['vmid']), 1800)
+    return configs
+
+
+@pytest.mark.parametrize('moved_after', [150, 300, 400])
+def test_the_refresher_reads_a_guest_moved_minutes_after_its_read_that_an_export_holds_back(
+        monkeypatch, moved_after):
+    """An export holds back the list of a guest that started anew more than RESTART_SLACK
+    after the read. The refresher judges its list by the same rule, so a guest moved two
+    to seven minutes after its read is read on the next pass too, not once its entry is
+    an hour old; a guest that moved within the slack is handed out and left alone."""
+    row, near = _moved(100, 1800 - moved_after), _moved(101, 1800 - 100)
+    configs = _held_for(row, near)
+    held = guest_index.snapshot('c1')
+    assert not guest_index.stands_for(held[('qemu', 100)], row), 'an export hands the list out'
+    assert guest_index.stands_for(held[('qemu', 101)], near)
+    pve = _listed_pve([row, near], configs, age=0)
+    monkeypatch.setattr(guest_index, 'cluster_managers', {'c1': pve})
+    assert guest_index.refresh_pass() == 1, \
+        f'a guest moved {moved_after} s after its read waits for its entry to go stale'
+    assert pve.reads == [('qemu', 100)]
+    assert guest_index.stands_for(guest_index.snapshot('c1')[('qemu', 100)], row)
+
+
+def test_the_refresher_judges_a_list_the_manager_kept_against_the_moment_it_came(monkeypatch):
+    """The refresher takes the guest list the manager kept, up to LIST_MAX_AGE old. The
+    uptimes in it are those of the moment it came, so it is judged against that moment:
+    a guest that ran since before its read is left alone and one moved after it is read,
+    as an export judges both from a list of its own."""
+    # the list came 250 s ago: 100 ran since 100 s before its read, 101 moved 150 s after it
+    ran, moved = _moved(100, 1800 - 250 + 100), _moved(101, 1800 - 250 - 150)
+    configs = _held_for(ran, moved)
+    pve = _listed_pve([ran, moved], configs, age=250)
+    monkeypatch.setattr(guest_index, 'cluster_managers', {'c1': pve})
+    assert guest_index.refresh_pass() == 1
+    assert pve.reads == [('qemu', 101)], 'the refresher judged its list as if it came now'
+
+
+def test_a_list_the_manager_does_not_date_is_taken_as_old_as_the_refresher_takes_one():
+    rows, most = [{'vmid': 100}], guest_index.LIST_MAX_AGE
+    mgr = types.SimpleNamespace()
+    assert guest_index._list_age(mgr, rows) == most
+    mgr._vm_resources_cache = (time.time() - 40, rows)
+    assert 39 < guest_index._list_age(mgr, rows) < 60
+    # the manager keeps another list by now, or the wall clock was set back since
+    for cached in ((time.time() - 40, list(rows)), (time.time() + 600, rows), ('x', rows),
+                   (None, rows), [time.time(), rows], None):
+        mgr._vm_resources_cache = cached
+        assert guest_index._list_age(mgr, rows) == most, cached
+    # older than the refresher asks for counts as the oldest it takes
+    mgr._vm_resources_cache = (time.time() - 4000, rows)
+    assert guest_index._list_age(mgr, rows) == most
+
+
 def test_a_stopped_guest_on_a_freed_id_is_told_apart_when_the_old_one_ran(estate):
     """A guest deleted outside PegaProx and another one on its id, stopped and named the
     same: no uptime tells them apart, the state does. The list read while the old guest

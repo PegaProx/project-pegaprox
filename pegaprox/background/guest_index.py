@@ -42,9 +42,14 @@ migration, an HA relocate or an evacuation starts a new process on the target, s
 uptime the resource list shows begins again, as for a guest started anew, and nothing
 else in the list (no creation time, no process id) carries over. The cluster task list
 names a migration only while it is among the last few tasks of its node, too few after
-a node was emptied. So a moved guest is read again before its disks are handed out: the
-refresher reads the guests an export would not hand out (stands_for) right after the
-ones it never read, each at most once per DISKS_FRESH, and an export reads them first.
+a node was emptied. So a moved guest is read again before its disks are handed out: an
+export reads it first, and the refresher reads every guest whose list an export would
+not hand out right after the ones it never read, each at most once per DISKS_FRESH.
+Both judge a list by one rule (stands_for), against the moment their guest list came:
+the uptime a list shows is that of the moment, however old the list is when it is
+judged. The refresher's list may be a copy the manager kept, up to LIST_MAX_AGE old
+and taken as that old where the manager does not say when it came; a move it does not
+show yet is seen once the list is renewed.
 """
 
 import re
@@ -79,8 +84,8 @@ DISKS_FRESH = 300
 # a list read before the guest last started may be another guest's (PVE gives a freed id
 # to the next new guest). A guest whose run began no more than this after the read still
 # counts as running since before it: the uptime a guest list shows lags a little behind.
-# An export judges the uptime against the moment its list came (stands_for); the
-# refresher adds LIST_MAX_AGE, the age its own list may have
+# An export and the refresher judge the uptime against the moment their list came
+# (stands_for), so the age of a list adds nothing to this
 RESTART_SLACK = 120
 # at most this many volumes of one guest are kept, a bound against a config made up of
 # thousands of keys. More than any guest of Proxmox VE can name: a container takes its
@@ -302,15 +307,15 @@ def lists_as(entry, vm_type, vmid, name):
     return listed_name(vm_type, vmid, (entry or {}).get('name')) == listed_name(vm_type, vmid, name)
 
 
-def ran_before(entry, uptime, listed_at=None, slack=RESTART_SLACK):
+def ran_before(entry, uptime, listed_at=None):
     """True when the entry was read before the guest's run began, so it may hold the
     volumes of a guest that had the id before: a deleted guest's id goes to the next new
     one, named the same or not named at all. The uptime /cluster/resources showed for the
     guest at `listed_at`, the moment the list was taken (time.monotonic(); now where not
     given), is then shorter than the time from the read ('read', which a failed read
-    leaves as it is) to that moment by more than `slack`. However long ago the list was
-    taken, its uptime is that of its moment. A guest that is stopped says nothing, nor
-    does an entry without a read."""
+    leaves as it is) to that moment by more than RESTART_SLACK. However long ago the
+    list was taken, its uptime is that of its moment. A guest that is stopped says
+    nothing, nor does an entry without a read."""
     try:
         uptime = float(uptime or 0)
     except (TypeError, ValueError):
@@ -319,18 +324,19 @@ def ran_before(entry, uptime, listed_at=None, slack=RESTART_SLACK):
         return False
     entry = entry or {}
     at = time.monotonic() if listed_at is None else listed_at
-    return uptime + slack < at - float(entry.get('read', entry.get('at', at)) or at)
+    return uptime + RESTART_SLACK < at - float(entry.get('read', entry.get('at', at)) or at)
 
 
-def stands_for(entry, row, listed_at=None, slack=RESTART_SLACK):
+def stands_for(entry, row, listed_at=None):
     """True when the list of the entry may be handed out for the guest a row of the
     resource list shows: read from a guest of its name (lists_as), not before its run
     began (ran_before, against `listed_at`, the moment the list of the row was taken)
     and in the state it is in now (other_state). A guest moved to another node since
-    the read fails it too, see the head of this module."""
+    the read fails it too, see the head of this module. The one rule an export and the
+    refresher judge a list by."""
     row = row if isinstance(row, dict) else {}
     return (lists_as(entry, row.get('type'), row.get('vmid'), row.get('name'))
-            and not ran_before(entry, row.get('uptime'), listed_at, slack)
+            and not ran_before(entry, row.get('uptime'), listed_at)
             and not other_state(entry, row.get('status')))
 
 
@@ -449,10 +455,28 @@ def notes_excerpt(notes, at, length, around=40):
 
 # -- the refresher ---------------------------------------------------------------------------
 
-def _due(cluster_id, rows, entries, now):
+def _list_age(mgr, listed):
+    """Seconds since `listed`, the guest list get_vm_resources just answered, came from
+    Proxmox VE: it may be a copy the manager kept, up to LIST_MAX_AGE old. LIST_MAX_AGE
+    where the manager does not say, or keeps another list by now."""
+    cached = getattr(mgr, '_vm_resources_cache', None)
+    if not (isinstance(cached, tuple) and len(cached) == 2 and cached[1] is listed):
+        return LIST_MAX_AGE
+    try:
+        age = time.time() - float(cached[0])
+    except (TypeError, ValueError):
+        return LIST_MAX_AGE
+    # a wall clock set back since tells nothing
+    return min(age, LIST_MAX_AGE) if age >= 0 else LIST_MAX_AGE
+
+
+def _due(cluster_id, rows, entries, now, listed_at=None):
     """The guests of one cluster to read: those never read first, then those whose list
     an export would not hand out (stands_for: renamed, started, stopped or moved since
-    the read) and not asked about for DISKS_FRESH, then the oldest."""
+    the read) and not asked about for DISKS_FRESH, then the oldest. `listed_at` is the
+    moment `rows` came (time.monotonic()); where not given, LIST_MAX_AGE before `now`,
+    the oldest list the refresher takes."""
+    listed_at = now - LIST_MAX_AGE if listed_at is None else listed_at
     never, other, stale = [], [], []
     for r in rows:
         vm_type, vmid, node = r.get('type'), r.get('vmid'), r.get('node')
@@ -467,9 +491,11 @@ def _due(cluster_id, rows, entries, now):
         if entry is None:
             never.append((key, node))
         elif (now - entry.get('at', 0) >= DISKS_FRESH and entry.get('disks') is not None
-              and not stands_for(entry, r, now, RESTART_SLACK + LIST_MAX_AGE)):
+              and not stands_for(entry, r, listed_at)):
             # MK Dec 2026 (#1404) - after a node was emptied every guest it ran has a new
-            # uptime: read them now, not an hour later. The list may be LIST_MAX_AGE old
+            # uptime: read them now, not an hour later. Judged as an export judges its own
+            # list, against the moment this one came, so a guest an export would hold back
+            # does not wait for STALE_AFTER
             other.append((key, node))
         elif now - entry.get('at', 0) >= STALE_AFTER:
             stale.append((entry.get('at', 0), key, node))
@@ -622,7 +648,10 @@ def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
         if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox' or not getattr(mgr, 'is_connected', False):
             continue
         try:
-            rows = [r for r in (mgr.get_vm_resources(max_age=LIST_MAX_AGE) or []) if isinstance(r, dict)]
+            listed = mgr.get_vm_resources(max_age=LIST_MAX_AGE) or []
+            # the moment the list came, which may be a copy the manager kept
+            listed_at = time.monotonic() - _list_age(mgr, listed)
+            rows = [r for r in listed if isinstance(r, dict)]
         except Exception as e:
             logging.debug(f"[guest-index] guest list of {cid}: {e}")
             continue
@@ -638,7 +667,7 @@ def refresh_pass(budget=PASS_BUDGET, deadline=PASS_DEADLINE):
                     if same_guest(entries.get(key), r.get('name')):
                         keep.add(key)
             forget(cid, keep)
-        due = _due(cid, rows, snapshot(cid), now)
+        due = _due(cid, rows, snapshot(cid), now, listed_at)
         if due:
             queues.append((cid, mgr, due, states_of(rows)))
     # round robin, so one large cluster does not take every pass
