@@ -93,6 +93,8 @@ RECOVERY_MARGIN_S = 30
 GUEST_TRIM_DEFAULT = False
 # the key under which kmsg_items keeps, per node, the slab leak of ocfs2_dlm it saw in a boot
 KMSG_CARRY = 'kmsg'
+# and the end of the newest repair of a datastore of the domain it saw (orphans_repaired)
+ORPHAN_CARRY = 'kmsg_orphans'
 # the time at the start of a `dmesg --time-format iso` line
 _KMSG_TIME = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})')
 
@@ -2371,11 +2373,13 @@ def kmsg_items(look):
     whether a disk on the datastores still runs io_uring. The heartbeat, o2net and thin array
     lines age in ocfs2_watch. Lines from before the domain was created do not count. A slab
     leak of ocfs2_dlm stays as long as the taint of that boot (_slab_leak); what it saw of
-    each node is kept in look.kept[KMSG_CARRY] for the next look."""
+    each node is kept in look.kept[KMSG_CARRY] for the next look. A refused orphan counts only
+    from the end of the newest repair on (orphans_repaired)."""
     items = []
     # whether no disk on the datastores runs io_uring now; not known without the guests and storages
     uring_gone = look.disks is not None and look.storages is not None and \
         not any(i['code'] == 'disk_io_uring' for i in look.disks)
+    repaired = orphans_repaired(look)
     before = look.carry.get(KMSG_CARRY)
     before = before if isinstance(before, dict) else {}
     # a node this look could not read keeps what an earlier one saw of it
@@ -2399,8 +2403,9 @@ def kmsg_items(look):
             if c[kind]:
                 items.append(item(code, 'warning', f'{n} logged {c[kind]} {what}{span}. Last: {lasts[kind][:160]}',
                                   node=n, count=c[kind]))
-        if c['orphan_inode']:
-            items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
+        orphan = _orphan_item(n, lines, span, repaired) if c['orphan_inode'] else None
+        if orphan:
+            items.append(orphan)
         leak, seen = _slab_leak(look, n, k, c['dlm_slab_leak'], lasts.get('dlm_slab_leak'), span, before.get(n))
         if leak:
             items.append(leak)
@@ -2580,18 +2585,67 @@ def _dio_items(look, n, lines, span, uring_gone, dm_errors=0):
     return out
 
 
-def _orphan_item(n, lines, count, last, span=''):
+def orphans_repaired(look):
+    """{'at', 'storeid'}: the end of the newest repair of a datastore of the domain that ran to
+    its end (exit 0 or 1), from the results the readable nodes keep and what an earlier look
+    saw (look.carry[ORPHAN_CARRY]: a check afterwards replaces the result of the repair on its
+    node); None for none. Kept in look.kept for the next look.
+
+    MK Dec 2026 - Pass 4a of a repair frees every inode in the orphan directories, but the
+    kernel lines of the refusals stay in the ring buffer until a reboot, and the note kept
+    naming the freed inodes as if the repair had not worked. A refusal line names no device
+    and no volume, and an inode number is a block of its own volume, the same on another one:
+    no line maps to its datastore. So the end of the newest repair of any datastore of the
+    domain starts the count again, also one whose fsck.ocfs2 printed errors of its own (it
+    ran Pass 4a all the same). An inode still left there, or on another datastore, is logged
+    again at the next orphan scan, about every 20 minutes on each node. A check frees nothing
+    and skips the orphan directories (-n), so it does not count."""
+    best = look.carry.get(ORPHAN_CARRY)
+    if not (isinstance(best, dict) and type(best.get('at')) is int and isinstance(best.get('storeid'), str)):
+        best = None
+    sids = {ds.get('storeid') for ds in look.domain.get('datastores') or ()}
+    for _n, p in sorted(look.readable.items()):
+        pp = p.get('pp_conf') or {}
+        if pp.get('state') != 'ok':
+            continue
+        for sid, res in sorted((pp.get('results') or {}).items()):
+            end = _whole(res.get('END'))
+            if sid not in sids or res.get('MODE') != 'repair' or res.get('STATE') != 'done' or end is None \
+                    or _whole(res.get('RC'), 256) not in (0, 1):
+                continue
+            if best is None or end > best['at']:
+                best = {'at': end, 'storeid': sid}
+    if best is not None:
+        look.kept[ORPHAN_CARRY] = best
+    return best
+
+
+def _orphan_item(n, lines, span='', repaired=None):
     """An inode deleted while still open that the orphan scan keeps reading, and the kernel
-    refuses: a note however often it comes. Nothing is damaged; the inode and its space stay
+    refuses: a note however often it comes, None when every refusal came before the end of
+    the newest repair (orphans_repaired). Nothing is damaged; the inode and its space stay
     until a repair of the datastore that holds it."""
-    inodes = sorted({int(m.group(1)) for m in map(ocfs2_probe.ORPHAN_INODE.search, lines) if m})
+    refused = [ln for ln in lines if ocfs2_probe.kmsg_kind(ln) == 'orphan_inode']
+    after = ''
+    if repaired is not None:
+        kept = [ln for ln in refused if kmsg_time(ln) is None or kmsg_time(ln) >= repaired['at']]
+        if not kept:
+            return None
+        if len(kept) < len(refused):
+            refused = kept
+            span = f" since the repair of {repaired['storeid']} ended at {_when(repaired['at'])}"
+            after = (f"Refusals from before that repair count no more: the kernel names no datastore in them, so "
+                     f"the repair of any datastore of the domain starts the count again, and an inode still left is "
+                     f"logged again at the next orphan scan. ")
+    inodes = sorted({int(m.group(1)) for m in map(ocfs2_probe.ORPHAN_INODE.search, refused) if m})
     return item('kmsg_orphan_inode', 'info',
-                f"{n} logged {count} refused read(s) of the deleted inode(s) {', '.join(f'#{i}' for i in inodes)}{span}: "
-                f"the kernel's orphan scan finds a file that was deleted while still open, and this kernel refuses its "
-                f"link count of 0. No data is damaged and the datastore stays writable, but the inode and its space "
-                f"stay until a repair (Check filesystem with repair, the datastore offline on every node) frees "
-                f"them. A kernel fix for orphaned inodes is pending upstream. Last: {last[:160]}",
-                node=n, count=count, inodes=inodes)
+                f"{n} logged {len(refused)} refused read(s) of the deleted inode(s) "
+                f"{', '.join(f'#{i}' for i in inodes)}{span}: the kernel's orphan scan finds a file that was deleted "
+                f"while still open, and this kernel refuses its link count of 0. No data is damaged and the "
+                f"datastore stays writable, but the inode and its space stay until a repair (Check filesystem with "
+                f"repair, the datastore offline on every node) frees them. {after}A kernel fix for orphaned inodes "
+                f"is pending upstream. Last: {refused[-1][:160]}",
+                node=n, count=len(refused), inodes=inodes)
 
 
 def _unit_items(look):
