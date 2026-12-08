@@ -693,7 +693,9 @@ def test_runtime_the_hosts_panel_lists_and_adds_a_host_whose_password_goes_out_o
     assert form.locator('#qnetd-password').get_attribute('type') == 'password'
     form.locator('[data-qnetd-save]').click()
     assert _wait_for_call(app, ('POST', '/api/qnetd/hosts'), seconds=5)
-    sent = app.server.bodies['/api/qnetd/hosts'][-1]
+    # the list is read again once the add is answered, and that GET lands under the same path
+    # with an empty body: the last body with something in it is the add
+    sent = [b for b in app.server.bodies['/api/qnetd/hosts'] if b][-1]
     assert sent == {'name': 'site-c', 'kind': 'ssh', 'address': '10.0.5.5', 'port': 5403, 'ssh_host': '10.0.5.5',
                     'ssh_port': 22, 'ssh_user': 'root', 'password': SECRET}
     panel.locator('[data-qnetd-host="0f0f0f0f0f0f"]').wait_for(timeout=5000)
