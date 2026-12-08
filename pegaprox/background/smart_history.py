@@ -31,28 +31,30 @@ reallocated and the pending sectors, the media errors, the temperature and the h
 What a disk does not say stays NULL, never 0; an answer that says nothing is no sample. A
 disk whose answer is empty or failed gets no sample in that pass, and neither does one that
 answers only health UNKNOWN: Proxmox VE says that of a disk without SMART and of a read
-that failed (_says_something). A disk goes by a name
-that survives a restart (disk_key): its by-id link, else its serial, else its device path;
-two disks of a node that would go by one name get no sample, the history would hold two.
+that failed (_says_something). A disk goes by a name that survives a restart (disk_key):
+its by-id link, else its serial, else its device path; two disks of a node that would go by
+one name get no sample, the history would hold two.
 
 The samples go into smart_history, a table of this host (core/ha.py LOCAL_TABLES) like the
 metrics history: too many rows to hand to a standby, and only the active reads. Before a
 pass stores its rows it prunes the table (core/db.py prune_smart_history): a sample older
 than the retention (retention_days, RETENTION_DAYS by default) goes, one older than RAW_HOURS
 stays only as the first of its disk in its hour. Where no pass runs, switched off or on a
-standby, the loop prunes once every PRUNE_IDLE seconds all the same. At 200 nodes with 8 disks each that is about 150,000 rows for the last day and
-38,000 for each one before, 1.3 million rows for the 30 days.
+standby, the loop prunes once every PRUNE_IDLE seconds all the same. At 200 nodes with 8
+disks each that is about 150,000 rows for the last day and 38,000 for each one before, 1.3
+million rows for the 30 days.
 
 The loop wakes every TICK seconds and passes when the switch is on and the interval is
 over, counted on the monotonic clock. It reads the settings on every look, so a change
 applies without a restart, and keeps the switch in memory (_held) for the reads of a pass,
-which a save through save() turns over at once. Nothing here writes to a cluster: both requests are GETs, which
-the transport guard and the federation's fence let through unasked (core/ha_transport.py).
-The node list a pass starts from is the manager's (its nodes property), which asks the
-cluster for it when its copy is older than 30 seconds, as for any other view; the two reads
-of the collector go out without the manager's bookkeeping. Before each disk the pass looks
-that it may read on: the instance active, the switch still on, the cluster the same. The
-reads of the nodes run side by side under _fan_out, which waits for every wave of them.
+which a save through save() turns over at once. Nothing here writes to a cluster: both
+requests are GETs, which the transport guard and the federation's fence let through unasked
+(core/ha_transport.py). The node list a pass starts from is the manager's (its nodes
+property), which asks the cluster for it when its copy is older than 30 seconds, as for any
+other view; the two reads of the collector go out without the manager's bookkeeping. Before
+each disk the pass looks that it may read on: the instance active, the switch still on, the
+cluster the same. The reads of the nodes run side by side under _fan_out, which waits for
+every wave of them.
 """
 
 import logging
