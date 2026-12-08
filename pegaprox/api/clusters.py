@@ -3958,15 +3958,52 @@ def _inventory_guests(mgr):
             and str(g.get('vmid', '')).isdigit()]
 
 
+def _listed_guests(mgr):
+    """(_inventory_guests, the moment the list came, time.monotonic()). The uptime a row
+    shows is that of this moment, and the guest index judges the rows against it
+    (stands_for), however long the reads of the export after it take."""
+    import time
+    rows = _inventory_guests(mgr)
+    return rows, time.monotonic()
+
+
 # MK Oct 2026 - the guest inventory behind the CSV export, of one cluster (?cluster=) or of
 # all the caller reaches, guest by guest as far as they may see it. One read per cluster;
 # addresses and the used disk come from the guest agent sweep where it has them.
+# MK Dec 2026 (#1404) - ?disks=1 adds every volume of the Proxmox guests. /cluster/resources
+# says only what a guest uses on all, so the volumes are what the guest search index read
+# from each config; guests it holds no usable list of are read first, old ones after
+# them, within the index's budget.
 @bp.route('/api/inventory/guests', methods=['GET'])
 @require_auth()
 def get_guest_inventory():
-    from pegaprox.background import alert_events
+    """The guests behind the inventory CSV
+
+    Of one cluster (?cluster=<id>) or of every cluster the caller reaches, as far as
+    they may see each guest. One read per cluster and nothing per guest, unless
+    ?disks=1 (or true) asks for every volume of the Proxmox guests, EFI vars, TPM
+    state and unused volumes included: each guest then carries `disks` (slot,
+    storage, volume, size_bytes) and `disks_state` (ok, partial, pending or
+    unsupported). partial: a volume whose name the export does not take is listed
+    with volume null. `disks_pending` counts the guests without a list: not read yet,
+    the read failed, their node is down and the index holds no list of them, or the
+    list it holds may be another guest's. The lists come from the guest search index,
+    as the index last read them. At most 100 configs are read per call: guests
+    without a usable list first, then those read more than five minutes ago, the
+    oldest first. A guest is normally read at most once in five minutes; one renamed
+    or started since its read, or in another state now, is read at once. A guest
+    whose config changed since the index read it is listed as it was, until it is
+    read again. A guest that started more than two minutes after the read (a move to
+    another node starts it anew), or is stopped now after running at the read, is
+    not listed with those disks, for another guest may have its id now. A stopped
+    guest whose id went to a new stopped guest outside PegaProx, under the same name
+    or with neither named, keeps the old list until it is read again. A list holds
+    at most 1024 volumes of a guest, more than any guest of Proxmox VE has; a list
+    cut there is partial."""
+    from pegaprox.background import alert_events, guest_index
     from pegaprox.utils.concurrent import run_concurrent
     only = request.args.get('cluster') or None
+    with_disks = request.args.get('disks') in ('1', 'true')
     if only is not None:
         ok, err = check_cluster_access(only)
         if not ok:
@@ -3982,16 +4019,34 @@ def get_guest_inventory():
         else:
             entry['state'] = 'offline'
 
-    results = run_concurrent([lambda m=mgr: _inventory_guests(m) for _, mgr, _ in reach], timeout=30)
-    guests = []
-    for (cid, mgr, entry), rows in zip(reach, results):
+    results = run_concurrent([lambda m=mgr: _listed_guests(m) for _, mgr, _ in reach], timeout=30)
+    scoped, due = [], []
+    for (cid, mgr, entry), got in zip(reach, results):
+        rows, listed_at = got or (None, None)
         if rows is None:
             entry['state'] = 'unreadable'
             continue
         # per guest: a pool or ACL grant sees its own guests, another tenant none (#773)
         rows = scope_vm_rows(cid, rows)
+        scoped.append((cid, mgr, entry, rows, listed_at))
+        # only guests of the export are read for their disks, never those of a confined
+        # caller's cluster it may not see
+        if with_disks and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
+            # MK Dec 2026 (#1404) - judged against the moment the list came, here and where
+            # the lists are handed out below: the reads in between do not turn a list found
+            # good here into one held back there
+            need = guest_index.due_disks(cid, rows, listed_at=listed_at)
+            if need:
+                # the rows come along: the state each guest is in is kept with its entry
+                due.append((cid, mgr, need, rows))
+    if due:
+        guest_index.top_up(due)
+
+    guests, pending = [], 0
+    for cid, mgr, entry, rows, listed_at in scoped:
         ips, disks = _agent_cache(mgr, '_ip_cache'), _agent_cache(mgr, '_disk_cache')
         tags = alert_events.guest_tags(cid, rows)
+        index = guest_index.snapshot(cid) if with_disks else {}
         for g in rows:
             vmid, node = int(g['vmid']), g.get('node') or ''
             running = g.get('status') == 'running'
@@ -4001,7 +4056,7 @@ def get_guest_inventory():
                 used = int(g.get('disk') or 0) or None
             else:
                 used = ((disks.get((node, vmid)) if running else None) or {}).get('used') or None
-            guests.append({
+            row = {
                 'cluster_id': cid, 'cluster_name': entry['cluster_name'], 'vmid': vmid,
                 'name': g.get('name') or '', 'type': g['type'], 'node': node,
                 'status': g.get('status') or 'unknown', 'template': bool(g.get('template')),
@@ -4011,10 +4066,38 @@ def get_guest_inventory():
                 'ip_addresses': list(agent_ips or g.get('ip_addresses') or []),
                 'ha_state': g.get('hastate') or '', 'pool': g.get('pool') or '',
                 'tags': sorted(tags.get(vmid, ())),
-            })
+            }
+            if with_disks:
+                row['disks'], row['disks_state'] = _guest_disks(mgr, index, g, listed_at)
+                pending += row['disks_state'] == 'pending'
+            guests.append(row)
         entry['count'] = len(rows)
     guests.sort(key=lambda g: (g['cluster_name'].lower(), g['vmid']))
-    return jsonify({'guests': guests, 'clusters': out_clusters})
+    body = {'guests': guests, 'clusters': out_clusters}
+    if with_disks:
+        body['disks_pending'] = pending
+    return jsonify(body)
+
+
+def _guest_disks(mgr, index, g, listed_at=None):
+    """(disks, state) of one guest of the export with ?disks=1: 'ok' with the volumes the
+    guest search index holds of its config, 'partial' where that list says less than the
+    config (a volume listed without its name), 'pending' for a Proxmox guest it holds
+    no usable list of (not read yet, the read failed, its node is down, or the list may
+    be another guest's: read from a guest of another name, before this one started, or
+    while it was in another state), 'unsupported' for a guest of any other kind of
+    cluster. `listed_at` is the moment the list of `g` came (stands_for)."""
+    from pegaprox.background import guest_index
+    if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
+        return None, 'unsupported'
+    entry = index.get((g['type'], int(g['vmid'])))
+    # MK Dec 2026 (#1404) - a list read before this guest started (a move to another node
+    # starts it anew), or while it was in another state, is not handed out: the guest on
+    # the id since may be another one, named the same or not named at all
+    found = entry.get('disks') if entry and guest_index.stands_for(entry, g, listed_at) else None
+    if found is None:
+        return None, 'pending'
+    return list(found), ('partial' if entry.get('disks_partial') else 'ok')
 
 
 # MK Oct 2026 - the guest table of the All Guests page asks for one page at a time: filtered,

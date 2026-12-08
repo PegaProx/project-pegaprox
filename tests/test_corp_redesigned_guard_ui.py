@@ -46,9 +46,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 44b1262d the version 1.5.0 in the footer and under the settings title, 8ef63aa3 the version 1.5.1
 # there and ed2eb455 the classic Corporate notice that says the switch cannot be undone,
 # abc5165a the node shell that connects on the page's own port and no longer names one,
-# fcc10910 the line under the Cloud storage tabs that says where OCFS2 datastores are set up, and
-# e5b2a3ad the storage balancing without its experimental banner
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'e5b2a3ad')
+# fcc10910 the line under the Cloud storage tabs that says where OCFS2 datastores are set up,
+# e5b2a3ad the storage balancing without its experimental banner, and d11a4d2c the "All disks"
+# box next to the inventory export in the Modern header, also behind an open dialog
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'd11a4d2c')
 
 # 2026-10-30 09:00:00 UTC, what Date.now() says in every guarded page
 FIXED = calendar.timegm((2026, 10, 30, 9, 0, 0))

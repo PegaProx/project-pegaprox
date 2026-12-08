@@ -18,6 +18,7 @@ default-tenant account (get_user_clusters answers None, "all clusters") is untou
 Aikido ai_pentest 700489393. MK
 """
 import contextlib
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -38,6 +39,14 @@ def _cfg(target_cluster):
             'storage': 'local-lvm', 'bridge': 'vmbr0',
         },
     }
+
+
+def _next_id(url, **kw):
+    """PVE's GET /cluster/nextid, which the container's id is picked from: 200"""
+    r = MagicMock()
+    r.status_code = 200 if url.endswith('/cluster/nextid') else 404
+    r.json.return_value = {'data': '200'}
+    return r
 
 
 @contextlib.contextmanager
@@ -61,6 +70,8 @@ def estate(api, seed, monkeypatch):
     for cid in ('cluster_a', 'cluster_b'):
         m = api.make_fake_manager(cid)
         m.is_connected = True
+        m.host, m.api_port = '10.0.0.1', 8006
+        m._api_get.side_effect = _next_id
         m.create_container.return_value = {'success': True, 'vmid': 200}
         api.set_manager(cid, m)
         made.append(m)
@@ -108,3 +119,73 @@ def test_a_default_tenant_customer_is_unaffected(api, estate, seed, monkeypatch)
 
     assert not isinstance(res, tuple), res
     assert res.get('success') is True, res
+
+
+UNVERIFIED = ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+
+
+def test_a_pool_cluster_outside_the_tenant_is_refused(api, estate, seed, monkeypatch):
+    """The caller's clusters hold its pool clusters too, but the tenant's quota does not count
+    their guests. The gate asks what the VM create asks."""
+    seed.pool('cluster_b', 'pool1', 'cust', ['vm.view'])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == ({'error': 'Container creation is not configured for your account'}, 403), res
+    for m in estate.values():
+        m.create_container.assert_not_called()
+
+
+def test_a_tenant_table_that_cannot_be_read_is_a_503(api, estate, monkeypatch, caplog):
+    """rbac answers an unread tenant table as no clusters, which is not "outside the tenant"."""
+    from pegaprox.core.db import get_db
+
+    def boom():
+        raise RuntimeError('database disk image is malformed')
+    monkeypatch.setattr(get_db(), 'get_all_tenants', boom)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with caplog.at_level('ERROR'), _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == UNVERIFIED, res
+    # refused by the target check, not by the quota check after it
+    assert "could not resolve the caller's clusters" in caplog.text
+    assert 'the tenant table could not be read' in caplog.text
+    for m in estate.values():
+        m.create_container.assert_not_called()
+
+
+def test_the_button_is_not_offered_for_a_pool_cluster(api, estate, seed, monkeypatch):
+    """The create refuses a cluster the caller reaches only through a pool, and the + Container
+    button showed all the same: the options did not ask what the create asks."""
+    seed.pool('cluster_b', 'pool1', 'cust', ['vm.view'])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_b'))
+    with _as(api, 'cust', CT_FORM):
+        out = portal._ct_create_options()
+        res = portal._create_ct()
+
+    assert out['enabled'] is False and out['target_cluster'] == '', out
+    assert res == ({'error': 'Container creation is not configured for your account'}, 403), res
+
+    # the tenant's own cluster keeps its button
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', None):
+        out = portal._ct_create_options()
+    assert out['enabled'] is True and out['target_cluster'] == 'cluster_a', out
+
+
+def test_a_check_that_raises_hides_the_button(api, estate, monkeypatch, caplog):
+    """An unread tenant table makes the create a 503; the options showed the button."""
+    from pegaprox.core.db import get_db
+
+    def boom():
+        raise RuntimeError('database disk image is malformed')
+    monkeypatch.setattr(get_db(), 'get_all_tenants', boom)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with caplog.at_level('ERROR'), _as(api, 'cust', None):
+        out = portal._ct_create_options()
+
+    assert out['enabled'] is False and out['target_cluster'] == '', out
+    assert "could not resolve the caller's clusters" in caplog.text
+    assert 'the tenant table could not be read' in caplog.text

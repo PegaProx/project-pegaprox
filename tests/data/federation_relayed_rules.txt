@@ -222,6 +222,7 @@ GET /nodes/<node>/disks/lvm
 POST /nodes/<node>/disks/lvm
 GET /nodes/<node>/disks/lvmthin
 POST /nodes/<node>/disks/lvmthin
+GET /nodes/<node>/disks/smart-history
 POST /nodes/<node>/disks/wipe
 GET /nodes/<node>/disks/zfs
 POST /nodes/<node>/disks/zfs

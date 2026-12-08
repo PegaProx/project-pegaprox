@@ -1901,6 +1901,89 @@ def _external_role_changes(data, settings):
     return sorted(changed + [k for k, v in after.items() if v != settings.get(k)])
 
 
+def _smart_history_changes(fields, settings):
+    """({setting: value} of the SMART history settings this save changes, None), or ({}, the
+    400 to answer) when the switch is not a clear yes or no or the interval no number of
+    minutes (background/smart_history.py). bool() reads the string "false" as on, which
+    starts SMART reads that can wake a disk; and junk saved as the default would read a
+    stored hour as fifteen minutes, four times the reads. A value as it stands is no change."""
+    from pegaprox.api.helpers import _checkbox
+    from pegaprox.background import smart_history
+    changes = {}
+    if not isinstance(fields, dict):
+        return changes, None
+    live_on, live_minutes = smart_history.switch(settings)
+    if smart_history.SWITCH in fields:
+        on = _checkbox(fields[smart_history.SWITCH])
+        if on is None:
+            return {}, (jsonify({'error': 'smart_history_enabled is true or false', 'code': 'INVALID_FIELD',
+                                 'field': smart_history.SWITCH}), 400)
+        if on != live_on:
+            changes[smart_history.SWITCH] = on
+    if smart_history.INTERVAL in fields:
+        minutes = smart_history.clamp_interval(fields[smart_history.INTERVAL], default=None)
+        if minutes is None:
+            return {}, (jsonify({'error': 'smart_history_interval is a number of minutes',
+                                 'code': 'INVALID_FIELD', 'field': smart_history.INTERVAL}), 400)
+        if minutes != live_minutes:
+            changes[smart_history.INTERVAL] = minutes
+    return changes, None
+
+
+def _smart_history_may_change():
+    """Whether the caller is an admin whom no tenant or cluster list limits: the one a save
+    or a restore needs to change the SMART history settings. Fails closed."""
+    try:
+        from pegaprox.api.ha import unconfined_admin
+        session = getattr(request, 'session', None) or {}
+        return unconfined_admin(session.get('user', ''), session) is True
+    except Exception as e:
+        logging.warning(f"[Settings] could not resolve who changes the SMART history: {e}")
+        return False
+
+
+def _refuse_confined_for_smart_history():
+    """403 unless the caller is an admin whom no tenant or cluster list limits: the switch and
+    the interval hold for every cluster of the installation, as the OCFS2 switches do, so
+    every change of them asks, off and longer as well. A save that changes neither does not
+    ask. Fails closed."""
+    if _smart_history_may_change():
+        return None
+    return jsonify({'error': 'The SMART history is set by administrators who are not limited '
+                             'to a tenant or to specific clusters',
+                    'code': 'SMART_HISTORY_ADMIN_ONLY'}), 403
+
+
+def _smart_history_note(key, value):
+    """The audit line of one change of the SMART history settings."""
+    from pegaprox.background import smart_history
+    if key == smart_history.SWITCH:
+        return f"SMART history switched {'on' if value else 'off'}"
+    return f"SMART history interval set to {value} minutes"
+
+
+def _smart_history_restored(restored, live, may_change):
+    """{setting: value} a restore changes of the SMART history: the switch and the interval
+    of `restored` (the server settings the restore writes) read as a save would write them,
+    anything but a clear yes off and an interval that is no number the default, where they
+    differ from `live`, (on, minutes) as this instance has them. Nothing for whom a save
+    may not change them (may_change): they keep both as they are."""
+    if not may_change or not isinstance(restored, dict):
+        return {}
+    # MK Dec 2026 (#1132) - a restore must not switch the collector on with a value no save
+    # would take, nor change it for someone a save would refuse
+    from pegaprox.api.helpers import _checkbox
+    from pegaprox.background import smart_history
+    on = _checkbox(restored.get(smart_history.SWITCH)) is True
+    minutes = smart_history.clamp_interval(restored.get(smart_history.INTERVAL))
+    changes = {}
+    if on != live[0]:
+        changes[smart_history.SWITCH] = on
+    if minutes != live[1]:
+        changes[smart_history.INTERVAL] = minutes
+    return changes
+
+
 @bp.route('/api/settings/server', methods=['POST'])
 @require_auth(perms=['admin.settings'])
 def update_server_settings():
@@ -1912,6 +1995,7 @@ def update_server_settings():
         settings = load_server_settings()
         restart_required = False
         ocfs2_changes = {}
+        smart_changes = {}
         
         # check if JSON or form-data
         if request.is_json:
@@ -1922,6 +2006,15 @@ def update_server_settings():
                 return jsonify(_ocfs2_bad), 400
             if ocfs2_changes:
                 refused = _refuse_ocfs2_switch()
+                if refused:
+                    return refused
+            # MK Dec 2026 (#1132) - the SMART history settings, refused as a whole like the OCFS2
+            # switches above, and a change of either asks the same unconfined administrator
+            smart_changes, _smart_bad = _smart_history_changes(data, settings)
+            if _smart_bad:
+                return _smart_bad
+            if smart_changes:
+                refused = _refuse_confined_for_smart_history()
                 if refused:
                     return refused
             # NS Oct 2026 (#1149) - a username claim outside the list is refused before anything
@@ -2369,6 +2462,15 @@ def update_server_settings():
             refused = _refuse_confined_lock() if lock_note else None
             if refused:
                 return refused
+            # MK Dec 2026 (#1132) - as in the JSON branch: before the uploads and the syslog
+            # toggle of this branch save anything
+            smart_changes, _smart_bad = _smart_history_changes(request.form, settings)
+            if _smart_bad:
+                return _smart_bad
+            if smart_changes:
+                refused = _refuse_confined_for_smart_history()
+                if refused:
+                    return refused
             domain = request.form.get('domain', '')
             port = request.form.get('port', '5000')
             # MK Nov 2026 - no fallback for this one: 0 opens port 80 where that is allowed, so
@@ -2543,6 +2645,14 @@ def update_server_settings():
                 ocfs2_state.save_switch(_key, _on)
                 log_audit(_who, 'settings.ocfs2', f"{_OCFS2_SWITCH_LABELS[_key]} switched "
                                                   f"{'on' if _on else 'off'}", ip_address=get_client_ip())
+        # MK Dec 2026 (#1132) - and so do the SMART history settings (smart_history.save)
+        if smart_changes:
+            from pegaprox.background import smart_history
+            _who = getattr(request, 'session', {}).get('user', 'admin')
+            for _key, _value in smart_changes.items():
+                smart_history.save(_key, _value)
+                log_audit(_who, 'settings.smart_history', _smart_history_note(_key, _value),
+                          ip_address=get_client_ip())
 
         # save
         logging.info(f"[Settings] Saving settings. SMTP enabled={settings.get('smtp_enabled')}, host={settings.get('smtp_host')}")
@@ -3581,6 +3691,7 @@ def restore_config():
         # Server Settings
         if 'server_settings' in data:
             try:
+                landed = True
                 if not dry_run:
                     current = load_server_settings()
                     # #609: hardware-monitoring consent (in-band + out-of-band Redfish)
@@ -3600,19 +3711,35 @@ def restore_config():
                     if _ca_error:
                         results['errors'].append(_ca_error)
                     _secrets, _to_enter = _restored_secrets(incoming_ss, current, mode)
+                    # MK Dec 2026 (#1132) - the SMART history settings as this instance has them:
+                    # the bulk save leaves them out, and a restore changes them only for whom a
+                    # save may
+                    from pegaprox.background import smart_history
+                    _smart_live = smart_history.switch(current)
                     if mode == 'merge':
                         # Only update non-empty values
                         for key, value in incoming_ss.items():
                             if value not in [None, '', []]:
                                 current[key] = value
                         current.update(_secrets)
-                        save_server_settings(current)
+                        saved = current
                     else:
                         for _k in _PROTECTED_CONSENT:
                             if (current or {}).get(_k) is not None:
                                 incoming_ss[_k] = current[_k]
                         incoming_ss.update(_secrets)
-                        save_server_settings(incoming_ss)
+                        saved = incoming_ss
+                    if save_server_settings(saved):
+                        # written on their own once the rest landed, each change audited as
+                        # the one of a save
+                        for _key, _value in _smart_history_restored(saved, _smart_live,
+                                                                    _smart_history_may_change()).items():
+                            smart_history.save(_key, _value)
+                            log_audit(username, 'settings.smart_history',
+                                      _smart_history_note(_key, _value) + ' by a restore')
+                    else:
+                        landed = False
+                        results['errors'].append('Server settings: could not be saved')
                 else:
                     # the dry run names them as well, it is what the restore dialog shows first
                     _ca_error = _restored_ldap_ca(dict(data['server_settings'] or {}))
@@ -3620,9 +3747,30 @@ def restore_config():
                         results['errors'].append(_ca_error)
                     _to_enter = _restored_secrets(dict(data['server_settings'] or {}),
                                                   load_server_settings(), mode)[1]
-                if _to_enter:
-                    results['secrets_to_enter'] = _to_enter
-                results['restored']['server_settings'] = True
+                    # MK Dec 2026 (#1132) - and what it would do to the switch of the SMART history,
+                    # which is what the dialog shows first
+                    from pegaprox.background import smart_history
+                    _would = dict(data['server_settings'] or {})
+                    _live = load_server_settings()
+                    # a merge keeps what the backup carries empty or not at all, as the real
+                    # restore does, and the dry run says what comes of it
+                    if mode == 'merge':
+                        _merged = dict(_live or {})
+                        for _k, _v in _would.items():
+                            if _v not in [None, '', []]:
+                                _merged[_k] = _v
+                        _would = _merged
+                    _smart_live = smart_history.switch(_live)
+                    _on = _smart_history_restored(_would, _smart_live, _smart_history_may_change()).get(
+                        smart_history.SWITCH, _smart_live[0])
+                    results['smart_history'] = 'on' if _on else 'off'
+                # the dialog lists every key under Restored and asks for every secret named
+                # here, so a save that failed names neither. A dry run names both, it is what
+                # the restore would do
+                if landed:
+                    results['restored']['server_settings'] = True
+                    if _to_enter:
+                        results['secrets_to_enter'] = _to_enter
             except Exception as e:
                 results['errors'].append(f"Server settings: {str(e)}")
         

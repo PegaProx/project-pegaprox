@@ -255,6 +255,9 @@ LEADER_ONLY_READS = frozenset((
     # a support bundle lives in the process of the active that collected it, file and all
     '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>',
     '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>/download',
+    # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
+    # one of this host's: a standby's own is empty and would read as a disk without history
+    '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of
@@ -415,6 +418,10 @@ LOCAL_TABLES = (
     'balance_recommendations', 'logs', 'logs_fts',
     # when the nodes went offline, into maintenance or out of quorum, as this instance saw it
     'node_state_history',
+    # MK Dec 2026 (#1132) - the SMART samples this instance read from the disks
+    # (background/smart_history.py): a history like the metrics, too many rows to hand to a
+    # standby, and only the active collects
+    'smart_history',
     # who wrote what on the active, and the change counter behind cv_tick
     'ha_change_journal', 'ha_cv_dirty',
     # the parts of this host's metrics snapshots and the guest rosters they share

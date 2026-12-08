@@ -43,6 +43,8 @@ _AUDIT_ACTION_MAP = {
     'portal.snapshot_rollback': 'portalrollback',
     'portal.snapshot_deleted': 'portalsnapshotdel',
     'portal.password_changed': 'portalpassword',
+    'portal.vm_created': 'portalvmcreate',
+    'portal.vm_create_failed': 'portalvmcreate',
 }
 
 def _get_recent_audit_tasks(cluster_id, cluster_name):
@@ -94,7 +96,8 @@ def _get_recent_audit_tasks(cluster_id, cluster_name):
                 'pegaprox_user': user,
                 'id': vmid,
                 'vmid': int(vmid) if vmid else 0,
-                'exitstatus': 'OK',
+                # MK Dec 2026 - a portal VM create that failed showed as a green task
+                'exitstatus': 'failed, see the audit log' if action.endswith('_failed') else 'OK',
                 'cluster_id': cluster_id,
                 '_portal': True,  # marker so frontend can style differently
             })

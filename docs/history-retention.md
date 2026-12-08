@@ -1,11 +1,12 @@
 # History and how long it is kept
 
-PegaProx keeps three kinds of history in its database: the metrics snapshots behind Reports,
+PegaProx keeps four kinds of history in its database: the metrics snapshots behind Reports,
 Insights, Costs, Power and the node and guest charts, the drift events of Config Drift
-Detection, and the ESXi migrations with their logs. All are kept per instance (a PegaProx HA
-standby keeps its own and never syncs them). The settings below are environment variables of
-the PegaProx service: in the systemd unit (`Environment=` lines, then `systemctl
-daemon-reload` and a restart) or in the `environment:` section of the Docker container.
+Detection, the ESXi migrations with their logs, and the SMART values of the disks. All are
+kept per instance (a PegaProx HA standby keeps its own and never syncs them). The settings
+below are environment variables of the PegaProx service: in the systemd unit
+(`Environment=` lines, then `systemctl daemon-reload` and a restart) or in the
+`environment:` section of the Docker container.
 
 ## Metrics history
 
@@ -142,6 +143,22 @@ shown.
 Each line also goes to the PegaProx log at level INFO, marked `[V2P:<id>]`. At the default
 level (WARNING) these lines do not reach the journal; with `PEGAPROX_LOG_LEVEL=INFO` in the
 environment of the service they do, and `journalctl -u pegaprox | grep 'V2P:<id>'` finds them.
+
+## SMART history
+
+While an administrator has switched the collector on, the active instance stores the SMART
+values of every disk of the Proxmox VE clusters, one sample per disk every 15 minutes by
+default ([SMART history of the disks](smart-history.md)). A disk keeps every sample of its
+last 24 hours and after that the first of every hour, for 30 days by default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PEGAPROX_SMART_HISTORY_RETENTION_DAYS` | `30` | Days a sample is kept, 7 to 365. A value that is no whole number means 30. |
+
+The old samples are pruned before every pass, and once an hour while the collector is
+switched off or the instance stands by, so they go after the retention also when nothing is
+collected. At 200 nodes with 8 disks each the default 30 days are about 1.3 million rows,
+some 375 MB. A standby collects nothing and reads the history from the active.
 
 ## The database and a power cut
 

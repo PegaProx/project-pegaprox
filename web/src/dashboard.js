@@ -276,6 +276,7 @@
                     'portalstop': 'Portal: Stop', 'portalshutdown': 'Portal: Shutdown',
                     'portalreboot': 'Portal: Reboot', 'portalsnapshot': 'Portal: Snapshot',
                     'portalrollback': 'Portal: Rollback', 'portalpassword': 'Portal: Password',
+                    'portalvmcreate': 'Portal: VM Create',
                 };
                 return types[type] || type;
             };
@@ -25009,6 +25010,8 @@
                                                                     : 'flex items-center gap-2 px-4 py-2 bg-proxmox-darker rounded-lg text-gray-200 hover:bg-proxmox-hover border border-proxmox-border transition-colors whitespace-nowrap'
                                                                 }
                                                                 label={t('exportCsv') || 'Export CSV'}
+                                                                // LW Dec 2026 (#1404) - the volumes are a Proxmox guest's; a cluster of another kind gets no box
+                                                                withDisks={!selectedCluster.cluster_type || selectedCluster.cluster_type === 'proxmox'}
                                                             />
                                                         </div>
                                                     </div>

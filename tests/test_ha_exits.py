@@ -830,6 +830,11 @@ AUTOMATIONS = {
     ('pegaprox/background/cross_cluster_replication.py', '_xcrepl_loop'): (1, 'job'),
     ('pegaprox/background/cross_cluster_replication.py', 'start_cross_cluster_replication_thread'): (1, 'confirm'),
     ('pegaprox/background/guest_index.py', 'start_guest_index_thread'): (1, 'read'),
+    # the values of this host and of this process, once a minute in every role: /proc and
+    # the sizes of this machine's file systems, nothing else is asked
+    ('pegaprox/background/host_status.py', 'start_host_status_thread'): (1, 'local'),
+    # and its helper of one sample, for the sizes of the file systems: it only stats them
+    ('pegaprox/background/host_status.py', '_sizes'): (1, 'local'),
     ('pegaprox/background/metrics.py', 'start_metrics_collector'): (1, 'read'),
     # the RRD of a cluster that is back in a snapshot: GETs of the PVE API, written into
     # this process's own history only
@@ -841,6 +846,12 @@ AUTOMATIONS = {
     # the weekly restore tests: the loop confirms each test, the run is a job of its own
     ('pegaprox/background/restore_tests.py', 'start_restore_test_thread'): (1, 'confirm'),
     ('pegaprox/background/restore_tests.py', 'tick'): (1, 'job'),
+    # the SMART values of the disks every 15 minutes on the active while an admin switched
+    # the history on: one list and one SMART GET per disk of the PVE API, written into this
+    # process's own history table
+    ('pegaprox/background/smart_history.py', 'start_smart_history_thread'): (1, 'read'),
+    # and its node reads of one pass, eight at a time under _fan_out: the same GETs
+    ('pegaprox/background/smart_history.py', '_fan_out'): (1, 'read'),
     # the OCFS2 status every 5 minutes on the active: one probe per node that only reads,
     # in ha.reading() (READ_SITES), and GETs of the PVE API
     ('pegaprox/background/ocfs2_health.py', 'start_ocfs2_health_thread'): (1, 'read'),

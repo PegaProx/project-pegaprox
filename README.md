@@ -176,6 +176,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📸 **Snapshot Schedules** - Tag-based or VMID-list snapshot policies with retention pruning (hourly / daily / weekly + “keep last N” + “keep N days”)
 - 🔄 **Rolling Node Updates** - Update cluster nodes one by one with automatic evacuation
 - 🚨 **Alerts** - Get notified on high CPU, memory, or disk usage
+- 💾 **SMART History** - The SMART values of every disk stored as a history, kept 30 days by default, while an admin has switched the collector on, a pass 15 minutes after the last one ended by default, with a read API ([docs](docs/smart-history.md))
 - 📜 **Audit Logging** - Track all user actions with IP addresses
 - 🔎 **Audit Search** - Full-text + date-range + severity + IP filter, paginated, CSV export
 - 🛰️ **SIEM Forwarder** - Stream audit events to Syslog (UDP/TCP RFC 5424), Splunk HEC, Elasticsearch, Loki, or generic webhooks. VAPID-style per-target TLS verification.
@@ -209,7 +210,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📲 **PWA / Installable App** - Service Worker shell-cache, offline boot, install prompt, theme-color matching layout.
 
 ### Plugins
-- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management
+- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management; optionally customers create VMs from your templates and containers within their tenant quota ([docs](docs/client-portal.md))
 - 📊 **Public Status Page** - Cluster health dashboard for monitoring screens with URL-based auth key (no login required)
 - 🔔 **Notifications Plugin** - ntfy + Apprise integration for unified channel routing
 - 🐳 **Docker Swarm Manager** *(Community)* - Manage Swarm services from the same UI

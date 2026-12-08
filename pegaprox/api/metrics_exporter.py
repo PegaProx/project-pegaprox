@@ -200,9 +200,105 @@ _DR_FAMILIES = (
      '1 if the last run of a replication job of PegaProx failed'),
 )
 
+# MK Dec 2026 (#1133) - the host PegaProx runs on and the process itself: the newest sample
+# of background/host_status.py, read there once a minute; a scrape never reads /proc itself.
+# A value that could not be read is left out and not written as 0. No series says which
+# member of an HA group answered, so a scraper wants each one on its own address. They go
+# to a scraper that named itself (an admin token, metrics.view) and not to an anonymous one
+# that metrics_public lets in: GET /api/host/status shows them to an unconfined admin only.
+_HOST_FAMILIES = (
+    ('pegaprox_host_cpu_percent', 'gauge',
+     'CPU of the host in use, between the last two samples a minute apart'),
+    ('pegaprox_host_cpu_count', 'gauge', 'CPUs the kernel lets this process run on'),
+    ('pegaprox_host_load1', 'gauge', 'Load average of the host over one minute'),
+    ('pegaprox_host_load5', 'gauge', 'Load average of the host over five minutes'),
+    ('pegaprox_host_load15', 'gauge', 'Load average of the host over fifteen minutes'),
+    ('pegaprox_host_memory_total_bytes', 'gauge', 'Memory of the host'),
+    ('pegaprox_host_memory_available_bytes', 'gauge', 'Memory of the host a process could get'),
+    ('pegaprox_host_swap_total_bytes', 'gauge', 'Swap of the host'),
+    ('pegaprox_host_swap_free_bytes', 'gauge', 'Swap of the host not in use'),
+    ('pegaprox_host_disk_total_bytes', 'gauge',
+     'Size of the file system a place of PegaProx is on (place: config, database or logs)'),
+    ('pegaprox_host_disk_free_bytes', 'gauge',
+     'Free bytes of the file system a place of PegaProx is on (place: config, database or logs)'),
+    ('pegaprox_host_uptime_seconds', 'gauge', 'Seconds since the host booted'),
+    ('pegaprox_process_uptime_seconds', 'gauge', 'Seconds since this PegaProx process started'),
+    ('pegaprox_process_resident_memory_bytes', 'gauge', 'Resident memory of the PegaProx process'),
+    ('pegaprox_process_open_fds', 'gauge', 'File descriptors the PegaProx process has open'),
+    ('pegaprox_process_max_fds', 'gauge', 'File descriptors the PegaProx process may have open'),
+    ('pegaprox_process_threads', 'gauge', 'Threads the PegaProx process runs'),
+    ('pegaprox_process_greenlets', 'gauge',
+     'Greenlets started since the app was created and not ended'),
+    ('pegaprox_streams_active', 'gauge',
+     'Entries of the live stream registries, to browsers and to other sites of the federation '
+     '(type: sse or ws)'),
+    ('pegaprox_database_bytes', 'gauge', 'The database file with its write-ahead log'),
+    ('pegaprox_host_sample_age_seconds', 'gauge',
+     'Seconds since the newest sample of the host was taken: a collector that hangs shows here'),
+)
+
+# the field of the sample behind each family; the two disks take the place as their label
+_HOST_KEYS = {
+    'pegaprox_host_cpu_percent': 'cpu_percent',
+    'pegaprox_host_cpu_count': 'cpu_count',
+    'pegaprox_host_load1': 'load1',
+    'pegaprox_host_load5': 'load5',
+    'pegaprox_host_load15': 'load15',
+    'pegaprox_host_memory_total_bytes': 'mem_total',
+    'pegaprox_host_memory_available_bytes': 'mem_available',
+    'pegaprox_host_swap_total_bytes': 'swap_total',
+    'pegaprox_host_swap_free_bytes': 'swap_free',
+    'pegaprox_host_uptime_seconds': 'uptime',
+    'pegaprox_process_uptime_seconds': 'process_uptime',
+    'pegaprox_process_resident_memory_bytes': 'rss',
+    'pegaprox_process_open_fds': 'open_fds',
+    'pegaprox_process_max_fds': 'max_fds',
+    'pegaprox_process_threads': 'threads',
+    'pegaprox_process_greenlets': 'greenlets',
+    'pegaprox_database_bytes': 'db_bytes',
+}
+_HOST_PLACES = (('pegaprox_host_disk_total_bytes', 'disk_total_'),
+                ('pegaprox_host_disk_free_bytes', 'disk_free_'))
+_HOST_STREAMS = (('pegaprox_streams_active', ('sse', 'sse_clients'), ('ws', 'ws_clients')),)
+
 
 def _put(fam, name, value, labels):
     fam[name].extend(_sample(name, value, labels))
+
+
+def _put_host(fam, named=True):
+    """The newest sample of this host, one series per value: a value that could not be
+    read is left out and not written as 0, and before the first sample there is no series.
+    A scrape never reads the host itself. `named` is False for a scrape only metrics_public
+    let in: it gets the families and no series."""
+    fam.update({name: [] for name, _type, _help in _HOST_FAMILIES})
+    if not named:
+        return
+    try:
+        from pegaprox.background import host_status
+        sample = host_status.latest()
+    except Exception as e:
+        logging.debug(f"[metrics] host status failed: {e}")
+        return
+    if not sample:
+        return
+    try:
+        age = int(time.time()) - int(sample['ts'])
+    except (KeyError, TypeError, ValueError):
+        age = None
+    if age is not None and age >= 0:
+        _put(fam, 'pegaprox_host_sample_age_seconds', age, None)
+    for name, field in _HOST_KEYS.items():
+        if sample.get(field) is not None:
+            _put(fam, name, sample[field], None)
+    for name, prefix in _HOST_PLACES:
+        for place in host_status.PLACES:
+            if sample.get(prefix + place) is not None:
+                _put(fam, name, sample[prefix + place], {'place': place})
+    for name, first, second in _HOST_STREAMS:
+        for kind, field in (first, second):
+            if sample.get(field) is not None:
+                _put(fam, name, sample[field], {'type': kind})
 
 
 def _spawn(fn):
@@ -539,6 +635,20 @@ def _node_apt_updates_available(cid, mgr, node):
 # restart which is exactly when an operator wants to see it again.
 _metrics_perm_announced = set()
 
+# MK Dec 2026 (#1133) - the same for a refused token. With metrics_public on the token is
+# looked at first, so one whose owner is disabled or no longer an admin is refused on every
+# scrape while the scrape itself still answers 200. Token id -> the line said last; it is
+# said again when the reason changes or after the token got in between. The line names the
+# owner too, so an id a later token gets again is not kept quiet.
+_metrics_refusal_said = {}
+
+
+def _say_refused(info, line):
+    tid = info.get('token_id')
+    if _metrics_refusal_said.get(tid) != line:
+        _metrics_refusal_said[tid] = line
+        logging.warning(line)
+
 
 def _auth_ok():
     """Allow a scrape when one of these holds:
@@ -560,10 +670,19 @@ def _auth_ok():
     The permission is resolved through build_authz_user(), not off the stored account: a token
     is capped by its own role AND by what its owner holds today, and reading the account
     directly would let an admin-owned, viewer-capped token through.
+
+    MK Dec 2026 (#1133) - says how: 'token' for (b) and (c), 'public' where only (a) lets the
+    scrape in, False when it is refused. The host series go to a scraper that named itself
+    only (_put_host), so with metrics_public on a token is still looked at.
     """
     settings = load_server_settings()
-    if settings.get('metrics_public', False):
-        return True
+    if _token_ok():
+        return 'token'
+    return 'public' if settings.get('metrics_public', False) else False
+
+
+def _token_ok():
+    """(b) or (c) of _auth_ok: the bearer token of the request may scrape."""
     auth = request.headers.get('Authorization', '')
     if auth.startswith('Bearer '):
         token = auth[7:].strip()
@@ -582,17 +701,20 @@ def _auth_ok():
                 # counts as disabled, as it does for every require_auth route
                 from pegaprox.utils.auth import mirror_switched_off
                 if not (owner and owner.get('enabled', True)) or mirror_switched_off(owner):
-                    logging.warning(f"[metrics] rejected token for '{info.get('user')}' - "
-                                    "account is gone or disabled")
+                    _say_refused(info, f"[metrics] rejected token for '{info.get('user')}' - "
+                                       "account is gone or disabled")
                     return False
                 if info.get('role') == ROLE_ADMIN:
                     # an owner a tenant override lowers is not an admin here either (#1028)
                     from pegaprox.utils.rbac import acts_as_admin
                     if acts_as_admin(owner):
+                        _metrics_refusal_said.pop(info.get('token_id'), None)
                         return True
-                    logging.warning(f"[metrics] rejected admin token for '{info.get('user')}' - "
-                                    "owner is no longer admin")
+                    _say_refused(info, f"[metrics] rejected admin token for '{info.get('user')}' - "
+                                       "owner is no longer admin")
                     return False
+                # neither refusal above holds any more
+                _metrics_refusal_said.pop(info.get('token_id'), None)
                 # (c) #818
                 try:
                     if has_permission(build_authz_user(info.get('user'), info), 'metrics.view'):
@@ -613,7 +735,8 @@ def _auth_ok():
 
 @bp.route('/api/metrics', methods=['GET'])
 def prometheus_metrics():
-    if not _auth_ok():
+    access = _auth_ok()
+    if not access:
         return Response(
             '# unauthorized - use an admin API token, a token with the metrics.view '
             'permission, or enable metrics_public\n',
@@ -922,7 +1045,9 @@ def prometheus_metrics():
     except Exception as e:
         logging.debug(f"[metrics] own replication jobs failed: {e}")
 
-    for name, mtype, help_text in _ESTATE_FAMILIES + _HEALTH_FAMILIES + _DR_FAMILIES:
+    _put_host(fam, named=access != 'public')
+
+    for name, mtype, help_text in _ESTATE_FAMILIES + _HEALTH_FAMILIES + _DR_FAMILIES + _HOST_FAMILIES:
         emit(f'# HELP {name} {help_text}')
         emit(f'# TYPE {name} {mtype}')
         out.extend(fam[name])

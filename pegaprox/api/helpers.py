@@ -211,6 +211,11 @@ def load_server_settings():
         'ui_layout_lock': '',
         'ui_language_lock': '',
         'ui_lock_admins': False,
+        # MK Dec 2026 (#1132) - the SMART history of the disks (background/smart_history.py):
+        # off until an admin switches it on, because a SMART read can wake a disk from
+        # standby; then one pass every smart_history_interval minutes
+        'smart_history_enabled': False,
+        'smart_history_interval': 15,
     }
     
     try:
@@ -306,9 +311,13 @@ def save_server_settings(settings):
         # the node writes would be on again. The settings save writes them one by one
         # (ocfs2_state.save_switch), and a config restore leaves them as they are here
         from pegaprox.core.ocfs2_state import SWITCHES as OCFS2_SWITCHES
+        # MK Dec 2026 (#1132) - nor the SMART history switch and its interval: switched off
+        # because the reads wake disks, it must stay off. The settings save and a restore
+        # write them through smart_history.save, each turn with its audit line
+        from pegaprox.background.smart_history import SWITCH as SMART_SWITCH, INTERVAL as SMART_INTERVAL
         settings = {k: v for k, v in settings.items()
                     if k not in (STAMPS_ZONE_SETTING, BANNERS_KEY, FEDERATION_SWITCH,
-                                 DR_SETTING_KEY) + OCFS2_SWITCHES}
+                                 DR_SETTING_KEY, SMART_SWITCH, SMART_INTERVAL) + OCFS2_SWITCHES}
         db = get_db()
         db.save_server_settings(settings)
         return True

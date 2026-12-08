@@ -7,6 +7,10 @@ import logging
 
 def register_blueprints(app):
     """Register all API blueprints with the Flask app."""
+    # MK Dec 2026 (#1133) - the greenlets of the process are counted from the import of
+    # the collector of the host: first here, so those of the loops that start below are
+    # in the count
+    from pegaprox.background import host_status as _host_status  # noqa: F401
     from pegaprox.api.auth import bp as auth_bp
     from pegaprox.api.users import bp as users_bp
     from pegaprox.api.clusters import bp as clusters_bp
@@ -55,6 +59,7 @@ def register_blueprints(app):
     from pegaprox.api.changes import bp as changes_bp
     from pegaprox.api.qnetd import bp as qnetd_bp
     from pegaprox.api.ocfs2 import bp as ocfs2_bp
+    from pegaprox.api.host_status import bp as host_status_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(users_bp)
@@ -104,6 +109,7 @@ def register_blueprints(app):
     app.register_blueprint(changes_bp)
     app.register_blueprint(qnetd_bp)
     app.register_blueprint(ocfs2_bp)
+    app.register_blueprint(host_status_bp)
 
     # Initialize WebSocket support for realtime blueprint
     # MK Nov 2026 - a ping from our side on every socket, as the console ports sent every

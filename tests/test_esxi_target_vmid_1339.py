@@ -13,6 +13,7 @@ records the task (the allocation is driven on its own and through a whole offlin
 
 MK Nov 2026
 """
+import logging
 import re
 import time
 import types
@@ -243,6 +244,40 @@ def test_a_hold_for_a_migration_never_registered_lapses(monkeypatch):
     assert tvmid.holder(CID, 1400) == 'task:m9'
     monkeypatch.setattr(tvmid, 'UNSTARTED_SECONDS', 0)
     assert tvmid.holder(CID, 1400) is None
+
+
+# --------------------------------------------------------------------------- who holds an id
+
+# the client portal's creates pick and hold their ids here too
+PORTAL = 'portal-vm:6f1c'
+
+
+def test_an_id_a_client_portal_create_holds_is_named_as_that():
+    """A refusal that blamed an ESXi migration for a portal create's id sent the operator looking
+    for a migration that is not there."""
+    assert tvmid.held_by(PORTAL) == 'a client portal create'
+    assert tvmid.held_by('portal-ct:9a2e') == 'a client portal create'
+    assert tvmid.held_by('task:m1') == 'another ESXi migration'
+    tvmid.claim(CID, 1300, PORTAL, lambda: True)
+    got, why = tvmid.allocate(Pve(), _task(vmid=1300))
+    assert got is None and why.startswith('VMID 1300 went to a client portal create after this one was checked.')
+    assert 'ESXi' not in why
+
+
+def test_a_pick_logs_under_the_prefix_of_its_caller(caplog):
+    pve = Pve()
+
+    def unreachable(max_age=0):
+        raise ConnectionError('no route to host')
+    pve.get_vm_resources = unreachable
+    with caplog.at_level(logging.WARNING):
+        got, why = tvmid.pick(pve, CID, 2000, 2999, PORTAL, lambda: True, tag='[client_portal]')
+        assert got is None and 'could not be read' in why
+        got, why = tvmid.allocate(pve, _task(start=2000, end=2999, strict=True))
+        assert got is None and 'could not be read' in why
+    said = [r.getMessage() for r in caplog.records if 'unreadable for a VMID pick' in r.getMessage()]
+    assert said == ['[client_portal] guests of pve-cl unreadable for a VMID pick: no route to host',
+                    '[V2P] guests of pve-cl unreadable for a VMID pick: no route to host'], said
 
 
 # --------------------------------------------------------------------------- a whole migration
@@ -596,3 +631,54 @@ def test_a_bulk_check_never_asks_about_a_guest_the_caller_may_not_migrate(env):
                  vms=[{'vm_id': 'vm-1', 'target_vmid': 1300}, {'vm_id': 'vm-2', 'target_vmid': 1200}])
     assert r.status_code == 200, r.get_data(as_text=True)
     assert env.pve.asked == [1300]
+
+
+def test_a_chosen_vmid_a_portal_create_holds_is_refused_naming_it(env):
+    tvmid.claim(CID, 1300, PORTAL, lambda: True)
+    r = env.migrate(target_vmid=1300)
+    assert r.status_code == 409, r.get_data(as_text=True)
+    assert r.get_json()['error'] == 'VMID 1300 is promised to a client portal create under way - choose another one'
+    assert env.runner.names() == [] and tvmid.holder(CID, 1300) == PORTAL
+
+
+@pytest.mark.parametrize('route', ['single', 'bulk'])
+def test_a_portal_create_that_takes_the_vmid_after_the_check_is_named(env, monkeypatch, route):
+    """The check found 1300 free, and a portal create took it before the migration held it."""
+    real = tvmid.refusal
+
+    def refusal(*a, **kw):
+        said = real(*a, **kw)
+        tvmid.claim(CID, 1300, PORTAL, lambda: True)
+        return said
+    monkeypatch.setattr(tvmid, 'refusal', refusal)
+    if route == 'single':
+        r = env.migrate(target_vmid=1300)
+        said = 'VMID 1300 is promised to a client portal create under way - choose another one'
+    else:
+        r = env.bulk(vms=[{'vm_id': 'vm-1', 'target_vmid': 1300}, 'vm-2'])
+        said = 'VMID 1300 went to a client portal create since the check - choose another one'
+    assert r.status_code == 409 and r.get_json()['error'] == said, r.get_data(as_text=True)
+    assert env.runner.names() == [] and tvmid.claimed(CID) == {1300}
+
+
+def test_a_portal_create_that_takes_a_bulk_guests_vmid_before_its_start_is_named(env, monkeypatch):
+    """The run asked 1300 again at web01's turn and found it free; before the migration held it,
+    the run's hold was gone and a portal create took the id. The guest's note names the portal
+    create, not an ESXi migration that is not there."""
+    real = ebulk.pass_on
+
+    def pass_on(vmware_id, vm_id, old, new):
+        # between the run's check of the guest and its start
+        tvmid.let_go(CID, 1300, old)
+        tvmid.claim(CID, 1300, PORTAL, lambda: True)
+        return real(vmware_id, vm_id, old, new)
+    monkeypatch.setattr(ebulk, 'pass_on', pass_on)
+    r = env.bulk(width=1, vms=[{'vm_id': 'vm-1', 'target_vmid': 1300}])
+    assert r.status_code == 202, r.get_data(as_text=True)
+    run = ebulk.get(r.get_json()['run']['id'])
+    _wait(lambda: run.state != 'running', what='the end of the run')
+    item = run.items_copy()[0]
+    assert item['state'] == 'failed', item
+    assert item['note'] == 'VMID 1300 went to a client portal create', item
+    assert 'ESXi' not in item['note']
+    assert env.runner.names() == [] and tvmid.holder(CID, 1300) == PORTAL

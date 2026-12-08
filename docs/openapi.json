@@ -411,6 +411,42 @@
         "x-pegaprox-auth": "public"
       }
     },
+    "/api/host/status": {
+      "get": {
+        "operationId": "host_status.get_host_status_get",
+        "tags": [
+          "host_status"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The values of the host this PegaProx runs on, and its last 24 hours",
+        "description": "The host PegaProx runs on and the process itself, sampled once a minute (interval) by\nbackground/host_status.py: only that loop reads the host, a request reads nothing\nitself. now is the newest sample, a minute old at the most as a rule, and ts says when\nit was taken; it is null in the moments between a start and the first sample. history\nholds the samples of the last 24 hours (kept points at the most) column by column, ts\nfirst and then every field of now, the oldest first and as many points as this process\nhas collected: the history is in memory and starts anew with the process. history=0\nleaves the columns out.\n\nThe fields: cpu_percent is the cpu in use between two samples, 0 to 100; cpu_count the\ncpus this process may run on; load1, load5 and load15 the load average of the host;\nmem_total and mem_available, swap_total and swap_free the bytes of the memory and of\nthe swap of the host; disk_total_config, disk_free_config, disk_total_database,\ndisk_free_database, disk_total_logs and disk_free_logs the size and the free bytes of\nthe file systems the configuration, the database and the logs are on; uptime the\nseconds since the host booted and process_uptime those since this process started; rss\nthe resident memory of the process in bytes; open_fds the file descriptors it has open\nand max_fds how many it may; threads and greenlets how many it runs, a greenlet counted\nfrom its start since the app was created until it ends; sse_clients and ws_clients the\nentries of the two registries of the live feed, the streams to the browsers and among\nthe SSE ones the feeds to another site of the federation; db_bytes the database file\nwith its write-ahead log.\n\nA value that could not be read is null, never 0. instance says which instance answered\n(instance_id, role): every instance of an HA group answers for its own host, a standby\ntoo, and nothing is forwarded to the active. The answer names no path and no host.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
     "/api/auth/check": {
       "get": {
         "operationId": "auth.auth_check_get",
@@ -5416,6 +5452,28 @@
             "description": "Not authenticated"
           }
         },
+        "summary": "The guests behind the inventory CSV",
+        "description": "Of one cluster (?cluster=<id>) or of every cluster the caller reaches, as far as\nthey may see each guest. One read per cluster and nothing per guest, unless\n?disks=1 (or true) asks for every volume of the Proxmox guests, EFI vars, TPM\nstate and unused volumes included: each guest then carries `disks` (slot,\nstorage, volume, size_bytes) and `disks_state` (ok, partial, pending or\nunsupported). partial: a volume whose name the export does not take is listed\nwith volume null. `disks_pending` counts the guests without a list: not read yet,\nthe read failed, their node is down and the index holds no list of them, or the\nlist it holds may be another guest's. The lists come from the guest search index,\nas the index last read them. At most 100 configs are read per call: guests\nwithout a usable list first, then those read more than five minutes ago, the\noldest first. A guest is normally read at most once in five minutes; one renamed\nor started since its read, or in another state now, is read at once. A guest\nwhose config changed since the index read it is listed as it was, until it is\nread again. A guest that started more than two minutes after the read (a move to\nanother node starts it anew), or is stopped now after running at the read, is\nnot listed with those disks, for another guest may have its id now. A stopped\nguest whose id went to a new stopped guest outside PegaProx, under the same name\nor with neither named, keeps the old list until it is read again. A list holds\nat most 1024 volumes of a guest, more than any guest of Proxmox VE has; a list\ncut there is partial.",
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "One cluster by its id; every cluster the caller reaches when left out"
+          },
+          {
+            "name": "disks",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "1 or true: every Proxmox guest carries its volumes (disks, disks_state) and the answer counts disks_pending. Anything else leaves the answer as it is."
+          }
+        ],
         "x-pegaprox-auth": "decorator",
         "security": [
           {
@@ -29921,6 +29979,101 @@
               "type": "string",
               "format": "path"
             }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "node.view"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/nodes/{node}/disks/smart-history": {
+      "get": {
+        "operationId": "datacenter.get_node_disk_smart_history_api_get",
+        "tags": [
+          "datacenter"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Cluster not found"
+          }
+        },
+        "summary": "The stored SMART history of one disk of a node",
+        "description": "The samples the SMART history collector (background/smart_history.py) stored for the\ndisk, oldest first. Query parameters:\n  key    the name the disk goes by in the history: its by-id link, else serial: and its\n         serial, else its device path\n  disk   instead of key, a device path such as sda or /dev/sda: the disk of the newest\n         sample stored under it on this node. One of the two is required (400)\n  hours  the last hours to answer, 24 by default, 1 up to the retention (720 hours at\n         the default 30 days, PEGAPROX_SMART_HISTORY_RETENTION_DAYS)\n  limit  at most this many samples, the newest of them, 2000 by default, 1 to 5000\nA value out of range is clamped, one that is no number is the default. An unknown disk\nis an empty list, an unknown cluster 404.\n\nA sample is {'ts', 'health', 'wearout', 'reallocated', 'pending', 'media_errors',\n'temperature', 'hours'}: ts is the epoch second of the pass that read it; health is the\ntext Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled, or UNKNOWN beside\nvalues where smartctl gave none); wearout is the percent of life left, 0 to 100, as the\ndisk list of Proxmox VE (GET /nodes/<n>/disks/list) works it out for an SSD or NVMe disk,\nhere from its SMART answer; the others are the reallocated and the pending sectors, the\nmedia errors, the temperature in degrees Celsius and the hours run, from what Proxmox VE\nanswers to GET /nodes/<n>/disks/smart. What a disk does not say is null, never 0. The\nanswer carries no server setting: whether the collector is on (the server setting\nsmart_history_enabled) and how often it passes is in GET /api/settings/server, for an\nadministrator. A standby reads the history from the active, whose table it is.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The name the disk goes by in the history: its by-id link, else serial: and its serial, else its device path. This or disk is required"
+          },
+          {
+            "name": "disk",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instead of key, a device path such as sda or /dev/sda: the disk of the newest sample stored under it on this node"
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24
+            },
+            "description": "The last hours to answer, 1 up to the retention (720 at the default 30 days); out of range is clamped"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 2000
+            },
+            "description": "At most this many samples, the newest of them, 1 to 5000; out of range is clamped"
           }
         ],
         "x-pegaprox-auth": "decorator",

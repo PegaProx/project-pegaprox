@@ -1135,6 +1135,8 @@ LEADER_VIEWS = {
         f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef',
     '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>/download':
         f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef/download',
+    '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history':
+        f'/api/clusters/{CID}/nodes/n1/disks/smart-history?key=serial:d1&hours=48',
 }
 ACKS = {
     ('POST', '/api/drift/events/<int:eid>/acknowledge'): '/api/drift/events/7/acknowledge',
