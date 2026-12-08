@@ -169,6 +169,11 @@ JOURNAL_ABORT = re.compile(r'Aborting journal on device (?P<dev>dm-[0-9]{1,6}|sd
                            r'|\(ocfs2cmt-(?P<uuid>[0-9A-F]{6}),[0-9]{1,10},[0-9]{1,6}\):ocfs2_commit_(?:cache|thread):[0-9]+ ERROR')
 # ocfs2_dio_end_io: "Direct IO failed, bytes = %lld", the negative error of the write
 _DIO_BYTES = re.compile(r'Direct IO failed, bytes = (-[0-9]{1,4})\b')
+# the slab leak of ocfs2_dlm (KMSG_KINDS), in a form both re and grep -E take
+DLM_SLAB_LEAK = r'\bBUG o2dlm_[a-z_]{1,32} \(|kmem_cache_destroy o2dlm_[a-z_]{1,32}: Slab cache still has objects'
+# /proc/sys/kernel/tainted: 'B', a bad page or a slab the kernel could not free; it stays until
+# a reboot
+TAINT_BAD_PAGE = 1 << 5
 KMSG_KINDS = (
     # (kind, pattern) - the first that matches a line counts it
     # the io_uring probe of a datastore job (qemu-io) fails like this on purpose; a guest logs as kvm
@@ -196,8 +201,7 @@ KMSG_KINDS = (
     # its slab caches: "BUG o2dlm_lockname (Tainted: ...): Objects remaining on
     # __kmem_cache_shutdown()" and "kmem_cache_destroy o2dlm_lockres: Slab cache still has
     # objects ...". The kernel is tainted (B) from then on, until a reboot
-    ('dlm_slab_leak', re.compile(r'\bBUG o2dlm_[a-z_]{1,32} \(|kmem_cache_destroy o2dlm_[a-z_]{1,32}: Slab cache '
-                                 r'still has objects')),
+    ('dlm_slab_leak', re.compile(DLM_SLAB_LEAK)),
     ('ocfs2_error', re.compile(r'OCFS2: ERROR|\):ocfs2_[a-z0-9_]+:[0-9]+ ERROR')),
     # heartbeat.c says all three when two nodes write one slot: a doubled node number or a
     # foreign cluster on the LUN
@@ -740,10 +744,23 @@ _blockdev() {
 # the ring buffer, not the journal: a node that logs its firewall to the kernel has a
 # journal of millions of kernel lines, and this runs every five minutes
 _kmsg() {
+  local t b
   # the kernel stamps its lines with cpu_clk, while dmesg dates them from the monotonic clock:
   # on a long-running VM the two drift apart by seconds, so the probe says by how much
   { head -n 12 /sys/kernel/debug/sched/debug 2>/dev/null || true; } |
     awk -F': *' '$1 ~ /^ktime/ { k = $2 } $1 ~ /^cpu_clk/ { c = $2 } END { if (k != "" && c != "") printf "~~kclock %s %s\n", k, c }'
+  # MK Dec 2026 - the taint flags and the boot they belong to. A kernel tainted B also has the
+  # slab leak lines of ocfs2_dlm counted over its whole ring buffer: a few hundred newer lines
+  # push them out of the ones below, while the taint stays until a reboot
+  _v /proc/sys/kernel/tainted; t=$v
+  _v /proc/sys/kernel/random/boot_id; b=$v
+  [[ $t =~ ^[0-9]{1,12}$ ]] || t=-
+  [[ $b =~ ^[0-9a-f-]{36}$ ]] || b=-
+  printf '~~ktaint %s %s\n' "$t" "$b"
+  if [ "$t" != - ] && (( t & %%TAINT_BAD_PAGE%% )); then
+    dmesg --time-format iso 2>/dev/null | grep -E -e '%%DLM_SLAB_LEAK%%' |
+      awk '{ n++; l = $0 } END { printf "~~kslab %d %s\n", n, substr(l, 1, 400) }'
+  fi
   { dmesg --time-format iso 2>/dev/null; printf '~~klog %s\n' "$?"; } |
     grep -E -e '^~~klog ' -e 'o2hb|o2net|o2dlm|o2cb|o2quo|ocfs2|OCFS2|Direct IO failed|beyond end of device|no free slots|I/O error, dev dm-|Buffer I/O error on dev dm-' \
       -e 'Aborting journal on device|JBD2: I/O error when updating journal superblock' \
@@ -1211,6 +1228,7 @@ def _filled(text):
                      ('MTU_DESTS_MAX', MTU_DESTS_MAX), ('LOCKS_READ_MAX', LOCKS_READ_MAX),
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
                      ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS), ('QEMU_MAX', QEMU_MAX),
+                     ('TAINT_BAD_PAGE', TAINT_BAD_PAGE), ('DLM_SLAB_LEAK', DLM_SLAB_LEAK),
                      ('LOCKSTATE_AWK', LOCKSTATE_AWK), ('QEMU_AWK', QEMU_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
     left = re.search(r'%%[A-Z_]+%%', text)
@@ -2199,6 +2217,8 @@ _KCLOCK = re.compile(r'^~~kclock ([0-9]{1,15}(?:\.[0-9]{1,9})?) ([0-9]{1,15}(?:\
 _ISO_HEAD = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})(?= |\Z)')
 # drift below this is left alone: a line keeps the time dmesg gave it
 _KCLOCK_MIN_S = 0.5
+_KTAINT = re.compile(r'^~~ktaint ([0-9]{1,12}|-) ([0-9a-f-]{36}|-)\Z')
+_KSLAB = re.compile(r'^~~kslab ([0-9]{1,9})(?: (.{0,400}))?\Z')
 
 
 def _shifted(line, secs):
@@ -2217,13 +2237,16 @@ def _shifted(line, secs):
     return stamp + line[m.end():]
 
 
-@_defaults(lines=[], counts={}, last={}, clock_drift_s=None, full=False)
+@_defaults(lines=[], counts={}, last={}, clock_drift_s=None, full=False, tainted=None, boot_id=None, slab=None)
 def parse_kmsg(sec):
     """lines [str] (the filtered kernel messages, oldest first, at most KMSG_KEEP), counts {kind:
     int} and last {kind: line} for every kind of KMSG_KINDS. clock_drift_s: how far dmesg's
     times run early (ktime minus cpu_clk), None where the node did not say; from half a second
     on, the times of the lines are put right by it. full: the probe kept KMSG_KEEP lines, so
-    older ones may be gone."""
+    older ones may be gone. tainted (the taint flags of the kernel, int) and boot_id, None
+    where the node did not say; slab {'count', 'last'}: the slab leak lines of ocfs2_dlm over
+    the whole ring buffer, read only where the kernel is tainted B (TAINT_BAD_PAGE), else
+    None."""
     lines, bad = _body(sec, parse_kmsg.defaults)
     if bad:
         return bad
@@ -2232,6 +2255,20 @@ def parse_kmsg(sec):
         m = _KCLOCK.match(lines[0])
         if m:
             drift = round((float(m.group(1)) - float(m.group(2))) / 1000.0, 3)
+            lines = lines[1:]
+    tainted = boot = slab = None
+    m = _KTAINT.match(lines[0]) if lines else None
+    if m:
+        tainted = None if m.group(1) == '-' else int(m.group(1))
+        boot = None if m.group(2) == '-' else m.group(2)
+        lines = lines[1:]
+        m = _KSLAB.match(lines[0]) if lines else None
+        if m:
+            if not (tainted or 0) & TAINT_BAD_PAGE:
+                raise _Odd('the slab leak count of a kernel not tainted B')
+            slab = {'count': int(m.group(1)), 'last': (m.group(2) or '').strip()}
+            if slab['count'] and not re.search(DLM_SLAB_LEAK, slab['last']):
+                raise _Odd('the last slab leak line is none')
             lines = lines[1:]
     if not lines or not re.match(r'^~~klog 0\Z', lines[-1]):
         raise _Odd('the kernel log could not be read')
@@ -2243,8 +2280,11 @@ def parse_kmsg(sec):
         kept = kept[1:]
     if drift is not None and abs(drift) >= _KCLOCK_MIN_S:
         kept = [_shifted(ln, drift) for ln in kept]
+        if slab and slab['last']:
+            slab['last'] = _shifted(slab['last'], drift)
     counts, last = kmsg_counts(kept)
-    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift, full=full)
+    return _blank('ok', lines=kept, counts=counts, last=last, clock_drift_s=drift, full=full, tainted=tainted,
+                  boot_id=boot, slab=slab)
 
 
 def _task(line):

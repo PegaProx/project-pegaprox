@@ -91,6 +91,8 @@ RECOVERY_MARGIN_S = 30
 # guest discard stays off on a new datastore until it has been proven under load and through
 # a node crash
 GUEST_TRIM_DEFAULT = False
+# the key under which kmsg_items keeps, per node, the slab leak of ocfs2_dlm it saw in a boot
+KMSG_CARRY = 'kmsg'
 # the time at the start of a `dmesg --time-format iso` line
 _KMSG_TIME = re.compile(r'^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[,.][0-9]+)?([+-][0-9]{2}:?[0-9]{2})')
 
@@ -2063,11 +2065,13 @@ class Look:
 
     domain, probes, storages, guests, cluster_nodes and versions as health() takes them;
     readable {node: probe} and unknown (the list every part adds to); carry {module key:
-    what that module kept from the last look}; now and since (the time of this and of the last
-    look, None for a first one); managed (a domain of the database, not one a discovery found);
-    maintenance_nodes (the nodes PegaProx has in maintenance). cluster_list(path) reads a list
-    of the cluster API once for every domain of the cycle; kernels_tested(kver) rates a kernel
-    with the admin's list and what the kernel checks rated on the domain's cluster."""
+    what that module kept from the last look}, and kept {key: ...} what the parts of this
+    module keep for the next one (kmsg_items under KMSG_CARRY); now and since (the time of
+    this and of the last look, None for a first one); managed (a domain of the database, not
+    one a discovery found); maintenance_nodes (the nodes PegaProx has in maintenance).
+    cluster_list(path) reads a list of the cluster API once for every domain of the cycle;
+    kernels_tested(kver) rates a kernel with the admin's list and what the kernel checks rated
+    on the domain's cluster."""
 
     def __init__(self, domain, probes, *, storages=None, guests=None, carry=None, cluster_nodes=None,
                  versions=None, now=None, since=None, lists=None, maintenance=(), kernels=None):
@@ -2081,6 +2085,7 @@ class Look:
                 self.readable[n] = p
         self.storages, self.guests = storages, guests
         self.carry = dict(carry or {})
+        self.kept = {}
         self.cluster_nodes, self.versions = cluster_nodes, versions
         self.now = time.time() if now is None else now
         self.since = since
@@ -2165,7 +2170,8 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     # managed domains trim with PegaProx's own timer, which their fstab lines leave fstrim.timer out of
     if not look.managed:
         items.extend(trim_items(look.readable, [d['wwid'] for d in domain.get('datastores') or [] if d.get('wwid')]))
-    views, kept = {}, {}
+    # what the core parts keep, where they keep anything; the modules' own beside it
+    views, kept = {}, {k: v for k, v in look.kept.items() if v}
     for key, mod in item_modules():
         got = _module_look(key, mod, look)
         if got is None:
@@ -2341,15 +2347,23 @@ def heartbeat_set_items(look):
 def kmsg_items(look):
     """What the kernel logged on each node, with the age of 'Direct IO failed' told against
     whether a disk on the datastores still runs io_uring. The heartbeat, o2net and thin array
-    lines age in ocfs2_watch. Lines from before the domain was created do not count."""
+    lines age in ocfs2_watch. Lines from before the domain was created do not count. A slab
+    leak of ocfs2_dlm stays as long as the taint of that boot (_slab_leak); what it saw of
+    each node is kept in look.kept[KMSG_CARRY] for the next look."""
     items = []
     # whether no disk on the datastores runs io_uring now; not known without the guests and storages
     uring_gone = look.disks is not None and look.storages is not None and \
         not any(i['code'] == 'disk_io_uring' for i in look.disks)
+    before = look.carry.get(KMSG_CARRY)
+    before = before if isinstance(before, dict) else {}
+    # a node this look could not read keeps what an earlier one saw of it
+    kept = {n: v for n, v in before.items() if n in (look.domain.get('nodes') or {}) and n not in look.readable}
     for n, p in look.readable.items():
         k = p['kmsg']
         if k['state'] != 'ok':
             look.unknown.append(_unknown(n, 'kernel messages', k['error']))
+            if n in before:
+                kept[n] = before[n]
             continue
         lines = kmsg_lines(k['lines'], look.domain)
         c, lasts = ocfs2_probe.kmsg_counts(lines)
@@ -2365,17 +2379,58 @@ def kmsg_items(look):
                                   node=n, count=c[kind]))
         if c['orphan_inode']:
             items.append(_orphan_item(n, lines, c['orphan_inode'], lasts['orphan_inode'], span))
-        if c['dlm_slab_leak']:
-            # MK Dec 2026 - seen at the o2cb stop of a dead time change, on two kernels of the
-            # lab; no look said so
-            items.append(item('kmsg_dlm_slab_leak', 'warning',
-                              f"{n} logged {c['dlm_slab_leak']} line(s) of the kernel's ocfs2_dlm leaking lock "
-                              f"resources when o2cb stopped{span}: the module left objects in its slab caches, and "
-                              f"the kernel of {n} is tainted (B) until it reboots. Nothing to do for the data; the "
-                              f"taint goes with the next reboot. Last: {lasts['dlm_slab_leak'][:160]}",
-                              node=n, count=c['dlm_slab_leak']))
+        leak, seen = _slab_leak(look, n, k, c['dlm_slab_leak'], lasts.get('dlm_slab_leak'), span, before.get(n))
+        if leak:
+            items.append(leak)
+        if seen:
+            kept[n] = seen
+    look.kept[KMSG_CARRY] = kept
     items.extend(_journal_items(look))
     return items
+
+
+def _slab_leak(look, n, k, count, last, span, seen):
+    """(kmsg_dlm_slab_leak or None, what to keep of node n for the next look or None).
+
+    From its lines: the newest kernel lines (count, last and span as kmsg_items has them), or
+    the whole ring buffer, which the probe reads for them where the kernel is tainted B. Without
+    them, what an earlier look saw in the same boot, while the kernel is still tainted B. The
+    taint alone never says it, B has other causes; a new boot id forgets it. A probe that did
+    not tell its boot leaves what was seen as it is.
+
+    MK Dec 2026 - the leak taints the kernel until a reboot, but in the lab the item went as
+    soon as a few hundred newer OCFS2 lines had pushed its lines out of the newest ones"""
+    taint, boot = k.get('tainted'), k.get('boot_id')
+    tainted = isinstance(taint, int) and bool(taint & ocfs2_probe.TAINT_BAD_PAGE)
+    if not (isinstance(seen, dict) and isinstance(seen.get('boot'), str) and isinstance(seen.get('count'), int)):
+        seen = None
+    same = seen if seen and boot is not None and seen['boot'] == boot else None
+    ring = k.get('slab') or {}
+    born, at = _born(look.domain), kmsg_time(ring.get('last'))
+    if ring.get('count') and (born is None or at is None or at >= born):
+        count, last, where = ring['count'], ring['last'], ' in this boot (its whole kernel ring buffer)'
+    elif count:
+        where = span
+    elif same and tainted:
+        return item('kmsg_dlm_slab_leak', 'warning',
+                    f"{n} logged {same['count']} line(s) of the kernel's ocfs2_dlm leaking lock resources when o2cb "
+                    f"stopped in this boot (an earlier look read them; newer kernel lines have pushed them out of "
+                    f"what PegaProx reads since): the module left objects in its slab caches, and the kernel of {n} "
+                    f"is still tainted (B), until it reboots. Nothing to do for the data; the taint goes with the "
+                    f"next reboot. Last: {str(same.get('last') or '')[:160]}",
+                    node=n, count=same['count']), same
+    else:
+        return None, (seen if boot is None else None)
+    if same and same['count'] > count:
+        # older lines of the same boot dropped out of what was read: the count never goes down
+        count, where = same['count'], ' in this boot (an earlier look read them all)'
+    keep = {'boot': boot, 'count': count, 'last': last[:400]} if boot is not None and tainted else \
+        (seen if boot is None else None)
+    return item('kmsg_dlm_slab_leak', 'warning',
+                f"{n} logged {count} line(s) of the kernel's ocfs2_dlm leaking lock resources when o2cb "
+                f"stopped{where}: the module left objects in its slab caches, and the kernel of {n} is tainted (B) "
+                f"until it reboots. Nothing to do for the data; the taint goes with the next reboot. "
+                f"Last: {last[:160]}", node=n, count=count), keep
 
 
 def _journal_items(look):
