@@ -2508,7 +2508,8 @@
 
         // LW Dec 2026 (#1404) - one cell listing every volume of a guest when the export asked for disks
         function inventoryDiskCell(g) {
-            if (!g || g.disks_state !== 'ok') return g && g.disks_state === 'pending' ? 'not read' : 'n/a';
+            const listed = g && (g.disks_state === 'ok' || g.disks_state === 'partial');
+            if (!listed) return g && g.disks_state === 'pending' ? 'not read' : 'n/a';
             const size = (b) => {
                 if (b >= 1073741824) return `${(b / 1073741824).toFixed(1)} GiB`;
                 if (b >= 1048576) return `${Math.round(b / 1048576)} MiB`;
@@ -2516,10 +2517,14 @@
                 if (b < 1024) return `${b} B`;
                 return `${Math.round(b / 1024)} KiB`;
             };
-            return (g.disks || []).map(d => {
+            const cell = (g.disks || []).map(d => {
                 const sz = d.size_bytes == null ? '' : size(d.size_bytes);
-                return `${d.slot} ${d.storage}:${d.volume}${sz ? ' ' + sz : ''}`;
-            }).join('; ');
+                // LW Dec 2026 (#1404) - the server keeps back a name it does not hand on, the volume still counts
+                const vol = d.volume == null ? '(name left out)' : d.volume;
+                return `${d.slot} ${d.storage}:${vol}${sz ? ' ' + sz : ''}`;
+            });
+            if (g.disks_state === 'partial') cell.push('(partly read)');
+            return cell.join('; ');
         }
 
         // LW Oct 2026 - the guest inventory as CSV, of one cluster or (no clusterId) of every
@@ -2550,7 +2555,9 @@
             ];
             if (disks) {
                 cols.push(
-                    { key: 'disk_count', label: 'Disks (count)', map: g => g.disks_state === 'ok' ? (g.disks || []).length : '' },
+                    // every volume counts, EFI vars, TPM state and unused ones too: the header says so
+                    { key: 'disk_count', label: 'Disks (count incl. EFI/TPM/unused)',
+                      map: g => (g.disks_state === 'ok' || g.disks_state === 'partial') ? (g.disks || []).length : '' },
                     { key: 'disks', label: 'Disks', map: inventoryDiskCell },
                 );
             }
