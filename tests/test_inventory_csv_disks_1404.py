@@ -178,9 +178,17 @@ def test_a_cdrom_is_left_out_however_its_line_names_it(line):
     assert _parse()('qemu', {'ide2': line}) == []
 
 
-def test_what_a_config_may_hold_of_odd_values_is_no_volume_and_raises_nothing():
-    """A cluster that answers with anything but a config: nothing of it raises, nothing
-    of it grows the index or reaches a spreadsheet, and a sound line next to it stays."""
+def _partial(vm_type, cfg):
+    """Whether the index takes the list of a config for one that says less than it."""
+    entry = guest_index.parse_config(vm_type, cfg)
+    assert 'disks_partial' in entry, 'the index does not say when a list is partial yet'
+    return entry['disks_partial']
+
+
+def test_what_a_config_may_hold_of_odd_values_is_no_volume_name_and_raises_nothing():
+    """A cluster that answers with anything but a config: nothing of it raises, no name
+    of it grows the index or reaches a spreadsheet, a sound line next to it stays, and
+    the list says that it is partial."""
 
     class Text:
         def __str__(self):
@@ -197,8 +205,41 @@ def test_what_a_config_may_hold_of_odd_values_is_no_volume_and_raises_nothing():
         # no text either, whatever it prints as
         'scsi7': Text(),
     }
-    assert _volumes(_parse()('qemu', crafted)) == [('scsi6', 'local-lvm', 'vm-101-disk-6', None)]
+    # a volume whose name the export does not take counts, without the name
+    assert _volumes(_parse()('qemu', crafted)) == [
+        ('scsi1', 'local-lvm', None, None), ('scsi3', 'local-lvm', None, None),
+        ('scsi4', 'local-lvm', None, None), ('scsi5', 'local-lvm', None, None),
+        ('scsi6', 'local-lvm', 'vm-101-disk-6', None)]
+    assert _partial('qemu', crafted)
+    # a line that is no text says nothing, and the list is partial for it
+    assert _partial('qemu', {'scsi0': 12345}) and _parse()('qemu', {'scsi0': 12345}) == []
     assert _parse()('qemu', {'rootfs': 'local-lvm:subvol-102-disk-0,size=8G'}) == []
+
+
+def test_a_volume_of_an_unusual_name_is_counted_and_the_guest_is_partly_read():
+    """Proxmox VE takes names a directory storage holds with a '+' or a space, and an
+    ESXi import storage names a disk by its datastore path. The volume is listed with
+    its slot, storage and size; only its name stays back, and the list says so."""
+    cfg = {'scsi0': 'local:100/vm-100-disk-0+x.qcow2,size=1G',
+           'scsi1': 'esxi:ha-datacenter/datastore1 (1)/vm/vm.vmdk,size=40G',
+           'scsi2': 'local-lvm:vm-100-disk-2,size=8G'}
+    assert _volumes(_parse()('qemu', cfg)) == [('scsi0', 'local', None, GiB), ('scsi1', 'esxi', None, 40 * GiB),
+                                               ('scsi2', 'local-lvm', 'vm-100-disk-2', 8 * GiB)]
+    assert _partial('qemu', cfg)
+    # every name taken: the list is whole
+    assert not _partial('qemu', WEB) and not _partial('lxc', DB) and not _partial('qemu', {})
+
+
+def test_an_export_says_partial_for_a_guest_whose_list_holds_a_volume_without_its_name(estate):
+    _serve_all(estate)
+    _serve(estate.c1, 'pve1', 'qemu', 101, dict(WEB, scsi1='local:101/vm-101-disk-5+old.qcow2,size=2G'))
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200, body
+    web = _with_disks(body, 'c1', 101)
+    assert web['disks_state'] == 'partial'
+    assert ('scsi1', 'local', None, 2 * GiB) in _volumes(web['disks']) and len(web['disks']) == 6
+    # a partial list is a list: the guest is not one without, and the others are whole
+    assert _pending(body) == 0 and _with_disks(body, 'c1', 103)['disks_state'] == 'ok'
 
 
 @pytest.mark.parametrize('text, expected', [
@@ -234,6 +275,9 @@ def test_no_more_volumes_are_kept_than_the_index_holds_for_one_guest():
     many = {f'unused{n}': f'local-lvm:vm-101-disk-{n},size=1M' for n in range(guest_index.VOLUMES_MAX + 100)}
     kept = _parse()('qemu', many)
     assert len(kept) == guest_index.VOLUMES_MAX
+    # a list cut there says that it is partial; one just below the bound is whole
+    assert _partial('qemu', many)
+    assert not _partial('qemu', {k: many[k] for k in list(many)[:guest_index.VOLUMES_MAX]})
     # a drive is kept before the volumes the guest no longer uses
     with_drive = _parse()('qemu', dict(many, virtio0='local-lvm:vm-101-disk-0,size=8G'))
     assert len(with_drive) == guest_index.VOLUMES_MAX and 'virtio0' in [d['slot'] for d in with_drive]

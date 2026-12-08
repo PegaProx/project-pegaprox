@@ -85,8 +85,8 @@ _VOLUME_KEY = {
 # '.', a letter or a digit last. A path (/dev/..., a directory) never fits one
 _STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9]')
 # the name of a volume as Proxmox writes one: up to 255 of letters, digits, '.', '_',
-# '-' and '/'. Anything else is left out, so nothing a config holds reaches a
-# spreadsheet unchecked
+# '-' and '/'. A volume of another name is kept without it, so nothing a config holds
+# reaches a spreadsheet unchecked
 _VOLUME_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,254}')
 # a size the way Proxmox parses one (parse_size of pve-common): a number and K, M, G or
 # T, each with an optional iB. No unit is bytes, and the units count by 1024. A number
@@ -147,9 +147,10 @@ def _in_order(key):
 
 def parse_config(vm_type, cfg):
     """{'macs': [(net, MAC as configured, normalized)], 'ips': [(net, ip)], 'notes': str,
-    'disks': [{'slot', 'storage', 'volume', 'size_bytes'}]} of a guest config as /config
-    returns it. Container NICs carry hwaddr= and ip=/ip6= on the netN line, a VM the MAC
-    after its model and its static addresses in the cloud-init ipconfigN."""
+    'disks': [{'slot', 'storage', 'volume', 'size_bytes'}], 'disks_partial': bool} of a
+    guest config as /config returns it. Container NICs carry hwaddr= and ip=/ip6= on the
+    netN line, a VM the MAC after its model and its static addresses in the cloud-init
+    ipconfigN."""
     macs, ips = [], []
     if not isinstance(cfg, dict):
         cfg = {}
@@ -168,8 +169,9 @@ def parse_config(vm_type, cfg):
             ips.extend((f'net{m.group(1)}', ip) for ip in _addresses(value, ('ip', 'ip6')))
     notes = cfg.get('description')
     notes = notes[:NOTES_MAX] if isinstance(notes, str) else ''
+    disks, partial = _volumes(vm_type, cfg)
     return {'macs': macs, 'ips': ips, 'notes': notes, 'notes_lc': notes.lower(),
-            'disks': parse_volumes(vm_type, cfg)}
+            'disks': disks, 'disks_partial': partial}
 
 
 def size_bytes(text):
@@ -194,18 +196,27 @@ def parse_volumes(vm_type, cfg):
     first, the drives in the order of their keys and after them the ones the guest no
     longer uses. [{'slot', 'storage', 'volume', 'size_bytes'}]: a VM's drives with its
     EFI and TPM volumes and the ones it no longer uses, a container's root filesystem
-    and its mount points. Left out is what holds no storage volume: a CD-ROM image with the cloud-init drive, a device or a directory
-    handed through, 'none'; a line that is no text; and a volume whose name is not one
-    of letters, digits, '.', '_', '-' and '/'. size_bytes is None where the config names
-    no size. Never raises, whatever the config holds."""
-    out = []
+    and its mount points. Left out is what holds no storage volume: a CD-ROM image with
+    the cloud-init drive, a device or a directory handed through, 'none'. A volume whose
+    name is not one of letters, digits, '.', '_', '-' and '/' is kept with volume None.
+    size_bytes is None where the config names no size. Never raises, whatever the
+    config holds."""
+    return _volumes(vm_type, cfg)[0]
+
+
+def _volumes(vm_type, cfg):
+    """(parse_volumes, partial): partial is True where the list says less than the
+    config, a name kept back, a line that is no text, or a list cut at VOLUMES_MAX."""
+    out, partial = [], False
     pattern = _VOLUME_KEY.get(vm_type)
     if not isinstance(cfg, dict) or pattern is None:
-        return out
+        return out, partial
     keys = sorted((k for k in cfg if isinstance(k, str) and pattern.fullmatch(k)), key=_drives_first)
     for key in keys:
         value = cfg.get(key)
         if not isinstance(value, str):
+            # not a line Proxmox VE writes: what it holds is not known
+            partial = True
             continue
         # MK Dec 2026 (#1404) - Proxmox VE takes the volume as the part without '=', wherever it
         # stands in the line, and file= or volume= name the same thing; import-from= is what a
@@ -221,18 +232,22 @@ def parse_volumes(vm_type, cfg):
                 options.append(part)
         storage, _, volume = (volume_part or named or '').partition(':')
         # a CD-ROM image is a file of its storage, not a disk of the guest; a device or a
-        # directory handed through fits neither the storage nor the volume, and 'none'
-        # names no volume
-        if 'media=cdrom' in options or not _STORAGE_ID.fullmatch(storage) or not _VOLUME_NAME.fullmatch(volume):
+        # directory handed through fits no storage id, and 'none' names no volume
+        if 'media=cdrom' in options or not _STORAGE_ID.fullmatch(storage) or not volume:
             continue
+        if not _VOLUME_NAME.fullmatch(volume):
+            # a name the export does not hand on (a space, a '+', more than 255 characters,
+            # all valid on some storages): the volume counts, its name stays back
+            volume, partial = None, True
+        if len(out) >= VOLUMES_MAX:
+            partial = True
+            break
         size = None
         for option in options:
             if option.startswith('size='):
                 size = size_bytes(option[5:])
         out.append({'slot': key, 'storage': storage, 'volume': volume, 'size_bytes': size})
-        if len(out) >= VOLUMES_MAX:
-            break
-    return out
+    return out, partial
 
 
 def _config_name(vm_type, cfg):

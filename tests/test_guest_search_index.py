@@ -463,7 +463,7 @@ def test_a_config_without_any_of_it_is_an_empty_entry():
     from pegaprox.background.guest_index import parse_config
     # disks: since the volumes of a config are kept too, for the inventory export (#1404)
     assert parse_config('qemu', {'memory': 2048, 'net0': 'virtio,bridge=vmbr0'}) == {
-        'macs': [], 'ips': [], 'notes': '', 'notes_lc': '', 'disks': []}
+        'macs': [], 'ips': [], 'notes': '', 'notes_lc': '', 'disks': [], 'disks_partial': False}
     assert parse_config('qemu', None)['macs'] == []
 
 

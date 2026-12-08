@@ -4062,9 +4062,10 @@ def get_guest_inventory():
 
 def _guest_disks(mgr, index, g):
     """(disks, state) of one guest of the export with ?disks=1: 'ok' with the volumes the
-    guest search index holds of its config, 'pending' for a Proxmox guest it holds none
-    of (not read yet, the read failed, its node is down, or read from a guest that had
-    the id before), 'unsupported' for a guest of any other kind of cluster."""
+    guest search index holds of its config, 'partial' where that list says less than the
+    config (a volume listed without its name), 'pending' for a Proxmox guest it holds
+    none of (not read yet, the read failed, its node is down, or read from a guest that
+    had the id before), 'unsupported' for a guest of any other kind of cluster."""
     from pegaprox.background import guest_index
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'
@@ -4076,7 +4077,9 @@ def _guest_disks(mgr, index, g):
         and not guest_index.ran_before(entry, g.get('uptime')) \
         and not guest_index.other_state(entry, g.get('status'))
     found = entry.get('disks') if known else None
-    return (list(found), 'ok') if found is not None else (None, 'pending')
+    if found is None:
+        return None, 'pending'
+    return list(found), ('partial' if entry.get('disks_partial') else 'ok')
 
 
 # MK Oct 2026 - the guest table of the All Guests page asks for one page at a time: filtered,
