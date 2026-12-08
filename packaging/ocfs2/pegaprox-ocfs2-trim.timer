@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 11
+# PegaProx OCFS2 node bundle 12
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Once a night, at a random time between 02:00 and 06:00 per node; a run missed while the
 # node was off is not made up, another node of the domain trims that night.

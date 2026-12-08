@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 11
+# PegaProx OCFS2 node bundle 12
 #
 # pegaprox-ocfs2@<storeid>.service: mounts one datastore of the OCFS2 domain, and only
 # after the device proved to be the one PegaProx formatted: the multipath map of the

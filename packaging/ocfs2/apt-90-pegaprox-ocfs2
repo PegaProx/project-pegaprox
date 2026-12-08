@@ -1,4 +1,4 @@
-// PegaProx OCFS2 node bundle 11
+// PegaProx OCFS2 node bundle 12
 // Managed by PegaProx: "Update node scripts" replaces this file.
 // Stops dpkg from touching the OCFS2 packages while an OCFS2 filesystem is mounted here.
 DPkg::Pre-Install-Pkgs { "/usr/lib/pegaprox/ocfs2-apt-hook"; };

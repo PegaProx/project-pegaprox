@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 11
+# PegaProx OCFS2 node bundle 12
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
@@ -208,17 +208,31 @@ said() {
     if [ "$RC" = 124 ]; then printf 'mounted.ocfs2 gave no answer within %s s' "$1"; else printf 'exit %s' "$RC"; fi
 }
 
+# the lock domain an OCFS2 tool keeps in dlmfs while it runs, /dlm/<UUID> with one file per
+# lock. A tool that did not end (a tunefs.ocfs2 killed during an online grow) leaves it, and
+# the node stays in the DLM domain of the volume after its unmount: what is left there and the
+# way out, for the refusal. $1 is the UUID of the hold, which read_conf took as one
+dlmfs_left() {
+    local d=$ROOT/dlm/$1 f n=0
+    [ -d "$d" ] || return 0
+    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        if [ -e "$f" ]; then n=$((n + 1)); fi
+    done
+    printf ': dlmfs still holds its lock domain /dlm/%s (%s lock file(s)), which a tunefs.ocfs2 or another OCFS2 tool left that did not end. With no OCFS2 tool running here, rm -r /dlm/%s takes it away, as o2cb does when it goes offline; or reboot the node' "$1" "$n" "$1"
+}
+
 # --- the result, whole or not at all ----------------------------------------------------
 OID=
 MODE=
 HOST=
 START=
+# a reason is cut at 512 characters: the one with the lock domain left in dlmfs takes about 400
 put_result() {
     local tmp why=${3//[![:print:]]/?}
     mkdir -p -- "${RESULT%/*}" 2>/dev/null || return 1
     tmp=$(mktemp "${RESULT%/*}/.ocfs2-fsck-$ID.XXXXXX" 2>/dev/null) || return 1
     if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nCOSMETIC=%s\nREASON=%s\n' \
-            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${7:-}" "${why:0:200}" > "$tmp" &&
+            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${7:-}" "${why:0:512}" > "$tmp" &&
         chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$RESULT"; then
         return 0
     fi
@@ -273,7 +287,7 @@ fi
 while read -r _ _ majmin _ mp _; do
     [ "$majmin" != "$DMDEV" ] || refuse "$WWID is mounted on this node at ${mp//[![:graph:]]/?}"
 done < "$ROOT/proc/self/mountinfo"
-[ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || refuse "this node is still in the DLM domain of $ID"
+[ ! -e "$ROOT/sys/kernel/debug/o2dlm/$UUID" ] || refuse "this node is still in the DLM domain of $ID$(dlmfs_left "$UUID")"
 
 # --- o2cb as PegaProx set it up ---------------------------------------------------------
 dconf=$ROOT/etc/pegaprox/ocfs2/domain.conf

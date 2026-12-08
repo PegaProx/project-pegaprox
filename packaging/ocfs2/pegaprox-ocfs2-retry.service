@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 11
+# PegaProx OCFS2 node bundle 12
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # One run at the most: the SAN unit once (330 s), o2cb with its wait after a boot and its
 # heartbeat check (435 s), a rescan for the datastores whose LUN is missing (40 s), the
