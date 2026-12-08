@@ -42,10 +42,12 @@ normalized value of the first wear attribute Proxmox VE knows (`Media_Wearout_In
 A disk whose SMART read fails, or whose answer says nothing, gets no sample in that pass.
 That includes a disk that answers only `UNKNOWN`: Proxmox VE says that of a disk without
 SMART (a hardware RAID volume, a USB bridge, a virtual disk) and, since pve-storage 0d2df304,
-of a read that failed. Two disks of one list that would go by one name (one serial) are both
-left out: one history must not hold two disks. A disk swapped for another between two
-passes is told apart by its by-id link or its serial; a disk that has neither goes by its
-device path, and a new disk under the same path continues its history.
+of a read that failed. The same goes for a disk that answers only `SMART Disabled`: its
+SMART is switched off, and every pass would store a row with nothing in it until someone
+switches it on. Two disks of one list that would go by one name (one serial) are both left
+out: one history must not hold two disks. A disk swapped for another between two passes is
+told apart by its by-id link or its serial; a disk that has neither goes by its device
+path, and a new disk under the same path continues its history.
 
 A disk goes by a name that survives a restart: its by-id link, else `serial:` and its serial,
 else its device path. The name is at most 255 characters.
