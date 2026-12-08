@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import threading
+import uuid
 from flask import request, jsonify, send_file
 
 from pegaprox.api.plugins import register_plugin_route
@@ -35,11 +36,6 @@ def _tenant_create_lock(tenant_id):
             _tenant_create_locks[tenant_id] = lk
         return lk
 
-
-# VMIDs that portal VM creates have picked but not finished, as (cluster_id, vmid). The cluster
-# shows a VMID only once the clone task has written its config, so another create could pick it.
-_vm_ids_in_flight = set()
-_vm_ids_guard = threading.Lock()
 
 PLUGIN_NAME = "Client Portal"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1092,33 +1088,6 @@ def _vm_create_options():
     return out
 
 
-def _next_tenant_vmid(mgr, tenant_id, taken_extra=()):
-    """The next free VMID in the tenant's range, else PVE's next id, skipping taken_extra (the
-    VMIDs other portal creates are still working on). None when the range is full. Raises when
-    the tenant table, the guest list or PVE's next id cannot be read. Walks the range like the
-    dashboard's nextid route (api/vms.py) and blueprints' _free_vmid."""
-    from pegaprox.utils.rbac import tenant_vmid_range
-    start, end = tenant_vmid_range(tenant_id)
-    vms = mgr.get_vm_resources()
-    if getattr(vms, 'unavailable', False):
-        raise RuntimeError(f'the guest list of the cluster could not be read: {getattr(vms, "text", "")}')
-    taken = set(taken_extra)
-    for vm in vms or []:
-        try:
-            taken.add(int(vm.get('vmid')))
-        except (TypeError, ValueError):
-            continue
-    if not start:
-        res = mgr.get_next_vmid()
-        if not res.get('success'):
-            raise RuntimeError(f'PVE gave no next VMID: {res.get("error")}')
-        vmid = int(res['vmid'])
-        while vmid in taken:
-            vmid += 1
-        return vmid
-    return next((v for v in range(start, end + 1) if v not in taken), None)
-
-
 def _vm_form(data, vc):
     """The customer's VM form, checked against the hoster's caps: (form, None), or (None, the 400
     answer)."""
@@ -1329,6 +1298,8 @@ def _create_vm():
     # whose guest list did not answer, as the check counts none of its guests. That needs the
     # UnreadList a PVE cluster answers with; a manager that answers [] on an error looks empty.
     from pegaprox.utils.audit import log_audit
+    from pegaprox.core import target_vmid
+    vmid_owner = f'portal-vm:{uuid.uuid4().hex}'
     what = f'portal VM create from template {template}'
     cluster_name = mgr.config.name
     holds = []
@@ -1371,16 +1342,21 @@ def _create_vm():
                           f'could not be read, so the quota cannot be checked - refusing')
             return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
+        # The cluster shows a VMID only once the clone task has written its config. The core
+        # registry holds the one picked here until this create is over, so neither another
+        # portal create nor an ESXi migration of this process takes it, and PVE is asked
+        # about each candidate (its next-id range and 'unique' setting included).
         try:
-            with _vm_ids_guard:
-                busy = {v for c, v in _vm_ids_in_flight if c == cluster_id}
-                new_vmid = _next_tenant_vmid(mgr, tenant_id, taken_extra=busy)
-                if new_vmid is not None:
-                    _vm_ids_in_flight.add((cluster_id, new_vmid))
+            start, end = rbac.tenant_vmid_range(tenant_id)
+            new_vmid, why = target_vmid.pick(mgr, cluster_id, start, end, vmid_owner, lambda: True)
         except Exception:
             logging.exception('[client_portal] could not pick a VMID')
+            target_vmid.release(vmid_owner)
             return {'error': 'Cannot pick a VM id right now - try again shortly'}, 503
         if new_vmid is None:
+            if why:
+                logging.error(f'[client_portal] no VMID for a VM of tenant {tenant_id!r} on {cluster_id}: {why}')
+                return {'error': 'Cannot pick a VM id right now - try again shortly'}, 503
             return {'error': 'No free VM id left in your range - contact your administrator'}, 403
 
         try:
@@ -1395,8 +1371,7 @@ def _create_vm():
             logging.exception('[client_portal] could not hold the quota for the new VM')
             for tok in holds:
                 rbac.quota_release(tok)
-            with _vm_ids_guard:
-                _vm_ids_in_flight.discard((cluster_id, new_vmid))
+            target_vmid.release(vmid_owner)
             return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
     try:
@@ -1466,8 +1441,7 @@ def _create_vm():
     finally:
         for tok in holds:
             rbac.quota_release(tok)
-        with _vm_ids_guard:
-            _vm_ids_in_flight.discard((cluster_id, new_vmid))
+        target_vmid.release(vmid_owner)
 
     log_audit(username, 'portal.vm_created',
               f'Client portal: created VM "{hostname}" (VM {new_vmid}) from template {template} on {cluster_id}/{node}',

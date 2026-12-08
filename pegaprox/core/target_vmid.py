@@ -20,7 +20,8 @@ with 'unique', one used before (pve-guest-common, assert_id_satisfies_next_id_se
 
 Proxmox VE reserves nothing for an id it answers. An id a migration of this process is about
 to create is held here while that migration runs, so two of them never get the same one and
-an automatic pick steps over an id another migration was given.
+an automatic pick steps over an id another migration was given. The client portal's VM create
+picks and holds its id here too (pick), so it never takes one a migration was promised.
 """
 
 import logging
@@ -278,6 +279,17 @@ def _cluster_next(mgr, cid, owner, alive):
                 return None, f'Cannot allocate Proxmox VMID: VMID {v}: {why}'
         v += 1
     return None, 'Cannot allocate Proxmox VMID: the next ones are held by other ESXi migrations'
+
+
+def pick(mgr, cluster_id, start, end, owner, alive):
+    """The VMID of a new guest, held for owner while alive() is true: the first free one in
+    start..end that Proxmox VE takes, or the cluster's next one when start is 0. (vmid, None),
+    (None, why) when none could be picked, (None, None) when the range is full. Let it go with
+    release(owner)."""
+    cid = str(cluster_id)
+    if start:
+        return _pick_in_range(mgr, cid, int(start), int(end), owner, alive)
+    return _cluster_next(mgr, cid, owner, alive)
 
 
 def allocate(mgr, task):

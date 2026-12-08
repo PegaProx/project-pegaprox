@@ -43,6 +43,7 @@ from requests.adapters import BaseAdapter
 from requests.models import Response
 
 import plugins.client_portal as portal
+from pegaprox.core import target_vmid
 from pegaprox.core.manager import PegaProxManager, UnreadList
 from pegaprox.globals import cluster_managers
 from pegaprox.utils import rbac
@@ -78,17 +79,29 @@ def _as(api, username, body, **session):
         yield
 
 
-def _template_config(m, raw=None, status=200, clone=None):
+def _template_config(m, raw=None, status=200, clone=None, taken=()):
     """Answer GET .../qemu/9000/config (blueprints._read_config) with raw, and the clone's config
-    with clone: by default what a clone copies, raw without its template flag."""
+    with clone: by default what a clone copies, raw without its template flag. /cluster/nextid
+    as _nextid answers it."""
     raw = TEMPLATE_RAW if raw is None else raw
     clone = {k: v for k, v in raw.items() if k != 'template'} if clone is None else clone
 
     def get(url, **kw):
+        if '/cluster/nextid' in url:
+            return _nextid(url, taken)
         if url.endswith('/qemu/9000/config'):
             return _ok(status, raw)
         return _ok(status, clone if url.endswith('/config') else None)
     m._api_get.side_effect = get
+
+
+def _nextid(url, taken=()):
+    """PVE's GET /cluster/nextid: 105 as the next id, and with ?vmid=N a 400 for an id it
+    refuses (taken), else N."""
+    if '?vmid=' in url:
+        v = int(url.rsplit('=', 1)[1])
+        return _ok(400, None) if v in taken else _ok(data=str(v))
+    return _ok(data='105')
 
 
 def _ok(status=200, data=None):
@@ -146,7 +159,6 @@ def estate(api, seed, monkeypatch):
         m.is_connected = True
         m.host, m.api_port = '10.0.0.1', 8006
         m.get_vm_resources.return_value = [TEMPLATE_ROW]
-        m.get_next_vmid.return_value = {'success': True, 'vmid': 105}
         m.clone_vm.return_value = {'success': True, 'data': 'UPID:pve1:clone'}
         m._wait_for_task.return_value = True
         m.update_vm_config.return_value = {'success': True}
@@ -158,7 +170,9 @@ def estate(api, seed, monkeypatch):
 
     import pegaprox.utils.rbac as rbac
     monkeypatch.setattr(rbac, 'tenants_db', {}, raising=False)
-    return made
+    target_vmid.reset_for_tests()
+    yield made
+    target_vmid.reset_for_tests()
 
 
 # --- the target and the template --------------------------------------------------------------
@@ -627,7 +641,7 @@ def test_every_failure_drops_the_clone_holds_and_the_vmid(api, estate, monkeypat
 
     # a grow hold of a deleted VM goes by itself once its row is gone; nothing else stays
     assert [h for h in _holds() if not h['grow']] == []
-    assert portal._vm_ids_in_flight == set()
+    assert target_vmid.claimed('cluster_a') == set()
 
 
 def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
@@ -640,7 +654,7 @@ def test_a_refused_quota_takes_no_hold_and_no_vmid(api, estate, monkeypatch):
         res = portal._create_vm()
 
     assert isinstance(res, tuple) and res[1] == 403 and 'vms' in res[0]['error'], res
-    assert _holds() == [] and portal._vm_ids_in_flight == set()
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
@@ -674,7 +688,7 @@ def test_a_hold_that_fails_is_a_503_and_leaves_nothing(api, estate, monkeypatch,
 
     assert res == UNVERIFIED, res
     estate['cluster_a'].clone_vm.assert_not_called()
-    assert _holds() == [] and portal._vm_ids_in_flight == set()
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
 
 
 def test_a_grow_hold_that_fails_keeps_the_two_holds(api, estate, monkeypatch, quota):
@@ -698,7 +712,7 @@ def test_a_grow_hold_that_fails_keeps_the_two_holds(api, estate, monkeypatch, qu
     assert not isinstance(res, tuple) and res['success'] is True, res
     assert grow_locked == [True], grow_locked
     assert while_configuring == [2], while_configuring
-    assert _holds() == [] and portal._vm_ids_in_flight == set()
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
 
 
 # the real check_tenant_quota from here on
@@ -728,7 +742,7 @@ def test_a_cluster_the_quota_counts_that_did_not_answer(api, estate, seed, monke
     if refused:
         assert res == UNVERIFIED, res
         estate['cluster_a'].clone_vm.assert_not_called()
-        assert _holds() == [] and portal._vm_ids_in_flight == set()
+        assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
         assert any('cluster_b' in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
     else:
         assert not isinstance(res, tuple) and res['success'] is True, res
@@ -773,7 +787,7 @@ def test_a_quota_check_that_failed_open_is_a_503(api, estate, seed, monkeypatch,
     assert res == UNVERIFIED, res
     assert 'check_tenant_quota failed open' in caplog.text
     estate['cluster_a'].clone_vm.assert_not_called()
-    assert _holds() == [] and portal._vm_ids_in_flight == set()
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
 
 
 def test_a_tenant_table_the_quota_check_cannot_read_is_a_503(api, estate, seed, monkeypatch, caplog):
@@ -834,19 +848,55 @@ def test_two_creates_at_once_get_different_vmids(api, estate, seed, monkeypatch,
 
     first_id, second_id = (1000, 1001) if ranged else (105, 106)
     assert first['vmid'] == first_id and second[0]['vmid'] == second_id, (first, second)
+    assert target_vmid.claimed('cluster_a') == set()
+
+
+@pytest.mark.parametrize('ranged', [False, True], ids=['pve_next_id', 'tenant_range'])
+def test_a_vmid_an_esxi_migration_was_promised_is_skipped(api, estate, seed, monkeypatch, ranged):
+    """The core registry holds the VMID a migration of this process will create its guest under;
+    PVE does not know it yet. The portal create steps over it and leaves the hold alone."""
+    if ranged:
+        seed.db.save_tenant('t_cust', {'name': 't_cust', 'clusters': ['cluster_a'],
+                                       'vmid_range_start': 1000, 'vmid_range_end': 1099})
+    promised = 1000 if ranged else 105
+    assert target_vmid.claim('cluster_a', promised, 'task:esxi-1', lambda: True) is None
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['vmid'] == promised + 1, res
+    assert estate['cluster_a'].clone_vm.call_args.args[3] == promised + 1
+    assert target_vmid.holder('cluster_a', promised) == 'task:esxi-1'
+    assert target_vmid.claimed('cluster_a') == {promised}
+
+
+def test_a_vmid_pve_refuses_in_the_range_is_stepped_over(api, estate, seed, monkeypatch):
+    """With next-id 'unique' (PVE 9.3) an id used before is refused although no guest has it.
+    Taking the lowest id the guest list shows as free would fail every create on it."""
+    seed.db.save_tenant('t_cust', {'name': 't_cust', 'clusters': ['cluster_a'],
+                                   'vmid_range_start': 1000, 'vmid_range_end': 1099})
+    _template_config(estate['cluster_a'], taken=(1000, 1001))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['vmid'] == 1002, res
+    assert estate['cluster_a'].clone_vm.call_args.args[3] == 1002
 
 
 # --- the template's config ---------------------------------------------------------------------
 
 @pytest.mark.parametrize('unread', ['guest_list', 'guest_list_at_the_pick', 'template_config'])
-def test_what_cannot_be_read_is_a_503(api, estate, monkeypatch, unread):
+def test_what_cannot_be_read_is_a_503(api, estate, seed, monkeypatch, unread):
     """Not "template not allowed", and no VMID picked from a list that was never read (the range
     start may be taken)."""
     m = estate['cluster_a']
     if unread == 'guest_list':
         m.get_vm_resources.return_value = UnreadList('timeout')
     elif unread == 'guest_list_at_the_pick':
-        # the template check reads it first, the VMID pick after it
+        # the template check reads it first, the VMID pick in the tenant's range after it
+        seed.db.save_tenant('t_cust', {'name': 't_cust', 'clusters': ['cluster_a'],
+                                       'vmid_range_start': 1000, 'vmid_range_end': 1099})
         reads = []
         m.get_vm_resources.side_effect = lambda max_age=0: (
             reads.append(max_age), [TEMPLATE_ROW] if len(reads) == 1 else UnreadList('timeout'))[1]
@@ -1137,7 +1187,9 @@ def test_a_clone_that_cannot_take_the_login_is_removed(api, estate, monkeypatch,
     if clone == 'user_data':
         _template_config(m, clone=dict(copied, cicustom='user=local:snippets/user.yaml'))
     else:
-        m._api_get.side_effect = lambda url, **kw: _ok(data=TEMPLATE_RAW if url.endswith('/qemu/9000/config') else None)
+        m._api_get.side_effect = lambda url, **kw: (
+            _nextid(url) if '/cluster/nextid' in url
+            else _ok(data=TEMPLATE_RAW if url.endswith('/qemu/9000/config') else None))
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', VM_FORM):
         res = portal._create_vm()
