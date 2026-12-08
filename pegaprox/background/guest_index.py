@@ -77,8 +77,10 @@ DISKS_DEADLINE = 15
 # The refresher reads such a guest at most once in this long too
 DISKS_FRESH = 300
 # a list read before the guest last started may be another guest's (PVE gives a freed id
-# to the next new guest); the guest list of an export may be this much older than the entry.
-# The refresher adds LIST_MAX_AGE, the age its own list may have
+# to the next new guest). A guest whose run began no more than this after the read still
+# counts as running since before it: the uptime a guest list shows lags a little behind.
+# An export judges the uptime against the moment its list came (stands_for); the
+# refresher adds LIST_MAX_AGE, the age its own list may have
 RESTART_SLACK = 120
 # at most this many volumes of one guest are kept, a bound against a config made up of
 # thousands of keys. More than any guest of Proxmox VE can name: a container takes its
@@ -300,12 +302,14 @@ def lists_as(entry, vm_type, vmid, name):
     return listed_name(vm_type, vmid, (entry or {}).get('name')) == listed_name(vm_type, vmid, name)
 
 
-def ran_before(entry, uptime, now=None, slack=RESTART_SLACK):
+def ran_before(entry, uptime, listed_at=None, slack=RESTART_SLACK):
     """True when the entry was read before the guest's run began, so it may hold the
     volumes of a guest that had the id before: a deleted guest's id goes to the next new
-    one, named the same or not named at all. The uptime /cluster/resources shows for the
-    guest is then shorter than the time since the read ('read', which a failed read
-    leaves as it is) by more than `slack`. A guest that is stopped says nothing, nor
+    one, named the same or not named at all. The uptime /cluster/resources showed for the
+    guest at `listed_at`, the moment the list was taken (time.monotonic(); now where not
+    given), is then shorter than the time from the read ('read', which a failed read
+    leaves as it is) to that moment by more than `slack`. However long ago the list was
+    taken, its uptime is that of its moment. A guest that is stopped says nothing, nor
     does an entry without a read."""
     try:
         uptime = float(uptime or 0)
@@ -314,18 +318,19 @@ def ran_before(entry, uptime, now=None, slack=RESTART_SLACK):
     if uptime <= 0:
         return False
     entry = entry or {}
-    now = time.monotonic() if now is None else now
-    return uptime + slack < now - float(entry.get('read', entry.get('at', now)) or now)
+    at = time.monotonic() if listed_at is None else listed_at
+    return uptime + slack < at - float(entry.get('read', entry.get('at', at)) or at)
 
 
-def stands_for(entry, row, now=None, slack=RESTART_SLACK):
+def stands_for(entry, row, listed_at=None, slack=RESTART_SLACK):
     """True when the list of the entry may be handed out for the guest a row of the
     resource list shows: read from a guest of its name (lists_as), not before its run
-    began (ran_before) and in the state it is in now (other_state). A guest moved to
-    another node since the read fails it too, see the head of this module."""
+    began (ran_before, against `listed_at`, the moment the list of the row was taken)
+    and in the state it is in now (other_state). A guest moved to another node since
+    the read fails it too, see the head of this module."""
     row = row if isinstance(row, dict) else {}
     return (lists_as(entry, row.get('type'), row.get('vmid'), row.get('name'))
-            and not ran_before(entry, row.get('uptime'), now, slack)
+            and not ran_before(entry, row.get('uptime'), listed_at, slack)
             and not other_state(entry, row.get('status')))
 
 
@@ -528,7 +533,7 @@ def _drain(queues, budget, deadline):
     return read
 
 
-def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
+def due_disks(cluster_id, rows, fresh=DISKS_FRESH, listed_at=None):
     """[(key, node, name)] of the Proxmox guests in `rows` whose config an export that asks
     for the disks is to read: first those without a usable list (never asked about, a
     read that failed, read from a guest of another name, read before the guest last
@@ -537,10 +542,14 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
     the guest when its entry is not the listed guest's, else None. One asked about less
     than `fresh` seconds ago is left alone, whatever came of it: an entry that is not the
     listed guest's is due at once, until a read aimed at the listed guest fails. A guest
-    of a node that is down is left out: PVE says 'unknown' for it."""
+    of a node that is down is left out: PVE says 'unknown' for it. `listed_at` is the
+    moment `rows` were taken (stands_for), now where not given: the export judges its
+    rows against it here and again when it hands the lists out, so the reads in between,
+    however long they take, do not turn a list found good here into one it holds back."""
     entries = snapshot(cluster_id)
     due, old = [], []
     now = time.monotonic()
+    listed_at = now if listed_at is None else listed_at
     for r in rows:
         vm_type, vmid, node = r.get('type'), r.get('vmid'), r.get('node')
         if vm_type not in ('qemu', 'lxc') or not node or r.get('status') == 'unknown':
@@ -558,7 +567,7 @@ def due_disks(cluster_id, rows, fresh=DISKS_FRESH):
             # no volumes to hand out: a read that failed a moment ago is not repeated
             if not asked_now:
                 due.append((key, node, None))
-        elif not stands_for(entry, r, now):
+        elif not stands_for(entry, r, listed_at):
             # MK Dec 2026 (#1404) - read from a guest of another name, before this one
             # started (or moved), or in another state than it is in: due at once, unless a
             # read aimed at this very guest failed a moment ago; a guest whose config cannot

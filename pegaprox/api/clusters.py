@@ -3958,6 +3958,15 @@ def _inventory_guests(mgr):
             and str(g.get('vmid', '')).isdigit()]
 
 
+def _listed_guests(mgr):
+    """(_inventory_guests, the moment the list came, time.monotonic()). The uptime a row
+    shows is that of this moment, and the guest index judges the rows against it
+    (stands_for), however long the reads of the export after it take."""
+    import time
+    rows = _inventory_guests(mgr)
+    return rows, time.monotonic()
+
+
 # MK Oct 2026 - the guest inventory behind the CSV export, of one cluster (?cluster=) or of
 # all the caller reaches, guest by guest as far as they may see it. One read per cluster;
 # addresses and the used disk come from the guest agent sweep where it has them.
@@ -4010,19 +4019,23 @@ def get_guest_inventory():
         else:
             entry['state'] = 'offline'
 
-    results = run_concurrent([lambda m=mgr: _inventory_guests(m) for _, mgr, _ in reach], timeout=30)
+    results = run_concurrent([lambda m=mgr: _listed_guests(m) for _, mgr, _ in reach], timeout=30)
     scoped, due = [], []
-    for (cid, mgr, entry), rows in zip(reach, results):
+    for (cid, mgr, entry), got in zip(reach, results):
+        rows, listed_at = got or (None, None)
         if rows is None:
             entry['state'] = 'unreadable'
             continue
         # per guest: a pool or ACL grant sees its own guests, another tenant none (#773)
         rows = scope_vm_rows(cid, rows)
-        scoped.append((cid, mgr, entry, rows))
+        scoped.append((cid, mgr, entry, rows, listed_at))
         # only guests of the export are read for their disks, never those of a confined
         # caller's cluster it may not see
         if with_disks and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
-            need = guest_index.due_disks(cid, rows)
+            # MK Dec 2026 (#1404) - judged against the moment the list came, here and where
+            # the lists are handed out below: the reads in between do not turn a list found
+            # good here into one held back there
+            need = guest_index.due_disks(cid, rows, listed_at=listed_at)
             if need:
                 # the rows come along: the state each guest is in is kept with its entry
                 due.append((cid, mgr, need, rows))
@@ -4030,7 +4043,7 @@ def get_guest_inventory():
         guest_index.top_up(due)
 
     guests, pending = [], 0
-    for cid, mgr, entry, rows in scoped:
+    for cid, mgr, entry, rows, listed_at in scoped:
         ips, disks = _agent_cache(mgr, '_ip_cache'), _agent_cache(mgr, '_disk_cache')
         tags = alert_events.guest_tags(cid, rows)
         index = guest_index.snapshot(cid) if with_disks else {}
@@ -4055,7 +4068,7 @@ def get_guest_inventory():
                 'tags': sorted(tags.get(vmid, ())),
             }
             if with_disks:
-                row['disks'], row['disks_state'] = _guest_disks(mgr, index, g)
+                row['disks'], row['disks_state'] = _guest_disks(mgr, index, g, listed_at)
                 pending += row['disks_state'] == 'pending'
             guests.append(row)
         entry['count'] = len(rows)
@@ -4066,14 +4079,14 @@ def get_guest_inventory():
     return jsonify(body)
 
 
-def _guest_disks(mgr, index, g):
+def _guest_disks(mgr, index, g, listed_at=None):
     """(disks, state) of one guest of the export with ?disks=1: 'ok' with the volumes the
     guest search index holds of its config, 'partial' where that list says less than the
     config (a volume listed without its name), 'pending' for a Proxmox guest it holds
     no usable list of (not read yet, the read failed, its node is down, or the list may
     be another guest's: read from a guest of another name, before this one started, or
     while it was in another state), 'unsupported' for a guest of any other kind of
-    cluster."""
+    cluster. `listed_at` is the moment the list of `g` came (stands_for)."""
     from pegaprox.background import guest_index
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'
@@ -4081,7 +4094,7 @@ def _guest_disks(mgr, index, g):
     # MK Dec 2026 (#1404) - a list read before this guest started (a move to another node
     # starts it anew), or while it was in another state, is not handed out: the guest on
     # the id since may be another one, named the same or not named at all
-    found = entry.get('disks') if entry and guest_index.stands_for(entry, g) else None
+    found = entry.get('disks') if entry and guest_index.stands_for(entry, g, listed_at) else None
     if found is None:
         return None, 'pending'
     return list(found), ('partial' if entry.get('disks_partial') else 'ok')

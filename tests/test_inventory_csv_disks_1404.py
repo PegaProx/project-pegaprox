@@ -22,6 +22,7 @@ import inspect
 import json
 import os
 import time
+import types
 
 import pytest
 
@@ -687,6 +688,41 @@ def test_a_guest_that_merely_restarted_is_read_once_more_and_then_listed_as_befo
     # asked about a moment ago: the next export reads nothing more
     assert _with_disks(_inventory(c, '?disks=1')[1], 'c1', 101)['disks_state'] == 'ok'
     assert _reads(estate.c1) == reads
+
+
+def test_an_export_hands_out_the_list_of_every_guest_it_does_not_read(estate, monkeypatch):
+    """The uptime a row shows is that of the moment the guest list came. An export judges
+    its guests against that moment, when it picks the ones to read and again when it hands
+    the lists out, so the reads in between, up to DISKS_DEADLINE and one READ_TIMEOUT,
+    do not turn a guest it left alone into one it holds back unread."""
+    _serve_all(estate)
+    guest_index.ingest('c1', 'qemu', 101, WEB)
+    # read four minutes ago, so not due for its age, and started anew 100 s after the
+    # read: within RESTART_SLACK, the list holds for it
+    _read_earlier('c1', ('qemu', 101), 240)
+    estate.c1.paths[GUESTS] = (200, [dict(C1_GUESTS[0], uptime=140), dict(C1_GUESTS[1]),
+                                     dict(C1_GUESTS[2]), dict(C1_GUESTS[3])])
+    top_up = guest_index.top_up
+
+    def slow(queues, *a, **kw):
+        got = top_up(queues, *a, **kw)
+        # the reads of the other guests took half a minute: the clock went on, the list
+        # stays as it came
+        clock = types.SimpleNamespace(monotonic=lambda: time.monotonic() + 30,
+                                      time=lambda: time.time() + 30, sleep=time.sleep)
+        monkeypatch.setattr(guest_index, 'time', clock)
+        return got
+    monkeypatch.setattr(guest_index, 'top_up', slow)
+    code, body = _inventory(_admin(estate), '?disks=1')
+    assert code == 200
+    reads = _reads(estate.c1)
+    assert '/nodes/pve2/lxc/102/config' in reads, 'the export read nothing, so it took no time'
+    assert '/nodes/pve1/qemu/101/config' not in reads
+    web = _with_disks(body, 'c1', 101)
+    assert (web['disks_state'], [d['storage'] for d in web['disks'] or ()]) == (
+        'ok', ['local-lvm', 'local-lvm', 'local-lvm', 'rbd', 'local-lvm']), \
+        'a guest the export did not read is held back as if its list were another guest\'s'
+    assert _pending(body) == 0
 
 
 def test_a_guest_in_another_state_than_at_the_read_is_not_trusted_with_the_old_list():
