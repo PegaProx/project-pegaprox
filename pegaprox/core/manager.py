@@ -19,6 +19,7 @@ import re
 import html
 import shlex
 from pegaprox.utils.ssh_security import cli_hostkey_opts  # secure host-key opts for subprocess ssh/scp
+from pegaprox.utils.pq_kex import SSHD_CRYPTO_CHECK
 from pegaprox.utils.sanitization import validate_snapshot_name, validate_hostname, validate_ssh_user, redact_secrets
 from pegaprox.utils.sanitization import validate_storage_name
 import requests
@@ -23097,19 +23098,26 @@ chown root:root /etc/ssh/ssh_host_*_key.pub 2>/dev/null
 echo DONE""",
         },
         'ssh_crypto': {
-            'check': """{ /usr/sbin/sshd -T 2>/dev/null || sshd -T 2>/dev/null; } | awk '/^ciphers /{seen=1; if ($0 ~ /cbc|arcfour|3des/) bad=1} /^macs /{if ($0 ~ /md5|-96/) bad=1} /^gssapiauthentication yes/{bad=1} /^hostbasedauthentication yes/{bad=1} /^ignorerhosts no/{bad=1} /^permituserenvironment yes/{bad=1} END{print (seen && !bad) ? \"OK\" : \"FAIL\"}'""",
+            # MK Dec 2026 - shared with the XCP-ng control, see utils/pq_kex.py
+            'check': SSHD_CRYPTO_CHECK,
             'verbose_check': """grep -E '^(Ciphers|KexAlgorithms|MACs|GSSAPIAuthentication|HostbasedAuthentication|IgnoreRhosts|PermitUserEnvironment|Banner) ' /etc/ssh/sshd_config 2>/dev/null || echo '(no hardening directives found)'""",
             'apply': """cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.cis
-# remove existing crypto directives to avoid conflicts
-sed -i -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
-  -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
-  -e '/^IgnoreRhosts /d' -e '/^PermitUserEnvironment /d' \
-  -e '/^Banner /d' /etc/ssh/sshd_config
-cat >> /etc/ssh/sshd_config << 'SSHEOF'
-
+# the post-quantum hybrids this node's OpenSSH has go in front (ML-KEM since 9.9, sntrup761
+# since 8.5); a name sshd does not know would keep it from starting, so only those it lists
+PQ_KEX=''
+for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  ssh -Q kex 2>/dev/null | grep -qx "$k" && PQ_KEX="$PQ_KEX$k,"
+done
+# MK Dec 2026 - the block goes to the top, ahead of the Include of sshd_config.d: sshd keeps
+# the first value it reads, so a drop-in setting one of these won over the block appended at
+# the end (and a Match block at the end took the block in). The whole new file is made next
+# to the live one with its owner and mode, checked with sshd -t, and only then renamed over
+# it: a write cut short or a file sshd refuses never becomes the live one
+NEW=/etc/ssh/sshd_config.pegaprox-new
+rm -f -- "$NEW"
+if { cat << 'SSHEOF'
 # CIS SSH Cryptographic Hardening (5.1.4-5.1.22) - applied by PegaProx
 Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256
 GSSAPIAuthentication no
 HostbasedAuthentication no
@@ -23117,11 +23125,17 @@ IgnoreRhosts yes
 PermitUserEnvironment no
 Banner /etc/issue.net
 SSHEOF
-if sshd -t 2>/dev/null; then
+    printf 'KexAlgorithms %scurve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512\\n\\n' "$PQ_KEX"
+    # the rest of the file without the directives above
+    sed -e '/^Ciphers /d' -e '/^KexAlgorithms /d' -e '/^MACs /d' \
+      -e '/^GSSAPIAuthentication /d' -e '/^HostbasedAuthentication /d' \
+      -e '/^IgnoreRhosts /d' -e '/^PermitUserEnvironment /d' \
+      -e '/^Banner /d' -e '/^# CIS SSH Cryptographic Hardening/d' /etc/ssh/sshd_config
+  } > "$NEW" && chown --reference=/etc/ssh/sshd_config -- "$NEW" && chmod --reference=/etc/ssh/sshd_config -- "$NEW" &&
+    sshd -t -f "$NEW" 2>/dev/null && mv -f -- "$NEW" /etc/ssh/sshd_config; then
   systemctl restart sshd
 else
-  cp /etc/ssh/sshd_config.bak.cis /etc/ssh/sshd_config
-  systemctl restart sshd
+  rm -f -- "$NEW"
 fi
 echo DONE""",
             'backup_files': ['/etc/ssh/sshd_config'],

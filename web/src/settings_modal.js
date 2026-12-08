@@ -3015,6 +3015,7 @@
                 acme_directory_url: '',
                 acme_allow_private_ca: false,
                 cert_info: null,
+                key_exchange: null,
                 reverse_proxy_enabled: false,
                 // NS Apr 2026 — compliance / hardened-environment settings
                 audit_retention_days: 90,
@@ -3897,6 +3898,7 @@
                             acme_dns_cloudflare_zone_id: acmeDnsConfig.zone_id || data.acme_dns_cloudflare_zone_id || '',
                             acme_dns_cloudflare_account_id: acmeDnsConfig.account_id || data.acme_dns_cloudflare_account_id || '',
                             cert_info: data.cert_info || null,
+                            key_exchange: data.key_exchange || ('key_exchange' in data ? { error: '' } : null),
                             http_redirect_port: data.http_redirect_port || 0,
                             http_redirect_state: data.http_redirect_state || null,
                             reverse_proxy_enabled: data.reverse_proxy_enabled || false,
@@ -8553,6 +8555,48 @@
                                             code expecting the off position to do something and filed a bug about
                                             it, which is fair — a toggle shouldn't need the source to understand. */}
                                         <p className="text-xs text-gray-500 -mt-2">{t('sslAlwaysOnNote') || 'HTTPS is always on. This switch only controls whether your own certificate is used.'}</p>
+                                        {/* LW Dec 2026 - whether this host offers a post-quantum key exchange, for
+                                            HTTPS (its OpenSSL) and for SSH to the nodes (python cryptography). Behind
+                                            a reverse proxy that one serves HTTPS, so the line says so and the one for
+                                            PegaProx's own HTTPS to the nodes follows. data-kex: the light themes take
+                                            darker shades of the two colours (index.html.original) */}
+                                        {serverSettings.key_exchange && (() => {
+                                            const kxs = serverSettings.key_exchange;
+                                            // the reason in the UI language: a code and its values from the server
+                                            const WHY = { openssl_old: 'kexWhyOpensslOld', groups_config: 'kexWhyGroupsConfig',
+                                                no_mlkem: 'kexWhyNoMlkem', no_cryptography: 'kexWhyNoCryptography',
+                                                no_paramiko: 'kexWhyNoParamiko', paramiko_old: 'kexWhyParamikoOld' };
+                                            const why = kx => WHY[kx.reason_code]
+                                                ? Object.entries(kx.reason_args || {}).reduce((txt, [k, v]) => txt.replace(`{${k}}`, String(v)), t(WHY[kx.reason_code]))
+                                                : kx.reason;
+                                            if (kxs.error !== undefined) {
+                                                return <p data-kex="" className="text-xs text-gray-500">{t('kexUnavailable')}{kxs.error ? ` (${kxs.error})` : ''}</p>;
+                                            }
+                                            const byProxy = kxs.https?.post_quantum === null;
+                                            const httpsOut = kxs.https_out || kxs.https;
+                                            const anyPq = ['https', 'https_out', 'ssh'].some(w => kxs[w]?.post_quantum);
+                                            return (
+                                                <div data-kex="" className="text-xs space-y-1">
+                                                    {[['https', t('kexHttps')], ['https_out', t('kexHttpsOut')], ['ssh', t('kexSsh')]].map(([which, label]) => {
+                                                        const kx = kxs[which];
+                                                        if (!kx || (which === 'https_out' && !byProxy)) return null;
+                                                        if (kx.post_quantum === null) {
+                                                            return <p key={which} className="text-gray-500">{label}: {t('kexByProxy')}</p>;
+                                                        }
+                                                        return (
+                                                            <p key={which} className={kx.post_quantum ? 'text-emerald-400' : 'text-yellow-400'}>
+                                                                {label}: {kx.post_quantum
+                                                                    ? `${t('kexPostQuantum')} (${kx.group || kx.method})`
+                                                                    : `${t('kexClassicalOnly')} (${why(kx)})`}
+                                                            </p>
+                                                        );
+                                                    })}
+                                                    {anyPq && <p className="text-gray-500">{t('kexPeerFallback')}</p>}
+                                                    {httpsOut && httpsOut.post_quantum === false && <p className="text-gray-500">{t('kexHttpsHint')}</p>}
+                                                    {kxs.ssh && !kxs.ssh.post_quantum && <p className="text-gray-500">{t('kexSshHint')}</p>}
+                                                </div>
+                                            );
+                                        })()}
                                         
                                         {serverSettings.ssl_enabled && (
                                             <div className="space-y-4 pt-2">

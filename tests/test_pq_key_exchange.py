@@ -1,0 +1,258 @@
+"""SSH to the nodes offers mlkem768x25519-sha256 first, and HTTPS keeps the groups of the host's
+OpenSSL (utils/pq_kex.py).
+
+A recording of today's SSH traffic to the nodes could be read once X25519 falls to a quantum
+computer. OpenSSH 10 (Proxmox VE 9) offers the hybrid of RFC 10042 and prefers it; paramiko has
+it since 5.1, which requirements.txt asks for.
+
+  * paramiko offers it first, and two paramikos agree on it and log in over it
+  * nothing in PegaProx takes it out of a Transport's list
+  * the status names a paramiko without it and a cryptography without ML-KEM as the reason
+  * HTTPS: OpenSSL 3.5 and newer counts as post-quantum, older ones and LibreSSL do not, nor
+    does a Groups line of the OpenSSL configuration without the hybrid; behind a reverse proxy
+    it is up to that one; and nothing in PegaProx narrows the TLS groups
+
+MK Dec 2026
+"""
+import os
+import pathlib
+import re
+import socket
+import ssl
+import threading
+
+import paramiko
+import pytest
+from paramiko.transport import Transport
+
+from pegaprox.utils import pq_kex
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NATIVE = pq_kex.NAME in (getattr(Transport, '_kex_info', None) or {})
+needs_hybrid = pytest.mark.skipif(not pq_kex.ssh_offers_pq()[0],
+                                  reason='this paramiko or cryptography has no mlkem768x25519-sha256')
+
+
+@pytest.fixture(scope='module')
+def host_key(tmp_path_factory):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    path = tmp_path_factory.mktemp('hostkey') / 'host_ed25519'
+    path.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
+    return path
+
+
+class _Server(paramiko.ServerInterface):
+    def check_auth_password(self, username, password):
+        return paramiko.AUTH_SUCCESSFUL if (username, password) == ('root', 'pw') else paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, username):
+        return 'password'
+
+
+def test_the_paramiko_requirements_txt_asks_for_has_it():
+    line = next(ln for ln in (ROOT / 'requirements.txt').read_text().splitlines() if ln.startswith('paramiko'))
+    assert line == 'paramiko>=5.1.0'
+
+
+@needs_hybrid
+def test_paramiko_offers_it_first(monkeypatch):
+    assert Transport._preferred_kex[0] == pq_kex.NAME
+    assert pq_kex.key_exchange_status()['ssh'] == {'post_quantum': True, 'method': pq_kex.NAME, 'reason': '',
+                                                   'reason_code': '', 'reason_args': {}}
+
+
+@needs_hybrid
+def test_two_paramikos_agree_on_it_and_log_in_over_it(host_key, monkeypatch):
+    kex_cls = Transport._kex_info[pq_kex.NAME]
+    ran = []
+    plain = kex_cls.start_kex
+    monkeypatch.setattr(kex_cls, 'start_kex', lambda self: (ran.append(self.transport.server_mode), plain(self))[1])
+    a, b = socket.socketpair()
+    server = Transport(b)
+    server.add_server_key(paramiko.Ed25519Key.from_private_key_file(str(host_key)))
+    threading.Thread(target=lambda: server.start_server(server=_Server()), daemon=True).start()
+    client = Transport(a)
+    try:
+        client.start_client(timeout=10)
+        client.auth_password('root', 'pw')
+        assert client.is_authenticated() and sorted(ran) == [False, True]
+    finally:
+        client.close()
+        server.close()
+
+
+def test_nothing_in_pegaprox_takes_it_out_of_a_transport():
+    # disabled_algorithms or a kex list of its own would drop it; the one list PegaProx sets
+    # (the ESXi legacy additions in utils/ssh.py) keeps the Transport's own list in front
+    hits = []
+    for p in sorted((ROOT / 'pegaprox').rglob('*.py')):
+        for n, line in enumerate(p.read_text(errors='replace').splitlines(), 1):
+            m = re.search(r'\.kex\s*=\s*(\S+)', line)
+            if re.search(r'disabled_algorithms|_preferred_kex\s*=(?!=)', line) or \
+                    (m and not m.group(1).startswith(('merged_kex', 'existing_kex'))):
+                hits.append(f'{p.relative_to(ROOT)}:{n}: {line.strip()}')
+    assert hits == []
+    ssh = (ROOT / 'pegaprox/utils/ssh.py').read_text()
+    assert 'merged_kex = existing_kex + tuple(k for k in esxi_kex if k not in existing_kex)' in ssh
+
+
+def test_a_paramiko_without_it_is_named(monkeypatch):
+    monkeypatch.setattr(Transport, '_kex_info', {k: v for k, v in Transport._kex_info.items() if k != pq_kex.NAME})
+    monkeypatch.setattr(paramiko, '__version__', '4.0.0')
+    assert pq_kex.key_exchange_status()['ssh'] == {
+        'post_quantum': False, 'method': None,
+        'reason': 'paramiko 4.0.0 has no mlkem768x25519-sha256; it takes paramiko 5.1 or newer',
+        'reason_code': 'paramiko_old', 'reason_args': {'version': '4.0.0'}}
+
+
+def test_a_cryptography_without_ml_kem_is_named(monkeypatch):
+    # paramiko 5.1 leaves it out of its list then (Debian 13 has cryptography 43)
+    import cryptography
+    monkeypatch.setattr(Transport, '_kex_info', dict(Transport._kex_info, **{pq_kex.NAME: object}))
+    monkeypatch.setattr(Transport, '_preferred_kex', tuple(k for k in Transport._preferred_kex if k != pq_kex.NAME))
+    monkeypatch.setattr(cryptography, '__version__', '43.0.0')
+    ssh = pq_kex.key_exchange_status()['ssh']
+    assert ssh == {'post_quantum': False, 'method': None, 'reason': 'python cryptography 43.0.0 has no ML-KEM-768',
+                   'reason_code': 'no_mlkem', 'reason_args': {'version': '43.0.0'}}
+
+
+@pytest.mark.parametrize('version, info, pq', [
+    ('OpenSSL 3.0.13 30 Jan 2024', (3, 0, 13, 0, 0), False),
+    ('OpenSSL 3.4.1 11 Feb 2025', (3, 4, 1, 0, 0), False),
+    ('OpenSSL 3.5.0 8 Apr 2025', (3, 5, 0, 0, 0), True),
+    ('OpenSSL 4.0.1 9 Jun 2026', (4, 0, 1, 0, 0), True),
+    ('LibreSSL 4.1.0', (4, 1, 0, 0, 0), False),
+])
+def test_https_counts_openssl_3_5_and_newer(monkeypatch, tmp_path, version, info, pq):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
+    status = pq_kex.key_exchange_status()
+    https = status['https']
+    assert https == status['https_out']
+    assert https['post_quantum'] is pq and https['library'] == version
+    assert https['group'] == ('X25519MLKEM768' if pq else None)
+    assert (https['reason'] == '') is pq
+    if not pq:
+        assert https['reason'] == f'{version} has no ML-KEM; it takes OpenSSL 3.5 or newer'
+        assert (https['reason_code'], https['reason_args']) == ('openssl_old', {'library': version})
+
+
+@pytest.fixture
+def openssl_3_5(monkeypatch):
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.5.6 7 Apr 2026')
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 5, 6, 0, 0))
+
+
+@pytest.mark.parametrize('groups, pq', [
+    ('X25519:secp256r1:secp384r1', False),
+    ('?*X25519MLKEM768 / ?*X25519:?secp256r1', True),
+    ('DEFAULT:-secp521r1', True),
+    ('DEFAULT:-X25519MLKEM768', False),
+    ('?*X25519MLKEM768:-X25519MLKEM768', False),
+    (None, True),
+], ids=['classical list', 'with the hybrid', 'the default list', 'the default without it', 'named then taken out',
+        'no groups line'])
+def test_a_groups_line_of_the_openssl_configuration_counts(openssl_3_5, monkeypatch, tmp_path,
+                                                            groups, pq):
+    # the line sits in a file the main configuration includes, as a distribution would place it
+    (tmp_path / 'conf.d').mkdir()
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(f'openssl_conf = init\n.include {tmp_path / "conf.d"}\n[init]\nssl_conf = ssl_sect\n')
+    (tmp_path / 'conf.d' / 'tls.cnf').write_text(
+        '[ssl_sect]\nsystem_default = sys\n[sys]\n# Groups = X25519\n' + (f'Groups = {groups}\n' if groups else ''))
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    pq_now, why, (code, args) = pq_kex.tls_offers_pq()
+    assert pq_now is pq
+    if not pq:
+        cnf = str(tmp_path / 'conf.d' / 'tls.cnf')
+        assert why == f'{cnf} sets the TLS groups to {groups}, without X25519MLKEM768'
+        assert (code, args) == ('groups_config', {'file': cnf, 'groups': groups})
+
+
+@pytest.mark.parametrize('how', ['OPENSSL_CONF_INCLUDE', 'includedir pragma', 'working directory'])
+def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypatch, tmp_path, how):
+    # config(5): OPENSSL_CONF_INCLUDE goes before a relative path, else the includedir pragma,
+    # else it is the working directory's; never the directory of the file that includes it
+    base, conf = tmp_path / 'base', tmp_path / 'etc'
+    for d in (base, conf):
+        (d / 'conf.d').mkdir(parents=True)
+    (base / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519:secp256r1\n')
+    (conf / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519MLKEM768\n')
+    pragma = f'.pragma includedir:{base}\n' if how == 'includedir pragma' else ''
+    (conf / 'openssl.cnf').write_text(f'{pragma}.include conf.d\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(conf / 'openssl.cnf'))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    if how == 'OPENSSL_CONF_INCLUDE':
+        monkeypatch.setenv('OPENSSL_CONF_INCLUDE', str(base))
+    monkeypatch.chdir(base if how == 'working directory' else tmp_path)
+    assert pq_kex.tls_offers_pq()[:2] == (False, f'{base / "conf.d" / "tls.cnf"} sets the TLS groups to '
+                                                 f'X25519:secp256r1, without X25519MLKEM768')
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                    reason='root reads every directory; Windows has no mode 000 that keeps the owner out')
+def test_an_include_directory_it_cannot_read_never_stops_it(openssl_3_5, monkeypatch, tmp_path):
+    # the status runs at startup: an unreadable directory must not keep PegaProx from starting
+    locked = tmp_path / 'locked'
+    locked.mkdir()
+    (tmp_path / 'openssl.cnf').write_text(f'.include {locked}\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'openssl.cnf'))
+    locked.chmod(0)
+    try:
+        assert pq_kex.tls_offers_pq()[0] is True
+        assert pq_kex.key_exchange_status()['https']['post_quantum'] is True
+    finally:
+        locked.chmod(0o755)
+
+
+def test_behind_a_reverse_proxy_the_served_https_is_up_to_it(openssl_3_5, monkeypatch, tmp_path):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
+    status = pq_kex.key_exchange_status(behind_proxy=True)
+    assert status['https'] == {'post_quantum': None, 'group': None, 'library': None,
+                               'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it',
+                               'reason_code': 'proxy', 'reason_args': {}}
+    assert status['https_out']['post_quantum'] is True
+    # both ways app.py takes to plain HTTP behind a proxy
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    assert pq_kex.behind_reverse_proxy({'reverse_proxy_enabled': True})
+    assert not pq_kex.behind_reverse_proxy({'reverse_proxy_enabled': False})
+    monkeypatch.setenv('PEGAPROX_BEHIND_PROXY', 'true')
+    assert pq_kex.behind_reverse_proxy({})
+
+
+def test_nothing_in_pegaprox_narrows_the_tls_groups():
+    # the default groups of OpenSSL 3.5 put X25519MLKEM768 first; one set_ecdh_curve (or a
+    # set_groups once Python has it) on any context would take it away there
+    narrowing = re.compile(r'\.(set_ecdh_curve|set_groups|set1_groups)\s*\(')
+    hits = [f'{p.relative_to(ROOT)}:{n}' for p in sorted((ROOT / 'pegaprox').rglob('*.py'))
+            for n, line in enumerate(p.read_text(errors='replace').splitlines(), 1) if narrowing.search(line)]
+    hits += [str(p.relative_to(ROOT)) for p in [ROOT / 'pegaprox_multi_cluster.py']
+             if p.exists() and narrowing.search(p.read_text(errors='replace'))]
+    assert hits == []
+
+
+@pytest.fixture
+def admin(api, db, seed):
+    return api.as_user(seed.user('root', role='admin'))
+
+
+def test_the_server_settings_tell_the_admin(admin, monkeypatch, tmp_path):
+    monkeypatch.setenv('OPENSSL_CONF', str(tmp_path / 'none.cnf'))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.0.13 30 Jan 2024')
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 0, 13, 0, 0))
+    r = admin.get('/api/settings/server')
+    assert r.status_code == 200
+    kx = r.get_json()['key_exchange']
+    assert kx['https'] == {'post_quantum': False, 'group': None, 'library': 'OpenSSL 3.0.13 30 Jan 2024',
+                           'reason': 'OpenSSL 3.0.13 30 Jan 2024 has no ML-KEM; it takes OpenSSL 3.5 or newer',
+                           'reason_code': 'openssl_old', 'reason_args': {'library': 'OpenSSL 3.0.13 30 Jan 2024'}}
+    assert kx['ssh']['post_quantum'] is pq_kex.ssh_offers_pq()[0]
+    # behind a reverse proxy the served HTTPS is that one's
+    from pegaprox.core.db import get_db
+    get_db().save_server_setting('reverse_proxy_enabled', True)
+    kx = admin.get('/api/settings/server').get_json()['key_exchange']
+    assert kx['https']['post_quantum'] is None and kx['https_out']['post_quantum'] is False
