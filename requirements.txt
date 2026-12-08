@@ -44,7 +44,10 @@ paramiko>=4.0.0
 # new two-argument shape.
 # MK Nov 2026 - nothing imports it any more: the consoles are routes of the main port (flask-sock
 # for the browser, websocket-client towards PVE). It stays until the packages drop it too.
-websockets>=16.1,<18
+# MK Dec 2026 - 17.4 caps the fragments of one message (GHSA-6m5v-9gmr-5665) and needs Python
+# 3.11; there is no 16.x with it, so 3.10 keeps 16.x, which nothing here reaches either
+websockets>=17.4,<18; python_version >= "3.11"
+websockets>=16.1,<17; python_version < "3.11"
 websocket-client>=1.6.0
 h11>=0.16.0
 
