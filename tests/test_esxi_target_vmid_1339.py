@@ -659,3 +659,26 @@ def test_a_portal_create_that_takes_the_vmid_after_the_check_is_named(env, monke
         said = 'VMID 1300 went to a client portal create since the check - choose another one'
     assert r.status_code == 409 and r.get_json()['error'] == said, r.get_data(as_text=True)
     assert env.runner.names() == [] and tvmid.claimed(CID) == {1300}
+
+
+def test_a_portal_create_that_takes_a_bulk_guests_vmid_before_its_start_is_named(env, monkeypatch):
+    """The run asked 1300 again at web01's turn and found it free; before the migration held it,
+    the run's hold was gone and a portal create took the id. The guest's note names the portal
+    create, not an ESXi migration that is not there."""
+    real = ebulk.pass_on
+
+    def pass_on(vmware_id, vm_id, old, new):
+        # between the run's check of the guest and its start
+        tvmid.let_go(CID, 1300, old)
+        tvmid.claim(CID, 1300, PORTAL, lambda: True)
+        return real(vmware_id, vm_id, old, new)
+    monkeypatch.setattr(ebulk, 'pass_on', pass_on)
+    r = env.bulk(width=1, vms=[{'vm_id': 'vm-1', 'target_vmid': 1300}])
+    assert r.status_code == 202, r.get_data(as_text=True)
+    run = ebulk.get(r.get_json()['run']['id'])
+    _wait(lambda: run.state != 'running', what='the end of the run')
+    item = run.items_copy()[0]
+    assert item['state'] == 'failed', item
+    assert item['note'] == 'VMID 1300 went to a client portal create', item
+    assert 'ESXi' not in item['note']
+    assert env.runner.names() == [] and tvmid.holder(CID, 1300) == PORTAL
