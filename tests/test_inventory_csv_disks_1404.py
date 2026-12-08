@@ -239,20 +239,23 @@ def test_no_more_volumes_are_kept_than_the_index_holds_for_one_guest():
     assert len(with_drive) == guest_index.VOLUMES_MAX and 'virtio0' in [d['slot'] for d in with_drive]
 
 
-def test_every_drive_a_config_can_name_is_kept():
-    """Proxmox VE takes 6 IDE, 6 SATA, 31 SCSI and 32 VirtIO drives of a VM, and of a
-    container its root filesystem and 256 mount points. A list cut before that leaves
-    drives of a full guest out of the export without a word."""
+def test_every_volume_a_config_can_name_is_kept():
+    """Proxmox VE takes 4 IDE, 6 SATA, 31 SCSI and 16 VirtIO drives of a VM, plus
+    efidisk0 and tpmstate0, and up to 256 volumes it no longer uses; of a container its
+    root filesystem, 256 mount points and 256 unused volumes, 513 in all. A list cut
+    before that leaves volumes of a full guest out of the export without a word."""
     full = {f'{bus}{n}': f'local-lvm:vm-101-disk-{bus}{n},size=1G'
-            for bus, count in (('ide', 6), ('sata', 6), ('scsi', 31), ('virtio', 32)) for n in range(count)}
+            for bus, count in (('ide', 4), ('sata', 6), ('scsi', 31), ('virtio', 16)) for n in range(count)}
     full.update(efidisk0='local-lvm:vm-101-disk-efi,size=4M', tpmstate0='local-lvm:vm-101-disk-tpm,size=4M')
+    full.update({f'unused{n}': f'local-lvm:vm-101-disk-u{n}' for n in range(256)})
     kept = _parse()('qemu', full)
-    assert len(kept) == len(full), 'a full VM has drives left out of its list'
+    assert len(kept) == len(full) == 315, 'a full VM has volumes left out of its list'
     assert {d['slot'] for d in kept} == set(full)
     ct = {'rootfs': 'local-lvm:subvol-101-rootfs,size=8G'}
     ct.update({f'mp{n}': f'local-lvm:subvol-101-disk-{n},size=1G' for n in range(256)})
+    ct.update({f'unused{n}': f'local-lvm:subvol-101-disk-u{n}' for n in range(256)})
     kept = _parse()('lxc', ct)
-    assert len(kept) == len(ct), 'a container with every mount point has some left out of its list'
+    assert len(kept) == len(ct) == 513, 'a container with every mount point has volumes left out of its list'
     assert {d['slot'] for d in kept} == set(ct)
 
 

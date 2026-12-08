@@ -64,9 +64,11 @@ DISKS_FRESH = 300
 # to the next new guest); the guest list of an export may be this much older than the entry
 RESTART_SLACK = 120
 # at most this many volumes of one guest are kept, a bound against a config made up of
-# thousands of keys: more than any guest of Proxmox VE has drives, and a list cut here
-# lacks volumes the guest no longer uses only, which come last
-VOLUMES_MAX = 512
+# thousands of keys. More than any guest of Proxmox VE can name: a container takes its
+# root filesystem, 256 mount points and 256 unused volumes (513), a VM 59 drives and 256
+# unused volumes. A list cut here lacks volumes the guest no longer uses only, which
+# come last
+VOLUMES_MAX = 1024
 
 _NET_KEY = re.compile(r'net\d+')
 # how a guest that sets no name is listed: 'VM 101', or 'CT102' for a container

@@ -3982,7 +3982,7 @@ def get_guest_inventory():
     exports ask. A guest whose config changed since the index read it is listed as it
     was, until it is read again; a guest that started since then, or is stopped now
     after running at the read, is not listed with those disks, for another guest may
-    have its id now. A list holds at most 512 volumes of a guest, more than any guest
+    have its id now. A list holds at most 1024 volumes of a guest, more than any guest
     of Proxmox VE has drives; a list cut there lacks the volumes the guest no longer
     uses only, which come last."""
     from pegaprox.background import alert_events, guest_index
