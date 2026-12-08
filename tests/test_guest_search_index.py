@@ -476,6 +476,27 @@ def test_the_nics_come_in_their_order():
     assert got['ips'] == [('net2', '10.0.2.1'), ('net10', '10.0.10.1')]
 
 
+def test_a_config_opened_in_the_ui_keeps_the_state_read_beside_it(api, seed):
+    """The config route reads status/current right after the config. The entry keeps that
+    state, so a stopped guest opened in the interface is one the disks export (#1404)
+    hands out without reading it again; an answer without a state keeps none."""
+    from pegaprox.background import guest_index
+    admin = api.as_user(seed.user('root', role='admin'))
+    mgr = _manager(api)
+    cfg = dict(CONFIGS[('qemu', 101)], name='db01')
+    stopped = dict(VMS[1], uptime=0)
+    for current, kept in (({'status': 'stopped', 'uptime': 0}, 'stopped'), ({}, None), (None, None),
+                          ({'status': ['x']}, None)):
+        mgr.get_vm_config.return_value = {'success': True, 'config': {
+            'raw': dict(cfg), 'status': current, 'vmid': 101, 'node': 'n1', 'type': 'qemu'}}
+        r = admin.get('/api/clusters/cluster_1/vms/n1/qemu/101/config')
+        assert r.status_code == 200, r.get_data(as_text=True)
+        entry = guest_index.snapshot('cluster_1')[('qemu', 101)]
+        assert entry.get('status') == kept, current
+        if kept:
+            assert guest_index.stands_for(entry, stopped) and guest_index.due_disks('cluster_1', [stopped]) == []
+
+
 def test_a_key_of_thousands_of_digits_does_not_cost_the_guest_its_entry(index):
     """Python reads no number of more than 4300 digits. A config key that long (no
     Proxmox VE writes one) is put last; the MAC, the notes and the disks of the config

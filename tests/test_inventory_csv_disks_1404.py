@@ -819,7 +819,8 @@ def test_a_stopped_guest_on_a_freed_id_is_told_apart_when_the_old_one_ran(estate
 
 def test_a_stopped_guest_whose_entry_says_no_state_is_read_again_first(estate):
     """An entry made where the guest's state was not at hand (a config opened in the
-    interface) is no stopped guest's list: the export reads the config again, once."""
+    interface whose status read failed) is no stopped guest's list: the export reads the
+    config again, once."""
     _serve_all(estate)
     guest_index.ingest('c1', 'qemu', 101, WEB)
     _read_earlier('c1', ('qemu', 101), 200)

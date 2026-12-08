@@ -5920,7 +5920,12 @@ def _get_vm_config_response(cluster_id, node, vm_type, vmid):
         config = result['config']
         if isinstance(config, dict) and getattr(mgr, 'cluster_type', 'proxmox') == 'proxmox':
             # MK Oct 2026 - a config opened here is a fresh entry for the search index
-            guest_index.ingest(cluster_id, vm_type, vmid, config.get('raw'))
+            # MK Dec 2026 (#1404) - with the state status/current gave right after it: an
+            # entry without one is no stopped guest's list for the disks export
+            current = config.get('status')
+            state = current.get('status') if isinstance(current, dict) else None
+            guest_index.ingest(cluster_id, vm_type, vmid, config.get('raw'),
+                               state if isinstance(state, str) and state else None)
         if isinstance(config, dict) and not config.get('tags') and not config.get('tag'):
             raw = config.get('raw') if isinstance(config.get('raw'), dict) else {}
             general = config.get('general') if isinstance(config.get('general'), dict) else {}
