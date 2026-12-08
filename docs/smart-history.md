@@ -7,16 +7,20 @@ chart in the node page follow in the later stages of the ticket.
 ## What is collected
 
 Every pass reads, on the active instance, each connected Proxmox VE cluster that is not
-paused: the disk list of every online node (`GET /nodes/<node>/disks/list`), then the SMART
-values of every whole disk on it (`GET /nodes/<node>/disks/smart`), one disk after the other.
-Partitions and optical drives are left out, and so are ESXi hosts and XCP-ng pools.
+paused: the disk list of every online node (`GET /nodes/<node>/disks/list?skipsmart=1`),
+then the SMART values of every whole disk on it (`GET /nodes/<node>/disks/smart`), one disk
+after the other. The list is read without SMART: otherwise Proxmox VE runs smartctl on every
+disk of the node before it answers, and one disk whose smartctl hangs would hold the list
+past the timeout and cost the whole node its samples. Partitions, optical drives and NVMe
+namespaces over a fabric (`nvme-fc`, `nvme-tcp`, `nvme-rdma`, which Proxmox VE asks no SMART
+of either) are left out, and so are ESXi hosts and XCP-ng pools.
 
 One read gives one sample of the disk:
 
 | Field | What it is |
 |---|---|
-| `health` | The text Proxmox VE takes from smartctl: `PASSED`, `FAILED`, `OK`, `SMART Disabled` |
-| `wearout` | The percent of life left, 0 to 100; a number outside that is `null` |
+| `health` | The text Proxmox VE takes from smartctl: `PASSED`, `FAILED`, `OK`, `SMART Disabled`, or `UNKNOWN` where smartctl gave none |
+| `wearout` | The percent of life left, 0 to 100, of an SSD or NVMe disk; a number above 100 is `null`, a worn disk past its rating `0` |
 | `reallocated` | The reallocated sectors (ATA attribute 5) |
 | `pending` | The current pending sectors (ATA attribute 197) |
 | `media_errors` | The media and data integrity errors (NVMe) |
@@ -26,29 +30,42 @@ One read gives one sample of the disk:
 A value a disk does not report is `null`, never `0`. Of an ATA disk the hours and the
 temperature are read only where the disk calls the attributes `Power_On_Hours` and
 `Temperature_Celsius`: under another name the raw value counts something else. Of an NVMe or
-a SAS disk Proxmox VE hands out the text of smartctl, and the values are read from its lines.
-The percent of life left of an NVMe disk is 100 minus the percentage used.
+a SAS disk Proxmox VE hands out the text of smartctl, and the values are read from its lines
+(`Power On Hours` of an NVMe disk, `Accumulated power on time, hours:minutes` of a SAS one).
+
+The wear is worked out the way the disk list of Proxmox VE does it, from the same SMART
+answer, and only for disks of type `ssd` or `nvme`: of an NVMe or SAS SSD 100 minus the
+percent used (`Percentage Used`, `Percentage used endurance indicator`), of an ATA SSD the
+normalized value of the first wear attribute Proxmox VE knows (`Media_Wearout_Indicator`,
+`SSD_Life_Left`, `Wear_Leveling_Count` and the others of its list).
 
 A disk whose SMART read fails, or whose answer says nothing, gets no sample in that pass.
-Two disks of a node that would go by one name (one serial, or a device path that now names
-another disk) are both left out: one history must not hold two disks.
+That includes a disk that answers only `UNKNOWN`: Proxmox VE says that of a disk without
+SMART (a hardware RAID volume, a USB bridge, a virtual disk) and, since pve-storage 0d2df304,
+of a read that failed. Two disks of one list that would go by one name (one serial) are both
+left out: one history must not hold two disks. A disk swapped for another between two
+passes is told apart by its by-id link or its serial; a disk that has neither goes by its
+device path, and a new disk under the same path continues its history.
 
 A disk goes by a name that survives a restart: its by-id link, else `serial:` and its serial,
 else its device path. The name is at most 255 characters.
 
 ## The cost
 
-- One request per disk per pass, and one per node for the list: 200 nodes with 8 disks each
-  are 1,600 SMART requests in every pass.
+- One SMART request per disk per pass, and one list per node that runs no smartctl: 200
+  nodes with 8 disks each are 1,600 SMART requests in every pass, each one smartctl run on
+  the node.
 - 8 nodes are read at once, one disk at a time on each. A node is read for at most 45
   seconds or 48 disks per pass. What is left of its disks is read by the next passes: each
   one goes on where the last one stopped, so every disk gets its turn.
-- A node whose list or answers are slow delays no other node: its read ends 75 seconds after
-  it began at the latest, also while an answer is still coming in. What it read until then
-  is kept.
+- A node read ends 75 seconds after it began at the latest, also while an answer is still
+  coming in; what it read until then is kept. Until then it holds one of the 8 places, so
+  slow nodes delay the nodes waiting behind them, not the ones read beside them.
 - A cluster lends at most 64 online nodes and 512 disks to a pass: a node of a cluster of
-  many nodes reads its share of the disks and the rest next pass. A list is read up to 1 MiB,
-  a SMART answer up to 256 KiB; past that the answer counts as none.
+  many nodes reads its share of the disks and the rest next pass. Of a cluster with more
+  than 64 online nodes the first 64 by name are read in every pass and the others never;
+  the log line of the pass counts them. A list is read up to 1 MiB, a SMART answer up to
+  256 KiB; past that the answer counts as none.
 - Before every disk the pass looks that it may read on: the instance is still the active
   one, the switch is still on and the cluster is the one the pass began with. Switched off
   while a pass is under way, it reads no disk more. The pass waits for every node read; one
@@ -77,17 +94,22 @@ other deployment settings:
 | `smart_history_enabled` | `false` | The collector is off until an admin switches it on |
 | `smart_history_interval` | `15` | Minutes between the end of one pass and the start of the next, 5 to 120; a value outside is taken as the limit |
 
-Switching the collector on starts reads on every cluster of the installation, and a shorter
-interval multiplies them, so both are for administrators whom no tenant or cluster list
-limits, as the OCFS2 switches are. A save that only switches it off, that carries the
-switch as it stands, or that leaves the interval as it is or makes it longer, goes through
-for anyone who may save the server settings. Every turn of the switch is written to the
-audit log (`settings.smart_history`) once the save has landed, also the one by a config
-restore. A restore switches the collector on or shortens the interval only for an
-administrator whom nothing limits, and its dry run says whether it would turn the switch
-(`smart_history`: `on` or `off`). An interval that is no number is refused with `400` in a
-save and becomes the default in a restore: stored as `15` it would have read a stored `60`
-as four times the SMART reads.
+The switch and the interval hold for every cluster of the installation, so every change of
+them, on or off, shorter or longer, is for administrators whom no tenant or cluster list
+limits, as the OCFS2 switches are; anyone else gets `403` with the code
+`SMART_HISTORY_ADMIN_ONLY` before anything of the save lands. A save that carries them as
+they stand goes through for anyone who may save the server settings.
+
+Like the OCFS2 and the federation switches, the two are left out of the save of all server
+settings, so a form or a route that saves back what it read a while ago cannot turn them
+over again. They are written on their own once a save passed all its checks, and every
+change is written to the audit log (`settings.smart_history`): the turn of the switch and a
+new interval, also those by a config restore. Switched off, a pass under way reads no disk
+more. A restore changes them only for an administrator whom nothing limits and only once its
+server settings were saved; its dry run says whether the switch would be on (`smart_history`:
+`on` or `off`). An interval that is no number is refused with `400` in a save and becomes the
+default in a restore: stored as `15` it would have read a stored `60` as four times the
+SMART reads.
 
 A change applies without a restart. The settings page of the web interface does not have
 the two until the user interface of a later stage of #1132 is there.
@@ -96,26 +118,34 @@ the two until the user interface of a later stage of #1132 is there.
 
 A disk keeps every sample of its last 24 hours (one every 15 minutes at the default), after
 that its first sample of every hour, for 30 days. At 200 nodes with 8 disks each the table
-holds about 1.3 million rows.
+holds about 1.3 million rows, about 375 MB in the configuration database.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PEGAPROX_SMART_HISTORY_RETENTION_DAYS` | `30` | Days a sample is kept, 7 to 365. A value that is no whole number means 30. |
 
 Before every pass the old samples are thinned and deleted, one slice of rows per statement
 (15 minutes for the thinning, an hour for the retention), and between two statements the
 other requests run: also after a pause, when days of samples wait, nobody stands still for
-a second of SQLite.
+a second of SQLite. While the collector is switched off, and on a standby, the same pruning
+runs once an hour, so the samples go after the retention also when no pass runs.
 
 The history is kept per instance, like the metrics history: a PegaProx standby collects
-nothing and does not get the table, so an instance that takes over starts a history of its
-own.
+nothing and does not get the table. A standby that serves hands the read to the active,
+whose table it is; an instance that takes over starts a history of its own.
 
 ## The API
 
 `GET /api/clusters/<cluster_id>/nodes/<node>/disks/smart-history` answers the samples of one
 disk, oldest first. It needs `node.view` and is refused to a caller confined to pools or to
 single guests, like the disk reads. Either `key` (the name of the disk in the history) or
-`disk` (a device path such as `sda`) is required. `hours` (default 24, 1 to 720) and `limit`
-(default 2000, at most 5000) are optional, and a value out of range is clamped. `limit`
-keeps the newest samples: asked for a month with a small limit, the answer is the latest
-days and not the first ones. An unknown disk is an empty list.
+`disk` (a device path such as `sda`) is required. `hours` (default 24, 1 up to the
+retention, 720 at the default 30 days) and `limit` (default 2000, at most 5000) are
+optional, and a value out of range is clamped. `limit` keeps the newest samples: asked for
+a month with a small limit, the answer is the latest days and not the first ones. The
+window ends now, so samples dated ahead by a clock that went back are not answered. An
+unknown disk is an empty list, an unknown cluster `404`. A sample without a health text has
+`health` `null`.
 
 ```
 {

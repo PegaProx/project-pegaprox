@@ -29836,10 +29836,13 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Cluster not found"
           }
         },
         "summary": "The stored SMART history of one disk of a node",
-        "description": "The samples the SMART history collector (background/smart_history.py) stored for the\ndisk, oldest first: those of the last `hours` hours (1 to 720, 24 by default) and at most\n`limit` of them (1 to 5000, 2000 by default); a value out of range is clamped, one that\nis no number is the default.\n\nThe disk is asked for by `key`, the name it goes by in the history (its by-id link, else\nserial: and its serial, else its device path), or by `disk`, a device path such as sda\nor /dev/sda: that is the disk of the newest sample stored under it on this node. An\nunknown disk is an empty list.\n\nA sample is {'ts', 'health', 'wearout', 'reallocated', 'pending', 'media_errors',\n'temperature', 'hours'}: ts is the epoch second of the pass that read it; health is the\ntext Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled); wearout is the\npercent of life left, 0 to 100, the one GET /nodes/<n>/disks/list says of an ATA disk and\nthe one Proxmox VE reads of an NVMe disk's SMART text, null where the number lies outside\nthat; the others are the reallocated and the pending sectors, the media errors, the\ntemperature in degrees Celsius and the hours run, from what Proxmox VE answers to GET\n/nodes/<n>/disks/smart. What a disk does not say is null, never 0. The answer carries no\nserver setting: whether the collector is on (the server setting smart_history_enabled)\nand how often it passes is in GET /api/settings/server, for an administrator.",
+        "description": "The samples the SMART history collector (background/smart_history.py) stored for the\ndisk, oldest first. Query parameters:\n  key    the name the disk goes by in the history: its by-id link, else serial: and its\n         serial, else its device path\n  disk   instead of key, a device path such as sda or /dev/sda: the disk of the newest\n         sample stored under it on this node. One of the two is required (400)\n  hours  the last hours to answer, 24 by default, 1 up to the retention (720 hours at\n         the default 30 days, PEGAPROX_SMART_HISTORY_RETENTION_DAYS)\n  limit  at most this many samples, the newest of them, 2000 by default, 1 to 5000\nA value out of range is clamped, one that is no number is the default. An unknown disk\nis an empty list, an unknown cluster 404.\n\nA sample is {'ts', 'health', 'wearout', 'reallocated', 'pending', 'media_errors',\n'temperature', 'hours'}: ts is the epoch second of the pass that read it; health is the\ntext Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled, or UNKNOWN beside\nvalues where smartctl gave none); wearout is the percent of life left, 0 to 100, as the\ndisk list of Proxmox VE (GET /nodes/<n>/disks/list) works it out for an SSD or NVMe disk,\nhere from its SMART answer; the others are the reallocated and the pending sectors, the\nmedia errors, the temperature in degrees Celsius and the hours run, from what Proxmox VE\nanswers to GET /nodes/<n>/disks/smart. What a disk does not say is null, never 0. The\nanswer carries no server setting: whether the collector is on (the server setting\nsmart_history_enabled) and how often it passes is in GET /api/settings/server, for an\nadministrator. A standby reads the history from the active, whose table it is.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -29856,6 +29859,44 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The name the disk goes by in the history: its by-id link, else serial: and its serial, else its device path. This or disk is required"
+          },
+          {
+            "name": "disk",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Instead of key, a device path such as sda or /dev/sda: the disk of the newest sample stored under it on this node"
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24
+            },
+            "description": "The last hours to answer, 1 up to the retention (720 at the default 30 days); out of range is clamped"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 2000
+            },
+            "description": "At most this many samples, the newest of them, 1 to 5000; out of range is clamped"
           }
         ],
         "x-pegaprox-auth": "decorator",
