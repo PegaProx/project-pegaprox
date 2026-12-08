@@ -730,6 +730,37 @@ def test_runtime_an_arrow_key_right_after_the_menu_closes_moves_the_focus(open_a
     assert app.errors == []
 
 
+# The menu takes the focus and its Escape before it is painted. Both were passive effects, which
+# the legacy root may run only after the next key: an Escape as the menu showed went to the row,
+# the menu stayed open and took the focus a moment later (one run in six of the context menu test
+# above on a busy machine). Here the key that opens it and the Escape go in one task, so no
+# effect can run between them.
+_OPEN_THEN_ESCAPE = """key => {
+    const row = document.activeElement;
+    row.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey: key === 'F10', bubbles: true, cancelable: true }));
+    const shown = document.querySelectorAll('.corp-context-menu').length;
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    return { shown, left: document.querySelectorAll('.corp-context-menu').length, back: document.activeElement === row };
+}"""
+_FRAMES = '() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))))'
+
+
+def test_runtime_an_escape_as_the_menu_shows_closes_it_and_the_focus_stays_on_the_row(open_app):
+    app = open_app()
+    page = _tab(app)
+    _pick(page, 's:local@pve1')
+    for row, key, mark in (('[data-cr-table="ds-content"] tbody tr.cr-row[data-row-index="0"]', 'ContextMenu', 'rowIndex'),
+                           ('[data-cr-ds-row="s:local@pve1"]', 'F10', 'crDsRow')):
+        page.locator(row).focus()
+        want = page.evaluate(f'() => document.activeElement.dataset.{mark}')
+        assert want, f'{row} holds the focus before the key'
+        assert page.evaluate(_OPEN_THEN_ESCAPE, key) == {'shown': 1, 'left': 0, 'back': True}, f'{key} on {row}'
+        page.evaluate(_FRAMES)
+        assert page.locator('.corp-context-menu').count() == 0
+        assert page.evaluate(f'() => document.activeElement.dataset.{mark}') == want
+    assert app.errors == []
+
+
 # --- look --------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('theme,accent,ink', [('', 'rgb(85, 182, 208)', 'rgb(13, 28, 34)'),
