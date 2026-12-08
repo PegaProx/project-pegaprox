@@ -6,7 +6,9 @@ refuses before anything reaches PVE: a number that is not finite (JSON's Infinit
 password shaped like a crypt() hash, which PVE would store as that hash. That an SSH key sent
 along never reaches PVE: the form has no key field. And that the
 quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
-portal VM create takes them, the size traded for a grow hold once PVE has the container.
+portal VM create takes them, the size traded for a grow hold once PVE has the container. A
+quota that cannot be checked (the check failed open, or could not read the tenant table; a
+cluster it counts did not answer, in block mode) is a 503, as for the VM create.
 """
 import contextlib
 
@@ -195,3 +197,69 @@ def test_a_create_that_fails_leaves_no_hold(api, mgr, seed, fail):
             assert isinstance(res, tuple) and res[1] in (500, 503), res
 
     assert _holds() == []
+
+
+# --- a quota that cannot be checked ---------------------------------------------------------------
+
+UNVERIFIED = ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+
+
+@pytest.mark.parametrize('key', ['quota_max_vms', 'quota_max_cores', 'quota_max_memory_gb', 'quota_max_disk_gb'])
+def test_a_quota_check_that_failed_open_is_a_503(api, mgr, seed, monkeypatch, caplog, key):
+    """check_tenant_quota answers an internal error like a tenant without a quota, in warn mode
+    whatever the tenant's. The container went through on that; the VM create answers 503."""
+    _with_quota(seed, **{key: 5})
+
+    def boom(*a, **kw):
+        raise RuntimeError('internal')
+    monkeypatch.setattr(rbac, '_pending_usage', boom)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == UNVERIFIED, res
+    assert 'check_tenant_quota failed open' in caplog.text
+    mgr.create_container.assert_not_called()
+    assert _holds() == []
+
+
+def test_a_tenant_table_the_quota_check_cannot_read_is_a_503(api, mgr, seed, monkeypatch, caplog):
+    _with_quota(seed, quota_max_vms=5)
+    real = rbac.check_tenant_quota
+
+    def check(*a, **kw):
+        monkeypatch.setattr(rbac, 'load_tenants', lambda: rbac._Snapshot(unavailable=True))
+        return real(*a, **kw)
+    monkeypatch.setattr(rbac, 'check_tenant_quota', check)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == UNVERIFIED, res
+    assert 'the tenant table could not be read' in caplog.text
+    mgr.create_container.assert_not_called()
+
+
+@pytest.mark.parametrize('enforce,max_vms,refused', [('block', 5, True), ('warn', 5, False), ('block', 0, False)],
+                         ids=['block', 'warn', 'no_quota'])
+def test_a_cluster_the_quota_counts_that_did_not_answer(api, mgr, seed, caplog, enforce, max_vms, refused):
+    """check_tenant_quota counts no guests on a cluster whose guest list did not answer, so a
+    blocking quota cannot be checked. A warning quota and no quota let the container through."""
+    from pegaprox.core.manager import UnreadList
+    seed.db.execute('''INSERT INTO clusters (id, name, host, user, pass_encrypted)
+                       VALUES ('cluster_b', 'cluster_b', '10.0.0.2', 'root@pam', 'x')''')
+    other = api.make_fake_manager('cluster_b')
+    other.is_connected = True
+    other.get_vm_resources.return_value = UnreadList('timeout')
+    api.set_manager('cluster_b', other)
+    seed.db.save_tenant('t_cust', {'name': 't_cust', 'clusters': ['cluster_a', 'cluster_b'],
+                                   'quota_enforcement': enforce, 'quota_max_vms': max_vms})
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    if refused:
+        assert res == UNVERIFIED, res
+        mgr.create_container.assert_not_called()
+        assert _holds() == []
+        assert any('cluster_b' in r.getMessage() and 'container' in r.getMessage()
+                   for r in caplog.records if r.levelname == 'ERROR'), caplog.text
+    else:
+        assert not isinstance(res, tuple) and res['success'] is True, res

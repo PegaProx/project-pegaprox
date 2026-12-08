@@ -807,6 +807,48 @@ _HASH_SHAPED = re.compile(r'\$(?:1|2[axy]?|5|6)\$')
 _HASH_SHAPED_SAYS = 'Password must not look like a password hash (such as one that starts with $6$)'
 
 
+_QUOTA_KEYS = ('quota_max_vms', 'quota_max_cores', 'quota_max_memory_gb', 'quota_max_disk_gb')
+
+
+def _checked_quota(tenant_id, what, **adds):
+    """check_tenant_quota for a portal create, under the tenant's locks: (q, None), or (None, the
+    403 or 503 answer). A blocking quota refuses what does not fit; a warning one lets it through
+    with its violations in q.
+
+    A quota that cannot be checked answers 503, in warn mode too: check_tenant_quota fails open,
+    also on a tenant table it cannot read. In block mode so does a counted cluster whose guest
+    list did not answer, as the check counts none of its guests. That needs the UnreadList a PVE
+    cluster answers with; a manager that answers [] on an error looks empty."""
+    from pegaprox.utils import rbac
+    counted = {}
+    try:
+        q = rbac.check_tenant_quota(tenant_id, counted=counted, **adds)
+        # only a tenant with a quota gets it back: none is no quota or a check that failed open
+        if not q.get('quota'):
+            # the tenant table tells which; one that cannot be read is no answer either
+            tenants = rbac.load_tenants()
+            if rbac.store_unavailable(tenants):
+                raise RuntimeError('the tenant table could not be read')
+            t = tenants.get(tenant_id) or {}
+            if any(int(t.get(k, 0) or 0) > 0 for k in _QUOTA_KEYS):
+                raise RuntimeError('check_tenant_quota failed open')
+        unread = []
+        if q.get('quota') and q.get('enforce') == 'block':
+            unread = [cid for cid in list(cluster_managers)
+                      if cid not in counted and rbac.tenant_counts_cluster(tenant_id, cid)]
+    except Exception:
+        logging.exception('[client_portal] quota check failed')
+        return None, ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+    if q.get('violations') and q.get('enforce') == 'block':
+        return None, ({'error': 'Quota exceeded (' + ', '.join(q['violations']) + ')',
+                       'quota': q.get('quota'), 'usage': q.get('usage')}, 403)
+    if unread:
+        logging.error(f'[client_portal] tenant {tenant_id!r}: the guest list of {", ".join(unread)} '
+                      f'could not be read, so the quota for a {what} cannot be checked - refusing')
+        return None, ({'error': 'Cannot verify your quota right now - try again shortly'}, 503)
+    return q, None
+
+
 def _ct_create_options():
     """#556 — expose what a portal user is allowed to create (templates + limits) and
     their current tenant-quota usage, so the create form can render + pre-validate."""
@@ -938,16 +980,14 @@ def _create_ct():
     holds = []
     with _tenant_create_lock(tenant_id):
         with rbac.quota_tenant_lock(tenant_id):
-            try:
-                # `disk` is the already-validated disk_gb from the form above, in GB
-                q = rbac.check_tenant_quota(tenant_id, add_cores=cores, add_mem_gb=memory / 1024.0,
-                                            add_vms=1, add_disk_gb=float(disk))
-            except Exception:
-                logging.exception('[client_portal] quota check failed')
-                return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
-            if q.get('violations') and q.get('enforce') == 'block':
-                return {'error': 'Quota exceeded (' + ', '.join(q['violations']) + ')',
-                        'quota': q.get('quota'), 'usage': q.get('usage')}, 403
+            # MK Dec 2026 - a check that failed open, or a counted cluster that did not answer,
+            # let the container through as if the tenant had no quota. _checked_quota answers
+            # both with 503, as it does for the VM create.
+            # `disk` is the already-validated disk_gb from the form above, in GB
+            q, refused = _checked_quota(tenant_id, 'portal container create', add_cores=cores,
+                                        add_mem_gb=memory / 1024.0, add_vms=1, add_disk_gb=float(disk))
+            if refused:
+                return refused
             if q.get('quota'):
                 try:
                     holds.append(rbac.quota_hold(tenant_id, _target_cid, {'vms': 1}))
@@ -1423,14 +1463,10 @@ def _clone_for_customer(username, tenant_id, vc, form):
     adds = {'vms': 1, 'cores': form['cores'] * facts['_sockets'], 'memory_gb': form['memory'] / 1024.0,
             'disk_gb': max(0.0, (facts.get('_disk_gb') or 0) - facts['_boot_gb']) + form['disk']}
 
-    # The quota check, the VMID pick and the quota holds run under the portal's lock (a tenant's
-    # portal VM and CT creates one at a time) and rbac.quota_tenant_lock, taken in that order. The
-    # clone runs after both are released; the holds count the new VM until the cluster shows it at
-    # its full size.
-    # A quota that cannot be checked or held answers 503, in warn mode too: check_tenant_quota
-    # fails open, also on a tenant table it cannot read. In block mode so does a counted cluster
-    # whose guest list did not answer, as the check counts none of its guests. That needs the
-    # UnreadList a PVE cluster answers with; a manager that answers [] on an error looks empty.
+    # The quota check (_checked_quota), the VMID pick and the quota holds run under the portal's
+    # lock (a tenant's portal VM and CT creates one at a time) and rbac.quota_tenant_lock, taken in
+    # that order. The clone runs after both are released; the holds count the new VM until the
+    # cluster shows it at its full size. A quota that cannot be held answers 503 as well.
     from pegaprox.utils.audit import log_audit
     from pegaprox.core import target_vmid
     vmid_owner = f'{target_vmid.PORTAL_OWNER}vm:{uuid.uuid4().hex}'
@@ -1439,42 +1475,18 @@ def _clone_for_customer(username, tenant_id, vc, form):
     holds = []
     quota_warning = None
     with _tenant_create_lock(tenant_id), rbac.quota_tenant_lock(tenant_id):
-        counted = {}
-        try:
-            q = rbac.check_tenant_quota(tenant_id, add_cores=adds['cores'], add_mem_gb=adds['memory_gb'],
-                                        add_vms=1, add_disk_gb=adds['disk_gb'], counted=counted)
-            # only a tenant with a quota gets it back: none is no quota or a check that failed open
-            has_quota = bool(q.get('quota'))
-            if not has_quota:
-                # the tenant table tells which; one that cannot be read is no answer either
-                tenants = rbac.load_tenants()
-                if rbac.store_unavailable(tenants):
-                    raise RuntimeError('the tenant table could not be read')
-                t = tenants.get(tenant_id) or {}
-                if any(int(t.get(k, 0) or 0) > 0 for k in
-                       ('quota_max_vms', 'quota_max_cores', 'quota_max_memory_gb', 'quota_max_disk_gb')):
-                    raise RuntimeError('check_tenant_quota failed open')
-            unread = []
-            if has_quota and q.get('enforce') == 'block':
-                unread = [cid for cid in list(cluster_managers)
-                          if cid not in counted and rbac.tenant_counts_cluster(tenant_id, cid)]
-        except Exception:
-            logging.exception('[client_portal] quota check failed')
-            return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
+        q, refused = _checked_quota(tenant_id, 'portal VM create', add_cores=adds['cores'],
+                                    add_mem_gb=adds['memory_gb'], add_vms=1, add_disk_gb=adds['disk_gb'])
+        if refused:
+            return refused
+        has_quota = bool(q.get('quota'))
         if q.get('violations'):
-            if q.get('enforce') == 'block':
-                return {'error': 'Quota exceeded (' + ', '.join(q['violations']) + ')',
-                        'quota': q.get('quota'), 'usage': q.get('usage')}, 403
             # warn: let it through and audit it after the locks, in tenant_quota_gate's words
             # (api/helpers.py)
             msg = (f"Tenant quota exceeded ({', '.join(q['violations'])}) - usage {q.get('usage')} "
                    f"vs quota {q.get('quota')}")
             quota_warning = {'violations': q['violations'], 'usage': q.get('usage'),
                              'quota': q.get('quota'), 'message': msg}
-        if unread:
-            logging.error(f'[client_portal] tenant {tenant_id!r}: the guest list of {", ".join(unread)} '
-                          f'could not be read, so the quota cannot be checked - refusing')
-            return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
         # The cluster shows a VMID only once the clone task has written its config. The core
         # registry holds the one picked here until this create is over, so neither another
