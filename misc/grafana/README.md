@@ -99,6 +99,31 @@ Ceph OSD latency and replication RPO are alert rules in PegaProx too. The OSD ru
 
 The QNetd host of a QDevice is no Proxmox node. PegaProx sees it only through the QDevice daemons of the cluster nodes, so there is no CPU, memory or update series for it: watch it with an exporter on that host itself.
 
+### Host and process series
+| Series | Labels | Where it comes from |
+|---|---|---|
+| `pegaprox_host_cpu_percent`, `pegaprox_host_cpu_count`, `pegaprox_host_load1`, `pegaprox_host_load5`, `pegaprox_host_load15` | none | The host PegaProx runs on: the CPU in use between the last two samples (a minute apart), the CPUs the process may run on, and the load average, from `/proc`. |
+| `pegaprox_host_memory_total_bytes`, `pegaprox_host_memory_available_bytes`, `pegaprox_host_swap_total_bytes`, `pegaprox_host_swap_free_bytes` | none | The memory and the swap of the host. |
+| `pegaprox_host_disk_total_bytes`, `pegaprox_host_disk_free_bytes` | `place` = `config`, `database` or `logs` | The size and the free bytes of the file systems the configuration, the database and the logs are on; free as to a user without the share root keeps. |
+| `pegaprox_host_uptime_seconds`, `pegaprox_process_uptime_seconds` | none | The seconds since the host booted, and since this PegaProx process started. |
+| `pegaprox_process_resident_memory_bytes`, `pegaprox_process_open_fds`, `pegaprox_process_max_fds`, `pegaprox_process_threads`, `pegaprox_process_greenlets` | none | The PegaProx process itself: its resident memory, its open file descriptors and their limit, its threads, and the greenlets started since the app was created and not ended. |
+| `pegaprox_streams_active` | `type` = `sse` or `ws` | The entries of the two registries of the live feed: the streams to the browsers, and among the SSE ones the feeds to another site of the federation. |
+| `pegaprox_database_bytes` | none | The database file with its write-ahead log. |
+| `pegaprox_host_sample_age_seconds` | none | The seconds since the newest sample was taken. A collector that hangs shows here, so alert on it: a sample older than a few minutes means every other series of the host has stopped moving. |
+
+PegaProx samples these once a minute (`background/host_status.py`) and a scrape hands out the newest sample, so a value is about a minute old. A value that could not be read has no series rather than a 0. The sizes of the file systems and of the database are read on a helper thread that is given five seconds: a mount that hangs costs those series and a warning in the log, and the others go on. No series says which member of an HA group answered, so scrape each member on its own address. `GET /api/host/status` gives the same values to an administrator, with the last 24 hours as a history.
+
+These series follow the gate of the scrape like every other: whoever may scrape, by an admin token, by `metrics.view` or through `metrics_public`, reads them too. They name no path and no host.
+
+The values are those of the host, also where PegaProx runs in a container: a limit of the container's own (a CPU quota, a memory limit) is not a value here, so an alert on the memory of a limited container does not fire from these series.
+
+```
+pegaprox_host_disk_free_bytes{place="database"} / pegaprox_host_disk_total_bytes{place="database"} < 0.1
+pegaprox_host_memory_available_bytes / pegaprox_host_memory_total_bytes < 0.1
+pegaprox_process_open_fds / pegaprox_process_max_fds > 0.8
+pegaprox_host_sample_age_seconds > 300
+```
+
 ## Grafana Dashboard
 You can simply import the dashboard or JSON file to your Grafana instance.
 

@@ -411,6 +411,42 @@
         "x-pegaprox-auth": "public"
       }
     },
+    "/api/host/status": {
+      "get": {
+        "operationId": "host_status.get_host_status_get",
+        "tags": [
+          "host_status"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The values of the host this PegaProx runs on, and its last 24 hours",
+        "description": "The host PegaProx runs on and the process itself, sampled once a minute (interval) by\nbackground/host_status.py: only that loop reads the host, a request reads nothing\nitself. now is the newest sample, a minute old at the most as a rule, and ts says when\nit was taken; it is null in the moments between a start and the first sample. history\nholds the samples of the last 24 hours (kept points at the most) column by column, ts\nfirst and then every field of now, the oldest first and as many points as this process\nhas collected: the history is in memory and starts anew with the process. history=0\nleaves the columns out.\n\nThe fields: cpu_percent is the cpu in use between two samples, 0 to 100; cpu_count the\ncpus this process may run on; load1, load5 and load15 the load average of the host;\nmem_total and mem_available, swap_total and swap_free the bytes of the memory and of\nthe swap of the host; disk_total_config, disk_free_config, disk_total_database,\ndisk_free_database, disk_total_logs and disk_free_logs the size and the free bytes of\nthe file systems the configuration, the database and the logs are on; uptime the\nseconds since the host booted and process_uptime those since this process started; rss\nthe resident memory of the process in bytes; open_fds the file descriptors it has open\nand max_fds how many it may; threads and greenlets how many it runs, a greenlet counted\nfrom its start since the app was created until it ends; sse_clients and ws_clients the\nentries of the two registries of the live feed, the streams to the browsers and among\nthe SSE ones the feeds to another site of the federation; db_bytes the database file\nwith its write-ahead log.\n\nA value that could not be read is null, never 0. instance says which instance answered\n(instance_id, role): every instance of an HA group answers for its own host, a standby\ntoo, and nothing is forwarded to the active. The answer names no path and no host.",
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
     "/api/auth/check": {
       "get": {
         "operationId": "auth.auth_check_get",

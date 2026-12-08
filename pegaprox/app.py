@@ -2022,6 +2022,16 @@ def main(debug_mode=False):
     start_smart_history_thread()
     print("Started SMART history thread")
 
+    # MK Dec 2026 (#1133) - the values of this host and of this process, a sample a minute in
+    # every role: a standby too, for the status shows every member of an HA group. A thread
+    # that cannot be had must not keep the app from starting: the values stay unset then
+    try:
+        from pegaprox.background.host_status import start_host_status_thread
+        start_host_status_thread()
+        print("Started host status thread")
+    except Exception as e:
+        logging.warning(f"Host status thread failed to start: {e}")
+
     # a PBS that was not up when its manager connected is tried again (#1156). On a
     # standby without the live view there is no PBS manager, and the loop idles
     from pegaprox.core.pbs import start_reconnect_loop

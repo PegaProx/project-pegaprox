@@ -200,9 +200,102 @@ _DR_FAMILIES = (
      '1 if the last run of a replication job of PegaProx failed'),
 )
 
+# MK Dec 2026 (#1133) - the host PegaProx runs on and the process itself: the newest sample
+# of background/host_status.py, read there once a minute; a scrape never reads /proc itself.
+# A value that could not be read is left out and not written as 0. No series says which
+# member of an HA group answered, so a scraper wants each one on its own address. The
+# series follow the gate of the scrape like every other, metrics_public included: they name
+# no path and no host.
+_HOST_FAMILIES = (
+    ('pegaprox_host_cpu_percent', 'gauge',
+     'CPU of the host in use, between the last two samples a minute apart'),
+    ('pegaprox_host_cpu_count', 'gauge', 'CPUs the kernel lets this process run on'),
+    ('pegaprox_host_load1', 'gauge', 'Load average of the host over one minute'),
+    ('pegaprox_host_load5', 'gauge', 'Load average of the host over five minutes'),
+    ('pegaprox_host_load15', 'gauge', 'Load average of the host over fifteen minutes'),
+    ('pegaprox_host_memory_total_bytes', 'gauge', 'Memory of the host'),
+    ('pegaprox_host_memory_available_bytes', 'gauge', 'Memory of the host a process could get'),
+    ('pegaprox_host_swap_total_bytes', 'gauge', 'Swap of the host'),
+    ('pegaprox_host_swap_free_bytes', 'gauge', 'Swap of the host not in use'),
+    ('pegaprox_host_disk_total_bytes', 'gauge',
+     'Size of the file system a place of PegaProx is on (place: config, database or logs)'),
+    ('pegaprox_host_disk_free_bytes', 'gauge',
+     'Free bytes of the file system a place of PegaProx is on (place: config, database or logs)'),
+    ('pegaprox_host_uptime_seconds', 'gauge', 'Seconds since the host booted'),
+    ('pegaprox_process_uptime_seconds', 'gauge', 'Seconds since this PegaProx process started'),
+    ('pegaprox_process_resident_memory_bytes', 'gauge', 'Resident memory of the PegaProx process'),
+    ('pegaprox_process_open_fds', 'gauge', 'File descriptors the PegaProx process has open'),
+    ('pegaprox_process_max_fds', 'gauge', 'File descriptors the PegaProx process may have open'),
+    ('pegaprox_process_threads', 'gauge', 'Threads the PegaProx process runs'),
+    ('pegaprox_process_greenlets', 'gauge',
+     'Greenlets started since the app was created and not ended'),
+    ('pegaprox_streams_active', 'gauge',
+     'Entries of the live stream registries, to browsers and to other sites of the federation '
+     '(type: sse or ws)'),
+    ('pegaprox_database_bytes', 'gauge', 'The database file with its write-ahead log'),
+    ('pegaprox_host_sample_age_seconds', 'gauge',
+     'Seconds since the newest sample of the host was taken: a collector that hangs shows here'),
+)
+
+# the field of the sample behind each family; the two disks take the place as their label
+_HOST_KEYS = {
+    'pegaprox_host_cpu_percent': 'cpu_percent',
+    'pegaprox_host_cpu_count': 'cpu_count',
+    'pegaprox_host_load1': 'load1',
+    'pegaprox_host_load5': 'load5',
+    'pegaprox_host_load15': 'load15',
+    'pegaprox_host_memory_total_bytes': 'mem_total',
+    'pegaprox_host_memory_available_bytes': 'mem_available',
+    'pegaprox_host_swap_total_bytes': 'swap_total',
+    'pegaprox_host_swap_free_bytes': 'swap_free',
+    'pegaprox_host_uptime_seconds': 'uptime',
+    'pegaprox_process_uptime_seconds': 'process_uptime',
+    'pegaprox_process_resident_memory_bytes': 'rss',
+    'pegaprox_process_open_fds': 'open_fds',
+    'pegaprox_process_max_fds': 'max_fds',
+    'pegaprox_process_threads': 'threads',
+    'pegaprox_process_greenlets': 'greenlets',
+    'pegaprox_database_bytes': 'db_bytes',
+}
+_HOST_PLACES = (('pegaprox_host_disk_total_bytes', 'disk_total_'),
+                ('pegaprox_host_disk_free_bytes', 'disk_free_'))
+_HOST_STREAMS = (('pegaprox_streams_active', ('sse', 'sse_clients'), ('ws', 'ws_clients')),)
+
 
 def _put(fam, name, value, labels):
     fam[name].extend(_sample(name, value, labels))
+
+
+def _put_host(fam):
+    """The newest sample of this host, one series per value: a value that could not be
+    read is left out and not written as 0, and before the first sample there is no series.
+    A scrape never reads the host itself."""
+    fam.update({name: [] for name, _type, _help in _HOST_FAMILIES})
+    try:
+        from pegaprox.background import host_status
+        sample = host_status.latest()
+    except Exception as e:
+        logging.debug(f"[metrics] host status failed: {e}")
+        return
+    if not sample:
+        return
+    try:
+        age = int(time.time()) - int(sample['ts'])
+    except (KeyError, TypeError, ValueError):
+        age = None
+    if age is not None and age >= 0:
+        _put(fam, 'pegaprox_host_sample_age_seconds', age, None)
+    for name, field in _HOST_KEYS.items():
+        if sample.get(field) is not None:
+            _put(fam, name, sample[field], None)
+    for name, prefix in _HOST_PLACES:
+        for place in host_status.PLACES:
+            if sample.get(prefix + place) is not None:
+                _put(fam, name, sample[prefix + place], {'place': place})
+    for name, first, second in _HOST_STREAMS:
+        for kind, field in (first, second):
+            if sample.get(field) is not None:
+                _put(fam, name, sample[field], {'type': kind})
 
 
 def _spawn(fn):
@@ -922,7 +1015,9 @@ def prometheus_metrics():
     except Exception as e:
         logging.debug(f"[metrics] own replication jobs failed: {e}")
 
-    for name, mtype, help_text in _ESTATE_FAMILIES + _HEALTH_FAMILIES + _DR_FAMILIES:
+    _put_host(fam)
+
+    for name, mtype, help_text in _ESTATE_FAMILIES + _HEALTH_FAMILIES + _DR_FAMILIES + _HOST_FAMILIES:
         emit(f'# HELP {name} {help_text}')
         emit(f'# TYPE {name} {mtype}')
         out.extend(fam[name])
