@@ -498,6 +498,42 @@ def test_a_refused_token_is_said_once_until_its_reason_changes(api, seed, reads,
         assert len(said) == 1 and 'no longer admin' in said[0], 'not said again for another reason'
 
 
+@pytest.mark.parametrize('public', [True, False], ids=['metrics_public on', 'metrics_public off'])
+def test_a_metrics_view_token_that_got_in_is_said_again_when_refused_again(api, seed, reads, monkeypatch,
+                                                                         caplog, public):
+    """A scraper whose role holds nothing but metrics.view has no admin token: it gets in by
+    metrics.view, which forgets a refusal in its own place. Refused while its owner is
+    disabled, in once the owner is enabled again, then disabled again: the refusal is said
+    again."""
+    _public(monkeypatch, public)
+    monkeypatch.setattr(_mod(), 'latest', _aged)
+    monkeypatch.setattr(mx, '_metrics_refusal_said', {}, raising=False)
+    client, headers = _scraper(api, seed, 'metrics.view')
+
+    def scrapes(times, status):
+        caplog.clear()
+        named = []
+        for _ in range(times):
+            r = client.get('/api/metrics', headers=headers)
+            assert r.status_code == status, r.get_data(as_text=True)[:300]
+            named.append(bool(_find_samples(r.get_data(as_text=True))))
+        return named, [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith('[metrics] rejected')]
+
+    refused = 200 if public else 401
+    with caplog.at_level(logging.WARNING):
+        seed.user('prom', role='scrape', enabled=False)
+        named, said = scrapes(3, refused)
+        assert not any(named) and len(said) == 1 and 'disabled' in said[0], said
+        seed.user('prom', role='scrape')
+        named, said = scrapes(1, 200)
+        assert named == [True], 'the scrape did not get in by metrics.view'
+        assert said == []
+        seed.user('prom', role='scrape', enabled=False)
+        named, said = scrapes(2, refused)
+        assert not any(named)
+        assert len(said) == 1 and 'disabled' in said[0], 'not said again after the token got in by metrics.view'
+
+
 def _scrape_role(seed, there):
     """The role 'scrape' of the metrics.view scraper, put back or deleted under its token."""
     from pegaprox.utils import rbac
