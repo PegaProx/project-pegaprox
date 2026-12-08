@@ -119,8 +119,8 @@ the two until the user interface of a later stage of #1132 is there.
 ## Resolution and retention
 
 A disk keeps every sample of its last 24 hours (one every 15 minutes at the default), after
-that its first sample of every hour, for 30 days. At 200 nodes with 8 disks each the table
-holds about 1.3 million rows, about 375 MB in the configuration database.
+that its first sample of every hour, for 30 days by default. At 200 nodes with 8 disks each
+the 30 days are about 1.3 million rows, about 375 MB in the configuration database.
 
 | Variable | Default | Meaning |
 |---|---|---|
