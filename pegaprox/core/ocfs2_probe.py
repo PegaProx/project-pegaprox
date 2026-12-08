@@ -859,6 +859,35 @@ _pp_conf() {
     case $c in ''|*[!0-9]*) c=- ;; esac
     printf 'ownerr %s %s\n' "${n//[![:graph:]]/?}" "$c"
   done
+  # the logs of the last two runs on this node (the unit keeps the one before as .log.1):
+  # what each ran, how it ended and when it was written last, which is its end. A check
+  # after a repair replaces the result, not the log of the repair
+  local h e k m t w
+  for l in /var/log/pegaprox/ocfs2-fsck-*.log /var/log/pegaprox/ocfs2-fsck-*.log.1; do
+    [ -f "$l" ] || continue
+    n=${l##*/ocfs2-fsck-}
+    case $n in *.log.1) k=1; n=${n%.log.1} ;; *) k=0; n=${n%.log} ;; esac
+    h=
+    IFS= read -r h < "$l" || true
+    case $h in
+      'fsck.ocfs2 -f -y '*', repair, started '*) m=repair ;;
+      'fsck.ocfs2 -f -n '*', check, started '*) m=check ;;
+      *) m=- ;;
+    esac
+    e=-
+    while IFS= read -r t; do
+      case $t in
+        'fsck.ocfs2 ended with exit '*)
+          t=${t#fsck.ocfs2 ended with exit }; t=${t%% *}
+          if [[ $t =~ ^[0-9]{1,3}$ ]]; then e=$t; fi ;;
+        'the unit was stopped while fsck.ocfs2 ran'*) e=stopped ;;
+      esac
+    done < <(tail -n 2 -- "$l" 2>/dev/null)
+    w=$(stat -c %Y -- "$l" 2>/dev/null) || true
+    [[ $w =~ ^[0-9]{1,12}$ ]] || w=-
+    printf 'fscklog %s %s %s %s %s\n' "${n//[![:graph:]]/?}" "$k" "$m" "$e" "$w"
+  done
+  return 0
 }
 # the state file of the heartbeat watch, as it is; the clock is the node's own, to tell a
 # watch that stopped writing. A file larger than the section cap is cut, so unknown
@@ -2529,23 +2558,39 @@ def _kv_files(lines, heads):
     return out
 
 
-@_defaults(files={}, results={}, own_errors={})
+_FSCKLOG = re.compile(r'^fscklog (\S{1,64}) ([01]) (repair|check|-) ([0-9]{1,3}|stopped|-) ([0-9]{1,12}|-)\Z')
+
+
+@_defaults(files={}, results={}, own_errors={}, fsck_logs={})
 def parse_pp_conf(sec):
     """files {name: {KEY: value}} of /etc/pegaprox/ocfs2/*.conf ({} when the directory is not
     there), results {storeid: {KEY: value}} of what the fsck unit left of its last run
     (/var/lib/pegaprox/ocfs2-fsck-<storeid>.result), own_errors {storeid: int|None} the lines
     of FSCK_OWN_ERROR in the log of that run, for each result whose log is there (None: it
-    could not be read). A value longer than PP_VALUE_MAX is None (unknown), never cut short; a
-    file over PP_FILE_MAX bytes or PP_KEYS_MAX keys makes the section unknown."""
+    could not be read), and fsck_logs {storeid: {'log' | 'log.1': {'mode' 'repair' | 'check'
+    | None, 'rc' int|None (None also for a run its unit was stopped under), 'stopped' bool,
+    'at' int|None}}} of the logs of the last two runs on the node, 'at' when each was written
+    last, which is the end of its run. A value longer than PP_VALUE_MAX is None (unknown),
+    never cut short; a file over PP_FILE_MAX bytes or PP_KEYS_MAX keys makes the section
+    unknown."""
     lines, bad = _body(sec, parse_pp_conf.defaults)
     if bad:
         return bad
     if not lines or lines[0] not in ('dir 0', 'dir 1'):
         raise _Odd('first line')
-    own, rest = {}, []
+    own, logs, rest = {}, {}, []
     for line in lines[1:]:
         parts = line.split(' ')
-        if parts[0] != 'ownerr':
+        if parts[0] == 'fscklog':
+            m = _FSCKLOG.match(line)
+            which = 'log.1' if m and m.group(2) == '1' else 'log'
+            if not m or not _STOREID.match(m.group(1)) or which in logs.get(m.group(1), {}):
+                raise _Odd('fscklog')
+            logs.setdefault(m.group(1), {})[which] = {
+                'mode': None if m.group(3) == '-' else m.group(3),
+                'rc': int(m.group(4)) if m.group(4).isdigit() else None, 'stopped': m.group(4) == 'stopped',
+                'at': int(m.group(5)) if m.group(5).isdigit() else None}
+        elif parts[0] != 'ownerr':
             rest.append(line)
         elif len(parts) != 3 or not _STOREID.match(parts[1]) or parts[1] in own:
             raise _Odd('ownerr')
@@ -2560,7 +2605,8 @@ def parse_pp_conf(sec):
             raise _Odd('result file')
         else:
             results[name] = kv
-    return _blank('ok', files=files, results=results, own_errors={s: n for s, n in own.items() if s in results})
+    return _blank('ok', files=files, results=results, own_errors={s: n for s, n in own.items() if s in results},
+                  fsck_logs=logs)
 
 
 @_defaults(present=None, states={})

@@ -2587,9 +2587,9 @@ def _dio_items(look, n, lines, span, uring_gone, dm_errors=0):
 
 def orphans_repaired(look):
     """{'at', 'storeid'}: the end of the newest repair of a datastore of the domain that ran to
-    its end (exit 0 or 1), from the results the readable nodes keep and what an earlier look
-    saw (look.carry[ORPHAN_CARRY]: a check afterwards replaces the result of the repair on its
-    node); None for none. Kept in look.kept for the next look.
+    its end (exit 0 or 1), from what the readable nodes keep of their fsck runs (the result of
+    the last one, the logs of the last two) and what an earlier look saw (look.carry
+    [ORPHAN_CARRY]); None for none. Kept in look.kept for the next look.
 
     MK Dec 2026 - Pass 4a of a repair frees every inode in the orphan directories, but the
     kernel lines of the refusals stay in the ring buffer until a reboot, and the note kept
@@ -2599,7 +2599,15 @@ def orphans_repaired(look):
     domain starts the count again, also one whose fsck.ocfs2 printed errors of its own (it
     ran Pass 4a all the same). An inode still left there, or on another datastore, is logged
     again at the next orphan scan, about every 20 minutes on each node. A check frees nothing
-    and skips the orphan directories (-n), so it does not count."""
+    and skips the orphan directories (-n), so it does not count.
+
+    MK Dec 2026 - the carry lives in the memory of this instance only, and a check afterwards
+    replaces the result of the repair on its node: in the lab a repair and then a check of the
+    same datastore on the same node, and after a restart of PegaProx the note named the freed
+    inodes again. The node keeps the log of the run before as .log.1, so the probe reads the
+    first and last lines of both logs and when each was written last: the end of a repair
+    holds over a restart and one later run of the same datastore on that node, without a node
+    bundle or a database change. Two later runs there, with no look in between, lose it."""
     best = look.carry.get(ORPHAN_CARRY)
     if not (isinstance(best, dict) and type(best.get('at')) is int and isinstance(best.get('storeid'), str)):
         best = None
@@ -2615,6 +2623,13 @@ def orphans_repaired(look):
                 continue
             if best is None or end > best['at']:
                 best = {'at': end, 'storeid': sid}
+        for sid, logs in sorted((pp.get('fsck_logs') or {}).items()):
+            for lg in logs.values():
+                if sid not in sids or lg.get('mode') != 'repair' or lg.get('rc') not in (0, 1) \
+                        or type(lg.get('at')) is not int:
+                    continue
+                if best is None or lg['at'] > best['at']:
+                    best = {'at': lg['at'], 'storeid': sid}
     if best is not None:
         look.kept[ORPHAN_CARRY] = best
     return best
