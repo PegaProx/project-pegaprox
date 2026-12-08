@@ -635,6 +635,20 @@ def _node_apt_updates_available(cid, mgr, node):
 # restart which is exactly when an operator wants to see it again.
 _metrics_perm_announced = set()
 
+# MK Dec 2026 (#1133) - the same for a refused token. With metrics_public on the token is
+# looked at first, so one whose owner is disabled or no longer an admin is refused on every
+# scrape while the scrape itself still answers 200. Token id -> the line said last; it is
+# said again when the reason changes or after the token got in between. The line names the
+# owner too, so an id a later token gets again is not kept quiet.
+_metrics_refusal_said = {}
+
+
+def _say_refused(info, line):
+    tid = info.get('token_id')
+    if _metrics_refusal_said.get(tid) != line:
+        _metrics_refusal_said[tid] = line
+        logging.warning(line)
+
 
 def _auth_ok():
     """Allow a scrape when one of these holds:
@@ -687,17 +701,20 @@ def _token_ok():
                 # counts as disabled, as it does for every require_auth route
                 from pegaprox.utils.auth import mirror_switched_off
                 if not (owner and owner.get('enabled', True)) or mirror_switched_off(owner):
-                    logging.warning(f"[metrics] rejected token for '{info.get('user')}' - "
-                                    "account is gone or disabled")
+                    _say_refused(info, f"[metrics] rejected token for '{info.get('user')}' - "
+                                       "account is gone or disabled")
                     return False
                 if info.get('role') == ROLE_ADMIN:
                     # an owner a tenant override lowers is not an admin here either (#1028)
                     from pegaprox.utils.rbac import acts_as_admin
                     if acts_as_admin(owner):
+                        _metrics_refusal_said.pop(info.get('token_id'), None)
                         return True
-                    logging.warning(f"[metrics] rejected admin token for '{info.get('user')}' - "
-                                    "owner is no longer admin")
+                    _say_refused(info, f"[metrics] rejected admin token for '{info.get('user')}' - "
+                                       "owner is no longer admin")
                     return False
+                # neither refusal above holds any more
+                _metrics_refusal_said.pop(info.get('token_id'), None)
                 # (c) #818
                 try:
                     if has_permission(build_authz_user(info.get('user'), info), 'metrics.view'):

@@ -13,6 +13,7 @@ named itself by its token only: an anonymous scrape metrics_public lets in gets 
 MK Dec 2026
 """
 import json
+import logging
 import os
 import re
 import time
@@ -462,6 +463,39 @@ def test_a_scraper_that_names_itself_gets_the_host_series(api, seed, reads, monk
     body = r.get_data(as_text=True)
     assert _one(body, 'pegaprox_host_cpu_percent') == 12.5
     assert _one(body, 'pegaprox_host_disk_free_bytes', place='database') == 120
+
+
+@pytest.mark.parametrize('public', [True, False], ids=['metrics_public on', 'metrics_public off'])
+def test_a_refused_token_is_said_once_until_its_reason_changes(api, seed, reads, monkeypatch, caplog, public):
+    """With metrics_public on the token is looked at first: one whose owner is disabled or no
+    longer an admin is refused on every scrape, and the scrape answers all the same. Every 15
+    seconds a line would be 5 760 a day, so it is said once for the token and the reason, and
+    again when the reason changes or after the token got in between."""
+    _public(monkeypatch, public)
+    monkeypatch.setattr(_mod(), 'latest', _aged)
+    monkeypatch.setattr(mx, '_metrics_refusal_said', {}, raising=False)
+    client, headers = _scraper(api, seed, 'admin')
+
+    def scrapes(times, status):
+        caplog.clear()
+        for _ in range(times):
+            r = client.get('/api/metrics', headers=headers)
+            assert r.status_code == status, r.get_data(as_text=True)[:300]
+        return [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith('[metrics] rejected')]
+
+    refused = 200 if public else 401
+    with caplog.at_level(logging.WARNING):
+        seed.user('root', role='admin', enabled=False)
+        said = scrapes(4, refused)
+        assert len(said) == 1 and 'disabled' in said[0], said
+        seed.user('root', role='admin')
+        assert scrapes(2, 200) == []
+        seed.user('root', role='admin', enabled=False)
+        said = scrapes(3, refused)
+        assert len(said) == 1 and 'disabled' in said[0], 'not said again after the token got in between'
+        seed.user('root', role='user')                     # enabled again, but no admin
+        said = scrapes(4, refused)
+        assert len(said) == 1 and 'no longer admin' in said[0], 'not said again for another reason'
 
 
 def test_the_host_series_are_documented_with_the_others():
