@@ -4985,7 +4985,8 @@ class PegaProxDB:
             _let_the_hub_breathe()
 
     def prune_smart_history(self, now):
-        """The samples older than RETENTION_DAYS go; of those older than RAW_HOURS a disk
+        """The samples older than the retention go (background/smart_history.py
+        retention_days, RETENTION_DAYS by default); of those older than RAW_HOURS a disk
         keeps only the first of each hour.
 
         Call it before a pass stores its rows. The thinning looks at the rows from the
@@ -4998,7 +4999,7 @@ class PegaProxDB:
         from pegaprox.background import smart_history as _smart
         now, raw = int(now), _smart.RAW_HOURS * 3600
         self._smart_delete_in_slices('DELETE FROM smart_history WHERE ts >= ? AND ts < ?', 0,
-                                     now - _smart.RETENTION_DAYS * 86400, _smart.RETENTION_SLICE)
+                                     now - _smart.retention_days() * 86400, _smart.RETENTION_SLICE)
         # a sample dated in the future, from a clock that jumped and came back, must not hold
         # the thinning of the others up: the newest that is not ahead says where to start
         newest = self.query_one('SELECT MAX(ts) AS ts FROM smart_history WHERE ts <= ?', (now,))

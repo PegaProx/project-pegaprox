@@ -402,6 +402,7 @@ class Estate:
             self._monkeypatch.setattr(smart_history, '_mono', self.clock.elapsed)
             self._monkeypatch.setattr(smart_history, '_cursor', {}, raising=False)
             self._monkeypatch.setattr(smart_history, '_held', {'on': False}, raising=False)
+            self._monkeypatch.setattr(smart_history, '_last_prune', None, raising=False)
             self._monkeypatch.setattr(ha, 'is_active', lambda: True)
         return smart_history
 
@@ -729,6 +730,57 @@ def test_a_skipped_look_is_no_pass_so_a_promoted_standby_collects_at_once(estate
     assert lab.reads == []
     monkeypatch.setattr(ha, 'is_active', lambda: True)
     assert tick(settings=LOOK)['rows'] == 1
+
+
+def test_the_retention_runs_on_while_the_collector_is_off_and_on_a_standby(estate, db, monkeypatch):
+    """Pruned only before a pass, the samples stayed for good once the collector was switched
+    off, and on a standby, which keeps the table it filled as the active. Where no pass runs
+    the loop prunes once an hour all the same, thinning included."""
+    tick = _ticker(estate, monkeypatch)
+    lab = _one_disk(estate)
+    add, history = db.add_smart_samples, _history(db)
+
+    def old(key):
+        add('lab', 'pve1', [(key, '/dev/sdz', int(estate.clock.wall) - 40 * 86400, 'OK', 97, 0, 0, None, 30, 1)])
+    old('serial:a')
+    # two samples of one hour two days ago: the second goes with the thinning
+    day2 = (int(estate.clock.wall) - 2 * 86400) // 3600 * 3600
+    add('lab', 'pve1', [('serial:b', '/dev/sdy', day2 + 60, 'OK', 97, 0, 0, None, 30, 1),
+                        ('serial:b', '/dev/sdy', day2 + 960, 'OK', 97, 0, 0, None, 30, 1)])
+    assert tick(settings=OFF) is None
+    assert history('lab', 'pve1', 'serial:a', 0) == []
+    assert [r['ts'] for r in history('lab', 'pve1', 'serial:b', 0)] == [day2 + 60]
+    assert lab.reads == [], 'switched off, a cluster was asked'
+    # once an hour, not on every look
+    old('serial:c')
+    estate.clock.advance(1800)
+    assert tick(settings=OFF) is None and len(history('lab', 'pve1', 'serial:c', 0)) == 1
+    estate.clock.advance(1800)
+    assert tick(settings=OFF) is None and history('lab', 'pve1', 'serial:c', 0) == []
+    # a standby with the switch on reads nothing and prunes the same way
+    monkeypatch.setattr(ha, 'is_active', lambda: False)
+    old('serial:d')
+    estate.clock.advance(3600)
+    assert tick(settings=LOOK) == dict(EMPTY, skipped='standby')
+    assert history('lab', 'pve1', 'serial:d', 0) == [] and lab.reads == []
+
+
+def test_the_retention_is_thirty_days_unless_the_environment_says_otherwise(estate, db, monkeypatch):
+    """PEGAPROX_SMART_HISTORY_RETENTION_DAYS, 7 to 365 as the metrics history takes its own;
+    what is no whole number is the thirty days of RETENTION_DAYS."""
+    mod = estate.mod
+    for raw, days in ((None, 30), ('60', 60), (' 90 ', 90), ('3', 7), ('9999', 365), ('abc', 30), ('', 30), ('2.5', 30)):
+        if raw is None:
+            monkeypatch.delenv('PEGAPROX_SMART_HISTORY_RETENTION_DAYS', raising=False)
+        else:
+            monkeypatch.setenv('PEGAPROX_SMART_HISTORY_RETENTION_DAYS', raw)
+        assert mod.retention_days() == days, raw
+    monkeypatch.setenv('PEGAPROX_SMART_HISTORY_RETENTION_DAYS', '60')
+    now = int(estate.clock.wall)
+    db.add_smart_samples('lab', 'pve1', [('serial:a', '/dev/sda', now - 40 * 86400, 'OK', 97, 0, 0, None, 30, 1),
+                                         ('serial:a', '/dev/sda', now - 70 * 86400, 'OK', 97, 0, 0, None, 30, 1)])
+    db.prune_smart_history(now)
+    assert [r['ts'] for r in _history(db)('lab', 'pve1', 'serial:a', 0)] == [now - 40 * 86400]
 
 
 def test_the_loop_survives_a_failing_pass_says_so_and_ends_at_the_stop_flag(monkeypatch, caplog):

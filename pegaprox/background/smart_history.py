@@ -38,8 +38,9 @@ two disks of a node that would go by one name get no sample, the history would h
 The samples go into smart_history, a table of this host (core/ha.py LOCAL_TABLES) like the
 metrics history: too many rows to hand to a standby, and only the active reads. Before a
 pass stores its rows it prunes the table (core/db.py prune_smart_history): a sample older
-than RETENTION_DAYS goes, one older than RAW_HOURS stays only as the first of its disk in
-its hour. At 200 nodes with 8 disks each that is about 150,000 rows for the last day and
+than the retention (retention_days, RETENTION_DAYS by default) goes, one older than RAW_HOURS
+stays only as the first of its disk in its hour. Where no pass runs, switched off or on a
+standby, the loop prunes once every PRUNE_IDLE seconds all the same. At 200 nodes with 8 disks each that is about 150,000 rows for the last day and
 38,000 for each one before, 1.3 million rows for the 30 days.
 
 The loop wakes every TICK seconds and passes when the switch is on and the interval is
@@ -55,6 +56,7 @@ reads of the nodes run side by side under _fan_out, which waits for every wave o
 """
 
 import logging
+import os
 import re
 import threading
 import time
@@ -68,7 +70,7 @@ INTERVAL = 'smart_history_interval'
 INTERVAL_DEFAULT = 15   # minutes between two passes (smart_history_interval)
 INTERVAL_MIN = 5
 INTERVAL_MAX = 120
-RETENTION_DAYS = 30     # days a sample stays
+RETENTION_DAYS = 30     # days a sample stays (PEGAPROX_SMART_HISTORY_RETENTION_DAYS, 7 to 365)
 RAW_HOURS = 24          # hours a disk keeps every sample; after them one an hour
 THIN_SLICE = 900        # seconds of samples one thinning statement looks at (one pass at the default)
 RETENTION_SLICE = 3600  # seconds of samples one statement of the retention deletes
@@ -78,6 +80,7 @@ CLUSTER_DISKS_MAX = 512 # disks a cluster lends a pass over all its nodes: a nod
                         # cluster of many nodes reads its share, the rest next pass
 FANOUT = 8              # nodes read at once
 TICK = 30               # seconds between two looks of the loop
+PRUNE_IDLE = 3600       # seconds between two prunings while no pass runs (off, or a standby)
 HEALTH_MAX = 40
 TEXT_MAX = 40           # characters of a number that is looked at
 KEY_MAX = 255           # characters of the name a disk goes by
@@ -98,6 +101,7 @@ _mono = time.monotonic
 _stop = threading.Event()
 _thread = None
 _last_pass = None      # when the loop last passed, on the monotonic clock
+_last_prune = None     # when the table was last pruned, on the monotonic clock
 _cursor = {}           # (cluster id, node) -> where the next pass of the node goes on
 # MK Dec 2026 (#1132) - the switch as the loop read it last or a save set it. The node reads
 # of a pass look at this before every disk: reading the settings there cost a load of all of
@@ -676,6 +680,7 @@ def collect_pass(now=None, settings=None):
     looks whether it still may read: the instance active, the switch still on (it exists
     because a read can wake a disk), the cluster still the one the pass started with, and
     the pass still waiting for the node."""
+    global _last_prune
     began = _mono()
     summary = {'clusters': 0, 'nodes': 0, 'disks': 0, 'rows': 0, 'seconds': 0.0, 'skipped': None,
                'nodes_cut': 0, 'no_list': 0, 'cut': 0, 'silent': 0, 'twins': 0, 'given_up': 0}
@@ -688,6 +693,7 @@ def collect_pass(now=None, settings=None):
     at = int(_now() if now is None else now)
     # MK Dec 2026 (#1132) - before the pass stores anything: the rows to thin are the ones
     # stored since the pass before, and prune_smart_history takes them from the newest row
+    _last_prune = _mono()
     get_db().prune_smart_history(at)
     targets, summary['nodes_cut'] = _targets()
     # how many disks a node may read this pass: a cluster lends CLUSTER_DISKS_MAX over all
@@ -760,14 +766,41 @@ def collect_pass(now=None, settings=None):
 # the loop
 # ---------------------------------------------------------------------------
 
+def retention_days():
+    """Days a sample stays: PEGAPROX_SMART_HISTORY_RETENTION_DAYS from 7 to 365, as the
+    metrics history takes its own; RETENTION_DAYS where it is not set or no whole number."""
+    try:
+        days = int(os.environ.get('PEGAPROX_SMART_HISTORY_RETENTION_DAYS', '').strip())
+    except ValueError:
+        return RETENTION_DAYS
+    return max(7, min(days, 365))
+
+
+def _prune_idle():
+    """The retention and the thinning while no pass prunes: the collector switched off, or
+    this instance a standby, which keeps the table it filled as the active. At most once
+    every PRUNE_IDLE seconds; an empty table costs two lookups over the index of the time."""
+    global _last_prune
+    now = _mono()
+    if _last_prune is not None and now - _last_prune < PRUNE_IDLE:
+        return
+    _last_prune = now
+    try:
+        get_db().prune_smart_history(int(_now()))
+    except Exception as e:
+        log.warning(f"[smart-history] the old samples were not pruned: {e}")
+
+
 def tick(settings=None):
     """One look of the loop: the summary of a pass, or None when none was due. A pass is
     due when the switch is on and INTERVAL minutes passed since the last one ended, on the
     monotonic clock; the interval is read again on every look. A pass that was skipped (a
-    standby) is no pass."""
+    standby) is no pass. Where no pass runs the table is pruned all the same (_prune_idle):
+    switched off, the samples would otherwise stay for good."""
     global _last_pass
     on, minutes = switch(settings)
     if not on:
+        _prune_idle()
         return None
     now = _mono()
     if _last_pass is not None and now - _last_pass < minutes * 60:
@@ -775,6 +808,8 @@ def tick(settings=None):
     summary = collect_pass(settings=settings)
     if summary.get('skipped') is None:
         _last_pass = _mono()
+    else:
+        _prune_idle()
     return summary
 
 
