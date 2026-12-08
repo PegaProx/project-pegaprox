@@ -203,9 +203,9 @@ _DR_FAMILIES = (
 # MK Dec 2026 (#1133) - the host PegaProx runs on and the process itself: the newest sample
 # of background/host_status.py, read there once a minute; a scrape never reads /proc itself.
 # A value that could not be read is left out and not written as 0. No series says which
-# member of an HA group answered, so a scraper wants each one on its own address. The
-# series follow the gate of the scrape like every other, metrics_public included: they name
-# no path and no host.
+# member of an HA group answered, so a scraper wants each one on its own address. They go
+# to a scraper that named itself (an admin token, metrics.view) and not to an anonymous one
+# that metrics_public lets in: GET /api/host/status shows them to an unconfined admin only.
 _HOST_FAMILIES = (
     ('pegaprox_host_cpu_percent', 'gauge',
      'CPU of the host in use, between the last two samples a minute apart'),
@@ -266,11 +266,14 @@ def _put(fam, name, value, labels):
     fam[name].extend(_sample(name, value, labels))
 
 
-def _put_host(fam):
+def _put_host(fam, named=True):
     """The newest sample of this host, one series per value: a value that could not be
     read is left out and not written as 0, and before the first sample there is no series.
-    A scrape never reads the host itself."""
+    A scrape never reads the host itself. `named` is False for a scrape only metrics_public
+    let in: it gets the families and no series."""
     fam.update({name: [] for name, _type, _help in _HOST_FAMILIES})
+    if not named:
+        return
     try:
         from pegaprox.background import host_status
         sample = host_status.latest()
@@ -653,10 +656,19 @@ def _auth_ok():
     The permission is resolved through build_authz_user(), not off the stored account: a token
     is capped by its own role AND by what its owner holds today, and reading the account
     directly would let an admin-owned, viewer-capped token through.
+
+    MK Dec 2026 (#1133) - says how: 'token' for (b) and (c), 'public' where only (a) lets the
+    scrape in, False when it is refused. The host series go to a scraper that named itself
+    only (_put_host), so with metrics_public on a token is still looked at.
     """
     settings = load_server_settings()
-    if settings.get('metrics_public', False):
-        return True
+    if _token_ok():
+        return 'token'
+    return 'public' if settings.get('metrics_public', False) else False
+
+
+def _token_ok():
+    """(b) or (c) of _auth_ok: the bearer token of the request may scrape."""
     auth = request.headers.get('Authorization', '')
     if auth.startswith('Bearer '):
         token = auth[7:].strip()
@@ -706,7 +718,8 @@ def _auth_ok():
 
 @bp.route('/api/metrics', methods=['GET'])
 def prometheus_metrics():
-    if not _auth_ok():
+    access = _auth_ok()
+    if not access:
         return Response(
             '# unauthorized - use an admin API token, a token with the metrics.view '
             'permission, or enable metrics_public\n',
@@ -1015,7 +1028,7 @@ def prometheus_metrics():
     except Exception as e:
         logging.debug(f"[metrics] own replication jobs failed: {e}")
 
-    _put_host(fam)
+    _put_host(fam, named=access != 'public')
 
     for name, mtype, help_text in _ESTATE_FAMILIES + _HEALTH_FAMILIES + _DR_FAMILIES + _HOST_FAMILIES:
         emit(f'# HELP {name} {help_text}')

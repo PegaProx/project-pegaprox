@@ -7,7 +7,8 @@ answers for its own host: a standby's answer is its own and is not forwarded to 
 
 /api/metrics gains the same values as the families _HOST_FAMILIES (api/metrics_exporter.py):
 the newest sample, one series per value, a value that could not be read has no series. The
-gate of the scrape is the one it had.
+gate of the scrape is the one it had, and behind it the host series go to a scraper that
+named itself by its token only: an anonymous scrape metrics_public lets in gets none.
 
 MK Dec 2026
 """
@@ -306,13 +307,18 @@ def _scrape(api):
 
 
 @pytest.fixture
-def gate(monkeypatch):
-    monkeypatch.setattr(mx, '_auth_ok', lambda: True)
+def reads(monkeypatch):
+    """The reads of the scrape at once, the gate as it is."""
     monkeypatch.setattr(mx, '_spawn', lambda fn: fn(), raising=False)
     monkeypatch.setattr(mx, '_repl_reads', {}, raising=False)
     monkeypatch.setattr(mx, '_reads_running', set(), raising=False)
     monkeypatch.setattr(mx, '_pressure_reads', {})
     monkeypatch.setattr(mx, '_pressure_absent', {})
+
+
+@pytest.fixture
+def gate(reads, monkeypatch):
+    monkeypatch.setattr(mx, '_auth_ok', lambda: True)
 
 
 def test_the_scrape_carries_the_newest_sample_of_the_host(api, gate, monkeypatch):
@@ -398,6 +404,66 @@ def test_a_refused_scrape_carries_no_host_series(api, monkeypatch):
     assert 'pegaprox_host_' not in text and 'pegaprox_process_' not in text
 
 
+def _public(monkeypatch, on):
+    real = mx.load_server_settings
+    monkeypatch.setattr(mx, 'load_server_settings', lambda: dict(real(), metrics_public=on))
+
+
+def _scraper(api, seed, kind):
+    """A client and the header of a real API token: of the administrator root, of an account
+    whose role holds nothing but metrics.view (as #818 grants it), or of a viewer, whom the
+    gate refuses."""
+    from pegaprox.utils import rbac
+    from pegaprox.utils.auth import create_api_token
+    if kind == 'admin':
+        seed.user('root', role='admin')
+        made = create_api_token('root', 'ci')
+    else:
+        if kind == 'metrics.view':
+            seed.db.conn.execute("INSERT OR REPLACE INTO custom_roles (name, permissions, description, "
+                                 "tenant_id, created_at) VALUES (?,?,?,?,?)",
+                                 ('scrape', json.dumps(['metrics.view']), 'scrape', '', '2026-12-01'))
+            seed.db.conn.commit()
+            rbac.invalidate_roles_cache()
+        seed.user('prom', role='scrape' if kind == 'metrics.view' else 'viewer')
+        made = create_api_token('prom', 'ci')
+    assert made.get('success'), made
+    return api.anon(), {'Authorization': f"Bearer {made['token']}"}
+
+
+@pytest.mark.parametrize('token', [None, 'viewer'], ids=['no token', 'a token that may not scrape'])
+def test_an_anonymous_scrape_metrics_public_lets_in_gets_no_host_series(api, seed, reads, monkeypatch, token):
+    """metrics_public opens the scrape to anybody who reaches the port. The host series are
+    not for them: GET /api/host/status shows the host to an administrator no tenant or
+    cluster list limits, and an anonymous scrape is none. They get every other series, and
+    the families of the host without a sample."""
+    _public(monkeypatch, True)
+    monkeypatch.setattr(_mod(), 'latest', _aged)
+    client, headers = (api.anon(), {}) if token is None else _scraper(api, seed, token)
+    r = client.get('/api/metrics', headers=headers)
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    body = r.get_data(as_text=True)
+    assert 'pegaprox_info{' in body, 'the other series are there'
+    assert _find_samples(body) == [], 'an anonymous scrape got the host'
+    for name, _type, _help in mx._HOST_FAMILIES:
+        assert f'# TYPE {name} gauge' in body, name
+
+
+@pytest.mark.parametrize('public', [True, False], ids=['metrics_public on', 'metrics_public off'])
+@pytest.mark.parametrize('token', ['admin', 'metrics.view'])
+def test_a_scraper_that_names_itself_gets_the_host_series(api, seed, reads, monkeypatch, public, token):
+    """An admin token or one with metrics.view: the scrape is theirs, with metrics_public on
+    as well, and the host series are in it."""
+    _public(monkeypatch, public)
+    monkeypatch.setattr(_mod(), 'latest', _aged)
+    client, headers = _scraper(api, seed, token)
+    r = client.get('/api/metrics', headers=headers)
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    body = r.get_data(as_text=True)
+    assert _one(body, 'pegaprox_host_cpu_percent') == 12.5
+    assert _one(body, 'pegaprox_host_disk_free_bytes', place='database') == 120
+
+
 def test_the_host_series_are_documented_with_the_others():
     with open(os.path.join(ROOT, 'misc', 'grafana', 'README.md'), encoding='utf-8') as fh:
         doc = fh.read()
@@ -407,6 +473,7 @@ def test_the_host_series_are_documented_with_the_others():
         assert f'`{name}`' in doc, name
     assert 'GET /api/host/status' in doc
     # what the series may be read by, and what they say of a container, is written there
-    assert 'follow the gate of the scrape' in doc
+    assert 'follow the gate of the scrape' in doc and 'only to a scraper that names itself' in doc
+    assert 'A scrape that only `metrics_public` lets in gets every other series and none of these' in doc
     assert 'runs in a container' in doc
     assert '\u2014' not in doc

@@ -13,9 +13,9 @@ the HA routes (unconfined_admin) as a second one of its own, which fails closed.
 instance answers for its own host, a standby too: the route is in no forwarding list of
 core/ha.py, so what a standby answers is its own host and not the active's.
 
-The same values are the host series of /api/metrics (api/metrics_exporter.py), and there
-they follow the gate of the scrape like every other series: whoever may scrape, by an admin
-token, by metrics.view or through metrics_public, reads them. They name no path and no host.
+The same values are the host series of /api/metrics (api/metrics_exporter.py). There they
+go to a scraper that named itself, by an admin token or by metrics.view, and not to an
+anonymous scrape that metrics_public lets in. They name no path and no host.
 """
 
 import logging
