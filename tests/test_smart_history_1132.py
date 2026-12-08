@@ -401,6 +401,7 @@ class Estate:
             self._monkeypatch.setattr(smart_history, '_now', self.clock.now)
             self._monkeypatch.setattr(smart_history, '_mono', self.clock.elapsed)
             self._monkeypatch.setattr(smart_history, '_cursor', {}, raising=False)
+            self._monkeypatch.setattr(smart_history, '_held', {'on': False}, raising=False)
             self._monkeypatch.setattr(ha, 'is_active', lambda: True)
         return smart_history
 
@@ -1364,7 +1365,7 @@ def test_a_pass_stops_reading_once_the_switch_is_off(estate, db):
 
     def switched_off(node, disk, **kw):
         got = real(node, disk, **kw)
-        db.save_server_settings({'smart_history_enabled': False})      # an admin turned it off
+        estate.mod.save('smart_history_enabled', False)      # an admin turned it off
         return got
     lab.get_node_disk_smart = switched_off
     estate.use(lab=lab)
@@ -1373,6 +1374,27 @@ def test_a_pass_stops_reading_once_the_switch_is_off(estate, db):
     # a next pass reads nothing
     estate.clock.advance(15 * 60)
     assert _pass(estate) == dict(EMPTY, skipped='disabled')
+
+
+def test_the_reads_of_a_pass_read_no_settings_before_each_disk(estate, db, monkeypatch):
+    """Before every disk a node read looks whether the switch is still on. It looks at the
+    switch the pass read at its start, which a save turns over (smart_history.save): reading
+    the settings there was a load of all of them before every disk, and a database
+    connection of its own in every node greenlet. The pass reads them once."""
+    db.save_server_settings({'smart_history_enabled': True})
+    lab = Pve('Lab', {'pve1': 'online', 'pve2': 'online'}, clock=estate.clock)
+    for node in lab.nodes:
+        lab.disks[node] = [_disk(f'/dev/sd{c}') for c in 'abcdef']
+        for entry in lab.disks[node]:
+            lab.smart[(node, entry['devpath'])] = ATA
+    estate.use(lab=lab)
+    mod, loads = estate.mod, []
+    real = mod._settings
+    monkeypatch.setattr(mod, '_settings', lambda: loads.append(1) or real())
+    summary = _pass(estate)
+    assert (summary['disks'], summary['rows']) == (12, 12)
+    assert len(loads) == 1, f'the settings were read {len(loads)} times in a pass of 12 disks'
+    assert mod._held['on'] is True
 
 
 def test_a_cluster_removed_on_the_way_of_a_pass_is_not_read_on_and_stores_nothing(estate, db, caplog):

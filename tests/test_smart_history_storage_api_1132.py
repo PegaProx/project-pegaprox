@@ -653,11 +653,11 @@ def delegate(api, db):
     return api.as_user(_seed_user(db, 'ops', role='user', permissions=['admin.settings']))
 
 
-def test_switching_the_history_on_is_for_an_admin_whom_nothing_limits(api, seed, db, delegate):
-    """On starts reads on every cluster of the installation, as the OCFS2 switches hold for
-    every cluster: refused to anyone the role does not make an admin, before anything of
-    that save lands. Switching it off asks nobody, and a save that carries the switch as it
-    stands goes through."""
+def test_every_change_of_the_history_is_for_an_admin_whom_nothing_limits(api, seed, db, delegate):
+    """The switch and the interval hold for every cluster of the installation, as the OCFS2
+    switches do: every change of them, on and off, shorter and longer, is refused to anyone
+    the role does not make an admin, before anything of that save lands. A save that carries
+    them as they stand goes through."""
     admin = api.as_user(seed.user('root', role='admin'))
     form = {'smart_history_enabled': 'on', 'smart_history_interval': '30', 'app_name': 'X-1132'}
     json = {'smart_history_enabled': True, 'smart_history_interval': 30, 'app_name': 'X-1132'}
@@ -666,30 +666,32 @@ def test_switching_the_history_on_is_for_an_admin_whom_nothing_limits(api, seed,
         r = sent()
         assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), r.data[:300]
         assert _settings() == (False, 15) and db.get_server_setting('app_name') != 'X-1132', r.data[:300]
-    # switching it off asks nobody
-    r = delegate.post('/api/settings/server', json={'smart_history_enabled': False})
+    # off as it stands, and the interval as it stands, ask nobody
+    r = delegate.post('/api/settings/server', json={'smart_history_enabled': False, 'smart_history_interval': 15})
     assert r.status_code == 200 and _settings() == (False, 15), r.data[:300]
     # the unconfined admin switches it on
     r = admin.post('/api/settings/server', json={'smart_history_enabled': True, 'smart_history_interval': 30})
     assert r.status_code == 200 and _settings() == (True, 30), r.data[:300]
-    # a save that carries the switch as it stands goes through for the delegate, as one
-    # that switches it off
+    # a save that carries the two as they stand goes through for the delegate
     r = delegate.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X-1132'})
     assert (r.status_code, _settings()) == (200, (True, 30)), r.data[:300]
-    r = delegate.post('/api/settings/server', content_type='multipart/form-data', data={'smart_history_enabled': 'true'})
+    r = delegate.post('/api/settings/server', content_type='multipart/form-data',
+                      data={'smart_history_enabled': 'true', 'smart_history_interval': '30'})
     assert (r.status_code, _settings()) == (200, (True, 30)), r.data[:300]
-    r = delegate.post('/api/settings/server', content_type='multipart/form-data', data={'smart_history_enabled': 'false'})
-    assert (r.status_code, _settings()) == (200, (False, 30)), r.data[:300]
-    # from off, on is refused again
-    r = delegate.post('/api/settings/server', json={'smart_history_enabled': True})
-    assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), r.data[:300]
-    assert _settings() == (False, 30)
+    # off, a longer and a shorter interval are a change: refused, in both branches
+    for fields in ({'smart_history_enabled': False}, {'smart_history_interval': 60}, {'smart_history_interval': 10}):
+        r = delegate.post('/api/settings/server', json=fields)
+        assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (fields, r.data[:300])
+        r = delegate.post('/api/settings/server', content_type='multipart/form-data',
+                          data={k: str(v).lower() for k, v in fields.items()})
+        assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (fields, r.data[:300])
+    assert _settings() == (True, 30)
 
 
-def test_an_admin_the_tenant_gate_confines_may_not_switch_the_history_on(api, seed, monkeypatch):
+def test_an_admin_the_tenant_gate_confines_may_not_change_the_history(api, seed, monkeypatch):
     """The role alone is not enough: an admin the tenant gate confines, or a gate that
-    cannot tell, gets the same 403 in both branches, before anything lands. The gate open,
-    the same admin switches it on."""
+    cannot tell, gets the same 403 in both branches, before anything lands, for on and for
+    off. The gate open, the same admin changes it."""
     import pegaprox.api.ha as ha_api
     admin = api.as_user(seed.user('root', role='admin'))
 
@@ -706,13 +708,15 @@ def test_an_admin_the_tenant_gate_confines_may_not_switch_the_history_on(api, se
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     r = admin.post('/api/settings/server', json={'smart_history_enabled': True})
     assert r.status_code == 200 and _settings()[0] is True, r.data[:300]
-    # confined again: the switch as it stands goes through, off is allowed, on again is not
+    # confined again: the switch as it stands goes through, off is refused as on was
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
     assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'app_name': 'X'}).status_code == 200
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': False}).status_code == 200
-    r = admin.post('/api/settings/server', json={'smart_history_enabled': True})
-    assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), r.data[:300]
-    assert _settings()[0] is False
+    for sent in (lambda: admin.post('/api/settings/server', json={'smart_history_enabled': False}),
+                 lambda: admin.post('/api/settings/server', content_type='multipart/form-data',
+                                    data={'smart_history_enabled': 'off'})):
+        r = sent()
+        assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), r.data[:300]
+    assert _settings()[0] is True
 
 
 def test_an_admin_whom_a_tenant_lowers_has_not_the_permission_to_save_at_all(who):
@@ -724,7 +728,7 @@ def test_an_admin_whom_a_tenant_lowers_has_not_the_permission_to_save_at_all(who
     assert _settings() == (False, 15)
 
 
-def test_every_turn_of_the_switch_is_audited(api, seed, db):
+def test_every_change_of_the_history_is_audited(api, seed, db):
     admin = api.as_user(seed.user('root', role='admin'))
 
     def audited():
@@ -733,55 +737,85 @@ def test_every_turn_of_the_switch_is_audited(api, seed, db):
     assert audited() == []
     assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 200
     assert audited() == [('root', 'SMART history switched on')]
-    # a save that changes nothing else of it, and one of the interval, write no entry
+    # a save that carries them as they stand writes no entry; a new interval writes one
     assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 200
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'smart_history_interval': 30}).status_code == 200
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'smart_history_interval': 15}).status_code == 200
     assert audited() == [('root', 'SMART history switched on')]
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'smart_history_interval': 30}).status_code == 200
+    assert audited() == [('root', 'SMART history interval set to 30 minutes'), ('root', 'SMART history switched on')]
     assert admin.post('/api/settings/server', content_type='multipart/form-data',
                       data={'smart_history_enabled': 'off'}).status_code == 200
     assert admin.post('/api/settings/server', content_type='multipart/form-data',
                       data={'smart_history_enabled': 'false', 'app_name': 'X'}).status_code == 200
-    assert audited() == [('root', 'SMART history switched off'), ('root', 'SMART history switched on')]
-    # a refused turn writes none
+    assert audited() == [('root', 'SMART history interval set to 30 minutes'), ('root', 'SMART history switched off'),
+                         ('root', 'SMART history switched on')]
+    # a refused change writes none
     r = admin.post('/api/settings/server', json={'smart_history_enabled': 'maybe'})
-    assert r.status_code == 400 and audited() == [('root', 'SMART history switched off'), ('root', 'SMART history switched on')]
+    assert r.status_code == 400 and len(audited()) == 3
+
+
+def test_a_stale_save_of_every_setting_does_not_turn_the_history_over(api, seed, db, monkeypatch):
+    """The bulk save of the server settings leaves the switch and the interval out, as it
+    does the OCFS2 and the federation switches: a route that saves back what it read a while
+    ago (the ACME request saves its copy again after the certificate work) would switch the
+    collector on or off again, with no line in the audit log. They are written through
+    smart_history.save, which also turns the switch the reads of a pass under way look at."""
+    from pegaprox.api.helpers import save_server_settings
+    monkeypatch.setitem(_mod()._held, 'on', False)
+    admin = api.as_user(seed.user('root', role='admin'))
+    stale = load_server_settings()
+    assert (stale['smart_history_enabled'], stale['smart_history_interval']) == (False, 15)
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': True, 'smart_history_interval': 30}).status_code == 200
+    assert _settings() == (True, 30) and _mod()._held['on'] is True
+    assert save_server_settings(dict(stale, app_name='Stale-1132')) is True
+    assert _settings() == (True, 30) and db.get_server_setting('app_name') == 'Stale-1132'
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': False}).status_code == 200
+    assert _mod()._held['on'] is False
+    assert save_server_settings(dict(stale, smart_history_enabled=True, smart_history_interval=5)) is True
+    assert _settings() == (False, 30)
+    turns = [e['details'] for e in db.get_audit_log(limit=20, action='settings.smart_history')]
+    assert sorted(turns) == ['SMART history interval set to 30 minutes', 'SMART history switched off',
+                             'SMART history switched on'], turns
+    # the setter takes a switch and a number of minutes, nothing else
+    for key, value in (('smart_history_enabled', 'true'), ('smart_history_enabled', 1),
+                       ('smart_history_interval', 'abc'), ('smart_history_interval', True), ('app_name', 'X')):
+        with pytest.raises(ValueError):
+            _mod().save(key, value)
+    assert _mod().save('smart_history_interval', 999) == 120 and _settings() == (False, 120)
 
 
 def test_a_restored_backup_carries_the_switch_and_the_interval_as_a_save_would_write_them():
-    """A config restore writes the two settings as a save would: anything but a clear yes is
-    off, the interval is a number of minutes or the default. The switch comes on only for
-    whom a save may switch it on; anyone else keeps the switch as it is."""
+    """A config restore changes the two settings as a save would write them: anything but a
+    clear yes is off, the interval is a number of minutes or the default. Only what differs
+    from the instance is a change, and none for whom a save may not change them."""
     from pegaprox.api import settings as api_settings
     restored = getattr(api_settings, '_smart_history_restored', None)
     assert restored, 'the restore does not look at the SMART history settings'
-    for given, kept in (({'smart_history_enabled': True, 'smart_history_interval': 60}, (True, 60)),
-                        ({'smart_history_enabled': 'yes', 'smart_history_interval': '45'}, (True, 45)),
-                        ({'smart_history_enabled': 1, 'smart_history_interval': 999}, (True, 120)),
-                        ({'smart_history_enabled': 'false', 'smart_history_interval': 0}, (False, 5)),
-                        ({'smart_history_enabled': 'maybe', 'smart_history_interval': 'abc'}, (False, 15)),
-                        ({'smart_history_enabled': None, 'smart_history_interval': [60]}, (False, 15)),
-                        ({}, (False, 15)),
-                        ('no dict', 'no dict')):
-        if kept == 'no dict':
-            assert restored(given, True, False) is None
-            continue
-        got = dict(given, app_name='X')
-        assert restored(got, False, True) is None and (got['smart_history_enabled'], got['smart_history_interval']) == kept, given
-        assert got['app_name'] == 'X' and set(got) == {'app_name', 'smart_history_enabled', 'smart_history_interval'}
-    # who may not switch it on gets the switch as it is, whatever the backup says
-    for live_on in (False, True):
-        got = {'smart_history_enabled': True, 'smart_history_interval': 60}
-        restored(got, live_on, False)
-        assert (got['smart_history_enabled'], got['smart_history_interval']) == (live_on, 60), live_on
-    # and who may does
-    got = {'smart_history_enabled': 'on'}
-    assert restored(got, False, True) is None and got['smart_history_enabled'] is True
+    off = (False, 15)
+    for given, changes in (({'smart_history_enabled': True, 'smart_history_interval': 60},
+                            {'smart_history_enabled': True, 'smart_history_interval': 60}),
+                           ({'smart_history_enabled': 'yes', 'smart_history_interval': '45'},
+                            {'smart_history_enabled': True, 'smart_history_interval': 45}),
+                           ({'smart_history_enabled': 1, 'smart_history_interval': 999},
+                            {'smart_history_enabled': True, 'smart_history_interval': 120}),
+                           ({'smart_history_enabled': 'false', 'smart_history_interval': 0},
+                            {'smart_history_interval': 5}),
+                           ({'smart_history_enabled': 'maybe', 'smart_history_interval': 'abc'}, {}),
+                           ({'smart_history_enabled': None, 'smart_history_interval': [60]}, {}),
+                           ({}, {}),
+                           ('no dict', {})):
+        assert restored(given, off, True) == changes, given
+        # who may not change them changes nothing, whatever the backup says
+        assert restored(given, off, False) == {}, given
+    assert restored({}, (True, 60), True) == {'smart_history_enabled': False, 'smart_history_interval': 15}
+    assert restored({}, (True, 60), False) == {}
+    assert restored({'smart_history_enabled': 'on', 'smart_history_interval': 60}, (True, 60), True) == {}
 
 
-def test_a_restored_backup_switches_the_history_on_only_for_an_admin_whom_nothing_limits(api, seed, db, monkeypatch):
-    """Through the route: a backup carries the two settings as a save would write them. The
-    switch comes on for an unconfined admin and that is audited; the turn of a confined admin
-    leaves it as it is."""
+def test_a_restored_backup_changes_the_history_only_for_an_admin_whom_nothing_limits(api, seed, db, monkeypatch):
+    """Through the route: a backup carries the two settings as a save would write them. They
+    change for an unconfined admin and every change is audited; for a confined admin the
+    restore leaves both as they are, on and off alike."""
     import io
     import pegaprox.api.settings as settings_api
     from test_sec_low_migrations import _ADMIN_PW, _BACKUP_PW, _admin_with_password
@@ -800,37 +834,39 @@ def test_a_restored_backup_switches_the_history_on_only_for_an_admin_whom_nothin
         return got
 
     def turns():
-        return sorted((e['user'], e['details']) for e in db.get_audit_log(limit=20, action='settings.smart_history'))
+        return sorted(e['details'] for e in db.get_audit_log(limit=20, action='settings.smart_history'))
 
     # the dry run says what the restore would do to the switch, and does nothing
     assert restore({'smart_history_enabled': True}, dry_run=True).get('smart_history') == 'on'
     assert _settings() == (False, 15) and turns() == []
     restore({'smart_history_enabled': True, 'smart_history_interval': 'junk'})
     assert _settings() == (True, 15), 'an interval that is no number became the default'
+    assert turns() == ['SMART history switched on by a restore']
     # a merge keeps what the backup carries empty or not at all, every backup made before
     # this feature among it: the dry run says so, not what the backup alone would mean
     for backup in ({'theme': 'dark'}, {'smart_history_enabled': ''}, {'smart_history_enabled': None}):
         assert restore(backup, dry_run=True).get('smart_history') == 'on', backup
     assert restore({'theme': 'dark'}, mode='overwrite', dry_run=True).get('smart_history') == 'off'
     assert _settings() == (True, 15) and len(turns()) == 1
-    assert turns() == [('root', 'SMART history switched on by a restore')]
-    # on as it is: no turn, no entry
+    # on as it is: no turn, a new interval
     restore({'smart_history_enabled': 'yes', 'smart_history_interval': '60'})
-    assert _settings() == (True, 60) and len(turns()) == 1
+    assert _settings() == (True, 60)
+    assert turns() == ['SMART history interval set to 60 minutes by a restore', 'SMART history switched on by a restore']
     restore({'smart_history_enabled': 'false', 'smart_history_interval': 20}, mode='overwrite')
-    assert _settings() == (False, 20) and len(turns()) == 2
-    # an admin the tenant gate confines restores everything else, but not the switch
+    assert _settings() == (False, 20) and len(turns()) == 4
+    # an admin the tenant gate confines restores everything else, but neither of the two
     import pegaprox.api.ha as ha_api
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
     assert restore({'smart_history_enabled': True}, dry_run=True).get('smart_history') == 'off', 'the dry run promises a turn the restore refuses'
-    restore({'smart_history_enabled': True, 'smart_history_interval': 45})
-    assert _settings() == (False, 45) and len(turns()) == 2
-    restore({'smart_history_enabled': True}, mode='overwrite')
-    assert _settings() == (False, 45) and len(turns()) == 2, 'a backup without the interval is the default, the shortest'
-    # the gate open again
+    restore({'smart_history_enabled': True, 'smart_history_interval': 45, 'app_name': 'Restored-1132'})
+    assert _settings() == (False, 20) and len(turns()) == 4
+    assert db.get_server_setting('app_name') == 'Restored-1132'
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     restore({'smart_history_enabled': True, 'smart_history_interval': 45})
-    assert _settings() == (True, 45) and len(turns()) == 3
+    assert _settings() == (True, 45) and len(turns()) == 6
+    monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
+    restore({'smart_history_enabled': False}, mode='overwrite')
+    assert _settings() == (True, 45) and len(turns()) == 6, 'a confined admin switched the history off by a restore'
 
 
 # --- what the second security audit found ---------------------------------------------------
@@ -893,85 +929,72 @@ def test_a_row_sqlite_refuses_takes_the_whole_batch_back(db):
     assert [r['ts'] for r in history('c1', 'n1', 'serial:good', 0)] == [NOW - 60, NOW]
 
 
-def test_the_turn_is_audited_only_where_it_lands(api, seed, db, monkeypatch):
-    """A save that turns the switch in memory and is refused further down, or does not
-    land, leaves no line for a turn that never happened."""
+def test_a_change_lands_and_is_audited_only_once_the_save_passed_its_checks(api, seed, db, monkeypatch):
+    """The switch and the interval are written on their own (smart_history.save) once the
+    request passed every check, before the save of the rest, as the OCFS2 switches are: a
+    request refused further down changes neither and leaves no line, and a line goes only
+    with a write that landed."""
     import io
     import pegaprox.api.settings as settings_api
-    real_save = settings_api.save_server_settings
+    from pegaprox.background import smart_history as smart
     admin = api.as_user(seed.user('root', role='admin'))
 
     def turns():
-        return [(e['user'], e['details']) for e in db.get_audit_log(limit=20, action='settings.smart_history')]
+        return [e['details'] for e in db.get_audit_log(limit=20, action='settings.smart_history')]
     # a bad upload further down the form branch
     r = admin.post('/api/settings/server', content_type='multipart/form-data',
                    data={'smart_history_enabled': 'true', 'login_background': (io.BytesIO(b'MZ'), 'bg.exe')})
     assert r.status_code == 400 and _settings() == (False, 15) and turns() == [], r.data[:200]
-    # a save that does not land is an error of the server, and no turn
-    monkeypatch.setattr(settings_api, 'save_server_settings', lambda settings: False)
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 500
-    assert turns() == []
-    assert admin.post('/api/settings/server', content_type='multipart/form-data',
-                      data={'smart_history_enabled': 'true'}).status_code == 500
-    assert turns() == [] and _settings() == (False, 15)
-    # the same turn, landed: one line
-    monkeypatch.setattr(settings_api, 'save_server_settings', lambda settings: True)
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 200
-    assert turns() == [('root', 'SMART history switched on')]
-    # the syslog toggle saves early, and that save lands the turn with it: the line goes
-    # where the turn landed, whatever the rest of the request does
+    # the syslog toggle saves early, and the bad upload after it refuses the rest: the early
+    # save does not carry the switch
     import pegaprox.background.syslog_server as syslog_server
     monkeypatch.setattr(syslog_server, 'start_syslog_server', lambda: None)
     monkeypatch.setattr(syslog_server, 'stop_syslog_server', lambda: None)
-    monkeypatch.setattr(settings_api, 'save_server_settings', real_save)
     r = admin.post('/api/settings/server', content_type='multipart/form-data',
                    data={'smart_history_enabled': 'true', 'syslog_enabled': 'false',
                          'login_background': (io.BytesIO(b'MZ'), 'bg.exe')})
-    assert r.status_code == 400, r.data[:200]
-    assert _settings()[0] is True, 'the early save did not land the turn'
-    assert len(turns()) == 2 and turns()[0] == ('root', 'SMART history switched on'), 'a turn that landed left no line'
-    # the save at the end of a request writes no second line for a turn it wrote already
-    assert admin.post('/api/settings/server', json={'smart_history_enabled': False}).status_code == 200
-    assert sorted(t[1] for t in turns()) == ['SMART history switched off'] + ['SMART history switched on'] * 2
-    assert _settings()[0] is False
-    # an early save that does not land writes nothing
+    assert r.status_code == 400 and _settings() == (False, 15) and turns() == [], r.data[:200]
+    # a write of the switch that fails is an error of the server, and no line
+    def refuse(key, value):
+        raise OSError('the disk went away')
+    real = smart.save
+    monkeypatch.setattr(smart, 'save', refuse)
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 500
+    assert turns() == [] and _settings() == (False, 15)
+    monkeypatch.setattr(smart, 'save', real)
+    # landed: one line, whatever the save of the rest does after it
     monkeypatch.setattr(settings_api, 'save_server_settings', lambda settings: False)
-    r = admin.post('/api/settings/server', content_type='multipart/form-data',
-                   data={'smart_history_enabled': 'true', 'syslog_enabled': 'true',
-                         'login_background': (io.BytesIO(b'MZ'), 'bg.exe')})
-    assert r.status_code == 400 and len(turns()) == 3, (r.status_code, turns())
-    assert _settings()[0] is False
-    # the same through the JSON branch: the turn lands with the early save, and the save at
-    # the end of the request fails: the line is there all the same
-    saves = []
-
-    def once(settings):
-        saves.append(1)
-        if len(saves) > 1:
-            raise OSError('the disk went away between the two saves')
-        return real_save(settings)
-    monkeypatch.setattr(settings_api, 'save_server_settings', once)
-    r = admin.post('/api/settings/server', json={'smart_history_enabled': True, 'syslog_enabled': True})
-    assert r.status_code == 500 and len(saves) == 2, (r.status_code, r.data[:200], len(saves))
-    assert _settings()[0] is True and len(turns()) == 4 and turns()[0][1] == 'SMART history switched on', turns()
-    # a turn that lands early and reaches the save at the end too: one line, not two, in
-    # either branch
-    monkeypatch.setattr(settings_api, 'save_server_settings', real_save)
-    n = len(turns())
-    r = admin.post('/api/settings/server', json={'smart_history_enabled': False, 'syslog_enabled': False})
-    assert r.status_code == 200, r.data[:200]
-    assert len(turns()) == n + 1 and turns()[0][1] == 'SMART history switched off', turns()
-    n = len(turns())
-    r = admin.post('/api/settings/server', content_type='multipart/form-data',
-                   data={'smart_history_enabled': 'true', 'syslog_enabled': 'true'})
-    assert r.status_code == 200, r.data[:200]
-    assert len(turns()) == n + 1 and turns()[0][1] == 'SMART history switched on', turns()
+    assert admin.post('/api/settings/server', json={'smart_history_enabled': True}).status_code == 500
+    assert turns() == ['SMART history switched on'] and _settings() == (True, 15)
 
 
-def test_shortening_the_interval_asks_the_administrator_switching_on_asks(api, seed, monkeypatch):
-    """A shorter interval is more SMART reads on every cluster of the installation: what
-    the gate keeps from an administrator a tenant or a cluster list limits is not theirs
-    to shorten either. The same interval or a longer one is, and the gate open all are."""
+def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, seed, db, monkeypatch):
+    """The restore wrote the server settings and audited a turn of the switch from what it
+    meant to write, also where the save failed. The switch and the interval now land after
+    the rest did, and a save that failed is an error of the restore."""
+    import io
+    import pegaprox.api.settings as settings_api
+    from test_sec_low_migrations import _ADMIN_PW, _BACKUP_PW, _admin_with_password
+    seed.tenant('default', clusters=[])
+    admin = _admin_with_password(api, seed)
+    monkeypatch.setattr(settings_api, 'save_server_settings', lambda settings: False)
+    data = {'version': 'test', 'export_date': '2026-12-01T10:00:00',
+            'server_settings': {'smart_history_enabled': True, 'smart_history_interval': 30}}
+    blob = settings_api._encrypt_backup(json.dumps(data), _BACKUP_PW)
+    for mode in ('merge', 'overwrite'):
+        r = admin.post('/api/config/restore', content_type='multipart/form-data',
+                       data={'user_password': _ADMIN_PW, 'backup_password': _BACKUP_PW, 'mode': mode,
+                             'dry_run': 'false', 'backup_file': (io.BytesIO(blob), 'x.pegabackup')})
+        assert r.status_code == 200, r.get_data(as_text=True)[:300]
+        assert 'Server settings: could not be saved' in r.get_json()['errors'], (mode, r.get_json())
+    assert _settings() == (False, 15)
+    assert db.get_audit_log(limit=20, action='settings.smart_history') == []
+
+
+def test_every_change_of_the_interval_asks_the_administrator_switching_on_asks(api, seed, monkeypatch):
+    """A shorter interval is more SMART reads on every cluster of the installation, and a
+    longer one fewer for every tenant: neither is for an administrator a tenant or a cluster
+    list limits. The interval as it stands is, and the gate open all are."""
     import pegaprox.api.ha as ha_api
     admin = api.as_user(seed.user('root', role='admin'))
 
@@ -983,25 +1006,24 @@ def test_shortening_the_interval_asks_the_administrator_switching_on_asks(api, s
                           data={'smart_history_interval': value})
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: False)
     assert _settings() == (False, 15)
-    for n, sent in enumerate((json, form)):
-        for shorter in (10, '5', 1):
-            r = sent(shorter)
-            assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (shorter, r.data[:200])
-        # the same interval is theirs
-        assert sent(str(15 + 15 * n)).status_code == 200
-        assert _settings() == (False, 15 + 15 * n)
+    for sent in (json, form):
+        for other in (10, '5', 1, 30, '120', 999):
+            r = sent(other)
+            assert (r.status_code, r.get_json().get('code')) == (403, 'SMART_HISTORY_ADMIN_ONLY'), (other, r.data[:200])
+        # the interval as it stands is theirs, also written another way
+        assert sent('15').status_code == 200 and sent(15.4).status_code == 200
+        assert _settings() == (False, 15)
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     assert json(30).status_code == 200 and form('40').status_code == 200
     assert _settings() == (False, 40)
-    monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     assert json(10).status_code == 200 and form('20').status_code == 200
     assert _settings() == (False, 20)
 
 
-def test_a_restored_backup_shortens_the_interval_only_for_an_admin_whom_nothing_limits(api, seed, db, monkeypatch):
-    """A restore writes the interval of the backup as a save would. A shorter one is more
-    reads on every cluster, so an administrator whom the gate confines keeps the one the
-    instance has; a longer one is theirs, and all of them for anyone else."""
+def test_a_restored_backup_changes_the_interval_only_for_an_admin_whom_nothing_limits(api, seed, db, monkeypatch):
+    """A restore writes the interval of the backup as a save would. An administrator whom
+    the gate confines keeps the one the instance has, shorter or longer; for anyone else the
+    backup's counts, the default where it has none."""
     import io
     import pegaprox.api.settings as settings_api
     import pegaprox.api.ha as ha_api
@@ -1026,13 +1048,14 @@ def test_a_restored_backup_shortens_the_interval_only_for_an_admin_whom_nothing_
     restore({'smart_history_interval': 10})
     assert _settings() == (False, 60), 'an administrator whom the gate confines shortened the interval'
     restore({'smart_history_interval': 90})
-    assert _settings() == (False, 90), 'a longer interval is theirs'
-    # a backup without the interval has the default, the shortest of all: not theirs either
+    assert _settings() == (False, 60), 'an administrator whom the gate confines made the interval longer'
     restore({'theme': 'dark'}, mode='overwrite')
-    assert _settings() == (False, 90), 'a backup without the interval shortened it'
+    assert _settings() == (False, 60), 'a backup without the interval changed it'
     monkeypatch.setattr(ha_api, '_unconfined', lambda user: True)
     restore({'smart_history_interval': 10})
     assert _settings() == (False, 10)
+    restore({'theme': 'dark'}, mode='overwrite')
+    assert _settings() == (False, 15), 'an overwrite without the interval is the default'
 
 
 # --- the registries ---------------------------------------------------------------------

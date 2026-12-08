@@ -44,7 +44,8 @@ its hour. At 200 nodes with 8 disks each that is about 150,000 rows for the last
 
 The loop wakes every TICK seconds and passes when the switch is on and the interval is
 over, counted on the monotonic clock. It reads the settings on every look, so a change
-applies without a restart. Nothing here writes to a cluster: both requests are GETs, which
+applies without a restart, and keeps the switch in memory (_held) for the reads of a pass,
+which a save through save() turns over at once. Nothing here writes to a cluster: both requests are GETs, which
 the transport guard and the federation's fence let through unasked (core/ha_transport.py).
 The node list a pass starts from is the manager's (its nodes property), which asks the
 cluster for it when its copy is older than 30 seconds, as for any other view; the two reads
@@ -62,6 +63,8 @@ from pegaprox.globals import cluster_managers
 from pegaprox.core import ha
 from pegaprox.core.db import get_db
 
+SWITCH = 'smart_history_enabled'
+INTERVAL = 'smart_history_interval'
 INTERVAL_DEFAULT = 15   # minutes between two passes (smart_history_interval)
 INTERVAL_MIN = 5
 INTERVAL_MAX = 120
@@ -96,6 +99,10 @@ _stop = threading.Event()
 _thread = None
 _last_pass = None      # when the loop last passed, on the monotonic clock
 _cursor = {}           # (cluster id, node) -> where the next pass of the node goes on
+# MK Dec 2026 (#1132) - the switch as the loop read it last or a save set it. The node reads
+# of a pass look at this before every disk: reading the settings there cost a load of all of
+# them, and a database connection of its own, in every node greenlet before each disk
+_held = {'on': False}
 try:
     from gevent.timeout import Timeout as _Timeout
 except ImportError:    # without gevent there is no deadline but the socket timeouts
@@ -398,12 +405,39 @@ def _settings():
 
 
 def switch(settings=None):
-    """(on, minutes) of the given or the stored server settings, the minutes clamped."""
-    if settings is None:
+    """(on, minutes) of the given or the stored server settings, the minutes clamped. Read
+    from the stored ones, the switch is held for the reads of a pass (_held)."""
+    stored = settings is None
+    if stored:
         settings = _settings()
     if not isinstance(settings, dict):
         settings = {}
-    return _on(settings.get('smart_history_enabled')), clamp_interval(settings.get('smart_history_interval'))
+    on = _on(settings.get(SWITCH))
+    if stored:
+        _held['on'] = on
+    return on, clamp_interval(settings.get(INTERVAL))
+
+
+def save(key, value):
+    """Store the switch (True or False) or the interval (minutes, clamped from INTERVAL_MIN
+    to INTERVAL_MAX) and return what was stored. Raises ValueError on a key or a value that
+    is not one, and whatever the write raises. The bulk save of the server settings leaves
+    both out (api/helpers.py), so a form that saves back what it read a while ago turns
+    neither over again. The switch lands in _held at once: switched off, the reads of a pass
+    under way stop before their next disk."""
+    if key == SWITCH:
+        if not isinstance(value, bool):
+            raise ValueError(f'{SWITCH} is true or false')
+    elif key == INTERVAL:
+        value = clamp_interval(value, default=None)
+        if value is None:
+            raise ValueError(f'{INTERVAL} is a number of minutes')
+    else:
+        raise ValueError(f'{key!r} is no setting of the SMART history')
+    get_db().save_server_setting(key, value)
+    if key == SWITCH:
+        _held['on'] = value
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -668,8 +702,9 @@ def collect_pass(now=None, settings=None):
         limit = max(1, min(DISK_MAX, CLUSTER_DISKS_MAX // nodes_of[cluster_id]))
         # MK Dec 2026 (#1132) - looked at before every disk: an admin who switches the collector
         # off must not see reads go on to the end of a pass that may take half an hour, and a
-        # cluster removed on the way is not read on with a ticket that died with it
-        still_on = (lambda: switch(settings)[0] if settings is not None else switch(_settings())[0])
+        # cluster removed on the way is not read on with a ticket that died with it. The
+        # switch as it is held, which save() turns over: no settings read per disk
+        still_on = (lambda: _on(settings.get(SWITCH))) if isinstance(settings, dict) else (lambda: _held['on'])
         going = (lambda c=cluster_id, m=mgr: ha.is_active() and still_on() and cluster_managers.get(c) is m)
         calls[(cluster_id, node)] = (lambda target, live, _mgr=mgr, _start=start, _limit=limit, _going=going:
                                     _read_node(_mgr, target[1], at, _start, lambda: live() and _going(), _limit))
