@@ -1576,7 +1576,7 @@ def run_node_add(run, plan):
         if not plan.ctx['o2cb_up']:
             trail.add(f'o2cb stopped and disabled on {node}', ocfs2_flows._undo_units(
                 shells, [node], ['o2cb-stop', 'o2cb-dropin-discard', 'disable:o2cb.service'], 'o2cb'))
-        ocfs2_flows._require(run, step, res, f'SAN unit and o2cb running on {node}')
+        ocfs2_flows._require_san(run, step, res, f'SAN unit and o2cb running on {node}')
 
         step = 'connect'
         _connect(run, shells, node, d_new)
@@ -1767,7 +1767,7 @@ def run_node_remove(run, plan):
         if stopped:
             trail.add(f'o2cb online again on {node}', ocfs2_flows._undo_units(
                 shells, [node], ['o2cb-dropin-restore', 'san-start', 'enable-now:o2cb.service'],
-                'o2cb'))
+                'o2cb', run=run))
         ocfs2_flows._require(run, step, res, f'o2cb stopped and disabled on {node}')
 
         step = 'gone'

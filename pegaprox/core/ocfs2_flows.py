@@ -1814,6 +1814,31 @@ def _require(run, name, results, what):
     run.log(name, 'ok', f"{what}: {', '.join(sorted(results))}")
 
 
+def _san_said(run, name, results):
+    """Logs what san-start did on the nodes of a units call where it did more or less than
+    start the SAN unit: run again (active from an earlier run), left as it was where o2cb runs
+    on that run, o2cb with no cluster online stopped first. A plain start says nothing beyond
+    the step's own line."""
+    by = {}
+    for n, r in sorted(results.items()):
+        for a in (r or {}).get('actions') or ():
+            if a.get('action') == 'san-start' and a.get('result') == 'done' and a.get('detail') != 'started':
+                by.setdefault(a.get('detail') or 'done', []).append(n)
+    if by:
+        run.log(name, 'ok', 'SAN unit ' + '; '.join(f"on {', '.join(ns)}: {said}" for said, ns in by.items()))
+
+
+def _require_san(run, name, results, what):
+    """_require for a units call that sends san-start, then _san_said: also when the call
+    failed on a node, as the SAN unit of the others ran all the same."""
+    try:
+        _require(run, name, results, what)
+    except nodejobs.StepFailed:
+        _san_said(run, name, results)
+        raise
+    _san_said(run, name, results)
+
+
 def _install(shells, nodes, **kw):
     text, keys = ocfs2_files.manifest(**kw)
     nodes = [n for n in nodes if n in shells]
@@ -1865,9 +1890,12 @@ class _Trail:
         return ok
 
 
-def _undo_units(shells, nodes, actions, what):
+def _undo_units(shells, nodes, actions, what, run=None):
+    """run: the job, for what san-start did among `actions` (_san_said)."""
     def fn():
         res = _on(shells, nodes, ocfs2_steps.units(actions))
+        if run is not None:
+            _san_said(run, 'rollback', res)
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
             raise nodejobs.StepFailed('rollback', f"{what}: {'; '.join(bad)}")
@@ -2335,7 +2363,7 @@ def run_domain_create(run, plan):
         # a start runs nothing where an earlier domain's run is still active: the node runs it
         # again then, while o2cb is down
         res = _on(shells, nodes, ocfs2_steps.units(['san-start']))
-        _require(run, step, res, 'SAN unit run, every region LUN there')
+        _require_san(run, step, res, 'SAN unit run, every region LUN there')
 
         step = 'o2cb'
         run.check(step)
@@ -2443,6 +2471,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
         acts = ['o2cb-dropin-discard', 'daemon-reload', 'mask:ocfs2.service', 'sysctl'] + units_up(('enable',)) \
             + ['san-start', 'enable-now:o2cb.service'] + units_up(('enable-now', 'restart-on-update'))
         res = _on(shells, _good(res), ocfs2_steps.units(acts))
+        _san_said(run, 'rollback', res)
         bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
             raise nodejobs.StepFailed('rollback', 'domain back on the nodes: ' + '; '.join(bad))
@@ -3207,7 +3236,7 @@ def _bring_back(run, trail, shells, d, ds, reenable):
     _require(run, 'enable', res, f'{unit} enabled')
     run.check('start')
     res = _on(shells, nodes, ocfs2_steps.units(['san-start', 'o2cb-start']))
-    _require(run, 'start', res, 'SAN unit and o2cb running')
+    _require_san(run, 'start', res, 'SAN unit and o2cb running')
     gen, _o2, cfs = _expected(d)
     res = _on(shells, nodes, ocfs2_steps.verify(d['name']))
     off = {n: r for n, r in res.items() if not r.get('ok') or r['cluster_conf'] != gen or r['configfs'] != cfs}
@@ -3310,6 +3339,7 @@ def run_datastore_mount(run, plan):
             if not r.get('ok'):
                 run.log(step, 'failed', f"{n}: {r.get('error')}")
                 left.remove(n)
+        _san_said(run, step, res)
         step = 'verify'
         res = _on(shells, left, ocfs2_steps.verify(d['name']))
         for n, r in sorted(res.items()):

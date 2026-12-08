@@ -629,17 +629,19 @@ class FakeShell:
             # as the step: o2cb active with no cluster online is stopped first; a SAN unit systemd
             # still holds active runs again while o2cb is down, and stays as it is while o2cb runs
             o2cb = n.units['o2cb.service']
+            pre = ''
             if o2cb[1] == 'active' and not n.online:
                 why = self._act('o2cb-stop')
                 if why:
                     return why
+                pre = 'o2cb stopped first (active with no cluster online), '
             san = n.units.setdefault('pegaprox-ocfs2-san.service', ['disabled', 'inactive'])
             if san[1] == 'active' and o2cb[1] == 'active':
                 self.said = 'active, o2cb runs on that run'
                 return None
             verb = 'restart' if san[1] == 'active' else 'start'
             why = self._act(f'{verb}:pegaprox-ocfs2-san.service')
-            self.said = 'run again (active from an earlier run)' if verb == 'restart' else 'started'
+            self.said = pre + ('run again (active from an earlier run)' if verb == 'restart' else 'started')
             return why
         if a == 'o2cb-dropin-restore':
             if n.held_aside:

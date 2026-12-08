@@ -1049,7 +1049,7 @@ def rejoin_steps(run, shells, d, node, datastores, stopped=False, trail=None, of
     run.check(step)
     # san-start stops an o2cb taken offline by hand first (offline: the plan saw one), and runs
     # the SAN unit again where an earlier run left it active: domain.conf may be newer
-    FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(
+    FL._require_san(run, step, FL._on(shells, [node], ocfs2_steps.units(
         (['o2cb-dropin-restore'] if stopped else []) + ['san-start', 'o2cb-start'])),
         'SAN unit and o2cb running' + (' (o2cb stopped first: it was active with the domain not online)'
                                        if offline else ''))
