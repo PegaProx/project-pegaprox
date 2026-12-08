@@ -118,13 +118,35 @@ def test_an_ata_answer_gives_the_raw_values_of_attributes_5_197_9_and_194():
     parse = _parse()
     assert parse(ATA) == {'health': 'PASSED', 'wearout': None, 'reallocated': 37, 'pending': 0,
                           'media_errors': None, 'temperature': 31, 'hours': 12}
-    # the percent of life left is the one /disks/list gives for the disk
-    assert parse(ATA, 97)['wearout'] == 97
-    assert parse(ATA, '97')['wearout'] == 97
-    assert parse(ATA, 99.5)['wearout'] == 99
-    # 'N/A' is what /disks/list says of a disk without a wear indicator
-    assert parse(ATA, 'N/A')['wearout'] is None
-    assert parse(ATA, None)['wearout'] is None
+    assert parse(ATA, 'hdd') == parse(ATA, 'ssd') == parse(ATA)
+
+
+def _worn(*named):
+    """An ATA answer with wear attributes: (name, normalized value) in the order given."""
+    return dict(ATA, attributes=ATA['attributes'] + [
+        {'name': name, 'flags': 'PO--CK', 'value': value, 'normalized': value, 'worst': value,
+         'threshold': 0, 'fail': '-', 'raw': '1234', 'id': str(170 + n)} for n, (name, value) in enumerate(named)])
+
+
+def test_the_wear_of_an_ata_ssd_is_the_one_the_disk_list_works_out():
+    """The list is read with skipsmart, so its wearout is N/A: the wear comes from the SMART
+    answer as PVE::Diskmanage::get_wear_leveling_info takes it, the first attribute of its
+    list a name contains, with the normalized value, and only for an ssd or nvme disk."""
+    parse = _parse()
+    assert parse(_worn(('Wear_Leveling_Count', 93)), 'ssd')['wearout'] == 93
+    # the order of the list counts, not the order of the attributes
+    assert parse(_worn(('Wear_Leveling_Count', 93), ('Media_Wearout_Indicator', 88)), 'ssd')['wearout'] == 88
+    # a name that contains one of the list
+    assert parse(_worn(('Perc_Write/Erase_Ct_BC', 71)), 'ssd')['wearout'] == 71
+    assert parse(_worn(('Percent_Lifetime_Remain', 64)), 'nvme')['wearout'] == 64
+    # the value, as Proxmox VE takes it, never the raw one
+    assert parse(_worn(('SSD_Life_Left', 99)))['wearout'] == 99
+    # a disk the list reads no wear for has none, whatever its attributes say
+    for kind in ('hdd', 'usb', 'unknown', ''):
+        assert parse(_worn(('Wear_Leveling_Count', 93)), kind)['wearout'] is None, kind
+    # no wear attribute is no wear
+    assert parse(ATA, 'ssd')['wearout'] is None
+    assert parse(_worn(('Wear_Leveling', 93)), 'ssd')['wearout'] is None
 
 
 def test_an_ata_raw_value_is_its_first_integer():
@@ -161,15 +183,18 @@ def test_an_nvme_answer_gives_life_left_errors_temperature_and_hours():
 
 def test_the_text_block_of_an_nvme_disk_is_read_as_proxmox_ve_hands_it_out():
     """PVE::Diskmanage::get_smart_data sets type 'text' for an NVMe disk and keeps the lines
-    of smartctl; it sets no key for a value of its own."""
+    of smartctl; of its own it sets only wearout, 100 minus the percent used."""
     parse = _parse()
     assert parse(NVME_TEXT) == {'health': 'PASSED', 'wearout': 98, 'reallocated': None, 'pending': None,
                                 'media_errors': 0, 'temperature': 40, 'hours': 1234}
-    # what /disks/list says of the disk counts, where it says anything
+    assert parse(NVME_TEXT, 'nvme') == parse(NVME_TEXT)
+    # the wearout Proxmox VE worked out counts; without it the line it works it out from
+    assert parse(dict(NVME_TEXT, wearout=96))['wearout'] == 96
+    assert parse(dict(NVME_TEXT, wearout=97.5))['wearout'] == 97
     without = {k: v for k, v in NVME_TEXT.items() if k != 'wearout'}
     assert parse(without)['wearout'] == 98
-    assert parse(without, 96)['wearout'] == 96
-    assert parse(without, 'N/A')['wearout'] == 98
+    assert parse(without, 'nvme')['wearout'] == 98
+    assert parse(without, 'hdd')['wearout'] is None
     # the sensors of the drive are not its temperature, and a line in the middle of another
     # one is no label
     sensors = dict(without, text='Temperature Sensor 1:               60 C\nUsed: 3%\n'
@@ -181,8 +206,8 @@ def test_the_text_block_of_a_sas_disk_gives_health_temperature_and_the_listed_we
     parse = _parse()
     assert parse(SAS_TEXT) == {'health': 'OK', 'wearout': None, 'reallocated': None, 'pending': None,
                                'media_errors': None, 'temperature': 37, 'hours': None}
-    assert parse(SAS_TEXT, 'N/A')['wearout'] is None
-    assert parse(SAS_TEXT, 91)['wearout'] == 91
+    assert parse(SAS_TEXT, 'hdd')['wearout'] is None
+    assert parse(dict(SAS_TEXT, wearout=91), 'ssd')['wearout'] == 91
     # the endurance indicator of a SAS SSD, the line Proxmox VE reads wearout from as well
     ssd = dict(SAS_TEXT, text='Percentage Used Endurance Indicator: 0.00 %\n'
                              'Accumulated power on time: 1234h+0m\n')
@@ -291,7 +316,7 @@ class Pve:
 
     def get_node_disks(self, node, **kw):
         self.reads.append(('disks', node))
-        self.caps.append(('disks', kw.get('max_bytes'), kw.get('quiet')))
+        self.caps.append(('disks', kw.get('max_bytes'), kw.get('quiet'), kw.get('skipsmart')))
         return [dict(entry) for entry in self.disks.get(node, [])]
 
     def get_node_disk_smart(self, node, disk, **kw):
@@ -833,8 +858,28 @@ def test_the_collector_reads_the_answers_only_up_to_a_cap_and_quietly(estate):
     mod = _mod()
     _pass(estate, settings=ON)
     assert getattr(mod, 'LIST_MAX', None) and getattr(mod, 'SMART_MAX', None), 'the collector reads an answer of any size'
-    assert lab.caps == [('disks', mod.LIST_MAX, True), ('smart', mod.SMART_MAX, True)]
+    # the list without smartctl on every disk: the SMART reads are the collector's, one by one
+    assert lab.caps == [('disks', mod.LIST_MAX, True, True), ('smart', mod.SMART_MAX, True)]
     assert mod.LIST_MAX <= 4 << 20 and mod.SMART_MAX <= 1 << 20 and mod.NODES_MAX <= 128
+
+
+def test_the_wear_comes_from_the_smart_answer_since_the_list_runs_no_smartctl(estate, db):
+    """Read with skipsmart, the list says wearout N/A and health UNKNOWN of every disk, as
+    Proxmox VE answers then: the wear of the history comes from each SMART answer, and only
+    for the disk types the list would read one for."""
+    pve = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
+    pve.disks['pve1'] = [_disk('/dev/sda', type='ssd', health='UNKNOWN'),
+                         _disk('/dev/sdb', type='hdd', health='UNKNOWN'),
+                         _disk('/dev/nvme0n1', type='nvme', health='UNKNOWN')]
+    pve.smart[('pve1', '/dev/sda')] = pve.smart[('pve1', '/dev/sdb')] = _worn(('Wear_Leveling_Count', 93))
+    pve.smart[('pve1', '/dev/nvme0n1')] = NVME_TEXT
+    estate.use(lab=pve)
+    assert _pass(estate, settings=ON)['rows'] == 3
+    assert pve.caps[0] == ('disks', _mod().LIST_MAX, True, True)
+    history = _history(db)
+    got = {key: [r['wearout'] for r in history('lab', 'pve1', key, 0)]
+           for key in ('serial:ssda', 'serial:ssdb', 'serial:snvme0n1')}
+    assert got == {'serial:ssda': [93], 'serial:ssdb': [None], 'serial:snvme0n1': [98]}, got
 
 
 def test_an_answer_that_says_nothing_is_no_sample(estate, db):
@@ -1076,6 +1121,10 @@ def test_the_manager_reads_an_answer_up_to_a_cap_and_no_further(caplog):
     assert small.closed, 'a read answer lets its connection go'
     assert booked == [], 'a read of the collector went through the bookkeeping of _api_get'
     assert sent == [(base + 'list', {'timeout': 15, 'stream': True})], sent
+    # skipsmart: Proxmox VE lists the disks without running smartctl on each of them
+    queue[:] = [_Response([b'{"data": []}'])]
+    assert PegaProxManager.get_node_disks(stub, 'pve1', max_bytes=1000, quiet=True, skipsmart=True) == []
+    assert sent[-1] == (base + 'list', {'timeout': 15, 'stream': True, 'params': {'skipsmart': 1}}), sent[-1]
 
     class Big(_Response):
         def iter_content(self, size):
@@ -1419,13 +1468,14 @@ def test_a_read_given_up_reads_no_disk_more(estate, monkeypatch):
     assert [r[2] for r in lab.reads if r[0] == 'smart'] == ['/dev/sda'], 'the read went on after the pass gave the node up'
 
 
-def test_the_percent_of_life_left_of_the_list_is_kept_only_from_0_to_100():
-    """Proxmox VE says the wear of the list as the disk wants: a number beside 0 to 100 is
-    no percent of life left, and the later alerts must not read one into it."""
+def test_the_percent_of_life_left_is_kept_only_from_0_to_100():
+    """A disk says its wear as it wants: a number beside 0 to 100 is no percent of life
+    left, and the later alerts must not read one into it. A worn disk past its rating is 0:
+    Proxmox VE writes 100 minus the percent used, which goes below 0 there."""
     parse = _parse()
-    for listed in (0, 100, 50, '97'):
-        assert parse(ATA, listed)['wearout'] == int(listed), listed
-    for listed in (101, 500, -1, 1e300, True):
-        assert parse(ATA, listed)['wearout'] is None, listed
-    # what the disk says of itself is read where the list says nothing usable
-    assert parse(dict(NVME_KEYS, percentage_used=3), 500)['wearout'] == 97
+    for value in (0, 100, 50, '97'):
+        assert parse(_worn(('Wear_Leveling_Count', value)), 'ssd')['wearout'] == int(value), value
+    for value in (101, 200, 253, 1e300, True, 'x'):
+        assert parse(_worn(('Wear_Leveling_Count', value)), 'ssd')['wearout'] is None, value
+    for said, left in ((-5, 0), (-0.5, 0), (0, 0), (100, 100), (101, None), ('x', None), (True, None)):
+        assert parse(dict(NVME_TEXT, wearout=said, text='Power On Hours: 5\n'))['wearout'] == left, said

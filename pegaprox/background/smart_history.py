@@ -8,13 +8,16 @@ later stages of #1132.
 
 Every INTERVAL_DEFAULT minutes (the server setting smart_history_interval, INTERVAL_MIN to
 INTERVAL_MAX) a pass reads, on the active instance, every connected Proxmox VE cluster that
-is not paused: one GET of /nodes/<n>/disks/list per online node (at most NODES_MAX nodes of
-a cluster), then one GET of /nodes/<n>/disks/smart per whole disk, in the order of the
-list. FANOUT nodes are read at once and one disk after the other on each. A node is read
-for at most DISK_MAX disks within NODE_BUDGET seconds, and the next pass of the node goes
-on where this one stopped, so a node with slow disks gets each of them in turn. So a pass
-costs one SMART request per disk: 200 nodes with 8 disks each are 1600 requests, at most 8
-at a time. A SMART read can wake a disk from standby, which is why the collector is off
+is not paused: one GET of /nodes/<n>/disks/list?skipsmart=1 per online node (at most
+NODES_MAX nodes of a cluster), then one GET of /nodes/<n>/disks/smart per whole disk, in the
+order of the list. FANOUT nodes are read at once and one disk after the other on each. A
+node is read for at most DISK_MAX disks within NODE_BUDGET seconds, and the next pass of the
+node goes on where this one stopped, so a node with slow disks gets each of them in turn.
+So a pass costs one SMART request per disk: 200 nodes with 8 disks each are 1600 requests,
+at most 8 at a time. Without skipsmart the list itself would run smartctl on every disk of
+the node, one after the other, outside these bounds, and one disk whose smartctl hangs would
+hold the list past the timeout of the request and cost the node all its samples. A SMART
+read can wake a disk from standby, which is why the collector is off
 (smart_history_enabled) until an admin switches it on.
 
 What a cluster answers is data. An answer is read up to LIST_MAX bytes (the list) or
@@ -226,23 +229,64 @@ def _life_left(value):
     return None if left is None else min(100, left)
 
 
-def parse_smart(answer, wearout_listed=None):
+# MK Dec 2026 (#1132) - the attributes Proxmox VE reads the wear of an ATA SSD from, in its
+# order (PVE::Diskmanage::get_wear_leveling_info): the first that a name contains counts,
+# with its normalized value. The list asks no SMART of a disk (skipsmart), so its wearout is
+# N/A and the collector works it out from the SMART answer the way the list would have
+_WEAR_ATTRIBUTES = (
+    'Media_Wearout_Indicator', 'SSD_Life_Left', 'Wear_Leveling_Count', 'Perc_Write/Erase_Ct_BC',
+    'Perc_Rated_Life_Remain', 'Remaining_Lifetime_Perc', 'Percent_Lifetime_Remain', 'Lifetime_Left',
+    'PCT_Life_Remaining', 'Lifetime_Remaining', 'Percent_Life_Remaining', 'Percent_Lifetime_Used',
+    'Perc_Rated_Life_Used',
+)
+# the disk types the list reads a wear for (is_ssdlike); for any other it stays N/A
+_WEARS = ('ssd', 'nvme')
+
+
+def _percent(value):
+    """value as a whole percent of life left: below 0 is 0 (Proxmox VE writes 100 minus the
+    percent used, which passes 100 on a worn disk), above 100 or no number is None."""
+    value = _whole(value)
+    if value is None or value > 100:
+        return None
+    return max(value, 0)
+
+
+def _ata_wear(attributes):
+    """The percent of life left of an ATA answer as the disk list works it out, else None."""
+    if not isinstance(attributes, (list, tuple)):
+        return None
+    named = [a for a in attributes if isinstance(a, dict) and isinstance(a.get('name'), str)]
+    for register in _WEAR_ATTRIBUTES:
+        for attribute in named:
+            if register in attribute['name']:
+                found = _whole(attribute.get('value', attribute.get('normalized')))
+                if found is not None:
+                    return found
+                break
+    return None
+
+
+def parse_smart(answer, disk_type=None):
     """{'health', 'wearout', 'reallocated', 'pending', 'media_errors', 'temperature', 'hours'}
     of what GET /nodes/<n>/disks/smart answered: every number an int or None, health a str of
     at most HEALTH_MAX characters or None. Never raises.
 
-    health is the text Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled).
-    wearout_listed is the wearout of /disks/list for the disk, the percent of life LEFT from
-    0 to 100, else None. An
-    ATA answer (type 'ata') gives the raw values of the attributes 5 (reallocated sectors)
-    and 197 (pending sectors), and of 9 (hours) and 194 (temperature) where the disk calls
-    them Power_On_Hours and Temperature_Celsius: under another name the raw value counts
-    something else and stays None. What Proxmox VE sends for an NVMe or a SAS disk is type
-    'text' with the lines of smartctl (PVE::Diskmanage::get_smart_data); those are read for
-    the wear, the media errors, the hours and the temperature, from the line Temperature: of
-    an NVMe disk or Current Drive Temperature: of a SAS one. An answer of type 'nvme' with
-    JSON fields is read the same way, a shape Proxmox VE does not send today. Anything
-    else, or anything missing, is None."""
+    health is the text Proxmox VE took from smartctl (PASSED, FAILED, OK, SMART Disabled), or
+    UNKNOWN where it had none. wearout is the percent of life left from 0 to 100 as the disk
+    list of Proxmox VE has it: the wearout of a text answer (100 minus the percent used of
+    its 'Percentage Used' line), the first wear attribute of an ATA one (_WEAR_ATTRIBUTES),
+    and only for a disk_type the list reads a wear for (ssd, nvme); disk_type None takes it
+    whatever the type. An ATA answer (type 'ata') gives the raw values of the attributes 5
+    (reallocated sectors) and 197 (pending sectors), and of 9 (hours) and 194 (temperature)
+    where the disk calls them Power_On_Hours and Temperature_Celsius: under another name the
+    raw value counts something else and stays None. What Proxmox VE sends for an NVMe or a
+    SAS disk is type 'text' with the lines of smartctl (PVE::Diskmanage::get_smart_data);
+    those are read for the media errors, the hours and the temperature, from the line
+    Temperature: of an NVMe disk or Current Drive Temperature: of a SAS one. An answer of
+    type 'nvme' with JSON fields, and a temperature beside the attributes of an ATA one, are
+    read as well; Proxmox VE sends neither today. Anything else, or anything missing, is
+    None."""
     out = {'health': None, 'wearout': None, 'reallocated': None, 'pending': None,
            'media_errors': None, 'temperature': None, 'hours': None}
     try:
@@ -251,15 +295,10 @@ def parse_smart(answer, wearout_listed=None):
         health = answer.get('health')
         if isinstance(health, str) and health.strip():
             out['health'] = _wash(health.strip())[:HEALTH_MAX]
-        # MK Dec 2026 (#1132) - the percent of life left is 0 to 100 or none: the list says it
-        # as it wants, and a number beside that is no percent
-        listed = _whole(wearout_listed)
-        if listed is not None and not 0 <= listed <= 100:
-            listed = None
         kind = answer.get('type')
         if kind == 'ata':
             raw = _raw_by_id(answer.get('attributes'))
-            out['wearout'] = listed
+            out['wearout'] = _ata_wear(answer.get('attributes'))
             out['reallocated'] = _attr(raw(5))
             out['pending'] = _attr(raw(197))
             out['hours'] = _attr(raw(9), 'Power_On_Hours')
@@ -267,21 +306,28 @@ def parse_smart(answer, wearout_listed=None):
             if out['temperature'] is None:
                 out['temperature'] = _attr(raw(194), 'Temperature_Celsius')
         elif kind == 'nvme':
-            left = _life_left(answer.get('percentage_used'))
-            out['wearout'] = listed if left is None else left
+            out['wearout'] = _life_left(answer.get('percentage_used'))
             out['media_errors'] = _whole(answer.get('media_errors'))
             out['temperature'] = _whole(answer.get('temperature'))
             out['hours'] = _whole(answer.get('power_on_hours'))
         elif kind == 'text':
+            # the number Proxmox VE worked out itself, else the line it works it out from
+            out['wearout'] = _percent(answer.get('wearout'))
             text = answer.get('text')
             if isinstance(text, str):
-                found = _USED.search(text)
-                left = _life_left(found.group(1)) if found else None
-                out['wearout'] = listed if listed is not None else left
+                if out['wearout'] is None:
+                    found = _USED.search(text)
+                    out['wearout'] = _life_left(found.group(1)) if found else None
                 for name, pattern in _TEXT_VALUES:
                     found = pattern.search(text)
                     if found:
                         out[name] = _whole(found.group(1))
+        # MK Dec 2026 (#1132) - the percent of life left is 0 to 100 or none: a disk says it
+        # as it wants, and a number beside that is no percent
+        if out['wearout'] is not None and not 0 <= out['wearout'] <= 100:
+            out['wearout'] = None
+        if disk_type is not None and disk_type not in _WEARS:
+            out['wearout'] = None
     except Exception as e:
         log.debug(f"[smart-history] an answer Proxmox VE gave was not read: {e}")
     return out
@@ -435,7 +481,9 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
             timer.start()
         if not getattr(mgr, 'is_connected', False):
             return out
-        listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True)
+        # MK Dec 2026 (#1132) - skipsmart: without it the list runs smartctl on every disk of
+        # the node before it answers, and one that hangs costs the node all its samples
+        listed = mgr.get_node_disks(node, max_bytes=LIST_MAX, quiet=True, skipsmart=True)
         out['list'] = isinstance(listed, (list, tuple))
         disks, names = [], {}
         for entry in listed if out['list'] else ():
@@ -473,7 +521,7 @@ def _read_node(mgr, node, at, cursor=0, going=None, limit=DISK_MAX):
                 out['next'] = (start + seen) % len(disks)
                 if not isinstance(answer, dict) or not answer:
                     continue
-                sample = parse_smart(answer, entry.get('wearout'))
+                sample = parse_smart(answer, entry.get('type'))
                 if _says_something(sample):
                     out['rows'].append((key, devpath, at, sample['health'] or '', sample['wearout'],
                                         sample['reallocated'], sample['pending'], sample['media_errors'],

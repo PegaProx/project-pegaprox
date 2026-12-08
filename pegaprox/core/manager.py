@@ -21522,20 +21522,23 @@ echo "AGENT_INSTALLED_OK"
             self.logger.debug(f"Answer not read within {max_bytes} bytes: {e}")
             return None
 
-    def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False) -> List[Dict]:
+    def get_node_disks(self, node: str, max_bytes: int = 0, quiet: bool = False,
+                       skipsmart: bool = False) -> List[Dict]:
         """Get physical disks on node. With max_bytes (a read of the SMART history collector)
         the answer is read streamed up to that many bytes and past the cap it is none; the
         request goes out directly, so it is no sample of the cluster's API latency and says
         nothing about the cluster being connected. A failed call is logged at debug level
-        when quiet is set."""
+        when quiet is set. skipsmart asks Proxmox VE for the list without running smartctl on
+        every disk: health is UNKNOWN and wearout N/A then."""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return []
         
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/disks/list"
-            response = (self._create_session().get(url, timeout=self.api_timeout, stream=True) if max_bytes
-                        else self._api_get(url))
+            asked = {'params': {'skipsmart': 1}} if skipsmart else {}
+            response = (self._create_session().get(url, timeout=self.api_timeout, stream=True, **asked)
+                        if max_bytes else self._api_get(url, **asked))
             
             if response.status_code != 200:
                 # MK Dec 2026 (#1132) - a streamed answer nobody reads holds its connection
