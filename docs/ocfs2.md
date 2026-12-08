@@ -2971,11 +2971,12 @@ bundle is made all the same. It works with the switch off and for a discovered d
 
 Secrets are taken out twice, on the node and again in PegaProx; the bundle never reads the
 Proxmox VE private keys, the Corosync key, SSH keys or the iSCSI node records with their
-CHAP secrets. A key is a keyword (password, passwd, pass, secret, chap, token,
-auth.username) right before its `=` or `:`, alone or as the last part of a key
-(`password_in`, `client_secret`, `PVEAPIToken`); a word that only holds one stays, such as
-the `(passive)` of Corosync's link lines, which once took the link number with it. Look
-through it before you send it anyway. A bundle is kept one hour on the instance that made
+CHAP secrets. What follows a key goes when the key, the run of letters, digits, `_`, `.`
+and `-` right before its `=` or `:`, holds a keyword anywhere (pass, secret, chap, token,
+auth.username): `password_in`, `PVEAPIToken`, `sharedsecret` and `secretKey` alike, and a
+key such as `bypass` as well, on the safe side. A keyword in a word that is no key stays,
+such as the `(passive)` of Corosync's link lines, which once took the link number with it.
+Look through it before you send it anyway. A bundle is kept one hour on the instance that made
 it, 3 per cluster, at most 6 per hour per cluster, and up to 40 MiB.
 Fetch it with `GET .../support-bundles/<id>/download`. In the lab a bundle of three nodes
 took 47 s, and a search through it found no password, key or token. The unit logs come from
