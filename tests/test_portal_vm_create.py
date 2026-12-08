@@ -1100,6 +1100,28 @@ def test_a_vmid_pve_refuses_in_the_range_is_stepped_over(api, estate, seed, monk
     assert estate['cluster_a'].clone_vm.call_args.args[3] == 1002
 
 
+def test_a_vmid_pick_that_cannot_read_the_guests_logs_as_the_portal(api, estate, seed, monkeypatch, caplog):
+    """The pick is the ESXi migration's (core/target_vmid); its log line says who asked."""
+    seed.db.save_tenant('t_cust', {'name': 't_cust', 'clusters': ['cluster_a'],
+                                   'vmid_range_start': 1000, 'vmid_range_end': 1099})
+    reads = []
+
+    def rows(max_age=0):
+        reads.append(max_age)
+        if len(reads) == 1:
+            return [TEMPLATE_ROW]   # the template check
+        raise ConnectionError('no route to host')
+    estate['cluster_a'].get_vm_resources.side_effect = rows
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with caplog.at_level(logging.WARNING), _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert res == ({'error': 'Cannot pick a VM id right now - try again shortly'}, 503), res
+    said = [r.getMessage() for r in caplog.records if 'unreadable for a VMID pick' in r.getMessage()]
+    assert said == ['[client_portal] guests of cluster_a unreadable for a VMID pick: no route to host'], said
+    assert '[V2P]' not in caplog.text
+
+
 # --- the template's config ---------------------------------------------------------------------
 
 @pytest.mark.parametrize('unread', ['guest_list', 'guest_list_at_the_pick', 'template_config'])

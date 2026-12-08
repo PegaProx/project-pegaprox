@@ -161,6 +161,18 @@ def release(owner):
             del _claims[key]
 
 
+# MK Dec 2026 - the client portal holds its creates' ids here too, under 'portal-...' owners,
+# and a refusal that blamed an ESXi migration sent the operator looking for one
+PORTAL_OWNER = 'portal-'
+
+
+def held_by(owner):
+    """Who holds an id, as a refusal says it: a client portal create or an ESXi migration"""
+    if str(owner or '').startswith(PORTAL_OWNER):
+        return 'a client portal create'
+    return 'another ESXi migration'
+
+
 def until_over(lookup, mid):
     """alive() of a hold taken for a migration about to be registered: true while that
     migration runs, and for a short while before it is there at all"""
@@ -203,7 +215,7 @@ def refusal(user, cluster_id, mgr, vmid, mine=()):
             return 403, msg
     have = holder(cluster_id, vmid)
     if have is not None and have not in mine:
-        return 409, f'VMID {vmid} is promised to another ESXi migration under way - choose another one'
+        return 409, f'VMID {vmid} is promised to {held_by(have)} under way - choose another one'
     state, why = ask(mgr, vmid)
     if state == 'free':
         return None
@@ -226,15 +238,16 @@ def _unread(rows):
     return not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True
 
 
-def _pick_in_range(mgr, cid, start, end, owner, alive):
-    """(vmid, None), (None, why) when no pick can be made, (None, None) when the range is full"""
+def _pick_in_range(mgr, cid, start, end, owner, alive, tag='[V2P]'):
+    """(vmid, None), (None, why) when no pick can be made, (None, None) when the range is full.
+    tag: the log prefix of the caller."""
     try:
         # a few seconds old is fine: the list only names candidates, Proxmox VE confirms each
         # one, and the guests of a bulk run share one walk of the cluster instead of one each
         rows = mgr.get_vm_resources(max_age=RESOURCES_MAX_AGE)
     except Exception as e:
         rows = None
-        logging.warning(f"[V2P] guests of {cid} unreadable for a VMID pick: {e}")
+        logging.warning(f"{tag} guests of {cid} unreadable for a VMID pick: {e}")
     if _unread(rows):
         return None, (f'The guests of the target cluster could not be read, so no free VMID in the '
                       f'tenant range {start}-{end} could be picked')
@@ -278,17 +291,17 @@ def _cluster_next(mgr, cid, owner, alive):
             if state not in ('free', 'taken'):
                 return None, f'Cannot allocate Proxmox VMID: VMID {v}: {why}'
         v += 1
-    return None, 'Cannot allocate Proxmox VMID: the next ones are held by other ESXi migrations'
+    return None, 'Cannot allocate Proxmox VMID: the next ones are held by ESXi migrations or client portal creates'
 
 
-def pick(mgr, cluster_id, start, end, owner, alive):
+def pick(mgr, cluster_id, start, end, owner, alive, tag='[V2P]'):
     """The VMID of a new guest, held for owner while alive() is true: the first free one in
     start..end that Proxmox VE takes, or the cluster's next one when start is 0. (vmid, None),
     (None, why) when none could be picked, (None, None) when the range is full. Let it go with
-    release(owner)."""
+    release(owner). tag: the caller's log prefix."""
     cid = str(cluster_id)
     if start:
-        return _pick_in_range(mgr, cid, int(start), int(end), owner, alive)
+        return _pick_in_range(mgr, cid, int(start), int(end), owner, alive, tag)
     return _cluster_next(mgr, cid, owner, alive)
 
 
@@ -310,8 +323,9 @@ def allocate(mgr, task):
     if chosen:
         if pick.get('strict') and rng and not rng[0] <= chosen <= rng[1]:
             return None, f"VMID {chosen} is outside this tenant's range ({rng[0]}-{rng[1]})"
-        if claim(cid, chosen, owner, alive) is not None:
-            return None, (f'VMID {chosen} went to another ESXi migration after this one was checked. '
+        have = claim(cid, chosen, owner, alive)
+        if have is not None:
+            return None, (f'VMID {chosen} went to {held_by(have)} after this one was checked. '
                           f'Nothing was created on the target - start it again with another VMID')
         state, why = ask(mgr, chosen)
         if state == 'free':

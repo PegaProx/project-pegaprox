@@ -1433,7 +1433,7 @@ def _clone_for_customer(username, tenant_id, vc, form):
     # UnreadList a PVE cluster answers with; a manager that answers [] on an error looks empty.
     from pegaprox.utils.audit import log_audit
     from pegaprox.core import target_vmid
-    vmid_owner = f'portal-vm:{uuid.uuid4().hex}'
+    vmid_owner = f'{target_vmid.PORTAL_OWNER}vm:{uuid.uuid4().hex}'
     what = f'portal VM create from template {template}'
     cluster_name = mgr.config.name
     holds = []
@@ -1482,7 +1482,8 @@ def _clone_for_customer(username, tenant_id, vc, form):
         # about each candidate (its next-id range and 'unique' setting included).
         try:
             start, end = rbac.tenant_vmid_range(tenant_id)
-            new_vmid, why = target_vmid.pick(mgr, cluster_id, start, end, vmid_owner, lambda: True)
+            new_vmid, why = target_vmid.pick(mgr, cluster_id, start, end, vmid_owner, lambda: True,
+                                             tag='[client_portal]')
         except Exception:
             logging.exception('[client_portal] could not pick a VMID')
             target_vmid.release(vmid_owner)

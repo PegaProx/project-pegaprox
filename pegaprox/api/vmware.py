@@ -1599,9 +1599,10 @@ def start_vmware_migration(vmware_id, vm_id):
             return _qerr
         # the chosen VMID is this migration's until it ends, no other one here gets it
         from pegaprox.core import target_vmid as _tvmid
-        if _pick['vmid'] and _tvmid.claim(data['target_cluster'], _pick['vmid'], _holder,
-                                          _tvmid.until_over(_v2p_task, mid)):
-            return jsonify({'error': f"VMID {_pick['vmid']} is promised to another ESXi migration "
+        _have = _pick['vmid'] and _tvmid.claim(data['target_cluster'], _pick['vmid'], _holder,
+                                               _tvmid.until_over(_v2p_task, mid))
+        if _have:
+            return jsonify({'error': f"VMID {_pick['vmid']} is promised to {_tvmid.held_by(_have)} "
                                      f"under way - choose another one"}), 409
 
         # NS: pass all NICs from ESXi to migration task so multi-NIC + MAC works
@@ -2796,9 +2797,10 @@ def _bulk_start_item(app, run, item):
                                                        'the run dropped it'}
                 body.update(login)
             from pegaprox.core import target_vmid as tvmid
-            if pick['vmid'] and tvmid.claim(s['target_cluster'], pick['vmid'], holder,
-                                            tvmid.until_over(_v2p_task, mid), replaces=run.holder):
-                return {'state': 'failed', 'note': f"VMID {pick['vmid']} went to another ESXi migration"}
+            have = pick['vmid'] and tvmid.claim(s['target_cluster'], pick['vmid'], holder,
+                                                tvmid.until_over(_v2p_task, mid), replaces=run.holder)
+            if have:
+                return {'state': 'failed', 'note': f"VMID {pick['vmid']} went to {tvmid.held_by(have)}"}
             task = V2PMigrationTask(mid, run.vmware_id, vm_id, s['target_cluster'], s['target_node'],
                                     s['target_storage'], vm_name, body)
             tvmid.bind(task, pick['vmid'], pick['start'], pick['end'], pick['strict'], holder)
@@ -2967,9 +2969,10 @@ def start_vmware_bulk_migration(vmware_id):
     from pegaprox.core import target_vmid as tvmid
     for it in items:
         vmid = (it.get('_maps') or {}).get('target_vmid')
-        if vmid and tvmid.claim(target, vmid, run.holder, _bulk_vmid_alive(run, it)):
+        have = vmid and tvmid.claim(target, vmid, run.holder, _bulk_vmid_alive(run, it))
+        if have:
             tvmid.release(run.holder)
-            return jsonify({'error': f'VMID {vmid} went to another ESXi migration since the check - '
+            return jsonify({'error': f'VMID {vmid} went to {tvmid.held_by(have)} since the check - '
                                      f'choose another one'}), 409
     try:
         ebulk.register(run)
