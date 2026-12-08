@@ -5,7 +5,8 @@ same-origin PegaProx (page.route). Checks what the customer reads:
   - both quota lines show the disk quota next to the other three, with a plain hyphen,
   - the VM dialog offers a template's boot disk only up to what its other disks leave of
     max_disk_gb, and follows the template picked,
-  - a 429 (two creates of the account already running) says so and keeps the dialog,
+  - a 429 with the VM_CREATES_BUSY code (two creates of the account already running) says so
+    and keeps the dialog; the API rate limit's 429 shows its own reason,
   - no answer from PegaProx (a proxy that gave up waiting, a dropped connection) is not
     "Create failed": the VM may still come, and the dialog closes so no second one starts,
   - a refusal PegaProx explains is shown as it says it.
@@ -176,6 +177,19 @@ def test_runtime_no_answer_says_the_vm_may_still_come_and_closes_the_dialog(port
     assert 'Create failed' not in said
     assert p.page.locator('#vmT').count() == 0, 'the dialog is still open'
     assert p.errors == []
+
+
+def test_runtime_the_api_rate_limit_is_not_read_as_two_creates_running(portal):
+    """PegaProx's API rate limit answers 429 too, without the VM_CREATES_BUSY code: its own
+    reason is what the customer has to read."""
+    p = portal(create=(429, json.dumps({'error': 'Rate limit exceeded. Please slow down.', 'retry_after': 60}),
+                       'application/json'))
+    p.open_vm_dialog()
+    p.fill_and_send()
+
+    assert p.toast() == 'Rate limit exceeded. Please slow down.'
+    assert p.page.locator('#vmBtn').is_enabled() and p.page.locator('#vmBtn').inner_text() == 'Create VM'
+    assert len(p.posts) == 1 and p.errors == []
 
 
 def test_runtime_a_refusal_pegaprox_explains_is_shown_as_it_says(portal):

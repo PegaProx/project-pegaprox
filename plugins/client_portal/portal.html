@@ -812,7 +812,8 @@ async function submitCreateVm(){
         toast('No answer in time, but your VM may still be created and added to your list. Wait a few minutes and check your VM list before you try again.','info',15000);
         return;
     }
-    if(r.status===429)toast('Two VMs are already being created for your account. Wait until one of them is done, then try again.','error',8000);
+    // only PegaProx's own busy answer: the API rate limit answers 429 as well, with its own reason
+    if(d.code==='VM_CREATES_BUSY')toast('Two VMs are already being created for your account. Wait until one of them is done, then try again.','error',8000);
     else toast(d.error||'Create failed','error');
     if(b){b.disabled=false;b.textContent='Create VM';}
 }
