@@ -240,7 +240,8 @@ SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e'
            8: 'a0eb3919e7963c6d741f5431ca11c85ea9a039fca6fe54c66b9ae2bd9145c92e',
            9: 'e7c2051afc47ccdfd27414e4ebffca01db7e4b538fce3593c4cacb535877eec7',
            10: '896aa33b53965e87e7b10947e2d2bca9abd06a45fe65b2d2bb47f2a9ac7b597e',
-           11: 'ea2e8686f78650302c34171652f3ec895fd2272325ef955bafaadb475e8c7440'}
+           11: 'ea2e8686f78650302c34171652f3ec895fd2272325ef955bafaadb475e8c7440',
+           12: '19671fd5b44d6c2d4b0e3e0c7ee941238f8706c9d5289e0e88a7c942596ce7dd'}
 
 
 def test_a_changed_node_script_comes_with_a_new_version():
@@ -253,7 +254,7 @@ def test_a_changed_node_script_comes_with_a_new_version():
 
 def test_the_bundle_has_one_version_in_every_file_and_one_sha256():
     b = F.bundle()
-    assert b['version'] == 11
+    assert b['version'] == 12
     assert len(b['files']) == len(F.BUNDLE_FILES) and re.fullmatch(r'[0-9a-f]{64}', b['sha256'])
     for src, path, mode in F.BUNDLE_FILES:
         with open(os.path.join(F.packaging_dir(), src), 'rb') as fh:
