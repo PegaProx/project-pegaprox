@@ -6,7 +6,9 @@ reads them (ocfs2_eval.fsck_verdict):
   * a check that lists problems is no clean check: the datastore stays offline, the job and
     the status say how many it found and that a repair fixes them, the status loop does not
     mount it
-  * a repair that fixed problems is clean and says how many it repaired
+  * a repair that fixed problems is clean and says how many it repaired, without the kinds a
+    datastore in use always shows: the unit counts each of its yes as fixed, those too, so
+    the lab's "repaired 10 problems" came right after "1 item(s) ... they do not count"
   * a check with nothing to ask is clean, as is a result of older node scripts that did not
     count (by its exit, as before)
   * the outputs are the ones a lab node gave: four CHAIN_EMPTY and a DX_TREE_MISSING declined,
@@ -193,6 +195,11 @@ def test_a_slot_map_read_that_hangs_says_it_timed_out(node):
     (dict(O.result(problems=10), COSMETIC='9'), 'check', (False, 1, 0)),
     # a count that does not fit is no reason to call it clean
     (dict(O.result(problems=2), COSMETIC='5'), 'check', (False, 2, 0)),
+    # a repair says yes to the cosmetic ones too, and FIXED counts them: what node bundle 12
+    # wrote in the lab for ten lines, one of them a DX_TREE_MISSING
+    (dict(O.result(mode='repair', problems=10), COSMETIC='1'), 'repair', (True, 9, 9)),
+    (dict(O.result(mode='repair', problems=3), COSMETIC='3'), 'repair', (True, 0, 0)),
+    (dict(O.result(mode='repair', problems=2), COSMETIC='5'), 'repair', (True, 2, 2)),
 ])
 def test_the_verdict_reads_the_counts_next_to_the_exit(res, mode, want):
     assert E.fsck_verdict(res, mode) == want
@@ -241,6 +248,18 @@ def test_a_check_that_found_problems_keeps_the_datastore_offline_and_says_so(env
     assert (off['clean'], off['problems'], off['fixed']) == (False, 5, 0)
     refused = plan(env, 'datastore-mount', {'storeid': STOREID}).public()['refusals']
     assert [r['code'] for r in refused] == ['datastore_offline']
+
+
+def test_a_repair_says_what_it_repaired_without_the_kinds_that_do_not_count(env):
+    env.c.fsck_run = {'rc': 0, 'problems': 10, 'cosmetic': 1}
+    row = run_job(env, 'datastore-fsck', _p(mode='repair'))
+    assert row['state'] == 'done', row
+    said = [(s['step'], s['message']) for s in row['steps'] if s['step'] in ('fsck', 'result')]
+    assert said[-2:] == [
+        ('fsck', 'fsck also listed 1 item(s) of the kinds a datastore in use always shows (empty allocator chains, '
+                 'a directory without its index): no data at risk, they do not count'),
+        ('result', f'fsck repaired 9 problems (exit 0); {STOREID} is back on every node')], said
+    assert 'repaired 9 problems (exit 0)' in env.audits[-1][1]
 
 
 def test_a_repair_that_fixed_problems_brings_it_back_and_says_how_many(env):

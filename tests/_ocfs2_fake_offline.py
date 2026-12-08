@@ -8,7 +8,8 @@ API, and a mount unit that refuses a datastore its conf holds offline, as ocfs2-
                 is idle; then the unit runs as Cluster.fsck_run says: {'rc', 'polls' (status
                 reads it still runs for), 'state' (done | refused | stopped | lost | never),
                 'reason' (of a refusal), 'problems' (the lines fsck asked about, 0 by default;
-                None leaves PROBLEMS and FIXED out, as node scripts before bundle 6 did)}
+                None leaves PROBLEMS and FIXED out, as node scripts before bundle 6 did),
+                'cosmetic' (COSMETIC, of those)}
   fsck status   the unit's state, the result file (FORMAT=1 keys) or noresult
 
 Cluster.fsck_confs keeps (node, conf) as each start saw it, Cluster.fsck_started (node,
@@ -56,6 +57,8 @@ def _finish(c, node, sid):
     if state == 'done' and problems is not None:
         repair = node.results[sid].get('MODE') == 'repair'
         node.results[sid].update(PROBLEMS=str(problems), FIXED=str(problems if repair else 0))
+        if run.get('cosmetic') is not None:
+            node.results[sid]['COSMETIC'] = str(run['cosmetic'])
     node.fsck_units[sid] = 'inactive' if state == 'done' and rc in (0, 1) else 'failed'
 
 
