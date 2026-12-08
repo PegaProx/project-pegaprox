@@ -3963,8 +3963,8 @@ def _inventory_guests(mgr):
 # addresses and the used disk come from the guest agent sweep where it has them.
 # MK Dec 2026 (#1404) - ?disks=1 adds every volume of the Proxmox guests. /cluster/resources
 # says only what a guest uses on all, so the volumes are what the guest search index read
-# from each config; guests it holds no entry for are read first, old ones after them,
-# within the index's budget.
+# from each config; guests it holds no usable list of are read first, old ones after
+# them, within the index's budget.
 @bp.route('/api/inventory/guests', methods=['GET'])
 @require_auth()
 def get_guest_inventory():
@@ -4070,8 +4070,10 @@ def _guest_disks(mgr, index, g):
     """(disks, state) of one guest of the export with ?disks=1: 'ok' with the volumes the
     guest search index holds of its config, 'partial' where that list says less than the
     config (a volume listed without its name), 'pending' for a Proxmox guest it holds
-    none of (not read yet, the read failed, its node is down, or read from a guest that
-    had the id before), 'unsupported' for a guest of any other kind of cluster."""
+    no usable list of (not read yet, the read failed, its node is down, or the list may
+    be another guest's: read from a guest of another name, before this one started, or
+    while it was in another state), 'unsupported' for a guest of any other kind of
+    cluster."""
     from pegaprox.background import guest_index
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'

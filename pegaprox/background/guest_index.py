@@ -7,8 +7,9 @@ MK Oct 2026 - /cluster/resources carries names, ids and the agent's IPs, but no 
 and no description; those are in each guest's own config, which PVE only hands out
 one guest at a time. So the index is fed from config reads that happen anyway (the
 drift scanner's sweep, a config opened in the UI) and topped up by a slow refresher
-with a fixed budget per pass: guests it has never seen first, then the oldest. A
-large estate fills in over a while instead of costing one request per guest at once.
+with a fixed budget per pass: guests it has never seen first, then those whose list
+an export would not hand out (see below), then the oldest. A large estate fills in
+over a while instead of costing one request per guest at once.
 
 In memory only. A description can hold anything; it stays where the config came
 from, and the search hands it out under the same per-guest check as the config.
@@ -24,13 +25,17 @@ puts a new one on an id.
 MK Dec 2026 (#1404) - an entry also holds the volumes the config names (disks), for
 the guest inventory that lists every disk. The same configs, no extra read. An export
 that asks for the disks tops the index up first (top_up): guests without a usable list
-(never asked about, a read that failed, or read from a guest of another name), then
-those with the oldest lists, at most DISKS_BUDGET of them and no new read after
-DISKS_DEADLINE seconds. A guest asked about less than DISKS_FRESH seconds ago is left
-alone, so many exports do not multiply the reads. The export costs one read per cluster
-plus at most that. A guest whose config changed since the index read it is listed as
-it was until it is read again: by an export that reaches it within the budget, or by
-the refresher, which reads a guest again at most once an hour.
+(never asked about, a read that failed, or a list it would not hand out: read from a
+guest of another name, before the guest last started or moved, or while it was in
+another state), then those with the oldest lists, at most DISKS_BUDGET of them and no
+new read after DISKS_DEADLINE seconds. A guest asked about less than DISKS_FRESH seconds
+ago is normally left alone, so many exports do not multiply the reads; one whose list
+would not be handed out is asked at once, unless a read aimed at that very guest failed
+within DISKS_FRESH. The export costs one read per cluster plus at most DISKS_BUDGET. A
+guest whose config changed since the index read it is listed as it was until it is read
+again: by an export that reaches it within the budget, or by the refresher once the
+entry is older than STALE_AFTER, an hour, and a pass has budget left for it (in a large
+estate later).
 
 A guest that moved to another node is not told from a new guest on its id. A live
 migration, an HA relocate or an evacuation starts a new process on the target, so the
@@ -67,7 +72,9 @@ NOTES_MAX = 2048
 DISKS_BUDGET = 100
 DISKS_DEADLINE = 15
 # an export asks about a guest again only this long after its last ask, a read or a
-# failed one; before that the guest is left alone, whatever many exports ask
+# failed one, so many exports do not multiply the reads. A guest whose list it would not
+# hand out is asked at once, unless a read aimed at that very guest failed within this.
+# The refresher reads such a guest at most once in this long too
 DISKS_FRESH = 300
 # a list read before the guest last started may be another guest's (PVE gives a freed id
 # to the next new guest); the guest list of an export may be this much older than the entry.
