@@ -276,6 +276,7 @@
                     'portalstop': 'Portal: Stop', 'portalshutdown': 'Portal: Shutdown',
                     'portalreboot': 'Portal: Reboot', 'portalsnapshot': 'Portal: Snapshot',
                     'portalrollback': 'Portal: Rollback', 'portalpassword': 'Portal: Password',
+                    'portalvmcreate': 'Portal: VM Create',
                 };
                 return types[type] || type;
             };

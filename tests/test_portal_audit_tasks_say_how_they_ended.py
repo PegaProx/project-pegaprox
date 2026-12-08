@@ -5,6 +5,7 @@ them came out with exitstatus OK, so a portal VM create that failed (portal.vm_c
 written with the cluster id) showed as a green task next to the ones that worked. A *_failed
 row is a failed task now, and both VM create rows carry a type the task bar has a name for.
 """
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,8 @@ import pytest
 import pegaprox.globals as ppglobals
 from pegaprox.background.broadcast import _get_recent_audit_tasks
 from pegaprox.utils.audit import log_audit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 @pytest.fixture
@@ -44,3 +47,11 @@ def test_the_other_portal_rows_still_end_ok(cluster):
     [task] = _get_recent_audit_tasks(cluster, 'Production')
 
     assert task['type'] == 'portalstart' and task['exitstatus'] == 'OK'
+
+
+def test_the_task_bar_has_a_name_for_it():
+    """Without one the task bar shows the raw type. In the source and in the bundle built from it."""
+    with open(os.path.join(ROOT, 'web', 'src', 'dashboard.js'), encoding='utf-8') as fh:
+        assert "'portalvmcreate': 'Portal: VM Create'," in fh.read()
+    with open(os.path.join(ROOT, 'web', 'index.html'), encoding='utf-8') as fh:
+        assert "'portalvmcreate':'Portal: VM Create'" in fh.read()
