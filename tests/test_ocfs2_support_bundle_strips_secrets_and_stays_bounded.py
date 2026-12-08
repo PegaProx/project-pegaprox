@@ -3,9 +3,10 @@
   * no secret leaves: CHAP passwords in iscsiadm -P 3 and iscsid.conf, an API token in a
     journal line, a private key, tickets and CSRF tokens are taken out on the node and once
     more here; a line that still reads like a password goes whole and is counted
-  * a key is its keyword as a word or the last part of a key, right before its = or :; a word
-    that only holds one stays, such as the "(passive)" of corosync's link lines, whose link
-    number went with it
+  * a key is the run of letters, digits, _ . - right before its = or :, and what follows goes
+    when a keyword sits anywhere in it (sharedsecret, apitoken, secretKey as well); a word that
+    is no key stays, such as the "(passive)" of corosync's link lines, whose link number went
+    with it
   * the node script runs in a real bash, reads none of the paths that hold keys, and only the
     iSCSI attributes that are no secret; it parses with bash -n and passes shellcheck
   * each node's answer is cut at its cap and MANIFEST.txt says so; a node that does not answer
@@ -60,10 +61,12 @@ def test_the_server_takes_every_kind_of_secret_out():
     assert 'node.session.auth.password = <removed>' in out
 
 
-# words that only hold a keyword, and keys that end in one
+# a keyword in a word that is no key: no = or : right after it
 KEPT = ['Dec 08 00:44:39 node2 corosync[1871]:   [KNET  ] host: host: 1 (passive) best link: 0 (pri: 1)',
-        'link mode: passive', 'bypass: on', 'compass: north', 'passwd-less login: enabled', 'iommu.passthrough=1',
-        'tokens: 5', 'chapter: 2', 'secretary: none']
+        'link mode: passive', 'passwd-less login: enabled',
+        'Dec 08 00:44:41 node2 corosync[1871]:   [TOTEM ] Token has not been received in 2737 ms',
+        'Dec 08 00:44:42 node2 sshd[912]: Failed password for root from 10.0.0.9 port 22 ssh2',
+        'Dec 08 00:44:43 node2 iscsid[880]: authmethod = CHAP']
 TAKEN = [('\t\tpassword: Sup3rS3cretChap', '\t\tpassword: <removed>'),
          ('\t\tpassword_in: An0therChapIn', '\t\tpassword_in: <removed>'),
          ('node.session.auth.password = Sup3rS3cretChap', 'node.session.auth.password = <removed>'),
@@ -75,7 +78,16 @@ TAKEN = [('\t\tpassword: Sup3rS3cretChap', '\t\tpassword: <removed>'),
          ('DB_PASSWORD=hunter2-in-a-log', 'DB_PASSWORD=<removed>'),
          ('api-token: hunter2-in-a-log', 'api-token: <removed>'),
          ('Secret = hunter2-in-a-log', 'Secret = <removed>'),
-         ('passwd:hunter2-in-a-log', 'passwd:<removed>')]
+         ('passwd:hunter2-in-a-log', 'passwd:<removed>'),
+         # the keyword inside a key, not only at its end
+         ('sharedsecret=hunter2-in-a-log', 'sharedsecret=<removed>'),
+         ('adminpassword: hunter2-in-a-log', 'adminpassword: <removed>'),
+         ('apitoken=hunter2-in-a-log', 'apitoken=<removed>'),
+         ('secretkey=hunter2-in-a-log', 'secretkey=<removed>'),
+         ('passwordhash=hunter2-in-a-log', 'passwordhash=<removed>'),
+         ('"secretKey": "hunter2-in-a-log"', '"secretKey": <removed>'),
+         # a key that only looks like one goes as well: the safe side
+         ('bypass: on', 'bypass: <removed>'), ('tokens: 5', 'tokens: <removed>')]
 
 
 def _node_rule(lines):

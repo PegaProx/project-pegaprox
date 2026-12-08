@@ -64,16 +64,16 @@ BID_RE = re.compile(r'[0-9a-f]{16}')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 REMOVED = '<removed>'
 
-# the node's sed, as a pattern of this side: one line at a time, never past its end. The
-# keyword is a word of its own or the last part of a key (password_in, client_secret,
-# PVEAPIToken), right before its = or :, so passive, bypass or passthrough in a log line stay.
-# MK Dec 2026 - "pass" anywhere took the link number of corosync's "(passive) best link: 0"
-_KEY_END = r'([_.-][[:alnum:]_.-]*)?"?[[:space:]]*[=:][[:space:]]*'
-NODE_REDACTION = (r's/((^|[^[:alnum:]])(pass(word|wd)?|secret|chap|token|auth\.username)' + _KEY_END
-                  + r').*/\1<removed>/I;s/([[:alpha:]](Pass(word|wd)?|Secret|Token)' + _KEY_END + r').*/\1<removed>/')
-_NODE_RX = re.compile(r'((?:(?:^|[^0-9A-Za-z\n])(?i:pass(?:word|wd)?|secret|chap|token|auth\.username)'
-                      r'|[A-Za-z](?:Pass(?:word|wd)?|Secret|Token))'
-                      r'(?:[_.-][0-9A-Za-z_.-]*)?"?[^\S\n]*[=:][^\S\n]*).*', re.M)
+# the node's sed, as a pattern of this side: one line at a time, never past its end. A key is
+# the run of letters, digits, _ . - right before its = or : (a closing quote and blanks
+# between), and what follows it goes when the keyword sits anywhere in it: password_in,
+# PVEAPIToken, sharedsecret, secretKey. A keyword in a word that is no key stays, as the
+# "(passive)" of corosync's link lines; a key such as bypass goes as well, on the safe side.
+# MK Dec 2026 - "pass" anywhere in a line took the link number of "(passive) best link: 0"
+NODE_REDACTION = (r's/((^|[^[:alnum:]_.-])[[:alnum:]_.-]*(pass|secret|chap|token|auth\.username)[[:alnum:]_.-]*'
+                  r'"?[[:space:]]*[=:][[:space:]]*).*/\1<removed>/I')
+_NODE_RX = re.compile(r'((?:^|[^0-9A-Za-z_.\n-])[0-9A-Za-z_.-]*(?:pass|secret|chap|token|auth\.username)'
+                      r'[0-9A-Za-z_.-]*"?[^\S\n]*[=:][^\S\n]*).*', re.I | re.M)
 _SERVER_RX = (
     ('PVE API tokens', re.compile(r'PVEAPIToken=\S+', re.I)),
     ('PVE auth cookies', re.compile(r'PVEAuthCookie=\S+', re.I)),
