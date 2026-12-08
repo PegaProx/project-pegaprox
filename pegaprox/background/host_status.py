@@ -410,6 +410,16 @@ def _safe(read, *args):
         return None
 
 
+def _safe_file(parse, path):
+    """_safe over the read of `path` and what parse() makes of it, the two together: _text
+    catches an OSError only, and anything else out of it must cost this value, not the
+    sample. Named by the parser, as _safe names its reader."""
+    def reader():
+        return parse(_text(path))
+    reader.__name__ = getattr(parse, '__name__', 'a value')
+    return _safe(reader)
+
+
 def _sizes(where):
     """The sizes of the three file systems and of the database, {field: value}, read on a
     helper thread that is waited for no longer than SIZES_WAIT: a mount that hangs costs
@@ -455,11 +465,11 @@ def read(before=None):
     None when it could not be read. `before` is the counters an earlier read gave: between
     the two lies the cpu_percent, None without them."""
     # _text says itself what it could not read; _safe names the reader that failed
-    counters = _safe(_cpu_counters, _text(PROC_STAT))
-    memory = _safe(_memory, _text(PROC_MEMINFO)) or {}
-    status = _safe(_status, _text(PROC_STATUS)) or {}
-    uptime = _safe(_uptime, _text(PROC_UPTIME))
-    started = _safe(_started, _text(PROC_SELF_STAT))
+    counters = _safe_file(_cpu_counters, PROC_STAT)
+    memory = _safe_file(_memory, PROC_MEMINFO) or {}
+    status = _safe_file(_status, PROC_STATUS) or {}
+    uptime = _safe_file(_uptime, PROC_UPTIME)
+    started = _safe_file(_started, PROC_SELF_STAT)
     sample = {'ts': int(_now())}
     sample['cpu_percent'] = _cpu_percent(before, counters)
     sample['cpu_count'] = _safe(_cpus)

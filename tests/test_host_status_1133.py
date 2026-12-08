@@ -879,6 +879,35 @@ def test_a_reader_that_fails_is_named_in_what_is_said(host, monkeypatch, capfd):
     assert '<lambda>' not in said
 
 
+@pytest.mark.parametrize('name, reader, field', [
+    ('STAT', '_cpu_counters', None), ('MEMINFO', '_memory', 'mem_total'), ('STATUS', '_status', 'rss'),
+    ('UPTIME', '_uptime', 'uptime'), ('SELF_STAT', '_started', 'process_uptime')])
+def test_a_file_that_fails_with_more_than_an_oserror_costs_its_value_not_the_sample(
+        host, monkeypatch, capfd, name, reader, field):
+    """_text catches an OSError only. Whatever else comes out of the read of a file is
+    inside the guard of its value too, or one file of /proc costs the whole sample."""
+    mod = host.mod
+    monkeypatch.setattr(mod, '_unread', set())
+    path, kernel = getattr(mod, 'PROC_' + name), host.kernel.text
+
+    def text(at):
+        if at == path:
+            raise ValueError(f'{at} of another world')
+        return kernel(at)
+    monkeypatch.setattr(mod, '_text', text)
+    capfd.readouterr()
+    sample, counters = mod.read()
+    if field is None:
+        assert counters is None
+    else:
+        assert sample[field] is None and counters is not None
+    for other in ('mem_total', 'rss', 'uptime', 'process_uptime'):
+        if other != field and not (field == 'uptime' and other == 'process_uptime'):
+            assert sample[other] is not None, f'{other} went with {name}'
+    said = capfd.readouterr().err
+    assert f'{reader} cannot be read' in said and 'of another world' in said, said
+
+
 def test_the_loop_keeps_its_minute_however_long_a_sample_takes(host, monkeypatch):
     """The next sample comes INTERVAL after the one before began: a sample that took seven
     seconds does not push every later one back by seven, and KEEP of them stay a day."""
