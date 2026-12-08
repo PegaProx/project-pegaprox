@@ -299,7 +299,7 @@ def ingest(cluster_id, vm_type, vmid, cfg, status=None):
     """Take a guest config that was read anyway. `status` is the state the resource list
     showed for the guest at the read (running, stopped): a guest in another state now is
     not trusted with this entry (other_state). Never raises: a caller reads configs for
-    "something else and must not fail over the index."""
+    something else and must not fail over the index."""
     try:
         if vm_type not in ('qemu', 'lxc') or not isinstance(cfg, dict):
             return
@@ -426,13 +426,13 @@ def _read_config(mgr, cluster_id, key, node, asked=None, status=None):
     vm_type, vmid = key
     with _lock:
         # MK Dec 2026 (#1404) - held from before the request until its answer is taken, and
-        # released however the read ends
+        # released however the read ends: everything after the add runs inside the try
         if (cluster_id, key) in _reading:
             return None
         _reading.add((cluster_id, key))
-    url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vmid}/config"
     answered = False
     try:
+        url = f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{vmid}/config"
         resp = mgr._api_get(url, timeout=READ_TIMEOUT)
         answered = True
         if resp is not None and getattr(resp, 'status_code', 0) == 200:

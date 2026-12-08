@@ -842,6 +842,29 @@ def test_a_config_is_asked_for_once_while_its_read_is_under_way(estate, monkeypa
     assert guest_index._read_config(estate.c1, 'c1', ('qemu', 101), 'pve1') is True
 
 
+def test_a_read_that_breaks_before_its_request_leaves_no_hold_behind():
+    """The hold on a guest is taken first. Whatever breaks after it, also before the
+    request goes out, ends the read as one without an answer and frees the guest: a
+    hold left behind would keep the guest from ever being read again."""
+
+    class NoHost:
+        api_port = 8006
+
+        @property
+        def host(self):
+            raise RuntimeError('the manager lost its host')
+    key = ('qemu', 101)
+    try:
+        try:
+            got = guest_index._read_config(NoHost(), 'c1', key, 'pve1')
+        except RuntimeError:
+            got = 'raised'
+        assert ('c1', key) not in guest_index._reading, 'the guest stays held after the read broke'
+        assert got is False, got
+    finally:
+        guest_index._reading.discard(('c1', key))
+
+
 def test_the_top_up_counts_no_read_for_a_guest_left_to_another_read(estate, monkeypatch):
     monkeypatch.setattr(guest_index, '_read_config', lambda *args, **kw: None)
     read = guest_index.top_up([('c1', estate.c1, [(('qemu', 101), 'pve1'), (('lxc', 102), 'pve2')])],
