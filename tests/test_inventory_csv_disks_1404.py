@@ -120,10 +120,11 @@ def test_a_vm_lists_its_drives_with_the_volumes_beside_them():
 
 
 def test_a_container_lists_its_root_filesystem_and_its_mount_points():
+    # the root filesystem first, as Proxmox VE shows it: 'mp' sorts before 'rootfs'
     assert _volumes(_parse()('lxc', DB)) == [
+        ('rootfs', 'local-lvm', 'subvol-102-disk-0', 8 * GiB),
         ('mp0', 'local-lvm', 'subvol-102-disk-1', 16 * GiB),
         ('mp3', 'file-nfs', '102/vm-102-disk-2', None),
-        ('rootfs', 'local-lvm', 'subvol-102-disk-0', 8 * GiB),
         ('unused0', 'local-lvm', 'vm-102-disk-3', None),
     ]
 
@@ -426,7 +427,7 @@ def test_with_the_flag_a_guest_the_index_does_not_know_is_read_for_the_export(es
     by = {(g['cluster_id'], g['vmid']): _with_disks(body, g['cluster_id'], g['vmid']) for g in body['guests']}
     assert by[('c1', 101)]['disks'][1] == {'slot': 'scsi0', 'storage': 'local-lvm', 'volume': 'vm-101-disk-0',
                                          'size_bytes': 32 * GiB}
-    assert _volumes(by[('c1', 102)]['disks'])[0] == ('mp0', 'local-lvm', 'subvol-102-disk-1', 16 * GiB)
+    assert _volumes(by[('c1', 102)]['disks'])[0] == ('rootfs', 'local-lvm', 'subvol-102-disk-0', 8 * GiB)
     assert by[('c2', 201)]['disks_state'] == 'ok' and len(by[('c2', 201)]['disks']) == 1
     assert _pending(body) == 0
     assert (by[('c1', 101)]['disk_used'], by[('c1', 101)]['tags']) == (12 * GiB, ['prod', 'web'])

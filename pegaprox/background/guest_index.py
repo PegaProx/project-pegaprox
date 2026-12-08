@@ -181,16 +181,17 @@ def size_bytes(text):
 
 
 def _drives_first(key):
-    # in the order of the keys, the volumes a guest no longer uses after its drives
-    return (key.startswith('unused'),) + _in_order(key)
+    # a container's root filesystem first, then the drives in the order of their keys and
+    # the volumes a guest no longer uses after them
+    return (key.startswith('unused'), key != 'rootfs') + _in_order(key)
 
 
 def parse_volumes(vm_type, cfg):
-    """The volumes a guest config names on a storage, the drives in the order of their
-    keys and after them the ones the guest no longer uses. [{'slot', 'storage', 'volume',
-    'size_bytes'}]: a VM's drives with its EFI and TPM volumes and the ones it no longer
-    uses, a container's root filesystem and its mount points. Left out is what holds no
-    storage volume: a CD-ROM image with the cloud-init drive, a device or a directory
+    """The volumes a guest config names on a storage: a container's root filesystem
+    first, the drives in the order of their keys and after them the ones the guest no
+    longer uses. [{'slot', 'storage', 'volume', 'size_bytes'}]: a VM's drives with its
+    EFI and TPM volumes and the ones it no longer uses, a container's root filesystem
+    and its mount points. Left out is what holds no storage volume: a CD-ROM image with the cloud-init drive, a device or a directory
     handed through, 'none'; a line that is no text; and a volume whose name is not one
     of letters, digits, '.', '_', '-' and '/'. size_bytes is None where the config names
     no size. Never raises, whatever the config holds."""
