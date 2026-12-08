@@ -29,6 +29,12 @@ helper thread that is waited for no longer than SIZES_WAIT seconds: a mount that
 costs those values and a warning, and neither the loop nor a request nor the hub. A
 request and a scrape hand out what the loop recorded and read nothing themselves.
 
+The loop and its helper touch nothing of gevent, like the watchdog of core/ha.py: they
+wait on locks gevent did not patch (_Event), count the registries of the live feed without
+their locks and say what they have to say on fd 2 (_say), not through logging. A lock or
+an event of gevent on such a thread makes it a hub of its own that is never freed, and on
+gevent before 26 its wakeup across threads is lost.
+
 The greenlets are counted from the import of this module, which api/__init__.py does first
 when the app is created: gevent says when one starts and when one ends
 (Greenlet.add_spawn_callback, rawlink). Those started before are not counted; before the
@@ -45,9 +51,19 @@ import time
 import _thread
 
 try:
+    import resource
+except ImportError:    # no such module on Windows
+    resource = None
+
+try:
     from gevent import monkey as _monkey
 except ImportError:    # without gevent nothing is patched and everything is the original
     _monkey = None
+
+# imported here and not on the loop's thread, where an import could take a lock of gevent
+from pegaprox import constants
+from pegaprox import globals as _registries
+from pegaprox.core import db as _db
 
 INTERVAL = 60           # seconds between two samples
 KEEP = 24 * 60          # samples kept: a day at INTERVAL
@@ -76,13 +92,11 @@ _MEMINFO = re.compile(r'^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal
                       r' +(\d+) kB$', re.M)
 _STATUS = re.compile(r'^(VmRSS|Threads):[ \t]+(\d+)', re.M)   # a tab after the colon
 
-log = logging.getLogger(__name__)
-
 
 def _original(module, name, fallback):
-    """What gevent patched over, for the thread of the loop: a lock that never switches
-    a greenlet, an event and a thread start that wait with the kernel. Without gevent the
-    fallback is what there is."""
+    """What gevent patched over, for the threads of the loop: a lock that waits in the
+    kernel and never asks for a hub, and a thread start the hub does not schedule. Without
+    gevent the fallback is what there is."""
     if _monkey is not None:
         try:
             return _monkey.get_original(module, name)
@@ -92,7 +106,42 @@ def _original(module, name, fallback):
 
 
 _new_lock = _original('_thread', 'allocate_lock', threading.Lock)
-_Event = _original('threading', 'Event', threading.Event)
+
+
+class _Event:
+    """An event on locks of the kernel only, for the loop and its helper. The original
+    threading.Event is no such one: its Condition takes the patched lock, so a native
+    thread that waits on it or sets it gets a hub of gevent. The gate is held while the
+    event is unset; set() lets it go, and a wait() takes it and hands it back."""
+
+    def __init__(self):
+        self._flag = False
+        self._guard = _new_lock()       # set() and clear() one at a time
+        self._gate = _new_lock()
+        self._gate.acquire()
+
+    def is_set(self):
+        return self._flag
+
+    def set(self):
+        with self._guard:
+            if not self._flag:
+                self._flag = True
+                self._gate.release()
+
+    def clear(self):
+        with self._guard:
+            if self._flag:
+                self._gate.acquire()    # a waiter that holds it hands it back at once
+                self._flag = False
+
+    def wait(self, timeout=None):
+        if self._flag:
+            return True
+        if self._gate.acquire(True, -1 if timeout is None else max(timeout, 0)):
+            self._gate.release()
+        return self._flag
+
 
 # the clock; the tests set it
 _now = time.time
@@ -122,11 +171,22 @@ def _text(path):
         return None
 
 
+def _say(text):
+    """One line on fd 2, as the watchdog of core/ha.py says its own: the handlers of logging
+    take locks of gevent, and this is said on the threads of the loop. Control characters
+    are left out, so a message cannot forge a line."""
+    text = ''.join(c if c.isprintable() else ' ' for c in str(text))
+    try:
+        os.write(2, f'{time.strftime("%Y-%m-%d %H:%M:%S")} [host-status] {text}\n'.encode('utf-8', 'replace'))
+    except (OSError, ValueError):
+        pass
+
+
 def _say_unread(what, error):
     """Say once that `what` could not be read and why; its value stays None until it can."""
     if what not in _unread:
         _unread.add(what)
-        log.warning(f"[host-status] {what} cannot be read, its value stays null: {error}")
+        _say(f"{what} cannot be read, its value stays null: {error}")
 
 
 def _count(value):
@@ -230,10 +290,11 @@ def _open_fds():
 def _max_fds():
     """How many file descriptors this process may have open (the soft limit); None where
     the limit is no number, and without the module resource."""
+    if resource is None:
+        return None
     try:
-        import resource
         soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-    except (ImportError, OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError):
         return None
     return soft if soft != resource.RLIM_INFINITY else None
 
@@ -262,12 +323,10 @@ def paths():
     directory as pegaprox/constants.py names them, and the directory of the database file.
     For a process they do not change; they are read on every sample, so a test can move
     them. A place nobody can name is None."""
-    from pegaprox import constants
     try:
-        from pegaprox.core.db import get_db
-        database = os.path.dirname(get_db().db_path) or os.curdir
+        database = os.path.dirname(_db.get_db().db_path) or os.curdir
     except Exception as e:
-        log.debug(f"[host-status] no database path: {e}")
+        _say_unread('the path of the database', e)
         database = None
     return {'config': constants.CONFIG_DIR, 'database': database, 'logs': constants.LOG_DIR}
 
@@ -275,10 +334,9 @@ def paths():
 def _db_bytes():
     """The bytes of the database file and of its write-ahead log."""
     try:
-        from pegaprox.core.db import get_db
-        path = get_db().db_path
+        path = _db.get_db().db_path
     except Exception as e:
-        log.debug(f"[host-status] no database to size: {e}")
+        _say_unread('the path of the database', e)
         return None
     size = 0
     for name in (path, path + '-wal'):
@@ -329,16 +387,12 @@ _GREENLETS = _Greenlets()
 _GREENLETS.install()
 
 
-def _streams(registry, lock):
-    """How many entries a registry of the live feed holds (pegaprox/globals.py), read
-    under its lock: the streams to the browsers, and among the SSE ones the feeds to
-    another site of the federation."""
-    try:
-        with lock:
-            return len(registry)
-    except Exception as e:
-        log.debug(f"[host-status] streams not counted: {e}")
-        return None
+def _streams(name):
+    """How many entries a registry of the live feed holds (pegaprox/globals.py): the streams
+    to the browsers, and among the SSE ones the feeds to another site of the federation.
+    Without the lock of the registry, a gevent lock: len() of a dict is one step of the
+    interpreter."""
+    return len(getattr(_registries, name))
 
 
 def _safe(read, *args):
@@ -380,8 +434,8 @@ def _sizes(where):
         _say_unread('the sizes of the file systems', e)
         return {}
     if not done.wait(SIZES_WAIT):
-        log.warning(f"[host-status] the size of a file system took more than {SIZES_WAIT} s, a mount "
-                    "that hangs? Its values are left out until it answers")
+        _say(f"the size of a file system took more than {SIZES_WAIT} s, a mount that hangs? "
+             "Its values are left out until it answers")
         return {}
     return out
 
@@ -421,9 +475,8 @@ def read(before=None):
     sample['max_fds'] = _safe(_max_fds)
     sample['threads'] = status.get('Threads')
     sample['greenlets'] = _GREENLETS.alive if _GREENLETS.installed else None
-    from pegaprox.globals import sse_clients, sse_clients_lock, ws_clients, ws_clients_lock
-    sample['sse_clients'] = _safe(_streams, sse_clients, sse_clients_lock)
-    sample['ws_clients'] = _safe(_streams, ws_clients, ws_clients_lock)
+    sample['sse_clients'] = _safe(_streams, 'sse_clients')
+    sample['ws_clients'] = _safe(_streams, 'ws_clients')
     return sample, counters
 
 
@@ -478,7 +531,7 @@ def _loop():
             try:
                 record()
             except Exception as e:
-                log.error(f"[host-status] the sample failed: {e}")
+                _say(f"the sample failed: {e}")
             _stop.wait(INTERVAL)
     finally:
         _running = False

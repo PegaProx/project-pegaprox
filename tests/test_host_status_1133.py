@@ -273,13 +273,13 @@ def test_the_three_places_say_their_size_and_their_free_space(host):
     assert sample['disk_free_config'] == 400, 'the others are still there'
 
 
-def test_a_file_system_that_hangs_costs_its_values_and_not_the_loop(host, monkeypatch, caplog):
+def test_a_file_system_that_hangs_costs_its_values_and_not_the_loop(host, monkeypatch, capfd):
     """The sizes are taken on a helper thread that is waited for no longer than SIZES_WAIT:
     a mount that hangs costs the disk values and a warning, said once until it answers, and
     the rest of the sample is taken all the same. While the helper is still out, none is
     started beside it."""
     mod = host.mod
-    gate, calls = mod._Event(), []      # the event of the kernel: the helper is a thread of the kernel
+    gate, calls = mod._Event(), []      # on locks of the kernel: the helper is a native thread
 
     def hung(path):
         calls.append(path)
@@ -288,17 +288,17 @@ def test_a_file_system_that_hangs_costs_its_values_and_not_the_loop(host, monkey
     monkeypatch.setattr(mod, '_usage', hung)
     monkeypatch.setattr(mod, 'SIZES_WAIT', 0.05)
     monkeypatch.setattr(mod, '_sizes_out', False)
-    with caplog.at_level('WARNING'):
-        sample, _ = mod.read()
+    sample, _ = mod.read()
     assert calls == ['/t/config'], 'the helper went for the first file system and stays there'
     assert sample['disk_total_config'] is None and sample['disk_free_logs'] is None
     assert sample['db_bytes'] is None
     assert sample['rss'] == 1234 * 1024 and sample['uptime'] == 50000, 'the rest of the sample is there'
-    assert caplog.text.count('a mount that hangs') == 1
+    said = capfd.readouterr().err
+    assert said.count('a mount that hangs') == 1, said
     sample, _ = mod.read()
     assert calls == ['/t/config'], 'while the helper is still out none is started'
     assert sample['disk_free_logs'] is None and sample['db_bytes'] is None
-    assert caplog.text.count('a mount that hangs') == 1, 'said once until it answers'
+    assert 'a mount that hangs' not in capfd.readouterr().err, 'said once until it answers'
     gate.set()
     _wait_until(lambda: not mod._sizes_out)
     sample, _ = mod.read()
@@ -306,20 +306,20 @@ def test_a_file_system_that_hangs_costs_its_values_and_not_the_loop(host, monkey
     assert sample['disk_total_config'] == 1000 and sample['disk_free_logs'] == 400 and sample['db_bytes'] == 140
 
 
-def test_what_cannot_be_read_is_said_once_and_its_value_stays_null(tmp_path, monkeypatch, caplog):
+def test_what_cannot_be_read_is_said_once_and_its_value_stays_null(tmp_path, monkeypatch, capfd):
     """A value that is null because nobody may read it is not one the host does not have:
-    each file and each helper is said once, and read again all the same."""
+    each file and each helper is said once, and read again all the same. Said on fd 2, for
+    the threads of the loop log nothing through the handlers of logging."""
     mod = _mod()
     monkeypatch.setattr(mod, '_unread', set())
     away = tmp_path / 'away'
-    with caplog.at_level('WARNING'):
-        assert mod._text(str(away)) is None and mod._text(str(away)) is None
+    capfd.readouterr()
+    assert mod._text(str(away)) is None and mod._text(str(away)) is None
 
     def broken():
         raise RuntimeError('the kernel said no')
-    with caplog.at_level('WARNING'):
-        assert mod._safe(broken) is None and mod._safe(broken) is None
-    said = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert mod._safe(broken) is None and mod._safe(broken) is None
+    said = [line for line in capfd.readouterr().err.splitlines() if '[host-status]' in line]
     assert len(said) == 2, said
     assert str(away) in said[0] and 'broken' in said[1] and 'the kernel said no' in said[1]
     away.write_text('cpu  1 0 0 1\n')
@@ -626,7 +626,7 @@ def test_the_loop_samples_at_once_and_then_every_minute(host, monkeypatch):
         'one at once, one after each minute, and none after the stop'
 
 
-def test_a_sample_that_fails_is_logged_and_the_loop_goes_on(host, monkeypatch, caplog):
+def test_a_sample_that_fails_is_said_and_the_loop_goes_on(host, monkeypatch, capfd):
     mod, stop, real = host.mod, _Stop(host.clock, until=3), host.mod.record
     fails = ['/proc/stat is not the kernel']
     monkeypatch.setattr(mod, '_stop', stop)
@@ -636,10 +636,11 @@ def test_a_sample_that_fails_is_logged_and_the_loop_goes_on(host, monkeypatch, c
             raise OSError(fails.pop())
         return real()
     monkeypatch.setattr(mod, 'record', record)
-    with caplog.at_level('ERROR'):
-        mod._loop()
+    capfd.readouterr()
+    mod._loop()
     assert len(mod.history()) == 2, 'two samples after one that failed'
-    assert len(caplog.records) == 1 and 'the sample failed: /proc/stat is not the kernel' in caplog.text
+    said = [line for line in capfd.readouterr().err.splitlines() if '[host-status]' in line]
+    assert len(said) == 1 and 'the sample failed: /proc/stat is not the kernel' in said[0], said
 
 
 def test_the_loop_begins_with_an_empty_history(host, monkeypatch):
@@ -684,10 +685,31 @@ def test_the_thread_samples_at_once_starts_once_and_starts_again_after_a_stop(ho
     assert loops == [1, 1], 'the second start began a new loop, and a new history'
 
 
+def _start_native(fn):
+    """fn on a native thread, as the loop runs; its outcome lands in the dict returned."""
+    from gevent import monkey
+    out = {}
+
+    def run():
+        try:
+            out['result'] = fn()
+        except BaseException as e:     # handed to the test, which says it
+            out['error'] = repr(e)
+        finally:
+            out['done'] = True
+    monkey.get_original('_thread', 'start_new_thread')(run, ())
+    return out
+
+
+def _ident():
+    """The thread of the kernel this runs on, not the greenlet the patched get_ident names."""
+    from gevent import monkey
+    return monkey.get_original('_thread', 'get_ident')()
+
+
 def test_the_database_is_named_by_the_starting_thread_never_by_the_loop(host, monkeypatch):
     """get_db() makes the database where it is first asked: that is the thread that starts
     the loop, so the loop never makes it in its own thread."""
-    import threading
     mod = _mod()
     real_paths, real_bytes = mod.paths, mod._db_bytes   # before the fixture puts its own in
     host.mod                                             # the kernel of the test is in place
@@ -696,38 +718,120 @@ def test_the_database_is_named_by_the_starting_thread_never_by_the_loop(host, mo
     asked = []
 
     def get_db():
-        asked.append(type(threading.current_thread()).__name__)
+        asked.append(_ident())
         return types.SimpleNamespace(db_path=os.path.join(str(host.places['database']), 'pegaprox.db'))
     monkeypatch.setattr('pegaprox.core.db.get_db', get_db)
     monkeypatch.setattr(mod, '_stop', mod._Event())
     monkeypatch.setattr(mod, 'INTERVAL', 3600)
+    starter = _ident()
     mod.start_host_status_thread()
     try:
         _wait_until(lambda: len(mod.history()) == 1)
     finally:
         mod.stop_host_status_thread()
         _wait_until(lambda: not mod._running)
-    assert asked and asked[0] == '_MainThread', asked
-    assert '_DummyThread' in asked, 'the loop asked for the database path itself'
+    assert asked and asked[0] == starter, 'the database was not named by the thread that starts the loop'
+    assert [ident for ident in asked if ident != starter], 'the loop asked for the database path itself'
 
 
-def test_the_loop_runs_on_a_thread_of_its_own_not_on_the_hub(host, monkeypatch):
+def test_the_loop_runs_on_a_thread_of_its_own_that_never_gets_a_hub(host, monkeypatch):
     """Under the monkey patching of gevent a thread of the threading module is a greenlet
-    on the hub: a read that hangs would hold every request. The loop takes a thread of the
-    kernel instead, which gets a hub of its own."""
-    import gevent
+    on the hub: a read that hangs would hold every request. The loop takes a native thread
+    instead and touches nothing of gevent there: a lock or an event of gevent would make it
+    a hub of its own, which is never freed."""
+    from gevent._hub_local import get_hub_if_exists
     mod = host.mod
     monkeypatch.setattr(mod, '_stop', mod._Event())
     monkeypatch.setattr(mod, 'INTERVAL', 3600)
-    hubs, real = [], mod.record
-    monkeypatch.setattr(mod, 'record', lambda: hubs.append(gevent.get_hub()) or real())
+    seen, real = [], mod.record
+
+    def record():
+        sample = real()
+        seen.append((_ident(), get_hub_if_exists()))
+        return sample
+    monkeypatch.setattr(mod, 'record', record)
     mod.start_host_status_thread()
     try:
-        _wait_until(lambda: len(mod.history()) == 1)
+        _wait_until(lambda: len(seen) == 1)
     finally:
         mod.stop_host_status_thread()
         _wait_until(lambda: not mod._running)
-    assert len(hubs) == 1 and hubs[0] is not gevent.get_hub()
+    (thread, hub), = seen
+    assert thread != _ident(), 'the loop ran on the thread that started it'
+    assert hub is None, 'the thread of the loop got a hub of gevent'
+
+
+@pytest.mark.skipif(not os.path.isdir('/proc/self/fd'), reason='no /proc on this host')
+def test_many_samples_on_a_native_thread_keep_their_sizes_and_leave_no_descriptor(host, monkeypatch, tmp_path):
+    """The loop samples on a native thread, and each sample sizes the file systems on a
+    helper thread of its own. That handoff must not go through gevent: with its locks every
+    helper got a hub that was never freed, two descriptors a sample and a day of them after
+    a day, and before gevent 26 the helper's answer never woke the loop, so every size was
+    null. Real file systems here, the real helper and the real event: only the clock of
+    the wait is short."""
+    real_usage = _mod()._usage                          # before the fixture puts its own in
+    mod = host.mod
+    monkeypatch.setattr(mod, '_usage', real_usage)
+    for place in host.places:
+        (tmp_path / place).mkdir()
+        host.places[place] = str(tmp_path / place)
+    monkeypatch.setattr(mod, 'SIZES_WAIT', 1)
+    monkeypatch.setattr(mod, '_sizes_out', False)
+    count = 30
+
+    def fds():
+        return len(os.listdir('/proc/self/fd'))
+
+    def sample_many():
+        before = fds()
+        samples = [mod.record() for _ in range(count)]
+        return before, samples, fds()
+    out = _start_native(sample_many)
+    _wait_until(lambda: out.get('done'), seconds=count * 2 + 10)
+    assert 'error' not in out, out.get('error')
+    before, samples, after = out['result']
+    assert all(s['disk_total_config'] and s['disk_free_logs'] is not None for s in samples), \
+        [(s['disk_total_config'], s['disk_free_logs']) for s in samples]
+    assert [s['db_bytes'] for s in samples] == [140] * count
+    assert after - before < count // 2, f'{after - before} descriptors more after {count} samples'
+
+
+def test_the_loop_takes_no_lock_of_gevent_and_says_nothing_through_logging(host, monkeypatch, capfd, caplog):
+    """A greenlet that waits for a lock of gevent a native thread let go is not woken
+    before gevent 26, and the handlers of logging are such locks too. So the loop counts the
+    registries of the live feed without their locks and says what it has to say on fd 2.
+    Here a greenlet holds both registry locks while a native thread samples: the sample
+    comes all the same, and what it could not read is said on fd 2 and not to logging."""
+    from pegaprox import globals as g
+    mod = host.mod
+    monkeypatch.setattr(mod, '_unread', set())
+
+    def _memory(_text):
+        raise ValueError('a meminfo of another world')
+    monkeypatch.setattr(mod, '_memory', _memory)
+    capfd.readouterr()
+    with caplog.at_level(logging.DEBUG):
+        with g.sse_clients_lock, g.ws_clients_lock:
+            out = _start_native(lambda: mod.read()[0])
+            _wait_until(lambda: out.get('done'), seconds=3)
+    assert 'error' not in out, out.get('error')
+    sample = out['result']
+    assert (sample['sse_clients'], sample['ws_clients']) == (len(g.sse_clients), len(g.ws_clients))
+    assert sample['mem_total'] is None and sample['rss'] == 1234 * 1024
+    said = capfd.readouterr().err
+    assert '[host-status] ' in said and 'a meminfo of another world' in said, said
+    assert not [r for r in caplog.records if r.name == mod.__name__ or 'cannot be read' in r.getMessage()]
+
+
+def test_what_is_said_on_fd_2_is_one_line_whatever_the_error_holds(monkeypatch, capfd):
+    """fd 2 has no handler of logging in front of it that takes the line breaks out."""
+    mod = _mod()
+    monkeypatch.setattr(mod, '_unread', set())
+    capfd.readouterr()
+    mod._say_unread('a file', OSError('no\nforged line\r\x1b[2J'))
+    said = capfd.readouterr().err
+    assert said.count('\n') == 1 and '\r' not in said and '\x1b' not in said, repr(said)
+    assert 'a file cannot be read' in said and 'forged line' in said
 
 
 def test_main_starts_the_loop_in_every_role_and_the_inventory_knows_it():
