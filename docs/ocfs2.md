@@ -206,12 +206,12 @@ covered by tests with simulated nodes only.
 | The image lengths the status reads: a thin disk named as growing (`images_growing`, a warning, critical with its guest running), its storage set to `metadata` through the datastore options, and the disk extended in place with its guest stopped, after which the item cleared | with PegaProx, the extension by hand |
 | Subcluster disks made by PegaProx: made on the node, read back with 128 KiB clusters and subclusters at their full length, and attached; the cost of their first writes against disks Proxmox VE made | with PegaProx |
 | An internal snapshot of a `metadata` disk: the image grew past its preallocated length | with Proxmox VE and QEMU |
-| Node scripts 3 to 9, each through the update job in 11 to 15 s with nothing remounted, and a node with one of its two portals gone logging in again by itself (`pegaprox-ocfs2-retry`) | with the shipped units |
+| Node scripts 3 to 9, 11 and 12, each through the update job in 11 to 15 s with nothing remounted, and a node with one of its two portals gone logging in again by itself (`pegaprox-ocfs2-retry`) | with the shipped units |
 | A domain made on one data LUN and three heartbeat LUNs, the data LUN carrying a region from the start | with the node jobs |
 | The region jobs while o2cb runs, with writers on every node: Rebalance to 3, 5 and 4 regions, Release heartbeat LUN, Add heartbeat LUN (a former LUN taken back without mkfs, an empty one formatted) and Repair regions, also with a node down; no write error, the slowest write 81 ms | with the node jobs |
 | Region numbers that differ between the nodes: named in the status, brought in line with one reboot per node | with the node jobs and PegaProx maintenance |
 | Repair regions with the domain down: every datastore unmounted, o2cb started again with the new regions, the datastores away 42 to 46 s | with the node jobs |
-| Check filesystem and repair, offline on every node and back, held through a reboot of the checking node and a restart of PegaProx; a check of a datastore that carries a region; the slots of a datastore raised | with the node jobs |
+| Check filesystem and repair, offline on every node and back, held through a reboot of the checking node and a restart of PegaProx; a check of a datastore that carries a region; the slots of a datastore raised; a repair that freed six orphan inodes the kernel had refused to delete, the datastore away 23 s per node, and the note on them gone after it, also over a later check and a restart of PegaProx | with the node jobs |
 | PegaProx restarted while a job ran: the job ended as interrupted and the datastore came back at the next look | with the node jobs |
 | Maintenance of a node: leave and rejoin with an HA guest idle and writing, with a mount held busy and with HA unable to move the guest; a second node refused; the reboot held for an untested kernel | with PegaProx and the shipped units |
 | Node crashes with writers on every node: the node evicted 62 to 66 s after, its heartbeat held back after its boot, allocating writes on the others waiting until the journal replay (up to 76 s), overwrites 5 to 13 s at the eviction | with the shipped units |
@@ -224,14 +224,20 @@ covered by tests with simulated nodes only.
 | Guest TRIM: a qcow2 shrank by the space the guest freed, the data that stayed intact | with PegaProx, the trim in the guest |
 | The daily trim: one node trims and the others find it done, a crash during a trim, parts of 8 GiB, a slow part ending the night's run and the next night going on after it | with the shipped units, the slow array by hand |
 | Heartbeat writes held at 0.35 and 0.6 of the dead time, on one region and on two at once: the status named a slow write, a hung one and then the fence risk | with the shipped units, the stalls by hand |
-| Explain during the dead time after a crash, and a support bundle of three nodes (47 s, no password, key or token in it) | with PegaProx |
+| Explain during the dead time after a crash, and a support bundle of three nodes (47 s, no password, key or token in it); a bundle 3 minutes after a node came back from a crash read its journal whole (10.8 s) | with PegaProx |
 | A lowered MTU towards the iSCSI portal on one node (`mtu_differs`) | with PegaProx, the route by hand |
+| Guest recovery through an API token: a guest paused on error with the paths of its datastore gone on its node, stopped there and running on another node 12 s after the job started, 92 s before the paths came back, with every acknowledged write | with PegaProx, the path loss by hand |
+| A config backup restored after the OCFS2 rows of the domain were lost, and the domain taken back from its nodes (Take the nodes' state) with the status as before | with PegaProx |
+| Remove everything: both datastores and the domain removed, every node back to the files, units and packages it had before the domain; the LUNs cleared with `blkdiscard` and a new domain made on them, its fourth region added online on a data LUN | with the node jobs |
 
-**Not run in the lab yet** with this version of PegaProx: node scripts 10, removing a node
-that is up (at three nodes only its refusal ran), rolling updates with the package step and
-the canary, guest recovery to its end, the journal read of the support bundle on a node back
-from a crash since its fix, the kernel check and the kernel pin guard. The sections on them
-say so again.
+**Not run in the lab yet** with this version of PegaProx: removing a node that is up (at
+three nodes only its refusal ran), rolling updates with the package step and the canary,
+the kernel check and the kernel pin guard. The sections on them say so again. Covered by
+tests only since their last change: the warning while the other nodes wait to evict a
+crashed node (the crash in the lab brought no `datastore_hanging`), the size a grow names
+from what every node measured, the stop of the SAN unit and the gate at a removal (a create
+on nodes a removal had left them active on ran), and a repair that fsck.ocfs2 says failed
+inside although it exits 0.
 
 ## How it works
 
@@ -1752,8 +1758,9 @@ on by itself, not even once the paths are back. The status names it:
 whose LUN can fail on its own without the node fencing: a LUN without a heartbeat region,
 or one on another array than the regions. In the lab guest recovery stopped the paused
 guest, but on a cluster PegaProx reached through an API token it did not take the task id of
-that stop (the token user's `!`), and said the guest was not stopped while it was; that is
-fixed and has not run in the lab again since.
+that stop (the token user's `!`), and said the guest was not stopped while it was. With that
+fixed, a guest paused on error was stopped through a token connection and ran on another
+node 12 s after the job started, with every acknowledged write.
 
 A node that loses the paths of a datastore can also hold up the other nodes on it: a lock
 it holds stays with it while its I/O is queued, so their allocating writes there (appends,
