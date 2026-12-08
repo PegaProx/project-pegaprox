@@ -1019,8 +1019,9 @@ def test_a_disk_without_smart_and_a_failed_read_store_no_row(estate, db):
 
 
 def test_two_disks_of_a_node_that_go_by_one_name_are_left_out(estate, db):
-    """Two disks with one serial, or one that is swapped for another under the same device
-    name: one history would hold two disks, so neither gets a sample."""
+    """Two disks of one list read with one serial: one history would hold two disks, so
+    neither gets a sample. A disk swapped for another between two passes is not told apart
+    by its device path; it goes by its by-id link or its serial where the list has one."""
     lab = Pve('Lab', {'pve1': 'online'}, clock=estate.clock)
     lab.disks['pve1'] = [_disk('/dev/sda', serial='same'), _disk('/dev/sdb', serial='SAME'), _disk('/dev/sdc')]
     for devpath in ('/dev/sda', '/dev/sdb', '/dev/sdc'):
