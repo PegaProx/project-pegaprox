@@ -2506,14 +2506,30 @@
             window.PegaProxDownloadJson = downloadJson;
         } catch (_) {}
 
+        // LW Dec 2026 (#1404) - one cell listing every volume of a guest when the export asked for disks
+        function inventoryDiskCell(g) {
+            if (!g || g.disks_state !== 'ok') return g && g.disks_state === 'pending' ? 'not read' : 'n/a';
+            const size = (b) => {
+                if (b >= 1073741824) return `${(b / 1073741824).toFixed(1)} GiB`;
+                if (b >= 1048576) return `${Math.round(b / 1048576)} MiB`;
+                // LW Dec 2026 (#1404) - under a KiB the rounding would print 0 KiB for a volume that has bytes
+                if (b < 1024) return `${b} B`;
+                return `${Math.round(b / 1024)} KiB`;
+            };
+            return (g.disks || []).map(d => {
+                const sz = d.size_bytes == null ? '' : size(d.size_bytes);
+                return `${d.slot} ${d.storage}:${d.volume}${sz ? ' ' + sz : ''}`;
+            }).join('; ');
+        }
+
         // LW Oct 2026 - the guest inventory as CSV, of one cluster or (no clusterId) of every
         // cluster the user reaches. GET /inventory/guests leaves out each guest they may not see.
         // Headers stay English so a script reading the file does not break on the language.
-        function inventoryCsvColumns(clusterLabel) {
+        function inventoryCsvColumns(clusterLabel, disks) {
             const mib = (b) => b != null ? Math.round(b / 1048576) : '';
             // 0 is a size too: an empty disk reads 0.0, not a blank cell
             const gib = (b) => b != null ? (b / 1073741824).toFixed(1) : '';
-            return [
+            const cols = [
                 { key: 'cluster', label: 'Cluster', map: clusterLabel },
                 { key: 'vmid', label: 'VMID' },
                 { key: 'name', label: 'Name' },
@@ -2532,17 +2548,40 @@
                 { key: 'pool', label: 'Pool' },
                 { key: 'tags', label: 'Tags', map: g => (g.tags || []).join(';') },
             ];
+            if (disks) {
+                cols.push(
+                    { key: 'disk_count', label: 'Disks (count)', map: g => g.disks_state === 'ok' ? (g.disks || []).length : '' },
+                    { key: 'disks', label: 'Disks', map: inventoryDiskCell },
+                );
+            }
+            return cols;
         }
 
-        function InventoryCsvButton({ clusterId, clusters, fileName, addToast, className, label }) {
+        // LW Dec 2026 (#1404) - the export offers the disks where a change is still made:
+        // classic Corporate is frozen, Modern and Corporate Redesigned take the option
+        function inventoryCsvDisksOffered(withDisks, isCorporate, isCorpRedesigned) {
+            return !!(withDisks && (!isCorporate || isCorpRedesigned));
+        }
+        // the query of the export: of one cluster, and with every disk when the box is ticked
+        function inventoryCsvQuery(clusterId, disks) {
+            const params = [];
+            if (clusterId) params.push(`cluster=${encodeURIComponent(clusterId)}`);
+            if (disks) params.push('disks=1');
+            return params.length ? `?${params.join('&')}` : '';
+        }
+        function InventoryCsvButton({ clusterId, clusters, fileName, addToast, className, label, withDisks }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
+            const { isCorporate, isCorpRedesigned } = useLayout();
             const [busy, setBusy] = useState(false);
+            const [allDisks, setAllDisks] = useState(false);
+            const showDisks = inventoryCsvDisksOffered(withDisks, isCorporate, isCorpRedesigned);
             const run = async () => {
                 if (busy) return;
                 setBusy(true);
                 try {
-                    const q = clusterId ? `?cluster=${encodeURIComponent(clusterId)}` : '';
+                    const wantDisks = showDisks && allDisks;
+                    const q = inventoryCsvQuery(clusterId, wantDisks);
                     const r = await fetch(`${API_URL}/inventory/guests${q}`, { headers: getAuthHeaders() });
                     if (!r.ok) { addToast?.(t('inventoryCsvFailed'), 'error'); return; }
                     const data = await r.json();
@@ -2555,8 +2594,9 @@
                     if (missing.length) addToast?.(t('inventoryCsvMissing').replace('{clusters}', missing.join(', ')), 'warning');
                     if (!rows.length) { addToast?.(t('inventoryCsvEmpty'), 'info'); return; }
                     const fname = fileName || `pegaprox-inventory-${new Date().toISOString().slice(0, 10)}.csv`;
-                    downloadCsv(fname, rows, inventoryCsvColumns(clusterLabel));
+                    downloadCsv(fname, rows, inventoryCsvColumns(clusterLabel, wantDisks));
                     addToast?.(t('inventoryCsvExported').replace('{n}', rows.length), 'success');
+                    if (data.disks_pending > 0) addToast?.(t('inventoryCsvDisksPending').replace('{n}', data.disks_pending), 'warning');
                 } catch (e) {
                     console.error('inventory export:', e);
                     addToast?.(t('inventoryCsvFailed'), 'error');
@@ -2564,12 +2604,25 @@
                     setBusy(false);
                 }
             };
-            return (
+            const button = (
                 <button type="button" data-inventory-csv={clusterId || 'all'} onClick={run} disabled={busy}
                     className={className} title={t('inventoryCsvTitle')}>
                     <span className={`inline-flex ${busy ? 'animate-pulse' : ''}`}><Icons.Download /></span>
                     {label}
                 </button>
+            );
+            if (!showDisks) return button;
+            return (
+                // LW Dec 2026 (#1404) - the box and its button are one piece of the row they
+                // stand in: a row that wraps takes both, and counts them as one
+                <span className="inline-flex items-center gap-2">
+                    <label className={`${className || ''} cursor-pointer`}>
+                        <input type="checkbox" data-inventory-csv-disks={clusterId || 'all'} checked={allDisks}
+                            onChange={e => setAllDisks(e.target.checked)} disabled={busy} />
+                        {t('inventoryCsvDisks')}
+                    </label>
+                    {button}
+                </span>
             );
         }
 
