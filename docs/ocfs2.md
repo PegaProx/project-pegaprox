@@ -448,11 +448,12 @@ domain, so a teardown sets it back. The SAN unit and the gate run once and stay 
 afterwards, so a teardown stops them once o2cb is down. An older PegaProx only disabled
 them, and systemd kept them loaded as `not-found active (exited)` until the node rebooted.
 A start runs nothing for a unit systemd holds active: the jobs that bring a domain up on
-a node (a create, a node add, Mount missing, leaving maintenance) run the SAN unit again
-where o2cb is stopped, so it reads the domain.conf there now. The job log names each node
-where it ran the unit again, left it as it was because o2cb runs on that run, or stopped an
-o2cb with no cluster online first, also in the undo of a teardown or a node removal; a
-plain start shows as the step's line alone. The gate holds nothing; the retry timer runs it
+a node (a create, a node add, Mount missing, leaving maintenance, and the bring back of a
+datastore held offline, which Check filesystem, a slot change and Mount share) run the SAN
+unit again where o2cb is stopped, so it reads the domain.conf there now. Each of them names
+in its job log each node where it ran the unit again, left it as it was because o2cb runs
+on that run, or stopped an o2cb with no cluster online first, and so does the undo of a
+teardown or a node removal; a plain start shows as the step's line alone. The gate holds nothing; the retry timer runs it
 again at each of its runs.
 
 The node scripts and the jobs keep state and notes of their own next to the files. A
@@ -1912,7 +1913,7 @@ critical links to its runbook.
 | `firewall_ipset_incomplete` | warning | The o2net IPSet lacks the address of a node. | Add the address to the IPSet in the cluster firewall. |
 | `firewall_rule_missing` | warning | No enabled cluster rule lets TCP 7777 in from the IPSet; with the firewall on that fences every node. | [Network](#network). |
 | `firewall_unknown` | warning | The cluster firewall configuration could not be read. | Check `/etc/pve/firewall/cluster.fw`. |
-| `fsck_errors_left` | critical | A filesystem check ended with errors left, a check listed problems and changed nothing (fsck.ocfs2 1.8.8 exits 0 for that too), or a repair was stopped half way. | [Check the filesystem](#check-the-filesystem) |
+| `fsck_errors_left` | critical | A filesystem check ended with errors left, a check listed problems and changed nothing (fsck.ocfs2 1.8.8 exits 0 for that too), fsck.ocfs2 printed an error of its own such as an internal logic failure (whatever it exited with: after a repair run a check, after a check a repair), or a repair was stopped half way. | [Check the filesystem](#check-the-filesystem) |
 | `fsck_running` | info | fsck runs on a datastore. | Wait for it. [Check the filesystem](#check-the-filesystem) |
 | `guest_timeouts_short` | warning | Guests give up on a disk sooner than a node failure can hold it. | [Guest disk timeouts](#guest-disk-timeouts). |
 | `guest_timeouts_unchecked` | info | The disk timeouts in the guests have not been read by this PegaProx yet. | [Guest disk timeouts](#guest-disk-timeouts). |
@@ -1978,7 +1979,7 @@ critical links to its runbook.
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
 | `kmsg_o2net_no_conn` | critical or warning or info | o2net could not connect to a node. | [Network split](#network-split) |
 | `kmsg_ocfs2_error` | warning | The kernel logged OCFS2 errors. | [Read-only after an error](#read-only-after-an-error) |
-| `kmsg_orphan_inode` | info | The orphan scan reads an inode that was deleted while still open, and the kernel refuses its link count of 0 (kernels from 6.19 on, until a kernel fix for orphaned inodes, pending upstream, is in). Every node logs it about every 15 to 20 minutes, and a delete that meets such an inode logs it once with three status lines of its task, which count with it; it stays a note. Nothing is damaged and the datastore stays writable; the inode and its space stay until a repair. | [Check the filesystem](#check-the-filesystem) with repair, when the space matters |
+| `kmsg_orphan_inode` | info | The orphan scan reads an inode that was deleted while still open, and the kernel refuses its link count of 0 (kernels from 6.19 on, until a kernel fix for orphaned inodes, pending upstream, is in). Every node logs it about every 15 to 20 minutes, and a delete that meets such an inode logs it once with three status lines of its task, which count with it; it stays a note. Nothing is damaged and the datastore stays writable; the inode and its space stay until a repair. A repair ends the count: refusals logged before the end of the newest repair of any datastore of the domain that ran to its end (exit 0 or 1) count no more, as a refusal line names no datastore, although the kernel keeps the lines until the node reboots. An inode still left, there or on another datastore, is logged again at the next orphan scan and shows again, counted since that repair. A check frees nothing and ends no count. | [Check the filesystem](#check-the-filesystem) with repair, when the space matters |
 | `kmsg_thin_soft_threshold` | warning or info | The array reports a thin provisioning threshold. | Free space on the array; with regions on data LUNs a full pool can fence the domain. |
 | `kmsg_thin_space_exhausted` | critical or warning or info | The array ran out of thin space and writes fail. | [A datastore runs full](#a-datastore-runs-full) |
 | `kq_interrupted` | warning | A kernel check stopped half way, or the node of a check that did not come back in time answers again: the node may be in maintenance, out of the domain or pinned. | Rejoin it, take it out of maintenance, lift a pin the check set, or run the check again. After a node that did not come back, keep the pin until the kernel that did not start is gone. After a kernel that failed its check, keep the pin, remove a one-time pin with `proxmox-boot-tool kernel unpin --next-boot`, and reboot the node into the pinned kernel first if it still runs the one that failed. [Kernel checks](#kernel-checks), [A node does not come back from its kernel check](#a-node-does-not-come-back-from-its-kernel-check) |
@@ -2598,8 +2599,25 @@ place, and `DX_TREE_MISSING`, a directory without its index, such as the system 
 mkfs makes; no data is at risk with either, and the job log names how many there were.
 A check that lists anything else is not clean: the datastore stays offline, the job and the
 status say how many it found (`fsck_errors_left`), and a repair, or Mount with release,
-brings it back. A repair is clean with exit 0 or 1 and says how many problems it repaired.
+brings it back. A repair is clean with exit 0 or 1 and says how many problems it repaired,
+without those two kinds: it answers yes to them as well, and the unit counts every yes as
+fixed (`FIXED`), so PegaProx takes them off, also for results of node bundle 12.
 Node scripts before bundle 6 do not count; their results go by the exit code as before.
+fsck.ocfs2 also prints errors of its own that are no problem it asks about, and goes on
+after them: com_err's `<who>: <error> <what>` (a pass, a source file, a function such as
+`o2fsck_icount_delta`, or `fsck.ocfs2` itself), `Didn't find a '..' entry to fix.` and
+`*** There were problems replaying journals`. In the lab a repair logged
+`o2fsck_icount_delta: Internal logic failure ...` for the `..` of an orphaned directory
+whose parent a delete had freed, set a link count to 65535, said "All passes succeeded"
+and exited 0. The fsck status reads the whole log for such lines, and the status loop
+counts them next to the result: a run with any is not clean, whatever it exited with. The
+job log names the first five; the datastore stays offline under its hold, and the job and
+the status (`fsck_errors_left`) say to run a check (Check filesystem without repair), which
+changes nothing and brings it back once it finds nothing and logs no such error. A check
+that logs one wants a repair, or Mount with release. The job does not run that check
+itself: a repair that outlasts the job ends the same way, as the status loop mounts no such
+run, and a second run in one job would take a hold of its own and another wait. In the
+lab the check right after that repair found nothing in under a second.
 Every guest with disks there must be stopped first; its storage is disabled meanwhile. The
 job waits up to 10 minutes; a longer check goes on after it, and the status loop mounts
 the datastore when it ends clean. The log is `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`
@@ -2651,6 +2669,14 @@ meets such an inode logs the same line, then `status = -117` of `ocfs2_assign_bh
 these lines as `kmsg_orphan_inode`, a note that names the inode, not as `kmsg_ocfs2_error`;
 the kernel check and a grow count them apart as well, and hold for neither. A
 `status = -117` of another task, or one that follows no such line, is an OCFS2 error.
+A repair frees every such inode of its datastore (Pass 4a), but the kernel keeps the lines
+until the node reboots, and they name no datastore. So the note counts only the refusals
+logged after the end of the newest repair of any datastore of the domain that ran to its end
+(exit 0 or 1, also one that printed an error of its own), and says since when it counts. An
+inode still left, on that datastore or on another one, is logged again at the next orphan
+scan and shows again. A check frees nothing (with `-n` fsck.ocfs2 skips the orphan
+directories and asks nothing about them) and ends no count. In the lab a repair freed six
+orphans of 1257 MiB in 5 s, and no node logged a refusal after it.
 
 ### Grow a datastore
 
