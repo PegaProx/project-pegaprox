@@ -332,18 +332,22 @@ def paths():
 
 
 def _db_bytes():
-    """The bytes of the database file and of its write-ahead log."""
+    """The bytes of the database file and of its write-ahead log, where there is one. None
+    where the file itself cannot be looked at: a size nobody read is no 0."""
     try:
         path = _db.get_db().db_path
     except Exception as e:
         _say_unread('the path of the database', e)
         return None
-    size = 0
-    for name in (path, path + '-wal'):
-        try:
-            size += os.path.getsize(name)
-        except OSError:
-            pass
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        _say_unread('the database file', e)
+        return None
+    try:
+        size += os.path.getsize(path + '-wal')
+    except OSError:    # no write-ahead log at this moment
+        pass
     return size
 
 

@@ -459,6 +459,18 @@ def test_the_database_is_sized_with_its_write_ahead_log(tmp_path, monkeypatch):
     assert mod._db_bytes() == 100
 
 
+def test_a_database_file_nobody_can_look_at_has_no_size_and_not_zero(tmp_path, monkeypatch):
+    """Only the write-ahead log there, or nothing at all: the size of the database was not
+    read, and an exporter that wrote 0 would say an empty database."""
+    mod = _mod()
+    monkeypatch.setattr(mod, '_unread', set())
+    path = tmp_path / 'pegaprox.db'
+    monkeypatch.setattr('pegaprox.core.db.get_db', lambda: types.SimpleNamespace(db_path=str(path)))
+    assert mod._db_bytes() is None
+    (tmp_path / 'pegaprox.db-wal').write_bytes(b'y' * 40)
+    assert mod._db_bytes() is None, 'a log without its database is no size of the database'
+
+
 def test_greenlets_are_counted_from_their_start_to_their_end():
     from gevent import sleep, spawn, spawn_later
     counter = _mod()._Greenlets()
