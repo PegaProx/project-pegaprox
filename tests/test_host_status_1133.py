@@ -97,6 +97,7 @@ class Host:
             patch(mod, '_db_bytes', lambda: 140)
             patch(mod, '_ticks_per_second', lambda: 100)
             patch(mod, '_now', lambda: self.clock[0])
+            patch(mod, '_clock', lambda: self.clock[0])
             mod.clear()
         return self._mod
 
@@ -851,6 +852,47 @@ def test_what_is_said_on_fd_2_is_one_line_whatever_the_error_holds(monkeypatch, 
     said = capfd.readouterr().err
     assert said.count('\n') == 1 and '\r' not in said and '\x1b' not in said, repr(said)
     assert 'a file cannot be read' in said and 'forged line' in said
+
+
+def test_a_reader_that_fails_is_named_in_what_is_said(host, monkeypatch, capfd):
+    """Each value is said once when it cannot be read: by the name of its reader, or every
+    reader that failed after the first one would be the same '<lambda>' and go unsaid."""
+    mod = host.mod
+    monkeypatch.setattr(mod, '_unread', set())
+
+    def _status(_text):
+        raise ValueError('a status of another world')
+
+    def _uptime(_text):
+        raise ValueError('an uptime of another world')
+    monkeypatch.setattr(mod, '_status', _status)
+    monkeypatch.setattr(mod, '_uptime', _uptime)
+    capfd.readouterr()
+    sample = mod.read()[0]
+    assert sample['rss'] is None and sample['uptime'] is None
+    said = capfd.readouterr().err
+    assert '_status cannot be read' in said and '_uptime cannot be read' in said, said
+    assert '<lambda>' not in said
+
+
+def test_the_loop_keeps_its_minute_however_long_a_sample_takes(host, monkeypatch):
+    """The next sample comes INTERVAL after the one before began: a sample that took seven
+    seconds does not push every later one back by seven, and KEEP of them stay a day."""
+    mod, stop = host.mod, _Stop(host.clock)
+    monkeypatch.setattr(mod, '_stop', stop)
+    real, takes = mod.record, [7]
+
+    def slow():
+        host.clock[0] += takes[0]
+        return real()
+    monkeypatch.setattr(mod, 'record', slow)
+    mod._loop()
+    assert stop.waits == [53, 53, 53]
+    assert [sample['ts'] for sample in mod.history()] == [T0 + 7, T0 + 67, T0 + 127]
+    # one that took longer than the interval: the next one at once, never a wait below 0
+    takes[0], stop.waits, stop.stopped, stop.looks = 75, [], False, 0
+    mod._loop()
+    assert stop.waits == [0, 0, 0]
 
 
 def test_main_starts_the_loop_in_every_role_and_the_inventory_knows_it():

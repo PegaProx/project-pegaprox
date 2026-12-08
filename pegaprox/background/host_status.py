@@ -143,8 +143,9 @@ class _Event:
         return self._flag
 
 
-# the clock; the tests set it
+# the clocks the tests set: the epoch second of a sample, and the schedule of the loop
 _now = time.time
+_clock = time.monotonic
 
 _lock = _new_lock()
 _history = collections.deque(maxlen=KEEP)
@@ -453,11 +454,12 @@ def read(before=None):
     next one: (sample, counters). The sample is {'ts': the epoch second} and FIELDS, each
     None when it could not be read. `before` is the counters an earlier read gave: between
     the two lies the cpu_percent, None without them."""
-    counters = _safe(lambda: _cpu_counters(_text(PROC_STAT)))
-    memory = _safe(lambda: _memory(_text(PROC_MEMINFO))) or {}
-    status = _safe(lambda: _status(_text(PROC_STATUS))) or {}
-    uptime = _safe(lambda: _uptime(_text(PROC_UPTIME)))
-    started = _safe(lambda: _started(_text(PROC_SELF_STAT)))
+    # _text says itself what it could not read; _safe names the reader that failed
+    counters = _safe(_cpu_counters, _text(PROC_STAT))
+    memory = _safe(_memory, _text(PROC_MEMINFO)) or {}
+    status = _safe(_status, _text(PROC_STATUS)) or {}
+    uptime = _safe(_uptime, _text(PROC_UPTIME))
+    started = _safe(_started, _text(PROC_SELF_STAT))
     sample = {'ts': int(_now())}
     sample['cpu_percent'] = _cpu_percent(before, counters)
     sample['cpu_count'] = _safe(_cpus)
@@ -532,11 +534,14 @@ def _loop():
     try:
         clear()
         while not _stop.is_set():
+            began = _clock()
             try:
                 record()
             except Exception as e:
                 _say(f"the sample failed: {e}")
-            _stop.wait(INTERVAL)
+            # the next one INTERVAL after this one began, not after it ended: the samples
+            # keep their minute and KEEP of them stay a day
+            _stop.wait(min(INTERVAL, max(0, INTERVAL - (_clock() - began))))
     finally:
         _running = False
 
