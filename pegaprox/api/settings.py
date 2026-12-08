@@ -3689,6 +3689,7 @@ def restore_config():
         # Server Settings
         if 'server_settings' in data:
             try:
+                landed = True
                 if not dry_run:
                     current = load_server_settings()
                     # #609: hardware-monitoring consent (in-band + out-of-band Redfish)
@@ -3735,6 +3736,7 @@ def restore_config():
                             log_audit(username, 'settings.smart_history',
                                       _smart_history_note(_key, _value) + ' by a restore')
                     else:
+                        landed = False
                         results['errors'].append('Server settings: could not be saved')
                 else:
                     # the dry run names them as well, it is what the restore dialog shows first
@@ -3762,7 +3764,7 @@ def restore_config():
                     results['smart_history'] = 'on' if _on else 'off'
                 if _to_enter:
                     results['secrets_to_enter'] = _to_enter
-                results['restored']['server_settings'] = True
+                results['restored']['server_settings'] = landed
             except Exception as e:
                 results['errors'].append(f"Server settings: {str(e)}")
         
