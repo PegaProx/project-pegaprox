@@ -1070,15 +1070,32 @@ def _create_ct():
             logging.exception(f'[client_portal] CT {new_vmid}: could not trade the quota hold')
 
     # grant the creator access to their new CT (portal scopes on VM-ACL / pool)
-    try:
-        from pegaprox.utils.rbac import save_vm_acls
-        acls = load_vm_acls()
-        acls.setdefault(cluster_id, {})[str(new_vmid)] = {'users': [username]}
-        save_vm_acls(acls)
-    except Exception as e:
-        logging.warning(f'[client_portal] CT {new_vmid} created but ACL grant failed: {e}')
-
+    # MK Dec 2026 - one row, as the VM create grants it: saving back the whole table
+    # (save_vm_acls) brought back a grant an admin revoked between the read and the write, and
+    # a grant that failed there was only a log line while the customer was told it worked
+    from pegaprox.core.db import get_db
     from pegaprox.utils.audit import log_audit
+    granted = True
+    try:
+        get_db().save_vm_acl(cluster_id, str(new_vmid), {'users': [username]})
+    except Exception:
+        logging.exception(f'[client_portal] CT {new_vmid}: the ACL grant failed')
+        granted = False
+        # a failed commit leaves the row pending on this thread's connection, and the next commit
+        # there would grant the container behind the audit line below
+        try:
+            get_db().conn.rollback()
+        except Exception:
+            pass
+    rbac.invalidate_vm_acls_cache()
+    if not granted:
+        # unlike a VM it cannot be removed again: PVE's create task still runs on it
+        log_audit(username, 'portal.ct_create_failed',
+                  f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}, '
+                  f'but granting it to {username} failed - it is left without an owner')
+        return {'error': f'The container was created (CT {new_vmid}), but it could not be added to your '
+                         f'account - contact your administrator'}, 500
+
     log_audit(username, 'portal.ct_created',
               f'Client portal: created container "{hostname}" (CT {new_vmid}) on {cluster_id}/{node}')
     return {'success': True, 'vmid': new_vmid, 'cluster_id': cluster_id, 'hostname': hostname}

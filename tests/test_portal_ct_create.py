@@ -6,8 +6,8 @@ refuses before anything reaches PVE: a number that is not finite (JSON's Infinit
 password shaped like a crypt() hash, which PVE would store as that hash. That an SSH key sent
 along never reaches PVE: the form has no key field. That the container's id comes from the
 tenant's VMID range (PVE's next id without one), held in the core registry until PVE has the
-container, past ids another create holds. And that the
-quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
+container, past ids another create holds. That the container is granted in one ACL row. And
+that the quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
 portal VM create takes them, the size traded for a grow hold once PVE has the container. A
 quota that cannot be checked (the check failed open, or could not read the tenant table; a
 cluster it counts did not answer, in block mode) is a 503, as for the VM create.
@@ -322,6 +322,52 @@ def test_a_guest_list_that_cannot_be_read_picks_no_id_in_the_range(api, mgr, see
     assert res == ({'error': 'Cannot pick a container id right now - try again shortly'}, 503), res
     mgr.create_container.assert_not_called()
     assert 'no id for a container of tenant' in caplog.text
+
+
+# --- the grant ---------------------------------------------------------------------------------------
+
+def test_the_grant_writes_only_its_own_row(api, mgr, seed, monkeypatch):
+    """Saving back a whole ACL snapshot brought back a grant an admin revoked since it was read."""
+    from pegaprox.core.db import get_db
+    db = get_db()
+    seed.vm_acl('cluster_a', 150, ['bob'])
+    stale = db.get_all_vm_acls()
+    db.delete_vm_acl('cluster_a', 150)
+    # every ACL read answers what was there before the revoke
+    monkeypatch.setattr(db, 'get_all_vm_acls', lambda: stale)
+    rbac.invalidate_vm_acls_cache()
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    rows = type(db).get_all_vm_acls(db).get('cluster_a', {})
+    assert rows['200']['users'] == ['cust'] and '150' not in rows, rows
+
+
+def test_a_failed_grant_is_said_and_audited_and_leaves_no_row(api, mgr, monkeypatch):
+    """The customer would never see the container, and was told it was created. It cannot be
+    removed while PVE's task runs, so the hoster learns of it from the audit log."""
+    import json
+    import pegaprox.utils.audit as audit
+    from pegaprox.core.db import get_db
+    db = get_db()
+    audits = []
+    monkeypatch.setattr(audit, 'log_audit', lambda user, action, details=None, **kw: audits.append((action, details)))
+
+    def commit_fails(cluster_id, vmid, data):
+        db.conn.execute('INSERT OR REPLACE INTO vm_acls (cluster_id, vmid, users, permissions, inherit_role) '
+                        'VALUES (?, ?, ?, ?, 1)', (cluster_id, vmid, json.dumps(data['users']), '[]'))
+        raise RuntimeError('database is locked')
+    monkeypatch.setattr(db, 'save_vm_acl', commit_fails)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == ({'error': 'The container was created (CT 200), but it could not be added to your account - '
+                             'contact your administrator'}, 500), res
+    assert [d for a, d in audits if a == 'portal.ct_create_failed' and 'left without an owner' in d], audits
+    assert not [a for a, _ in audits if a == 'portal.ct_created'], audits
+    db.conn.commit()
+    assert '200' not in db.get_all_vm_acls().get('cluster_a', {})
 
 
 # --- a quota that cannot be checked ---------------------------------------------------------------
