@@ -63,7 +63,7 @@
         .badge-running { background: rgba(63,185,80,0.15); color: #3fb950; }
         .badge-stopped { background: rgba(139,148,158,0.15); color: #8b949e; }
         .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; z-index: 100; backdrop-filter: blur(4px); }
-        .toast { position: fixed; top: 16px; right: 16px; padding: 10px 18px; border-radius: 8px; font-size: 13px; z-index: 200; color: white; animation: fadeIn 0.25s; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
+        .toast { position: fixed; top: 16px; right: 16px; max-width: min(28rem, calc(100vw - 32px)); padding: 10px 18px; border-radius: 8px; font-size: 13px; z-index: 200; color: white; animation: fadeIn 0.25s; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(-8px); } }
         .login-bg { background: radial-gradient(ellipse at 50% 0%, rgba(229,112,0,0.08) 0%, transparent 60%); }
         .login-card { box-shadow: 0 8px 32px rgba(0,0,0,0.4); }
@@ -200,14 +200,14 @@ async function api(url,opt={}){
     try{const r=await fetch(url,{...opt,headers:h,credentials:'include'});if(r.status===401){logout();return null;}return r;}catch(e){return null;}
 }
 
-function toast(m,t='info'){
+function toast(m,t='info',ms=3500){
     const colors={error:'#da3633',success:'#238636',info:'#1f6feb'};
     const e=document.createElement('div');
     e.className='toast';
     e.style.background=colors[t]||colors.info;
     e.textContent=m;
     document.body.appendChild(e);
-    setTimeout(()=>e.remove(),3500);
+    setTimeout(()=>e.remove(),ms);
 }
 
 function formatUptime(s){
@@ -700,9 +700,9 @@ function renderModal(){
 function pCreateCt(){S.modal={type:'createct'};render();}
 function renderCreateCtModal(){
     const o=S.ctOpts||{}, tmpls=o.templates||[], q=o.quota||{}, u=o.usage||{};
-    const qv=q.max_vms||q.vms, qc=q.max_cores||q.cores, qm=q.max_memory_gb||q.memory_gb;
-    const uv=u.vms||u.used_vms||0, uc=u.cores||u.used_cores||0, um=Math.round(u.memory_gb||u.used_memory_gb||0);
-    const quotaLine=(qv||qc||qm)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota — VMs ${uv}/${qv||'∞'} · Cores ${uc}/${qc||'∞'} · Mem ${um}/${qm||'∞'} GB</div>`:'';
+    const qv=q.max_vms||q.vms, qc=q.max_cores||q.cores, qm=q.max_memory_gb||q.memory_gb, qd=q.max_disk_gb||q.disk_gb;
+    const uv=u.vms||u.used_vms||0, uc=u.cores||u.used_cores||0, um=Math.round(u.memory_gb||u.used_memory_gb||0), ud=Math.round(u.disk_gb||u.used_disk_gb||0);
+    const quotaLine=(qv||qc||qm||qd)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota - VMs ${uv}/${qv||'∞'} · Cores ${uc}/${qc||'∞'} · Mem ${um}/${qm||'∞'} GB · Disk ${ud}/${qd||'∞'} GB</div>`:'';
     const inp='padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px';
     return`<div class="modal-backdrop" onclick="closeModal()">
     <div class="card modal-card" onclick="event.stopPropagation()" style="max-width:460px;width:100%">
@@ -747,9 +747,11 @@ async function submitCreateCt(){
 function pCreateVm(){S.modal={type:'createvm'};render();}
 function renderCreateVmModal(){
     const o=S.vmOpts||{}, tmpls=o.templates||[], q=o.quota||{}, u=o.usage||{};
-    const quotaLine=(q.vms||q.cores||q.memory_gb)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota — VMs ${u.vms||0}/${q.vms||'∞'} · Cores ${u.cores||0}/${q.cores||'∞'} · Mem ${Math.round(u.memory_gb||0)}/${q.memory_gb||'∞'} GB</div>`:'';
-    // the disk can't be smaller than the template's, so the minimum follows the picked one (pVmTpl)
+    const quotaLine=(q.vms||q.cores||q.memory_gb||q.disk_gb)?`<div class="text-xs mt-1" style="color:var(--muted)">Quota - VMs ${u.vms||0}/${q.vms||'∞'} · Cores ${u.cores||0}/${q.cores||'∞'} · Mem ${Math.round(u.memory_gb||0)}/${q.memory_gb||'∞'} GB · Disk ${Math.round(u.disk_gb||0)}/${q.disk_gb||'∞'} GB</div>`:'';
+    // the disk can't be smaller than the template's, so the minimum follows the picked one (pVmTpl);
+    // max_disk_gb is for all of the VM's disks, so the template's other disks lower the maximum
     const diskMin=t=>Math.max(1,t.disk_gb||1), minDisk=tmpls.length?diskMin(tmpls[0]):1;
+    const diskMax=t=>Math.max(diskMin(t),t.disk_max_gb||o.max_disk_gb||32), maxDisk=tmpls.length?diskMax(tmpls[0]):(o.max_disk_gb||32);
     // vCPUs = cores x the template's sockets, and max_cores caps the vCPUs
     const maxCores=t=>Math.max(1,Math.floor((o.max_cores||2)/(t.sockets||1))), coresMax=tmpls.length?maxCores(tmpls[0]):(o.max_cores||2);
     return`<div class="modal-bg" onclick="closeModal()">
@@ -761,7 +763,7 @@ function renderCreateVmModal(){
         ${tmpls.length===0?`<div style="text-align:center;padding:20px;color:var(--muted)"><p>No templates available</p><p class="text-xs mt-2">Try again shortly, or ask your administrator to allow VM templates.</p></div>`:`
         <div class="space-y-3">
             <div><label for="vmT" class="text-xs" style="color:var(--muted)">Template</label>
-                <select id="vmT" class="input text-sm" onchange="pVmTpl()">${tmpls.map(t=>`<option value="${esc(''+t.vmid)}" data-disk="${diskMin(t)}" data-cores="${maxCores(t)}">${esc(t.name)}${t.disk_gb?` (${esc(''+t.disk_gb)} GB)`:''}${(t.sockets||1)>1?` · ${esc(''+t.sockets)} sockets`:''}</option>`).join('')}</select></div>
+                <select id="vmT" class="input text-sm" onchange="pVmTpl()">${tmpls.map(t=>`<option value="${esc(''+t.vmid)}" data-disk="${diskMin(t)}" data-diskmax="${diskMax(t)}" data-cores="${maxCores(t)}">${esc(t.name)}${t.disk_gb?` (${esc(''+t.disk_gb)} GB${t.other_disks_gb?` + ${esc(''+t.other_disks_gb)} GB on other disks`:''})`:''}${(t.sockets||1)>1?` · ${esc(''+t.sockets)} sockets`:''}</option>`).join('')}</select></div>
             <div><label for="vmH" class="text-xs" style="color:var(--muted)">Hostname</label>
                 <input id="vmH" class="input text-sm" placeholder="my-vm"></div>
             <div style="display:flex;gap:8px">
@@ -769,8 +771,8 @@ function renderCreateVmModal(){
                     <input id="vmC" type="number" min="1" max="${coresMax}" value="1" class="input text-sm"></div>
                 <div style="flex:1"><label for="vmM" class="text-xs" style="color:var(--muted)">RAM MB (512-${o.max_memory_mb||2048})</label>
                     <input id="vmM" type="number" min="512" max="${o.max_memory_mb||2048}" value="${Math.min(1024,o.max_memory_mb||2048)}" class="input text-sm"></div>
-                <div style="flex:1"><label id="vmDL" for="vmD" class="text-xs" style="color:var(--muted)">Disk GB (${minDisk}-${o.max_disk_gb||32})</label>
-                    <input id="vmD" type="number" min="${minDisk}" max="${o.max_disk_gb||32}" value="${minDisk}" class="input text-sm"></div>
+                <div style="flex:1"><label id="vmDL" for="vmD" class="text-xs" style="color:var(--muted)">Disk GB (${minDisk}-${maxDisk})</label>
+                    <input id="vmD" type="number" min="${minDisk}" max="${maxDisk}" value="${minDisk}" class="input text-sm"></div>
             </div>
             <div><label for="vmU" class="text-xs" style="color:var(--muted)">Login user name</label>
                 <input id="vmU" class="input text-sm" placeholder="admin" autocomplete="off"></div>
@@ -784,8 +786,8 @@ function renderCreateVmModal(){
     </div></div>`;
 }
 function pVmTpl(){
-    const g=id=>document.getElementById(id), d=g('vmD'), opt=g('vmT').selectedOptions[0], m=+opt.dataset.disk;
-    d.min=m;if(+d.value<m)d.value=m;g('vmDL').textContent=`Disk GB (${m}-${d.max})`;
+    const g=id=>document.getElementById(id), d=g('vmD'), opt=g('vmT').selectedOptions[0], m=+opt.dataset.disk, mx=+opt.dataset.diskmax||+d.max;
+    d.min=m;d.max=mx;if(+d.value<m)d.value=m;if(+d.value>mx)d.value=mx;g('vmDL').textContent=`Disk GB (${m}-${mx})`;
     const ci=g('vmC'), mc=+opt.dataset.cores||1;
     ci.max=mc;if(+ci.value>mc)ci.value=mc;g('vmCL').textContent=`Cores (1-${mc})`;
 }
@@ -797,12 +799,21 @@ async function submitCreateVm(){
         password:g('vmP').value||'',ssh_key:(g('vmK').value||'').trim()};
     const b=g('vmBtn'), m=S.modal;if(b){b.disabled=true;b.textContent='Creating…';}
     const r=await api(`${P}/vm/create`,{method:'POST',body});
-    if(r){const d=await r.json().catch(()=>({}));
-        if(r.ok&&d.success){toast(`VM "${d.hostname}" created (VM ${d.vmid})`,'success');
-            if(d.quota_warning)toast(`Note: you are now over your quota (${(d.quota_warning.violations||[]).join(', ')})`,'info');
-            if(S.modal===m){S.modal=null;render();}setTimeout(()=>{if(S.screen==='dashboard'&&!S.modal)loadVMs();},2500);return;}
-        toast(d.error||'Create failed','error');}
-    else toast('Create failed','error');
+    if(S.screen!=='dashboard')return;   // logged out meanwhile
+    const d=r?await r.json().catch(()=>null):null;
+    if(r&&r.ok&&d&&d.success){toast(`VM "${d.hostname}" created (VM ${d.vmid})`,'success');
+        if(d.quota_warning)toast(`Note: you are now over your quota (${(d.quota_warning.violations||[]).join(', ')})`,'info');
+        if(S.modal===m){S.modal=null;render();}setTimeout(()=>{if(S.screen==='dashboard'&&!S.modal)loadVMs();},2500);return;}
+    if(!d||typeof d!=='object'||(!r.ok&&!d.error)){
+        // No answer from PegaProx (it always says why it refused): the connection dropped, or a
+        // proxy in front of it stopped waiting. The create goes on without the browser and may
+        // still finish, so the dialog closes: trying again now would start a second VM.
+        if(S.modal===m){S.modal=null;render();}
+        toast('No answer in time, but your VM may still be created and added to your list. Wait a few minutes and check your VM list before you try again.','info',15000);
+        return;
+    }
+    if(r.status===429)toast('Two VMs are already being created for your account. Wait until one of them is done, then try again.','error',8000);
+    else toast(d.error||'Create failed','error');
     if(b){b.disabled=false;b.textContent='Create VM';}
 }
 
