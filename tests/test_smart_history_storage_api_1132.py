@@ -1036,7 +1036,8 @@ def test_a_change_lands_and_is_audited_only_once_the_save_passed_its_checks(api,
 def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, seed, db, monkeypatch):
     """The restore wrote the server settings and audited a turn of the switch from what it
     meant to write, also where the save failed. The switch and the interval now land after
-    the rest did, and a save that failed is an error of the restore."""
+    the rest did, and a save that failed is an error of the restore, which asks for none of
+    the secrets the settings left empty."""
     import io
     import pegaprox.api.settings as settings_api
     from test_sec_low_migrations import _ADMIN_PW, _BACKUP_PW, _admin_with_password
@@ -1044,7 +1045,8 @@ def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, s
     admin = _admin_with_password(api, seed)
     monkeypatch.setattr(settings_api, 'save_server_settings', lambda settings: False)
     data = {'version': 'test', 'export_date': '2026-12-01T10:00:00',
-            'server_settings': {'smart_history_enabled': True, 'smart_history_interval': 30}}
+            'server_settings': {'smart_history_enabled': True, 'smart_history_interval': 30,
+                                'smtp_host': 'mail.example', 'smtp_user': 'alerts', 'smtp_password': ''}}
     blob = settings_api._encrypt_backup(json.dumps(data), _BACKUP_PW)
     for mode in ('merge', 'overwrite'):
         r = admin.post('/api/config/restore', content_type='multipart/form-data',
@@ -1053,6 +1055,7 @@ def test_a_restore_whose_settings_did_not_land_changes_and_audits_nothing(api, s
         assert r.status_code == 200, r.get_data(as_text=True)[:300]
         assert 'Server settings: could not be saved' in r.get_json()['errors'], (mode, r.get_json())
         assert 'server_settings' not in r.get_json()['restored'], (mode, r.get_json())
+        assert 'secrets_to_enter' not in r.get_json(), (mode, r.get_json())
     assert _settings() == (False, 15)
     assert db.get_audit_log(limit=20, action='settings.smart_history') == []
 
