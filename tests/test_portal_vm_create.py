@@ -9,6 +9,8 @@ check that:
     config decides the boot disk, the vCPUs (cores x sockets) and the disk the quota counts; a
     template with its own Cloud-Init user data is refused, and the VM keeps neither the template's
     vcpus nor its SSH keys, as the clone's own config shows them after the clone,
+  - the template is the hoster's own (no ACL row, no tenant's VMID range, no pool), asked when
+    the create starts and again right before the clone,
   - the VMID comes from the tenant's range, and two creates at once never get the same one,
   - the quota check happens under the portal's lock and the quota lock
     (rbac.quota_tenant_lock), and the clone after both are released; the holds give way to a
@@ -394,6 +396,61 @@ def test_an_acl_table_that_cannot_be_read_offers_nothing_and_is_a_503(api, estat
     assert out['templates'] == [], out
     assert res == ({'error': 'Cannot read the templates right now - try again shortly'}, 503), res
     estate['cluster_a'].clone_vm.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['acl', 'tenant_range', 'pool', 'gone', 'unread'])
+def test_whose_template_it_is_is_asked_again_right_before_the_clone(api, estate, seed, monkeypatch, quota,
+                                                                    caplog, change):
+    """The first check runs before the locks, the quota check and the VMID pick. What changes
+    after it (here: while the VMID is picked) still stops the clone, and the create leaves no
+    hold, no VMID and no slot behind."""
+    m = estate['cluster_a']
+    rbac.get_vm_acls()   # cached: the second check has to read the table
+    real_pick, picked = target_vmid.pick, []
+
+    def pick(*a, **kw):
+        got = real_pick(*a, **kw)
+        picked.append(got)
+        if change == 'acl':
+            seed.vm_acl('cluster_a', 9000, ['mallory'])
+        elif change == 'tenant_range':
+            seed.db.save_tenant('t_other', {'name': 't_other', 'clusters': ['cluster_a'],
+                                            'vmid_range_start': 9000, 'vmid_range_end': 9099})
+        elif change == 'pool':
+            m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, pool='other-customer')]
+        elif change == 'gone':
+            m.get_vm_resources.return_value = []
+        else:
+            m.get_vm_resources.return_value = UnreadList('timeout')
+        return got
+    monkeypatch.setattr(target_vmid, 'pick', pick)
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert picked == [(105, None)], picked   # the first check let it through
+    if change == 'unread':
+        assert res == ({'error': 'Cannot read the templates right now - try again shortly'}, 503), res
+    else:
+        assert res == ({'error': 'Selected template is not allowed'}, 400), res
+    m.clone_vm.assert_not_called()
+    if change in ('acl', 'tenant_range', 'pool'):
+        assert 'template 9000 is left out' in caplog.text
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
+    assert portal._vm_creates_running == {}
+
+
+def test_the_template_asked_again_is_cloned_when_nothing_changed(api, estate, monkeypatch):
+    """The second check reads the guest list fresh, as the first one does."""
+    m = estate['cluster_a']
+    reads = []
+    m.get_vm_resources.side_effect = lambda max_age=0: (reads.append(max_age), [TEMPLATE_ROW])[1]
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        res = portal._create_vm()
+
+    assert not isinstance(res, tuple) and res['success'] is True, res
+    assert reads == [0, 0], reads
 
 
 # --- what the customer sends ------------------------------------------------------------------

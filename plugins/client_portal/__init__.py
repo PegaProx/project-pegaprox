@@ -1407,7 +1407,8 @@ def _create_vm():
 
 
 def _clone_for_customer(username, tenant_id, vc, form):
-    """_create_vm from the template check on, in one of the tenant's slots."""
+    """_create_vm from the template check on, in one of the tenant's slots. Whose template it is
+    is asked twice: in the template check, and once more right before the clone."""
     from pegaprox.utils import rbac
     template, hostname = form['template'], form['hostname']
     cluster_id = vc['cluster_id']; node = vc['node']
@@ -1508,6 +1509,16 @@ def _clone_for_customer(username, tenant_id, vc, form):
             return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
     try:
+        # MK Dec 2026 - whose template it is was asked before the locks, the quota check and the
+        # VMID pick, and those can take a while. Asked again here, as close to the clone as it
+        # gets, on a fresh read of the ACL table, the tenant table and the template's row.
+        try:
+            still_ours = template in _vm_templates(mgr, dict(vc, templates=[template]), max_age=0)
+        except Exception:
+            logging.exception('[client_portal] could not check the template again before the clone')
+            return {'error': 'Cannot read the templates right now - try again shortly'}, 503
+        if not still_ours:
+            return {'error': 'Selected template is not allowed'}, 400
         if quota_warning:
             log_audit(username, 'tenant.quota_warning', f"{what}: {quota_warning['message']}", cluster=cluster_name)
         full = bool(vc.get('full_clone', True))
