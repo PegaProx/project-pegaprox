@@ -11,6 +11,11 @@ lowest o2cb number. Then df and the superblock of every node and their kernel li
 node that still shows the old size fails the job by name, but the row takes the new size
 (it is the truth on disk) and MIN_SIZE goes out. A failing tunefs says whether anything grew.
 
+The superblock is a read of the device, which can lag the kernel for a while after tunefs:
+in the lab the step's read right after a grow that went through gave 1323 GiB where every
+node had 1424, and the job named both. The job names the size verify measured, never that
+read, and verify reads the superblock again with df until its wait is over.
+
 MK Dec 2026
 """
 import pytest
@@ -141,6 +146,48 @@ def test_one_node_that_still_shows_the_old_size_fails_by_name_but_the_row_moves(
     assert row['state'] == 'failed' and 'node3' in row['error'] and 'grew to 150.0 GiB' in row['error']
     assert _row()['size_bytes'] == 150 * GIB
     assert _conf_min(env, 'node1') == 150 * GIB
+
+
+def _steps(row):
+    return [(s['step'], s['state'], s['message']) for s in row['steps']]
+
+
+def test_a_grow_that_went_through_names_what_every_node_shows_not_the_device_read(env):
+    _grown(env, 150 * GIB)
+    # what debugfs.ocfs2 read of the device right after tunefs: one group behind
+    G.state(env.c)['clusters_read'] = 140 * 1024
+    row = run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})
+    assert row['state'] == 'done', row
+    steps = _steps(row)
+    assert ('tunefs', 'ok', 'tunefs.ocfs2 ended with exit 0 on node1') in steps, steps
+    assert ('verify', 'ok', 'Every node shows 150.0 GiB') in steps
+    said = ' '.join(m for _s, _st, m in steps)
+    assert str(140 * 1024) not in said and '140.0 GiB' not in said and 'clusters' not in said, said
+
+
+@pytest.mark.parametrize('reads, state', [(2, 'done'), (99, 'failed')])
+def test_a_superblock_that_lags_is_read_again_with_df(env, monkeypatch, reads, state):
+    _grown(env, 150 * GIB)
+    real_on = FL._on
+    lag = {'node2': reads}
+
+    def on(shells, nodes, call):
+        got = real_on(shells, nodes, call)
+        # only the reads after tunefs: the plan and the recheck read it too
+        if call.step == 'superblock' and any(c[1] == 'grow:tunefs' for c in env.c.calls):
+            for n in nodes:
+                if lag.get(n):
+                    lag[n] -= 1
+                    got[n] = dict(got[n], fs_size_bytes=140 * GIB)
+        return got
+    monkeypatch.setattr(FL, '_on', on)
+    row = run_job(env, 'datastore-grow', {'storeid': 'ocfsdata'})
+    assert row['state'] == state, row
+    if state == 'done':
+        assert lag == {'node2': 0} and ('verify', 'ok', 'Every node shows 150.0 GiB') in _steps(row)
+    else:
+        assert 'node2 still shows otherwise (its superblock reads 140.0 GiB)' in row['error'], row['error']
+    assert _row()['size_bytes'] == 150 * GIB
 
 
 def test_a_kernel_line_about_the_device_since_the_measure_fails_the_node(env):

@@ -419,7 +419,13 @@ def _grow_files(run, shells, d, ds, row, la_changed):
 
 
 def _verify_grow(run, shells, d, ds, target, since):
-    """{node: why} of the nodes that do not show the new size, after DF_WAIT at most."""
+    """{node: why} of the nodes that do not show the new size in df and in the superblock,
+    after DF_WAIT at most.
+
+    MK Dec 2026 - the superblock is a read of the device, where the last groups tunefs added
+    can sit in the journal for a while after it ended: in the lab the read right after a grow
+    that went through gave 1323 GiB of 1424. It is read again with df until DF_WAIT, never
+    once only."""
     nodes = sorted(shells)
     left = {n: 'not looked at' for n in nodes}
     orphans = {}
@@ -438,7 +444,11 @@ def _verify_grow(run, shells, d, ds, target, since):
             elif r['kmsg']:
                 left[n] = f"the kernel logged {r['kmsg']} line(s) about the device: {r['kmsg_lines'][0]}"
             else:
-                left.pop(n)
+                sb = FL._on(shells, [n], ocfs2_steps.superblock(ds['wwid']))[n]
+                if not sb.get('ok') or sb.get('fs_size_bytes') != target:
+                    left[n] = f"its superblock reads {FL._gib(sb.get('fs_size_bytes'))}"
+                else:
+                    left.pop(n)
         if not left or waited >= DF_WAIT:
             break
         FL._sleep(DF_EVERY)
@@ -447,10 +457,6 @@ def _verify_grow(run, shells, d, ds, target, since):
         # the orphan scan of these kernels, not the grow: a note
         run.log('verify', 'ok', 'Refused reads of a deleted inode the orphan scan finds, no error of the device: '
                 + ', '.join(f'{n} {k}' for n, k in sorted(orphans.items())))
-    sbs = FL._on(shells, [n for n in nodes if n not in left], ocfs2_steps.superblock(ds['wwid']))
-    for n, r in sbs.items():
-        if not r.get('ok') or r.get('fs_size_bytes') != target:
-            left[n] = f"its superblock reads {FL._gib(r.get('fs_size_bytes'))}"
     return left
 
 
@@ -513,7 +519,9 @@ def run_grow(run, plan):
                             f'names it with the way out.'}.get(res.get('dlmfs'), '')
             raise nodejobs.StepFailed(step, f"tunefs.ocfs2 ended with exit {t.get('rc')} on {tnode}: {grew}.{left} "
                                             f"{res.get('error') or ''}".strip())
-        run.log(step, 'ok', f"tunefs.ocfs2 grew {sid} to {res['clusters']} clusters on {tnode}")
+        # MK Dec 2026 - no size in this line: the count the step reads of the device right after
+        # tunefs can lag what every node has, and the verify step names the size it measured
+        run.log(step, 'ok', f'tunefs.ocfs2 ended with exit 0 on {tnode}')
         # a step after this one that fails ends a job whose filesystem grew
         trail.settled = f'{sid} grew to {FL._gib(target)} on disk'
         step = 'verify'

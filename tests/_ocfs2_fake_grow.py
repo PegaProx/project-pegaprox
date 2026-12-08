@@ -11,8 +11,8 @@ state(c) holds, per cluster:
              the refused reads of a deleted inode the node logged
   tunefs_rc  an exit code tunefs.ocfs2 ends with instead of 0, clusters_left what it left
              (what df shows after it); clusters_read what debugfs.ocfs2 reads of the device
-             right after it, when that is behind; dlmfs what became of the lock domain it
-             left in dlmfs (none, removed or kept)
+             right after it, when that is behind (after a cut and after a whole grow); dlmfs
+             what became of the lock domain it left in dlmfs (none, removed or kept)
   order      the node of each resize, in the order they came
 
 Every call is in c.calls as (node, 'grow:<action>', doc). The answer is the one the real
@@ -109,7 +109,8 @@ def answer(shell, doc):
             return shell._frame('grow', lines, 'failed')
         st['fs'] = blocks * 4096
         N.SIZES[N.DATA] = st['fs']
-        lines += ['tunefs rc 0', f"clusters {st['fs'] // MIB}"]
+        read = st.get('clusters_read') if st.get('clusters_read') is not None else st['fs'] // MIB
+        lines += ['tunefs rc 0', f'clusters {read}']
     return shell._frame('grow', lines + _facts(shell, g, st))
 
 
