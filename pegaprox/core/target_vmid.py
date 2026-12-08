@@ -20,8 +20,9 @@ with 'unique', one used before (pve-guest-common, assert_id_satisfies_next_id_se
 
 Proxmox VE reserves nothing for an id it answers. An id a migration of this process is about
 to create is held here while that migration runs, so two of them never get the same one and
-an automatic pick steps over an id another migration was given. The client portal's VM create
-picks and holds its id here too (pick), so it never takes one a migration was promised.
+an automatic pick steps over an id another migration was given. The client portal's VM and
+container creates pick and hold their ids here too (pick), so they never take one a migration
+was promised.
 """
 
 import logging

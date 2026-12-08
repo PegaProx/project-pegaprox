@@ -189,7 +189,10 @@ def test_the_portal_password_reaches_pve(api, seed, monkeypatch):
                        VALUES (?, ?, '192.0.2.10', 'root@pam', 'x')''', ('cluster_p', 'cluster_p'))
     seed.tenant('t_cust', ['cluster_p'])
     seed.user('cust', role='user', tenant_id='t_cust')
-    _m, transport = _pve(api, 'cluster_p')
+    m, transport = _pve(api, 'cluster_p')
+    # the portal picks the container's id from PVE's next one
+    m._api_get.side_effect = lambda url, **kw: types.SimpleNamespace(
+        status_code=200, json=lambda: {'data': '905'})
     import pegaprox.utils.rbac as rbac
     monkeypatch.setattr(rbac, 'tenants_db', {}, raising=False)
     monkeypatch.setattr(portal, '_load_config', lambda: {
@@ -203,7 +206,7 @@ def test_the_portal_password_reaches_pve(api, seed, monkeypatch):
         res = portal._create_ct()
     assert not isinstance(res, tuple) and res.get('success') is True, res
     [sent] = _creates(transport)
-    assert sent['password'] == ['portal-chosen-pw']
+    assert sent['password'] == ['portal-chosen-pw'] and sent['vmid'] == ['905']
 
 
 # --- the credential goes to PVE as given, or the request is refused ------------------------------
@@ -288,7 +291,10 @@ def _portal_create(api, seed, monkeypatch, body):
                        VALUES (?, ?, '192.0.2.10', 'root@pam', 'x')''', ('cluster_p', 'cluster_p'))
     seed.tenant('t_cust', ['cluster_p'])
     seed.user('cust', role='user', tenant_id='t_cust')
-    _m, transport = _pve(api, 'cluster_p')
+    m, transport = _pve(api, 'cluster_p')
+    # the portal picks the container's id from PVE's next one
+    m._api_get.side_effect = lambda url, **kw: types.SimpleNamespace(
+        status_code=200, json=lambda: {'data': '905'})
     import pegaprox.utils.rbac as rbac
     monkeypatch.setattr(rbac, 'tenants_db', {}, raising=False)
     monkeypatch.setattr(portal, '_load_config', lambda: {

@@ -18,6 +18,7 @@ default-tenant account (get_user_clusters answers None, "all clusters") is untou
 Aikido ai_pentest 700489393. MK
 """
 import contextlib
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -38,6 +39,14 @@ def _cfg(target_cluster):
             'storage': 'local-lvm', 'bridge': 'vmbr0',
         },
     }
+
+
+def _next_id(url, **kw):
+    """PVE's GET /cluster/nextid, which the container's id is picked from: 200"""
+    r = MagicMock()
+    r.status_code = 200 if url.endswith('/cluster/nextid') else 404
+    r.json.return_value = {'data': '200'}
+    return r
 
 
 @contextlib.contextmanager
@@ -61,6 +70,8 @@ def estate(api, seed, monkeypatch):
     for cid in ('cluster_a', 'cluster_b'):
         m = api.make_fake_manager(cid)
         m.is_connected = True
+        m.host, m.api_port = '10.0.0.1', 8006
+        m._api_get.side_effect = _next_id
         m.create_container.return_value = {'success': True, 'vmid': 200}
         api.set_manager(cid, m)
         made.append(m)

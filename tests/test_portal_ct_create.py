@@ -4,17 +4,21 @@ The customer picks a whitelisted template, cores, memory, disk, a hostname and t
 password; the hoster's ct_create config fixes the rest. These tests check what the form
 refuses before anything reaches PVE: a number that is not finite (JSON's Infinity) and a
 password shaped like a crypt() hash, which PVE would store as that hash. That an SSH key sent
-along never reaches PVE: the form has no key field. And that the
+along never reaches PVE: the form has no key field. That the container's id comes from the
+tenant's VMID range (PVE's next id without one), held in the core registry until PVE has the
+container, past ids another create holds. And that the
 quota counts the container from the check on: two holds under rbac.quota_tenant_lock, as the
 portal VM create takes them, the size traded for a grow hold once PVE has the container. A
 quota that cannot be checked (the check failed open, or could not read the tenant table; a
 cluster it counts did not answer, in block mode) is a 503, as for the VM create.
 """
 import contextlib
+from unittest.mock import MagicMock
 
 import pytest
 
 import plugins.client_portal as portal
+from pegaprox.core import target_vmid
 from pegaprox.utils import rbac
 
 
@@ -41,6 +45,27 @@ def _as(api, username, body):
         yield
 
 
+def _answer(status=200, data=None):
+    r = MagicMock()
+    r.status_code = status
+    r.json.return_value = {'data': data}
+    r.text = ''
+    return r
+
+
+def _nextid(taken=()):
+    """PVE's GET /cluster/nextid: 200 as the next id, and with ?vmid=N a 400 for an id it
+    refuses (taken), else N."""
+    def get(url, **kw):
+        if '/cluster/nextid' not in url:
+            return _answer(404)
+        if '?vmid=' in url:
+            v = int(url.rsplit('=', 1)[1])
+            return _answer(400) if v in taken else _answer(data=str(v))
+        return _answer(data='200')
+    return get
+
+
 @pytest.fixture
 def mgr(api, seed, monkeypatch):
     seed.db.execute('''INSERT INTO clusters (id, name, host, user, pass_encrypted)
@@ -49,13 +74,17 @@ def mgr(api, seed, monkeypatch):
     seed.user('cust', role='user', tenant_id='t_cust')
     m = api.make_fake_manager('cluster_a')
     m.is_connected = True
+    m.host, m.api_port = '10.0.0.1', 8006
     m.get_vm_resources.return_value = []
+    m._api_get.side_effect = _nextid()
     m.create_container.return_value = {'success': True, 'vmid': 200, 'task': 'UPID:pve1:create'}
     api.set_manager('cluster_a', m)
     import pegaprox.utils.rbac as rbac
     monkeypatch.setattr(rbac, 'tenants_db', {}, raising=False)
     monkeypatch.setattr(portal, '_load_config', _cfg)
-    return m
+    target_vmid.reset_for_tests()
+    yield m
+    target_vmid.reset_for_tests()
 
 
 def test_the_form_as_sent_creates_the_container(api, mgr):
@@ -197,6 +226,102 @@ def test_a_create_that_fails_leaves_no_hold(api, mgr, seed, fail):
             assert isinstance(res, tuple) and res[1] in (500, 503), res
 
     assert _holds() == []
+    assert target_vmid.claimed('cluster_a') == set()
+
+
+# --- the container's id --------------------------------------------------------------------------
+
+def _range(seed, start=3000, end=3099, **quota):
+    seed.db.save_tenant('t_cust', dict({'name': 't_cust', 'clusters': ['cluster_a'],
+                                        'vmid_range_start': start, 'vmid_range_end': end}, **quota))
+
+
+def _create_as_asked(mgr):
+    """create_container as the manager does it: under the id asked for, else PVE's next one (200
+    here). Records who held the id here while PVE created the container."""
+    held = []
+
+    def create(node, config):
+        vmid = config.get('vmid') or 200
+        held.append(target_vmid.holder('cluster_a', vmid))
+        return {'success': True, 'vmid': vmid, 'task': 'UPID:pve1:create'}
+    mgr.create_container.side_effect = create
+    return held
+
+
+def test_the_container_id_comes_from_the_tenant_range(api, mgr, seed):
+    """PVE's next id (200 here) knows nothing of the tenant's range: the container would land
+    outside it, maybe inside another tenant's."""
+    _range(seed)
+    mgr.get_vm_resources.return_value = [{'vmid': 3000, 'type': 'lxc', 'node': 'pve1'}]
+    held = _create_as_asked(mgr)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['vmid'] == 3001, res
+    assert len(held) == 1 and str(held[0]).startswith('portal-ct:'), held
+    assert target_vmid.claimed('cluster_a') == set()
+
+
+def test_without_a_range_the_container_takes_the_cluster_next_id(api, mgr):
+    held = _create_as_asked(mgr)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['vmid'] == 200, res
+    assert str(held[0]).startswith('portal-ct:') and target_vmid.claimed('cluster_a') == set()
+
+
+@pytest.mark.parametrize('ranged', [False, True], ids=['pve_next_id', 'tenant_range'])
+@pytest.mark.parametrize('owner', ['task:esxi-1', 'portal-vm:6f1c'], ids=['esxi_migration', 'portal_vm_create'])
+def test_an_id_another_create_holds_is_skipped(api, mgr, seed, ranged, owner):
+    """An ESXi migration or a portal VM create that is still cloning holds an id PVE does not
+    know yet."""
+    if ranged:
+        _range(seed)
+    promised = 3000 if ranged else 200
+    assert target_vmid.claim('cluster_a', promised, owner, lambda: True) is None
+    _create_as_asked(mgr)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['vmid'] == promised + 1, res
+    assert target_vmid.holder('cluster_a', promised) == owner
+    assert target_vmid.claimed('cluster_a') == {promised}
+
+
+def test_an_id_pve_refuses_in_the_range_is_stepped_over(api, mgr, seed):
+    _range(seed)
+    mgr._api_get.side_effect = _nextid(taken=(3000, 3001))
+    _create_as_asked(mgr)
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert not isinstance(res, tuple) and res['vmid'] == 3002, res
+
+
+def test_a_full_range_is_a_403_and_creates_nothing(api, mgr, seed):
+    _range(seed, 3000, 3001, quota_enforcement='block', quota_max_vms=5)
+    mgr.get_vm_resources.return_value = [{'vmid': v, 'type': 'lxc', 'node': 'pve1'} for v in (3000, 3001)]
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == ({'error': 'No free container id left in your range - contact your administrator'}, 403), res
+    mgr.create_container.assert_not_called()
+    assert _holds() == [] and target_vmid.claimed('cluster_a') == set()
+
+
+def test_a_guest_list_that_cannot_be_read_picks_no_id_in_the_range(api, mgr, seed, caplog):
+    """Not the range's first id: it may be taken."""
+    from pegaprox.core.manager import UnreadList
+    _range(seed)
+    mgr.get_vm_resources.return_value = UnreadList('timeout')
+    with _as(api, 'cust', CT_FORM):
+        res = portal._create_ct()
+
+    assert res == ({'error': 'Cannot pick a container id right now - try again shortly'}, 503), res
+    mgr.create_container.assert_not_called()
+    assert 'no id for a container of tenant' in caplog.text
 
 
 # --- a quota that cannot be checked ---------------------------------------------------------------

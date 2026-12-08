@@ -976,6 +976,8 @@ def _create_ct():
     # checked in between measured the world without it. Two holds now, as the VM create takes
     # them, under rbac.quota_tenant_lock: the container itself and its size.
     from pegaprox.utils import rbac
+    from pegaprox.core import target_vmid
+    vmid_owner = f'{target_vmid.PORTAL_OWNER}ct:{uuid.uuid4().hex}'
     size = {'cores': cores, 'memory_gb': memory / 1024.0, 'disk_gb': float(disk)}
     holds = []
     with _tenant_create_lock(tenant_id):
@@ -988,6 +990,29 @@ def _create_ct():
                                         add_mem_gb=memory / 1024.0, add_vms=1, add_disk_gb=float(disk))
             if refused:
                 return refused
+
+            # MK Dec 2026 - create_container took PVE's next id, whatever the tenant's VMID range,
+            # so a tenant's container could land outside its range, even inside another tenant's.
+            # Picked as the VM create picks it: in the range (the cluster's next id without one),
+            # confirmed by PVE, and held in the core registry until PVE has the container.
+            mgr = cluster_managers.get(_target_cid)
+            if not mgr or not mgr.is_connected:
+                return {'error': 'Target cluster is currently unavailable'}, 503
+            try:
+                start, end = rbac.tenant_vmid_range(tenant_id)
+                new_vmid, why = target_vmid.pick(mgr, _target_cid, start, end, vmid_owner, lambda: True,
+                                                 tag='[client_portal]')
+            except Exception:
+                logging.exception('[client_portal] could not pick a container id')
+                target_vmid.release(vmid_owner)
+                return {'error': 'Cannot pick a container id right now - try again shortly'}, 503
+            if new_vmid is None:
+                if why:
+                    logging.error(f'[client_portal] no id for a container of tenant {tenant_id!r} on '
+                                  f'{_target_cid}: {why}')
+                    return {'error': 'Cannot pick a container id right now - try again shortly'}, 503
+                return {'error': 'No free container id left in your range - contact your administrator'}, 403
+
             if q.get('quota'):
                 try:
                     holds.append(rbac.quota_hold(tenant_id, _target_cid, {'vms': 1}))
@@ -998,6 +1023,7 @@ def _create_ct():
                     logging.exception('[client_portal] could not hold the quota for the new container')
                     for tok in holds:
                         rbac.quota_release(tok)
+                    target_vmid.release(vmid_owner)
                     return {'error': 'Cannot verify your quota right now - try again shortly'}, 503
 
         cluster_id = _target_cid; node = cc['node']
@@ -1008,6 +1034,7 @@ def _create_ct():
                 return {'error': 'Target cluster is currently unavailable'}, 503
 
             ct_config = {
+                'vmid': new_vmid,
                 'template': template, 'hostname': hostname, 'name': hostname,
                 'memory': memory, 'cores': cores, 'password': password,
                 'storage': cc.get('storage', 'local-lvm'), 'disk_size': str(disk),
@@ -1018,6 +1045,9 @@ def _create_ct():
                 return {'error': res.get('error', 'Container creation failed')}, 500
             new_vmid = res.get('vmid') or ct_config.get('vmid')
         finally:
+            # PVE wrote the container's config before it answered, so the id is taken there now;
+            # on a failure nothing is under it
+            target_vmid.release(vmid_owner)
             if holds and not res.get('success'):
                 for tok in holds:
                     rbac.quota_release(tok)
