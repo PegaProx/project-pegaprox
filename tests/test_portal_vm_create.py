@@ -305,6 +305,66 @@ def test_a_disk_smaller_than_the_template_is_refused(api, estate, monkeypatch):
     estate['cluster_a'].clone_vm.assert_not_called()
 
 
+# --- whose template it is (#1386) -------------------------------------------------------------
+
+@pytest.mark.parametrize('owner', ['acl', 'tenant_range', 'pool'])
+def test_a_template_someone_else_owns_is_not_offered_or_cloned(api, estate, seed, monkeypatch, caplog, owner):
+    """The whitelist holds bare VMIDs. With the hoster's template gone, a tenant can place a
+    template of its own under that id, and every customer would get its disk. One with a VM ACL
+    row, inside a tenant's VMID range or in a pool is not the hoster's. The ACL row comes after
+    the ACL cache was read: the check reads the table."""
+    m = estate['cluster_a']
+    if owner == 'acl':
+        rbac.get_vm_acls()
+        seed.vm_acl('cluster_a', 9000, ['mallory'])
+    elif owner == 'tenant_range':
+        seed.db.save_tenant('t_other', {'name': 't_other', 'clusters': ['cluster_a'],
+                                        'vmid_range_start': 9000, 'vmid_range_end': 9099})
+    else:
+        m.get_vm_resources.return_value = [dict(TEMPLATE_ROW, pool='other-customer')]
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['enabled'] is True and out['templates'] == [], out
+    assert res == ({'error': 'Selected template is not allowed'}, 400), res
+    m.clone_vm.assert_not_called()
+    assert 'template 9000 is left out' in caplog.text
+
+
+def test_the_create_reads_the_guest_list_fresh_for_the_pool(api, estate, monkeypatch):
+    """The form may list from a guest list read up to 30 s ago; the create decides on a fresh one."""
+    m = estate['cluster_a']
+    m.get_vm_resources.side_effect = lambda max_age=0: (
+        [TEMPLATE_ROW] if max_age else [dict(TEMPLATE_ROW, pool='other-customer')])
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert [t['vmid'] for t in out['templates']] == [9000], out
+    assert res == ({'error': 'Selected template is not allowed'}, 400), res
+    m.clone_vm.assert_not_called()
+
+
+def test_an_acl_table_that_cannot_be_read_offers_nothing_and_is_a_503(api, estate, monkeypatch, tmp_path):
+    from pegaprox.core.db import get_db
+
+    def boom():
+        raise RuntimeError('database disk image is malformed')
+    monkeypatch.setattr(get_db(), 'get_all_vm_acls', boom)
+    monkeypatch.setattr(rbac, 'VM_ACLS_FILE', str(tmp_path / 'no-such-file.json'))
+    monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
+    with _as(api, 'cust', VM_FORM):
+        out = portal._vm_create_options()
+        res = portal._create_vm()
+
+    assert out['templates'] == [], out
+    assert res == ({'error': 'Cannot read the templates right now - try again shortly'}, 503), res
+    estate['cluster_a'].clone_vm.assert_not_called()
+
+
 # --- what the customer sends ------------------------------------------------------------------
 
 @pytest.mark.parametrize('body', [[VM_FORM], 'web01', 5], ids=['list', 'string', 'number'])
@@ -786,14 +846,20 @@ def test_what_cannot_be_read_is_a_503(api, estate, monkeypatch, unread):
     if unread == 'guest_list':
         m.get_vm_resources.return_value = UnreadList('timeout')
     elif unread == 'guest_list_at_the_pick':
-        m.get_vm_resources.side_effect = lambda max_age=0: [TEMPLATE_ROW] if max_age else UnreadList('timeout')
+        # the template check reads it first, the VMID pick after it
+        reads = []
+        m.get_vm_resources.side_effect = lambda max_age=0: (
+            reads.append(max_age), [TEMPLATE_ROW] if len(reads) == 1 else UnreadList('timeout'))[1]
     else:
         _template_config(m, status=500)
     monkeypatch.setattr(portal, '_load_config', lambda: _cfg('cluster_a'))
     with _as(api, 'cust', VM_FORM):
         res = portal._create_vm()
 
-    assert isinstance(res, tuple) and res[1] == 503, res
+    said = {'guest_list': 'Cannot read the templates right now - try again shortly',
+            'guest_list_at_the_pick': 'Cannot pick a VM id right now - try again shortly',
+            'template_config': 'Cannot read the template right now - try again shortly'}[unread]
+    assert res == ({'error': said}, 503), res
     m.clone_vm.assert_not_called()
 
 

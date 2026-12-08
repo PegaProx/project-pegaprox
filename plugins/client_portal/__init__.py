@@ -938,18 +938,62 @@ def _create_ct():
     return {'success': True, 'vmid': new_vmid, 'cluster_id': cluster_id, 'hostname': hostname}
 
 
-def _vm_templates(mgr, vc):
-    """The templates from the hoster's list that really are templates on the configured node,
-    as {vmid: row}. Any other id in the list (a normal VM, or one that was deleted) is left
-    out. Raises when the cluster's guest list could not be read: an unread list is not an
-    empty one."""
+def _vm_templates(mgr, vc, max_age=30):
+    """The templates from the hoster's list that really are templates on the configured node
+    and are the hoster's own (_not_the_hosters), as {vmid: row}. Any other id in the list (a
+    normal VM, one that was deleted, one someone else owns) is left out. Raises when the
+    cluster's guest list, the ACL table or the tenant table could not be read: an unread list
+    is not an empty one."""
     allowed = {int(t) for t in (vc.get('templates') or [])}
-    rows = mgr.get_vm_resources(max_age=30)
+    rows = mgr.get_vm_resources(max_age=max_age)
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of the cluster could not be read: {getattr(rows, "text", "")}')
-    return {r['vmid']: r for r in rows or []
-            if r.get('type') == 'qemu' and r.get('template') and r.get('vmid') in allowed
-            and r.get('node') == vc.get('node')}
+    found = {r['vmid']: r for r in rows or []
+             if r.get('type') == 'qemu' and r.get('template') and r.get('vmid') in allowed
+             and r.get('node') == vc.get('node')}
+    for vmid, why in _not_the_hosters(vc['cluster_id'], found).items():
+        logging.warning(f'[client_portal] vm_create template {vmid} is left out: {why}')
+        found.pop(vmid, None)
+    return found
+
+
+def _not_the_hosters(cluster_id, rows):
+    """The templates of rows ({vmid: row}) that belong to someone other than the hoster, as
+    {vmid: why}: one with a VM ACL row, one inside a tenant's VMID range, one in a pool.
+
+    MK Dec 2026 - the whitelist holds bare VMIDs. When the hoster's template is gone (or not
+    made yet), a tenant can put a template of its own under that id, and every portal customer
+    would get its disk. Read fresh, not from the ACL cache."""
+    if not rows:
+        return {}
+    from pegaprox.utils.rbac import load_tenants, store_unavailable
+    acls = load_vm_acls()
+    if store_unavailable(acls):
+        raise RuntimeError('the VM ACL table could not be read')
+    tenants = load_tenants()
+    if store_unavailable(tenants):
+        raise RuntimeError('the tenant table could not be read')
+    granted = {str(v) for v in (acls.get(cluster_id) or {})}
+    ranges = []
+    for tid, t in (tenants or {}).items():
+        try:
+            start, end = int(t.get('vmid_range_start', 0) or 0), int(t.get('vmid_range_end', 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        # the same reading as rbac.tenant_vmid_range
+        if start > 0 and end >= start:
+            ranges.append((tid, start, end))
+    out = {}
+    for vmid, row in rows.items():
+        if str(vmid) in granted:
+            out[vmid] = 'it has a VM ACL row'
+        elif row.get('pool'):
+            out[vmid] = f'it is in the pool {row["pool"]!r}'
+        else:
+            tid = next((tid for tid, start, end in ranges if start <= vmid <= end), None)
+            if tid is not None:
+                out[vmid] = f'it is inside the VMID range of tenant {tid!r}'
+    return out
 
 
 def _template_facts(mgr, node, vmid):
@@ -1116,8 +1160,9 @@ def _vm_form(data, vc):
 
 
 def _vm_template_check(mgr, vc, form):
-    """Whether the form's template can be cloned as asked. The guest list must show it on the
-    hoster's node and in the whitelist. Its live config must still mark it a template and have a
+    """Whether the form's template can be cloned as asked. The guest list, read fresh, must show
+    it on the hoster's node, in the whitelist and as the hoster's own (no ACL row, no tenant's
+    VMID range, no pool). Its live config must still mark it a template and have a
     boot disk with a size= and a Cloud-Init drive, but no cicustom user data, which would replace
     the customer's login. The clone keeps its sockets and gets the cores asked for on each, so
     cores x sockets must not exceed the core cap. The disk asked for must be at least the size of
@@ -1125,7 +1170,7 @@ def _vm_template_check(mgr, vc, form):
     template, cores, disk = form['template'], form['cores'], form['disk']
     max_cores = _vm_caps(vc)[0]
     try:
-        allowed = _vm_templates(mgr, vc)
+        allowed = _vm_templates(mgr, vc, max_age=0)
     except Exception:
         logging.exception('[client_portal] could not list the VM templates')
         return None, ({'error': 'Cannot read the templates right now - try again shortly'}, 503)
@@ -1135,7 +1180,7 @@ def _vm_template_check(mgr, vc, form):
     if facts is None:
         return None, ({'error': 'Cannot read the template right now - try again shortly'}, 503)
     if not facts.get('_template'):
-        # the row above can be 30 s old: the template may have been deleted and its VMID reused
+        # a second read after the row: the template may have been deleted and its VMID reused
         return None, ({'error': 'Selected template is not allowed'}, 400)
     if not facts.get('boot_disk') or not facts.get('cloudinit'):
         return None, ({'error': 'This template has no boot disk or no Cloud-Init drive - contact your administrator'}, 400)
