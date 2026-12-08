@@ -192,3 +192,13 @@ def test_o2cb_start_gets_the_time_of_a_stop_and_the_start():
     assert need >= 720
     assert T.units(['o2cb-start']).timeout > need
     assert T.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']).timeout > need + 300
+
+
+def test_the_san_start_gets_the_time_of_an_o2cb_stop_and_the_run():
+    # o2cb taken offline by hand is stopped first, then the SAN unit runs, a restart as well
+    branch = _branch('san-start')
+    assert '_o2cb_stop' in branch and 'restart' in branch
+    need = sum(_waits(_shell_fn('_o2cb_stop'))) + sum(_waits(branch))
+    assert need >= 720
+    assert T.units(['san-start']).timeout > need
+    assert T.units(['san-start', 'o2cb-start']).timeout > 2 * need

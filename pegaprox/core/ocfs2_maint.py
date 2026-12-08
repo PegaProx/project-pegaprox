@@ -1010,10 +1010,10 @@ def plan_rejoin(p, reaches):
     p.basis.update(datastores=todo, o2cb_offline=offline)
     p.step('release', f'Remove the maintenance marker on {node}')
     if offline:
-        p.step('start', f"o2cb.service is active on {node} but not online in {d['name']}: stop the unit, then start "
-                        f"the SAN unit and o2cb")
+        p.step('start', f"o2cb.service is active on {node} but not online in {d['name']}: stop the unit, then run "
+                        f"the SAN unit and start o2cb")
     else:
-        p.step('start', 'Start the SAN unit and o2cb where they do not run')
+        p.step('start', 'Run the SAN unit where o2cb is stopped, then start o2cb where it does not run')
     p.step('verify', "Check cluster.conf and configfs against the domain's")
     if todo:
         p.step('mount', f"Mount {', '.join(todo)} on {node}")
@@ -1047,9 +1047,10 @@ def rejoin_steps(run, shells, d, node, datastores, stopped=False, trail=None, of
             shells, [node], ocfs2_steps.units(['leave-hold'])), 'Maintenance marker back'))
     step = 'start'
     run.check(step)
-    # o2cb-start stops an o2cb taken offline by hand first (offline: the plan saw one)
+    # san-start stops an o2cb taken offline by hand first (offline: the plan saw one), and runs
+    # the SAN unit again where an earlier run left it active: domain.conf may be newer
     FL._require(run, step, FL._on(shells, [node], ocfs2_steps.units(
-        (['o2cb-dropin-restore'] if stopped else []) + ['start:pegaprox-ocfs2-san.service', 'o2cb-start'])),
+        (['o2cb-dropin-restore'] if stopped else []) + ['san-start', 'o2cb-start'])),
         'SAN unit and o2cb running' + (' (o2cb stopped first: it was active with the domain not online)'
                                        if offline else ''))
     step = 'verify'

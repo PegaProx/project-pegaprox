@@ -45,6 +45,9 @@ def _clean(env, formatted=()):
         assert node.units.get('ocfs2.service', ['x'])[0] != 'masked', name
         for u in ('pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.timer'):
             assert node.units.get(u, ['disabled'])[0] != 'enabled', (name, u)
+        # stopped as well: systemd holds a oneshot active after its run, also once its file is gone
+        for u in ('pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service'):
+            assert node.units.get(u, ['disabled', 'inactive'])[1] != 'active', (name, u)
         assert not node.held, name
         # the panic settings go back now, not at the next boot
         assert node.kernel == KERNEL_OWN and node.kept is None, (name, node.kernel)
@@ -106,7 +109,7 @@ def test_the_san_unit_starts_once_every_heartbeat_lun_carries_its_region(env):
     row = run_job(env, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'done', row
     order = [c[1] for c in env.c.calls]
-    starts = [i for i, x in enumerate(order) if x == 'units:start:pegaprox-ocfs2-san.service']
+    starts = [i for i, x in enumerate(order) if x == 'units:san-start']
     assert len(starts) == 3 and max(i for i, x in enumerate(order) if x == 'mkfs') < min(starts)
     # the datastore mounts only once o2cb runs everywhere
     mounts = [i for i, x in enumerate(order) if x == 'mount:ocfsdata']
@@ -234,7 +237,7 @@ FAILS = [
     ('mkfs', {('node1', 'mkfs'): 'mkfs.ocfs2 ended with exit 1'}, (), (N.DATA,)),
     ('mkfs_hb1', {('node1', 'mkfs'): ['', 'mkfs.ocfs2 ended with exit 1']}, (N.DATA,), (N.DATA, N.HB[0])),
     ('regions', {('node2', 'region'): 'o2cb add-heartbeat ended with exit 1'}, MADE, MADE),
-    ('san', {('node3', 'units:start:pegaprox-ocfs2-san.service'): 'a heartbeat LUN is missing'}, MADE, MADE),
+    ('san', {('node3', 'units:san-start'): 'a heartbeat LUN is missing'}, MADE, MADE),
     ('o2cb', {('node3', 'units:enable-now:o2cb.service'): 'o2cb did not come online'}, MADE, MADE),
     ('verify', {('node2', 'verify'): 'configfs cannot be read'}, MADE, MADE),
     ('mount', {('node3', 'mount:ocfsdata'): 'the mount failed'}, MADE, MADE),

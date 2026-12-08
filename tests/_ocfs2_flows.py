@@ -117,6 +117,7 @@ class Node:
         self.fsck_units = {}           # storeid -> active state of its pegaprox-ocfs2-fsck@ unit
         self.results = {}              # storeid -> {KEY: value} of its last fsck run here
         self.trim_states = {}          # storeid -> what its last daily trim here kept
+        self.san_runs = 0              # how often the SAN unit ran its script, not a start of an active one
 
     # --- what the node runs -----------------------------------------------------------------
 
@@ -624,6 +625,22 @@ class FakeShell:
                 return 'o2cb.service is active, but no cluster is online'
             self.said = said
             return None
+        if a == 'san-start':
+            # as the step: o2cb active with no cluster online is stopped first; a SAN unit systemd
+            # still holds active runs again while o2cb is down, and stays as it is while o2cb runs
+            o2cb = n.units['o2cb.service']
+            if o2cb[1] == 'active' and not n.online:
+                why = self._act('o2cb-stop')
+                if why:
+                    return why
+            san = n.units.setdefault('pegaprox-ocfs2-san.service', ['disabled', 'inactive'])
+            if san[1] == 'active' and o2cb[1] == 'active':
+                self.said = 'active, o2cb runs on that run'
+                return None
+            verb = 'restart' if san[1] == 'active' else 'start'
+            why = self._act(f'{verb}:pegaprox-ocfs2-san.service')
+            self.said = 'run again (active from an earlier run)' if verb == 'restart' else 'started'
+            return why
         if a == 'o2cb-dropin-restore':
             if n.held_aside:
                 if dropin in n.files:
@@ -653,8 +670,10 @@ class FakeShell:
             self.said = f'{gone} removed'
             return None
         verb, unit = a.split(':', 1)
-        if unit == 'pegaprox-ocfs2-san.service' and verb in ('stop', 'restart') and n.online:
-            return f'o2cb is active: a {verb} of the SAN unit would take o2cb down with it'
+        # as the step: by the state of o2cb.service, which stays active when o2cb is taken offline by hand
+        if unit == 'pegaprox-ocfs2-san.service' and verb in ('stop', 'restart') and \
+                (n.online or n.units['o2cb.service'][1] not in ('inactive', 'failed')):
+            return f"o2cb is {n.units['o2cb.service'][1]}: a {verb} of the SAN unit would take o2cb down with it"
         if not n.unit_known(unit) and verb not in ('stop', 'disable'):
             # stop and disable of a unit without its file pass, as the step answers them
             return f'{unit} does not exist'
@@ -678,7 +697,10 @@ class FakeShell:
                     why = self._san()
                     if why:
                         return f'a dependency failed: {why}'
-                    n.units.setdefault('pegaprox-ocfs2-san.service', ['disabled', 'inactive'])[1] = 'active'
+                    san = n.units.setdefault('pegaprox-ocfs2-san.service', ['disabled', 'inactive'])
+                    # systemd starts the SAN unit with o2cb only where it does not hold it active
+                    n.san_runs += san[1] != 'active'
+                    san[1] = 'active'
                 if n.files.get(F.O2CB_DEFAULTS):
                     n.files[F.O2CB_DEFAULTS] = n.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=false', 'O2CB_ENABLED=true')
                 n.online = True
@@ -686,6 +708,7 @@ class FakeShell:
                 why = self._san()
                 if why:
                     return why
+                n.san_runs += 1
             if verb == 'enable-now':
                 st[0] = 'enabled'
             st[1] = 'active'

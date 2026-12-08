@@ -805,7 +805,8 @@ def _plan_domain_create(p, reaches):
     p.step('superblock', 'Read the new filesystems back on every node')
     p.step('regions', f"o2cb add-heartbeat for {', '.join(chosen) or 'no LUN'} in this order, heartbeat mode global, "
                       f"on every node")
-    p.step('san', 'Start the SAN unit: log in the iSCSI targets, find every region LUN on every node')
+    p.step('san', 'Run the SAN unit on every node (again where an earlier run left it active, o2cb being '
+                  'stopped): log in the iSCSI targets, find every region LUN')
     p.step('o2cb', 'Write /etc/default/o2cb and domain.conf, systemctl enable --now o2cb on every node')
     p.step('verify', 'Check both file hashes and configfs on every node and every node heartbeating on every region')
     p.step('datastore', f'Write {ocfs2_files.datastore_conf_path(sid)} and the fstab entry, mount {sid} on every node '
@@ -1515,7 +1516,7 @@ def _plan_datastore_mount(p, reaches):
         p.step('conf', f"Write cluster.conf and domain.conf of the domain on {', '.join(rewrite)}, where o2cb is "
                        f"stopped with another region list")
     if todo:
-        p.step('start', f"Start the SAN unit and o2cb on {', '.join(todo)}")
+        p.step('start', f"Run the SAN unit where o2cb is stopped, then start o2cb, on {', '.join(todo)}")
         p.step('verify', 'Check cluster.conf and configfs against the domain on those nodes')
         p.step('mount', f'Start pegaprox-ocfs2@{sid} on those nodes; nothing is formatted or written')
 
@@ -1584,7 +1585,7 @@ def _plan_bring_back(p, d, ds, nodes, probes, storages, off, cnodes=None):
                    reenable=reenable)
     p.step('online', f'Write {ocfs2_files.datastore_conf_path(sid)} without the offline hold on every node')
     p.step('enable', f'Enable pegaprox-ocfs2@{sid} on every node')
-    p.step('start', 'Start the SAN unit and o2cb where they do not run')
+    p.step('start', 'Run the SAN unit where o2cb is stopped, then start o2cb where it does not run')
     p.step('verify', 'Check cluster.conf and configfs against the domain on every node')
     p.step('mount', f'Start pegaprox-ocfs2@{sid} on every node')
     p.step('probe', 'O_DIRECT probe on every node')
@@ -1708,7 +1709,7 @@ def _plan_domain_delete(p, reaches):
                     + (f"; formerly the datastore {lun['former_storeid']}: its files are still on it."
                        if lun.get('former_storeid') else '.')))
     p.step('timers', 'Stop and disable the timers and the heartbeat watch, disable the gate and SAN units')
-    p.step('o2cb', 'Stop o2cb with its drop-in taken aside, on every node')
+    p.step('o2cb', 'Stop o2cb with its drop-in taken aside, then the gate and SAN units, on every node')
     p.step('files', f'Remove what PegaProx wrote (originals it kept come back) and what its node scripts kept, '
                     f'unmask ocfs2.service, lift HA maintenance their gate set; {ocfs2_files.FSTAB_ORIG} goes where '
                     f'it still matches /etc/fstab')
@@ -2256,9 +2257,8 @@ def run_domain_create(run, plan):
         res = _on(shells, nodes, ocfs2_steps.units(acts))
         # the kernel values first: a unit that does not stop must not keep panic_on_oops on
         trail.add('panic settings back, units disabled, ocfs2.service unmasked', _undo_units(
-            shells, nodes, ['sysctl-restore', 'disable:pegaprox-ocfs2-gate.service', 'stop:pegaprox-ocfs2-san.service',
-                            'disable:pegaprox-ocfs2-san.service', 'unmask:ocfs2.service', 'daemon-reload'],
-            'units'))
+            shells, nodes, ['sysctl-restore'] + units_down(('enable',)) + units_after_o2cb()
+            + ['unmask:ocfs2.service', 'daemon-reload'], 'units'))
         _require(run, step, res, 'ocfs2.service masked, SAN and gate units enabled')
 
         uuids = {}
@@ -2328,8 +2328,10 @@ def run_domain_create(run, plan):
         # global heartbeat of this cluster, and an empty one carries none
         step = 'san'
         run.check(step)
-        res = _on(shells, nodes, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service']))
-        _require(run, step, res, 'SAN unit started, every region LUN there')
+        # a start runs nothing where an earlier domain's run is still active: the node runs it
+        # again then, while o2cb is down
+        res = _on(shells, nodes, ocfs2_steps.units(['san-start']))
+        _require(run, step, res, 'SAN unit run, every region LUN there')
 
         step = 'o2cb'
         run.check(step)
@@ -2435,7 +2437,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         # the files above bring the drop-in back; a copy an older stop held aside goes
         acts = ['o2cb-dropin-discard', 'daemon-reload', 'mask:ocfs2.service', 'sysctl'] + units_up(('enable',)) \
-            + ['start:pegaprox-ocfs2-san.service', 'enable-now:o2cb.service'] + units_up(('enable-now', 'restart-on-update'))
+            + ['san-start', 'enable-now:o2cb.service'] + units_up(('enable-now', 'restart-on-update'))
         res = _on(shells, _good(res), ocfs2_steps.units(acts))
         bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
@@ -2525,12 +2527,12 @@ def run_domain_delete(run, plan):
         step = 'o2cb'
         run.check(step)
         _confirm(step, f"o2cb stop of the OCFS2 domain {d['name']}")
-        res = _on(shells, nodes, ocfs2_steps.units(['o2cb-stop', 'disable:o2cb.service']))
+        res = _on(shells, nodes, ocfs2_steps.units(['o2cb-stop', 'disable:o2cb.service'] + units_after_o2cb()))
         trail.add('o2cb online again', _undo_units(
             shells, _good(res) + [n for n, r in res.items() if not r.get('ok') and any(
                 a['action'] == 'o2cb-stop' and a['result'] == 'done' for a in r.get('actions') or [])],
             ['o2cb-dropin-restore', 'enable-now:o2cb.service'], 'o2cb'))
-        _require(run, step, res, 'o2cb stopped and disabled')
+        _require(run, step, res, 'o2cb stopped and disabled, gate and SAN units stopped')
 
         step = 'files'
         run.check(step)
@@ -2668,6 +2670,15 @@ def units_down(modes=None):
         if modes is None or mode in modes:
             acts += [f'disable:{unit}'] if mode == 'enable' else [f'stop:{unit}', f'disable:{unit}']
     return acts
+
+
+def units_after_o2cb():
+    """The units of mode 'enable' stopped, the gate first, once o2cb is down: the SAN unit and
+    the gate are oneshots that stay active after their run, and units_down() only disables
+    them. systemd keeps a unit it holds active loaded once its file is gone, until the node
+    reboots (MK Dec 2026). Neither has a stop command; the node refuses the stop of the SAN
+    unit while o2cb runs, which requires it."""
+    return [f'stop:{unit}' for unit, mode in reversed(ocfs2_files.NODE_UNITS) if mode == 'enable']
 
 
 def units_refresh():
@@ -3191,7 +3202,7 @@ def _bring_back(run, trail, shells, d, ds, reenable):
     res = _on(shells, nodes, ocfs2_steps.units(['daemon-reload', f'enable:{unit}']))
     _require(run, 'enable', res, f'{unit} enabled')
     run.check('start')
-    res = _on(shells, nodes, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']))
+    res = _on(shells, nodes, ocfs2_steps.units(['san-start', 'o2cb-start']))
     _require(run, 'start', res, 'SAN unit and o2cb running')
     gen, _o2, cfs = _expected(d)
     res = _on(shells, nodes, ocfs2_steps.verify(d['name']))
@@ -3290,7 +3301,7 @@ def run_datastore_mount(run, plan):
                 left.remove(n)
         step = 'start'
         run.check(step)
-        res = _on(shells, left, ocfs2_steps.units(['start:pegaprox-ocfs2-san.service', 'o2cb-start']))
+        res = _on(shells, left, ocfs2_steps.units(['san-start', 'o2cb-start']))
         for n, r in sorted(res.items()):
             if not r.get('ok'):
                 run.log(step, 'failed', f"{n}: {r.get('error')}")

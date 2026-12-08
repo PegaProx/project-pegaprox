@@ -771,7 +771,7 @@ def _add_steps(p, d, node, members, packages, san):
     for n in _by_number(_rows(d)):
         p.step(f'member-{n}', f'{n}: cluster.conf and domain.conf of the new node set, o2cb {MEMBER_MODE}-cluster, '
                               f'checked in configfs; nothing is unmounted')
-    p.step('start', f'Start the SAN unit and o2cb on {node}')
+    p.step('start', f'Run the SAN unit (again where an earlier run left it active) and start o2cb on {node}')
     p.step('connect', f'o2net of {node} connected to every member within {O2NET_WAIT} s')
     p.step('verify', 'Both hashes and configfs on every node, every node heartbeating on every region')
     for s in sorted(d['datastores'], key=lambda x: x['storeid']):
@@ -889,8 +889,8 @@ def _plan_node_remove(p, reaches):
     p.step('database', f'Forget {node} as a node of the domain' + ('' if registered else ' (its number was never used)'))
     p.step('settle', 'domain.conf with the hash of the new node set only, on every node')
     p.step('firewall', f"Take {node} out of the IPSet {ocfs2_eval.ipset_name(d['name'])}")
-    p.step('teardown', f'Remove what PegaProx wrote on {node} (originals back), unmask ocfs2.service, release the apt '
-                       f'hold, units as noted before the domain')
+    p.step('teardown', f'Stop the gate and SAN units on {node}, remove what PegaProx wrote there (originals back), '
+                       f'unmask ocfs2.service, release the apt hold, units as noted before the domain')
 
 
 def _cleanup_plan(p, d, node, pr):
@@ -919,8 +919,8 @@ def _cleanup_plan(p, d, node, pr):
     p.step('units', f'Stop the timers and the heartbeat watch on {node}, disable its PegaProx units')
     if runs:
         p.step('o2cb', f"Stop o2cb on {node}, which still runs {d['name']}")
-    p.step('teardown', f'Remove what PegaProx wrote on {node} (originals back), unmask ocfs2.service, release the apt '
-                       f'hold, units as noted before the domain')
+    p.step('teardown', f'Stop the gate and SAN units on {node}, remove what PegaProx wrote there (originals back), '
+                       f'unmask ocfs2.service, release the apt hold, units as noted before the domain')
 
 
 def _cluster_status(reads):
@@ -1386,17 +1386,26 @@ def _settle(run, shells, nodes, d):
 
 
 def _strip_node(run, shells, node, d, b):
-    """What PegaProx put on a node that leaves the domain taken away: its files (originals
-    back), the fstab lines of the datastores, the drop-in, what the node scripts kept for the
-    status, the mask of ocfs2.service, the panic settings, HA maintenance the gate asked for,
-    the apt hold, and last the unit states noted before the domain. Never raises: what fails
-    is logged and said for the admin."""
+    """What PegaProx put on a node that leaves the domain taken away: the SAN and gate units
+    stopped, its files (originals back), the fstab lines of the datastores, the drop-in, what
+    the node scripts kept for the status, the mask of ocfs2.service, the panic settings, HA
+    maintenance the gate asked for, the apt hold, and last the unit states noted before the
+    domain. Never raises: what fails is logged and said for the admin."""
     left = []
     step = 'teardown'
     try:
         run.check(step)
     except nodejobs.StepFailed as e:
         return f'Take what PegaProx wrote off {node} by hand: {e.message}'
+    # with o2cb down the SAN and gate units stop too, or systemd keeps them active until the
+    # node reboots; where o2cb still runs (a cleanup of a node whose o2cb was taken offline by
+    # hand) the node refuses the stop of the SAN unit, and that is left to the admin
+    res = ocfs2_flows._on(shells, [node], ocfs2_steps.units(ocfs2_flows.units_after_o2cb()))[node]
+    if res.get('ok'):
+        run.log(step, 'ok', f'Gate and SAN units stopped on {node}')
+    else:
+        left.append(f"stop the gate and SAN units on {node} once o2cb is down there, or reboot it "
+                    f"({res.get('error')})")
     sids = sorted(s['storeid'] for s in d['datastores'])
     paths = sorted(set(ocfs2_files.bundle_files(b)) | set(ocfs2_files.NODE_FILES)
                    | {ocfs2_files.datastore_conf_path(s) for s in sids})
@@ -1561,8 +1570,9 @@ def run_node_add(run, plan):
 
         step = 'start'
         run.check(step)
-        res = ocfs2_flows._on(shells, [node], ocfs2_steps.units(['start:pegaprox-ocfs2-san.service',
-                                                                 'enable-now:o2cb.service']))
+        # a SAN unit an earlier domain left active runs again where o2cb is down; on a resumed
+        # add that finds o2cb running already, the run it came up with stays
+        res = ocfs2_flows._on(shells, [node], ocfs2_steps.units(['san-start', 'enable-now:o2cb.service']))
         if not plan.ctx['o2cb_up']:
             trail.add(f'o2cb stopped and disabled on {node}', ocfs2_flows._undo_units(
                 shells, [node], ['o2cb-stop', 'o2cb-dropin-discard', 'disable:o2cb.service'], 'o2cb'))
@@ -1756,7 +1766,7 @@ def run_node_remove(run, plan):
                                              for a in res[node].get('actions') or [])
         if stopped:
             trail.add(f'o2cb online again on {node}', ocfs2_flows._undo_units(
-                shells, [node], ['o2cb-dropin-restore', 'start:pegaprox-ocfs2-san.service', 'enable-now:o2cb.service'],
+                shells, [node], ['o2cb-dropin-restore', 'san-start', 'enable-now:o2cb.service'],
                 'o2cb'))
         ocfs2_flows._require(run, step, res, f'o2cb stopped and disabled on {node}')
 

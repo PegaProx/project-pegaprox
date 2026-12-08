@@ -98,7 +98,7 @@ UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegapro
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop', 'o2cb-start',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
-                 'state-discard')
+                 'state-discard', 'san-start')
 SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
 # o2cb-stop waits for a reload, the stop and, when o2cb stays up, a second reload
 O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
@@ -784,7 +784,7 @@ _end ok 0
 
 _UNITS = r'''_key() {
   case $1 in
-    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-start|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|state-discard|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
+    ACTIONS) echo 'list:1:32:^(daemon-reload|sysctl|sysctl-restore|units-keep|units-restore|o2cb-stop|o2cb-start|o2cb-dropin-restore|o2cb-dropin-discard|leave-hold|leave-release|ha-maint-release|state-discard|san-start|(enable|enable-now|disable|start|stop|restart|mask|unmask|trigger):[A-Za-z0-9@._-]{1,100})$' ;;
     *) return 1 ;;
   esac
 }
@@ -1050,6 +1050,37 @@ _act() {
       [ "$s" = active ] || { WHY="o2cb.service is $(_safe "${s:-unknown}") after systemctl start"; return 1; }
       _o2cb_online || { WHY="o2cb.service is active, but no cluster is online"; return 1; }
       _ok "$how" ;;
+    san-start)
+      # MK Dec 2026 - the SAN unit runs the domain.conf and the scripts there are now. It is a
+      # oneshot that stays active after its run, also through a teardown that took its file
+      # away, until the node reboots, and a start runs nothing for a unit systemd holds active:
+      # while o2cb is stopped it is restarted, as the retry timer does. o2cb requires it, so
+      # where o2cb runs the run it came up with stays; o2cb active with no cluster online is
+      # stopped first, as o2cb-start would stop it before its start
+      local how=started pre=
+      s=$(_state is-active o2cb.service)
+      if [ "$s" = active ] && ! _o2cb_online; then
+        _o2cb_stop || return 1
+        s=$(_state is-active o2cb.service)
+        pre="o2cb stopped first (active with no cluster online), "
+      fi
+      v=start
+      if [ "$(_state is-active pegaprox-ocfs2-san.service)" = active ]; then
+        if _stopped "$s"; then
+          v=restart; how="run again (active from an earlier run)"
+        else
+          how="active, o2cb runs on that run"
+        fi
+      fi
+      _bounded 300 _sc "$v" -- pegaprox-ocfs2-san.service
+      if [ "$RC" != 0 ]; then
+        printf '%s' "$OUT" | _log
+        WHY="systemctl $v pegaprox-ocfs2-san.service ended with exit $RC"
+        return 1
+      fi
+      s=$(_state is-active pegaprox-ocfs2-san.service)
+      [ "$s" = active ] || { WHY="pegaprox-ocfs2-san.service is $(_safe "${s:-unknown}") after systemctl $v"; return 1; }
+      _ok "$pre$how" ;;
     o2cb-dropin-restore)
       # what a stop that broke off left in /run goes first
       rm -f -- "$STOPPABLE"
@@ -3340,7 +3371,7 @@ def _action(a):
 def _budget(a):
     if a == 'o2cb-stop':
         return O2CB_STOP_BUDGET
-    if a == 'o2cb-start':
+    if a in ('o2cb-start', 'san-start'):
         # a stop first when o2cb was taken offline by hand, then the start
         return O2CB_STOP_BUDGET + 310
     if a == 'ha-maint-release':
@@ -3368,7 +3399,10 @@ def units(actions):
     for good: neither copy in /run comes back), 'leave-hold'
     (writes MAINT_MARKER with the time: the node left its domain), 'leave-release' (removes
     it), 'ha-maint-release' (lifts the HA maintenance the gate asked for, when HA_MARKER says
-    it did), 'state-discard' (removes STATE_FILES, the apt run's two only once it ended), or
+    it did), 'state-discard' (removes STATE_FILES, the apt run's two only once it ended),
+    'san-start' (the SAN unit runs the files there are now: restarted where systemd still holds
+    it active and o2cb is stopped, started where it is not active, left where o2cb runs on it;
+    o2cb active with no cluster online is stopped first, as for 'o2cb-start'), or
     '<verb>:<unit>' / (verb, unit) with verb in UNIT_VERBS and unit in UNITS or
     pegaprox-ocfs2@<storeid>.service. A stop or restart of the SAN unit is refused on the node
     while o2cb runs. 'trigger' is for pegaprox-ocfs2-retry.service only: its run is queued as its

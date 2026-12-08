@@ -150,7 +150,7 @@ def test_a_node_that_could_not_take_its_note_is_left_alone(db, monkeypatch):
     {('node1', 'install'): ['read-only file system']},
     {('node1', 'mkfs'): 'mkfs.ocfs2 failed'},
     {('node1', 'region'): 'o2cb add-heartbeat failed'},
-    {('node2', 'units:start:pegaprox-ocfs2-san.service'): 'a heartbeat LUN is gone'},
+    {('node2', 'units:san-start'): 'a heartbeat LUN is gone'},
 ], ids=['units', 'files', 'mkfs', 'regions', 'san'])
 def test_o2cb_the_package_enabled_ends_disabled_when_the_job_fails_before_its_o2cb_step(db, monkeypatch, fail):
     env = make_env(monkeypatch, Cluster(missing={'node2': ['ocfs2-tools']}))
