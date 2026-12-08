@@ -746,6 +746,54 @@ def test_the_state_a_guest_was_read_in_is_kept_with_its_entry(estate, monkeypatc
         (('lxc', 900), 'stopped'), (('qemu', 100), 'running'), (('qemu', 101), 'stopped')]
 
 
+def test_the_refresher_reads_the_guests_a_node_was_emptied_of_without_waiting_an_hour(monkeypatch):
+    """A live migration, an HA relocate or an evacuation starts the guest anew on its
+    target: its uptime begins again, as for a guest started on a freed id, and nothing in
+    the guest list tells the two apart. So an export does not hand out their lists. The
+    refresher reads such guests right after the ones it never read, not once their
+    entries are an hour old, and an export after it finds them listed."""
+    from test_guest_search_index import _Pve as _ListPve
+    moved = [{'vmid': 100 + n, 'type': 'qemu', 'node': 'pve2', 'name': f'g{n}', 'status': 'running',
+              'uptime': 600} for n in range(3)]
+    configs = {('qemu', g['vmid']): {'name': g['name'], 'scsi0': f'local-lvm:vm-{g["vmid"]}-disk-0,size=8G'}
+               for g in moved}
+    for g in moved:
+        _ingest_in_state('c1', 'qemu', g['vmid'], configs[('qemu', g['vmid'])], 'running')
+        # read on the node they ran on half an hour ago
+        _read_earlier('c1', ('qemu', g['vmid']), 1800)
+    assert [d[0] for d in guest_index.due_disks('c1', moved)] == [('qemu', 100), ('qemu', 101), ('qemu', 102)]
+    pve = _ListPve(moved, configs)
+    monkeypatch.setattr(guest_index, 'cluster_managers', {'c1': pve})
+    assert guest_index.refresh_pass() == 3, 'the refresher waits for the moved guests to go stale'
+    assert sorted(pve.reads) == [('qemu', 100), ('qemu', 101), ('qemu', 102)]
+    assert guest_index.due_disks('c1', moved) == []
+    # read a moment ago: the next pass leaves them alone
+    assert guest_index.refresh_pass() == 0
+
+
+def test_the_refresher_reads_moved_guests_after_new_ones_and_gives_its_list_the_age_it_may_have():
+    now = time.monotonic()
+    entry = {'name': 'g', 'status': 'running', 'disks': [], 'read': now - 1800, 'at': now - 1800}
+    row = {'vmid': 100, 'type': 'qemu', 'node': 'pve2', 'name': 'g', 'status': 'running'}
+
+    def due(uptime, at=None):
+        held = dict(entry, at=entry['at'] if at is None else at)
+        return guest_index._due('c1', [dict(row, uptime=uptime)], {('qemu', 100): held}, now)
+    assert due(600) == [(('qemu', 100), 'pve2')]
+    # began 1500 s ago by a list that may be LIST_MAX_AGE old: maybe before the read, maybe not
+    assert due(1500) == []
+    assert due(9000) == [] and due(0) == []
+    # asked about a moment ago, or a read that failed without a list: left to their turn
+    assert due(600, at=now - 10) == []
+    assert guest_index._due('c1', [dict(row, uptime=600)], {('qemu', 100): dict(entry, disks=None)}, now) == []
+    # a guest never read first, the moved one next, the oldest last
+    rows = [dict(row, vmid=300, uptime=9000), dict(row, vmid=100, uptime=600), dict(row, vmid=200, uptime=600)]
+    held = {('qemu', 300): dict(entry, at=now - guest_index.STALE_AFTER - 1, read=now - guest_index.STALE_AFTER - 1),
+            ('qemu', 100): dict(entry)}
+    assert guest_index._due('c1', rows, held, now) == [
+        (('qemu', 200), 'pve2'), (('qemu', 100), 'pve2'), (('qemu', 300), 'pve2')]
+
+
 def test_a_stopped_guest_on_a_freed_id_is_told_apart_when_the_old_one_ran(estate):
     """A guest deleted outside PegaProx and another one on its id, stopped and named the
     same: no uptime tells them apart, the state does. The list read while the old guest

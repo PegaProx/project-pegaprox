@@ -4070,13 +4070,10 @@ def _guest_disks(mgr, index, g):
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return None, 'unsupported'
     entry = index.get((g['type'], int(g['vmid'])))
-    # MK Dec 2026 (#1404) - a list read before this guest started, or while it was in another
-    # state, is not handed out: the guest on the id since may be another one, named the
-    # same or not named at all
-    known = bool(entry) and guest_index.lists_as(entry, g['type'], g['vmid'], g.get('name')) \
-        and not guest_index.ran_before(entry, g.get('uptime')) \
-        and not guest_index.other_state(entry, g.get('status'))
-    found = entry.get('disks') if known else None
+    # MK Dec 2026 (#1404) - a list read before this guest started (a move to another node
+    # starts it anew), or while it was in another state, is not handed out: the guest on
+    # the id since may be another one, named the same or not named at all
+    found = entry.get('disks') if entry and guest_index.stands_for(entry, g) else None
     if found is None:
         return None, 'pending'
     return list(found), ('partial' if entry.get('disks_partial') else 'ok')
