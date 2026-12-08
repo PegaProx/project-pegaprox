@@ -209,7 +209,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 - 📲 **PWA / Installable App** - Service Worker shell-cache, offline boot, install prompt, theme-color matching layout.
 
 ### Plugins
-- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management
+- 🌐 **Client Portal** - Self-service portal for hosting customers with VM power actions, noVNC console, snapshots, ISO mount, snapshot policies (read-only), 2FA, and password management; optionally customers create VMs from your templates and containers within their tenant quota ([docs](docs/client-portal.md))
 - 📊 **Public Status Page** - Cluster health dashboard for monitoring screens with URL-based auth key (no login required)
 - 🔔 **Notifications Plugin** - ntfy + Apprise integration for unified channel routing
 - 🐳 **Docker Swarm Manager** *(Community)* - Manage Swarm services from the same UI
