@@ -245,6 +245,9 @@ LEADER_ONLY_READS = frozenset((
     '/api/clusters/<cluster_id>/ocfs2/plan',
     '/api/clusters/<cluster_id>/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>',
+    # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
+    # one of this host's: a standby's own is empty and would read as a disk without history
+    '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
 ))
 # The task lists of an XCP-ng pool. PegaProx follows the XAPI tasks it started itself, in
 # the process that started them (core/xcpng.py _active_tasks), so a member lists none of

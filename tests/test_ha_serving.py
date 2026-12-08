@@ -1125,6 +1125,8 @@ LEADER_VIEWS = {
     '/api/clusters/<cluster_id>/ocfs2/plan': f'/api/clusters/{CID}/ocfs2/plan?op=scripts-update',
     '/api/clusters/<cluster_id>/ocfs2/jobs': f'/api/clusters/{CID}/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>': f'/api/clusters/{CID}/ocfs2/jobs/0123456789abcdef',
+    '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history':
+        f'/api/clusters/{CID}/nodes/n1/disks/smart-history?key=serial:d1&hours=48',
 }
 ACKS = {
     ('POST', '/api/drift/events/<int:eid>/acknowledge'): '/api/drift/events/7/acknowledge',

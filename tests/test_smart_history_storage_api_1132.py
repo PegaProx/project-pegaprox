@@ -1043,6 +1043,8 @@ def test_the_table_is_per_host_like_the_other_histories():
     assert 'metrics_history' in ha.LOCAL_TABLES and 'node_state_history' in ha.LOCAL_TABLES
     assert 'smart_history' in ha.LOCAL_TABLES, 'smart_history is in neither ha.LOCAL_TABLES nor SYNC_TABLES'
     assert 'smart_history' not in ha.SYNC_TABLES
+    # so a standby that serves hands the read to the active, whose table it is
+    assert '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history' in ha.LEADER_ONLY_READS
 
 
 def test_the_loop_is_a_read_in_the_inventory_of_background_starts():
