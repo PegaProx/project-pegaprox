@@ -73,8 +73,9 @@ SSHD_CRYPTO_CHECK = (
 # in a section keeps the later value, and a .include is read where it stands, the current
 # section carried across it. Where OpenSSL would drop the whole file (a line it refuses, a
 # $variable with no value) or a value is quoted, escaped or expanded, the answer is unknown
-# rather than a value OpenSSL may not apply. Assumed: the other modules of the openssl_conf
-# section load.
+# rather than a value OpenSSL may not apply, and so it is for a group name OpenSSL 3.5 has not
+# where a newer OpenSSL or a provider it loads may have it. Assumed: the other modules of the
+# openssl_conf section load.
 _CONF_ALNUM = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_')
 _CONF_NAME = _CONF_ALNUM | frozenset('!.%&*+,/;?@^~|-')
 _CONF_QUOTES = '\'"`'
@@ -433,6 +434,10 @@ class _ConfReader:
             if cmd == 'ecdhparameters' and (value.lower() in ('automatic', '+automatic') or ':' in value):
                 continue
             why = _groups_refused(value)
+            # the names are those of 3.5.9; a newer OpenSSL may have one more
+            if why == 'name' and tuple(ssl.OPENSSL_VERSION_INFO[:2]) > (3, 5):
+                raise _Unsound(v[0], f'{value[:60]} names a group OpenSSL 3.5 has not, and {ssl.OPENSSL_VERSION} '
+                                     f'may have it')
             if why == 'name' and self.more_providers():
                 raise _Unsound(v[0], f'{value[:60]} names a group OpenSSL has not, and a provider it loads may have it')
             if not why:

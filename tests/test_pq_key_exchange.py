@@ -380,6 +380,32 @@ def test_a_group_name_a_loaded_provider_may_have_cannot_be_told(openssl_3_5, mon
     assert pq_kex.tls_offers_pq()[0] is None
 
 
+@pytest.mark.parametrize('version, info', [('OpenSSL 3.6.0 1 Oct 2025', (3, 6, 0, 0, 0)),
+                                           ('OpenSSL 4.0.1 9 Jun 2026', (4, 0, 1, 0, 0))])
+def test_a_group_name_a_newer_openssl_may_have_cannot_be_told(monkeypatch, tmp_path, version, info):
+    # the names are those of 3.5.9: a newer OpenSSL may take a classical line that names one
+    # 3.5 has not, and then the hybrid of the line before is gone
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768\nGroups = secp384r1:curveSM2\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex.tls_offers_pq() == (
+        None, f'whether {main} keeps X25519MLKEM768 cannot be told: secp384r1:curveSM2 names a group OpenSSL 3.5 '
+              f'has not, and {version} may have it', ('groups_unknown', {'file': str(main)}))
+    assert pq_kex.key_exchange_status()['https']['post_quantum'] is None
+    # 3.5 refuses that line, and the one before applies
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.5.9 29 Sep 2026')
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 5, 9, 0, 0))
+    assert pq_kex.tls_offers_pq() == (True, '', ('', {}))
+    # a list written the way 3.5 never takes it stays refused on a newer one
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768\nGroups = secp384r1:\n')
+    assert pq_kex.tls_offers_pq() == (True, '', ('', {}))
+
+
 def test_ecdhparameters_narrows_the_https_pegaprox_serves_not_the_one_it_calls(openssl_3_5, monkeypatch, tmp_path):
     main = tmp_path / 'openssl.cnf'
     main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\nECDHParameters = secp384r1\n')
