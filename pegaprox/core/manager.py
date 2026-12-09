@@ -17363,7 +17363,7 @@ echo "AGENT_INSTALLED_OK"
             try:
                 data = vm_create_params(vm_config, vmid)
                 create_storage_refused(self, node, data, 'qemu')
-                ha = ha_create_plan(self, node, 'qemu', vm_config, data)
+                ha_plan = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
             
@@ -17391,7 +17391,8 @@ echo "AGENT_INSTALLED_OK"
                 self.logger.info(f"[OK] VM {vmid} created, task: {task_data.get('data')}")
                 
                 # MK: Add to HA if enabled, where the create itself did not take it
-                warn = ha_add_new_guest(self, f'vm:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
+                warn = (ha_add_new_guest(self, f'vm:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
@@ -17428,7 +17429,7 @@ echo "AGENT_INSTALLED_OK"
                 data = ct_create_params(ct_config, vmid)
                 create_storage_refused(self, node, data, 'lxc')
                 ct_mount_options_refused(self, node, data)
-                ha = ha_create_plan(self, node, 'lxc', ct_config, data)
+                ha_plan = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
             
@@ -17450,7 +17451,8 @@ echo "AGENT_INSTALLED_OK"
                 self.logger.info(f"[OK] Container {vmid} created, task: {task_data.get('data')}")
                 
                 # MK: Add to HA if enabled, where the create itself did not take it
-                warn = ha_add_new_guest(self, f'ct:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
+                warn = (ha_add_new_guest(self, f'ct:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'lxc', vmid)    # a guest that had the id before
