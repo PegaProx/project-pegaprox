@@ -320,6 +320,17 @@ def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name,
     ('ECDHParameters = DEFAULT', True),
     ('ECDHParameters = X25519MLKEM768', True),
     ('ECDHParameters = secp256r1 X25519', False),
+    # more than 4 key shares fail the list. A group asks for one where it first comes in,
+    # under any of its names; '-' takes it back, a ?name OpenSSL has not adds none, and
+    # DEFAULT brings two
+    ('Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448', False),
+    ('Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448:-X448', True),
+    ('Groups = *P-256:*secp256r1:*prime256v1:*X25519:*X448:*X25519MLKEM768', True),
+    ('Groups = X25519:*X25519:*secp256r1:*X448:*secp384r1:*secp521r1', True),
+    ('Groups = ?*X25519Kyber768Draft00:*X25519:*secp256r1:*X448:*secp521r1', True),
+    ('Groups = DEFAULT:*X448:*secp384r1:*secp521r1', True),
+    ('Groups = DEFAULT:*brainpoolP256r1tls13:*brainpoolP384r1tls13:*brainpoolP512r1tls13', False),
+    ('ECDHParameters = *X25519MLKEM768/*X25519/*secp384r1/*secp256r1/*X448', False),
 ])
 def test_openssl_3_5_takes_a_list_as_it_reads_it(openssl_3_5, monkeypatch, tmp_path, line, taken):
     main = tmp_path / 'openssl.cnf'
@@ -327,6 +338,19 @@ def test_openssl_3_5_takes_a_list_as_it_reads_it(openssl_3_5, monkeypatch, tmp_p
     monkeypatch.setenv('OPENSSL_CONF', str(main))
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
     assert pq_kex._openssl_config_groups() == (str(main), line.partition('=')[2].strip() if taken else 'secp384r1')
+
+
+@pytest.mark.parametrize('line', ['Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448',
+                                  'ECDHParameters = *X25519MLKEM768/*X25519/*secp384r1/*secp256r1/*X448'])
+def test_a_list_with_more_than_four_key_shares_is_not_the_one_reported(openssl_3_5, monkeypatch, tmp_path, line):
+    # 3.5 refuses it whole ("To many keyshares requested"), and secp384r1 stays: in a handshake
+    # with 3.5.9 the side it narrows took secp384r1 alone, not the hybrid it names
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + f'[sys]\nCurves = secp384r1\n{line}\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex.tls_offers_pq() == (False, f'{main} sets the TLS groups to secp384r1, without X25519MLKEM768',
+                                      ('groups_config', {'file': str(main), 'groups': 'secp384r1'}))
 
 
 def test_a_group_name_a_loaded_provider_may_have_cannot_be_told(openssl_3_5, monkeypatch, tmp_path):

@@ -103,6 +103,18 @@ _TLS_GROUPS = frozenset((
 _TLS_GROUPS_3_5 = frozenset(g.lower() for g in _TLS_GROUPS | {
     'brainpoolP256r1tls13', 'brainpoolP384r1tls13', 'brainpoolP512r1tls13', 'MLKEM512', 'MLKEM768', 'MLKEM1024',
     'SecP256r1MLKEM768', TLS_GROUP, 'SecP384r1MLKEM1024'})
+# the names above that stand for a group under another name too (in lower case): named both
+# ways it is still one group
+_TLS_ALIASES = {
+    'p-192': 'secp192r1', 'prime192v1': 'secp192r1', 'p-224': 'secp224r1', 'p-256': 'secp256r1',
+    'prime256v1': 'secp256r1', 'p-384': 'secp384r1', 'p-521': 'secp521r1', 'k-163': 'sect163k1',
+    'b-163': 'sect163r2', 'k-233': 'sect233k1', 'b-233': 'sect233r1', 'k-283': 'sect283k1',
+    'b-283': 'sect283r1', 'k-409': 'sect409k1', 'b-409': 'sect409r1', 'k-571': 'sect571k1',
+    'b-571': 'sect571r1'}
+# what DEFAULT stands for in 3.5 (t1_lib.c), and the most key shares a list may ask for there;
+# one more and OpenSSL refuses the whole list ("To many keyshares requested")
+_TLS_DEFAULT_3_5 = '?*X25519MLKEM768 / ?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072'
+_TLS_KEY_SHARES_MAX = 4
 _TLS_BLANKS = ' \t\n\v\f\r'
 # provider names OpenSSL has built in; another one, or one from a module file, may bring groups
 _OWN_PROVIDERS = ('default', 'base', 'legacy', 'fips', 'null')
@@ -111,9 +123,10 @@ _OWN_PROVIDERS = ('default', 'base', 'legacy', 'fips', 'null')
 def _groups_refused(value):
     """Why the OpenSSL of the ssl module refuses `value` as its list of TLS groups (the
     SSL_CTX_set1_groups_list() of Groups, Curves and ECDHParameters): 'form' for the way it is
-    written, 'name' for a group none of OpenSSL's own providers has; '' where it takes it.
-    Read as 3.0.13 and 3.5.9 do. The status reads the configuration from 3.5 on; the rules of
-    the older ones are here for the tests, which hold the reader to the OpenSSL they run on."""
+    written, 'name' for a group none of OpenSSL's own providers has, 'shares' for more key
+    shares than 3.5 takes; '' where it takes it. Read as 3.0.13 and 3.5.9 do. The status reads
+    the configuration from 3.5 on; the rules of the older ones are here for the tests, which
+    hold the reader to the OpenSSL they run on."""
     if tuple(ssl.OPENSSL_VERSION_INFO[:2]) < (3, 5):
         # name:name, each spelled as OpenSSL spells it (a group named twice, which 3.0 refuses
         # too, is not looked at)
@@ -121,20 +134,49 @@ def _groups_refused(value):
         if not all(names):
             return 'form'
         return '' if all(n in _TLS_GROUPS for n in names) else 'name'
-    # 3.5: tuples a/b:c. Before a name ? (left out where unknown), * (a key share) and - (taken
-    # out), each once at most; DEFAULT alone for the default list. An empty value is taken and
-    # leaves no group at all
-    if not value:
-        return ''
-    unknown = False
-    for name in (n.strip(_TLS_BLANKS) for t in value.split(':') for n in t.split('/')):
+    return _groups_3_5(value)[0]
+
+
+def _groups_3_5_entries(value):
+    # tuples a/b:c, blanks cut off the ends of each name only. Before a name ? (left out where
+    # unknown), * (a key share) and - (taken out), each once at most; DEFAULT without them. An
+    # empty value is taken and leaves no group at all. None where it is not written that way
+    entries = []
+    for name in (n.strip(_TLS_BLANKS) for t in value.split(':') for n in t.split('/')) if value else ():
         bare = name.lstrip('?*-')
         marks = name[:len(name) - len(bare)]
         if not bare or len(set(marks)) < len(marks) or (marks and bare.lower() == 'default'):
-            return 'form'
-        if '?' not in marks and bare.lower() not in _TLS_GROUPS_3_5 and bare.lower() != 'default':
-            unknown = True
-    return 'name' if unknown else ''
+            return None
+        entries.append((marks, bare.lower()))
+    return entries
+
+
+def _groups_3_5(value):
+    """(why, groups) for a list as OpenSSL 3.5 reads it: why as _groups_refused() says it,
+    groups the ones the list leaves (None where it is refused). It goes from left to right: a
+    name adds its group unless it is there already, a key share only with it; '-' takes a group
+    out with its key share, and a later name puts it back."""
+    entries = _groups_3_5_entries(value)
+    if entries is None:
+        return 'form', None
+    if any('?' not in marks and name not in _TLS_GROUPS_3_5 and name != 'default' for marks, name in entries):
+        return 'name', None
+    groups, shares = [], set()
+    for marks, name in entries:
+        for how, what in _groups_3_5_entries(_TLS_DEFAULT_3_5) if name == 'default' else ((marks, name),):
+            group = _TLS_ALIASES.get(what, what)
+            if group not in _TLS_GROUPS_3_5:
+                continue                # ?name, a name it has not
+            if '-' in how:
+                groups = [g for g in groups if g != group]
+                shares.discard(group)
+            elif group not in groups:
+                groups.append(group)
+                if '*' in how:
+                    shares.add(group)
+    if len(shares) > _TLS_KEY_SHARES_MAX:
+        return 'shares', None
+    return '', groups
 
 
 def _conf_module(key):
