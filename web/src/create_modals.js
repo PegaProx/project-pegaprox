@@ -20,6 +20,9 @@
             const [loading, setLoading] = useState(false);
             const [stepErrors, setStepErrors] = useState({});
             const [storageList, setStorageList] = useState([]);
+            // the list of the node in config.node has come back (it can come back empty)
+            const [storageLoaded, setStorageLoaded] = useState(false);
+            const [isoStorageCount, setIsoStorageCount] = useState(null);
             const [bridgeList, setBridgeList] = useState([]);
             const [isoList, setIsoList] = useState([]);
             const [templateList, setTemplateList] = useState([]);
@@ -122,7 +125,7 @@
                 storage: 'local-lvm',
                 disk_size: isQemu ? '32' : '8',
                 disk_type: 'scsi',  // scsi, virtio, ide, sata
-                disk_format: '',    // raw, qcow2, vmdk (empty = storage default)
+                disk_format: '',    // raw, qcow2, vmdk ('' = what the storage gets preselected, see diskFormat)
                 disk_cache: '',     // none, directsync, writethrough, writeback, unsafe
                 disk_discard: true,
                 disk_iothread: true,
@@ -153,10 +156,10 @@
                 agent: true,
                 efi_storage: '',     // Storage for EFI disk
                 efi_pre_enroll: true, // Pre-enroll Microsoft keys
-                efi_format: '',      // #678 — EFI disk format ('' = storage default)
+                efi_format: '',      // #678 - EFI disk format ('' = the storage's preselect)
                 tpm_storage: '',     // Storage for TPM state
                 tpm_version: 'v2.0', // TPM version
-                tpm_format: '',      // #678 — TPM state format ('' = storage default)
+                tpm_format: '',      // #678 - TPM state format ('' = the storage's preselect)
                 ha_enabled: false,   // MK: Enable Proxmox native HA
                 ha_group: '',        // MK: HA group name
                 
@@ -204,6 +207,7 @@
                     fetchBridgeList();
                     if(isQemu) {
                         fetchIsoList();
+                        if(!isXcpng) fetchIsoStorages();
                         if(isXcpng) fetchTemplateList();  // XCP-ng needs templates for 'from template' method
                     } else {
                         fetchTemplateList();
@@ -214,17 +218,54 @@
                 }
             }, [config.node]);
 
+            // LW Dec 2026 - only the storages a new disk can go to, as PVE's own wizard asks for them
+            // (storageContent images / rootdir): enabled, active, holding VM disks or container
+            // volumes, each row with the formats it takes. The whole list offered dir storages
+            // without 'images', PBS and iSCSI for a container, and its first row as the default.
+            // An iSCSI LUN is picked, not made (select_existing), so it is left out too.
             const fetchStorageList = async () => {
+                setStorageLoaded(false);
                 try {
-                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage`);
+                    const content = isXcpng ? '' : `?content=${isQemu ? 'images' : 'rootdir'}`;
+                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage${content}`);
                     if(response && response.ok) {
                         const data = await response.json();
-                        setStorageList(data);
-                        // Set default storage if current is not in list
-                        if(data.length > 0 && !data.find(s => s.storage === config.storage)) {
-                            const defaultStorage = data.find(s => s.storage === 'local-lvm') || data[0];
-                            setConfig(prev => ({...prev, storage: defaultStorage.storage}));
+                        const list = Array.isArray(data) ? data.filter(s => s && !(s.select_existing && !isXcpng)) : [];
+                        setStorageList(list);
+                        const names = new Set(list.map(s => s.storage));
+                        if(list.length > 0) {
+                            const fallback = (list.find(s => s.storage === 'local-lvm') || list[0]).storage;
+                            // a storage this node does not have is replaced, its format goes back to the preselect
+                            setConfig(prev => {
+                                const main = names.has(prev.storage) ? prev.storage : fallback;
+                                const keep = (name) => !name || names.has(name);
+                                return {
+                                    ...prev,
+                                    storage: main,
+                                    disk_format: main === prev.storage ? prev.disk_format : '',
+                                    efi_storage: keep(prev.efi_storage) ? prev.efi_storage : main,
+                                    efi_format: keep(prev.efi_storage) ? prev.efi_format : '',
+                                    tpm_storage: keep(prev.tpm_storage) ? prev.tpm_storage : main,
+                                    tpm_format: keep(prev.tpm_storage) ? prev.tpm_format : '',
+                                    additional_disks: prev.additional_disks.map(d => keep(d.storage) ? d : {...d, storage: main, format: ''}),
+                                };
+                            });
                         }
+                    } else {
+                        setStorageList([]);
+                    }
+                } catch (e) { console.error(e); }
+                setStorageLoaded(true);
+            };
+
+            // the "no ISO storage" hint asks for its own list, the one above holds disk storages only
+            const fetchIsoStorages = async () => {
+                setIsoStorageCount(null);
+                try {
+                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage?content=iso`);
+                    if(response && response.ok) {
+                        const data = await response.json();
+                        setIsoStorageCount(Array.isArray(data) ? data.length : null);
                     }
                 } catch (e) { console.error(e); }
             };
@@ -288,7 +329,7 @@
 
             const handleCreate = async () => {
                 setLoading(true);
-                await onCreate(vmType, config.node, config);
+                await onCreate(vmType, config.node, createPayload());
                 setLoading(false);
             };
 
@@ -413,47 +454,81 @@
                 if (step === 0) {
                     if (!config.name || !config.name.trim()) errs.name = t('required') || 'Required';
                 }
-                if (step === 3 && isQemu && !isXcpng) {
-                    if (!config.storage) errs.storage = t('required') || 'Required';
+                if (step === 3 && !isXcpng) {
+                    // a storage the node's list offers for this disk, not the 'local-lvm' it started with
+                    if (!config.storage || !storageList.some(s => s.storage === config.storage)) errs.storage = t('required') || 'Required';
                 }
                 setStepErrors(errs);
                 return Object.keys(errs).length === 0;
             };
 
-            // MK: storage type -> supported disk formats
-            // ZFS/LVM/RBD only do raw, file-based storages support all
-            const STORAGE_FORMATS = {
-                zfspool: ['raw'], zfs: ['raw'],
-                // NS Sep 2026 (#785) — PVE 9 does qcow2 on LVM and LVM-thin (volume-chain
-                // snapshots). This table still had them raw-only, and with a single entry the
-                // select renders disabled and hard-coded to RAW, so the format could not be
-                // picked at all in the create wizard. vm_config.js already knew this; the two
-                // tables had drifted. Same order as there.
-                lvm: ['qcow2', 'raw'], lvmthin: ['qcow2', 'raw'],
-                rbd: ['raw'],
-                iscsi: ['raw'], iscsidirect: ['raw'],
-                dir: ['raw', 'qcow2', 'vmdk'],
-                nfs: ['raw', 'qcow2', 'vmdk'],
-                cifs: ['raw', 'qcow2', 'vmdk'],
-                glusterfs: ['raw', 'qcow2', 'vmdk'],
-                cephfs: ['raw', 'qcow2', 'vmdk'],
-                btrfs: ['raw', 'qcow2', 'vmdk'],
+            // LW Dec 2026 - the formats of a storage come from the storage itself (formats.supported
+            // of the node's list), as PVE's DiskStorageSelector reads them, no longer from a table by
+            // type: that one offered QCOW2 on LVM-thin, where PVE refuses it at the end of the
+            // create, and VMDK on every dir. subvol is the container one. The preselect is PVE's
+            // too: qcow2 where the storage takes it (snapshots on dir/NFS/CIFS), else raw.
+            // null: the row says nothing about formats (XCP-ng), the storage decides.
+            const FORMAT_ORDER = ['raw', 'qcow2', 'vmdk'];
+            const FORMAT_LABELS = { raw: 'Raw', qcow2: 'QCOW2', vmdk: 'VMDK' };
+            const storageFormatInfo = (storageName) => {
+                const row = storageList.find(s => s.storage === storageName);
+                const fm = row && row.formats;
+                if (!fm || !Array.isArray(fm.supported)) return null;
+                const rank = (f) => FORMAT_ORDER.includes(f) ? FORMAT_ORDER.indexOf(f) : FORMAT_ORDER.length;
+                const list = fm.supported.filter(f => f !== 'subvol').sort((a, b) => rank(a) - rank(b));
+                if (!list.length) return null;
+                const pick = list.includes('qcow2') ? 'qcow2' : list.includes('raw') ? 'raw'
+                    : (list.includes(fm.default) ? fm.default : list[0]);
+                return { list, pick };
             };
-            const getAllowedFormats = (storageName) => {
-                const st = storageList.find(s => s.storage === storageName);
-                if (!st) return ['raw', 'qcow2', 'vmdk'];
-                return STORAGE_FORMATS[st.type] || ['raw', 'qcow2', 'vmdk'];
+            // what goes out for a disk: the format picked if the storage takes it, else its preselect
+            const diskFormat = (storageName, chosen) => {
+                const info = storageFormatInfo(storageName);
+                if (!info) return '';
+                return info.list.includes(chosen) ? chosen : info.pick;
+            };
+            const renderFormatSelect = (storageName, chosen, onPick, className) => {
+                const info = storageFormatInfo(storageName);
+                if (!info) {
+                    return (
+                        <select value="" disabled className={className} data-disk-format="">
+                            <option value="">{t('storageDefault') || 'Storage Default'}</option>
+                        </select>
+                    );
+                }
+                return (
+                    <select value={diskFormat(storageName, chosen)} onChange={e => onPick(e.target.value)}
+                        disabled={info.list.length <= 1} className={className} data-disk-format={storageName}>
+                        {info.list.map(f => <option key={f} value={f}>{FORMAT_LABELS[f] || f}</option>)}
+                    </select>
+                );
+            };
+
+            // the body of the create: what the selects show, not what is left of an earlier storage
+            const createPayload = () => {
+                const body = { ...config };
+                delete body._isoFilter;
+                if (!isQemu || isXcpng) return body;
+                body.disk_format = diskFormat(config.storage, config.disk_format);
+                body.efi_format = config.bios === 'ovmf' ? diskFormat(config.efi_storage || config.storage, config.efi_format) : '';
+                body.tpm_format = config.tpm_storage ? diskFormat(config.tpm_storage, config.tpm_format) : '';
+                body.additional_disks = config.additional_disks.map(d => ({
+                    ...d, format: diskFormat(d.storage || config.storage, d.format),
+                }));
+                return body;
             };
 
             const renderStepContent = () => {
-                // Filter storages by content type
-                const diskStorages = storageList.filter(s => {
+                // the server filtered the list by content for Proxmox VE; an XCP-ng SR list keeps its own filter
+                const diskStorages = !isXcpng ? storageList : storageList.filter(s => {
                     const content = s.content || '';
                     return content.includes('images') || content.includes('rootdir') || s.type === 'lvmthin' || s.type === 'lvm' || s.type === 'zfspool' || s.type === 'rbd' || s.type === 'dir';
                 });
-                const isoStorages = storageList.filter(s => (s.content || '').includes('iso'));
-                const templateStorages = storageList.filter(s => (s.content || '').includes('vztmpl'));
-                
+                const storageMissing = storageLoaded && storageList.length === 0 && !isXcpng;
+                const storageErr = stepErrors.storage && (
+                    <p className="text-xs text-red-400 mt-1" data-step-error="storage">{storageMissing ? (t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node) : stepErrors.storage}</p>
+                );
+
                 if(isQemu) {
                     switch(activeStep) {
                         case 0: // General
@@ -616,7 +691,7 @@
                                                 </select>
                                             );
                                         })()}
-                                        {isoStorages.length === 0 && (
+                                        {isoStorageCount === 0 && (
                                             <p className="text-xs text-yellow-500 mt-1">⚠️ {t('noIsoStorage')}</p>
                                         )}
                                     </div>
@@ -809,8 +884,8 @@
                                             </div>
                                             <div className="col-span-2">
                                                 <label className="block text-xs text-gray-400 mb-1">{t('storage')}</label>
-                                                <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value, disk_format: ''})}
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${stepErrors.storage ? 'border-red-500' : 'border-proxmox-border'}`}>
                                                     {diskStorages.map(s => (
                                                         <option key={s.storage} value={s.storage}>
                                                             {s.storage} ({s.type})
@@ -818,6 +893,7 @@
                                                     ))}
                                                 </select>
                                                 {renderStorageBar(config.storage)}
+                                                {storageErr}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -828,13 +904,8 @@
                                         <div className="grid grid-cols-4 gap-3 mb-3">
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('format')}</label>
-                                                {(() => { const fmts = getAllowedFormats(config.storage); return (
-                                                <select value={fmts.length === 1 ? '' : config.disk_format} onChange={e => setConfig({...config, disk_format: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm"
-                                                    disabled={fmts.length === 1}>
-                                                    <option value="">{fmts.length === 1 ? fmts[0].toUpperCase() : (t('storageDefault') || 'Default')}</option>
-                                                    {fmts.length > 1 && fmts.map(f => <option key={f} value={f}>{f === 'raw' ? 'Raw' : f === 'qcow2' ? 'QCOW2' : 'VMDK'}</option>)}
-                                                </select>); })()}
+                                                {renderFormatSelect(config.storage, config.disk_format, v => setConfig({...config, disk_format: v}),
+                                                    'w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm')}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('cache')}</label>
@@ -906,15 +977,15 @@
                                                 </div>
                                                 <div className="col-span-2">
                                                     <label className="block text-xs text-gray-400 mb-1">{t('storage')}</label>
-                                                    <select value={disk.storage} onChange={e => {
+                                                    <select value={disk.storage || config.storage} onChange={e => {
                                                         const newDisks = [...config.additional_disks];
-                                                        newDisks[idx] = {...disk, storage: e.target.value};
+                                                        newDisks[idx] = {...disk, storage: e.target.value, format: ''};
                                                         setConfig({...config, additional_disks: newDisks});
                                                     }}
                                                         className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage} ({s.type})</option>)}
                                                     </select>
-                                                    {renderStorageBar(disk.storage)}
+                                                    {renderStorageBar(disk.storage || config.storage)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -929,17 +1000,11 @@
                                             <div className="grid grid-cols-4 gap-3 mb-3">
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('format')}</label>
-                                                    {(() => { const fmts = getAllowedFormats(disk.storage); return (
-                                                    <select value={fmts.length === 1 ? '' : (disk.format || '')} onChange={e => {
+                                                    {renderFormatSelect(disk.storage || config.storage, disk.format, v => {
                                                         const newDisks = [...config.additional_disks];
-                                                        newDisks[idx] = {...disk, format: e.target.value};
+                                                        newDisks[idx] = {...disk, format: v};
                                                         setConfig({...config, additional_disks: newDisks});
-                                                    }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm"
-                                                        disabled={fmts.length === 1}>
-                                                        <option value="">{fmts.length === 1 ? fmts[0].toUpperCase() : (t('storageDefault') || 'Default')}</option>
-                                                        {fmts.length > 1 && fmts.map(f => <option key={f} value={f}>{f === 'raw' ? 'Raw' : f === 'qcow2' ? 'QCOW2' : 'VMDK'}</option>)}
-                                                    </select>); })()}
+                                                    }, 'w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('cache')}</label>
@@ -1159,19 +1224,16 @@
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div>
                                                     <label className="block text-sm text-gray-400 mb-1">{t('efiDiskStorage')}</label>
-                                                    <select value={config.efi_storage || config.storage} onChange={e => setConfig({...config, efi_storage: e.target.value})}
+                                                    <select value={config.efi_storage || config.storage} onChange={e => setConfig({...config, efi_storage: e.target.value, efi_format: ''})}
                                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage}</option>)}
                                                     </select>
                                                 </div>
                                                 <div>
-                                                    {/* #678 — EFI disk format (raw/qcow2), like Proxmox; '' keeps the storage default */}
+                                                    {/* #678 - EFI disk format, like Proxmox: what the storage takes, qcow2 preselected where it does */}
                                                     <label className="block text-sm text-gray-400 mb-1">{t('format') || 'Format'}</label>
-                                                    <select value={config.efi_format || ''} onChange={e => setConfig({...config, efi_format: e.target.value})}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                        <option value="">{t('storageDefault') || 'Storage default'}</option>
-                                                        {getAllowedFormats(config.efi_storage || config.storage).map(f => <option key={f} value={f}>{f}</option>)}
-                                                    </select>
+                                                    {renderFormatSelect(config.efi_storage || config.storage, config.efi_format, v => setConfig({...config, efi_format: v}),
+                                                        'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white')}
                                                 </div>
                                             </div>
                                             <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1194,7 +1256,7 @@
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div>
                                                     <label className="block text-sm text-gray-400 mb-1">{t('tpmStorage')}</label>
-                                                    <select value={config.tpm_storage} onChange={e => setConfig({...config, tpm_storage: e.target.value})}
+                                                    <select value={config.tpm_storage} onChange={e => setConfig({...config, tpm_storage: e.target.value, tpm_format: ''})}
                                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage}</option>)}
                                                     </select>
@@ -1208,13 +1270,10 @@
                                                     </select>
                                                 </div>
                                                 <div>
-                                                    {/* #678 — TPM state format, same optional format= as the EFI disk */}
+                                                    {/* #678 - TPM state format, picked the same way as the EFI disk's */}
                                                     <label className="block text-sm text-gray-400 mb-1">{t('format') || 'Format'}</label>
-                                                    <select value={config.tpm_format || ''} onChange={e => setConfig({...config, tpm_format: e.target.value})}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                        <option value="">{t('storageDefault') || 'Storage default'}</option>
-                                                        {getAllowedFormats(config.tpm_storage).map(f => <option key={f} value={f}>{f}</option>)}
-                                                    </select>
+                                                    {renderFormatSelect(config.tpm_storage, config.tpm_format, v => setConfig({...config, tpm_format: v}),
+                                                        'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white')}
                                                 </div>
                                             </div>
                                         )}
@@ -1455,7 +1514,7 @@
                                             <div className="col-span-2">
                                                 <label className="block text-xs text-gray-400 mb-1">Storage</label>
                                                 <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${stepErrors.storage ? 'border-red-500' : 'border-proxmox-border'}`}>
                                                     {storageList.map(s => (
                                                         <option key={s.storage} value={s.storage}>
                                                             {s.storage} ({s.type || 'storage'})
@@ -1463,6 +1522,7 @@
                                                     ))}
                                                 </select>
                                                 {renderLxcStorageBar(config.storage)}
+                                                {storageErr}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -1485,7 +1545,7 @@
                                             <div className="grid grid-cols-4 gap-3">
                                                 <div className="col-span-2">
                                                     <label className="block text-xs text-gray-400 mb-1">Storage</label>
-                                                    <select value={mp.storage} onChange={e => {
+                                                    <select value={mp.storage || config.storage} onChange={e => {
                                                         const newMps = [...config.additional_disks];
                                                         newMps[idx] = {...mp, storage: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
@@ -1493,7 +1553,7 @@
                                                         className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
                                                         {storageList.map(s => <option key={s.storage} value={s.storage}>{s.storage} ({s.type || 'storage'})</option>)}
                                                     </select>
-                                                    {renderLxcStorageBar(mp.storage)}
+                                                    {renderLxcStorageBar(mp.storage || config.storage)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -1833,9 +1893,14 @@
                             </div>
 
                             <div className="corp-vm-modal-body" style={{ minHeight: '320px' }}>
-                                {storageList.length === 0 && config.node && (
+                                {!storageLoaded && config.node && (
                                     <p style={{ fontSize: '11.5px', color: 'var(--corp-text-muted)', margin: '0 0 12px' }}>
                                         {t('loadingStorage') || 'Loading storage list...'} ({t('node') || 'Node'}: {config.node})
+                                    </p>
+                                )}
+                                {storageLoaded && storageList.length === 0 && !isXcpng && (
+                                    <p data-create-no-storage="" style={{ fontSize: '11.5px', color: 'var(--corp-warning, #efc006)', margin: '0 0 12px' }}>
+                                        {(t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node)}
                                     </p>
                                 )}
                                 {renderStepContent()}
@@ -1908,10 +1973,17 @@
                         )}
 
                         {/* Debug info */}
-                        {storageList.length === 0 && config.node && (
+                        {!storageLoaded && config.node && (
                             <div className="px-6 pt-2">
                                 <p className="text-xs text-gray-500">
                                     {t('loadingStorage') || 'Lade Storage-Liste...'} (Node: {config.node})
+                                </p>
+                            </div>
+                        )}
+                        {storageLoaded && storageList.length === 0 && !isXcpng && (
+                            <div className="px-6 pt-2">
+                                <p className="text-xs text-yellow-400" data-create-no-storage="">
+                                    {(t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node)}
                                 </p>
                             </div>
                         )}
