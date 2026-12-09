@@ -59,6 +59,7 @@ class Sshd:
         # how the password is answered: 'now', 'slow' (after the client stopped waiting) or
         # 'drop' (the connection goes down instead)
         self.answer = 'now'
+        self.banner = None
         self.events = []
         self.commands = []
         self.key = paramiko.ECDSAKey.generate()
@@ -89,8 +90,13 @@ class Sshd:
             t.start_server(server=server)
             chan = t.accept(20)
             if chan is not None and server.asked.wait(10):
-                chan.sendall(b'esx1\n')
-                chan.send_exit_status(0)
+                if server.command == 'fail5':
+                    # a command of its own that fails with 5, as sshpass does at a second prompt
+                    chan.sendall_stderr(b'vmkfstools: Failed to open the disk\n')
+                    chan.send_exit_status(5)
+                else:
+                    chan.sendall(b'esx1\n')
+                    chan.send_exit_status(0)
                 chan.close()
                 time.sleep(0.3)
         except Exception:
@@ -107,6 +113,7 @@ class _Server(paramiko.ServerInterface):
     def __init__(self, sshd, transport):
         self.sshd = sshd
         self.transport = transport
+        self.command = None
         self.asked = threading.Event()
 
     def _answering(self):
@@ -120,6 +127,9 @@ class _Server(paramiko.ServerInterface):
 
     def get_allowed_auths(self, username):
         return self.sshd.methods
+
+    def get_banner(self):
+        return (self.sshd.banner, 'en-US') if self.sshd.banner else (None, None)
 
     def check_auth_none(self, username):
         self.sshd.events.append('none')
@@ -156,7 +166,8 @@ class _Server(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
     def check_channel_exec_request(self, channel, command):
-        self.sshd.commands.append(command.decode() if isinstance(command, bytes) else command)
+        self.command = command.decode() if isinstance(command, bytes) else command
+        self.sshd.commands.append(self.command)
         self.asked.set()
         return True
 
@@ -333,6 +344,55 @@ def test_the_ssh_of_the_clone_steps_asks_once_and_not_again(sshd, monkeypatch, m
 
     rc, out, err = v2p._ssh_esxi_exec('esx1.lab', 'root', GOOD, 'hostname')
     assert (rc, out.strip()) == (0, 'esx1'), err
+
+
+KNOWN = "Warning: Permanently added 'esx1.lab' (ED25519) to the list of known hosts.\n"
+
+
+@pytest.mark.parametrize('rc, out, err, refused', [
+    (255, '', 'root@esx1.lab: Permission denied (publickey,keyboard-interactive).\n', True),
+    (255, '', KNOWN + 'root@esx1.lab: Permission denied (publickey,password).\n', True),
+    (5, '', '', True),
+    (5, '', KNOWN, True),
+    (5, '', 'vmkfstools: Failed to open the disk\n', False),
+    (5, '', KNOWN + 'vmkfstools: Failed to open the disk\n', False),
+    (5, '4242\n', '', False),
+    (255, '', "cat: can't open '/vmfs/volumes/ds1/app01.vmdk': Permission denied\n", False),
+    (255, '', 'ssh: connect to host esx1.lab port 22: Connection refused\n', False),
+    (1, '', 'root@esx1.lab: Permission denied (publickey).\n', False),
+])
+def test_sshpass_refused_tells_a_refused_login_from_a_command_that_failed(rc, out, err, refused):
+    """sshpass answers 5 when it stops at a second prompt, ssh 255 when it gives up, and a
+    remote command can end with either. What ran said so on stdout or stderr."""
+    assert ssh_mod.sshpass_refused(rc, out, err) is refused
+
+
+@needs_sshpass
+def test_a_command_that_exits_5_with_an_error_of_its_own_is_no_refused_login(sshd, monkeypatch):
+    s = sshd()
+    _to_sshd(monkeypatch, s)
+    rc, out, err = v2p._ssh_esxi_exec('esx1.lab', 'root', GOOD, 'fail5')
+    assert (rc, out) == (5, '') and 'Failed to open the disk' in err, err
+    assert not ssh_mod.login_refused('esx1.lab', 'root', GOOD)
+    # so the next step of the run still goes out
+    rc, out, err = v2p._ssh_esxi_exec('esx1.lab', 'root', GOOD, 'hostname')
+    assert (rc, out.strip()) == (0, 'esx1'), err
+
+
+@needs_sshpass
+def test_a_login_banner_does_not_hide_a_refusal_from_the_clone_steps(sshd, monkeypatch):
+    """A host that offers the password method as well: sshpass stops at ssh's second prompt
+    (5). Without LogLevel=ERROR the host's login banner is on stderr there, and reads as the
+    output of a command that ran."""
+    s = sshd('publickey,keyboard-interactive,password')
+    s.banner = 'Authorized users only. Activity is logged.\n'
+    _to_sshd(monkeypatch, s)
+    rc, out, err = v2p._ssh_esxi_exec('esx1.lab', 'root', WRONG, 'hostname')
+    assert (rc, out) == (5, ''), (rc, out, err)
+    assert ssh_mod.login_refused('esx1.lab', 'root', WRONG), err
+    _settled(s, 3)
+    assert s.logins() == 1, s.events
+    assert err.strip() == ''
 
 
 class _Clock:

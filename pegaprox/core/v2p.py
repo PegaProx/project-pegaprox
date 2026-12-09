@@ -4190,10 +4190,11 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
     # /proc/<pid>/cmdline, so any local user could scrape the ESXi root password
     # mid-migration. Same fix as the HA-fencing/smbios sinks.
     # One prompt: ssh asked up to three times, and sshpass only stops at the second, after
-    # ESXi opened one more login for it
+    # ESXi opened one more login for it. LogLevel=ERROR keeps the host's login banner off
+    # stderr: sshpass_refused takes a line there that ssh does not write for command output
     full = ['sshpass', '-e', 'ssh',
             '-o', f'StrictHostKeyChecking={_hkc}', '-o', f'UserKnownHostsFile={_kh}', '-o', 'HashKnownHosts=no',
-            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10',
+            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
             '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1']
     try:
         from pegaprox.utils.ssh_pool import controlmaster_args

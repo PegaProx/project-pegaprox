@@ -281,14 +281,28 @@ def forget_login_refusal(host, user, password, port=22):
         _logins_refused.pop(slot, None)
 
 
+# ssh's own line when it gives up on the login: '[user@host: ]Permission denied (methods).'
+_SSH_DENIED = re.compile(r'(?:\S+: )?Permission denied \([^()]*\)\.?')
+# what else ssh writes to stderr before a login is through: a password it retries, and
+# without LogLevel=ERROR a host key it took on first use (the host's banner too, which is
+# why the sshpass legs run with that level)
+_SSH_PRE_LOGIN = re.compile(r'Permission denied, please try again\.|Warning: Permanently added .*')
+
+
 def sshpass_refused(rc, out, err):
     """Whether `sshpass -e ssh -o NumberOfPasswordPrompts=1 ...` ended on a refused login:
-    ssh gave up (255, 'Permission denied'), or sshpass met the prompt of the next method
-    and stopped without answering it (5, and no output: the command never ran). What ssh
-    prints on its own (the host's banner, a host key it added) can still be on stderr."""
-    if rc == 255 and 'Permission denied' in str(err or ''):
-        return True
-    return rc == 5 and not str(out or '').strip()
+    ssh gave up (255 and its 'Permission denied (methods).'), or sshpass met the prompt of
+    the next method and stopped without answering it (5, the command never ran: no output,
+    and nothing on stderr that ssh does not write itself).
+
+    A remote command can exit 5 or 255 too. One that wrote anything of its own is not taken
+    for a refusal; one that exits 5 without a word still is (none of the commands the import
+    sends to ESXi do)."""
+    lines = [ln.strip() for ln in str(err or '').splitlines() if ln.strip()]
+    if rc == 255:
+        return any(_SSH_DENIED.fullmatch(ln) for ln in lines)
+    return rc == 5 and not str(out or '').strip() and \
+        all(_SSH_PRE_LOGIN.fullmatch(ln) or _SSH_DENIED.fullmatch(ln) for ln in lines)
 
 
 def _password_refused(e, transport, paramiko):
