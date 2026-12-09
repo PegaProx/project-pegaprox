@@ -5074,6 +5074,21 @@ def _imported_size_gb(manager, node, value):
     return size / GIB if size > 0 else None
 
 
+def _new_volumes_gb(manager, node, values):
+    """GB the new volumes of these config or create values allocate, as the tenant quota
+    counts them: a disk filled from an image at the size its storage lists for the image,
+    more than any quota (QUOTA_UNKNOWN) when that cannot be read. The config change and the
+    create count with this one. MK Dec 2026"""
+    from pegaprox.utils.rbac import drive_new_gb, QUOTA_UNKNOWN
+    total = 0.0
+    for k, v in values.items():
+        gb = drive_new_gb(k, v)
+        if gb >= QUOTA_UNKNOWN:
+            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
+        total += gb
+    return total
+
+
 def _config_growth(manager, node, vm_type, vmid, updates):
     """What a config change adds to a guest: more cores, more memory, new volumes
     ('storage:32' allocates 32 GB). None when it touches none of them, so the guest's
@@ -5084,13 +5099,8 @@ def _config_growth(manager, node, vm_type, vmid, updates):
     (import-from: the image's size, more than any quota when that is unknown), and a
     container whose core limit is deleted, which then runs on every core of its node. The
     current values are the guest's own config (its raw keys), not the defaults."""
-    from pegaprox.utils.rbac import drive_new_gb, memory_mb, raw_guest_config, QUOTA_UNKNOWN
-    new_gb = 0.0
-    for k, v in updates.items():
-        gb = drive_new_gb(k, v)
-        if gb >= QUOTA_UNKNOWN:
-            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
-        new_gb += gb
+    from pegaprox.utils.rbac import memory_mb, raw_guest_config, QUOTA_UNKNOWN
+    new_gb = _new_volumes_gb(manager, node, updates)
     deleted = {p.strip() for p in str(updates.get('delete') or '').split(',') if p.strip()}
     cpu = {'cores', 'sockets'} & (set(updates) | deleted)
     mem = 'memory' in updates or 'memory' in deleted
@@ -14640,7 +14650,7 @@ def _ha_after_create_refused(config):
 _ROOT_WHAT = {'qemu': 'the CPU affinity', 'lxc': 'LXC feature flags'}
 
 
-def _create_preflight(cluster_id, kind, preview=False):
+def _create_preflight(cluster_id, node, kind, preview=False):
     """(refusal, None) or (None, flight) for a create request of `kind` (qemu, lxc).
 
     flight: manager, config (the body), params (what goes to PVE, None off Proxmox), size
@@ -14676,7 +14686,7 @@ def _create_preflight(cluster_id, kind, preview=False):
     if not isinstance(config, dict):
         return (jsonify({'error': 'Expected a JSON object'}), 400), None
     refused = (_start_after_create_refused(config, manager) or _ha_after_create_refused(config)
-               or _pool_on_create_refused(config))
+               or _pool_on_create_refused(config) or _import_on_create_refused(config))
     if refused:
         return refused, None
 
@@ -14718,16 +14728,16 @@ def _create_preflight(cluster_id, kind, preview=False):
     # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
     # quota below used to skip itself on it while the create went on
     if ctype == 'proxmox':
-        from pegaprox.core.manager import (vm_create_params, ct_create_params, create_disk_gb,
-                                           ct_features_need_root)
+        from pegaprox.core.manager import vm_create_params, ct_create_params, ct_features_need_root
         build = vm_create_params if kind == 'qemu' else ct_create_params
         try:
             params = build(config, config.get('vmid') or 100)
         except CreateRefused as e:
             return (jsonify(e.body()), 400), None
         flight.params = params
+        # an imported disk counts at the size of its image, QUOTA_UNKNOWN where that is unknown
         flight.size = (params['cores'] * params.get('sockets', 1), params['memory'] / 1024.0,
-                       create_disk_gb(params))
+                       _new_volumes_gb(manager, node, params))
         # feature flags other than nesting, and any on a privileged container, are root@pam's on
         # PVE (check_ct_modify_config_perm). On a token or another user the create failed with
         # PVE's raw permission error: it goes through a root@pam login where the cluster has one,
@@ -14794,7 +14804,7 @@ def _create_call(flight, cluster_id, node, kind, dry_run=False):
 
 
 def _create_guest(cluster_id, node, kind):
-    refused, flight = _create_preflight(cluster_id, kind)
+    refused, flight = _create_preflight(cluster_id, node, kind)
     if refused:
         return refused
     refused, held, _chk = _create_quota(flight, cluster_id, hold=True)
@@ -14845,7 +14855,7 @@ def _vmid_in_use(manager, vmid):
 
 
 def _create_preview(cluster_id, node, kind):
-    refused, flight = _create_preflight(cluster_id, kind, preview=True)
+    refused, flight = _create_preflight(cluster_id, node, kind, preview=True)
     if refused:
         return refused
     refused, _held, chk = _create_quota(flight, cluster_id, hold=False)
@@ -14885,6 +14895,25 @@ def _pool_on_create_refused(config):
                     'code': 'MISSING_PERMISSION', 'required': 'pool.assign'}), 403
 
 
+def _import_on_create_refused(config):
+    """403 when a disk of the new VM is to be filled from an image of an import storage for
+    someone who may not read storages: the content route that lists the images asks for
+    storage.view. PVE checks Datastore.Audit or AllocateSpace on that storage for the
+    cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict):
+        return None
+    extra = config.get('additional_disks')
+    extra = extra if isinstance(extra, list) else []
+    if config.get('disk_import_from') in (None, '') and not any(
+            isinstance(d, dict) and d.get('import_from') not in (None, '') for d in extra):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'storage.view'):
+        return None
+    return jsonify({'error': 'Importing a disk from an image needs the storage.view permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'storage.view'}), 403
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
 @require_auth(perms=["vm.create"])
 def create_vm_api(cluster_id, node):
@@ -14917,6 +14946,11 @@ def create_vm_api(cluster_id, node):
     <name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'
     (io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),
     'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).
+    'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the
+    node (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and
+    takes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403
+    MISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any
+    quota where that size cannot be read.
     """
     return _create_guest(cluster_id, node, 'qemu')
 

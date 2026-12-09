@@ -1204,6 +1204,9 @@ _PVE_STORAGE_ID = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]', re.I)               
 _PVE_BRIDGE_ID = re.compile(r'[-_.A-Za-z0-9]+')                                     # pve-bridge-id
 _PVE_UNICAST_MAC = re.compile(r'[a-f0-9][02468ace](?::[a-f0-9]{2}){5}', re.I)       # mac-addr
 _PVE_ISO_VOLUME = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*', re.I)
+# an image of an 'import' storage as pve-storage lists it: no directory, the safe characters of
+# its listing, a disk format (an OVA and what is inside one need an extraction storage)
+_PVE_IMPORT_VOLUME = re.compile(r'([A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]):import/[A-Za-z0-9\-.+=_]+\.(?:qcow2|raw|vmdk)')
 _PVE_CT_TEMPLATE = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:[^/\s][^\x00]{0,250}', re.I)
 # the pattern pve-container has for a mount point's idmap
 _PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*')
@@ -1508,12 +1511,24 @@ def vm_create_params(vm_config, vmid):
         if ssd and on_bus in ('scsi', 'sata', 'ide'):
             opts.append('ssd=1')
         opts += _drive_advanced(get, on_bus, what, fld)
-        head = (f"{_storage_id(store, f'{what} storage', fld('storage'))}:"
-                f"{new_volume_size(size, f'{what} size', fld('size'))}")
+        target = _storage_id(store, f'{what} storage', fld('storage'))
+        # MK Dec 2026 - a disk filled from an image of an import storage: STORAGE:0 and the
+        # image, which brings its own size
+        source = get('import_from')
+        if source not in (None, ''):
+            if size not in (None, ''):
+                raise CreateRefused(f'{what} is imported and takes the size of its image, no size of its own',
+                                    fld('size'))
+            if not isinstance(source, str) or not _PVE_IMPORT_VOLUME.fullmatch(source):
+                raise CreateRefused(f'{what}: import an image of an import storage (storage:import/name.qcow2, '
+                                    '.raw or .vmdk)', fld('import_from'))
+            return ','.join([f'{target}:0', f'import-from={source}'] + opts)
+        size = '32' if size is None else size
+        head = f"{target}:{new_volume_size(size, f'{what} size', fld('size'))}"
         return ','.join([head] + opts)
 
     first = lambda name: 'storage' if name == 'storage' else f'disk_{name}'
-    data[f'{bus}0'] = drive(storage, _given(cfg, 'disk_size', '32'), cfg.get('disk_format'),
+    data[f'{bus}0'] = drive(storage, cfg.get('disk_size'), cfg.get('disk_format'),
                             cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
                             cfg.get('disk_ssd'), bus, 'Disk', first, lambda name: cfg.get(f'disk_{name}'))
     data.fields[f'{bus}0'] = 'disk_'
@@ -1532,7 +1547,7 @@ def vm_create_params(vm_config, vmid):
             raise CreateRefused(f'Disk {n}: no {add_type.upper()} slot is left, a VM has '
                                 f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''),
                                 fld('type'))
-        data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, _given(add, 'size', '32'),
+        data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, add.get('size'),
                                          add.get('format'), add.get('cache'), add.get('discard', True),
                                          add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}', fld,
                                          add.get)
@@ -2010,10 +2025,12 @@ def create_storage_refused(mgr, node, params, kind):
     """Raises CreateRefused for a new volume of the create parameters that the node's storage
     list says cannot go where it is asked for: a disabled or inactive storage, one without VM
     disk ('images') or container ('rootdir') content, a format the storage does not take
-    (qcow2 on LVM-thin, ZFS or RBD). A storage the list does not show, or a list that cannot be
-    read, is left to PVE. MK Dec 2026 - PVE refused all of these, at the very end"""
+    (qcow2 on LVM-thin, ZFS or RBD), and an import from a storage of the node that is not an
+    enabled and active one with 'import' content. A storage the list does not show (an import
+    source excepted), or a list that cannot be read, is left to PVE. MK Dec 2026 - PVE refused
+    all of these, at the very end"""
     from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, property_string
-    asked = []
+    asked, imports = [], []
     for key, value in params.items():
         if not QUOTA_DISK_KEY_RE.fullmatch(str(key)):
             continue
@@ -2021,6 +2038,8 @@ def create_storage_refused(mgr, node, params, kind):
         m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
         if m and opts.get('media') != 'cdrom':
             asked.append((key, m.group(1), opts.get('format')))
+            if _PVE_IMPORT_VOLUME.fullmatch(opts.get('import-from') or ''):
+                imports.append((key, opts['import-from']))
     if not asked:
         return
     rows = mgr.get_storage_list(node, formats=True, strict=True)
@@ -2028,6 +2047,13 @@ def create_storage_refused(mgr, node, params, kind):
         return
     by_name = {r.get('storage'): r for r in rows if isinstance(r, dict)}
     content = 'images' if kind == 'qemu' else 'rootdir'
+    # MK Dec 2026 - an imported disk comes from an image of an import storage of this node
+    for key, src in imports:
+        sid = _PVE_IMPORT_VOLUME.fullmatch(src).group(1)
+        row = by_name.get(sid)
+        if row is None or not storage_takes(row, 'import') or not storage_usable(row):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is no usable import storage of {node}",
+                                _param_field(params, key, 'import_from'))
     for key, sid, fmt in asked:
         row = by_name.get(sid)
         if row is None:
