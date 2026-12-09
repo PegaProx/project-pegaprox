@@ -1928,6 +1928,13 @@ def ct_create_params(ct_config, vmid):
     return data
 
 
+def vm_create_need_root(params):
+    """What of the VM create parameters PVE lets only root@pam set, as the words of a refusal,
+    None when anyone may: the CPU affinity (no privilege of its own in qemu-server's
+    check_vm_modify_config_perm, so root@pam only)"""
+    return 'set the CPU affinity' if params.get('affinity') not in (None, '') else None
+
+
 def ct_features_need_root(params):
     """What of the create parameters PVE lets only root@pam set, as the words of a refusal
     ('Proxmox lets only root@pam ...'), None when anyone may: nesting alone on an unprivileged

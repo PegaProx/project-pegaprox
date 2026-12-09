@@ -14728,7 +14728,8 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
     # quota below used to skip itself on it while the create went on
     if ctype == 'proxmox':
-        from pegaprox.core.manager import vm_create_params, ct_create_params, ct_features_need_root
+        from pegaprox.core.manager import (vm_create_params, ct_create_params, ct_features_need_root,
+                                           vm_create_need_root)
         build = vm_create_params if kind == 'qemu' else ct_create_params
         try:
             params = build(config, config.get('vmid') or 100)
@@ -14739,10 +14740,11 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         flight.size = (params['cores'] * params.get('sockets', 1), params['memory'] / 1024.0,
                        _new_volumes_gb(manager, node, params))
         # feature flags other than nesting, and any on a privileged container, are root@pam's on
-        # PVE (check_ct_modify_config_perm). On a token or another user the create failed with
-        # PVE's raw permission error: it goes through a root@pam login where the cluster has one,
-        # as the features route does, and is refused with the reason where it has none
-        flight.root = ct_features_need_root(params) if kind == 'lxc' else None
+        # PVE (check_ct_modify_config_perm), and so is a VM's CPU affinity. On a token or another
+        # user the create failed with PVE's raw permission error: it goes through a root@pam
+        # login where the cluster has one, as the features route does, and is refused with the
+        # reason where it has none
+        flight.root = ct_features_need_root(params) if kind == 'lxc' else vm_create_need_root(params)
         if flight.root:
             flight.access = manager.pve_root_access()
             if not flight.access.get('root'):
@@ -14954,7 +14956,8 @@ def create_vm_api(cluster_id, node):
 
     CPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'
     (0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),
-    'cpu_affinity' (host CPUs like 0,5,8-11), 'allow_ksm' false (allow-ksm=0, qemu-server
+    'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam
+    login of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server
     9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,
     VirtIO NIC only), 'net_mtu' 1 or 576 to 65520.
     """
