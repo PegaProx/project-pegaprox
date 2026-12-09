@@ -47,7 +47,7 @@
             const [slaLoading, setSlaLoading] = useState(false);
             const [slaSaving, setSlaSaving] = useState(false);
             const [slaDraftHours, setSlaDraftHours] = useState(0);
-            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, ok
+            const [slaFilter, setSlaFilter] = useState('all'); // all, breached, no-backup, warning, unknown, ok
             // LW Nov 2026 - why the last read failed; only Corporate Redesigned shows it
             const [slaError, setSlaError] = useState('');
 
@@ -1513,13 +1513,15 @@
 
                             {/* Summary tiles */}
                             {slaData && (
-                                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
+                                <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
                                     {[
                                         { key: 'compliance_pct', label: t('compliance') || 'Compliance', val: slaData.summary?.compliance_pct === null ? '—' : `${slaData.summary?.compliance_pct ?? 0}%`, color: 'text-blue-400', bg: 'bg-blue-500/10', filter: 'all' },
                                         { key: 'ok', label: t('compliant') || 'Compliant', val: slaData.summary?.ok ?? 0, color: 'text-green-400', bg: 'bg-green-500/10', filter: 'ok' },
                                         { key: 'warning', label: t('warning') || 'Warning', val: slaData.summary?.warning ?? 0, color: 'text-yellow-400', bg: 'bg-yellow-500/10', filter: 'warning' },
                                         { key: 'breached', label: t('breached') || 'Breached', val: slaData.summary?.breached ?? 0, color: 'text-red-400', bg: 'bg-red-500/10', filter: 'breached' },
                                         { key: 'no_backup', label: t('noBackup') || 'No backup', val: slaData.summary?.no_backup ?? 0, color: 'text-orange-400', bg: 'bg-orange-500/10', filter: 'no-backup' },
+                                        // #1416 - its node or a store it may be backed up on did not answer: not counted
+                                        { key: 'unknown', label: t('unknown') || 'Unknown', val: slaData.summary?.unknown ?? 0, color: 'text-gray-300', bg: 'bg-gray-500/10', filter: 'unknown' },
                                     ].map(tile => (
                                         <button
                                             key={tile.key}
@@ -1532,6 +1534,19 @@
                                     ))}
                                 </div>
                             )}
+
+                            {/* LW Dec 2026 - storages and nodes the server could not read, a confined account gets the count only */}
+                            {slaData && Array.isArray(slaData.unread) && slaData.unread.length > 0 && (() => {
+                                const named = slaData.unread.filter(u => u && (u.storage || u.node));
+                                return (
+                                    <div className="p-3 bg-yellow-500/5 border border-yellow-500/20 rounded-lg mb-4 text-sm text-yellow-300" data-sla-unread={slaData.unread.length}>
+                                        {named.length
+                                            ? crFill(t('crSlaUnreadStores'), { n: slaData.unread.length,
+                                                list: named.map(u => (u.storage ? `${u.storage}${u.node ? ` (${u.node})` : ''}` : u.node)).join(', ') })
+                                            : crFill(t('crSlaUnreadStoresCount'), { n: slaData.unread.length })}
+                                    </div>
+                                );
+                            })()}
 
                             {/* Disabled / no data state */}
                             {!slaData && !slaLoading && (
@@ -1570,6 +1585,7 @@
                                                         'warning': 'bg-yellow-500/15 text-yellow-400',
                                                         'breached': 'bg-red-500/15 text-red-400',
                                                         'no-backup': 'bg-orange-500/15 text-orange-400',
+                                                        'unknown': 'bg-gray-500/15 text-gray-300',
                                                         'disabled': 'bg-gray-500/15 text-gray-400',
                                                     }[v.sla_status] || 'bg-gray-500/15 text-gray-400';
                                                     return (

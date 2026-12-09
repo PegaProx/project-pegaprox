@@ -12,15 +12,18 @@
         // pegaprox/api/clusters.py). Its answer does not carry it, so the page only says it and
         // never decides a state with it
         const CR_SLA_WARN_SHARE = 0.8;
-        // the state a guest is listed under, the most urgent first (the order the server sorts in)
-        const CR_SLA_ORDER = ['breached', 'missing', 'warning', 'ok', 'off', 'unknown'];
-        const CR_SLA_TONE = { breached: 'error', missing: 'error', warning: 'warning', ok: 'success', off: 'neutral', unknown: 'neutral' };
-        const CR_SLA_WORD = { breached: 'crSlaExpired', missing: 'crSlaMissing', warning: 'crSlaAtRisk', ok: 'crSlaCompliant',
-                              off: 'crSlaNoTarget', unknown: 'crSlaUnknown' };
+        // the state a guest is listed under, the most urgent first (the order the server sorts in).
+        // unread: no backup within the target found, and the node or a store its newest one may lie
+        // on did not answer (a node that reboots) - the server counts it neither in nor out (#1416)
+        const CR_SLA_ORDER = ['breached', 'missing', 'warning', 'unread', 'ok', 'off', 'unknown'];
+        const CR_SLA_TONE = { breached: 'error', missing: 'error', warning: 'warning', unread: 'info', ok: 'success', off: 'neutral',
+                              unknown: 'neutral' };
+        const CR_SLA_WORD = { breached: 'crSlaExpired', missing: 'crSlaMissing', warning: 'crSlaAtRisk', unread: 'crSlaUnread',
+                              ok: 'crSlaCompliant', off: 'crSlaNoTarget', unknown: 'crSlaUnknown' };
         const CR_SLA_TILES = ['ok', 'warning', 'breached', 'missing', 'nojob'];
-        const CR_SLA_CHIPS = ['all', 'attention', 'ok', 'warning', 'breached', 'missing', 'nojob'];
+        const CR_SLA_CHIPS = ['all', 'attention', 'ok', 'warning', 'breached', 'missing', 'unread', 'nojob'];
         // the states that only exist once a target is set
-        const CR_SLA_NEEDS_TARGET = ['ok', 'warning', 'breached'];
+        const CR_SLA_NEEDS_TARGET = ['ok', 'warning', 'breached', 'unread'];
 
         const crSlaNum = (v) => typeof v === 'number' && Number.isFinite(v);
         const crSlaHours = (h, t) => crFill(t('crSlaHoursN'), { n: Number(h).toLocaleString(crLocale(), { maximumFractionDigits: 1 }) });
@@ -29,7 +32,7 @@
         // a backup was found at all, so a guest is missing or has no target, never compliant
         function crSlaState(v, enabled) {
             if (!enabled) return v.last_backup_ts ? 'off' : 'missing';
-            return { ok: 'ok', warning: 'warning', breached: 'breached', 'no-backup': 'missing' }[v.sla_status] || 'unknown';
+            return { ok: 'ok', warning: 'warning', breached: 'breached', 'no-backup': 'missing', unknown: 'unread' }[v.sla_status] || 'unknown';
         }
 
         // which guests of this cluster no backup job selects: the guests /backup-coverage lists for
@@ -247,10 +250,11 @@
             const canEdit = !!canConfig && !haReadOnly;
             const why = haReadOnly ? t('crNcReadOnly') : t('crSlaNeedsPerm');
 
-            // a filter the answer cannot serve (no target, the jobs not read) is lifted
+            // a filter the answer cannot serve (no target, the jobs not read, every guest read again) is lifted
             useEffect(() => {
-                if ((!enabled && CR_SLA_NEEDS_TARGET.includes(filter)) || (filter === 'nojob' && jobs.state !== 'ok')) setFilter('all');
-            }, [enabled, jobs.state]);  // eslint-disable-line react-hooks/exhaustive-deps
+                if ((!enabled && CR_SLA_NEEDS_TARGET.includes(filter)) || (filter === 'nojob' && jobs.state !== 'ok')
+                    || (filter === 'unread' && !n.unread)) setFilter('all');
+            }, [enabled, jobs.state, n.unread]);  // eslint-disable-line react-hooks/exhaustive-deps
 
             const pick = (k, scroll) => {
                 setFilter(f => (f === k && k !== 'all' ? 'all' : k));
@@ -260,7 +264,10 @@
             const edit = () => { onDraft(String(max)); setEditing(true); };
             const cancel = () => { onDraft(String(max)); setEditing(false); };
             const save = async () => { if (await onSave()) setEditing(false); };
-            const usable = (k) => !!mine && (!CR_SLA_NEEDS_TARGET.includes(k) || enabled) && (k !== 'nojob' || jobs.state === 'ok');
+            const usable = (k) => !!mine && (!CR_SLA_NEEDS_TARGET.includes(k) || enabled) && (k !== 'nojob' || jobs.state === 'ok')
+                && (k !== 'unread' || n.unread > 0);
+            // the unread tile only while there are such guests
+            const tiles = n.unread > 0 ? [...CR_SLA_TILES.slice(0, 4), 'unread', 'nojob'] : CR_SLA_TILES;
 
             const tileVal = (k) => {
                 if (!mine) return loading ? <span className="cr-spinner" role="status" aria-label={t('loading')} /> : <CrNcMissing />;
@@ -276,14 +283,18 @@
                 if (k === 'warning') return crFill(t('crSlaSubWarn'), { w: crSlaHours(max * CR_SLA_WARN_SHARE, t) });
                 if (k === 'breached') return crFill(t('crSlaSubExpired'), { h: crSlaHours(max, t) });
                 if (k === 'missing') return t('crSlaNoneFoundShort');
+                if (k === 'unread') return t('crSlaUnreadSub');
                 return jobs.state === 'ok' ? t('crSlaSubNoJob') : jobs.state === 'loading' ? '' : crSlaJobsWhy(jobs, covErr, t);
             };
             const tileTone = (k) => (!mine || !n[k] || !usable(k) ? undefined
                 : k === 'breached' || k === 'missing' ? 'error' : k === 'warning' || k === 'nojob' ? 'warning' : undefined);
             const word = (k) => t({ ok: 'crSlaCompliant', warning: 'crSlaAtRisk', breached: 'crSlaExpired', missing: 'crSlaMissing',
-                                    nojob: 'crSlaNoJob', all: 'all', attention: 'crSlaAttention' }[k]);
+                                    unread: 'crSlaUnread', nojob: 'crSlaNoJob', all: 'all', attention: 'crSlaAttention' }[k]);
             const pctVal = mine && enabled && crSlaNum(mine.summary && mine.summary.compliance_pct) ? mine.summary.compliance_pct : null;
-            const measured = n.all - n.off;
+            // the server's share leaves the guests it could not read out, so does the count under it
+            const measured = n.all - n.off - n.unread;
+            const pctSub = !mine ? '' : !enabled ? t('crSlaSetTarget')
+                : crFill(t(n.unread ? 'crSlaOkOfUnread' : 'crSlaOkOf'), { ok: n.ok, total: measured, n: n.unread });
 
             const cols = useMemo(() => [
                 { key: 'guest', label: t('crSlaColGuest'), width: 190, sortValue: r => Number(r.vmid), text: r => `${r.vmid} ${r.name || ''}`,
@@ -343,7 +354,7 @@
                     {!mine && !loading && !error && (
                         <CrNcState id="sla-read" kind="info" onRetry={onRefresh} data-cr-sla-unread="">{t('crSlaNotRead')}</CrNcState>
                     )}
-                    {/* LW Nov 2026 - storages the server could not read: their guests may show no backup or an older one */}
+                    {/* LW Nov 2026 - storages and nodes the server could not read: a guest that may have its backup there is unread */}
                     {mine && Array.isArray(mine.unread) && mine.unread.length > 0 && (() => {
                         // a confined account gets the count without names
                         const named = mine.unread.filter(u => u && typeof u === 'object' && (u.storage || u.node));
@@ -351,7 +362,7 @@
                             <CrNcState id="sla-stores" kind="warning" onRetry={onRefresh} retryDisabled={loading} data-cr-sla-unread-stores={mine.unread.length}>
                                 {named.length
                                     ? crFill(t('crSlaUnreadStores'), { n: mine.unread.length,
-                                        list: named.map(u => `${u.storage || '-'}${u.node ? ` (${u.node})` : ''}`).join(', ') })
+                                        list: named.map(u => (u.storage ? `${u.storage}${u.node ? ` (${u.node})` : ''}` : u.node)).join(', ') })
                                     : crFill(t('crSlaUnreadStoresCount'), { n: mine.unread.length })}
                             </CrNcState>
                         );
@@ -360,16 +371,17 @@
 
                     <h2 className="cr-sla-h">{t('crSlaSecOverview')}</h2>
                     <div className="cr-stat-row cr-sla-stats" role="group" aria-label={t('crSlaSecOverview')}>
-                        <CrStat id="sla-compliance" label={t('compliance') || 'Compliance'} title={t('crSlaComplianceTitle')}
+                        <CrStat id="sla-compliance" label={t('compliance') || 'Compliance'}
+                            title={mine && enabled && n.unread ? `${t('crSlaComplianceTitle')}: ${pctSub}` : t('crSlaComplianceTitle')}
                             value={!mine ? (loading ? <span className="cr-spinner" role="status" aria-label={t('loading')} /> : <CrNcMissing />)
                                 : !enabled ? <CrNcMissing text={t('crSlaNotConfigured')} /> : pctVal == null ? '-' : crPct(pctVal, pctVal % 1 ? 1 : 0)}
-                            sub={!mine ? '' : !enabled ? t('crSlaSetTarget') : crFill(t('crSlaOkOf'), { ok: n.ok, total: measured })}
+                            sub={pctSub}
                             meter={pctVal} meterTone="info" />
                         <CrStat id="sla-found" label={t('crSlaWithBackup')} title={t('crSlaFoundTitle')}
                             value={!mine ? <CrNcMissing /> : n.all ? crPct((n.found / n.all) * 100, n.found === n.all || !n.found ? 0 : 1) : '-'}
                             sub={mine ? crFill(t('crSlaFoundOf'), { n: n.found, total: n.all }) : ''}
                             meter={mine && n.all ? (n.found / n.all) * 100 : null} meterTone="info" />
-                        {CR_SLA_TILES.map(k => (
+                        {tiles.map(k => (
                             <CrStat key={k} id={`sla-${k}`} label={word(k)} value={tileVal(k)} sub={tileSub(k)} tone={tileTone(k)}
                                 title={[word(k), tileSub(k)].filter(Boolean).join(': ')}
                                 onClick={usable(k) ? () => pick(k, true) : undefined} pressed={usable(k) ? filter === k : undefined} />
