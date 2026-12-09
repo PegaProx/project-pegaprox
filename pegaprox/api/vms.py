@@ -14886,7 +14886,7 @@ def _create_guest(cluster_id, node, kind):
         return refused
     if not result.get('success'):
         quota_release(held)
-        return jsonify(result), 400
+        return jsonify(result), _create_failed_status(result)
 
     config, manager = flight.config, flight.manager
     user = getattr(request, 'session', {}).get('user', 'unknown')
@@ -14915,6 +14915,13 @@ def _create_guest(cluster_id, node, kind):
     return jsonify(result)
 
 
+def _create_failed_status(result):
+    """400 for a create the manager or PVE refused; a full OCFS2 datastore is a 409 with its
+    code, as on the other routes its fill lock refuses"""
+    from pegaprox.core import ocfs2_fill
+    return 409 if result.get('code') == ocfs2_fill.LOCK_CODE else 400
+
+
 def _vmid_in_use(manager, vmid):
     try:
         return any(str(r.get('vmid')) == str(vmid) for r in (manager.get_vm_resources() or [])
@@ -14932,7 +14939,7 @@ def _create_preview(cluster_id, node, kind):
         return refused
     _r, result, _v = _create_call(flight, cluster_id, node, kind, dry_run=True)
     if not result.get('success'):
-        return jsonify(result), 400
+        return jsonify(result), _create_failed_status(result)
     params = dict(result.get('params') or {})
     from pegaprox.core.manager import CreateRefused
     # the create leaves a taken ID to PVE; the preview says it before the user presses Create
