@@ -19,8 +19,10 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
   e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
   f) unknown lasts at most the target: a backup server or node that has not answered for longer
      than that holds no guest back, and the alert says what has not been read for how long. The
-     count starts at the first scan that found it down, never at its last read: the hours no
-     scan ran (a cluster whose SLA page is opened now and then) are no hours it was down.
+     count starts at the first scan that found it down, never at its last read, and only scans
+     that found it down with at most 30 minutes between two of them make one count: the alert
+     loop scans every ten minutes, while a cluster whose SLA page is opened now and then is not
+     seen in between, and a node found down on two page opens a day apart may have been up.
      The strict rule, on purpose: one node or store still within the target keeps every guest
      without a recent backup unknown, also while another has lapsed (_sla_judge says why)
 
@@ -54,6 +56,12 @@ def clock(monkeypatch):
         at[0] = NOW + int(hours * 3600) + seconds
     _set.at = at
     return _set
+
+
+def _scans(start, end):
+    """The seconds from `start` to before `end` hours, ten minutes apart: how often the alert
+    loop scans a cluster with a Backup SLA rule while a node or store does not answer."""
+    return range(round(start * 3600), round(end * 3600), 600)
 
 
 class _Answer:
@@ -340,15 +348,22 @@ def test_a_backup_server_down_for_longer_than_the_target_fires_again(tick, clock
     mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
     sent, seen = tick(mgr)
     assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
-    # then it goes down, and the scan an hour later finds it so: within the target its guests
-    # are unknown, it may only be rebooting
+    # then it goes down, and the alert loop finds it so from 1 h on, every ten minutes: within
+    # the target its guests are unknown, it may only be rebooting
     pve.pbs_fails = True
-    for hours in (1, 24):
-        clock(hours)
+    for s in _scans(1, 25):
+        clock(seconds=s)
         sent, seen = tick(mgr)
-        assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (hours, sent, seen)
-    # 25 h after a scan first found it down it still does not answer: no backup of any guest was
-    # seen for longer than the target, which is the outage the alert is there for
+        assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (s, sent, seen)
+    # 24 h after a scan first found it down it still does not answer: no backup of any guest was
+    # seen for the target, which is the outage the alert is there for
+    clock(25)
+    sent, seen = tick(mgr)
+    assert [a['current_value'] for a in sent] == [0.0], seen
+    assert '(backups on pbs not readable for 24 h, longer than the target)' in sent[0]['message'], sent[0]['message']
+    for s in _scans(25 + 1 / 6, 26):
+        clock(seconds=s)
+        assert [a['current_value'] for a in tick(mgr)[0]] == [0.0], s
     clock(26)
     sent, seen = tick(mgr)
     assert [a['current_value'] for a in sent] == [0.0], seen
@@ -358,10 +373,10 @@ def test_a_backup_server_down_for_longer_than_the_target_fires_again(tick, clock
 def test_a_backup_server_down_since_the_start_counts_from_when_it_was_first_found_down(tick, clock):
     pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True)
     mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
-    sent, seen = tick(mgr)
-    assert sent == [] and 'current_value' not in seen, (sent, seen)
-    clock(23.9)
-    assert tick(mgr)[0] == []
+    for s in [*_scans(0, 24), round(23.9 * 3600)]:
+        clock(seconds=s)
+        sent, seen = tick(mgr)
+        assert sent == [] and 'current_value' not in seen, (s, sent, seen)
     clock(24)
     sent, _ = tick(mgr, 'backup_sla_breached_pct', '>', 0)
     assert [a['current_value'] for a in sent] == [100.0]
@@ -372,10 +387,17 @@ def test_a_real_missed_backup_fires_again_once_a_node_has_been_offline_for_longe
     # 101 was moved to pve1, its newest backup on pbs is 30 h old; pve2 is down
     pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 30)])
     mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1')], online=('pve1',))
-    sent, seen = tick(mgr)
-    assert sent == [] and '(1 guest(s) not read, left out)' in seen.get('reason', ''), (sent, seen)
-    # a day later pve2 is still down: whatever lies on its own store, 101 has not been backed
-    # up anywhere that was read for longer than the target
+    for s in _scans(0, 25):
+        clock(seconds=s)
+        pve.pbs = [_pbs(100, 2, at=s / 3600), _pbs(101, 30, at=s / 3600)]
+        sent, seen = tick(mgr)
+        if s < 24 * 3600:
+            assert sent == [] and '(1 guest(s) not read, left out)' in seen.get('reason', ''), (s, sent, seen)
+        else:
+            # a day later pve2 is still down: whatever lies on its own store, 101 has not been
+            # backed up anywhere that was read for longer than the target
+            assert [a['current_value'] for a in sent] == [50.0], (s, seen)
+            assert '(node pve2 not readable for 24 h, longer than the target)' in sent[0]['message'], sent[0]['message']
     clock(25)
     pve.pbs = [_pbs(100, 2, at=25), _pbs(101, 30, at=25)]
     sent, seen = tick(mgr)
@@ -400,46 +422,55 @@ def test_a_node_or_store_read_between_two_outages_counts_the_second_from_its_sta
     pve = _Pve(pbs=[_pbs(100, 1)], local={'pve2': [_local(101, 1)]})
     mgr, state = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
 
-    def at(hours):
-        clock(hours)
+    def at(seconds):
+        clock(seconds=seconds)
+        hours = seconds / 3600
         pve.pbs, pve.local['pve2'] = [_pbs(100, 1, at=hours)], [_local(101, 1, at=hours)]
         return tick(mgr)
-    # the first outage: the guest whose backups lie there is unknown
+    # the first outage lasts 23 h: the guest whose backups lie there is unknown all along
     _outage(pve, state, what, True)
-    sent, seen = at(0)
-    assert sent == [] and seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), seen
-    # back an hour later, and read for two days
+    for s in _scans(0, 23):
+        sent, seen = at(s)
+        assert sent == [] and seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), (s, seen)
+    # back at 23 h, and read by the scan then
     _outage(pve, state, what, False)
-    for hours in (1, 47):
-        sent, seen = at(hours)
-        assert sent == [] and seen.get('current_value') == 100.0 and 'not read' not in seen.get('reason', ''), seen
-    # the second outage starts now, not 48 h ago: the guest is unknown again, no 50 % alert
+    sent, seen = at(23 * 3600)
+    assert sent == [] and seen.get('current_value') == 100.0 and 'not read' not in seen.get('reason', ''), seen
+    # the second outage starts with the next scan, ten minutes later. Only 20 minutes lie
+    # between the scans that found the two outages, so only the read in between makes the
+    # second count from its start, not from 23 h ago: the guest is unknown again, no 50 %
+    # alert at 24 h
     _outage(pve, state, what, True)
-    sent, seen = at(48)
-    assert sent == [], sent
-    assert seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), seen
+    for s in _scans(23 + 1 / 6, 25):
+        sent, seen = at(s)
+        assert sent == [], (s, sent)
+        assert seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), (s, seen)
 
 
 def test_strict_rule_a_node_that_reboots_while_a_store_has_lapsed_keeps_every_stale_guest_unknown(tick, clock):
-    # every guest backs up to pbs only; pbs stops answering, a scan finds it so an hour later
+    # every guest backs up to pbs only; pbs stops answering, the alert loop finds it so from an
+    # hour later on
     pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)])
     mgr, state = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
     tick(mgr)
     pve.pbs_fails = True
-    clock(1)
-    tick(mgr)
+    for s in _scans(1, 26):
+        clock(seconds=s)
+        tick(mgr)
     # 25 h on, pbs has lapsed: the alert fires for it
     clock(26)
     sent, seen = tick(mgr)
     assert [a['current_value'] for a in sent] == [0.0], seen
     # then pve2 reboots. Its own store could hold a newer backup of any guest, a scan cannot
-    # tell of which, so every guest without a recent backup is unknown again, pbs or not:
-    # the alert has no value until pve2 is read again (or has not answered for the target)
+    # tell of which, so every guest without a recent backup is unknown again, pbs or not. No
+    # guest here has a recent backup on what was read, so the alert has no value until pve2
+    # is read again (or has not answered for the target)
     _outage(pve, state, 'node', True)
-    clock(26.5)
-    sent, seen = tick(mgr)
-    assert sent == [] and 'current_value' not in seen, (sent, seen)
-    assert 'backups of all 2 guest(s) may lie on nodes or storages that were not read' in seen.get('reason', ''), seen
+    for s in _scans(26 + 1 / 6, 27):
+        clock(seconds=s)
+        sent, seen = tick(mgr)
+        assert sent == [] and 'current_value' not in seen, (s, sent, seen)
+        assert 'backups of all 2 guest(s) may lie on nodes or storages that were not read' in seen.get('reason', ''), seen
     # pve2 is back, pbs is still down: the alert fires again
     _outage(pve, state, 'node', False)
     clock(27)
@@ -451,7 +482,9 @@ def test_strict_rule_a_node_that_reboots_while_a_store_has_lapsed_keeps_every_st
 def test_the_alert_mail_escapes_the_store_the_note_names(tick, clock):
     pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True, store='<pbs>')
     mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
-    tick(mgr)
+    for s in _scans(0, 25):
+        clock(seconds=s)
+        tick(mgr)
     clock(25)
     sent, _ = tick(mgr)
     assert len(sent) == 1
@@ -525,12 +558,20 @@ def test_the_route_still_says_breached_and_no_backup_when_everything_was_read(ap
     assert body['summary']['compliance_pct'] == round(100 / 3, 1)
 
 
-@pytest.mark.parametrize('hours,states', [(2, {'100': 'unknown', '101': 'unknown'}),
-                                          (25, {'100': 'no-backup', '101': 'breached'})])
-def test_the_route_holds_guests_back_for_a_store_not_read_for_at_most_the_target(api, admin, monkeypatch, hours, states):
-    # a scan first found pbs not answering `hours` ago, and it does not now; 101 has an older
-    # backup on pve1
-    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): int(time.time()) - hours * 3600}})
+def _down_for(hours, last_minutes=10):
+    """What a scan keeps of a store first found failing `hours` ago, last `last_minutes` ago."""
+    now = int(time.time())
+    return now - int(hours * 3600), now - last_minutes * 60
+
+
+@pytest.mark.parametrize('hours,last,states', [(2, 10, {'100': 'unknown', '101': 'unknown'}),
+                                               (25, 10, {'100': 'no-backup', '101': 'breached'}),
+                                               # no scan saw it for 40 minutes: a new count
+                                               (25, 40, {'100': 'unknown', '101': 'unknown'})])
+def test_the_route_holds_guests_back_for_a_store_not_read_for_at_most_the_target(api, admin, monkeypatch, hours, last, states):
+    # a scan first found pbs not answering `hours` ago, the last one `last` minutes ago, and it
+    # does not answer now; 101 has an older backup on pve1
+    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): _down_for(hours, last)}})
     pve = _Pve(pbs_fails=True, local={'pve1': [_local(101, 30)]})
     _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1')])
     body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
@@ -540,8 +581,8 @@ def test_the_route_holds_guests_back_for_a_store_not_read_for_at_most_the_target
 
 
 def test_strict_rule_the_route_keeps_every_stale_guest_unknown_while_a_node_reboots_and_a_store_has_lapsed(api, admin, monkeypatch):
-    # a scan first found pbs down 25 h ago; now pve2 reboots as well
-    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): int(time.time()) - 25 * 3600}})
+    # a scan first found pbs down 25 h ago, and every scan since; now pve2 reboots as well
+    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): _down_for(25)}})
     pve = _Pve(offline=('pve2',), pbs_fails=True, local={'pve1': [_local(100, 1), _local(101, 30)]})
     _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve1')])
     body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
@@ -551,15 +592,15 @@ def test_strict_rule_the_route_keeps_every_stale_guest_unknown_while_a_node_rebo
     assert body['summary']['compliance_pct'] == 100.0
 
 
-def test_the_page_counts_a_node_down_from_the_first_scan_that_found_it_down_not_from_its_last_read(api, seed, clock):
-    # a cluster without an SLA alert rule is scanned only when its SLA page is opened
+def test_the_page_counts_a_node_down_from_the_first_scan_that_found_it_down_not_from_its_last_read(api, seed, clock, tick):
     user = seed.user('root_admin', role='admin')
 
     def page():
         # a session of its own at the hour the clock is set to
         return api.as_user(user).get(f'/api/clusters/{CID}/backup-sla').get_json()
     pve = _Pve(pbs=[_pbs(100, 2)], local={'pve2': [_local(101, 1)]})
-    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    guests = [_guest(100, 'pve1'), _guest(101, 'pve2')]
+    _route_cluster(api, pve, guests)
     assert _states(page()) == {'100': 'ok', '101': 'ok'}
     # two days later the page is opened while pve2 reboots: the hours no scan ran are no hours
     # pve2 was down, 101 may well have a backup of an hour on it
@@ -569,9 +610,38 @@ def test_the_page_counts_a_node_down_from_the_first_scan_that_found_it_down_not_
     body = page()
     assert _states(body) == {'100': 'ok', '101': 'unknown'}, body
     assert body['summary']['compliance_pct'] == 100.0
-    # opened again 25 h later, pve2 is still down: a scan found it so 25 h ago, longer than the target
-    pve.pbs = [_pbs(100, 2, at=73)]
-    clock(73)
+    # from then on an SLA alert rule scans the cluster every ten minutes, and pve2 stays down
+    mgr, _ = _mgr(pve, guests, online=('pve1',))
+    for s in _scans(48 + 1 / 6, 72):
+        clock(seconds=s)
+        pve.pbs = [_pbs(100, 2, at=s / 3600)]
+        assert tick(mgr)[0] == [], s
+    # opened again 24 h after the page found pve2 down: every scan since found it so, which is
+    # the target
+    pve.pbs = [_pbs(100, 2, at=72)]
+    clock(72)
     body = page()
     assert _states(body) == {'100': 'ok', '101': 'no-backup'}, body
     assert body['summary']['compliance_pct'] == 50.0
+
+
+def test_a_page_opened_a_day_after_the_last_scan_that_found_a_node_down_counts_it_anew(api, seed, clock):
+    # the reported setup (pbs runs on pve2) on a cluster without an SLA alert rule, which is
+    # scanned only when its SLA page is opened: the page is opened while pve2 reboots, pve2
+    # comes back, and the page is next opened 30 h later while pve2 reboots again. No scan saw
+    # pve2 or pbs in between, they were not down for 30 h
+    user = seed.user('root_admin', role='admin')
+
+    def page():
+        return api.as_user(user).get(f'/api/clusters/{CID}/backup-sla').get_json()
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 2)], pbs_fails=True)
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    assert _states(page()) == {'100': 'unknown', '101': 'unknown'}
+    clock(30)
+    body = page()
+    # unknown as at the first page open, not lapsed: no guest without a backup, no 0 %
+    assert _states(body) == {'100': 'unknown', '101': 'unknown'}, body
+    assert body['summary']['no_backup'] == 0 and body['summary']['compliance_pct'] is None, body['summary']
+    # both count from this page open
+    at = NOW + 30 * 3600
+    assert cl._SLA_DOWN_SINCE[CID] == {(None, 'pve2'): (at, at), ('pbs', None): (at, at)}

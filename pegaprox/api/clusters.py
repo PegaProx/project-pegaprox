@@ -3674,26 +3674,37 @@ def _sla_offline(mgr, listed):
 
 # MK Dec 2026 (#1416) - a backup server that stays down kept every guest unknown, and so the
 # alert quiet, for as long as it was down: the very outage the alert is there for. So this
-# process keeps, per cluster, since when each node and store has not answered: the first
-# scan that found it failing stamps it, the next scan that reads it drops the stamp.
-# Counting from the last read instead made the hours no scan ran count as down: a cluster
-# without an SLA alert rule is only scanned when its SLA page is opened, and a node that
-# reboots now, two days after the page was last open, read as lapsed at once.
+# process keeps, per cluster, (first, last) of each node and store that does not answer: the
+# scans that first and last found it failing. A scan that reads it drops the entry.
+# Only hours the scans saw it down count. A cluster without an SLA alert rule is scanned only
+# when its SLA page is opened: a node found rebooting there, up again, and found rebooting
+# once more a day later read as lapsed at once, though it was no day down.
 # Keyed (store, node): (None, node) for a node, (store, node) for the own store of a node,
 # (store, None) for a shared store
 _SLA_DOWN_SINCE = {}
+# a failing scan longer than this after the last one that found the same node or store failing
+# starts a new count: three times the longest the alert loop keeps a scan (_SLA_SCAN_TTL in
+# background/alerts.py), so its scans never break a count, and two page opens far apart are
+# never one
+_SLA_DOWN_GAP = 30 * 60
 
 
 def _sla_since(mgr, read, unread):
-    """Drops the stamp of each key in `read` and gives each `unread` entry since: when a scan
-    first found it not answering after it was last read."""
+    """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
+    first found it not answering, of the scans since its last read that found it so with no
+    more than _SLA_DOWN_GAP between two of them."""
     import time
     now = int(time.time())
     down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
     for key in read:
         down.pop(key, None)
     for u in unread:
-        u['since'] = down.setdefault((u.get('storage'), None if u.get('shared') else u.get('node')), now)
+        key = (u.get('storage'), None if u.get('shared') else u.get('node'))
+        first, last = down.get(key) or (now, now)
+        if now - last > _SLA_DOWN_GAP:
+            first = now
+        down[key] = (first, now)
+        u['since'] = first
     return unread
 
 
