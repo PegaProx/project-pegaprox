@@ -3746,9 +3746,19 @@ def _sla_judge(rows, newest, unread, max_age, now):
     backups of any guest, and so could the own store of any node: HA or an evacuation moves
     a guest off the node that reboots, and its newer backups stay behind on that node. Only
     a guest judged on everything read is breached or without a backup, and so is every one
-    once all that was not read has not been for longer than the target (_sla_lapsed)."""
+    once all in `unread` has not answered for the target (_sla_lapsed).
+
+    This is the strict rule, on purpose: one entry still within the target keeps every such
+    guest unknown, also while another one has lapsed. A backup server down for two days
+    fires, and a node that reboots meanwhile pauses that alert (no value, it is not sent
+    again and may resolve) until the node is read again or lapses too. Holding back only
+    the guests that could have a newer backup on the entry within the target cannot be
+    decided per guest: the scan never saw what that entry holds now, and a backup written
+    there just before it stopped answering may be of any guest, by a job or a manual vzdump
+    to that store, or of one HA moved off the node since."""
     max_s = max_age * 3600
     warn_at = int(max_s * 0.8)
+    # strict: any entry within the target holds back every guest without a recent backup
     held = len(_sla_lapsed(unread, max_age, now)) < len(unread)
     out = []
     for r in rows:
