@@ -413,6 +413,7 @@
     "web/src/cr_images.js",
     "web/src/cr_ocfs2.js",
     "web/src/cr_ocfs2_ops.js",
+    "web/src/cr_create.js",
     "web/src/blueprints.js",
     "web/src/cr_tasks.js",
     "web/src/cr_topology.js",
