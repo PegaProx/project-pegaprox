@@ -455,6 +455,37 @@
             );
         }
 
+        // the tip of the kit, kept inside the scrolling body of the wizard: it opens below (above where there
+        // is no room below) and moves sideways where its edge would be cut off
+        let crCwTipSeq = 0;
+        function CrCwTip({ text, label }) {
+            const id = useMemo(() => `cr-cw-tip-${++crCwTipSeq}`, []);
+            const ref = useRef(null);
+            const place = () => {
+                const el = ref.current;
+                const tip = el && el.querySelector('.cr-vc-tip-text');
+                const box = el && el.closest('.cr-sb-dbody');
+                if (!tip || !box) return;
+                Object.assign(tip.style, { top: 'calc(100% + 6px)', bottom: 'auto', transform: '' });
+                const b = box.getBoundingClientRect();
+                let r = tip.getBoundingClientRect();
+                if (r.bottom > b.bottom - 4 && el.getBoundingClientRect().top - b.top > r.height + 12) {
+                    Object.assign(tip.style, { top: 'auto', bottom: 'calc(100% + 6px)' });
+                    r = tip.getBoundingClientRect();
+                }
+                let dx = 0;
+                if (r.left < b.left + 8) dx = b.left + 8 - r.left;
+                else if (r.right > b.right - 8) dx = b.right - 8 - r.right;
+                if (dx) tip.style.transform = `translateX(calc(-50% + ${Math.round(dx)}px))`;
+            };
+            return (
+                <span className="cr-vc-tip" ref={ref} onMouseEnter={place} onFocus={place}>
+                    <button type="button" className="cr-vc-tip-btn" aria-label={label} aria-describedby={id}><Icons.Info className="w-3.5 h-3.5" /></button>
+                    <span role="tooltip" id={id} className="cr-vc-tip-text">{text}</span>
+                </span>
+            );
+        }
+
         // an on/off switch of the kit with the wizard's field hook
         function CrCwToggle({ field, checked, onChange, label, tip, disabled }) {
             const id = `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`;
@@ -466,7 +497,7 @@
                         <span className="cr-vc-switch-track" aria-hidden="true"><span className="cr-vc-switch-thumb"></span></span>
                         <span className="cr-vc-switch-label">{label}</span>
                     </label>
-                    {tip && <CrVcTip label={label} text={tip} />}
+                    {tip && <CrCwTip label={label} text={tip} />}
                 </div>
             );
         }
@@ -476,7 +507,7 @@
             const msg = w.err(field);
             return (
                 <CrVcField label={label} htmlFor={w.id(field)} wide={wide} hint={hint}
-                    tip={tip ? <CrVcTip label={label} text={tip} /> : undefined}>
+                    tip={tip ? <CrCwTip label={label} text={tip} /> : undefined}>
                     {children}
                     {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error={field}>{msg}</p>}
                 </CrVcField>
@@ -1152,7 +1183,7 @@
                                             return (
                                                 <div className="cr-vc-flag" key={flag} data-cr-cw-flag={flag} data-state={s === '+' ? 'on' : s === '-' ? 'off' : 'default'}>
                                                     <span className="cr-vc-flag-name cr-mono">{flag}</span>
-                                                    <CrVcTip label={flag} text={t(CR_VC_FLAG_TEXT[flag])} />
+                                                    <CrCwTip label={flag} text={t(CR_VC_FLAG_TEXT[flag])} />
                                                     <span className="cr-vc-seg" role="radiogroup" aria-label={flag}>
                                                         {[['', 'crVcFlagDefault'], ['+', 'crVcFlagOn'], ['-', 'crVcFlagOff']].map(([v, k]) => (
                                                             <button key={k} type="button" role="radio" aria-checked={s === v}
