@@ -36,6 +36,13 @@ between runs.
 Runs of a fork's pull request are only noted: GitHub gives them a read-only token and no
 secrets, and anyone can open one, so they must not be able to freeze publishing.
 
+For workflow-files every commit of a push or a merge is listed, 100 a page through the
+compare API, up to 3000. The list carries each author, so a commit is read on its own (for
+its files) only when its author is not in `allowed_authors`, or every one of them when the
+pusher is not in `watchdog_maintainers`. That is at most 200 commits a run, none once fewer
+than 500 API calls are left; what that leaves out is not checked. A merge of 137 commits by
+the team costs two calls.
+
 What it cannot read is listed as **not checked**, with the reason, and never counts as
 passed. Most of it fails the run (red, exit 2, no freeze), so the next run covers that time
 again. A few items are expected and do not fail it: the bypass actors of a ruleset (GitHub

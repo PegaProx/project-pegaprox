@@ -67,7 +67,7 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          d8878610622cdfc0ad1bad91378e4d1fbbaf2da3ef14aba3a85b21d89220fa22  .github/scripts/watchdog.py
+          08d39489da39a97311bf11c952e89d1e1cfc1fe295dc87a7fe35d94e28a17cc4  .github/scripts/watchdog.py
           b30075bd9dc35ca81af59db22f92c9752fc2184a712930d9bf21854dbe837bc0  .github/watchdog/baseline.json
           PINS
           then
@@ -115,7 +115,7 @@ jobs:
         id: pin
         run: |
           if sha256sum --strict --quiet -c - <<'PINS'
-          d8878610622cdfc0ad1bad91378e4d1fbbaf2da3ef14aba3a85b21d89220fa22  .github/scripts/watchdog.py
+          08d39489da39a97311bf11c952e89d1e1cfc1fe295dc87a7fe35d94e28a17cc4  .github/scripts/watchdog.py
           b30075bd9dc35ca81af59db22f92c9752fc2184a712930d9bf21854dbe837bc0  .github/watchdog/baseline.json
           PINS
           then
