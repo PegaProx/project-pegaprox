@@ -1197,8 +1197,9 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) from template {tpl_ident}")
 
-            # optionally start
-            if vm_config.get('start'):
+            # optionally start ('false' as text is no start, as on Proxmox VE)
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:
@@ -1390,7 +1391,8 @@ class XcpngManager:
 
             self.logger.info(f"Created VM {new_vmid} ({vm_name}) via {method}, os_type={os_type}")
 
-            if vm_config.get('start'):
+            from pegaprox.core.manager import _switched_on
+            if _switched_on(vm_config.get('start')):
                 try:
                     api.Async.VM.start(new_ref, False, False)
                 except Exception as e:

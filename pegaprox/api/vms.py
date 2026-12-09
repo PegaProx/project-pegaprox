@@ -14735,8 +14735,10 @@ def get_xcp_os_types(cluster_id):
 def _start_after_create_refused(config, manager):
     """403 when the new guest is to be started by someone who may create but not start.
     The permission is the one the power route asks for: xapi.vm.power on XCP-ng, vm.start
-    elsewhere. NS Nov 2026"""
-    if not isinstance(config, dict) or not config.get('start'):
+    elsewhere. NS Nov 2026. MK Dec 2026 - read as the create reads it: 'false' as text starts
+    nothing and needs no permission"""
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('start')):
         return None
     needed = 'xapi.vm.power' if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng' else 'vm.start'
     from pegaprox.utils.rbac import has_permission
@@ -14749,7 +14751,8 @@ def _start_after_create_refused(config, manager):
 def _ha_after_create_refused(config):
     """403 when the new guest is to go into HA for someone who may not configure HA: the HA
     route asks for ha.config, a create was a way around it. MK Dec 2026"""
-    if not isinstance(config, dict) or not config.get('ha_enabled'):
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('ha_enabled')):
         return None
     from pegaprox.utils.rbac import has_permission
     if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'ha.config'):

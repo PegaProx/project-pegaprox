@@ -1237,8 +1237,9 @@ QEMU_NIC_MODELS = ('e1000', 'e1000-82540em', 'e1000-82544gc', 'e1000-82545em', '
 QEMU_OSTYPES = ('l26', 'l24', 'win11', 'win10', 'win8', 'win7', 'wvista', 'w2k8', 'w2k3', 'w2k', 'wxp',
                 'solaris', 'other')
 QEMU_BIOS = ('seabios', 'ovmf')
-_QEMU_MACHINE = re.compile(r'i440fx|pc|pc(?:-i440fx)?-\d+(?:\.\d+)+(?:\+pve\d+)?(?:\.pxe)?|q35'
-                           r'|pc-q35-\d+(?:\.\d+)+(?:\+pve\d+)?(?:\.pxe)?|virt(?:-\d+(?:\.\d+)+)?(?:\+pve\d+)?')
+_QEMU_MACHINE = re.compile(r'i440fx|pc|pc(?:-i440fx)?-[0-9]+(?:\.[0-9]+)+(?:\+pve[0-9]+)?(?:\.pxe)?|q35'
+                           r'|pc-q35-[0-9]+(?:\.[0-9]+)+(?:\+pve[0-9]+)?(?:\.pxe)?'
+                           r'|virt(?:-[0-9]+(?:\.[0-9]+)+)?(?:\+pve[0-9]+)?')
 _QEMU_CPU_TYPE = re.compile(r'(?:custom-)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}')
 QEMU_VM_CPU_FLAGS = ('aes', 'amd-no-ssb', 'amd-ssbd', 'hv-evmcs', 'hv-tlbflush', 'ibpb', 'md-clear', 'nested-virt',
                      'pcid', 'pdpe1gb', 'spec-ctrl', 'ssbd', 'virt-ssbd')
@@ -1497,7 +1498,7 @@ def vm_create_params(vm_config, vmid):
             data['cpuunits'] = units
     if cfg.get('cpu_affinity'):
         data['affinity'] = _cpuset(cfg['cpu_affinity'])
-    if cfg.get('numa'):
+    if _switched_on(cfg.get('numa')):
         data['numa'] = '1'
 
     # MK Dec 2026 - ballooning as the PVE dialog sends it: off is balloon=0 whatever minimum was
@@ -1546,12 +1547,12 @@ def vm_create_params(vm_config, vmid):
             opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format', fld('format'))}")
         if cache:
             opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache', fld('cache'))}")
-        if discard:
+        if _switched_on(discard):
             opts.append('discard=on')
-        if iothread and on_bus in threads:
+        if _switched_on(iothread) and on_bus in threads:
             opts.append('iothread=1')
         # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
-        if ssd and on_bus in ('scsi', 'sata', 'ide'):
+        if _switched_on(ssd) and on_bus in ('scsi', 'sata', 'ide'):
             opts.append('ssd=1')
         opts += _drive_advanced(get, on_bus, what, fld)
         target = _storage_id(store, f'{what} storage', fld('storage'))
@@ -1598,7 +1599,7 @@ def vm_create_params(vm_config, vmid):
         counters[add_type] = idx + 1
     # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
     # the first disk (PVE took its default LSI for a SCSI disk next to a VirtIO first disk)
-    if any(re.fullmatch(r'scsi\d+', k) for k in data):
+    if any(re.fullmatch(r'scsi[0-9]+', k) for k in data):
         data['scsihw'] = scsi_hw
 
     # MK Dec 2026 - OVMF without an EFI disk is what PVE's wizard gives with "Add EFI Disk"
@@ -1607,7 +1608,7 @@ def vm_create_params(vm_config, vmid):
         # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
         # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
         efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage', 'efi_storage')}:1,efitype=4m"
-        if cfg.get('efi_pre_enroll'):
+        if _switched_on(cfg.get('efi_pre_enroll')):
             efi += ',pre-enrolled-keys=1'
         # #678 - the disk format (raw/qcow2) like Proxmox does; omitted, the storage's default
         if cfg.get('efi_format'):
@@ -1659,12 +1660,13 @@ def vm_create_params(vm_config, vmid):
         serial = re.fullmatch(r'serial([0-3])', cfg['vga'])
         if serial:
             data[f'serial{serial.group(1)}'] = 'socket'
-    if cfg.get('agent'):
+    # MK Dec 2026 - 'false', 'off', 'no' or '0' as text is off here too: these took it for on
+    if _switched_on(cfg.get('agent')):
         data['agent'] = '1'
-    if cfg.get('onboot'):
+    if _switched_on(cfg.get('onboot')):
         data['onboot'] = '1'
     # JB Nov 2026 - the checkbox was read and then dropped; PVE starts it at the end of the create task
-    if cfg.get('start'):
+    if _switched_on(cfg.get('start')):
         data['start'] = '1'
     return data
 
@@ -1757,7 +1759,7 @@ def _vm_nic(cfg):
     """net0 of a new VM from the net_* fields"""
     model = _one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model', 'net_model')
     net = [model, f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
-    if cfg.get('net_firewall'):
+    if _switched_on(cfg.get('net_firewall')):
         net.append('firewall=1')
     if not _unset(cfg.get('net_tag')):
         net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
@@ -1777,7 +1779,7 @@ def _vm_nic(cfg):
         if model != 'virtio':
             raise CreateRefused('Multiqueue needs a VirtIO NIC', 'net_queues')
         net.append(f'queues={queues}')
-    if cfg.get('net_disconnect'):
+    if _switched_on(cfg.get('net_disconnect')):
         net.append('link_down=1')
     return ','.join(net)
 
@@ -1973,7 +1975,7 @@ def ct_create_params(ct_config, vmid):
                 raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
                                     "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)", fld('idmap'))
             parts.append(f"idmap={mp['idmap']}")
-        if mp.get('keepattrs'):
+        if _switched_on(mp.get('keepattrs')):
             parts.append('keepattrs=1')
         parts += _ct_volume_options(mp.get, False, unprivileged, what, fld)
         data[f'mp{idx}'] = ','.join(parts)
@@ -2004,9 +2006,9 @@ def ct_create_params(ct_config, vmid):
             net.append(f"gw6={_ip(cfg['net_gw6'], 6, 'IPv6 gateway', 'net_gw6')}")
     if not _unset(cfg.get('net_tag')):
         net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
-    if cfg.get('net_firewall'):
+    if _switched_on(cfg.get('net_firewall')):
         net.append('firewall=1')
-    if cfg.get('net_disconnected'):
+    if _switched_on(cfg.get('net_disconnected')):
         net.append('link_down=1')
     if cfg.get('net_macaddr'):
         net.append(f"hwaddr={_mac(cfg['net_macaddr'])}")
@@ -2017,7 +2019,7 @@ def ct_create_params(ct_config, vmid):
     # MK Dec 2026 - a DHCP client of the host in the container's network namespace
     # (pve-container 6.0.15, see ct_mount_options_refused); PVE has no SLAAC for it
     if _switched_on(cfg.get('net_host_managed')):
-        if ip6_type == 'slaac' and not cfg.get('net_disconnected'):
+        if ip6_type == 'slaac' and not _switched_on(cfg.get('net_disconnected')):
             raise CreateRefused('A host-managed network device takes DHCP or a static IPv6 address, not SLAAC',
                                 'net_host_managed')
         net.append('host-managed=1')
@@ -2031,7 +2033,7 @@ def ct_create_params(ct_config, vmid):
     # MK Dec 2026 - always said: pve-container 6.0.6 and newer take a missing one for 1, so an
     # unticked box made a privileged container on PVE 8 and an unprivileged one on PVE 9
     data['unprivileged'] = '1' if unprivileged else '0'
-    if cfg.get('onboot'):
+    if _switched_on(cfg.get('onboot')):
         data['onboot'] = '1'
     if ssh_keys:
         data['ssh-public-keys'] = ssh_keys
@@ -2046,7 +2048,7 @@ def ct_create_params(ct_config, vmid):
         features.append(f'mount={mount}')
     if features:
         data['features'] = ','.join(features)
-    if cfg.get('start'):
+    if _switched_on(cfg.get('start')):
         data['start'] = '1'
     return data
 
@@ -2084,7 +2086,7 @@ def ct_mount_options_refused(mgr, node, params):
     cannot be read refuses nothing, PVE answers for itself then. MK Dec 2026 - they were
     dropped without a word below PVE 9.2, which also dropped them on the 9.1 releases that
     have them."""
-    wanted = sorted({(opt, key) for key, value in params.items() if re.fullmatch(r'mp\d+', key)
+    wanted = sorted({(opt, key) for key, value in params.items() if re.fullmatch(r'mp[0-9]+', key)
                      for opt in CT_MOUNT_OPTIONS_SINCE if f',{opt}=' in f',{value}'})
     wanted += [(opt, 'net0') for opt in CT_NET_OPTIONS_SINCE if f',{opt}=1' in f",{params.get('net0', '')}"]
     if not wanted:
@@ -2137,7 +2139,7 @@ def ha_create_plan(mgr, node, kind, cfg, params):
     ha-managed (set into params here). 'post': POSTed to /cluster/ha/resources after the create
     (ha_add_new_guest), with the group, where one is asked for: ha-managed takes none. None
     without HA. Raises CreateRefused for a group the cluster does not have."""
-    if not cfg.get('ha_enabled'):
+    if not _switched_on(cfg.get('ha_enabled')):
         return None
     group = cfg.get('ha_group') or ''
     if not isinstance(group, str):
