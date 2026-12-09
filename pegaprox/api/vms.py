@@ -14803,9 +14803,14 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         except CreateRefused as e:
             return (jsonify(e.body()), 400), None
         flight.params = params
+        # a whole number of some hundred digits passes the builder and is no float: a 400, not
+        # the OverflowError of the division
+        try:
+            mem_gb = params['memory'] / 1024.0
+        except OverflowError:
+            return (jsonify(CreateRefused('Memory (MiB) is larger than any node has', 'memory').body()), 400), None
         # an imported disk counts at the size of its image, QUOTA_UNKNOWN where that is unknown
-        flight.size = (params['cores'] * params.get('sockets', 1), params['memory'] / 1024.0,
-                       _new_volumes_gb(manager, node, params))
+        flight.size = (params['cores'] * params.get('sockets', 1), mem_gb, _new_volumes_gb(manager, node, params))
         # feature flags other than nesting, and any on a privileged container, are root@pam's on
         # PVE (check_ct_modify_config_perm), and so is a VM's CPU affinity. On a token or another
         # user the create failed with PVE's raw permission error: it goes through a root@pam

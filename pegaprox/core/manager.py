@@ -1267,6 +1267,14 @@ def _unset(value):
     return value is None or (value == 0 and not isinstance(value, bool))
 
 
+def _float(value):
+    """value as a float, None for a whole number too large for one (OverflowError in float())"""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
 def new_volume_size(value, what, field=None):
     """The size of a new volume as STORAGE:SIZE takes it: GiB as a plain decimal, from a number
     or from '32', '32G' or '0.5'. The text goes into the drive string as it is and is what the
@@ -1274,7 +1282,7 @@ def new_volume_size(value, what, field=None):
     Proxmox VE dialogs allow."""
     num = None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        num = float(value)
+        num = _float(value)
     elif isinstance(value, str):
         m = _NEW_VOLUME_SIZE.fullmatch(value.strip())
         num = float(m.group(1)) if m else None
@@ -1662,7 +1670,7 @@ def _disk_limit(value, key, what, field):
     elif isinstance(value, str):
         num = float(value.strip()) if _MBPS.fullmatch(value.strip()) else None
     else:
-        num = float(value) if round(value, 3) == value else None
+        num = _float(value) if round(value, 3) == value else None
     if num is None or not 1 <= num < 10 ** 7:
         raise CreateRefused(f'{what} (MB/s) must be a number from 1, with up to three decimals', field)
     return num, f'{num:.3f}'.rstrip('0').rstrip('.')
@@ -1710,7 +1718,7 @@ def _cpu_limit(value, high, field='cpulimit'):
     elif isinstance(value, str):
         num = float(value.strip()) if _CPU_LIMIT.fullmatch(value.strip()) else None
     else:
-        num = float(value) if round(value, 2) == value else None
+        num = _float(value) if round(value, 2) == value else None
     if num is None or not 0 <= num <= high:
         raise CreateRefused(f'CPU limit must be a number from 0 to {high}, with up to two decimals', field)
     return f'{num:.2f}'.rstrip('0').rstrip('.')
