@@ -5057,21 +5057,13 @@ def _node_cores(manager, node):
 
 def _imported_size_gb(manager, node, value):
     """GB of the image a new disk is filled from (import-from=STORAGE:VOLUME), as its
-    storage lists it; None when it cannot be told (a path, no answer)"""
-    from urllib.parse import quote
+    storage lists it; None when it cannot be told (a path, no answer). The OCFS2 fill check
+    reads it the same way"""
+    from pegaprox.core.manager import import_image_bytes
     from pegaprox.utils.rbac import property_string, GIB
     _, opts = property_string(value, 'file')
-    src = opts.get('import-from') or ''
-    if ':' not in src or src.startswith('/'):
-        return None
-    try:
-        r = manager._api_get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{node}/storage/"
-                             f"{quote(src.split(':', 1)[0], safe='')}/content/{quote(src, safe='')}", timeout=15)
-        data = r.json().get('data') if r.status_code == 200 else None
-        size = float(data.get('size') or 0) if isinstance(data, dict) else 0.0
-    except Exception:
-        return None
-    return size / GIB if size > 0 else None
+    size = import_image_bytes(manager, node, opts.get('import-from') or '')
+    return size / GIB if size else None
 
 
 def _new_volumes_gb(manager, node, values):

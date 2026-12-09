@@ -2260,6 +2260,23 @@ def create_storage_refused(mgr, node, params, kind):
                                 'storage other than ZFS', _param_field(params, key, 'quota'))
 
 
+def import_image_bytes(mgr, node, image):
+    """Bytes of an image a new disk is filled from (import-from=STORAGE:VOLUME), the size its
+    storage on the node gives for the volume; None when that cannot be told (a path, no answer,
+    no size). The tenant quota and the OCFS2 fill check count an imported disk with it."""
+    from urllib.parse import quote
+    if not isinstance(image, str) or ':' not in image or image.startswith('/'):
+        return None
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{quote(str(node), safe='')}/storage/"
+                         f"{quote(image.split(':', 1)[0], safe='')}/content/{quote(image, safe='')}", timeout=15)
+        data = r.json().get('data') if r.status_code == 200 else None
+        size = int(float(data.get('size') or 0)) if isinstance(data, dict) else 0
+    except Exception:
+        return None
+    return size if size > 0 else None
+
+
 def create_pool_refused(mgr, params):
     """Raises CreateRefused when the create puts the guest into a resource pool the cluster's
     pool list does not have. A list that cannot be read leaves it to PVE (check_pool_exist)."""
@@ -17878,9 +17895,10 @@ echo "AGENT_INSTALLED_OK"
             # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
             # where the caller chose no controller
             ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
-            # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit
+            # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit, an imported one at
+            # the size of its image
             from pegaprox.core import ocfs2_fill
-            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             if dry_run:
@@ -17945,7 +17963,7 @@ echo "AGENT_INSTALLED_OK"
             
             # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill
-            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             if dry_run:
@@ -19953,7 +19971,7 @@ echo "AGENT_INSTALLED_OK"
                 # user sent, the aio fix looks at them once the change is in
                 ocfs2_aio.native_on_ocfs2(self.id, config_updates, mgr=self)
             from pegaprox.core import ocfs2_fill
-            fill = ocfs2_fill.config_refusal(self, self.id, config_updates)
+            fill = ocfs2_fill.config_refusal(self, self.id, config_updates, node)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
@@ -21116,7 +21134,7 @@ echo "AGENT_INSTALLED_OK"
 
             # MK Dec 2026 - no new volume on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill
-            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            fill = ocfs2_fill.config_refusal(self, self.id, data, node)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
