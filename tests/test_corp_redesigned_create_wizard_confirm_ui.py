@@ -1,0 +1,156 @@
+"""Confirm of the Corporate Redesigned create wizard (web/src/cr_create.js): it shows what the server's
+preview route says goes to Proxmox VE, Create sends that very body, and a refusal stays inside the
+dialog with a way back to the field it is about.
+
+The runtime tests drive the built bundle in headless Chromium against tests/_cr_create_rig.py and skip
+where Playwright is not installed. MK Dec 2026
+"""
+from _cr_create_rig import (DIALOG, NODE, OTHER_ISO, browser, cr_app, created, error_of, field, kv,  # noqa: F401
+                            open_cr, previews, step_id, to_step, wait_preview)
+
+
+def _confirm(page):
+    to_step(page, 'os')
+    field(page, 'iso').select_option(OTHER_ISO)
+    to_step(page, 'confirm')
+
+
+def test_runtime_confirm_shows_the_previews_parameters_and_create_sends_its_body(cr_app):
+    app = cr_app()
+    page = open_cr(app)
+    field(page, 'name').fill('web-01')
+    _confirm(page)
+    wait_preview(page)
+    rows = kv(page)
+    [body] = previews(app)
+    from pegaprox.core.manager import vm_create_params
+    params = {k: str(v) for k, v in vm_create_params(body, 105).items()}
+    assert rows == params, (rows, params)
+    # one card per step, with an Edit that leads back
+    cards = page.locator(f'{DIALOG} [data-cr-cw-edit]').evaluate_all('bs => bs.map(b => b.dataset.crCwEdit)')
+    assert cards == ['general', 'os', 'system', 'disks', 'cpu', 'memory', 'network'], cards
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    page.locator(DIALOG).wait_for(state='detached', timeout=5000)
+    assert created(app) == [body]
+    page.get_by_text('VM 105 created').first.wait_for(timeout=3000)
+    assert not app.errors, app.errors
+
+
+def test_runtime_start_after_created_checks_again_and_goes_with_the_create(cr_app):
+    app = cr_app()
+    page = open_cr(app)
+    _confirm(page)
+    wait_preview(page)
+    field(page, 'start').check(force=True)
+    for _ in range(30):
+        if len(previews(app)) == 2:
+            break
+        page.wait_for_timeout(100)
+    wait_preview(page)
+    assert [b['start'] for b in previews(app)] == [False, True]
+    assert kv(page).get('start') is None          # the Start row says it, no card does
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    page.locator(DIALOG).wait_for(state='detached', timeout=5000)
+    assert created(app)[0]['start'] is True
+
+
+def test_runtime_without_vm_start_the_start_switch_says_why(cr_app):
+    app = cr_app(admin=False, permissions=['vm.view', 'vm.create', 'storage.view', 'node.view'])
+    page = open_cr(app)
+    assert page.locator(f'{DIALOG} [data-cr-cw-field="pool"]').count() == 0     # no pool.assign
+    _confirm(page)
+    wait_preview(page)
+    assert field(page, 'start').is_disabled()
+    assert 'Needs the vm.start permission' in page.locator(f'{DIALOG} .cr-cw-startrow').inner_text()
+
+
+def test_runtime_a_refused_preview_leads_to_the_field_it_names(cr_app):
+    refusal = {'error': 'Disk 2 size must be a size in GiB, at least 0.001', 'code': 'INVALID_CREATE',
+               'field': 'additional_disks[0].size'}
+    app = cr_app(preview=(400, refusal))
+    page = open_cr(app)
+    to_step(page, 'os')
+    field(page, 'iso').select_option(OTHER_ISO)
+    to_step(page, 'disks')
+    page.locator(f'{DIALOG} [data-cr-cw-add="disk"]').click()
+    to_step(page, 'confirm')
+    note = page.locator(f'{DIALOG} [data-cr-cw-server-error="INVALID_CREATE"]')
+    note.wait_for(timeout=5000)
+    assert refusal['error'] in note.inner_text() and note.get_attribute('role') == 'alert'
+    assert page.locator(f'{DIALOG} [data-cr-cw-create]').is_disabled()
+    assert 'The server refused this' in page.locator(f'{DIALOG} [data-cr-cw-why]').inner_text()
+    in_view = note.evaluate('''n => { const b = n.closest('.cr-sb-dbody').getBoundingClientRect(), r = n.getBoundingClientRect();
+        return r.top >= b.top && r.bottom <= b.bottom; }''')
+    assert in_view
+    note.locator('[data-cr-cw-edit-in="disks"]').click()
+    assert step_id(page) == 'disks'
+    assert error_of(page, 'additional_disks[0].size').inner_text() == refusal['error']
+    assert page.evaluate('() => document.activeElement.dataset.crCwField') == 'additional_disks[0].size'
+    # the field changed: the server's word on it goes
+    field(page, 'additional_disks[0].size').fill('16')
+    assert error_of(page, 'additional_disks[0].size').count() == 0
+
+
+def test_runtime_a_refused_create_says_why_in_the_dialog_and_takes_the_focus(cr_app):
+    answer = (403, {'error': 'Putting the new guest into a resource pool needs the pool.assign permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'pool.assign'})
+    app = cr_app(created=answer)
+    page = open_cr(app)
+    field(page, 'pool').select_option('prod')
+    _confirm(page)
+    wait_preview(page)
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    note = page.locator(f'{DIALOG} [data-cr-cw-server-error="MISSING_PERMISSION"]')
+    note.wait_for(timeout=5000)
+    assert 'Needs the pool.assign permission' in note.inner_text()
+    assert page.evaluate('() => document.activeElement.dataset.crCwServerError') == 'MISSING_PERMISSION'
+    assert page.locator(f'{DIALOG} [data-cr-cw-create]').is_disabled()
+    assert page.locator(DIALOG).count() == 1
+    # one place says it: no toast besides
+    assert page.evaluate('() => document.body.innerText').count(answer[1]['error']) == 1
+    note.locator('[data-cr-cw-retry]').click()
+    wait_preview(page)
+    assert not page.locator(f'{DIALOG} [data-cr-cw-create]').is_disabled()
+
+
+def test_runtime_a_cpu_affinity_proxmox_takes_from_root_only_is_greyed_out_with_the_reason(cr_app):
+    answer = (403, {'error': 'Proxmox VE accepts the CPU affinity only from root@pam, and this cluster connects with an API token',
+                    'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
+    app = cr_app(created=answer)
+    page = open_cr(app)
+    _confirm(page)
+    page.locator(f'{DIALOG} [data-cr-step="cpu"] button').click()
+    page.locator(f'{DIALOG} [data-cr-cw-fold="cpu-adv"] > button').click()
+    field(page, 'cpu_affinity').fill('0-3')
+    to_step(page, 'confirm')
+    wait_preview(page)
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    note = page.locator(f'{DIALOG} [data-cr-cw-server-error="PVE_ROOT_REQUIRED"]')
+    note.wait_for(timeout=5000)
+    note.locator('[data-cr-cw-edit-in="cpu"]').click()
+    affinity = field(page, 'cpu_affinity')
+    assert affinity.is_disabled() and affinity.input_value() == ''
+    assert 'API token' in page.locator(f'{DIALOG} [data-cr-cw-fold="cpu-adv"]').inner_text()
+    to_step(page, 'confirm')
+    wait_preview(page)
+    assert 'cpu_affinity' not in previews(app)[-1]
+
+
+def test_runtime_the_create_is_not_sent_twice_and_cannot_be_left_while_it_runs(cr_app):
+    app = cr_app()
+    page = open_cr(app)
+    _confirm(page)
+    wait_preview(page)
+    # the create answer held back: the wizard is busy until it comes
+    held = []
+    page.route(f'**{NODE}/qemu', lambda route: held.append(route))
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    page.wait_for_timeout(300)
+    assert page.locator(f'{DIALOG} [data-cr-cw-create]').is_disabled()
+    assert page.locator(f'{DIALOG} [data-cr-cw-cancel]').is_disabled()
+    page.keyboard.press('Escape')
+    page.wait_for_timeout(200)
+    assert page.locator(DIALOG).count() == 1
+    assert len(held) == 1
+    held[0].fulfill(status=200, body='{"success": true, "vmid": 105}', headers={'Content-Type': 'application/json'})
+    page.locator(DIALOG).wait_for(state='detached', timeout=5000)
