@@ -56,6 +56,9 @@ class Sshd:
 
     def __init__(self, methods=ESXI):
         self.methods = methods
+        # how the password is answered: 'now', 'slow' (after the client stopped waiting) or
+        # 'drop' (the connection goes down instead)
+        self.answer = 'now'
         self.events = []
         self.commands = []
         self.key = paramiko.ECDSAKey.generate()
@@ -81,7 +84,7 @@ class Sshd:
         t = paramiko.Transport(conn)
         self.transports.append(t)
         t.add_server_key(self.key)
-        server = _Server(self)
+        server = _Server(self, t)
         try:
             t.start_server(server=server)
             chan = t.accept(20)
@@ -101,9 +104,19 @@ class Sshd:
 
 
 class _Server(paramiko.ServerInterface):
-    def __init__(self, sshd):
+    def __init__(self, sshd, transport):
         self.sshd = sshd
+        self.transport = transport
         self.asked = threading.Event()
+
+    def _answering(self):
+        if self.sshd.answer == 'slow':
+            time.sleep(2)
+        elif self.sshd.answer == 'drop':
+            try:
+                self.transport.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def get_allowed_auths(self, username):
         return self.sshd.methods
@@ -122,6 +135,7 @@ class _Server(paramiko.ServerInterface):
             self.sshd.events.append('password (off)')
             return paramiko.AUTH_FAILED
         self.sshd.events.append('password')
+        self._answering()
         return paramiko.AUTH_SUCCESSFUL if (username, password) == ('root', GOOD) else paramiko.AUTH_FAILED
 
     def check_auth_interactive(self, username, submethods):
@@ -135,6 +149,7 @@ class _Server(paramiko.ServerInterface):
 
     def check_auth_interactive_response(self, responses):
         self.sshd.events.append('answer')
+        self._answering()
         return paramiko.AUTH_SUCCESSFUL if list(responses) == [GOOD] else paramiko.AUTH_FAILED
 
     def check_channel_request(self, kind, chanid):
@@ -235,6 +250,46 @@ def test_the_right_password_logs_in_once_and_runs_the_command(sshd, methods):
     assert s.commands == ['hostname']
     assert s.logins() == 1, s.events
     assert not ssh_mod.login_refused('127.0.0.1', 'root', GOOD, port=s.port)
+
+
+def _short_auth_timeout(monkeypatch, seconds=0.5):
+    """paramiko waits 30 s for the answer to a login; the tests wait less"""
+    real_init = paramiko.Transport.__init__
+
+    def init(self, *a, **kw):
+        real_init(self, *a, **kw)
+        self.auth_timeout = seconds
+    monkeypatch.setattr(paramiko.Transport, '__init__', init)
+
+
+@pytest.mark.parametrize('methods', [ESXI, 'publickey,password'], ids=['esxi', 'password-only'])
+@pytest.mark.parametrize('answer', ['refused', 'slow', 'drop'])
+def test_only_the_host_saying_no_is_noted_as_a_refused_password(sshd, monkeypatch, methods, answer):
+    """paramiko raises the same AuthenticationException when the host says no, when it does
+    not answer within the auth timeout and when the connection ends during the login. Only
+    the first is a wrong password. The other two are a connection problem: not 'refused',
+    the host not shut out for the next calls, and still no second try with the password."""
+    s = sshd(methods)
+    password = WRONG if answer == 'refused' else GOOD
+    if answer != 'refused':
+        s.answer = answer
+        _short_auth_timeout(monkeypatch)
+    rc, out, err = ssh_mod._ssh_exec('127.0.0.1', 'root', password, 'hostname', port=s.port, one_login=True)
+    events = _settled(s, 3 if methods == ESXI else 2)
+    assert s.logins() == 1 and s.commands == [], events
+    noted = ssh_mod.login_refused('127.0.0.1', 'root', password, port=s.port)
+    if answer == 'refused':
+        assert (rc, err, noted) == (255, 'root@127.0.0.1: authentication failed', True)
+        return
+    assert (rc, noted) == (1, False), (rc, err)
+    assert err.startswith('SSH login to root@127.0.0.1 failed: ') and 'refused' not in err, err
+    if answer == 'slow':
+        assert err.endswith('Authentication timeout.'), err
+    # the next call goes out, and logs in once
+    s.answer = 'now'
+    rc, out, err = ssh_mod._ssh_exec('127.0.0.1', 'root', GOOD, 'ls', port=s.port, one_login=True)
+    assert (rc, out.strip()) == (0, 'esx1'), err
+    assert s.logins() == 2 and s.commands == ['ls']
 
 
 def test_no_password_is_no_login(sshd):
@@ -372,6 +427,22 @@ def test_a_run_with_the_right_password_goes_on_after_one_login(sshd, monkeypatch
     # the next step ran (and the test stopped the run there)
     assert esxi.calls == ['get_vm_disks_for_export']
     assert task.error.startswith('Cannot get VM info')
+
+
+def test_a_login_esxi_does_not_answer_in_time_fails_the_run_as_a_connection_problem(sshd, monkeypatch):
+    """Not 'refused the password ... check the password': the password may be right, and a
+    bulk run goes on with its next guest"""
+    s = sshd()
+    s.answer = 'slow'
+    _short_auth_timeout(monkeypatch)
+    _to_sshd(monkeypatch, s)
+    task, esxi, node = _run(monkeypatch, GOOD)
+    _settled(s, 3)
+    assert s.logins() == 1, s.events
+    assert task.status == 'failed' and task.login_refused is False
+    assert task.error == 'Cannot SSH to ESXi esx1.lab: SSH login to root@esx1.lab failed: Authentication timeout.'
+    assert not ssh_mod.login_refused('esx1.lab', 'root', GOOD)
+    assert esxi.calls == [] and node == []
 
 
 def test_a_start_tries_again_where_an_earlier_run_saw_the_password_refused(sshd, monkeypatch):

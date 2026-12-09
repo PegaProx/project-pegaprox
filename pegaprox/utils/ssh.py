@@ -291,6 +291,23 @@ def sshpass_refused(rc, out, err):
     return rc == 5 and not str(out or '').strip()
 
 
+def _password_refused(e, transport, paramiko):
+    """Whether the login that raised `e` ended on the host saying no to the password.
+
+    paramiko raises AuthenticationException for three things: the host's refusal
+    ('Authentication failed.', with the connection still up), no answer within auth_timeout
+    ('Authentication timeout.') and a connection that ended during the login. The last two
+    say nothing about the password: a slow PAM or a dropped link would otherwise be told to
+    check a password that may be right, and be shut out of the host for LOGIN_REFUSED_TTL."""
+    if not isinstance(e, paramiko.AuthenticationException) or isinstance(e, paramiko.BadAuthenticationType):
+        return False
+    try:
+        up = transport is not None and transport.is_active()
+    except Exception:
+        up = False
+    return up and str(e) == 'Authentication failed.'
+
+
 def _one_password_login(transport, user, password, stage):
     """Log in on a connected transport with the password, once, the way the server takes it:
     the password method where it offers that, else one keyboard-interactive conversation
@@ -340,7 +357,8 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
     login with the password at most (_one_password_login), no second method, socket or
     client after it; the sshpass leg only where paramiko never got as far as the login,
     with one prompt. A refusal answers rc 255 and is noted (login_refused), and a call
-    with the same password while it stands does not go out.
+    with the same password while it stands does not go out. A login that timed out or lost
+    its connection after the password went out answers rc 1 and is not noted.
 
     port: where sshd listens. MK Nov 2026 - all four ways in below dialled 22, so a PVE
     cluster whose nodes listen elsewhere got no node command from this path. For any
@@ -491,15 +509,16 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         except Exception as e:
             errors.append(f'M1(ki-transport): {e}')
             last_err = str(e)
-            refused = (stage[0] == 'spent' and isinstance(e, paramiko.AuthenticationException)
-                       and not isinstance(e, paramiko.BadAuthenticationType))
+            # asked before the close below: a refusal leaves the connection up
+            refused = stage[0] == 'spent' and _password_refused(e, transport, paramiko)
             if transport:
                 try: transport.close()
                 except: pass
             transport = None
 
         if one_login and not connected and stage[0] != 'connect':
-            # the host answered the login: no other way in is tried with this password
+            # the login got as far as the host: no other way in is tried with this password,
+            # whether the host refused it or the login timed out or lost its connection
             if refused:
                 note_login_refused(host, user, password, port)
                 return 255, '', f'{user}@{host}: authentication failed'
