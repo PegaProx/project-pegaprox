@@ -1717,6 +1717,75 @@ def ha_add_new_guest(mgr, sid, group, start):
     return f'Created, but not added to HA: {why}'
 
 
+# pve-storage's content_allows: a guest volume type is allowed by itself and by its generic type
+_CONTENT_OF = {'images': ('images', 'vm-vol'), 'rootdir': ('rootdir', 'ct-vol')}
+STORAGE_CONTENT_TYPES = ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import')
+
+
+def storage_takes(row, content):
+    """Whether a storage of PVE's storage list holds this content"""
+    have = {c.strip() for c in str(row.get('content') or '').split(',')}
+    return bool(have & set(_CONTENT_OF.get(content, (content,))))
+
+
+def storage_usable(row):
+    """Not disabled and not inactive on the node, as far as the row says"""
+    return row.get('enabled') not in (0, False, '0') and row.get('active') not in (0, False, '0')
+
+
+def storage_formats(row):
+    """Puts {'supported': [...], 'default': ...} into a storage row as 'formats', from an older
+    PVE's 'format' pair ([{fmt: 1}, default]) where it has no 'formats'. Returns it, or None."""
+    got = row.get('formats')
+    if isinstance(got, dict):
+        return got
+    legacy = row.get('format')
+    if isinstance(legacy, list) and len(legacy) == 2 and isinstance(legacy[0], dict):
+        row['formats'] = {'supported': sorted(k for k, v in legacy[0].items() if v), 'default': legacy[1]}
+        return row['formats']
+    return None
+
+
+_NEW_VOLUME_HEAD = re.compile(r'([^:\s,]+):[0-9]+(?:\.[0-9]+)?')
+
+
+def create_storage_refused(mgr, node, params, kind):
+    """Raises CreateRefused for a new volume of the create parameters that the node's storage
+    list says cannot go where it is asked for: a disabled or inactive storage, one without VM
+    disk ('images') or container ('rootdir') content, a format the storage does not take
+    (qcow2 on LVM-thin, ZFS or RBD). A storage the list does not show, or a list that cannot be
+    read, is left to PVE. MK Dec 2026 - PVE refused all of these, at the very end"""
+    from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, property_string
+    asked = []
+    for key, value in params.items():
+        if not QUOTA_DISK_KEY_RE.fullmatch(str(key)):
+            continue
+        vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+        m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
+        if m and opts.get('media') != 'cdrom':
+            asked.append((key, m.group(1), opts.get('format')))
+    if not asked:
+        return
+    rows = mgr.get_storage_list(node, formats=True, strict=True)
+    if not isinstance(rows, list):
+        return
+    by_name = {r.get('storage'): r for r in rows if isinstance(r, dict)}
+    content = 'images' if kind == 'qemu' else 'rootdir'
+    for key, sid, fmt in asked:
+        row = by_name.get(sid)
+        if row is None:
+            continue
+        if not storage_usable(row):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is disabled or not active on {node}")
+        if not storage_takes(row, content):
+            what = 'VM disks' if kind == 'qemu' else 'container volumes'
+            raise CreateRefused(f"Storage '{sid}' ({key}) holds no {what}: its content has no '{content}'")
+        supported = (storage_formats(row) or {}).get('supported')
+        if fmt and isinstance(supported, list) and supported and fmt not in supported:
+            takes = ', '.join(f for f in supported if f != 'subvol')
+            raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}")
+
+
 def create_disk_gb(params):
     """GiB of new volumes the create parameters ask for, as the tenant quota counts them: every
     disk and mount point, an EFI vars disk and a TPM state a few MiB each"""
@@ -17286,6 +17355,7 @@ echo "AGENT_INSTALLED_OK"
 
             try:
                 data = vm_create_params(vm_config, vmid)
+                create_storage_refused(self, node, data, 'qemu')
                 ha = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
@@ -17349,6 +17419,7 @@ echo "AGENT_INSTALLED_OK"
 
             try:
                 data = ct_create_params(ct_config, vmid)
+                create_storage_refused(self, node, data, 'lxc')
                 ct_mount_options_refused(self, node, data)
                 ha = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
@@ -19497,22 +19568,38 @@ echo "AGENT_INSTALLED_OK"
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def get_storage_list(self, node: str) -> List[Dict]:
-        
+    def get_storage_list(self, node: str, content=None, formats=False, strict=False) -> List[Dict]:
+        """The storages of a node as PVE lists them for the connection.
+
+        MK Dec 2026 - formats: each with 'formats' ({supported, default}), what PVE's disk
+        dialogs offer per storage (format=1; an older PVE's 'format' pair is read into it).
+        content: only those a new volume of that content can go to: enabled, active, holding
+        it ('images' and 'rootdir' read as pve-storage's content_allows reads them).
+        strict: None rather than [] when the list cannot be read."""
+        unread = None if strict else []
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return unread
         
         try:
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes/{node}/storage"
-            response = self._api_get(url)
+            response = self._api_get(url, params={'format': 1}) if formats else self._api_get(url)
             
-            if response.status_code == 200:
-                return response.json()['data']
-            return []
-        except:
-            return []
+            if response.status_code != 200:
+                return unread
+            rows = response.json()['data']
+        except Exception:
+            return unread
+        if not isinstance(rows, list):
+            return unread
+        rows = [r for r in rows if isinstance(r, dict)]
+        if formats:
+            for row in rows:
+                storage_formats(row)
+        if content:
+            rows = [r for r in rows if storage_usable(r) and storage_takes(r, content)]
+        return rows
     
     def get_network_list(self, node: str) -> List[Dict]:
         """Get available networks/bridges for a node, including SDN VNets

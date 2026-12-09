@@ -23,6 +23,8 @@ def _manager():
         m.posted.append((url, kw.get('data') or {}))
         return MagicMock(status_code=200, json=lambda: {'data': 'UPID:x'})
     m._api_post = post
+    # what a create reads first (the node's storages, package versions, HA groups) is not there
+    m._api_get = lambda url, **kw: MagicMock(status_code=404, text='', json=lambda: {'data': None})
     return m
 
 

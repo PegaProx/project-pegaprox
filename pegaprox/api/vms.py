@@ -8188,7 +8188,17 @@ def get_storage_list_api(cluster_id, node):
         return _nerr
     
     manager = cluster_managers[cluster_id]
-    storage = manager.get_storage_list(node)
+    # MK Dec 2026 - ?content=images|rootdir|...: only the storages a new volume of that content
+    # can go to (enabled, active, holding it), each with the formats it takes, as PVE's create
+    # dialogs pick them
+    content = request.args.get('content') or None
+    from pegaprox.core.manager import STORAGE_CONTENT_TYPES
+    if content and content not in STORAGE_CONTENT_TYPES:
+        return jsonify({'error': f"content must be one of: {', '.join(STORAGE_CONTENT_TYPES)}"}), 400
+    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+        storage = manager.get_storage_list(node, content=content, formats=True)
+    else:
+        storage = manager.get_storage_list(node)
     return jsonify(storage)
 
 
