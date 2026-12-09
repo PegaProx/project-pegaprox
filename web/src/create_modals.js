@@ -8,7 +8,8 @@
         const VM_PRESETS = [
             { label: 'Ubuntu 24.04 LTS', icon: '🐧', config: { ostype: 'l26', cores: 2, sockets: 1, memory: 2048, disk_size: '32', cpu: 'host', agent: true, bios: 'seabios', machine: 'i440fx', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true, disk_iothread: true } },
             { label: 'Windows Server 2022', icon: '🖥️', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 4096, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true } },
-            { label: 'Windows 11', icon: '💻', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
+            // tpm: the preset turns on a TPM state on the disk storage (Windows 11 setup refuses a VM without one)
+            { label: 'Windows 11', icon: '💻', tpm: true, config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
             { label: 'Minimal Linux', icon: '⚡', config: { ostype: 'l26', cores: 1, sockets: 1, memory: 512, disk_size: '8', cpu: 'host', agent: false, bios: 'seabios', net_model: 'virtio', disk_type: 'virtio', disk_ssd: false } },
         ];
 
@@ -333,6 +334,26 @@
                 setLoading(false);
             };
 
+            // LW Dec 2026 - the VirtIO driver ISO of the node, the first ISO with virtio in its name
+            const virtioIso = () => (isoList.find(iso => (iso.volid || '').toLowerCase().includes('virtio')) || {}).volid || '';
+            // A Windows preset put the disk on SCSI and the NIC on VirtIO with no driver CD, so setup
+            // found no disk; and Windows 11 got its TPM version without a TPM storage, so no TPM at all
+            // and setup refused the VM. Now a Windows preset takes the node's driver ISO, and without
+            // one it falls back to SATA and an Intel E1000 that Windows drives itself (PVE's own
+            // Windows defaults are IDE and E1000). Windows 11 gets its TPM on the disk storage.
+            const applyPreset = (p) => setConfig(prev => {
+                const next = { ...prev, ...p.config };
+                if (String(next.ostype || '').startsWith('win')) {
+                    const drivers = prev.virtio_iso || virtioIso();
+                    if (drivers) next.virtio_iso = drivers;
+                    else Object.assign(next, { disk_type: 'sata', net_model: 'e1000' });
+                } else {
+                    next.virtio_iso = '';
+                }
+                next.tpm_storage = p.tpm ? (prev.tpm_storage || prev.storage) : prev.tpm_storage;
+                return next;
+            });
+
             // a container needs a root password or an SSH key, the server refuses it otherwise
             const ctNeedsCredential = !isQemu && !config.password && !(config.ssh_public_keys || '').trim();
 
@@ -577,7 +598,7 @@
                                             <div className="grid grid-cols-2 gap-2">
                                                 {VM_PRESETS.map(p => (
                                                     <button key={p.label} type="button"
-                                                        onClick={() => setConfig(prev => ({...prev, ...p.config}))}
+                                                        onClick={() => applyPreset(p)}
                                                         className="text-left p-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-xs hover:border-proxmox-orange/50 transition-colors flex items-center gap-2">
                                                         <span>{p.icon}</span>
                                                         <span className="text-gray-300">{p.label}</span>
@@ -664,7 +685,12 @@
                                 <div className="space-y-4">
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">{t('guestOs')}</label>
-                                        <select value={config.ostype} onChange={e => setConfig({...config, ostype: e.target.value})}
+                                        <select value={config.ostype} onChange={e => {
+                                            // the driver CD goes with a Windows guest: picked when there is one, dropped for any other
+                                            const os = e.target.value;
+                                            const win = os.startsWith('win');
+                                            setConfig({...config, ostype: os, virtio_iso: win ? (config.virtio_iso || virtioIso()) : ''});
+                                        }}
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                             {osTypes.map(os => <option key={os.value} value={os.value}>{os.label}</option>)}
                                         </select>
