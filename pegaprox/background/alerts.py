@@ -216,11 +216,25 @@ def _backup_sla_scan(manager, seen):
     except Exception as e:
         logging.debug(f"[AlertCheck] backup_sla scan failed: {e}")
         return None
-    return {'at': time.time(), 'seen': seen, 'unread': _sla_offline(listed) + unread, 'newest': _sla_newest(found)}
+    return {'at': time.time(), 'seen': seen, 'unread': _sla_offline(manager, listed) + unread,
+            'newest': _sla_newest(found)}
+
+
+def _sla_lapsed_note(lapsed, now):
+    """Why guests count as missed although not everything was read: what has not been read
+    for longer than the target, for the alert text."""
+    said = []
+    for u in lapsed[:3]:
+        what = f"node {u.get('node')}" if not u.get('storage') else \
+            f"backups on {u['storage']}" + (f" ({u['node']})" if u.get('node') and not u.get('shared') else '')
+        said.append(f"{what} not readable for {(now - u['since']) // 3600} h")
+    more = f' and {len(lapsed) - 3} more' if len(lapsed) > 3 else ''
+    return f"{', '.join(said)}{more}, longer than the target"
 
 
 def _backup_sla_value(manager, metric, per_node):
-    """(value, guests not read, why there is no value) of a backup SLA metric of a cluster.
+    """(value, what the alert text adds to it, why there is no value) of a backup SLA metric
+    of a cluster.
 
     MK Dec 2026 (#1416) - a node that reboots is no missed backup. The scan used to count a
     store or node it could not read as "no backups there": while one node of two rebooted,
@@ -229,11 +243,12 @@ def _backup_sla_value(manager, metric, per_node):
     were not read is unknown (_sla_judge), the value is the share of the guests that were
     read, and no guest read at all is no value (no alert). A scan is read anew as soon as
     the nodes that are online differ from the ones it saw, so a node that is back counts
-    again on the next tick."""
-    from pegaprox.api.clusters import _sla_judge
+    again on the next tick. What has not been read for longer than the target holds no
+    guest back (_sla_lapsed), the text then says what."""
+    from pegaprox.api.clusters import _sla_judge, _sla_lapsed
     max_age = int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0)
     if max_age <= 0:
-        return None, 0, 'no backup SLA target is set on this cluster'
+        return None, None, 'no backup SLA target is set on this cluster'
     seen = frozenset(n for n, st in (per_node or {}).items()
                      if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
     ent = getattr(manager, '_backup_sla_cache', None)
@@ -242,21 +257,27 @@ def _backup_sla_value(manager, metric, per_node):
         ent = _backup_sla_scan(manager, seen)
         if ent is None:
             # never the scan of before: its ages are older than the backups are now
-            return None, 0, 'backup SLA not evaluated: the backups of this cluster could not be read'
+            return None, None, 'backup SLA not evaluated: the backups of this cluster could not be read'
         manager._backup_sla_cache = ent
-    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['unread'], max_age, int(time.time()))
+    now = int(time.time())
+    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['unread'], max_age, now)
     states = [state for _, state, _ in judged]
     unknown = states.count('unknown')
     known = len(states) - unknown
     if not known:
         if unknown:
-            return None, unknown, (f'backup SLA unknown: the backups of all {unknown} guest(s) may lie on '
-                                   f'nodes or storages that were not read')
-        return None, 0, None
+            return None, None, (f'backup SLA unknown: the backups of all {unknown} guest(s) may lie on '
+                                f'nodes or storages that were not read')
+        return None, None, None
     missed = states.count('breached') + states.count('no-backup')
+    # the share is of the guests that were read; a guest missed while not everything was read
+    # is one whose backups went unseen for longer than the target
+    lapsed = _sla_lapsed(ent['unread'], max_age, now)
+    note = f'{unknown} guest(s) not read, left out' if unknown else \
+        _sla_lapsed_note(lapsed, now) if lapsed and missed else None
     if metric == 'backup_sla_breached_pct':
-        return round(100 * missed / known, 1), unknown, None
-    return round(100 * (known - missed) / known, 1), unknown, None
+        return round(100 * missed / known, 1), note, None
+    return round(100 * (known - missed) / known, 1), note, None
 
 
 def check_and_send_alerts():
@@ -330,7 +351,7 @@ def check_and_send_alerts():
         # Get current value
         current_value = None
         target_name = target_id
-        sla_unknown, no_value = 0, None
+        sla_note, no_value = None, None
 
         if cluster_id not in cluster_managers:
             _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
@@ -394,7 +415,7 @@ def check_and_send_alerts():
                         # the alerting pipeline. Threshold direction depends on
                         # which metric: breached_pct >= X (warn when too many
                         # behind), compliance_pct <= Y (warn when below floor).
-                        current_value, sla_unknown, no_value = _backup_sla_value(manager, metric, per_node)
+                        current_value, sla_note, no_value = _backup_sla_value(manager, metric, per_node)
                     try:
                         target_name = manager.config.name
                     except Exception:
@@ -471,9 +492,9 @@ def check_and_send_alerts():
             _val_display = {0: 'OK', 1: 'WARNING', 2: 'CRITICAL'}.get(int(current_value), str(current_value))
         else:
             _val_display = f"{current_value:.1f}{unit}"
-        if sla_unknown:
-            # the share is of the guests whose backups were read (#1416)
-            _val_display += f" ({sla_unknown} guest(s) not read, left out)"
+        if sla_note:
+            # the guests left out, or what has not been read for longer than the target (#1416)
+            _val_display += f" ({sla_note})"
 
         if not triggered:
             _record_eval(alert_id, reason=f'below threshold ({metric}={_val_display} {operator} {threshold}{unit} → false)',
@@ -507,6 +528,7 @@ This is an automated alert from PegaProx.
             # (alert_name + target_name come from user-defined alert rules, target_type
             # from manager state, metric/operator from rule config). current_value +
             # threshold are floats so format-spec coercion already kills any payload.
+            # The backup SLA note in the value names stores and nodes, so it is escaped too.
             _e = html_lib.escape
             html_body = f"""
 <h2 style="color: #e74c3c;">⚠️ PegaProx Alert: {_e(str(alert_name))}</h2>
@@ -514,7 +536,7 @@ This is an automated alert from PegaProx.
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Target</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(target_type).capitalize())} - {_e(str(target_name))}</td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Metric</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(metric).upper())}</td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Condition</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(metric))} {_e(str(operator))} {threshold}{unit}</td></tr>
-<tr style="background-color: #fee2e2;"><td style="padding: 8px; border: 1px solid #ddd;"><strong>Current Value</strong></td><td style="padding: 8px; border: 1px solid #ddd;"><strong>{_val_display}</strong></td></tr>
+<tr style="background-color: #fee2e2;"><td style="padding: 8px; border: 1px solid #ddd;"><strong>Current Value</strong></td><td style="padding: 8px; border: 1px solid #ddd;"><strong>{_e(_val_display)}</strong></td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Time</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</td></tr>
 </table>
 <p style="color: #666; font-size: 12px; margin-top: 20px;">This is an automated alert from PegaProx.</p>

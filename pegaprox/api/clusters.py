@@ -3452,7 +3452,7 @@ def get_cluster_tasks(cluster_id):
 #   breached  — past the threshold
 #   no-backup — never backed up
 #   unknown   - no backup within the target was found while a node or a store a
-#               newer one may lie on did not answer (#1416)
+#               newer one may lie on did not answer, for at most the target (#1416)
 #   disabled  — SLA tracking is off for this cluster
 @bp.route('/api/clusters/<cluster_id>/backup-sla', methods=['GET'])
 @require_auth(perms=['backup.view'])
@@ -3504,7 +3504,7 @@ def get_backup_sla(cluster_id):
     listed = nodes_resp.json().get('data') or []
     nodes = [n['node'] for n in listed if n.get('status') == 'online']
     found, unread = _sla_scan(mgr, base, nodes)
-    unread = _sla_offline(listed) + unread
+    unread = _sla_offline(mgr, listed) + unread
     last_backup = _sla_newest(found)
 
     # 3) evaluate per VM
@@ -3652,22 +3652,50 @@ def _sla_scan(mgr, base, nodes):
     left = max(end - time.monotonic(), 0)
     done = run_per_node(jobs, max_concurrent=_SLA_WORKERS, timeout=left, whole=True) if left > 0 else {}
     found = []
+    read = [(None, node) for node in nodes if isinstance(lists.get(node), list)]
     for key in jobs:
         items, node, why = done.get(key) or (None, key[1] if key[0] == 'local' else None, 'did not answer in time')
         if items is None:
             unread.append({'storage': key[-1], 'node': node, 'error': why, 'shared': key[0] == 'shared'})
         else:
             found.append((types[key], items))
+            read.append((key[1], None) if key[0] == 'shared' else (key[2], key[1]))
     if unread:
         logging.warning(f"[BACKUP_SLA] {len(unread)} backup storage read(s) failed for {getattr(mgr, 'id', '?')}")
-    return found, unread
+    return found, _sla_since(mgr, read, unread)
 
 
-def _sla_offline(listed):
+def _sla_offline(mgr, listed):
     """One unread entry per node of a /nodes answer that is not online: nothing on its own
     storages was read. A rebooting node is one of them (#1416)."""
-    return [{'storage': None, 'node': n['node'], 'error': f"the node is {n.get('status') or 'not online'}"}
-            for n in listed if isinstance(n, dict) and n.get('node') and n.get('status') != 'online']
+    return _sla_since(mgr, (), [{'storage': None, 'node': n['node'], 'error': f"the node is {n.get('status') or 'not online'}"}
+                                for n in listed if isinstance(n, dict) and n.get('node') and n.get('status') != 'online'])
+
+
+# MK Dec 2026 (#1416) - a backup server that stays down kept every guest unknown, and so the
+# alert quiet, for as long as it was down: the very outage the alert is there for. So this
+# process keeps, per cluster, when each node and store was last read or first found not
+# answering, keyed (store, node): (None, node) for a node, (store, None) for a shared store
+_SLA_SEEN = {}
+
+
+def _sla_since(mgr, read, unread):
+    """Notes the keys in `read` as read now and gives each `unread` entry since: when it was
+    last read, or first found not answering."""
+    import time
+    now = int(time.time())
+    seen = _SLA_SEEN.setdefault(getattr(mgr, 'id', None), {})
+    for key in read:
+        seen[key] = now
+    for u in unread:
+        u['since'] = seen.setdefault((u.get('storage'), None if u.get('shared') else u.get('node')), now)
+    return unread
+
+
+def _sla_lapsed(unread, max_age, now):
+    """The entries of `unread` not read for longer than the target: they hold no guest back,
+    whose backups went unseen as long as the target allows."""
+    return [u for u in unread if now - u.get('since', now) >= max_age * 3600]
 
 
 def _sla_newest(found):
@@ -3711,9 +3739,11 @@ def _sla_judge(rows, newest, unread, max_age, now):
     guest without a backup within the target is unknown. A shared store could hold the
     backups of any guest, and so could the own store of any node: HA or an evacuation moves
     a guest off the node that reboots, and its newer backups stay behind on that node. Only
-    a guest judged on everything read is breached or without a backup."""
+    a guest judged on everything read is breached or without a backup, and so is every one
+    once all that was not read has not been for longer than the target (_sla_lapsed)."""
     max_s = max_age * 3600
     warn_at = int(max_s * 0.8)
+    held = len(_sla_lapsed(unread, max_age, now)) < len(unread)
     out = []
     for r in rows:
         rtype = r.get('type')
@@ -3727,7 +3757,7 @@ def _sla_judge(rows, newest, unread, max_age, now):
             state = 'ok'
         elif age is not None and age < max_s:
             state = 'warning'
-        elif unread:
+        elif held:
             state = 'unknown'
         else:
             state = 'breached' if info else 'no-backup'

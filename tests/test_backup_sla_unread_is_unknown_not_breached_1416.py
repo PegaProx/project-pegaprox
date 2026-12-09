@@ -15,6 +15,8 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      it off the node that reboots, its newer backups stayed there)
   d) alert: once the node is back the scan is read anew on the next tick, its guests count again
   e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
+  f) unknown lasts at most the target: a backup server or node not read for longer than that
+     holds no guest back, and the alert says what has not been read for how long
 
 MK Dec 2026
 """
@@ -23,10 +25,28 @@ from types import SimpleNamespace
 
 import pytest
 
+import pegaprox.api.clusters as cl
 import pegaprox.background.alerts as al
 
 CID = 'c1416'
 NOW = int(time.time())
+
+
+@pytest.fixture(autouse=True)
+def _nothing_read_before(monkeypatch):
+    # when each store and node was last read is kept while the process runs
+    monkeypatch.setattr(cl, '_SLA_SEEN', {}, raising=False)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The wall clock, at NOW plus the hours it is set to."""
+    at = [NOW]
+    monkeypatch.setattr(time, 'time', lambda: at[0])
+
+    def _set(hours):
+        at[0] = NOW + int(hours * 3600)
+    return _set
 
 
 class _Answer:
@@ -38,8 +58,9 @@ class _Answer:
         return {'data': self._data}
 
 
-def _pbs(vmid, hours):
-    return {'volid': f'pbs:backup/vm/{vmid}/2026-12-01T00:00:00Z', 'vmid': vmid, 'ctime': NOW - int(hours * 3600)}
+def _pbs(vmid, hours, at=0):
+    """A backup on pbs `hours` old at NOW plus `at` hours."""
+    return {'volid': f'pbs:backup/vm/{vmid}/2026-12-01T00:00:00Z', 'vmid': vmid, 'ctime': NOW + int((at - hours) * 3600)}
 
 
 def _local(vmid, hours):
@@ -50,9 +71,9 @@ def _local(vmid, hours):
 class _Pve:
     """pve1 and pve2, each with the shared store pbs and its own store local."""
 
-    def __init__(self, offline=(), pbs=(), local=None, pbs_fails=False, list_fails=()):
+    def __init__(self, offline=(), pbs=(), local=None, pbs_fails=False, list_fails=(), store='pbs'):
         self.offline, self.pbs, self.local = set(offline), list(pbs), dict(local or {})
-        self.pbs_fails, self.list_fails = pbs_fails, set(list_fails)
+        self.pbs_fails, self.list_fails, self.store = pbs_fails, set(list_fails), store
         self.nodes_fail = False
         self.calls = []
 
@@ -70,9 +91,9 @@ class _Pve:
         if path.endswith('/storage'):
             if node in self.list_fails:
                 return _Answer(500, 'pveproxy is not ready')
-            return _Answer(200, [{'storage': 'pbs', 'type': 'pbs', 'content': 'backup', 'shared': 1, 'active': 1},
+            return _Answer(200, [{'storage': self.store, 'type': 'pbs', 'content': 'backup', 'shared': 1, 'active': 1},
                                  {'storage': 'local', 'type': 'dir', 'content': 'backup,iso', 'shared': 0, 'active': 1}])
-        if path.split('/')[4] == 'pbs':
+        if path.split('/')[4] == self.store:
             return _Answer(500, "pbs: error fetching datastores - 500 Can't connect") if self.pbs_fails \
                 else _Answer(200, self.pbs)
         return _Answer(200, self.local.get(node, []))
@@ -106,7 +127,8 @@ def tick(db, monkeypatch):
             {'id': 'sla', 'cluster_id': CID, 'metric': metric, 'threshold': threshold, 'operator': operator,
              'target_type': 'cluster', 'channels': ['email']}]})
         sent, seen = [], {}
-        monkeypatch.setattr(al, 'dispatch_alert', lambda rule, data, *a, **k: sent.append(data) or (['email'], True, 'ok', ''))
+        monkeypatch.setattr(al, 'dispatch_alert',
+                            lambda rule, data, subject, body, html, *a: sent.append(dict(data, html=html)) or (['email'], True, 'ok', ''))
         monkeypatch.setattr(al, '_record_eval', lambda alert_id, **fields: seen.update(fields))
         al.check_and_send_alerts()
         return sent, seen
@@ -258,6 +280,66 @@ def test_a_scan_that_could_not_read_the_node_list_is_no_value_not_the_scan_of_be
     assert 'could not be read' in seen.get('reason', ''), seen
 
 
+# --- f) for at most the target ------------------------------------------------------------------------
+
+def test_a_backup_server_down_for_longer_than_the_target_fires_again(tick, clock):
+    # every guest backs up to pbs only, and pbs answers at first
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+    # then it goes down: within the target its guests are unknown, it may only be rebooting
+    pve.pbs_fails = True
+    clock(23)
+    sent, seen = tick(mgr)
+    assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (sent, seen)
+    # 25 h after it was last read it still does not answer: no backup of any guest was seen for
+    # longer than the target, which is the outage the alert is there for
+    clock(25)
+    sent, seen = tick(mgr)
+    assert [a['current_value'] for a in sent] == [0.0], seen
+    assert '(backups on pbs not readable for 25 h, longer than the target)' in sent[0]['message'], sent[0]['message']
+
+
+def test_a_backup_server_down_since_the_start_counts_from_when_it_was_first_found_down(tick, clock):
+    pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
+    sent, seen = tick(mgr)
+    assert sent == [] and 'current_value' not in seen, (sent, seen)
+    clock(23.9)
+    assert tick(mgr)[0] == []
+    clock(24)
+    sent, _ = tick(mgr, 'backup_sla_breached_pct', '>', 0)
+    assert [a['current_value'] for a in sent] == [100.0]
+    assert 'backups on pbs not readable for 24 h' in sent[0]['message'], sent[0]['message']
+
+
+def test_a_real_missed_backup_fires_again_once_a_node_has_been_offline_for_longer_than_the_target(tick, clock):
+    # 101 was moved to pve1, its newest backup on pbs is 30 h old; pve2 is down
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 30)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [] and '(1 guest(s) not read, left out)' in seen.get('reason', ''), (sent, seen)
+    # a day later pve2 is still down: whatever lies on its own store, 101 has not been backed
+    # up anywhere that was read for longer than the target
+    clock(25)
+    pve.pbs = [_pbs(100, 2, at=25), _pbs(101, 30, at=25)]
+    sent, seen = tick(mgr)
+    assert [a['current_value'] for a in sent] == [50.0], seen
+    assert '(node pve2 not readable for 25 h, longer than the target)' in sent[0]['message'], sent[0]['message']
+
+
+def test_the_alert_mail_escapes_the_store_the_note_names(tick, clock):
+    pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True, store='<pbs>')
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
+    tick(mgr)
+    clock(25)
+    sent, _ = tick(mgr)
+    assert len(sent) == 1
+    assert 'backups on <pbs> not readable' in sent[0]['message']
+    assert 'backups on &lt;pbs&gt; not readable' in sent[0]['html'] and '<pbs>' not in sent[0]['html']
+
+
 # --- e) the route ------------------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -322,3 +404,17 @@ def test_the_route_still_says_breached_and_no_backup_when_everything_was_read(ap
     assert _states(body) == {'100': 'ok', '101': 'breached', '102': 'no-backup'}
     assert body['summary']['unknown'] == 0 and body['unread'] == []
     assert body['summary']['compliance_pct'] == round(100 / 3, 1)
+
+
+
+@pytest.mark.parametrize('hours,states', [(2, {'100': 'unknown', '101': 'unknown'}),
+                                          (25, {'100': 'no-backup', '101': 'breached'})])
+def test_the_route_holds_guests_back_for_a_store_not_read_for_at_most_the_target(api, admin, monkeypatch, hours, states):
+    # pbs was last read `hours` ago and does not answer now; 101 has an older backup on pve1
+    monkeypatch.setattr(cl, '_SLA_SEEN', {CID: {('pbs', None): int(time.time()) - hours * 3600}}, raising=False)
+    pve = _Pve(pbs_fails=True, local={'pve1': [_local(101, 30)]})
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1')])
+    body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
+    assert _states(body) == states
+    # pbs is still listed as not read, in the same shape
+    assert body['unread'] == [{'storage': 'pbs', 'node': 'pve2', 'error': 'HTTP 500'}], body['unread']
