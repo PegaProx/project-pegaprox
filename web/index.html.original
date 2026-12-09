@@ -6543,6 +6543,13 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-stats { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-detail { display: flex; flex-direction: column; gap: 6px; padding: 6px 2px; white-space: normal; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-detail p { margin: 0; font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-panel > .cr-panel-header { height: auto; min-height: 34px; padding: 4px 6px 4px 10px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-titleline { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-panel .cr-panel-actions { flex: 0 0 auto; gap: 6px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-body { padding: 10px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-chev { display: inline-flex; color: var(--cr-text-muted); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-dc-mp-chev svg { width: 14px; height: 14px; }
 
         /* LW Nov 2026 - the OCFS2 datastores of Datacenter > Storage (cr_ocfs2.js) */
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-domain { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -6550,6 +6557,7 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tabpanel { min-width: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles .cr-stat-value { overflow: hidden; text-overflow: ellipsis; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles .cr-stat-sub { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles [data-cr-oc-heartbeat] { display: inline-block; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-tiles [data-cr-oc-heartbeat]::first-letter { text-transform: uppercase; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-oc-attn .cr-callout { align-items: center; padding: 6px 10px; }

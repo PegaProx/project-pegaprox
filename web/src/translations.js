@@ -12385,6 +12385,8 @@
                 ocfs2DefaultWord: 'Vorgabe',
                 ocfs2OvercommitNone: 'keine Warnung',
                 ocfs2SubclustersLine: 'Schnellere erste Schreibzugriffe von Thin-Disks; standardmäßig aus',
+                ocfs2LunFormer: 'frühere Heartbeat-LUN',
+                ocfs2KernelReleaseOrSeries: 'Kernel-Release oder Serie',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -25304,6 +25306,8 @@
                 ocfs2DefaultWord: 'default',
                 ocfs2OvercommitNone: 'no warning',
                 ocfs2SubclustersLine: 'Faster first writes of thin disks; off by default',
+                ocfs2LunFormer: 'former heartbeat LUN',
+                ocfs2KernelReleaseOrSeries: 'Kernel release or series',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -38006,6 +38010,8 @@
                 ocfs2DefaultWord: '默认',
                 ocfs2OvercommitNone: '不警告',
                 ocfs2SubclustersLine: '精简磁盘的首次写入更快;默认关闭',
+                ocfs2LunFormer: '以前的心跳 LUN',
+                ocfs2KernelReleaseOrSeries: '内核版本或系列',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -50705,6 +50711,8 @@
                 ocfs2DefaultWord: 'domyślnie',
                 ocfs2OvercommitNone: 'bez ostrzeżenia',
                 ocfs2SubclustersLine: 'Szybsze pierwsze zapisy dysków thin; domyślnie wyłączone',
+                ocfs2LunFormer: 'dawny LUN heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Wydanie jądra lub seria',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -63601,6 +63609,8 @@
                 ocfs2DefaultWord: 'par défaut',
                 ocfs2OvercommitNone: 'aucun avertissement',
                 ocfs2SubclustersLine: 'Premières écritures plus rapides des disques thin ; désactivé par défaut',
+                ocfs2LunFormer: 'ancienne LUN de heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Version du noyau ou série',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -76523,6 +76533,8 @@
                 ocfs2DefaultWord: 'predeterminado',
                 ocfs2OvercommitNone: 'sin aviso',
                 ocfs2SubclustersLine: 'Primeras escrituras más rápidas en discos thin; desactivado por defecto',
+                ocfs2LunFormer: 'antigua LUN de heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Versión del kernel o serie',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -89424,6 +89436,8 @@
                 ocfs2DefaultWord: 'padrão',
                 ocfs2OvercommitNone: 'sem aviso',
                 ocfs2SubclustersLine: 'Primeiras gravações mais rápidas em discos thin; desativado por padrão',
+                ocfs2LunFormer: 'antiga LUN de heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Versão do kernel ou série',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -102311,6 +102325,8 @@
                 ocfs2DefaultWord: '기본값',
                 ocfs2OvercommitNone: '경고 없음',
                 ocfs2SubclustersLine: '씬 디스크의 첫 쓰기가 빨라짐; 기본값은 꺼짐',
+                ocfs2LunFormer: '이전 heartbeat LUN',
+                ocfs2KernelReleaseOrSeries: '커널 릴리스 또는 시리즈',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -115188,6 +115204,8 @@
                 ocfs2DefaultWord: 'predefinito',
                 ocfs2OvercommitNone: 'nessun avviso',
                 ocfs2SubclustersLine: 'Prime scritture più rapide sui dischi thin; disattivato per impostazione predefinita',
+                ocfs2LunFormer: 'ex LUN heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Release del kernel o serie',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -127937,6 +127955,8 @@
                 ocfs2DefaultWord: 'по умолчанию',
                 ocfs2OvercommitNone: 'без предупреждения',
                 ocfs2SubclustersLine: 'Быстрее первые записи thin-дисков; по умолчанию выключено',
+                ocfs2LunFormer: 'прежний LUN heartbeat',
+                ocfs2KernelReleaseOrSeries: 'Релиз ядра или серия',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',
