@@ -56,8 +56,10 @@ def _labels(page):
 
 @pytest.mark.parametrize('kind', ['VM', 'Container'])
 def test_runtime_the_rate_label_names_its_unit_once(open_app, kind):
-    app = open_app('corporate-redesigned')
-    page = _vm_network(app, 'corporate-redesigned') if kind == 'VM' else _ct_network(app, 'corporate-redesigned')
+    # a VM in classic Corporate: Corporate Redesigned has a wizard of its own for VMs (cr_create.js)
+    layout = 'corporate' if kind == 'VM' else 'corporate-redesigned'
+    app = open_app(layout)
+    page = _vm_network(app, layout) if kind == 'VM' else _ct_network(app, layout)
     if kind == 'VM':
         page.locator('summary', has_text='Advanced Network').click()
     rates = [x for x in _labels(page) if x.startswith('Rate Limit')]

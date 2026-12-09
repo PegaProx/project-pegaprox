@@ -102,8 +102,8 @@ def test_runtime_io_thread_on_virtio_block_and_on_scsi_behind_single(open_app):
 
 
 def test_runtime_extra_disks_are_named_by_the_slot_the_server_gives_them(open_app):
-    app = open_app('corporate-redesigned')
-    page = _to(app, 'corporate-redesigned', 3)
+    app = open_app('corporate')
+    page = _to(app, 'corporate', 3)
     add = page.locator('button', has_text='Add Disk').last
     add.click()
     page.get_by_text('Disk 1 (scsi1)').first.wait_for(timeout=3000)

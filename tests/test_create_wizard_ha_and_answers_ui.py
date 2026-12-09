@@ -160,8 +160,10 @@ def test_runtime_a_refusal_is_said_once(open_app, kind):
     # the root reason stood twice, after the server's sentence and next to the flags
     answer = (400, {'error': REFUSED, 'code': 'INVALID_CREATE'}) if kind == 'VM' else (
         403, {'error': ROOT, 'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
-    app = open_app('corporate-redesigned', created=answer)
-    page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, 'corporate-redesigned')
+    # a VM in classic Corporate: Corporate Redesigned has a wizard of its own for VMs (cr_create.js)
+    layout = 'corporate' if kind == 'VM' else 'corporate-redesigned'
+    app = open_app(layout, created=answer)
+    page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, layout)
     if kind == 'Container':
         page.locator('label', has_text=re.compile(r'^\s*keyctl\b')).locator('input').check()
     _create(page, kind)

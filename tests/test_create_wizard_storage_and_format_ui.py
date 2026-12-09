@@ -44,7 +44,7 @@ def _disk_format(page, title=r'Disk 0 \('):
     return select_of(card(page, title), 'raw')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_a_vm_disk_is_offered_the_storages_that_take_vm_disks(open_app, layout):
     app = open_app(layout)
     page = _to_vm_disks(app, layout)

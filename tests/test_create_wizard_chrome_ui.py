@@ -48,7 +48,7 @@ def _stepper_box(page):
 
 
 @pytest.mark.parametrize('layout,kind,language', [
-    ('corporate', 'VM', 'en'), ('corporate-redesigned', 'Container', 'en'), ('corporate-redesigned', 'VM', 'de'),
+    ('corporate', 'VM', 'en'), ('corporate-redesigned', 'Container', 'en'), ('corporate', 'VM', 'de'),
 ])
 def test_runtime_the_corporate_stepper_shows_every_step(open_app, layout, kind, language):
     app = open_app(layout, language=language)
