@@ -488,6 +488,42 @@
             ];
 
             // validate current step before advancing
+            // LW Dec 2026 - the NIC values the server refuses (it checks them against PVE's formats before
+            // it builds net0), held at the network step instead of a 400 after the last one
+            const isIPv4 = (a) => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(a);
+            const isIPv6 = (a) => {
+                if (!a.includes(':') || /[^0-9a-fA-F:.]/.test(a)) return false;
+                try { new URL(`http://[${a}]/`); return true; } catch (e) { return false; }
+            };
+            const cidrOk = (v, version) => {
+                const m = String(v).trim().match(/^([^/]+)\/(\d{1,3})$/);
+                if (!m) return false;
+                return version === 4 ? isIPv4(m[1]) && Number(m[2]) <= 32 : isIPv6(m[1]) && Number(m[2]) <= 128;
+            };
+            const unsetNum = (v) => v === undefined || v === null || ['', '0'].includes(String(v).trim());
+            const wholeIn = (v, lo, hi) => /^\d+$/.test(String(v).trim()) && Number(v) >= lo && Number(v) <= hi;
+            const networkProblems = () => {
+                const errs = {};
+                if (!unsetNum(config.net_tag) && !wholeIn(config.net_tag, 1, 4094)) errs.net_tag = t('vlanTagInvalid');
+                // a unicast MAC, as PVE's mac-addr format wants it
+                if ((config.net_macaddr || '').trim() && !/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(config.net_macaddr.trim())) {
+                    errs.net_macaddr = t('macAddressInvalid');
+                }
+                const [mtuLo, mtuHi] = isQemu ? [1, 65520] : [64, 65535];
+                if (!unsetNum(config.net_mtu) && !wholeIn(config.net_mtu, mtuLo, mtuHi)) {
+                    errs.net_mtu = t('mtuInvalid').replace('{min}', mtuLo).replace('{max}', mtuHi);
+                }
+                if (!unsetNum(config.net_rate) && !/^\d+(\.\d+)?$/.test(String(config.net_rate).trim())) errs.net_rate = t('rateInvalid');
+                if (!isQemu && config.net_ip_type === 'static') {
+                    if ((config.net_ip || '').trim() && !cidrOk(config.net_ip, 4)) errs.net_ip = t('ipv4CidrInvalid');
+                    if ((config.net_gw || '').trim() && !isIPv4(config.net_gw.trim())) errs.net_gw = t('ipv4GwInvalid');
+                }
+                if (!isQemu && config.net_ip6_type === 'static') {
+                    if ((config.net_ip6 || '').trim() && !cidrOk(config.net_ip6, 6)) errs.net_ip6 = t('ipv6CidrInvalid');
+                    if ((config.net_gw6 || '').trim() && !isIPv6(config.net_gw6.trim())) errs.net_gw6 = t('ipv6GwInvalid');
+                }
+                return errs;
+            };
             // LW Dec 2026 - a size as the server takes it for a new volume (GiB, 0.001 or more, up to three
             // decimals, as PVE's dialog). An emptied field or 1e3 was sent as it was and refused at the end
             const goodSize = (v) => /^\d+(\.\d{1,3})?$/.test(String(v ?? '').trim()) && Number(v) >= 0.001;
@@ -521,6 +557,7 @@
                         if (d.idmap && !/^(passthrough|[ug]:\d+:\d+:[1-9]\d*(;[ug]:\d+:\d+:[1-9]\d*)*)$/.test(d.idmap)) errs[`mp${i}_idmap`] = t('mountPointIdmapInvalid');
                     });
                 }
+                if (step === 4 && !isXcpng) Object.assign(errs, networkProblems());
                 setStepErrors(errs);
                 return Object.keys(errs).length === 0;
             };
@@ -1208,18 +1245,20 @@
                                             <label className="block text-sm text-gray-400 mb-1">{t('vlanTag')}</label>
                                             <input type="text" value={config.net_tag} onChange={e => setConfig({...config, net_tag: e.target.value})}
                                                 placeholder={t('vlanExample')}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_tag')}`} />
+                                            {errLine('net_tag')}
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">{t('macAddress') || 'MAC Address'}</label>
                                             <input type="text" value={config.net_macaddr} onChange={e => setConfig({...config, net_macaddr: e.target.value})}
                                                 placeholder={t('autoGenerate') || 'Auto-generate (leave empty)'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_macaddr')}`} />
+                                            {errLine('net_macaddr')}
                                         </div>
                                     </div>
                                     
-                                    {/* MK: Advanced Network Options */}
-                                    <details className="group">
+                                    {/* MK: Advanced Network Options (open while one of them is refused) */}
+                                    <details className="group" open={stepErrors.net_mtu || stepErrors.net_rate ? true : undefined}>
                                         <summary className="flex items-center justify-between cursor-pointer p-3 bg-green-500/10 border border-green-500/30 rounded-lg hover:bg-green-500/20">
                                             <span className="text-sm font-medium text-green-400">{t('advancedNetwork') || 'Advanced Network'}</span>
                                             <Icons.ChevronDown className="w-4 h-4 text-green-400 group-open:rotate-180 transition-transform" />
@@ -1230,13 +1269,16 @@
                                                     <label className="block text-sm text-gray-400 mb-1">MTU</label>
                                                     <input type="number" min="1" max="65520" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
                                                         placeholder={t('inheritBridge') || 'Inherit from bridge'}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                        className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_mtu')}`} />
+                                                    {errLine('net_mtu')}
                                                 </div>
                                                 <div>
-                                                    <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit'} (MB/s)</label>
+                                                    {/* rateLimit carries its unit already */}
+                                                    <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit (MB/s)'}</label>
                                                     <input type="number" min="0" step="0.1" value={config.net_rate} onChange={e => setConfig({...config, net_rate: e.target.value})}
                                                         placeholder={t('unlimited') || 'Unlimited'}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                        className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_rate')}`} />
+                                                    {errLine('net_rate')}
                                                 </div>
                                             </div>
                                             <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1768,29 +1810,34 @@
                                             <label className="block text-sm text-gray-400 mb-1">VLAN Tag</label>
                                             <input type="text" value={config.net_tag} onChange={e => setConfig({...config, net_tag: e.target.value})}
                                                 placeholder={t('optional') || 'optional'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_tag')}`} />
+                                            {errLine('net_tag')}
                                         </div>
                                     </div>
                                     
                                     {/* MK: Advanced Network for LXC */}
                                     <div className="grid grid-cols-3 gap-4">
                                         <div>
+                                            {/* 'auto' as PVE writes it: the long text was cut off in a third of the row */}
                                             <label className="block text-sm text-gray-400 mb-1">{t('macAddress') || 'MAC Address'}</label>
                                             <input type="text" value={config.net_macaddr} onChange={e => setConfig({...config, net_macaddr: e.target.value})}
-                                                placeholder={t('autoGenerate') || 'Auto-generate'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                placeholder={t('macAuto')} title={t('autoGenerate')}
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_macaddr')}`} />
+                                            {errLine('net_macaddr')}
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">MTU</label>
-                                            <input type="number" min="1" max="65520" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
+                                            <input type="number" min="64" max="65535" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
                                                 placeholder={t('inheritBridge') || 'Inherit'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_mtu')}`} />
+                                            {errLine('net_mtu')}
                                         </div>
                                         <div>
-                                            <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit'} (MB/s)</label>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit (MB/s)'}</label>
                                             <input type="number" min="0" step="0.1" value={config.net_rate} onChange={e => setConfig({...config, net_rate: e.target.value})}
                                                 placeholder={t('unlimited') || 'Unlimited'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_rate')}`} />
+                                            {errLine('net_rate')}
                                         </div>
                                     </div>
                                     
@@ -1814,13 +1861,15 @@
                                                     <label className="block text-xs text-gray-400 mb-1">{t('ipAddress') || 'IP Address'}</label>
                                                     <input type="text" value={config.net_ip} onChange={e => setConfig({...config, net_ip: e.target.value})}
                                                         placeholder="192.168.1.100/24"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_ip')}`} />
+                                                    {errLine('net_ip')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">Gateway</label>
                                                     <input type="text" value={config.net_gw} onChange={e => setConfig({...config, net_gw: e.target.value})}
                                                         placeholder="192.168.1.1"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_gw')}`} />
+                                                    {errLine('net_gw')}
                                                 </div>
                                             </div>
                                         )}
@@ -1847,13 +1896,15 @@
                                                     <label className="block text-xs text-gray-400 mb-1">{t('ipAddress') || 'IP Address'}</label>
                                                     <input type="text" value={config.net_ip6} onChange={e => setConfig({...config, net_ip6: e.target.value})}
                                                         placeholder="2001:db8::100/64"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_ip6')}`} />
+                                                    {errLine('net_ip6')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">Gateway</label>
                                                     <input type="text" value={config.net_gw6} onChange={e => setConfig({...config, net_gw6: e.target.value})}
                                                         placeholder="2001:db8::1"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_gw6')}`} />
+                                                    {errLine('net_gw6')}
                                                 </div>
                                             </div>
                                         )}
