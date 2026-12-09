@@ -1090,7 +1090,8 @@
                                                     {scsiControllers.map(sc => <option key={sc.value} value={sc.value}>{sc.label}</option>)}
                                                 </select>
                                             </div>
-                                            <p className="text-xs text-gray-500 self-end pb-1.5">{t('scsiControllerAllDisks')}</p>
+                                            {/* padded like the select beside it, so the line sits level with its text; a bottom padding of that size has no rule in the shell */}
+                                            <p className="text-xs text-gray-500 self-end py-1.5">{t('scsiControllerAllDisks')}</p>
                                         </div>
                                     )}
                                     {/* MK: Primary Disk with ALL options */}
