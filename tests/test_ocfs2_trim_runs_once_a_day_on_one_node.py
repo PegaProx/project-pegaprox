@@ -26,7 +26,7 @@ import time
 
 import pytest
 
-from _ocfs2_node import DATA, dm_of, stub
+from _ocfs2_node import DATA, dirs, dm_of, stub
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
 MP = f'/mnt/pve/{STOREID}'
@@ -324,3 +324,28 @@ def test_a_note_of_another_pass_counts_for_nothing(node):
     node.f(OPEN, f'FORMAT=1\nAT={NOW - 86400}\nNODE=node2\nPARTS=2\nFIRST=1\nDONE=1\n')
     assert _trim(node).returncode == 0 and _state(node)['RESULT'] == 'done-elsewhere'
     assert node.called('fstrim') == [] and _state(node)['DONE'] == ''
+
+
+def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is_followed(node, tmp_path):
+    # /var/lib/pegaprox of a node that also runs the PegaProx package belongs to its service
+    # user, who could swap the temporary file of the state for a link: the stand-in mktemp
+    # does that the moment the file is made
+    victim = tmp_path / 'victim'
+    victim.write_text('secret\n')
+    victim.chmod(0o600)
+    stub(node.bin, 'mktemp', f'''\
+        t=$("{node.real}/mktemp" "$@") || exit 1
+        rm -f -- "$t"
+        ln -s "{victim}" "$t"
+        echo "$t"
+    ''')
+    state = node.path(f'var/lib/pegaprox/ocfs2-trim/{STOREID}.state')
+    if os.path.exists(state):
+        os.unlink(state)
+    dirs(os.path.dirname(state))
+    os.chmod(node.path('var/lib/pegaprox'), 0o777)
+    out = _trim(node)
+    assert victim.read_text() == 'secret\n' and victim.stat().st_mode & 0o777 == 0o600
+    assert not os.path.exists(state)
+    assert ('/var/lib/pegaprox/ocfs2-trim or a directory above it can be changed by another user than root; '
+            f'the state of {STOREID} is not written there') in out.stdout

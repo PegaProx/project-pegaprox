@@ -241,6 +241,29 @@ def test_the_list_of_what_pegaprox_wrote_survives_a_copy_that_cannot_be_written(
     assert not [p for p in os.listdir(box.p('var/lib/pegaprox')) if p.startswith('.')]
 
 
+def test_a_list_directory_another_user_can_change_takes_no_list_and_no_link_is_followed(box, tmp_path):
+    # /var/lib/pegaprox of a node that also runs the PegaProx package belongs to its service
+    # user, who could swap the temporary copy of the list for a link: the stand-in mktemp does
+    # that for the list's copy the moment it is made
+    victim = tmp_path / 'victim'
+    victim.write_text('secret\n')
+    victim.chmod(0o600)
+    real = os.path.join(box.node.real, 'mktemp')
+    stub(box.node.bin, 'mktemp', f'''\
+        t=$("{real}" "$@") || exit 1
+        case $t in */.ocfs2-installed.*) rm -f -- "$t"; ln -s "{victim}" "$t" ;; esac
+        echo "$t"
+    ''')
+    dirs(box.p('var/lib/pegaprox'))
+    os.chmod(box.p('var/lib/pegaprox'), 0o777)
+    out, res = box.install({F.O2CB_DEFAULTS: 'O2CB_ENABLED=true\n'})
+    assert victim.read_text() == 'secret\n' and victim.stat().st_mode & 0o777 == 0o600
+    assert not res['ok'] and res['error'] == ('failed: the list of what PegaProx wrote could not be updated: /var/lib/pegaprox '
+                                              'or a directory above it can be changed by another user than root'), \
+        out.stdout
+    assert not os.path.exists(box.p('var/lib/pegaprox/ocfs2-installed'))
+
+
 def test_a_restore_that_stops_halfway_keeps_the_original_for_the_next_run(box):
     box.f(F.O2CB_DEFAULTS, 'O2CB_ENABLED=false\n')
     # one more listed file, so the copy of the list has something to write
