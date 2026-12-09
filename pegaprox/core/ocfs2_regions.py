@@ -1625,10 +1625,13 @@ def params_add(args):
 def params_release(args):
     raw = args.get('wwids')
     got = raw.split(',') if isinstance(raw, str) else raw
-    if not isinstance(got, list) or not 1 <= len(got) <= RELEASE_MAX or len(set(got)) != len(got):
+    if not isinstance(got, list) or not 1 <= len(got) <= RELEASE_MAX:
         raise FL.ParamError(f'wwids: 1 to {RELEASE_MAX} heartbeat LUNs, each once')
-    return {'wwids': [_wwid(w, 'wwids') for w in got], 'placement_ack': _flag(args.get('placement_ack'),
-                                                                              'placement_ack')}
+    # each one a WWID before they are compared: a {} or [] of a JSON body cannot be hashed
+    wwids = [_wwid(w, 'wwids') for w in got]
+    if len(set(wwids)) != len(wwids):
+        raise FL.ParamError(f'wwids: 1 to {RELEASE_MAX} heartbeat LUNs, each once')
+    return {'wwids': wwids, 'placement_ack': _flag(args.get('placement_ack'), 'placement_ack')}
 
 
 def params_apply(args):
