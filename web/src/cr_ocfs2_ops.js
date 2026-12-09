@@ -924,22 +924,22 @@
                     return { node: n, state: v.state || '', on: st ? st[0] === '1' : null, bits };
                 });
             };
+            // Add heartbeat LUN and Repair regions stay buttons; release, move and apply sit in the menu
+            const ico = (I) => <I className="w-3.5 h-3.5" />;
+            const more = [
+                heartbeats.length > 0 && { k: 'hb-release', icon: ico(Icons.Unlink), label: t('ocfs2HbRelease'), hook: { 'data-cr-oc-hb-release': '' },
+                                           onClick: () => setDlg({ kind: 'hb-release' }) },
+                heartbeats.length > 0 && { k: 'hb-convert', icon: ico(Icons.Database), label: t('ocfs2HbConvert'), hook: { 'data-cr-oc-hb-convert': '' },
+                                           onClick: () => setDlg({ kind: 'hb-release', convert: true }) },
+                !r.asPlanned && { k: 'regions-apply', icon: ico(Icons.Scale), label: t('ocfs2RegionsApply'), hook: { 'data-cr-oc-regions-apply': '' },
+                                  onClick: () => setDlg({ kind: 'regions' }) },
+            ];
             const actions = mine && can.regions ? (
                 <span className="cr-oc-acts-wrap" data-cr-oc-region-actions="">
                     <CrButton icon={<Icons.Plus />} onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max} data-cr-oc-hb-add="">
                         {t('ocfs2HbAdd')}
                     </CrButton>
-                    {heartbeats.length > 0 && (
-                        <CrButton icon={<Icons.Unlink />} onClick={() => setDlg({ kind: 'hb-release' })} data-cr-oc-hb-release="">{t('ocfs2HbRelease')}</CrButton>
-                    )}
-                    {heartbeats.length > 0 && (
-                        <CrButton icon={<Icons.Database />} onClick={() => setDlg({ kind: 'hb-release', convert: true })} data-cr-oc-hb-convert="">
-                            {t('ocfs2HbConvert')}
-                        </CrButton>
-                    )}
-                    {!r.asPlanned && (
-                        <CrButton icon={<Icons.Scale />} onClick={() => setDlg({ kind: 'regions' })} data-cr-oc-regions-apply="">{t('ocfs2RegionsApply')}</CrButton>
-                    )}
+                    <CrOcMenu id={`regions:${d.domain}`} items={more} button="menu" />
                     {trouble.repair && (
                         <CrButton variant="primary" icon={<Icons.Wrench />} onClick={() => setDlg({ kind: 'regions', repair: true })} data-cr-oc-regions-repair="">
                             {t('ocfs2RegionsRepair')}
@@ -947,6 +947,10 @@
                     )}
                 </span>
             ) : null;
+            // the nodes that count a removed region as failed: one callout, the worst tone of them, the
+            // way out once. While a region change runs the line is info and offers nothing
+            const staleSev = stale.some(x => x.severity === 'critical') ? 'critical' : stale.some(x => x.severity === 'warning') ? 'warning' : 'info';
+            const staleAdd = stale.some(x => x.severity !== 'info');
             const columns = [
                 { key: 'pos', label: '#', menuLabel: t('ocfs2RegionOrder'), title: t('ocfs2RegionOrder'), width: 48, align: 'right', sortValue: x => x.position,
                   render: x => (Number.isFinite(x.position) ? x.position : <CrNcMissing />) },
@@ -973,22 +977,30 @@
                     </p>
                     {r.count === 1 && <CrNcState id={`oc-regions-single-${d.domain}`} kind="warning">{t('ocfs2RegionsSingle')}</CrNcState>}
                     {gate && gate.regions === false && <CrNcState id={`oc-regions-off-${d.domain}`} kind="info">{t('ocfs2SwitchRegionsOff')}</CrNcState>}
-                    {/* while a region change runs the line is info and offers nothing: that change may clear the bit */}
-                    {stale.map(s => (
-                        <CrNcState key={s.node} id={`oc-failed-bit-${d.domain}-${s.node}`} kind={CR_OC_SEV[s.severity][0]} data-cr-oc-failed-bit={s.node}>
-                            <p>
-                                {[crFill(t('ocfs2FailedBitStale'), { node: s.node, bits: s.bits.join(', ') || '?' }),
-                                  s.margin !== null ? crFill(t('ocfs2FailedBitMargin'), { node: s.node, n: s.margin }) : '',
-                                  t('ocfs2FailedBitWay')].filter(Boolean).join(' ')}
+                    {stale.length > 0 && (
+                        <CrNcState id={`oc-failed-bits-${d.domain}`} kind={CR_OC_SEV[staleSev][0]} data-cr-oc-failed-bits={staleSev}>
+                            <p className="cr-strong">
+                                {stale.length === 1 ? crFill(t('ocfs2FailedBitsOne'), { node: stale[0].node })
+                                    : crFill(t('ocfs2FailedBitsN'), { nodes: stale.map(x => x.node).join(', ') })}
                             </p>
-                            {mine && can.regions && s.severity !== 'info' && (
+                            <ul className="cr-oc-items">
+                                {stale.map(x => (
+                                    <li key={x.node} data-cr-oc-failed-bit={x.node} data-cr-oc-sev={x.severity}>
+                                        <span className="cr-mono">{x.node}</span>
+                                        <span>{crFill(t('ocfs2FailedBitOf'), { bits: x.bits.join(', ') || '?' })}</span>
+                                        {x.margin !== null && <span className="cr-muted">{crFill(t('ocfs2FailedBitLeft'), { n: x.margin })}</span>}
+                                    </li>
+                                ))}
+                            </ul>
+                            <p className="cr-muted">{t('ocfs2FailedBitWay')}</p>
+                            {mine && can.regions && staleAdd && (
                                 <div className="cr-oc-row">
                                     <CrButton icon={<Icons.Plus />} onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max}
-                                        data-cr-oc-failed-bit-add={s.node}>{t('ocfs2HbAdd')}</CrButton>
+                                        data-cr-oc-failed-bit-add={stale.filter(x => x.severity !== 'info').map(x => x.node).join(' ')}>{t('ocfs2HbAdd')}</CrButton>
                                 </div>
                             )}
                         </CrNcState>
-                    ))}
+                    )}
                     {numbers && (
                         <CrNcState id={`oc-region-numbers-${d.domain}`} kind={CR_OC_SEV[numbers.severity][0]} data-cr-oc-region-numbers={numbers.severity}>
                             <p>
@@ -1236,10 +1248,11 @@
                   } },
             ].filter(Boolean);
             return (
-                <CrNcSection id={`oc-members-${d.domain}`} title={t('ocfs2Members')} actions={actions} data-cr-oc-nodes={d.domain}>
+                <CrNcSection id={`oc-members-${d.domain}`} title={t('ocfs2Members')} actions={actions} data-cr-oc-nodes={d.domain}
+                    badge={<span className="cr-muted cr-nn-count">{members.length}</span>}>
                     <div data-cr-oc-node-table={d.domain}>
                         <CrTable id="oc-members" columns={columns} rows={members} rowKey={m => m.node} rowHeight={30} ariaLabel={t('ocfs2Members')}
-                            searchable={members.length > 12} rowAttrs={m => ({ 'data-cr-oc-member': m.node })} />
+                            searchable={members.length > 12} showCount={false} columnMenu={false} rowAttrs={m => ({ 'data-cr-oc-member': m.node })} />
                     </div>
                     {dlg && dlg.kind === 'simple' && (
                         <CrOcSimpleDialog clusterId={clusterId} op={dlg.op} form={{ node: dlg.node }} label={dlg.node} onClose={close} onChanged={changed} />
@@ -1369,7 +1382,7 @@
                         <summary>{crFill(t('ocfs2NetShowAll'), { n: rows.length })}</summary>
                         <div data-cr-oc-net-table={d.domain}>
                             <CrTable id="oc-net" columns={columns} rows={rows} rowKey={r => r.key} rowHeight={26} ariaLabel={t('ocfs2Network')}
-                                searchable={rows.length > 12} rowAttrs={r => r.hook} />
+                                searchable={rows.length > 12} showCount={false} columnMenu={false} rowAttrs={r => r.hook} />
                         </div>
                     </details>
                 </CrNcSection>
@@ -1505,9 +1518,10 @@
                         {guarded && <CrOcKernelGuard clusterId={clusterId} d={d} canWrite={listed} onChanged={onChanged} />}
                     </CrNcSection>
                     {listed && (
-                        <CrNcSection id={`oc-kernel-list-${d.domain}`} title={t('ocfs2Kernels')} data-cr-oc-kernel-list="">
+                        <CrNcSection id={`oc-kernel-list-${d.domain}`} title={t('ocfs2Kernels')} data-cr-oc-kernel-list=""
+                            badge={list.rows.length > 0 ? <span className="cr-muted cr-nn-count">{list.rows.length}</span> : null}>
                             <CrTable id="oc-tested" columns={columns} rows={list.rows} rowKey={k => `${k.source}-${k.kernel}`} rowHeight={30}
-                                ariaLabel={t('ocfs2Kernels')} searchable={list.rows.length > 12} emptyText={t('ocfs2KernelsNone')}
+                                ariaLabel={t('ocfs2Kernels')} searchable={list.rows.length > 12} showCount={false} columnMenu={false} emptyText={t('ocfs2KernelsNone')}
                                 loading={list.state === 'loading'} error={list.state === 'error' ? list.why : null}
                                 rowAttrs={k => ({ 'data-cr-oc-kernel-row': k.kernel, 'data-cr-oc-kernel-source': k.source })}
                                 actions={list.state === 'error' ? <CrButton className="cr-btn-xs" icon={<Icons.RefreshCw />} onClick={read}>{t('retry')}</CrButton> : null} />
@@ -1842,9 +1856,10 @@
                   ) : null) },
             ];
             return (
-                <CrNcSection id={`oc-hints-${d.domain}`} title={t('ocfs2Hints')} desc={t('ocfs2HintsDesc')} data-cr-oc-hints={d.domain}>
+                <CrNcSection id={`oc-hints-${d.domain}`} title={t('ocfs2Hints')} desc={t('ocfs2HintsDesc')} data-cr-oc-hints={d.domain}
+                    badge={<span className="cr-muted cr-nn-count">{rows.length}</span>}>
                     <CrTable id="oc-hints" columns={columns} rows={rows} rowKey={h => h.key} rowHeight={30} ariaLabel={t('ocfs2Hints')}
-                        searchable={rows.length > 12} expanded={open} onRowClick={h => { if (h.vmids.length) flip(h); }}
+                        searchable={rows.length > 12} showCount={false} columnMenu={false} expanded={open} onRowClick={h => { if (h.vmids.length) flip(h); }}
                         rowAttrs={h => ({ 'data-cr-oc-hint': h.code, 'data-cr-oc-sev': h.severity, 'data-cr-oc-hint-store': h.storage })}
                         renderExpanded={h => <span className="cr-mono" data-cr-oc-hint-vmids={h.code}>{h.vmids.join(', ')}</span>} />
                     {dlg && <CrOcDriveFixDialog clusterId={clusterId} fix={dlg.fix} vmids={dlg.vmids} onClose={() => setDlg(null)}
@@ -1951,6 +1966,7 @@
             ];
             return (
                 <CrNcSection id={`oc-timeouts-${d.domain}`} title={t('ocfs2GuestTimeouts')} desc={t('ocfs2GuestTimeoutsDesc')} data-cr-oc-timeouts={d.domain}
+                    badge={v && v.checked.length > 0 ? <span className="cr-muted cr-nn-count">{v.checked.length}</span> : null}
                     actions={(
                         <>
                             <CrButton icon={<Icons.Search />} onClick={() => read()} disabled={busy || check.state === 'loading'} data-cr-oc-timeouts-check={d.domain}>
@@ -1959,6 +1975,13 @@
                             {rest.length > 0 && (
                                 <CrButton icon={<Icons.Search />} onClick={() => read(rest)} disabled={busy} data-cr-oc-timeouts-rest={rest.length}>
                                     {crFill(t('ocfs2GuestTimeoutsRest'), { n: rest.length })}
+                                </CrButton>
+                            )}
+                            {/* the write for the guests ticked in the list, beside the read */}
+                            {v && fixable.length > 0 && can.timeoutsFix && !result && (
+                                <CrButton variant="primary" icon={<Icons.Wrench />} onClick={() => setAsking(v)} disabled={busy || !picked.length}
+                                    data-cr-oc-timeouts-open="">
+                                    {crFill(t('ocfs2GuestTimeoutsSetOpen'), { n: picked.length })}
                                 </CrButton>
                             )}
                         </>
@@ -1978,7 +2001,7 @@
                             {!v.checked.length && !v.unchecked.length && <p className="cr-muted">{t('ocfs2GuestTimeoutsNone')}</p>}
                             {v.checked.length > 0 && (
                                 <CrTable id="oc-timeouts" columns={columns} rows={v.checked} rowKey={g => g.vmid} rowHeight={30} ariaLabel={t('ocfs2GuestTimeouts')}
-                                    searchable={v.checked.length > 12}
+                                    searchable={v.checked.length > 12} showCount={false} columnMenu={false}
                                     rowAttrs={g => ({ 'data-cr-oc-timeout': g.vmid, 'data-cr-oc-timeout-ok': g.ok ? '1' : '0' })} />
                             )}
                             {v.unchecked.length > 0 && (
@@ -1993,14 +2016,6 @@
                                 </ul>
                             )}
                             {v.more > 0 && <p className="cr-muted">{crFill(t('ocfs2GuestTimeoutsMore'), { n: v.more })}</p>}
-                            {fixable.length > 0 && can.timeoutsFix && !result && (
-                                <div className="cr-oc-row">
-                                    <CrButton variant="primary" icon={<Icons.Wrench />} onClick={() => setAsking(v)} disabled={busy || !picked.length}
-                                        data-cr-oc-timeouts-open="">
-                                        {crFill(t('ocfs2GuestTimeoutsSetOpen'), { n: picked.length })}
-                                    </CrButton>
-                                </div>
-                            )}
                             {fixable.length > 0 && !can.timeoutsFix && <p className="cr-muted" data-cr-oc-timeouts-no-fix="">{t('ocfs2GuestTimeoutsFixNo')}</p>}
                         </div>
                     )}
