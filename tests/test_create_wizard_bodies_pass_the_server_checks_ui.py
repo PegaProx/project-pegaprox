@@ -5,7 +5,8 @@ routes build the Proxmox VE parameters with (vm_create_params, ct_create_params)
 wizard offers by default, or picks for a preset, may be refused there, and the parameters must
 be the ones PVE's own wizard gives: the x86-64-v2-AES CPU type, qcow2 on a storage that has it,
 raw on LVM-thin, the SCSI controller with IO threads, the empty CD drive; for a container 512
-MiB and 1 core, unprivileged with nesting, no address configured, a mount point in the backups.
+MiB and 1 core, unprivileged with nesting, IPv4 by DHCP and no IPv6 configured, a mount point
+in the backups.
 
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
@@ -73,6 +74,6 @@ def test_runtime_a_default_container_becomes_pves_wizard_result(open_app):
     params = ct_create_params(body, 105)
     assert (params['memory'], params['cores'], params['swap']) == (512, 1, 512), params
     assert params['rootfs'] == 'local-lvm:8' and params['mp0'] == 'local-lvm:8,mp=/mnt/data0,backup=1', params
-    assert params['net0'] == 'name=eth0,bridge=vmbr0,firewall=1', params        # no address configured
+    assert params['net0'] == 'name=eth0,bridge=vmbr0,ip=dhcp,firewall=1', params    # no IPv6 configured
     assert params['unprivileged'] == '1' and params['features'] == 'nesting=1', params
     assert not app.errors, app.errors

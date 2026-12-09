@@ -104,6 +104,9 @@ def test_runtime_vm_nic_values_the_server_refuses_stop_at_their_step(open_app, l
 def test_runtime_a_container_static_address_needs_its_prefix(open_app):
     app = open_app('modern')
     page = _ct_network(app, 'modern')
+    # IPv4 starts on DHCP, the address fields come with Static
+    assert page.locator('input[placeholder="192.168.1.100/24"]').count() == 0
+    select_of(page, 'manual').select_option('static')
     page.locator('input[placeholder="192.168.1.100/24"]').fill('192.168.1.5')
     page.locator('input[placeholder="192.168.1.1"]').fill('gateway')
     page.locator('input[placeholder="2001:db8::100/64"]').fill('2001:db8::5')

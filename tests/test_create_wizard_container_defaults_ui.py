@@ -1,8 +1,9 @@
 """The container create wizard starts where PVE's starts and sends its mount points the way PVE reads them.
 
 - Defaults: 512 MiB memory and 1 core (it took the VM's 2048 MiB and 2 cores), nesting on for
-  an unprivileged container, IPv4 and IPv6 static with no address, which configures nothing
-  (both were DHCP: a DHCPv6 nobody answers held Debian containers at boot).
+  an unprivileged container, IPv4 by DHCP so a container clicked through has a network, IPv6
+  static with no address, which configures nothing (it was DHCP: a DHCPv6 nobody answers held
+  Debian containers at boot).
 - Unprivileged off greys out and clears nesting and keyctl, as PVE's wizard does; a feature
   flag on a privileged container is root@pam's.
 - A mount point has a Backup box, ticked: PVE leaves a volume mount point out of every backup
@@ -58,9 +59,9 @@ def test_runtime_a_container_starts_with_pves_defaults(open_app, layout):
                                     'net_ip_type', 'net_ip', 'net_ip6_type', 'net_ip6')}
     # every default in one comparison, so a failure lists all that differ
     assert (got, shown) == ({'memory': 512, 'cores': 1, 'swap': 512, 'disk_size': '8', 'unprivileged': True,
-                             'nesting': True, 'net_ip_type': 'static', 'net_ip': '', 'net_ip6_type': 'static',
+                             'nesting': True, 'net_ip_type': 'dhcp', 'net_ip': '', 'net_ip6_type': 'static',
                              'net_ip6': ''},
-                            {'ipv4': 'static', 'ipv6': 'static', 'address': '', 'nesting': True})
+                            {'ipv4': 'dhcp', 'ipv6': 'static', 'address': None, 'nesting': True})
     assert not app.errors, app.errors
 
 
