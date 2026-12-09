@@ -683,7 +683,7 @@ def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod
     mixed = _js(mod, "crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view', 'storage.create'] }, false, { enabled: true })")
     assert (mixed['create'], mixed['remove'], mixed['scripts']) == (True, False, False)
     panel = _fn(mod, 'CrOcfs2')
-    button = _between(panel, '{body && full && !managed.length && gate.domain && !job && (', 'data-cr-oc-wizard-open')
+    button = _between(panel, 'const setUp = body && full && !managed.length && gate.domain && !job ? (', 'data-cr-oc-wizard-open')
     assert "setDlg({ kind: 'wizard' })" in button
     assert mod.count("kind: 'wizard'") == 1 and "dlg.kind === 'wizard' && <CrOcWizard" in panel
     # the switch is the server's word; nobody without storage.view sees the panel
@@ -695,12 +695,23 @@ def test_the_wizard_needs_the_switch_cluster_admin_and_an_instance_that_acts(mod
 
 # --- the wiring --------------------------------------------------------------------------------
 
-def test_the_panel_hangs_under_the_multipath_setup_and_the_other_layouts_say_where():
+def test_the_view_has_its_own_datacenter_entry_and_the_other_layouts_say_where():
     dc = _read('web', 'src', 'datacenter.js')
-    storage = _between(dc, "{activeSection === 'storage' && (", "{activeSection === 'sdn' && (")
-    hook = storage.index('{isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} /> : (')
-    assert storage.index('{/* Multipath Easy Setup */}') < hook < storage.index('{/* Multipath Easy Setup Modal */}')
-    assert '<p className="text-xs text-gray-400" data-ocfs2-hint="">{t(\'ocfs2OnlyInRedesign\')}</p>' in storage[hook:]
+    storage = _between(dc, "{activeSection === 'storage' && (", "{activeSection === 'ocfs2' && isCorpRedesigned && (")
+    ocfs2 = _between(dc, "{activeSection === 'ocfs2' && isCorpRedesigned && (", "{activeSection === 'sdn' && (")
+    # the Storage section mounts no view of its own any more; the other layouts keep their line there
+    assert '<CrOcfs2' not in storage
+    hint = storage.index('{!isCorpRedesigned && (\n                                    <p className="text-xs text-gray-400" data-ocfs2-hint="">')
+    assert storage.index('{/* Multipath Easy Setup */}') < hint < storage.index('{/* Multipath Easy Setup Modal */}')
+    assert '<p className="text-xs text-gray-400" data-ocfs2-hint="">{t(\'ocfs2OnlyInRedesign\')}</p>' in storage[hint:]
+    assert ('<CrBoundary key={clusterId} id="dc-ocfs2">\n'
+            '                                <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />') in ocfs2
+    # its entry sits right under Storage, in the redesign only and for storage.view only; a layout
+    # switch or a lost permission while it is open goes back to Storage
+    assert 'const ocView = isCorpRedesigned && crOcGate(user, haReadOnly, null).view;' in dc
+    sections = _between(dc, '            const sections = [', '            ].filter(Boolean);')
+    assert sections.index("{ id: 'storage'") < sections.index("ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav'") < sections.index("{ id: 'mappings'")
+    assert "useEffect(() => { if (activeSection === 'ocfs2' && !ocView) setActiveSection('storage'); }, [ocView, activeSection]);" in dc
     # Cloud has no Datacenter tab: its storage view says it
     st = _read('web', 'src', 'storage.js')
     assert "const { isCorporate, isCorpRedesigned, isCloud } = useLayout();" in st
@@ -878,11 +889,39 @@ def _reads(status, more=None):
     return reads
 
 
-def _open_storage(app):
+def _open_ocfs2(app):
+    """Datacenter > OCFS2, the view of its own in Corporate Redesigned; a domain opens on Datastores."""
     page = _open_dc(app)
-    page.locator('.corp-subnav-item').filter(has_text=re.compile(r'^\s*Storage\s*$')).first.click()
+    page.locator('.corp-subnav-item').filter(has_text=re.compile(r'^\s*OCFS2\s*$')).first.click()
     page.locator('[data-cr-oc]').wait_for(timeout=10000)
     return page
+
+
+def _open_storage(app):
+    """Datacenter > Storage: the storage.cfg list and multipath."""
+    page = _open_dc(app)
+    page.locator('.corp-subnav-item').filter(has_text=re.compile(r'^\s*Storage\s*$')).first.click()
+    page.locator('[data-cr-table="dc-storage"]').wait_for(timeout=10000)
+    return page
+
+
+def _tab(dom, tab):
+    """One tab of a domain: nodes, heartbeat, kernels, guests, health or settings (datastores is open)."""
+    dom.locator(f'[data-cr-tab="oc-{tab}"]').click()
+    dom.locator(f'[data-cr-oc-tab="oc-{tab}"]').wait_for(timeout=5000)
+    return dom
+
+
+def _ds(page, dom, storeid):
+    """The panel of one datastore, opened from its row (its name cell holds no control)."""
+    dom.locator(f'[data-cr-oc-ds="{storeid}"] td').first.click()
+    panel = page.locator(f'[data-cr-oc-ds-panel="{storeid}"]')
+    panel.wait_for(timeout=5000)
+    return panel
+
+
+# what only shows: the tabs, the tiles, sorting, the column menu and the attention line's way to Health
+SHOWS = ':not([role="tab"]):not(.cr-stat):not(.cr-th-btn):not([data-cr-colmenu]):not([data-cr-oc-attention-show])'
 
 
 def _gets(app, suffix):
@@ -891,15 +930,20 @@ def _gets(app, suffix):
 
 def test_runtime_the_panel_shows_both_domains_and_asks_discover_once(open_app):
     app = open_app(extra=_reads(_status([_domain(), _domain(managed=False)])))
-    page = _open_storage(app)
-    page.locator('[data-cr-oc-domain="ppfoundabc01"]').wait_for(timeout=8000)
+    page = _open_ocfs2(app)
+    # one domain at a time: the managed one first, the found one a pick away
+    page.locator('[data-cr-oc-domain="ppfoundabc01"]').wait_for(state='attached', timeout=8000)
     managed = page.locator('[data-cr-oc-domain="ppexample012"]')
-    assert managed.get_attribute('data-cr-oc-managed') == '1'
+    assert managed.get_attribute('data-cr-oc-managed') == '1' and managed.is_visible()
     assert page.locator('[data-cr-oc-domain="ppfoundabc01"]').get_attribute('data-cr-oc-managed') == '0'
-    # the mount chips per node, and the action for the node it is missing on
-    chips = managed.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-mount]')
-    assert chips.evaluate_all('xs => xs.map(x => [x.dataset.crOcMount, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '1']]
+    # the row says how many nodes have it mounted and which one misses it, and offers the mount there
+    assert ' '.join(managed.locator('[data-cr-oc-mounts="san-ds1"]').inner_text().split()) == '2 of 3 node2'
     assert managed.locator('[data-cr-oc-mount-missing="san-ds1"]').count() == 1
+    # its panel lists the mount per node
+    rows = _ds(page, managed, 'san-ds1').locator('[data-cr-oc-mount]')
+    assert rows.evaluate_all('xs => xs.map(x => [x.dataset.crOcMount, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '1']]
+    page.keyboard.press('Escape')
+    _tab(managed, 'guests')
     assert managed.locator('[data-cr-oc-aio-pending="101"] [data-cr-oc-aio-drives]').inner_text() == 'scsi0'
     # a drive set already is said to wait for the stop and start, not listed as one to fix
     waiting = managed.locator('[data-cr-oc-aio-pending="102"]')
@@ -908,12 +952,16 @@ def test_runtime_the_panel_shows_both_domains_and_asks_discover_once(open_app):
     # one line per guest, the drives of every entry of it, each with the mode its fix wrote
     assert '104 (scsi1 aio=threads, scsi0 aio=native)' in managed.locator('[data-cr-oc-aio-fixed]').inner_text()
     # node2 runs another version; node3 was not read, which is no drift
+    _tab(managed, 'nodes')
     chips = managed.locator('[data-cr-oc-script]')
     assert chips.evaluate_all('xs => xs.map(x => [x.dataset.crOcScript, x.dataset.on])') == [['node1', '1'], ['node2', '0'], ['node3', '']]
     assert managed.locator('[data-cr-oc-scripts-update]').count() == 1
     # the domain PegaProx does not manage offers nothing to change
+    page.locator('[data-cr-oc-domain-pick="ppfoundabc01"]').click()
     found = page.locator('[data-cr-oc-domain="ppfoundabc01"]')
-    assert found.locator('button').count() == 0
+    found.wait_for(timeout=5000)
+    assert not managed.is_visible()
+    assert found.locator(f'button{SHOWS}').count() == 0
     page.wait_for_timeout(1500)
     assert len(_gets(app, '/discover')) == 1
     assert not [p for p in app.server.calls if any(p[1].endswith(r) for r in ('/luns', '/preflight', '/plan'))]
@@ -933,14 +981,16 @@ def test_runtime_the_storage_list_has_no_plain_delete_for_a_managed_datastore_an
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
     page = _open_storage(app)
     page.locator('[data-ocfs2-managed="san-ds1"]').wait_for(timeout=8000)
-    cards = page.locator('.corp-storage-card')
+    cards = page.locator('[data-cr-table="dc-storage"] tbody tr')
     managed = cards.filter(has_text='san-ds1')
-    assert managed.locator('button.danger').count() == 0
+    assert managed.locator('[data-cr-dc-stor-delete]').count() == 0
     assert managed.locator('[data-ocfs2-managed]').get_attribute('title') == 'A datastore of an OCFS2 domain PegaProx manages: ' \
         'it is removed under OCFS2 shared datastores in Corporate Redesigned, which unmounts it on every node first.'
     # a storage on a domain PegaProx only found keeps its Delete
-    assert cards.filter(has_text='/var/lib/vz').locator('button.danger').count() == 1
-    # a job of the panel that ended has the storage list read again
+    assert cards.filter(has_text='/var/lib/vz').locator('[data-cr-dc-stor-delete="local"]').count() == 1
+    # the lock leads to the OCFS2 view; a job there that ended has the storage list read again
+    managed.locator('[data-ocfs2-managed="san-ds1"]').click()
+    page.locator('[data-cr-oc-domain="ppexample012"]').wait_for(timeout=8000)
     before = len([p for m, p in app.server.calls if m == 'GET' and p == f'{C1}/datacenter/storage'])
     page.locator('[data-cr-oc-mount-missing="san-ds1"]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-mount"]')
@@ -959,33 +1009,34 @@ def test_runtime_a_directory_storage_offers_no_delete_until_the_status_of_its_cl
         ('GET', f'{C1}/datacenter/storage'): (200, stores)}))
     page = _open_storage(app)
     page.locator('[data-ocfs2-unread="san-ds1"]').wait_for(timeout=8000)
-    cards = page.locator('.corp-storage-card')
+    cards = page.locator('[data-cr-table="dc-storage"] tbody tr')
     unread = cards.filter(has_text='/mnt/pve/san-ds1')
-    assert unread.locator('button.danger').count() == 0
+    assert unread.locator('[data-cr-dc-stor-delete]').count() == 0
     assert unread.locator('[data-ocfs2-unread]').get_attribute('title') == 'Whether this storage is a datastore of an ' \
         'OCFS2 domain PegaProx manages is not read yet for this cluster: Delete waits for it. Refreshing the list reads it again.'
     # a storage of another type is never such a datastore and keeps its Delete
-    assert cards.filter(has_text='/mnt/pve/nfs1').locator('button.danger').count() == 1
+    assert cards.filter(has_text='/mnt/pve/nfs1').locator('[data-cr-dc-stor-delete="nfs1"]').count() == 1
     # the status answers when the list is read again: the datastore gets its lock
     app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain()]))
-    head = page.locator('span:text-is("Storage Configuration")').locator('xpath=..')
-    head.locator('button[title="Refresh"]').click()
+    page.locator('[data-cr-dc-stor-refresh]').click()
     page.locator('[data-ocfs2-managed="san-ds1"]').wait_for(timeout=8000)
     assert page.locator('[data-ocfs2-unread]').count() == 0
-    assert cards.filter(has_text='/mnt/pve/nfs1').locator('button.danger').count() == 1
+    assert cards.filter(has_text='/mnt/pve/nfs1').locator('[data-cr-dc-stor-delete="nfs1"]').count() == 1
     assert not app.errors, app.errors
 
 
 def test_runtime_a_domain_being_set_up_shows_its_job_and_no_second_wizard(open_app):
     # domain-create runs on the cluster's claim: the status names its job at the top, no domain has it
     app = open_app(extra=_reads(_status([], job_id=JOB_ID), {('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator(f'[data-cr-oc-running="{JOB_ID}"]').wait_for(timeout=8000)
     assert page.locator('[data-cr-oc-wizard-open]').count() == 0
     # guests whose drives all wait for a stop and start leave the fix nothing to do
     app2 = open_app(extra=_reads(_status([_domain(aio={'autofix': True, 'pending': [PENDING[1]], 'fixed_recently': []})])))
-    page2 = _open_storage(app2)
+    page2 = _open_ocfs2(app2)
     dom = page2.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'guests')
     dom.locator('[data-cr-oc-aio-pending="102"]').wait_for(timeout=8000)
     assert dom.locator('[data-cr-oc-aio-fix]').count() == 0
     assert not app.errors and not app2.errors, (app.errors, app2.errors)
@@ -993,13 +1044,13 @@ def test_runtime_a_domain_being_set_up_shows_its_job_and_no_second_wizard(open_a
 
 def test_runtime_switched_off_there_is_no_wizard_and_nothing_that_writes(open_app):
     app = open_app(extra=_reads(_status([], on=False)))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-switch-note]').wait_for(timeout=8000)
     assert page.locator('[data-cr-oc]').get_attribute('data-cr-oc-switch') == 'off'
     assert 'ocfs2_enabled' in page.locator('[data-cr-oc-switch-note]').inner_text()
     assert page.locator('[data-cr-oc-wizard-open]').count() == 0
     app2 = open_app(extra=_reads(_status([_domain()], on=False)))
-    page2 = _open_storage(app2)
+    page2 = _open_ocfs2(app2)
     dom = page2.locator('[data-cr-oc-domain="ppexample012"]')
     dom.wait_for(timeout=8000)
     for sel in ('[data-cr-oc-add]', '[data-cr-oc-import]', '[data-cr-oc-remove]', '[data-cr-oc-mount-missing]',
@@ -1016,13 +1067,16 @@ def test_runtime_with_storage_view_only_the_status_shows_and_no_node_is_asked(op
     public['datastores'] = [{'storeid': 'san-ds1', 'storages': ['san-ds1']}]
     app = open_app(admin=False, permissions=['storage.view', 'node.view', 'vm.view'],
                    extra=_reads(_status([public], full=False)))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     dom.wait_for(timeout=8000)
-    assert dom.locator('button').count() == 0
+    assert dom.locator(f'button{SHOWS}').count() == 0
     assert page.locator('[data-cr-oc-discover], [data-cr-oc-wizard-open]').count() == 0
-    # without mounted_on nothing is said about the mounts
-    assert dom.locator('[data-cr-oc-mount]').evaluate_all('xs => xs.map(x => x.dataset.on)') == ['', '', '']
+    # without mounted_on nothing is said about the mounts, in the row nor in its panel
+    assert dom.locator('[data-cr-oc-mounts="san-ds1"] [data-cr-nc-missing]').count() == 1
+    panel = _ds(page, dom, 'san-ds1')
+    assert panel.locator('[data-cr-oc-mount]').evaluate_all('xs => xs.map(x => x.dataset.on)') == ['', '', '']
+    assert panel.locator('button').count() == 0
     page.wait_for_timeout(1000)
     assert not _gets(app, '/discover') and not _gets(app, '/jobs')
     assert not app.errors, app.errors
@@ -1063,7 +1117,7 @@ def test_runtime_the_wizard_plans_wants_the_wwids_and_the_password_and_follows_t
         ('GET', f'{OC}/plan'): (200, DOMAIN_PLAN),
         ('POST', f'{OC}/domain'): (202, {'success': True, 'job_id': JOB_ID, 'job': _job('running', 0)}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     wiz.wait_for(timeout=8000)
@@ -1163,7 +1217,7 @@ def test_runtime_the_wizard_names_both_arrays_of_an_even_split_and_the_odd_count
     app = open_app(extra=_reads(_status([]), {
         ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS),
         ('GET', f'{OC}/plan'): (200, even)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     wiz.wait_for(timeout=8000)
@@ -1217,7 +1271,7 @@ def test_runtime_a_refused_plan_offers_no_start_and_a_plan_for_other_luns_neithe
     refused = _plan('datastore-delete', ok=False, refusals=[{'code': 'storage_in_use', 'severity': 'refusal',
                                                              'message': 'VM 101 has a disk on san-ds1.', 'node': None}])
     app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{OC}/plan'): (200, refused)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'remove')
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
@@ -1252,10 +1306,11 @@ def test_runtime_the_small_writes_send_their_bodies_and_show_their_jobs(open_app
         ('GET', f'{OC}/plan'): (200, _plan('datastore-mount')),
         ('POST', f'{OC}/datastores/san-ds1/mount'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
         ('POST', f'{OC}/scripts'): (202, {'success': True, 'job_id': JOB_ID, 'job': done})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     # the one-click fix: the guests the status lists with a drive on io_uring, each with those
     # drives; the guest whose drive waits for its stop and start cannot be picked
+    _tab(dom, 'guests')
     dom.locator('[data-cr-oc-aio-fix]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-aio"]')
     assert dlg.locator('[data-cr-oc-aio-guest="102"] input').is_disabled()
@@ -1265,11 +1320,13 @@ def test_runtime_the_small_writes_send_their_bodies_and_show_their_jobs(open_app
     assert app.server.bodies[f'{OC}/aio-fix'][-1] == {'guests': [{'vmid': 101, 'drives': ['scsi0']}]}
     dlg.locator('[data-cr-oc-dialog-close="aio"]').click()
     # the domain options: only the flag that was changed goes out
+    _tab(dom, 'settings')
     dom.locator('[data-cr-oc-option="aio_autofix"] input').uncheck()
     dom.locator('[data-cr-oc-options-save]').click()
     page.wait_for_function('() => !document.querySelector("[data-cr-oc-options-save]")', timeout=8000)
     assert app.server.bodies[f'{OC}/domain/options'][-1] == {'aio_autofix': False}
     # mount where missing: no typing, no password, only the digest
+    _tab(dom, 'datastores')
     dom.locator('[data-cr-oc-mount-missing="san-ds1"]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-mount"]')
     dlg.locator('[data-cr-oc-start="datastore-mount"]').click()
@@ -1278,6 +1335,7 @@ def test_runtime_the_small_writes_send_their_bodies_and_show_their_jobs(open_app
     assert [u for u in app.server.urls if '/plan' in u][-1].endswith('/plan?op=datastore-mount&storeid=san-ds1')
     dlg.locator('[data-cr-oc-dialog-close="datastore-mount"]').click()
     app.server.extra[('GET', f'{OC}/plan')] = (200, _plan('scripts-update'))
+    _tab(dom, 'nodes')
     dom.locator('[data-cr-oc-scripts-update]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-scripts-update"]')
     dlg.locator('[data-cr-oc-start="scripts-update"]').click()
@@ -1290,6 +1348,7 @@ def test_runtime_the_small_writes_send_their_bodies_and_show_their_jobs(open_app
     app.server.extra[('GET', f'{OC}/plan')] = (200, _plan('domain-delete'))
     app.server.extra[('DELETE', f'{OC}/domain')] = (202, {'success': True, 'job_id': JOB_ID, 'job': done})
     page.locator('[data-cr-oc-refresh]').click()
+    _tab(dom, 'settings')
     dom.locator('[data-cr-oc-remove-domain]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-domain-delete"]')
     go = dlg.locator('[data-cr-oc-start="domain-delete"]')

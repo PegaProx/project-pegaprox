@@ -771,7 +771,7 @@ def test_the_region_moves_name_the_failed_bits_each_node_counts(core):
 # --- runtime -------------------------------------------------------------------------------------
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: E402,F401
-    DIGEST, JOB_ID, OC, _domain, _job, _lun_entry, _open_storage, _plan, _reads, _status, browser, open_app)
+    DIGEST, JOB_ID, OC, _domain, _job, _lun_entry, _open_ocfs2, _plan, _reads, _status, _tab, browser, open_app)
 
 LABELS = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
           'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
@@ -802,6 +802,10 @@ def _moves(per, halves, **kw):
 
 
 def _regions_of(page):
+    """The regions of the domain, on its Heartbeat tab."""
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'heartbeat')
     sec = page.locator('[data-cr-oc-regions="ppexample012"]')
     sec.wait_for(timeout=8000)
     return sec
@@ -819,7 +823,7 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
         ('GET', f'{OC}/plan'): (200, even),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.get_attribute('data-cr-oc-regions-state') == 'half_on'
     # the section says the share of each array and that the outage of either one fences
@@ -871,7 +875,7 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
 
 def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
     app = open_app(extra=_reads(_status([_domain(views={'ocfs2_regions': _look({'array-a': 3, 'array-b': 2}, ['array-a'])})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
     assert 'array-a 3, array-b 2' in placement and 'half or more on array-a: its outage fences every node' in placement
@@ -922,7 +926,7 @@ def test_runtime_a_node_that_counts_a_removed_region_as_failed_offers_add_heartb
     items = [_stale('node2', numbers=[1], tolerance=0), _stale('node1', numbers=[1], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})]),
                                 {('GET', f'{OC}/luns'): (200, NO_LUNS)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-failed-bit]').evaluate_all('xs => xs.map(x => x.dataset.crOcFailedBit)') == ['node1', 'node2']
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
@@ -950,7 +954,7 @@ def test_runtime_while_a_region_change_runs_the_line_is_info_and_offers_nothing(
     items = [_stale('node2', 'info', numbers=[1], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()},
                                                  pending={'kind': 'regions', 'job_running': True})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
     assert line.get_attribute('data-cr-nc-state') == 'info'
@@ -962,7 +966,7 @@ def test_runtime_while_a_region_change_runs_the_line_is_info_and_offers_nothing(
 def test_runtime_at_the_most_regions_the_line_offers_add_heartbeat_lun_switched_off(open_app):
     items = [_stale('node2', numbers=[1, 3], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread(max=3)})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
     assert '(failed bit 1, 3)' in line.inner_text()
@@ -1003,7 +1007,7 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
         ('GET', f'{OC}/luns'): (200, luns), ('GET', f'{OC}/plan'): (200, take),
         ('POST', f'{OC}/heartbeat-luns'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page).locator('[data-cr-oc-hb-add]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-heartbeat-add"]')
     dlg.locator('[data-cr-oc-luns="hb-add"]').wait_for(timeout=8000)
@@ -1075,7 +1079,7 @@ def test_runtime_a_repair_names_the_failed_bits_that_stay_and_its_job_shows_the_
         ('GET', f'{OC}/plan'): (200, plan),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-failed-bit]').count() == 0
     sec.locator('[data-cr-oc-regions-repair]').click()
@@ -1136,7 +1140,7 @@ def test_runtime_a_repair_with_the_domain_down_takes_back_and_formats_with_the_w
         ('GET', f'{OC}/plan'): (200, two),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page).locator('[data-cr-oc-regions-repair]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     box = dlg.locator('[data-cr-oc-check="offline"]')
@@ -1175,7 +1179,7 @@ def test_runtime_a_heartbeat_write_that_is_in_time_again_reads_as_a_warning(open
               'message': f'region AAAAAAAA ({wwid(1)}): heartbeat writes were pending up to 31 s (52 % of the dead time of 60 s) '
                          f'only on node2: look at its paths. It writes in time again (1.2 s now).'}]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     dom.wait_for(timeout=8000)
     assert dom.locator('[data-cr-oc-heartbeat]').get_attribute('data-cr-oc-heartbeat') == 'warning'
@@ -1261,7 +1265,7 @@ def _numbered(look, nums):
 def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repair(open_app):
     look = _numbered(_spread(), {f'{2:032x}': {'node1': 1, 'node2': 1, 'node3': 3}})
     app = open_app(extra=_reads(_status([_domain(items=[_numbers()], views={'ocfs2_regions': look})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     box = sec.locator('[data-cr-oc-region-numbers]')
     assert box.get_attribute('data-cr-oc-region-numbers') == 'critical' and box.get_attribute('data-cr-nc-state') == 'error'
@@ -1290,7 +1294,7 @@ def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repai
 
 def test_runtime_numbers_without_another_order_say_reboot_and_offer_no_repair(open_app):
     app = open_app(extra=_reads(_status([_domain(items=[_numbers('warning', repair=False)], views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     box = sec.locator('[data-cr-oc-region-numbers]')
     assert box.get_attribute('data-cr-nc-state') == 'warning'
@@ -1305,7 +1309,7 @@ def test_runtime_numbers_without_another_order_say_reboot_and_offer_no_repair(op
 def test_runtime_a_node_a_failed_region_keeps_live_offers_repair(open_app):
     items = [_held('node1'), _held('node2')]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
     heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"] [data-cr-oc-item-head]')
@@ -1316,7 +1320,7 @@ def test_runtime_a_node_a_failed_region_keeps_live_offers_repair(open_app):
 def test_runtime_the_status_is_read_again_while_a_look_after_a_job_is_due(open_app):
     import time
     app = open_app(extra=_reads(_status([_domain(refreshing=True, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page)
     first = len(_gets(app, '/status'))
     page.wait_for_timeout(5800)

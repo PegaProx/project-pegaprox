@@ -22,7 +22,7 @@ import pytest
 from test_corp_redesigned_guard_ui import FIXED
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
     DATA, DIGEST, DOM_TYPED, DOMAIN_FORM, DOMAIN_PLAN, HB, JOB_ID, LUNS, OC, PREFLIGHT, TAIL, _between, _blocks, _domain, _fn, _job, _js,
-    _open_storage, _plan, _read, _reads, _status, _value, browser, open_app)
+    _open_ocfs2, _plan, _read, _reads, _status, _tab, _value, browser, open_app)
 from test_ocfs2_panel_sections_show_the_look_and_plan_each_change_ui import _js as _ops_js
 from test_ocfs2_panel_state_follows_the_latest_answer_ui import HOOKS, _big, _head, _logic, _lun, _run, _store_ok
 
@@ -557,7 +557,7 @@ def test_runtime_the_kernel_step_takes_a_check_or_the_word_and_sends_both_choice
         ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS), ('GET', f'{OC}/plan'): (200, plan),
         ('POST', f'{OC}/domain'): (202, {'success': True, 'job_id': JOB_ID, 'job': _job('running', 0)}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     for n in ('node1', 'node2', 'node3'):
@@ -633,7 +633,10 @@ def test_runtime_the_panel_checks_a_kernel_shows_the_run_and_switches_the_guard(
         ('POST', f'{OC}/kernel-qualify'): (202, {'success': True, 'job_id': JOB_ID, 'job': _kq_job('running')}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _kq_job('running')),
         ('POST', f'{OC}/domain/kernel-pin-guard'): (200, {'success': True, 'kernel_pin_guard': False})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'kernels')
     sec = page.locator('[data-cr-oc-kernels="ppexample012"]')
     sec.wait_for(timeout=8000)
     assert sec.locator('[data-cr-oc-kernel-node]').count() == 3

@@ -18,7 +18,7 @@ import re
 import pytest
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
-    OC, _domain, _fn, _js, _menu, _open_storage, _read, _reads, _status, browser, open_app)
+    OC, _domain, _ds, _fn, _js, _menu, _open_ocfs2, _read, _reads, _status, browser, open_app)
 from test_ocfs2_panel_state_follows_the_latest_answer_ui import HOOKS, _head, _logic, _run
 
 GIB = 1024 ** 3
@@ -79,7 +79,7 @@ def test_the_warning_goes_out_as_a_whole_number_or_null_and_only_when_it_changed
 
 
 def test_the_disks_open_only_through_the_part_with_a_storage_id_and_disks_to_list(mod, ops):
-    row = _fn(mod, 'CrOcStoreRow')
+    row = _fn(mod, 'crOcStoreView')
     assert ("const disks = crOcPart('CrOcVolumesDialog') && CR_OC_STOREID_RE.test(sid) && prov.count > 0\n"
             "                ? () => onOpen({ kind: 'ops', part: 'CrOcVolumesDialog', d, ds: raw }) : null;") in row
     # the line is no action of the menu: whoever sees the panel may open it
@@ -178,11 +178,20 @@ def _volume_gets(app):
 def test_runtime_the_row_says_what_its_disks_are_promised_and_lists_them_on_a_click(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(warn=150, **figures())])]),
                                 {('GET', VOLS): (200, VOLUMES)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     row = page.locator('[data-cr-oc-ds="san-ds1"]')
     line = row.locator('[data-cr-oc-provisioned="san-ds1"]')
     line.wait_for(timeout=8000)
-    assert line.inner_text().startswith('Provisioned 190.0 GB of 100.0 GB (190 %) - allocated 76.0 GB, 6 disks')
+    # the row in short, with the disks to open; the panel says it whole
+    assert line.locator('span').first.inner_text().strip() == '190.0 GB (190 %)'
+    assert line.locator('[data-cr-oc-disks="san-ds1"]').inner_text().strip() == '6'
+    assert line.locator('[data-cr-oc-disks="san-ds1"]').get_attribute('title') == 'Disks: 6 disks'
+    panel = _ds(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1')
+    prov = panel.locator('[data-cr-nc-k="prov"]')
+    assert prov.locator('dd > span').first.get_attribute('title') == 'Provisioned 190.0 GB of 100.0 GB (190 %) - allocated 76.0 GB, 6 disks'
+    assert prov.inner_text().split('\n')[-1].startswith('190.0 GB of 100.0 GB (190 %)')
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
     assert (line.get_attribute('data-cr-oc-prov-state'), line.get_attribute('data-cr-oc-prov-high')) == ('ok', '1')
     # past the datastore's own warning: the tone of a warning, on the line and the badge
     assert 'cr-nc-hint-warning' in line.locator('span').first.get_attribute('class')
@@ -221,23 +230,23 @@ def test_runtime_overcommit_without_a_warning_is_a_note_and_unknown_figures_are_
               _store('san-ds3', warn=500, **figures(provisioned_stale=True, provisioned_why='Proxmox VE did not list the content')),
               _store('san-ds4', **figures(provisioned_bytes=0, allocated_bytes=0, volume_count=0, provisioned_pct=0.0))]
     app = open_app(extra=_reads(_status([_domain(datastores=stores)])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     one = page.locator('[data-cr-oc-provisioned="san-ds1"]')
     one.wait_for(timeout=8000)
     badge = page.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-badge="overcommit"] .cr-badge')
     assert 'cr-badge-info' in badge.get_attribute('class') and badge.get_attribute('title') == 'The disks on it may grow to 120 % of its size'
     assert one.get_attribute('data-cr-oc-prov-high') == '0' and 'cr-muted' in one.locator('span').first.get_attribute('class')
     two = page.locator('[data-cr-oc-provisioned="san-ds2"]')
-    assert two.inner_text().strip() == 'Provisioned space not known yet' and two.get_attribute('data-cr-oc-prov-state') == 'unknown'
+    assert two.inner_text().strip() == 'not known' and two.get_attribute('data-cr-oc-prov-state') == 'unknown'
     assert two.locator('span').first.get_attribute('title') == UNKNOWN['provisioned_why']
     assert two.locator('[data-cr-oc-disks]').count() == 0
     assert page.locator('[data-cr-oc-ds="san-ds2"] [data-cr-oc-badge="overcommit"]').count() == 0
     three = page.locator('[data-cr-oc-provisioned="san-ds3"]')
     assert three.get_attribute('data-cr-oc-prov-state') == 'stale' and three.get_attribute('data-cr-oc-prov-high') == '0'
-    assert re.search(r'\(as of .+: the last read failed\)$', three.locator('span').first.inner_text().strip())
+    assert re.search(r'^\(as of .+: the last read failed\)$', three.locator('.cr-oc-stale').get_attribute('aria-label'))
     # an empty datastore: zeros it really has, and no list to open
     four = page.locator('[data-cr-oc-provisioned="san-ds4"]')
-    assert four.inner_text().strip().startswith('Provisioned 0 B of 100.0 GB (0 %) - allocated 0 B, 0 disks')
+    assert four.inner_text().strip() == '0 B (0 %)'
     assert four.locator('[data-cr-oc-disks]').count() == 0
     assert page.locator('[data-cr-oc-ds="san-ds4"] [data-cr-oc-badge="overcommit"]').count() == 0
     page.wait_for_timeout(1000)
@@ -248,7 +257,7 @@ def test_runtime_overcommit_without_a_warning_is_a_note_and_unknown_figures_are_
 def test_runtime_the_options_dialog_sets_the_warning_with_the_switch_off(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(**figures())])], on=False), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
@@ -270,7 +279,7 @@ def test_runtime_the_options_dialog_sets_the_warning_with_the_switch_off(open_ap
 def test_runtime_a_warning_that_is_set_is_taken_away_by_emptying_it(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(warn=300, **figures())])]), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
@@ -289,7 +298,7 @@ def test_runtime_without_cluster_admin_the_list_holds_the_guests_it_may_see(open
     ds = {k: v for k, v in _store(**figures(volume_count=40)).items() if k not in ('wwid', 'region_pref')}
     app = open_app(admin=False, permissions=['cluster.view', 'vm.view', 'storage.view', 'node.view'],
                    extra=_reads(_status([_domain(datastores=[ds])], full=False), {('GET', VOLS): (200, pub)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     line = page.locator('[data-cr-oc-provisioned="san-ds1"]')
     line.wait_for(timeout=8000)
     # the panel offers this account no change, the list it may open
@@ -306,7 +315,7 @@ def test_runtime_without_cluster_admin_the_list_holds_the_guests_it_may_see(open
 def test_runtime_a_list_that_cannot_be_read_says_why_and_reads_again_on_retry(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(**figures())])]),
                                 {('GET', VOLS): (500, {'error': 'The OCFS2 domains could not be read'})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-disks="san-ds1"]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-volumes"]')
     dlg.locator('[data-cr-oc-volumes-read="error"]').wait_for(timeout=8000)
@@ -321,13 +330,14 @@ def test_runtime_a_list_that_cannot_be_read_says_why_and_reads_again_on_retry(op
 
 
 def test_runtime_a_row_menu_near_the_bottom_of_the_window_opens_upwards(open_app):
-    """The line makes a row taller: a menu opened from a row near the bottom of the window opens
-    above its button, so its last entry stays in the window; with room below it opens below."""
+    """A menu opened from a row near the bottom of the window opens above its button, so its last
+    entry stays in the window; with room below it opens below. A row is one line now, so the
+    window is made low enough for the row to sit near its bottom."""
     app = open_app(extra=_reads(_status([_domain(datastores=[_store(**figures())])])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     btn = page.locator('[data-cr-oc-menu-open="san-ds1"]')
     btn.wait_for(timeout=8000)
-    for height, up in ((1000, '1'), (1400, '0')):
+    for height, up in ((640, '1'), (1400, '0')):
         page.set_viewport_size({'width': 1600, 'height': height})
         page.wait_for_timeout(300)
         btn.click()

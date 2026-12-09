@@ -23,8 +23,8 @@ import re
 import pytest
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
-    DATA, DIGEST, JOB_ID, OC, _between, _domain, _fn, _job, _js, _menu, _open_storage, _plan, _reads, _read, _status,
-    browser, open_app, wwid)
+    DATA, DIGEST, JOB_ID, OC, _between, _domain, _ds, _fn, _job, _js, _menu, _open_ocfs2, _plan, _reads, _read, _status,
+    _tab, browser, open_app, wwid)
 from test_ocfs2_panel_state_follows_the_latest_answer_ui import HOOKS, _head, _logic, _run, _store_ok
 
 
@@ -382,20 +382,22 @@ def test_the_row_menu_opens_on_the_page_body_and_closes_on_a_scroll(mod):
     assert "window.addEventListener('scroll', shut, true);" in menu and "window.addEventListener('resize', shut);" in menu
     assert "window.removeEventListener('scroll', shut, true); window.removeEventListener('resize', shut);" in menu
     assert '<div className="cr-click-away" onClick={() => setAt(null)} />' in menu
-    row = _fn(mod, 'CrOcStoreRow')
+    # a click in the menu, which React carries up through its portal, stays off the row
+    assert '<span className="cr-menu-anchor" data-cr-oc-menu={id} {...crOcCellStop}>' in menu
+    row = _fn(mod, 'crOcStoreView')
     gates = dict(re.findall(r"act\('([a-z]+)', ([^,]+), Icons\.", row))
     assert gates == {'options': 'gate.fill', 'rescan': 'gate.grow', 'grow': 'gate.grow && ds.can_grow === true', 'slots': 'gate.config',
                      'fsck': 'gate.config && !(off && off.running)', 'evacuate': 'gate.config', 'remove': 'gate.remove'}
     assert 'const menu = mine ? [' in row
     # a release of a datastore not checked clean needs storage.config, which its route asks for
     assert 'const again = !!off && !off.running && gate.write && (!release || gate.config);' in row
-    assert '{gate.write && missing && !off && (' in row
+    assert '{gate.write && missing && !off && (' in _fn(mod, 'CrOcStoreActs')
 
 
 def test_the_guide_and_what_support_covers_are_said(mod):
     panel = _fn(mod, 'CrOcfs2')
-    assert ('<p className="cr-muted" data-cr-oc-guide="">{t(\'ocfs2GuideHint\')} <a href={CR_OC_GUIDE} target="_blank" '
-            'rel="noopener noreferrer">docs/ocfs2.md</a></p>') in panel
+    assert ('<p className="cr-muted cr-oc-guide" data-cr-oc-guide="">{t(\'ocfs2GuideHint\')} <a href={CR_OC_GUIDE} target="_blank" '
+            'rel="noopener noreferrer">{t(\'ocfs2GuideLink\')}</a></p>') in panel
     assert "const CR_OC_GUIDE = 'https://github.com/PegaProx/project-pegaprox/blob/main/docs/ocfs2.md';" in mod
     wizard = _fn(mod, 'CrOcWizard')
     pre = _between(wizard, "{step === 'pre' && (", "{step === 'lun' && (")
@@ -426,7 +428,7 @@ def _actions(page, dom, storeid):
     return menu, menu.locator('[data-cr-oc-action]').evaluate_all('xs => xs.map(x => x.dataset.crOcAction)')
 
 
-def test_runtime_the_row_says_the_lock_the_hold_the_region_and_the_allocation(open_app):
+def test_runtime_the_row_says_the_lock_the_hold_the_region_and_the_allocation_and_its_panel_the_upkeep(open_app):
     ds = _store(offline={'reason': 'fsck', 'mode': 'repair', 'node': 'node2', 'since': 1764590000, 'running': False, 'rc': 4,
                          'ended_at': 1764590900, 'remount': False, 'log': '/var/log/x', 'clean': False, 'differs': False, 'id': 'ab' * 8},
                 mounted_on=[], lun_size_bytes=150 * GIB, can_grow=True,
@@ -438,18 +440,22 @@ def test_runtime_the_row_says_the_lock_the_hold_the_region_and_the_allocation(op
                                           'ocfs2_regions': {'datastores': {'san-ds1': {'region': 1}}}})
     release = _plan('datastore-mount', confirm={'password': True, 'type_text': []})
     app = open_app(extra=_reads(_status([dom]), {('GET', f'{OC}/plan'): (200, release)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     row = page.locator('[data-cr-oc-ds="san-ds1"]')
     row.wait_for(timeout=8000)
     badges = row.locator('[data-cr-oc-badge]').evaluate_all('xs => xs.map(x => x.dataset.crOcBadge)')
     assert badges == ['locked', 'offline', 'region', 'prealloc']
     assert row.get_attribute('data-cr-oc-locked') == '1'
     assert row.locator('[data-cr-oc-badge="prealloc"]').inner_text().strip() == 'Eager zeroed'
-    assert 'node2' in row.locator('[data-cr-oc-fsck-ended]').inner_text()
-    grown = row.locator('[data-cr-oc-grown]').inner_text()
+    # the upkeep is in the panel of the datastore
+    panel = _ds(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1')
+    assert 'node2' in panel.locator('[data-cr-oc-fsck-ended]').inner_text()
+    grown = panel.locator('[data-cr-oc-grown]').inner_text()
     assert grown.startswith('50') and grown.endswith(' more on the LUN'), grown
-    assert row.locator('[data-cr-oc-grow-off]').count() == 1
-    assert row.locator('[data-cr-oc-reclaim]').inner_text() == 'Daily reclamation is off'
+    assert panel.locator('[data-cr-oc-grow-off]').count() == 1
+    assert panel.locator('[data-cr-oc-reclaim]').inner_text() == 'Daily reclamation is off'
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
     # held offline: no plain mount, a release that warns and asks for the password
     assert row.locator('[data-cr-oc-mount-missing]').count() == 0
     again = row.locator('[data-cr-oc-mount-again="san-ds1"]')
@@ -464,7 +470,7 @@ def test_runtime_the_row_says_the_lock_the_hold_the_region_and_the_allocation(op
 
 def test_runtime_the_menu_sits_on_the_page_and_offers_what_the_bundle_has(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store()])])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     menu, actions = _actions(page, dom, 'san-ds1')
     have = _ops_dialogs()
@@ -485,7 +491,7 @@ def test_runtime_the_options_dialog_saves_what_changed(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store()])]), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}}),
         ('PUT', f'{OC}/luns/{DATA}'): (200, {'success': True, 'lun': {}})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
@@ -507,7 +513,7 @@ def test_runtime_the_options_dialog_saves_what_changed(open_app):
 def test_runtime_switched_off_the_options_dialog_keeps_only_the_fill_limit(open_app):
     app = open_app(extra=_reads(_status([_domain(datastores=[_store()])], on=False), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     menu, actions = _actions(page, dom, 'san-ds1')
     assert actions == ['options']
@@ -534,7 +540,7 @@ def test_runtime_a_region_lun_o2cb_holds_can_stay_as_a_heartbeat_lun(open_app):
         ('GET', f'{OC}/plan'): (200, pinned),
         ('DELETE', f'{OC}/datastores/san-ds1'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'remove')
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
@@ -573,7 +579,7 @@ def test_runtime_a_removal_that_leaves_half_on_each_of_two_arrays_asks_to_acknow
         ('GET', f'{OC}/plan'): (200, even),
         ('DELETE', f'{OC}/datastores/san-ds1'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'remove')
     dlg = page.locator('[data-cr-upd-dialog="oc-datastore-delete"]')
@@ -601,7 +607,7 @@ def test_runtime_a_removal_that_leaves_half_on_each_of_two_arrays_asks_to_acknow
 def test_runtime_a_node_add_that_stopped_offers_finish_and_take_back(open_app):
     stopped = {'kind': 'add', 'node': 'node4', 'job_id': JOB_ID, 'job_running': False}
     app = open_app(extra=_reads(_status([_domain(pending=stopped)]), {('GET', f'{OC}/plan'): (200, _plan('node-remove'))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     note = page.locator('[data-cr-oc-pending="add"]')
     note.wait_for(timeout=8000)
     assert 'adding node4' in note.inner_text()
@@ -615,7 +621,7 @@ def test_runtime_a_node_add_that_stopped_offers_finish_and_take_back(open_app):
     assert 'node4' in dlg.locator('.cr-sp-title').inner_text()
     # the same change while its job still runs: nothing to finish
     app2 = open_app(extra=_reads(_status([_domain(pending=dict(stopped, job_running=True))])))
-    page2 = _open_storage(app2)
+    page2 = _open_ocfs2(app2)
     page2.locator('[data-cr-oc-domain="ppexample012"]').wait_for(timeout=8000)
     assert page2.locator('[data-cr-oc-pending]').count() == 0
     assert not app.errors and not app2.errors, (app.errors, app2.errors)
@@ -623,7 +629,7 @@ def test_runtime_a_node_add_that_stopped_offers_finish_and_take_back(open_app):
 
 # --- disks that grow at their end ----------------------------------------------------------------
 
-def test_a_thin_datastore_gets_its_fix_in_the_row_and_the_images_that_grow_are_named(mod):
+def test_a_thin_datastore_gets_its_fix_in_its_panel_and_the_images_that_grow_are_named(mod):
     logic = _logic(mod, 'CrOcGrowing', '\n            return (\n                <div', ['thin', 'grow', 'fix', 'shown', 'why'])
     got = _run(HOOKS + _head(mod) + logic + """
 const items = [{ code: 'preallocation_exposes_writes', severity: 'critical', storage: 'san-ds1' },
@@ -652,13 +658,13 @@ async function scenario() {
     assert got['puts'] == [['/api/clusters/c1/ocfs2/datastores/san-ds1/options', {'preallocation': 'metadata'}]]
     assert got['told'] == 1
     assert got['vols'] == ['vm-101-disk-0.qcow2', 'vm-107-disk-1.qcow2']
-    # the button only for who may change the options of a datastore PegaProx manages
-    row = _fn(mod, 'CrOcStoreRow')
+    # the button only for who may change the options of a datastore PegaProx manages, in its panel
+    row = _fn(mod, 'CrOcDsPanel')
     assert '<CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />' in row
     assert '{may && (' in _fn(mod, 'CrOcGrowing')
 
 
-def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_row(open_app):
+def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_panel(open_app):
     items = [{'code': 'preallocation_exposes_writes', 'severity': 'critical', 'storage': 'san-ds1',
               'message': 'The storage san-ds1 makes new disks thin (preallocation off).'},
              {'code': 'images_growing', 'severity': 'critical', 'storage': 'san-ds1', 'count': 2,
@@ -667,9 +673,13 @@ def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_row(open_app):
               'volumes': ['san-ds1:101/vm-101-disk-0.qcow2', 'san-ds1:107/vm-107-disk-1.qcow2']}]
     app = open_app(extra=_reads(_status([_domain(datastores=[_store()], items=items)]), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
-    page = _open_storage(app)
-    row = page.locator('[data-cr-oc-ds="san-ds1"]')
-    row.wait_for(timeout=8000)
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.locator('[data-cr-oc-ds="san-ds1"]').wait_for(timeout=8000)
+    # the row says it in a badge, the panel what it is and the fix
+    badge = dom.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-badge="thin"] .cr-badge')
+    assert badge.inner_text().strip() == 'disks still grow' and 'cr-badge-error' in badge.get_attribute('class')
+    row = _ds(page, dom, 'san-ds1')
     assert 'New disks on san-ds1 are thin' in row.locator('[data-cr-oc-thin="san-ds1"]').inner_text()
     grow = row.locator('[data-cr-oc-images-growing="san-ds1"]')
     assert grow.get_attribute('data-cr-oc-sev') == 'critical'
@@ -690,12 +700,16 @@ def test_runtime_vms_with_internal_snapshots_get_their_headline_and_the_hints_sa
               'guests': [{'vmid': 101, 'name': 'web1', 'running': True, 'snapshot': 's1'}]}]
     store = _store(options={'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily', 'fill_limit': 90})
     app = open_app(extra=_reads(_status([_domain(datastores=[store], items=items)]), {}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'health')
     hit = page.locator('[data-cr-oc-item="snapshots_expose_writes"]')
     hit.wait_for(timeout=8000)
     assert hit.locator('[data-cr-oc-item-head]').inner_text() == 'Internal snapshots make disk images grow at their end again'
     assert 'VM 101 (web1, running, snapshot s1)' in hit.inner_text()
-    _menu(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1', 'options')
+    _tab(dom, 'datastores')
+    _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
     dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').wait_for(timeout=5000)
     meta = dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').inner_text()
@@ -710,7 +724,7 @@ def test_runtime_thin_in_the_options_dialog_waits_for_the_box(open_app):
     store = _store(options={'preallocation': 'metadata', 'guest_trim': False, 'space_reclaim': 'daily', 'fill_limit': 90})
     app = open_app(extra=_reads(_status([_domain(datastores=[store])]), {
         ('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
