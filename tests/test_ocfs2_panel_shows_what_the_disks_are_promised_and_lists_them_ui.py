@@ -183,13 +183,13 @@ def test_runtime_the_row_says_what_its_disks_are_promised_and_lists_them_on_a_cl
     line = row.locator('[data-cr-oc-provisioned="san-ds1"]')
     line.wait_for(timeout=8000)
     # the row in short, with the disks to open; the panel says it whole
-    assert line.locator('span').first.inner_text().strip() == '190.0 GB (190 %)'
+    assert line.locator('span').first.inner_text().strip() == '190.0 GB (190%)'
     assert line.locator('[data-cr-oc-disks="san-ds1"]').inner_text().strip() == '6'
     assert line.locator('[data-cr-oc-disks="san-ds1"]').get_attribute('title') == 'Disks: 6 disks'
     panel = _ds(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1')
     prov = panel.locator('[data-cr-nc-k="prov"]')
-    assert prov.locator('dd > span').first.get_attribute('title') == 'Provisioned 190.0 GB of 100.0 GB (190 %) - allocated 76.0 GB, 6 disks'
-    assert prov.inner_text().split('\n')[-1].startswith('190.0 GB of 100.0 GB (190 %)')
+    assert prov.locator('dd > span').first.get_attribute('title') == 'Provisioned 190.0 GB of 100.0 GB (190%) - allocated 76.0 GB, 6 disks'
+    assert prov.inner_text().split('\n')[-1].startswith('190.0 GB of 100.0 GB (190%)')
     page.keyboard.press('Escape')
     panel.wait_for(state='detached', timeout=5000)
     assert (line.get_attribute('data-cr-oc-prov-state'), line.get_attribute('data-cr-oc-prov-high')) == ('ok', '1')
@@ -197,7 +197,7 @@ def test_runtime_the_row_says_what_its_disks_are_promised_and_lists_them_on_a_cl
     assert 'cr-nc-hint-warning' in line.locator('span').first.get_attribute('class')
     badge = row.locator('[data-cr-oc-badge="overcommit"] .cr-badge')
     assert badge.inner_text().strip() == 'Overcommitted' and 'cr-badge-warning' in badge.get_attribute('class')
-    assert badge.get_attribute('title') == 'Above its warning at 150 %'
+    assert badge.get_attribute('title') == 'Above its warning at 150%'
     assert line.locator('span').first.get_attribute('title').startswith('Read ')
     # nothing is read for the list before the click
     page.wait_for_timeout(500)
@@ -213,7 +213,7 @@ def test_runtime_the_row_says_what_its_disks_are_promised_and_lists_them_on_a_cl
     third = [c.strip() for c in rows.nth(2).locator('td').all_inner_texts()]
     assert third[0] != '0' and third[4] != '0 B' and third[3] == '20.0 GB'
     summary = dlg.locator('[data-cr-oc-volumes-sum]')
-    assert summary.inner_text().startswith('Provisioned 190.0 GB of 100.0 GB (190 %)')
+    assert summary.inner_text().startswith('Provisioned 190.0 GB of 100.0 GB (190%)')
     assert 'cr-nc-hint-warning' in summary.get_attribute('class')
     assert dlg.locator('[data-cr-oc-volumes-at="ok"]').inner_text().startswith('Read ')
     assert dlg.locator('[data-cr-oc-volumes-hidden]').count() == 0 and dlg.locator('[data-cr-oc-volumes-top]').count() == 0
@@ -234,7 +234,7 @@ def test_runtime_overcommit_without_a_warning_is_a_note_and_unknown_figures_are_
     one = page.locator('[data-cr-oc-provisioned="san-ds1"]')
     one.wait_for(timeout=8000)
     badge = page.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-badge="overcommit"] .cr-badge')
-    assert 'cr-badge-info' in badge.get_attribute('class') and badge.get_attribute('title') == 'The disks on it may grow to 120 % of its size'
+    assert 'cr-badge-info' in badge.get_attribute('class') and badge.get_attribute('title') == 'The disks on it may grow to 120% of its size'
     assert one.get_attribute('data-cr-oc-prov-high') == '0' and 'cr-muted' in one.locator('span').first.get_attribute('class')
     two = page.locator('[data-cr-oc-provisioned="san-ds2"]')
     assert two.inner_text().strip() == 'not known' and two.get_attribute('data-cr-oc-prov-state') == 'unknown'
@@ -246,7 +246,7 @@ def test_runtime_overcommit_without_a_warning_is_a_note_and_unknown_figures_are_
     assert re.search(r'^\(as of .+: the last read failed\)$', three.locator('.cr-oc-stale').get_attribute('aria-label'))
     # an empty datastore: zeros it really has, and no list to open
     four = page.locator('[data-cr-oc-provisioned="san-ds4"]')
-    assert four.inner_text().strip() == '0 B (0 %)'
+    assert four.inner_text().strip() == '0 B (0%)'
     assert four.locator('[data-cr-oc-disks]').count() == 0
     assert page.locator('[data-cr-oc-ds="san-ds4"] [data-cr-oc-badge="overcommit"]').count() == 0
     page.wait_for_timeout(1000)

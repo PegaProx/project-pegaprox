@@ -445,8 +445,12 @@ def test_runtime_the_row_says_the_lock_the_hold_the_region_and_the_allocation_an
     page = _open_ocfs2(app)
     row = page.locator('[data-cr-oc-ds="san-ds1"]')
     row.wait_for(timeout=8000)
+    # the State cell shows the worst state and how many more, the words of the others in its title
     badges = row.locator('[data-cr-oc-badge]').evaluate_all('xs => xs.map(x => x.dataset.crOcBadge)')
-    assert badges == ['locked', 'offline', 'region', 'prealloc']
+    assert badges == ['locked', 'prealloc']
+    more = row.locator('[data-cr-oc-badge-more]')
+    assert more.get_attribute('data-cr-oc-badge-more') == 'offline region' and more.inner_text().strip() == '+2'
+    assert more.locator('.cr-badge').get_attribute('title') == 'offline for a filesystem check\nheartbeat region'
     assert row.get_attribute('data-cr-oc-locked') == '1'
     assert row.locator('[data-cr-oc-badge="prealloc"]').inner_text().strip() == 'Eager zeroed'
     # the upkeep is in the panel of the datastore
@@ -722,8 +726,10 @@ def test_runtime_vms_with_internal_snapshots_get_their_headline_and_the_hints_sa
     fold = dlg.locator('[data-cr-oc-field="preallocation"] details.cr-nc-fold')
     fold.locator('summary').click()
     assert '17.8 to 19.0 s instead of 13.6 to 14.8 s thin' in fold.inner_text()
-    sub = dlg.locator('[data-cr-oc-field="subclusters"]').inner_text()
-    assert 'speeds up first writes of thin disks' in sub and 'were no faster with them' in sub
+    # the box says it in one line, the measured numbers are its title
+    sub = dlg.locator('[data-cr-oc-field="subclusters"]')
+    assert sub.inner_text().strip().endswith('Faster first writes of thin disks; off by default')
+    assert 'speeds up first writes of thin disks' in sub.get_attribute('title') and 'were no faster with them' in sub.get_attribute('title')
     assert not app.errors, app.errors
 
 

@@ -685,10 +685,12 @@ def test_a_node_that_counts_a_removed_region_as_failed_gets_a_line_and_repair(mo
     # Repair regions shows for it as well
     assert got[3] == {'repair': True, 'differs': False}
     sec = _fn(mod, 'CrOcRegions')
-    # the line offers Add heartbeat LUN where the main button would, and not while a change runs
-    assert "{mine && can.regions && s.severity !== 'info' && (" in sec
+    # one callout in the worst tone of its nodes offers Add heartbeat LUN where the main button would,
+    # and not while a change runs
+    assert "const staleAdd = stale.some(x => x.severity !== 'info');" in sec
+    assert "{mine && can.regions && staleAdd && (" in sec
     assert "onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max}\n" in sec
-    assert 'kind={CR_OC_SEV[s.severity][0]}' in sec
+    assert 'kind={CR_OC_SEV[staleSev][0]}' in sec
 
 
 def test_a_former_heartbeat_lun_of_the_domain_is_offered_without_what_only_says_it_carries_the_region(mod, core):
@@ -814,6 +816,14 @@ def _regions_of(page):
     return sec
 
 
+def _region_action(page, sec, hook):
+    """Release, move and apply sit in the Actions menu of the regions header."""
+    sec.locator('[data-cr-oc-menu-open="regions:ppexample012"]').click()
+    menu = page.locator('[data-cr-oc-menu-of="regions:ppexample012"]')
+    menu.wait_for(timeout=5000)
+    return menu.locator(f'[{hook}]')
+
+
 def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgement_and_the_plan(open_app):
     even = _plan('regions-apply', ok=False, facts={'regions': _moves({'array-a': 2, 'array-b': 2}, ['array-a', 'array-b'])},
                  refusals=[{'code': 'placement_needs_ack', 'severity': 'refusal', 'node': None,
@@ -837,13 +847,13 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
     sec.locator('details.cr-nc-fold > summary', has_text='How the regions work').click()
     assert 'On two arrays it keeps the count odd' in sec.inner_text()
     # releasing a heartbeat LUN asks for the same word
-    sec.locator('[data-cr-oc-hb-release]').click()
+    _region_action(page, sec, 'data-cr-oc-hb-release').click()
     rel = page.locator('[data-cr-upd-dialog="oc-heartbeat-release"]')
     assert rel.locator('[data-cr-oc-check="placement_ack"]').inner_text().strip() == \
         'I understand: an outage of either array-a or array-b fences every node of the domain'
     rel.locator('[data-cr-oc-dialog-close="heartbeat-release"]').click()
     rel.wait_for(state='detached', timeout=5000)
-    sec.locator('[data-cr-oc-regions-apply]').click()
+    _region_action(page, sec, 'data-cr-oc-regions-apply').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     dlg.wait_for(timeout=8000)
     # the default target turns into 5 or 3 on two arrays; the primary array is the one with the larger share
@@ -884,7 +894,7 @@ def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
     sec = _regions_of(page)
     placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
     assert 'array-a 3, array-b 2' in placement and 'half or more on array-a: its outage fences every node' in placement
-    sec.locator('[data-cr-oc-regions-apply]').click()
+    _region_action(page, sec, 'data-cr-oc-regions-apply').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     dlg.wait_for(timeout=8000)
     assert dlg.locator('[data-cr-nc-field="oc-primary-array"] .cr-nc-label').inner_text() == 'Array whose outage the domain does not survive'
@@ -933,21 +943,26 @@ def test_runtime_a_node_that_counts_a_removed_region_as_failed_offers_add_heartb
                                 {('GET', f'{OC}/luns'): (200, NO_LUNS)}))
     page = _open_ocfs2(app)
     sec = _regions_of(page)
+    # one callout names both nodes, a line each with its bits, and the way out once
+    box = sec.locator('[data-cr-oc-failed-bits]')
+    assert box.count() == 1 and box.get_attribute('data-cr-nc-state') == 'error' and box.get_attribute('data-cr-oc-failed-bits') == 'critical'
     assert sec.locator('[data-cr-oc-failed-bit]').evaluate_all('xs => xs.map(x => x.dataset.crOcFailedBit)') == ['node1', 'node2']
+    assert box.inner_text().strip().startswith(
+        'node1, node2 still count a removed region as failed: the bit counts like a failed region.')
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert line.get_attribute('data-cr-nc-state') == 'error'
-    assert line.inner_text().strip().startswith(
-        'node2 still counts a removed region as failed (failed bit 1): the bit counts like a failed region. node2 may lose 0 more '
-        'region(s) before it fences. A new heartbeat LUN takes the lowest free region number and clears the failed bit when that '
-        'is its number; the plan says whether it does. A reboot of the node clears it too.')
+    assert line.get_attribute('data-cr-oc-sev') == 'critical'
+    assert ' '.join(line.inner_text().split()) == 'node2 failed bit 1 may lose 0 more region(s) before it fences'
+    assert box.inner_text().count('A new heartbeat LUN takes the lowest free region number and clears the failed bit when that '
+                                  'is its number; the plan says whether it does. A reboot of the node clears it too.') == 1
     # Repair regions shows for it, and the health list gives it a headline
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
     # one line for both nodes, which it names
     row = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"]')
     assert row.locator('[data-cr-oc-item-head]').all_inner_texts() == ['A node counts a removed region as failed']
     assert 'node1, node2' in row.inner_text()
-    # the line opens Add heartbeat LUN, which reads the LUNs only then
-    add = line.locator('[data-cr-oc-failed-bit-add="node2"]')
+    # the callout opens Add heartbeat LUN once for both, which reads the LUNs only then
+    assert box.locator('[data-cr-oc-failed-bit-add]').count() == 1
+    add = box.locator('[data-cr-oc-failed-bit-add="node1 node2"]')
     assert add.is_enabled() and add.inner_text().strip() == 'Add heartbeat LUN'
     assert not _gets(app, '/luns')
     add.click()
@@ -963,10 +978,11 @@ def test_runtime_while_a_region_change_runs_the_line_is_info_and_offers_nothing(
                                                  pending={'kind': 'regions', 'job_running': True})])))
     page = _open_ocfs2(app)
     sec = _regions_of(page)
-    line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert line.get_attribute('data-cr-nc-state') == 'info'
-    assert 'node2 still counts a removed region as failed (failed bit 1)' in line.inner_text()
-    assert line.locator('[data-cr-oc-failed-bit-add]').count() == 0
+    box = sec.locator('[data-cr-oc-failed-bits]')
+    assert box.get_attribute('data-cr-nc-state') == 'info' and box.get_attribute('data-cr-oc-failed-bits') == 'info'
+    assert 'node2 still counts a removed region as failed' in box.inner_text()
+    assert 'failed bit 1' in sec.locator('[data-cr-oc-failed-bit="node2"]').inner_text()
+    assert box.locator('[data-cr-oc-failed-bit-add]').count() == 0
     assert not app.errors, app.errors
 
 
@@ -976,8 +992,8 @@ def test_runtime_at_the_most_regions_the_line_offers_add_heartbeat_lun_switched_
     page = _open_ocfs2(app)
     sec = _regions_of(page)
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert '(failed bit 1, 3)' in line.inner_text()
-    assert line.locator('[data-cr-oc-failed-bit-add="node2"]').is_disabled()
+    assert 'failed bit 1, 3' in line.inner_text()
+    assert sec.locator('[data-cr-oc-failed-bits] [data-cr-oc-failed-bit-add="node2"]').is_disabled()
     assert sec.locator('[data-cr-oc-hb-add]').is_disabled()
     assert not app.errors, app.errors
 
