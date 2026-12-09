@@ -109,7 +109,7 @@ def test_runtime_the_hint_is_in_the_language(open_app):
     page.locator('button', has_text='Neue VM erstellen').first.click()
     page.get_by_role('button', name='Erweitert', exact=True).last.click()
     _cpu(page).wait_for(timeout=3000)
-    assert page.get_by_text('host gibt der VM jede Funktion der CPU des Knotens').count() == 1
+    assert page.get_by_text('host gibt der VM jede Funktion der CPU des Nodes').count() == 1
     assert page.get_by_text(HINT).count() == 0
 
 
