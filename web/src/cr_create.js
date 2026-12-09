@@ -790,7 +790,21 @@
             );
         }
 
-        // 2 to 4 exclusive choices as the kit's choice buttons
+        // a few short exclusive choices as the kit's segmented control, as high as a field beside it
+        function CrCwSeg({ field, value, options, onPick, label }) {
+            return (
+                <div className="cr-seg cr-cw-seg" role="radiogroup" aria-label={label} data-cr-cw-field={field}>
+                    {options.map(o => (
+                        <button key={o.v} type="button" role="radio" aria-checked={value === o.v} disabled={o.disabled}
+                            data-cr-cw-choice={o.v} className={value === o.v ? 'active' : undefined} onClick={() => onPick(o.v)}>
+                            {o.label}
+                        </button>
+                    ))}
+                </div>
+            );
+        }
+
+        // exclusive choices with a line that says what each one is, as the kit's choice tiles
         function CrCwChoice({ field, value, options, onPick, label, disabled }) {
             return (
                 <div className="cr-vc-choice cr-cw-choice" role="radiogroup" aria-label={label} data-cr-cw-field={field}>
@@ -805,7 +819,8 @@
             );
         }
 
-        // the tags of the new guest: chips, an input (Enter adds) and the cluster's tags as suggestions
+        // the Tags card of the new guest, as the VM config has it: chips, an input (Enter adds) and the
+        // cluster's tags as suggestions
         function CrCwTags({ w }) {
             const { t, f } = w;
             const [text, setText] = useState('');
@@ -824,8 +839,7 @@
             const open = suggest && offered.length > 0;
             const msg = bad || w.err('tags');
             return (
-                <div className="cr-vc-field">
-                    <div className="cr-vc-label-row"><label className="cr-vc-label" htmlFor={w.id('tags')}>{t('tags')}</label></div>
+                <CrVcSection id="tags" title={t('tags')}>
                     <div className="cr-vc-tags" data-cr-cw-tags="">
                         {f.tags.map(tag => (
                             <span key={tag} className="cr-vc-tag" data-cr-cw-tag={tag}>
@@ -836,7 +850,7 @@
                         ))}
                         <span className="cr-vc-tag-add">
                             <input id={w.id('tags')} data-cr-cw-field="tags" className={`cr-input${msg ? ' cr-vc-invalid' : ''}`} value={text}
-                                placeholder={t('crVcTagAdd')} autoComplete="off" spellCheck={false} aria-invalid={msg ? 'true' : undefined}
+                                placeholder={t('crVcTagAdd')} autoComplete="off" spellCheck={false} aria-label={t('tags')} aria-invalid={msg ? 'true' : undefined}
                                 role="combobox" aria-expanded={open} aria-autocomplete="list"
                                 onChange={(e) => { setText(e.target.value); setBad(''); setSuggest(true); }}
                                 onFocus={() => setSuggest(true)} onBlur={() => setTimeout(() => setSuggest(false), 150)}
@@ -856,16 +870,28 @@
                         </span>
                     </div>
                     {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error="tags">{msg}</p>}
-                </div>
+                </CrVcSection>
             );
         }
 
-        // a storage select: "name (N GiB free)" and a bar of how full it is
+        // the Notes card, the description of the guest with its count as the VM config has it
+        function CrCwNotes({ w }) {
+            const { t, f } = w;
+            const msg = w.err('description');
+            return (
+                <CrVcSection id="notes" title={t('crCwNotes')}>
+                    <textarea id={w.id('description')} {...w.ctl('description', 'cr-vc-textarea cr-cw-notes')} rows={3} value={f.description}
+                        aria-label={t('crCwNotes')} onChange={(e) => w.set('description', e.target.value)} />
+                    <div className="cr-vc-count">{crCwT(t, 'crVcDescCount', { n: f.description.length, max: CR_VC_DESC_MAX })}</div>
+                    {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error="description">{msg}</p>}
+                </CrVcSection>
+            );
+        }
+
+        // a storage select, "name (N GiB free)": the free space is in the option, no bar under the select
         function CrCwStorage({ w, field, value, rows, onPick, label, size }) {
             const { t } = w;
             const row = rows.find(s => s.storage === value);
-            const total = row ? Number(row.total) || 0 : 0;
-            const used = row ? Number(row.used) || 0 : 0;
             const free = row ? crCwGib(row.avail) : null;
             const over = row && size && CR_CW_SIZE.test(crCwTrim(size)) && Number(size) > free;
             return (
@@ -879,9 +905,6 @@
                             </option>
                         ))}
                     </select>
-                    {row && total > 0 && (
-                        <span className="cr-cw-bar" aria-hidden="true"><span style={{ width: `${Math.min(100, Math.round(used / total * 100))}%` }}></span></span>
-                    )}
                 </CrCwF>
             );
         }
@@ -925,7 +948,7 @@
                         <CrCwIdentity w={w} />
                         {arm && <CrUpdNote tone="warning" id="arm">{crCwT(t, 'crCwArmNode', { node: f.node })}</CrUpdNote>}
                     </CrVcSection>
-                    <CrCwPlacement w={w} />
+                    <CrCwGuestCards w={w} />
                 </>
             );
         }
@@ -962,68 +985,77 @@
             );
         }
 
-        // pool, HA and the advanced General options a VM and a container share
+        // pool and HA of a VM or a container; nothing else is placement, so the card is left out
+        // for a user who may set neither
         function CrCwPlacement({ w }) {
             const { t, f } = w;
-            const advFields = ['startup_order', 'startup_up', 'startup_down', 'tags', 'description'];
-            const count = ['onboot', 'protection'].filter(k => f[k]).length + ['startup_order', 'startup_up', 'startup_down'].filter(k => crCwTrim(f[k]) !== '').length
-                + (f.tags.length ? 1 : 0) + (f.description ? 1 : 0);
             const pools = w.pools;
+            if (!w.canPool && !w.canHa) return null;
             return (
                 <CrVcSection id="placement" title={t('crCwSecPlacement')}>
-                    {(w.canPool || w.canHa) && (
-                        <div className="cr-vc-grid">
-                            {w.canPool && (
-                                <CrCwF w={w} field="pool" label={t('crCwPool')} tip={t('crCwTipPool')}
-                                    hint={pools.state === 'error' ? t('crCwPoolsUnread') : undefined}>
-                                    <select id={w.id('pool')} {...w.ctl('pool', 'cr-select cr-vc-input')} value={f.pool} onChange={(e) => w.set('pool', e.target.value)}>
-                                        <option value="">{t('crCwPoolNone')}</option>
-                                        {crCwRows(pools).map(p => <option key={p.poolid} value={p.poolid}>{p.poolid}</option>)}
-                                        {f.pool && !crCwRows(pools).some(p => p.poolid === f.pool) && <option value={f.pool}>{f.pool}</option>}
-                                    </select>
-                                </CrCwF>
-                            )}
-                            {w.canHa && (
-                                <div className="cr-vc-field">
-                                    <div className="cr-vc-label-row"><span className="cr-vc-label">{t('crCwHaLbl')}</span></div>
-                                    <CrCwToggle field="ha_enabled" checked={f.ha_enabled} label={t('crCwHa')} tip={t('crCwTipHa')}
-                                        onChange={(c) => w.set('ha_enabled', c)} />
-                                </div>
-                            )}
-                            {w.canHa && f.ha_enabled && w.haGroups && w.haGroups.mode === 'groups' && (
-                                <CrCwF w={w} field="ha_group" label={t('haGroup')}>
-                                    <select id={w.id('ha_group')} {...w.ctl('ha_group', 'cr-select cr-vc-input')} value={f.ha_group} onChange={(e) => w.set('ha_group', e.target.value)}>
-                                        <option value="">{t('noHaGroup')}</option>
-                                        {w.haGroups.names.map(g => <option key={g} value={g}>{g}</option>)}
-                                    </select>
-                                </CrCwF>
-                            )}
-                            {w.canHa && f.ha_enabled && w.haGroups && w.haGroups.mode === 'rules' && (
-                                <p className="cr-vc-hint" data-cr-cw-ha-rules="">{t('haGroupsAreRules')}</p>
-                            )}
-                        </div>
-                    )}
-                    <CrCwFold id="general-adv" title={t('crVcAdvanced')} count={count} alert={advFields.some(k => w.err(k))} {...w.fold('general-adv')}>
-                        <div className="cr-cw-switches">
-                            <CrCwToggle field="onboot" checked={f.onboot} label={t('crCwOnboot')} tip={t('crCwTipOnboot')} onChange={(c) => w.set('onboot', c)} />
-                            <CrCwToggle field="protection" checked={f.protection} label={t('crCwProtection')} tip={t('crCwTipProtection')} onChange={(c) => w.set('protection', c)} />
-                        </div>
-                        <div className="cr-vc-grid">
-                            {[['startup_order', 'crCwStartOrder', t('crCwAny')], ['startup_up', 'crCwStartUp', t('default')], ['startup_down', 'crCwStartDown', t('default')]].map(([k, lbl, ph]) => (
-                                <CrCwF key={k} w={w} field={k} label={t(lbl)} tip={k === 'startup_order' ? t('crCwTipStartOrder') : undefined}>
-                                    <input id={w.id(k)} {...w.ctl(k, 'cr-input cr-vc-input')} type="number" min="0" step="1" value={f[k]} placeholder={ph}
-                                        onChange={(e) => w.set(k, e.target.value)} />
-                                </CrCwF>
-                            ))}
-                        </div>
-                        <CrCwTags w={w} />
-                        <CrCwF w={w} field="description" label={t('crCwNotes')}>
-                            <textarea id={w.id('description')} {...w.ctl('description', 'cr-vc-textarea cr-cw-notes')} rows={3} value={f.description}
-                                onChange={(e) => w.set('description', e.target.value)} />
-                            <div className="cr-vc-count">{crCwT(t, 'crVcDescCount', { n: f.description.length, max: CR_VC_DESC_MAX })}</div>
-                        </CrCwF>
-                    </CrCwFold>
+                    <div className="cr-vc-grid">
+                        {w.canPool && (
+                            <CrCwF w={w} field="pool" label={t('crCwPool')} tip={t('crCwTipPool')}
+                                hint={pools.state === 'error' ? t('crCwPoolsUnread') : undefined}>
+                                <select id={w.id('pool')} {...w.ctl('pool', 'cr-select cr-vc-input')} value={f.pool} onChange={(e) => w.set('pool', e.target.value)}>
+                                    <option value="">{t('crCwPoolNone')}</option>
+                                    {crCwRows(pools).map(p => <option key={p.poolid} value={p.poolid}>{p.poolid}</option>)}
+                                    {f.pool && !crCwRows(pools).some(p => p.poolid === f.pool) && <option value={f.pool}>{f.pool}</option>}
+                                </select>
+                            </CrCwF>
+                        )}
+                        {w.canHa && (
+                            <div className="cr-vc-field">
+                                <div className="cr-vc-label-row"><span className="cr-vc-label">{t('crCwHaLbl')}</span></div>
+                                <CrCwToggle field="ha_enabled" checked={f.ha_enabled} label={t('crCwHa')} tip={t('crCwTipHa')}
+                                    onChange={(c) => w.set('ha_enabled', c)} />
+                            </div>
+                        )}
+                        {w.canHa && f.ha_enabled && w.haGroups && w.haGroups.mode === 'groups' && (
+                            <CrCwF w={w} field="ha_group" label={t('haGroup')}>
+                                <select id={w.id('ha_group')} {...w.ctl('ha_group', 'cr-select cr-vc-input')} value={f.ha_group} onChange={(e) => w.set('ha_group', e.target.value)}>
+                                    <option value="">{t('noHaGroup')}</option>
+                                    {w.haGroups.names.map(g => <option key={g} value={g}>{g}</option>)}
+                                </select>
+                            </CrCwF>
+                        )}
+                        {w.canHa && f.ha_enabled && w.haGroups && w.haGroups.mode === 'rules' && (
+                            <p className="cr-vc-hint" data-cr-cw-ha-rules="">{t('haGroupsAreRules')}</p>
+                        )}
+                    </div>
                 </CrVcSection>
+            );
+        }
+
+        // the Start and shutdown card of the VM config's Options: start at boot, the order with its
+        // delays, protection
+        function CrCwStartup({ w }) {
+            const { t, f } = w;
+            return (
+                <CrVcSection id="start" title={t('crVcSecStart')}>
+                    <CrCwToggle field="onboot" checked={f.onboot} label={t('crCwOnboot')} tip={t('crCwTipOnboot')} onChange={(c) => w.set('onboot', c)} />
+                    <div className="cr-vc-grid">
+                        {[['startup_order', 'crCwStartOrder', t('crCwAny')], ['startup_up', 'crCwStartUp', t('default')], ['startup_down', 'crCwStartDown', t('default')]].map(([k, lbl, ph]) => (
+                            <CrCwF key={k} w={w} field={k} label={t(lbl)} tip={k === 'startup_order' ? t('crCwTipStartOrder') : undefined}>
+                                <input id={w.id(k)} {...w.ctl(k, 'cr-input cr-vc-input')} type="number" min="0" step="1" value={f[k]} placeholder={ph}
+                                    onChange={(e) => w.set(k, e.target.value)} />
+                            </CrCwF>
+                        ))}
+                    </div>
+                    <CrCwToggle field="protection" checked={f.protection} label={t('crCwProtection')} tip={t('crCwTipProtection')} onChange={(c) => w.set('protection', c)} />
+                </CrVcSection>
+            );
+        }
+
+        // the cards of General after the guest's own: placement, start and shutdown, tags, notes
+        function CrCwGuestCards({ w }) {
+            return (
+                <>
+                    <CrCwPlacement w={w} />
+                    <CrCwStartup w={w} />
+                    <CrCwTags w={w} />
+                    <CrCwNotes w={w} />
+                </>
             );
         }
 
@@ -1045,8 +1077,8 @@
             return (
                 <>
                     <CrVcSection id="cd" title={t('crCwSecCd')}>
-                        <CrCwF w={w} field="cd_mode" label={t('crCwCdMedia')}>
-                            <CrCwChoice field="cd_mode" value={f.cd_mode} label={t('crCwCdMedia')} onPick={(v) => w.set('cd_mode', v)} options={[
+                        <CrCwF w={w} field="cd_mode" label={t('crCwCdMedia')} group>
+                            <CrCwSeg field="cd_mode" value={f.cd_mode} label={t('crCwCdMedia')} onPick={(v) => w.set('cd_mode', v)} options={[
                                 { v: 'iso', label: t('crCwCdIso'), disabled: noIsoStorage },
                                 { v: 'cdrom', label: t('crCwCdPhysical') },
                                 { v: 'none', label: t('noMedia') },
@@ -1196,8 +1228,8 @@
                                         <CrCwFormat w={w} field="tpm_format" storage={f.tpm_storage || main} value={f.tpm_format} rows={rows}
                                             onPick={(v) => w.set('tpm_format', v)} />
                                     </div>
-                                    <CrCwF w={w} field="tpm_version" label={t('crCwTpmVersion')}>
-                                        <CrCwChoice field="tpm_version" value={f.tpm_version} label={t('crCwTpmVersion')} onPick={(v) => w.set('tpm_version', v)}
+                                    <CrCwF w={w} field="tpm_version" label={t('crCwTpmVersion')} group>
+                                        <CrCwSeg field="tpm_version" value={f.tpm_version} label={t('crCwTpmVersion')} onPick={(v) => w.set('tpm_version', v)}
                                             options={[{ v: 'v2.0', label: '2.0' }, { v: 'v1.2', label: '1.2' }]} />
                                     </CrCwF>
                                 </>
@@ -1353,10 +1385,12 @@
                 <CrVcSection id="disks" title={t('crVcSecDisks')}
                     aside={<span className="cr-vc-sec-acts">
                         <span className="cr-vc-sec-sum" data-cr-cw-disks-sum="">{sum}</span>
-                        <CrButton icon={<Icons.Plus />} onClick={() => w.addDisk('new')} data-cr-cw-add="disk">{t('crCwAddDisk')}</CrButton>
                         {w.canImport && imports.length > 0 && (
-                            <CrButton icon={<Icons.Download />} onClick={() => w.addDisk('import')} data-cr-cw-add="import">{t('crCwImportDisk')}</CrButton>
+                            <CrButton variant="ghost" className="cr-vc-group-act" icon={<Icons.Download />} onClick={() => w.addDisk('import')}
+                                data-cr-cw-add="import">{t('crCwImportDisk')}</CrButton>
                         )}
+                        <CrButton variant="primary" className="cr-vc-group-act" icon={<Icons.Plus />} onClick={() => w.addDisk('new')}
+                            data-cr-cw-add="disk">{t('crCwAddDisk')}</CrButton>
                     </span>}>
                     {st && st.state === 'error' && <CrNcState id="storages" kind="error" onRetry={() => w.reload('storages')}>{t('crCwReadFailed')}</CrNcState>}
                     {(!st || st.state === 'loading') && !rows.length && <CrNcState id="storages" kind="loading" />}
@@ -1647,7 +1681,7 @@
                             </CrCwF>
                         </div>
                         <CrCwF w={w} field="ssh_public_keys" label={t('crCwSshKeys')} tip={t('crCwTipSshKeys')}>
-                            <textarea id={w.id('ssh_public_keys')} {...w.ctl('ssh_public_keys', 'cr-vc-textarea cr-cw-notes cr-cw-keys')} rows={3}
+                            <textarea id={w.id('ssh_public_keys')} {...w.ctl('ssh_public_keys', 'cr-vc-textarea cr-cw-notes cr-mono')} rows={3}
                                 spellCheck={false} autoComplete="off" placeholder="ssh-ed25519 AAAA... user@host" value={f.ssh_public_keys}
                                 onChange={(e) => w.set('ssh_public_keys', e.target.value)} />
                             <div className="cr-cw-keyrow">
@@ -1683,7 +1717,7 @@
                             {flagErr && <p className="cr-vc-error" role="alert" data-cr-cw-error="features">{flagErr}</p>}
                         </CrCwFold>
                     </CrVcSection>
-                    <CrCwPlacement w={w} />
+                    <CrCwGuestCards w={w} />
                 </>
             );
         }
@@ -1691,6 +1725,8 @@
         const crCwCores = (t, v) => (crCwTrim(v) === '1' ? t('crCwCoresSumOne') : crCwT(t, 'crCwCoresSum', { n: crCwWhole(v, 1) ? Number(v) : '-' }));
         // a template's size: MiB below a GiB
         const crCwSizeText = (bytes) => (Number(bytes) >= CR_CW_GIB ? `${crCwGib(bytes)} GiB` : `${Math.max(1, Math.round((Number(bytes) || 0) / 1048576))} MiB`);
+        // a template by its short name, without its storage and the archive's extension
+        const crCwTplName = (volid) => String(volid || '').replace(/^[^:]+:(vztmpl\/)?/, '').replace(/\.tar(?:\.[A-Za-z0-9]+)?$/, '');
 
         function CrCwCtTemplate({ w }) {
             const { t, f } = w;
@@ -1794,7 +1830,8 @@
                         <span className="cr-vc-card-id cr-mono" data-cr-cw-slot={slot}>{slot}</span>
                         {d.storage && <span className="cr-vc-chip">{d.storage}</span>}
                         <span className="cr-vc-card-meta">{CR_CW_SIZE.test(crCwTrim(d.size)) ? `${crCwTrim(d.size)} GiB` : '-'}</span>
-                        <span className="cr-vc-card-meta cr-mono">{root ? t('crCwRootDisk') : crCwTrim(d.path)}</span>
+                        {root ? <span className="cr-vc-card-meta">{t('crCwRootDisk')}</span>
+                            : <span className="cr-vc-card-meta cr-mono">{crCwTrim(d.path)}</span>}
                         {!root && (
                             <div className="cr-vc-card-acts">
                                 <button type="button" className="cr-icon-btn" aria-label={t('crCwRemoveMp')} title={t('crCwRemoveMp')}
@@ -1878,7 +1915,8 @@
                 <CrVcSection id="disks" title={t('crVcSecDisks')}
                     aside={<span className="cr-vc-sec-acts">
                         <span className="cr-vc-sec-sum" data-cr-cw-disks-sum="">{sum}</span>
-                        <CrButton icon={<Icons.Plus />} onClick={() => w.addDisk('mp')} data-cr-cw-add="mp">{t('crCwAddMp')}</CrButton>
+                        <CrButton variant="primary" className="cr-vc-group-act" icon={<Icons.Plus />} onClick={() => w.addDisk('mp')}
+                            data-cr-cw-add="mp">{t('crCwAddMp')}</CrButton>
                     </span>}>
                     {st && st.state === 'error' && <CrNcState id="storages" kind="error" onRetry={() => w.reload('storages')}>{t('crCwReadFailed')}</CrNcState>}
                     {(!st || st.state === 'loading') && !rows.length && <CrNcState id="storages" kind="loading" />}
@@ -1960,7 +1998,7 @@
             return (
                 <CrVcSection id={`ipv${ver}`} title={t(ver === 4 ? 'crCwSecIpv4' : 'crCwSecIpv6')}>
                     <CrCwF w={w} field={mode} label={t('crCwIpMode')} group>
-                        <CrCwChoice field={mode} value={f[mode]} label={`${t(ver === 4 ? 'crCwSecIpv4' : 'crCwSecIpv6')}: ${t('crCwIpMode')}`}
+                        <CrCwSeg field={mode} value={f[mode]} label={`${t(ver === 4 ? 'crCwSecIpv4' : 'crCwSecIpv6')}: ${t('crCwIpMode')}`}
                             onPick={(v) => w.set(mode, v)} options={modes} />
                     </CrCwF>
                     {f[mode] === 'static' && (
@@ -2089,13 +2127,15 @@
             return 'other';
         }
 
+        // the parameters as Proxmox VE gets them: key and value in mono, as the VM config shows a volume
+        // or a NIC; a value the server hides is a word, not a parameter, and stays in the text font
         function CrCwKv({ rows }) {
             return (
                 <dl className="cr-nc-kv cr-cw-kv">
-                    {rows.map(([k, v]) => (
+                    {rows.map(([k, v, hid]) => (
                         <div key={k} className="cr-nc-kv-row" data-cr-cw-kv={k}>
                             <dt className="cr-mono">{k}</dt>
-                            <dd className="cr-cw-kv-val">{v}</dd>
+                            <dd className={hid ? 'cr-cw-kv-val cr-cw-kv-hidden' : 'cr-cw-kv-val cr-mono'}>{v}</dd>
                         </div>
                     ))}
                 </dl>
@@ -2112,7 +2152,7 @@
             const groups = {};
             Object.keys(params).filter(k => k !== 'start').sort().forEach(k => {
                 const s = crCwKeyStep(w.kind, k);
-                (groups[s] = groups[s] || []).push([k, hidden.includes(k) ? t('crCwHidden') : String(params[k])]);
+                (groups[s] = groups[s] || []).push(hidden.includes(k) ? [k, t('crCwHidden'), true] : [k, String(params[k])]);
             });
             const gib = w.diskGib;
             const ha = ans && ans.ha && ans.ha.how === 'post' ? ans.ha : null;
@@ -2122,23 +2162,32 @@
             const ct = w.kind === 'lxc';
             const gibOf = (mb) => `${Math.round(Number(mb) / 1024 * 100) / 100} GiB`;
             const bridge = crCwTrim(f.net_tag) ? `${f.net_bridge} / VLAN ${crCwTrim(f.net_tag)}` : f.net_bridge;
-            const disks = [t('crCwStepDisks'), crCwT(t, f.disks.length === 1 ? 'crCwDiskSumOne' : 'crCwDisksSum', { n: f.disks.length, gib })];
+            // short facts on one line each, as the VM config's state tiles: [id, label, value, how, title], how
+            // 'num' for figures (tabular), 'wide' for the template's tile; the type of CPU is in the CPU card below
+            const disks = ['disks', t('crCwStepDisks'), crCwT(t, f.disks.length === 1 ? 'crCwDiskSumOne' : 'crCwDisksSum', { n: f.disks.length, gib }), 'num'];
+            const vcpus = crCwWhole(f.sockets, 1) && crCwWhole(f.cores, 1) ? Number(f.sockets) * Number(f.cores) : '-';
             const sum = ct ? [
-                [t('crVcNode'), f.node], [t('crCwCtId'), crCwTrim(f.vmid)], [t('hostname'), crCwTrim(f.hostname) || `ct-${crCwTrim(f.vmid)}`],
-                [t('template'), String(f.template || '').replace(/^[^:]+:(vztmpl\/)?/, '')],
-                [t('crCwStepCpu'), crCwCores(t, f.cores)], [t('crCwStepMemory'), gibOf(f.memory)], [t('swap'), gibOf(f.swap)],
-                disks, [t('crCwStepNetwork'), bridge],
+                ['node', t('crVcNode'), f.node], ['vmid', t('crCwCtId'), crCwTrim(f.vmid), 'num'],
+                ['name', t('hostname'), crCwTrim(f.hostname) || `ct-${crCwTrim(f.vmid)}`],
+                ['template', t('template'), crCwTplName(f.template), 'wide', f.template],
+                ['cpu', t('crCwStepCpu'), crCwCores(t, f.cores), 'num'], ['memory', t('crCwStepMemory'), gibOf(f.memory), 'num'],
+                ['swap', t('swap'), gibOf(f.swap), 'num'], disks, ['network', t('crCwStepNetwork'), bridge],
             ] : [
-                [t('crVcNode'), f.node], [t('crVcVmId'), crCwTrim(f.vmid)], [t('name'), crCwTrim(f.name) || `vm-${crCwTrim(f.vmid)}`],
-                [t('crCwStepCpu'), crCwT(t, 'crVcCpuSum', { n: crCwWhole(f.sockets, 1) && crCwWhole(f.cores, 1) ? Number(f.sockets) * Number(f.cores) : '-', type: f.cpu })],
-                [t('crCwStepMemory'), gibOf(f.memory)], disks,
-                [t('crCwStepNetwork'), f.net_none ? t('crCwNoNic') : bridge],
+                ['node', t('crVcNode'), f.node], ['vmid', t('crVcVmId'), crCwTrim(f.vmid), 'num'], ['name', t('name'), crCwTrim(f.name) || `vm-${crCwTrim(f.vmid)}`],
+                ['cpu', t('crCwStepCpu'), vcpus === 1 ? t('crCwVcpusOne') : crCwT(t, 'crCwVcpus', { n: vcpus }), 'num'],
+                ['memory', t('crCwStepMemory'), gibOf(f.memory), 'num'], disks,
+                ['network', t('crCwStepNetwork'), f.net_none ? t('crCwNoNic') : bridge],
             ];
             return (
                 <>
                     <CrVcSection id="summary" title={t('crCwSecSummary')}>
-                        <div className="cr-vc-state cr-cw-sum" data-cr-cw-summary="">
-                            {sum.map(([k, v]) => <div key={k} className="cr-vc-kv"><span>{k}</span><strong>{v}</strong></div>)}
+                        <div className={`cr-vc-state cr-cw-sum cr-cw-sum-${w.kind}`} data-cr-cw-summary="">
+                            {sum.map(([id, k, v, how, full]) => (
+                                <div key={id} className={how === 'wide' ? 'cr-vc-kv cr-cw-sum-wide' : 'cr-vc-kv'} data-cr-cw-tile={id}>
+                                    <span>{k}</span>
+                                    <strong className={how === 'num' ? 'cr-cw-num' : undefined} title={full || v}>{v}</strong>
+                                </div>
+                            ))}
                         </div>
                     </CrVcSection>
                     {pv.state === 'loading' && <CrNcState id="preview" kind="loading" data-cr-cw-preview="loading">{t('crCwPreviewReading')}</CrNcState>}
