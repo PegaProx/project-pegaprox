@@ -47,9 +47,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # there and ed2eb455 the classic Corporate notice that says the switch cannot be undone,
 # abc5165a the node shell that connects on the page's own port and no longer names one,
 # fcc10910 the line under the Cloud storage tabs that says where OCFS2 datastores are set up,
-# e5b2a3ad the storage balancing without its experimental banner, and d11a4d2c the "All disks"
-# box next to the inventory export in the Modern header, also behind an open dialog
-BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', 'd11a4d2c')
+# e5b2a3ad the storage balancing without its experimental banner, d11a4d2c the "All disks"
+# box next to the inventory export in the Modern header, also behind an open dialog, and
+# 488988a8 the OCFS2 view of its own with Datacenter > Storage in the kit of the redesign, whose
+# hint under the Cloud storage config tabs now names Datacenter > OCFS2
+BASE_REV = os.environ.get('PEGAPROX_GUARD_BASE', '488988a8')
 
 # 2026-10-30 09:00:00 UTC, what Date.now() says in every guarded page
 FIXED = calendar.timegm((2026, 10, 30, 9, 0, 0))
