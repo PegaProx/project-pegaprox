@@ -14638,6 +14638,18 @@ def create_vm_api(cluster_id, node):
     if _serr:
         return _serr
 
+    # MK Dec 2026 - the request checked as Proxmox VE will get it, before the quota counts it:
+    # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
+    # quota below used to skip itself on it while the create went on
+    _size = None
+    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+        from pegaprox.core.manager import vm_create_params, create_disk_gb, CreateRefused
+        try:
+            _p = vm_create_params(vm_config, 100)      # the VMID is the range check's below
+        except CreateRefused as e:
+            return jsonify({'error': str(e), 'code': e.code}), 400
+        _size = (_p['cores'] * _p['sockets'], _p['memory'] / 1024.0, create_disk_gb(_p))
+
     # NS #502 — tenant quota pre-flight (fail-open: a quota bug must never block a create)
     # MK Oct 2026 - under the tenant's lock, with a hold on the new guest until it shows, so
     # two creates at the same moment do not both fit into one slot
@@ -14647,9 +14659,12 @@ def create_vm_api(cluster_id, node):
         from pegaprox.utils import rbac as _rbac
         _qu = load_users().get(request.session.get('user', ''), {})
         _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
-        _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
-        _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
+        if _size:
+            _qcores, _qmem, _qdisk = _size
+        else:
+            _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
+            _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
+            _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
         with _rbac.quota_tenant_lock(_tid):
             _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
                                        add_disk_gb=_qdisk)
@@ -14742,6 +14757,14 @@ def create_container_api(cluster_id, node):
     if not _ct_pw and not _ct_keys:
         return jsonify({'error': 'Set a root password or an SSH public key for the container'}), 400
 
+    # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
+    # rootfs and every mount point
+    from pegaprox.core.manager import ct_create_params, create_disk_gb, CreateRefused
+    try:
+        _p = ct_create_params(ct_config, 100)
+    except CreateRefused as e:
+        return jsonify({'error': str(e), 'code': e.code}), 400
+
     # NS #502 — tenant quota pre-flight (fail-open)
     # MK Oct 2026 - under the tenant's lock with a hold, as the VM twin above
     _held = None
@@ -14750,10 +14773,9 @@ def create_container_api(cluster_id, node):
         from pegaprox.utils import rbac as _rbac
         _qu = load_users().get(request.session.get('user', ''), {})
         _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(ct_config.get('cores') or 1)
-        _qmem = float(ct_config.get('memory') or 0) / 1024.0  # MB → GB
-        # CT root disk is 'disk_size' like the VM path; 'rootfs'/'disk' are the PVE-side spellings
-        _qdisk = float(ct_config.get('disk_size') or ct_config.get('disk') or 0)
+        _qcores = _p['cores']
+        _qmem = _p['memory'] / 1024.0  # MB → GB
+        _qdisk = create_disk_gb(_p)
         with _rbac.quota_tenant_lock(_tid):
             _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
                                        add_disk_gb=_qdisk)
