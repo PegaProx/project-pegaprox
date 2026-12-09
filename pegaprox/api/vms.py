@@ -14951,6 +14951,12 @@ def create_vm_api(cluster_id, node):
     takes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403
     MISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any
     quota where that size cannot be read.
+
+    CPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'
+    (0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),
+    'cpu_affinity' (host CPUs like 0,5,8-11), 'allow_ksm' false (allow-ksm=0, qemu-server
+    9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,
+    VirtIO NIC only), 'net_mtu' 1 or 576 to 65520.
     """
     return _create_guest(cluster_id, node, 'qemu')
 

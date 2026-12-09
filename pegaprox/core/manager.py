@@ -1455,8 +1455,23 @@ def vm_create_params(vm_config, vmid):
         if not data.get('cpu'):
             raise CreateRefused('CPU flags need a CPU type', 'cpu')
         data['cpu'] += f',flags={flags}'
+    # MK Dec 2026 - the Advanced CPU options of PVE's wizard; a value equal to PVE's default
+    # (all vCPUs active, no limit, weight 100) is not written into the config
+    total = data['cores'] * data['sockets']
+    if cfg.get('vcpus') not in (None, ''):
+        vcpus = _whole(cfg['vcpus'], 'Active vCPUs', 1, total, 'vcpus')
+        if vcpus != total:
+            data['vcpus'] = vcpus
+    if cfg.get('cpulimit') not in (None, ''):
+        limit = _cpu_limit(cfg['cpulimit'], 128)
+        if limit != '0':
+            data['cpulimit'] = limit
+    if cfg.get('cpuunits') not in (None, ''):
+        units = _whole(cfg['cpuunits'], 'CPU weight', 1, 10000, 'cpuunits')
+        if units != 100:
+            data['cpuunits'] = units
     if cfg.get('cpu_affinity'):
-        data['affinity'] = cfg['cpu_affinity']
+        data['affinity'] = _cpuset(cfg['cpu_affinity'])
     if cfg.get('numa'):
         data['numa'] = '1'
 
@@ -1475,6 +1490,9 @@ def vm_create_params(vm_config, vmid):
                 shares = _whole(cfg['shares'], 'Memory shares', 0, 50000, 'shares')
                 if shares != 1000:
                     data['shares'] = shares
+    # KSM is on unless the VM opts out; PVE's default needs no line
+    if cfg.get('allow_ksm', True) in (False, 0, '0'):
+        data['allow-ksm'] = 0
 
     if cfg.get('bios'):
         data['bios'] = _one_of(cfg['bios'], QEMU_BIOS, 'Firmware', 'bios')
@@ -1584,21 +1602,9 @@ def vm_create_params(vm_config, vmid):
         data['tpmstate0'] = tpm
         data.fields['tpmstate0'] = 'tpm_'
 
-    net = [_one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model', 'net_model'),
-           f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
-    if cfg.get('net_firewall'):
-        net.append('firewall=1')
-    if not _unset(cfg.get('net_tag')):
-        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
-    if cfg.get('net_macaddr'):
-        net.append(f"macaddr={_mac(cfg['net_macaddr'])}")
-    if not _unset(cfg.get('net_mtu')):
-        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 1, 65520, 'net_mtu')}")
-    if not _unset(cfg.get('net_rate')):
-        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
-    if cfg.get('net_disconnect'):
-        net.append('link_down=1')
-    data['net0'] = ','.join(net)
+    # "No network device" in PVE's wizard: no net0, and none in the boot order
+    if not cfg.get('net_none'):
+        data['net0'] = _vm_nic(cfg)
 
     # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
     # any media" gives it: an ISO can go in later without a new drive. cd_mode picks one of
@@ -1616,7 +1622,8 @@ def vm_create_params(vm_config, vmid):
     # VirtIO drivers ISO for Windows (secondary CD-ROM)
     if cfg.get('virtio_iso'):
         data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO', 'virtio_iso')},media=cdrom"
-    boot_order.append('net0')
+    if 'net0' in data:
+        boot_order.append('net0')
     data['boot'] = 'order=' + ';'.join(boot_order)
 
     if cfg.get('vga'):
@@ -1691,6 +1698,65 @@ def _drive_advanced(get, on_bus, what, fld):
     return opts
 
 
+_CPU_LIMIT = re.compile(r'[0-9]+(?:\.[0-9]{1,2})?')
+# pve-cpuset; a set that reaches past 8192 CPUs has PVE count up to it, no host has them
+_CPUSET = re.compile(r'[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*')
+
+
+def _cpu_limit(value, high, field='cpulimit'):
+    """A CPU limit as text, from 0 (none) to `high` with up to two decimals"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        num = None
+    elif isinstance(value, str):
+        num = float(value.strip()) if _CPU_LIMIT.fullmatch(value.strip()) else None
+    else:
+        num = float(value) if round(value, 2) == value else None
+    if num is None or not 0 <= num <= high:
+        raise CreateRefused(f'CPU limit must be a number from 0 to {high}, with up to two decimals', field)
+    return f'{num:.2f}'.rstrip('0').rstrip('.')
+
+
+def _cpuset(value, field='cpu_affinity'):
+    text = value.strip() if isinstance(value, str) else ''
+    ok = bool(_CPUSET.fullmatch(text))
+    for part in text.split(',') if ok else ():
+        low, _, high = part.partition('-')
+        ok = ok and int(low) <= int(high or low) < 8192
+    if not ok:
+        raise CreateRefused('CPU affinity must name host CPUs like 0,5,8-11: ranges from low to high, '
+                            'CPUs below 8192', field)
+    return text
+
+
+def _vm_nic(cfg):
+    """net0 of a new VM from the net_* fields"""
+    model = _one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model', 'net_model')
+    net = [model, f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    if cfg.get('net_firewall'):
+        net.append('firewall=1')
+    if not _unset(cfg.get('net_tag')):
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
+    if cfg.get('net_macaddr'):
+        net.append(f"macaddr={_mac(cfg['net_macaddr'])}")
+    if not _unset(cfg.get('net_mtu')):
+        mtu = _whole(cfg['net_mtu'], 'MTU', 1, 65520, 'net_mtu')
+        # qemu-server refuses to start a VirtIO NIC below the IP minimum; 1 is the bridge's
+        if 1 < mtu < 576:
+            raise CreateRefused("MTU is 1 (the bridge's) or from 576 to 65520", 'net_mtu')
+        net.append(f'mtu={mtu}')
+    if not _unset(cfg.get('net_rate')):
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
+    if not _unset(cfg.get('net_queues')):
+        queues = _whole(cfg['net_queues'], 'Multiqueue', 1, 64, 'net_queues')
+        # qemu-server gives packet queues to a VirtIO NIC only
+        if model != 'virtio':
+            raise CreateRefused('Multiqueue needs a VirtIO NIC', 'net_queues')
+        net.append(f'queues={queues}')
+    if cfg.get('net_disconnect'):
+        net.append('link_down=1')
+    return ','.join(net)
+
+
 def _cpu_flags(value):
     """'+a;-b' of {flag: '+' or '-'}, for the flags qemu-server lets a VM's own CPU config
     set; a flag left at its default ('' or None) is no part of it"""
@@ -1709,8 +1775,9 @@ def _cpu_flags(value):
 
 
 # the qemu-server releases that took these create parameters (debian/changelog); an older
-# node refuses the whole create
-QEMU_OPTIONS_SINCE = {'nested-virt': (9, 0, 27)}
+# node refuses the whole create. allow-ksm came with 9.0.27 for root@pam only, 9.0.30 let
+# every user with VM.Config.Memory set it
+QEMU_OPTIONS_SINCE = {'nested-virt': (9, 0, 27), 'allow-ksm': (9, 0, 30)}
 
 
 def qemu_options_refused(mgr, node, params):
@@ -1719,6 +1786,8 @@ def qemu_options_refused(mgr, node, params):
     wanted = []
     if re.search(r'[,;=][+-]nested-virt(?:;|$)', str(params.get('cpu') or '')):
         wanted.append(('nested-virt', 'The CPU flag nested-virt', 'cpu_flags'))
+    if 'allow-ksm' in params:
+        wanted.append(('allow-ksm', 'Turning KSM off for a VM', 'allow_ksm'))
     if not wanted:
         return
     from pegaprox.core import migration_tunnel
