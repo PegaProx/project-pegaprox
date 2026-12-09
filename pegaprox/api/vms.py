@@ -5245,9 +5245,10 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, newid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
-        else:
+        elif getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
             # MK Dec 2026 - without newid the clone took Proxmox VE's next ID below, wherever the
-            # tenant's range was: one with a range gets the lowest free ID of it, as a create does
+            # tenant's range was: one with a range gets the lowest free ID of it, as a create does.
+            # XCP-ng picks its own ID whatever we pass, so the quota hold keeps its next ID there
             newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
                                              'newid')
             if _nopick:
@@ -11510,14 +11511,20 @@ def create_cross_cluster_replication():
         from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
         _land = target_vmid or (None if source_cluster == target_cluster else vmid)
         if _land is None:
-            # MK Dec 2026 - a job inside one cluster took Proxmox VE's next ID at each run,
-            # wherever the tenant's range was: one with a range gets the lowest free ID of it,
-            # pinned to the job as a target_vmid given is
-            target_vmid, _nopick = _range_vmid_for(cluster_managers[target_cluster], target_cluster,
-                                                   _xu.get('tenant_id') or DEFAULT_TENANT_ID, 'target_vmid')
-            if _nopick:
-                return _nopick
-            _land = target_vmid
+            # MK Dec 2026 - a job inside one cluster takes Proxmox VE's next ID at each run,
+            # wherever the tenant's range is. An ID picked for the job now would hold nothing
+            # (a second job or a create takes it too, and the job then fails at every run), so
+            # a tenant with a range names the target ID itself
+            from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+            try:
+                _start, _end = tenant_vmid_range(_xu.get('tenant_id') or DEFAULT_TENANT_ID)
+            except TenantRangeUnknown:
+                return jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid'}), 403
+            if _start:
+                return jsonify({'error': f'Give the job a target VM ID in your range {_start}-{_end}',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid',
+                                'range': [_start, _end]}), 400
         _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
@@ -14672,8 +14679,8 @@ def _range_vmid_for(manager, cluster_id, tenant, field):
     """The VM ID of a new guest that names none, for a tenant: (vmid, None) with the lowest free
     ID of its range, (None, None) without a range (Proxmox VE's next ID stands), (None, refusal)
     when no pick is possible: 403 for a tenant table that cannot be read, as a given ID gets,
-    else nextid's 409 or 503. `field` is the body field the refusal names. A create, a clone and
-    a replication job inside one cluster take it. MK Dec 2026"""
+    else nextid's 409 or 503. `field` is the body field the refusal names. A create and a clone
+    take it. MK Dec 2026"""
     from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
     try:
         start, end = tenant_vmid_range(tenant)

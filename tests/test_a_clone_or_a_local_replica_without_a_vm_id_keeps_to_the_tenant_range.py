@@ -1,13 +1,16 @@
-"""A clone without newid, and a replication job inside one cluster without target_vmid, take a
-VM ID inside the caller's tenant range.
+"""A clone without newid takes a VM ID inside the caller's tenant range, and a replication job
+inside one cluster needs a target_vmid there.
 
 Both checked the range only for an ID the body named. Without one the clone took Proxmox VE's
 next ID and the local replication job asked /cluster/nextid at each run, wherever the
-tenant's range was. Now a tenant with a range gets the lowest ID of it that no guest has and
-Proxmox VE takes, the pick of nextid and of a create without an ID; the job keeps it as the
-target_vmid it would get when given one. A full range is a 409, guests that cannot be read a
-503, a tenant table that cannot be read a 403, all with code TENANT_VMID_RANGE and the field
-of the ID. Without a range, and for an admin, nothing changes.
+tenant's range was. Now a clone for a tenant with a range gets the lowest ID of it that no
+guest has and Proxmox VE takes, the pick of nextid and of a create without an ID. A full range
+is a 409, guests that cannot be read a 503, a tenant table that cannot be read a 403, all with
+code TENANT_VMID_RANGE and the field of the ID. XCP-ng picks its own ID, so its clone keeps
+the next ID as before. A local job is not given a picked ID: nothing would hold it for the
+job, a second job or a create would take it and the job would fail at every run. A tenant
+with a range names the target ID (400 without one). Without a range, and for an admin,
+nothing changes.
 
 A pinned job removes the replica of its last run before it clones into the ID again. That
 replica carries the source's name since its identity is restored (#646): the job's own tag is
@@ -113,6 +116,17 @@ def test_without_a_range_and_for_an_admin_the_clone_takes_the_next_id_as_before(
     assert m.get_next_vmid.call_count == 2
 
 
+def test_an_xcpng_clone_without_newid_keeps_the_next_id_its_hold_names(api, seed):
+    _ranged(seed)
+    u = api.as_user(seed.user('ranged_op', role='user', tenant_id='ranged'))
+    m = _guests(_clone_manager(api), [100, 1000])
+    m.cluster_type = 'xcpng'
+    r = _clone(u)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert m.get_next_vmid.called
+    assert m.clone_vm.call_args[1]['newid'] == 777
+
+
 # --- a replication job inside one cluster ---------------------------------------------------------
 
 LOCAL = {'source_cluster': CID, 'target_cluster': CID, 'vmid': 100, 'target_node': 'pve2'}
@@ -133,23 +147,27 @@ def _repl_op(api, seed, tenant='ranged'):
 
 
 @pytest.mark.parametrize('extra', [{}, {'target_vmid': None}, {'target_vmid': ''}, {'target_vmid': 0}], ids=repr)
-def test_a_local_job_without_target_vmid_is_pinned_inside_the_range(api, seed, extra):
+def test_a_local_job_of_a_ranged_tenant_without_target_vmid_is_refused(api, seed, extra):
     _ranged(seed)
-    _guests(_manager(api, CID), [100, 1000], pve_taken={1001})
+    _guests(_manager(api, CID), [100, 1000])
     r = _repl_op(api, seed).post('/api/cross-cluster-replications', json=dict(LOCAL, **extra))
-    assert r.status_code == 200, r.get_data(as_text=True)
-    assert _target_vmid(seed, r.get_json()['id']) == 1002
-
-
-@pytest.mark.parametrize('rows, status', [(list(range(1000, 1010)), 409), (None, 503)], ids=['full', 'unread'])
-def test_a_local_job_without_a_pick_is_refused(api, seed, rows, status):
-    _ranged(seed)
-    _guests(_manager(api, CID), rows)
-    r = _repl_op(api, seed).post('/api/cross-cluster-replications', json=LOCAL)
-    assert r.status_code == status, r.get_data(as_text=True)
+    assert r.status_code == 400, r.get_data(as_text=True)
     got = r.get_json()
-    assert got['code'] == 'TENANT_VMID_RANGE' and got['field'] == 'target_vmid' and '1000-1009' in got['error']
+    assert got['code'] == 'TENANT_VMID_RANGE' and got['field'] == 'target_vmid' and got['range'] == [1000, 1009]
+    assert '1000-1009' in got['error']
     assert _jobs(seed) == 0
+
+
+def test_two_local_jobs_of_a_ranged_tenant_each_keep_the_id_they_name(api, seed):
+    _ranged(seed)
+    _guests(_manager(api, CID), [100])
+    c = _repl_op(api, seed)
+    ids = []
+    for tgt in (1003, 1004):
+        r = c.post('/api/cross-cluster-replications', json=dict(LOCAL, target_vmid=tgt))
+        assert r.status_code == 200, r.get_data(as_text=True)
+        ids.append(_target_vmid(seed, r.get_json()['id']))
+    assert ids == [1003, 1004]
 
 
 def test_a_local_job_refuses_when_the_tenant_table_cannot_be_read(api, seed, monkeypatch):
