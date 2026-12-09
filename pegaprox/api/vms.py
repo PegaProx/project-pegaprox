@@ -14905,6 +14905,13 @@ def create_vm_api(cluster_id, node):
     'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),
     'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'
     (whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.
+
+    CD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console
+    on / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false
+    leaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type
+    pattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the
+    VM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out
+    as cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).
     """
     return _create_guest(cluster_id, node, 'qemu')
 

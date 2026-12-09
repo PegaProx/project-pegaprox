@@ -1226,6 +1226,19 @@ QEMU_DISK_FORMATS = ('raw', 'qcow2', 'vmdk')
 QEMU_DISK_CACHE = ('none', 'writethrough', 'writeback', 'unsafe', 'directsync')
 QEMU_NIC_MODELS = ('e1000', 'e1000-82540em', 'e1000-82544gc', 'e1000-82545em', 'e1000e', 'i82551', 'i82557b',
                    'i82559er', 'ne2k_isa', 'ne2k_pci', 'pcnet', 'rtl8139', 'virtio', 'vmxnet3')
+# qemu-server's ostype and bios enums, the 'type' pattern of its machine option (40 characters
+# at most; 'i440fx' is PegaProx's word for pc), the VM-specific CPU flags of CPUFlags.pm and
+# the cputype a CPU config starts with. A display goes out as its bare type, its options
+# (memory, clipboard) are the config dialog's
+QEMU_OSTYPES = ('l26', 'l24', 'win11', 'win10', 'win8', 'win7', 'wvista', 'w2k8', 'w2k3', 'w2k', 'wxp',
+                'solaris', 'other')
+QEMU_BIOS = ('seabios', 'ovmf')
+_QEMU_MACHINE = re.compile(r'i440fx|pc|pc(?:-i440fx)?-\d+(?:\.\d+)+(?:\+pve\d+)?(?:\.pxe)?|q35'
+                           r'|pc-q35-\d+(?:\.\d+)+(?:\+pve\d+)?(?:\.pxe)?|virt(?:-\d+(?:\.\d+)+)?(?:\+pve\d+)?')
+_QEMU_CPU_TYPE = re.compile(r'(?:custom-)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}')
+QEMU_VM_CPU_FLAGS = ('aes', 'amd-no-ssb', 'amd-ssbd', 'hv-evmcs', 'hv-tlbflush', 'ibpb', 'md-clear', 'nested-virt',
+                     'pcid', 'pdpe1gb', 'spec-ctrl', 'ssbd', 'virt-ssbd')
+_QEMU_VGA_TYPE = re.compile(r'[a-z][a-z0-9-]{0,15}')
 
 
 class CreateParams(dict):
@@ -1429,7 +1442,16 @@ def vm_create_params(vm_config, vmid):
     })
     _guest_placement(cfg, data)
     if cfg.get('cpu'):
+        # a property string of its own: a comma in the type added options (reported-model,
+        # flags outside the VM-specific set)
+        if not isinstance(cfg['cpu'], str) or not _QEMU_CPU_TYPE.fullmatch(cfg['cpu']):
+            raise CreateRefused('CPU type must be the name of a CPU model, like x86-64-v2-AES or host', 'cpu')
         data['cpu'] = cfg['cpu']
+    flags = _cpu_flags(cfg.get('cpu_flags'))
+    if flags:
+        if not data.get('cpu'):
+            raise CreateRefused('CPU flags need a CPU type', 'cpu')
+        data['cpu'] += f',flags={flags}'
     if cfg.get('cpu_affinity'):
         data['affinity'] = cfg['cpu_affinity']
     if cfg.get('numa'):
@@ -1452,10 +1474,12 @@ def vm_create_params(vm_config, vmid):
                     data['shares'] = shares
 
     if cfg.get('bios'):
-        data['bios'] = cfg['bios']
+        data['bios'] = _one_of(cfg['bios'], QEMU_BIOS, 'Firmware', 'bios')
     if cfg.get('ostype'):
-        data['ostype'] = cfg['ostype']
+        data['ostype'] = _one_of(cfg['ostype'], QEMU_OSTYPES, 'Guest OS type', 'ostype')
     machine = cfg.get('machine')
+    if machine and (not isinstance(machine, str) or len(machine) > 40 or not _QEMU_MACHINE.fullmatch(machine)):
+        raise CreateRefused('Machine must be a machine type like q35, pc or pc-q35-10.1+pve1', 'machine')
     if machine:
         # PVE takes pc, q35 or a pinned pc-i440fx-*/pc-q35-* version
         data['machine'] = 'pc' if machine in ('i440fx', 'pc') else machine
@@ -1516,7 +1540,9 @@ def vm_create_params(vm_config, vmid):
     if any(re.fullmatch(r'scsi\d+', k) for k in data):
         data['scsihw'] = scsi_hw
 
-    if cfg.get('bios') == 'ovmf':
+    # MK Dec 2026 - OVMF without an EFI disk is what PVE's wizard gives with "Add EFI Disk"
+    # unticked: the UEFI settings then last until the VM stops
+    if cfg.get('bios') == 'ovmf' and cfg.get('efi_disk', True) not in (False, 0, '0'):
         # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
         # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
         efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage', 'efi_storage')}:1,efitype=4m"
@@ -1527,6 +1553,7 @@ def vm_create_params(vm_config, vmid):
             efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format', 'efi_format')}"
         data['efidisk0'] = efi
         data.fields['efidisk0'] = 'efi_'
+    if cfg.get('bios') == 'ovmf':
         # q35 where no machine was chosen; OVMF runs on i440fx too, a choice of it stays
         if not machine:
             data['machine'] = 'q35'
@@ -1556,12 +1583,18 @@ def vm_create_params(vm_config, vmid):
     data['net0'] = ','.join(net)
 
     # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
-    # any media" gives it: an ISO can go in later without a new drive
+    # any media" gives it: an ISO can go in later without a new drive. cd_mode picks one of
+    # PVE's three (ISO, the node's physical drive, no media); without it an ISO given is used
     boot_order = [f'{bus}0', 'ide2']
-    if not cfg.get('iso') or cfg.get('iso') == 'none':
-        data['ide2'] = 'none,media=cdrom'
+    iso = cfg.get('iso')
+    cd_mode = cfg.get('cd_mode') or ('iso' if iso and iso != 'none' else 'none')
+    _one_of(cd_mode, ('iso', 'cdrom', 'none'), 'CD/DVD drive', 'cd_mode')
+    if cd_mode == 'iso':
+        if not iso or iso == 'none':
+            raise CreateRefused('Pick an ISO image for the CD/DVD drive, or no media', 'iso')
+        data['ide2'] = f"{_iso_volume(iso, 'ISO image', 'iso')},media=cdrom"
     else:
-        data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image', 'iso')},media=cdrom"
+        data['ide2'] = f'{cd_mode},media=cdrom'
     # VirtIO drivers ISO for Windows (secondary CD-ROM)
     if cfg.get('virtio_iso'):
         data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO', 'virtio_iso')},media=cdrom"
@@ -1569,9 +1602,11 @@ def vm_create_params(vm_config, vmid):
     data['boot'] = 'order=' + ';'.join(boot_order)
 
     if cfg.get('vga'):
+        if not isinstance(cfg['vga'], str) or not _QEMU_VGA_TYPE.fullmatch(cfg['vga']):
+            raise CreateRefused('Display must be a display type like std, qxl or serial0', 'vga')
         data['vga'] = cfg['vga']
         # a serial terminal as display needs the port behind it, PVE's dialog adds it the same way
-        serial = re.fullmatch(r'serial([0-3])', str(cfg['vga']).split(',')[0])
+        serial = re.fullmatch(r'serial([0-3])', cfg['vga'])
         if serial:
             data[f'serial{serial.group(1)}'] = 'socket'
     if cfg.get('agent'):
@@ -1582,6 +1617,47 @@ def vm_create_params(vm_config, vmid):
     if cfg.get('start'):
         data['start'] = '1'
     return data
+
+
+def _cpu_flags(value):
+    """'+a;-b' of {flag: '+' or '-'}, for the flags qemu-server lets a VM's own CPU config
+    set; a flag left at its default ('' or None) is no part of it"""
+    if value in (None, '', {}):
+        return ''
+    if not isinstance(value, dict):
+        raise CreateRefused('CPU flags must map a flag to + or -', 'cpu_flags')
+    out = []
+    for flag, sign in sorted(value.items()):
+        if sign in (None, ''):
+            continue
+        if flag not in QEMU_VM_CPU_FLAGS or sign not in ('+', '-'):
+            raise CreateRefused(f"CPU flags are {', '.join(QEMU_VM_CPU_FLAGS)}, each + or -", 'cpu_flags')
+        out.append(f'{sign}{flag}')
+    return ';'.join(out)
+
+
+# the qemu-server releases that took these create parameters (debian/changelog); an older
+# node refuses the whole create
+QEMU_OPTIONS_SINCE = {'nested-virt': (9, 0, 27)}
+
+
+def qemu_options_refused(mgr, node, params):
+    """Raises CreateRefused when the create parameters ask for something the node's
+    qemu-server does not know yet. A version that cannot be read refuses nothing."""
+    wanted = []
+    if re.search(r'[,;=][+-]nested-virt(?:;|$)', str(params.get('cpu') or '')):
+        wanted.append(('nested-virt', 'The CPU flag nested-virt', 'cpu_flags'))
+    if not wanted:
+        return
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get('qemu-server')
+    if have is None:
+        return
+    for key, what, field in wanted:
+        since = QEMU_OPTIONS_SINCE[key]
+        if tuple(have) < since:
+            raise CreateRefused(f"{what} needs qemu-server {'.'.join(map(str, since))} or newer on {node}, "
+                                f"which has {'.'.join(map(str, have))}", field)
 
 
 def _ct_mount_path(value, what, field=None):
@@ -17505,6 +17581,7 @@ echo "AGENT_INSTALLED_OK"
                 data = vm_create_params(vm_config, vmid)
                 create_storage_refused(self, node, data, 'qemu')
                 create_pool_refused(self, data)
+                qemu_options_refused(self, node, data)
                 ha = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, **e.body()}
