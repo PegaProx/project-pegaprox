@@ -103,6 +103,7 @@
     "pegaprox/api/changes.py",
     "pegaprox/api/clusters.py",
     "pegaprox/api/costs.py",
+    "pegaprox/api/create_openapi.py",
     "pegaprox/api/datacenter.py",
     "pegaprox/api/dr_drill.py",
     "pegaprox/api/drift.py",
