@@ -552,6 +552,106 @@ def test_a_lapsed_outage_fires_again_after_each_cooldown_and_is_never_counted_an
     assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + end * 3600)
 
 
+def test_a_cooldown_lowered_while_a_lapsed_outage_fires_neither_resolves_it_nor_counts_it_anew(db, clock, monkeypatch):
+    # the cooldown is 2 h when pbs has lapsed, an hour after that alert it is set to 5 minutes
+    from pegaprox.api.helpers import save_server_settings
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, 7200)
+
+    def each(s):
+        pve.pbs_fails = s >= 3600
+        if s == 26 * 3600:
+            assert save_server_settings({'alert_cooldown': 300})
+    loop.run(0, 27, each)
+    # the scans of the hour it was held back kept the count: it fires at once, and every 5 minutes
+    assert loop.fired() == [25 * 3600, *range(26 * 3600, 27 * 3600 + 1, 300)], loop.sent
+    assert '(backups on pbs not readable for 25 h, longer than the target)' in loop.sent[1][1], loop.sent[1]
+    assert _one_open_incident(loop), (loop.resolved, _incidents())
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)][0] == NOW + 3600
+
+
+def _node_list_fails(pve, start, minutes):
+    """pbs down from 1 h, and the node list of the cluster unreadable for `minutes` from `start` h."""
+    def each(s):
+        pve.pbs_fails = s >= 3600
+        pve.nodes_fail = start * 3600 <= s < start * 3600 + minutes * 60
+    return each
+
+
+def test_a_node_list_not_read_for_40_minutes_keeps_the_count_of_a_lapsed_outage_and_its_incident(db, clock, monkeypatch):
+    # nothing at all is read from 30:00 to 30:40 h, within the cooldown of 2 h after the alert
+    # of 29 h: pbs was never seen back, so its count goes on
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, 7200)
+    loop.run(0, 31, _node_list_fails(pve, 30, 40))
+    # the loop asked for the node list on every pass it was not read
+    assert set(range(30 * 3600, 30 * 3600 + 40 * 60, 60)) <= set(loop.scans)
+    assert loop.fired() == [h * 3600 for h in (25, 27, 29, 31)], loop.sent
+    assert '(backups on pbs not readable for 30 h, longer than the target)' in loop.sent[-1][1], loop.sent[-1]
+    assert _one_open_incident(loop), (loop.resolved, _incidents())
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + 31 * 3600)
+
+
+def test_a_node_list_not_read_for_40_minutes_starts_no_new_count_with_a_short_cooldown_either(db, clock, monkeypatch):
+    # the same with the cooldown of 5 minutes: the rule is evaluated on each of those passes
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, 300)
+    loop.run(0, 31, _node_list_fails(pve, 30, 40))
+    outage = range(30 * 3600, 30 * 3600 + 40 * 60, 60)
+    # while nothing is read the rule has no value and sends nothing (its incident goes quiet
+    # then, as that of any rule without a value)
+    assert all('could not be read' in loop.reasons[s] for s in outage), [loop.reasons[s] for s in outage]
+    assert not [s for s in loop.fired() if s in outage], loop.sent
+    # then the count goes on from 1 h, not from 30:40 h: it fires at once, and every 5 minutes
+    assert [s for s in loop.fired() if s >= 30 * 3600] == list(range(30 * 3600 + 40 * 60, 31 * 3600 + 1, 300)), loop.sent
+    assert '(backups on pbs not readable for 29 h, longer than the target)' in loop.sent[-5][1], loop.sent[-5]
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + 31 * 3600)
+
+
+def test_a_store_read_back_within_the_cooldown_and_down_again_counts_anew(db, clock, monkeypatch):
+    # pbs is down from 1 h, the rule fires at 25 h and waits out the cooldown of 2 h. pbs answers
+    # again from 26:00 to 26:50 h, backups are written to it all along, and then it is down again
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, 7200)
+
+    def each(s):
+        pve.pbs = [_pbs(100, 2, at=s / 3600), _pbs(101, 2, at=s / 3600)]
+        pve.pbs_fails = 3600 <= s < 26 * 3600 or s >= 26 * 3600 + 50 * 60
+    loop.run(0, 51, each)
+    # the scans within the cooldown read pbs back, so the second outage counts from 26:50 h:
+    # unknown at 27 h, not 26 h down, and lapsed 24 h after it began
+    assert loop.fired() == [25 * 3600, 50 * 3600 + 50 * 60], loop.sent
+    assert 'backup SLA unknown' in loop.reasons[27 * 3600], loop.reasons[27 * 3600]
+    assert '(backups on pbs not readable for 24 h, longer than the target)' in loop.sent[1][1], loop.sent[1]
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 26 * 3600 + 50 * 60, NOW + 51 * 3600)
+    # the incident of the first outage was resolved after it ended, the second one is open
+    assert len(loop.resolved) == 1 and 27 * 3600 < loop.resolved[0][0] < 30 * 3600, loop.resolved
+    assert [resolved is None for _, resolved in _incidents()] == [False, True], _incidents()
+
+
+def test_the_rules_of_a_cluster_in_their_cooldown_scan_it_once_a_pass(db, clock, monkeypatch):
+    # two SLA rules watch the cluster, and a guest has missed its backup
+    _store(7200, _sla_rule('compliance'), _sla_rule('breached', metric='backup_sla_breached_pct', operator='>', threshold=0))
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    loop = _Loop(monkeypatch, clock, mgr, pve)
+    # the node list does not answer at first: both rules are evaluated, the cluster asked once
+    pve.nodes_fail = True
+    loop.run(0, 0)
+    assert loop.sent == [] and pve.calls == ['/nodes'], pve.calls
+    # a minute later both fire on one scan
+    pve.nodes_fail = False
+    loop.run(1 / 60, 1 / 60)
+    assert len(loop.sent) == 2 and pve.calls.count('/nodes') == 2, (loop.sent, pve.calls)
+    scan = len(pve.calls)
+    # in their cooldown the scan is kept its ten minutes, nothing is read
+    loop.run(2 / 60, 10 / 60)
+    assert len(pve.calls) == scan, pve.calls
+    # then it is due, and the node list does not answer again: no scan is kept, and each pass
+    # asks for it once, not once per rule
+    pve.nodes_fail = True
+    for minute in range(11, 16):
+        loop.run(minute / 60, minute / 60)
+        assert pve.calls.count('/nodes') == minute - 8, (minute, pve.calls)
+    assert all(loop.reasons[s].startswith('cooldown') for s in range(2 * 60, 16 * 60, 60))
+
+
 @pytest.mark.parametrize('cooldown', [300, 7200, 86400])
 def test_the_gap_is_30_minutes_whatever_the_cooldown_of_the_sla_rule_that_watches_the_cluster(db, clock, cooldown):
     _store(cooldown, _sla_rule())
@@ -565,6 +665,20 @@ def test_the_gap_is_30_minutes_whatever_the_cooldown_of_the_sla_rule_that_watche
     # a second more is a new count, and that one goes on as well
     assert since(60 * 60 + 1) == NOW + 60 * 60 + 1
     assert since(90 * 60 + 1) == NOW + 60 * 60 + 1
+
+
+def test_a_scan_that_read_nothing_keeps_each_count_that_runs_going_and_starts_or_ends_none(clock):
+    cl._SLA_DOWN_SINCE[CID] = {('pbs', None): (NOW - 25 * 3600, NOW - 10 * 60),
+                               (None, 'pve2'): (NOW - 3 * 3600, NOW - 30 * 60),
+                               ('local', 'pve1'): (NOW - 5 * 3600, NOW - 31 * 60)}
+    cl._sla_nothing_read(SimpleNamespace(id=CID))
+    assert cl._SLA_DOWN_SINCE[CID] == {('pbs', None): (NOW - 25 * 3600, NOW),
+                                       (None, 'pve2'): (NOW - 3 * 3600, NOW),
+                                       # no scan found it failing for 31 minutes: that count has
+                                       # ended, the next scan that finds it so starts a new one
+                                       ('local', 'pve1'): (NOW - 5 * 3600, NOW - 31 * 60)}
+    cl._sla_nothing_read(SimpleNamespace(id='c-other'))
+    assert 'c-other' not in cl._SLA_DOWN_SINCE
 
 
 def _outage(pve, state, what, down):
