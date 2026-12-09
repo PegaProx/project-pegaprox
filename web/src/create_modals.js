@@ -379,12 +379,9 @@
                 const res = await onCreate(vmType, config.node, createPayload());
                 setLoading(false);
                 if (!res || res.ok !== false) return;
-                let message = res.error || t('creationFailed');
-                if (res.code === 'PVE_ROOT_REQUIRED') {
-                    if (!isQemu) setRootRefused(res.reason || 'not_root');
-                    message = `${message} ${pveRootReasonText(t, res.reason)}`;
-                }
-                setCreateError({ message, code: res.code || '' });
+                // the flags say in the UI's language what to do about a root refusal, next to them
+                if (res.code === 'PVE_ROOT_REQUIRED' && !isQemu) setRootRefused(res.reason || 'not_root');
+                setCreateError({ message: res.error || t('creationFailed'), code: res.code || '' });
             };
 
             // LW Dec 2026 - the VirtIO driver ISO of the node, the first ISO with virtio in its name

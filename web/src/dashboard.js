@@ -21703,8 +21703,8 @@
             };
 
             // LW Dec 2026 - the wizard gets the answer back ({ok, error, code, reason}) and shows a refusal
-            // inside itself; what did not go with a create that did (an HA add PVE refused) comes as
-            // a warning of its own
+            // inside itself, so no toast for it (one at the bottom covered the wizard's own footer);
+            // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own
             const handleCreateVm = async (vmType, node, config) => {
                 if (!selectedCluster) return { ok: false, error: t('connectionError') };
                 
@@ -21728,14 +21728,10 @@
                         return { ok: true };
                     } else if (response) {
                         const err = await response.json().catch(() => ({}));
-                        const error = PegaProxApiErrors.said(err, t('creationFailed'));
-                        addToast(error, 'error');
-                        return { ok: false, error, code: err.code || '', reason: err.reason || '' };
+                        return { ok: false, error: PegaProxApiErrors.said(err, t('creationFailed')), code: err.code || '', reason: err.reason || '' };
                     }
-                    addToast(t('connectionError'), 'error');
                     return { ok: false, error: t('connectionError') };
                 } catch (error) {
-                    addToast(t('connectionError'), 'error');
                     return { ok: false, error: t('connectionError') };
                 }
             };
