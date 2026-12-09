@@ -12,10 +12,10 @@
 # map), mounted read-only, the map takes no discard, the mount hangs, another node trims it
 # right now (busy), one did within 20 hours (done-elsewhere; a pass a slow part ended counts
 # for 6 hours, the rest of that night); then fstrim, in parts (slow when a part took too long
-# and ended the run). What came of it
-# goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx, while
-# root alone can change that directory and every one above it. A
-# .conf it cannot read whole is a failure of that datastore and the next one goes on.
+# and ended the run). What came of it goes to
+# /var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state for the status look of PegaProx, while
+# root alone can change that directory and every one above it. A .conf it cannot read whole
+# is a failure of that datastore and the next one goes on.
 # Exits 1 only when every datastore failed.
 #
 # NS Dec 2026
@@ -27,7 +27,7 @@ ROOT=${PEGAPROX_OCFS2_ROOT:-}
 PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 CONF_DIR=$ROOT/etc/pegaprox/ocfs2
-STATE_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
+STATE_DIR=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-trim
 # a day minus the timer's spread: tonight's run on another node counts, yesterday's does not
 FRESH=72000
 # a pass a slow part ended (<mountpoint>/.pegaprox-trim.open names it) holds the others back
@@ -232,9 +232,10 @@ FIRST=
 DONE=
 SIZE_TXT=
 # a file goes only into a directory that root alone can change, and so can every directory
-# above it: the service user of a PegaProx package on this node owns /var/lib/pegaprox, and
-# could put a link where the temporary file is and have root write through it. Under a test
-# root its owner stands for root, and the directories above that root are not looked at
+# above it: another user who could (the service user of a PegaProx package on this node owns
+# /var/lib/pegaprox, where the state lay up to node bundle 12) would put a link where the
+# temporary file is and have root write through it. Under a test root its owner stands for
+# root, and the directories above that root are not looked at
 root_only() {
     local cur=$ROOT owner=0 part how
     local -a parts

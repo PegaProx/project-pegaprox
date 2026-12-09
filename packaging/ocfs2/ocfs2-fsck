@@ -12,7 +12,7 @@
 # the slot map of the LUN saying no node has it mounted. fsck of an OCFS2 that is mounted
 # anywhere corrupts it.
 #
-# The result goes to /var/lib/pegaprox/ocfs2-fsck-<storeid>.result (KEY=value, written
+# The result goes to /var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result (KEY=value, written
 # whole, and only while root alone can change that directory and every one above it), the
 # output of fsck.ocfs2 to /var/log/pegaprox/ocfs2-fsck-<storeid>.log, the one before kept as
 # .log.1. A refusal writes STATE=refused with the reason and exits 2; fsck
@@ -55,7 +55,7 @@ if ! [[ $ID =~ $STOREID_RX ]] || [ "$ID" = domain ] || [ "$ID" = bundle ]; then
 fi
 MP=/mnt/pve/$ID
 DEV=/dev/disk/by-id/dm-uuid-mpath-
-RESULT=$ROOT/var/lib/pegaprox/ocfs2-fsck-$ID.result
+RESULT=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-fsck-$ID.result
 LOG=$ROOT/var/log/pegaprox/ocfs2-fsck-$ID.log
 
 # shellcheck disable=SC2317,SC2329 # read_conf calls these two by name
@@ -224,11 +224,12 @@ dlmfs_left() {
 
 # --- the result, whole or not at all ----------------------------------------------------
 # A file goes only into a directory that root alone can change, and so can every directory
-# above it: the service user of a PegaProx package installed on this node owns
-# /var/lib/pegaprox, and could put a link where the temporary file is and have root write
-# and open up the file it leads to. Where nobody else may add, remove or rename an entry, the
-# name mktemp gave stays its file until root renames it. Under a test root its owner stands
-# for root, and the directories above that root are not looked at
+# above it: another user who could (the service user of a PegaProx package on this node owns
+# /var/lib/pegaprox, where the result lay up to node bundle 12) would put a link where the
+# temporary file is and have root write and open up the file it leads to. Where nobody else
+# may add, remove or rename an entry, the name mktemp gave stays its file until root renames
+# it. Under a test root its owner stands for root, and the directories above that root are
+# not looked at
 root_only() {
     local cur=$ROOT owner=0 part how
     local -a parts
