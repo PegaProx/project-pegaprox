@@ -242,7 +242,7 @@ SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e'
            10: '896aa33b53965e87e7b10947e2d2bca9abd06a45fe65b2d2bb47f2a9ac7b597e',
            11: 'ea2e8686f78650302c34171652f3ec895fd2272325ef955bafaadb475e8c7440',
            12: '19671fd5b44d6c2d4b0e3e0c7ee941238f8706c9d5289e0e88a7c942596ce7dd',
-           13: '9f9d6264ec186cb7c17fbdc82337893101ea72f81a80f93d0c35b380cfe06da3'}
+           13: 'e81bedac766b3610360658f15f9dbf346a3f489a421ec34ca41d6af00834cce7'}
 
 
 def test_a_changed_node_script_comes_with_a_new_version():

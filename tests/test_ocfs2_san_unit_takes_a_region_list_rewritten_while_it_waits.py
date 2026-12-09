@@ -19,7 +19,7 @@ import os
 
 import pytest
 
-from _ocfs2_node import HB, PORTALS, TARGET, dm_of
+from _ocfs2_node import DATA, DATA_UUID, HB, PORTALS, TARGET, dm_of
 from _ocfs2_scripts import DOMAIN_ROW, ScriptNode
 from pegaprox.core import ocfs2_files as F
 
@@ -105,3 +105,57 @@ def test_files_that_stay_as_they_were_change_nothing(node):
     out = node.run_file('ocfs2-san', wait=6)
     assert out.returncode == 0, out.stdout
     assert 'changed' not in out.stdout and 'all 3 region LUNs' in out.stdout
+
+
+# --- a rewrite while the unit reads the pair at its start ------------------------------------
+# The pair was hashed only after both files were read: a rename that landed while they were
+# read (some 0.2 s with 200 nodes in cluster.conf) gave the hash of the new pair to the list of
+# the old one, so no round of the wait read them again. The pair is hashed before the first
+# read now.
+
+def _rewrite_at_first(node, command, cluster_conf, domain_conf):
+    """PegaProx renames the new pair into place at the first call of `command`, which then
+    runs as it would."""
+    st = node.state
+    for name, text in (('new-cluster.conf', cluster_conf), ('new-domain.conf', domain_conf)):
+        with open(os.path.join(st, name), 'w') as fh:
+            fh.write(text)
+    run = {'hostname': 'echo node1', 'sha256sum': f'exec "{node.real}/sha256sum" "$@"'}[command]
+    node.rec(command, f'''\
+        if [ ! -e "{st}/written" ]; then
+          touch "{st}/written"
+          cp "{st}/new-cluster.conf" "{node.path('etc/ocfs2/cluster.conf')}"
+          cp "{st}/new-domain.conf" "{node.path('etc/pegaprox/ocfs2/domain.conf')}"
+        fi
+        {run}
+    ''')
+
+
+def _hb3_on_the_data_lun():
+    """The pair once the region of hb3 moved to the data LUN, in format 2 as a region change writes it."""
+    regions = [dict(r) for r in DOMAIN_ROW['regions'] if r['wwid'] != HB[2]]
+    regions.append({'wwid': DATA, 'uuid': DATA_UUID, 'role': 'data', 'position': 3})
+    files = F.domain_files(dict(DOMAIN_ROW, regions=regions), TARGETS, held=['libc6', 'libglib2.0-0t64'], fmt=2)
+    return files[F.CLUSTER_CONF], files[F.DOMAIN_CONF]
+
+
+def test_a_pair_renamed_between_the_two_reads_is_read_again_and_taken(node):
+    # domain.conf is read before the host name, cluster.conf after it
+    os.symlink(f'../../{dm_of(1, HB[1])}', node.path(f'dev/disk/by-id/dm-uuid-mpath-{HB[1]}'))
+    start = F.domain_files(DOMAIN_ROW, TARGETS, held=['libc6', 'libglib2.0-0t64'], fmt=2)
+    node.f('etc/ocfs2/cluster.conf', start[F.CLUSTER_CONF])
+    node.f('etc/pegaprox/ocfs2/domain.conf', start[F.DOMAIN_CONF])
+    _rewrite_at_first(node, 'hostname', *_hb3_on_the_data_lun())
+    out = node.run_file('ocfs2-san', wait=6)
+    assert out.returncode == 0, out.stdout
+    assert 'domain.conf changed: waiting for the 3 region LUN(s) it names now' in out.stdout
+    assert 'all 3 region LUNs' in out.stdout
+
+
+def test_a_pair_renamed_after_the_reads_never_passes_for_the_one_read(node):
+    # hb2 is unmapped and the new pair drops it; the rename lands as the pair is hashed
+    _rewrite_at_first(node, 'sha256sum', *_without_hb2())
+    out = node.run_file('ocfs2-san', wait=6)
+    assert out.returncode == 0, out.stdout
+    assert 'all 2 region LUNs' in out.stdout
+    assert 'still missing' not in out.stdout
