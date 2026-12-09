@@ -14771,11 +14771,20 @@ def create_container_api(cluster_id, node):
 
     # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
     # rootfs and every mount point
-    from pegaprox.core.manager import ct_create_params, create_disk_gb, CreateRefused
+    from pegaprox.core.manager import ct_create_params, create_disk_gb, CreateRefused, ct_features_need_root
     try:
         _p = ct_create_params(ct_config, 100)
     except CreateRefused as e:
         return jsonify({'error': str(e), 'code': e.code}), 400
+    # feature flags other than nesting, and any on a privileged container, are root@pam's on PVE
+    # (check_ct_modify_config_perm). On a token or another user the create failed with PVE's raw
+    # permission error: it goes through a root@pam login where the cluster has one, as the
+    # features route does, and is refused with the reason where it has none
+    _root_what = ct_features_need_root(_p)
+    if _root_what:
+        _access = manager.pve_root_access()
+        if not _access.get('root'):
+            return _root_refusal(_access, _root_what)
 
     # NS #502 — tenant quota pre-flight (fail-open)
     # MK Oct 2026 - under the tenant's lock with a hold, as the VM twin above
@@ -14814,7 +14823,20 @@ def create_container_api(cluster_id, node):
         quota_release(_held)
         return jsonify({'error': _rmsg}), 403
 
-    result = manager.create_container(node, ct_config)
+    _priv = None
+    if _root_what:
+        _session, _priv, _refused = _session_as_root(manager, cluster_id, _access, 'LXC feature flags')
+        if _refused:
+            quota_release(_held)
+            return _refused
+        try:
+            result = manager.create_container(node, ct_config, session=_session)
+        finally:
+            if _priv is not None:
+                try: _priv.close()
+                except Exception: pass
+    else:
+        result = manager.create_container(node, ct_config)
 
     if result.get('success'):
         # Audit log
@@ -14827,7 +14849,9 @@ def create_container_api(cluster_id, node):
             quota_release(_held)        # one it cannot tell apart would count twice for hours
         # the name the container got: the create form sends it as `name` (manager.create_container)
         ct_name = ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}'))
-        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}", cluster=manager.config.name)
+        _via = ' (through a root@pam login)' if _priv is not None else ''
+        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}{_via}",
+                  cluster=manager.config.name)
         
         # Broadcast to all clients
         broadcast_action('create', 'lxc', str(vmid), {'node': node, 'name': ct_name}, cluster_id, user)

@@ -1606,6 +1606,20 @@ def ct_create_params(ct_config, vmid):
     return data
 
 
+def ct_features_need_root(params):
+    """What of the create parameters PVE lets only root@pam set, as the words of a refusal
+    ('Proxmox lets only root@pam ...'), None when anyone may: nesting alone on an unprivileged
+    container (VM.Allocate), every other flag and any flag on a privileged one root@pam only
+    (check_ct_modify_config_perm)."""
+    flags = [part.split('=', 1)[0] for part in str(params.get('features') or '').split(',') if part]
+    if not flags:
+        return None
+    if params.get('unprivileged') == '0':
+        return 'set feature flags on a privileged container'
+    others = [f for f in flags if f != 'nesting']
+    return f"set the container feature flags {', '.join(others)}" if others else None
+
+
 # the pve-container releases that took these mount point options (pve-manager 9.1.6 and 9.1.12
 # show them in the dialog)
 CT_MOUNT_OPTIONS_SINCE = {'keepattrs': (6, 1, 2), 'idmap': (6, 1, 6)}
@@ -17316,8 +17330,8 @@ echo "AGENT_INSTALLED_OK"
             return {'success': False, 'error': str(e)}
     
     
-    def create_container(self, node: str, ct_config: Dict) -> Dict[str, Any]:
-        
+    def create_container(self, node: str, ct_config: Dict, session=None) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for flags only root@pam may set"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -17347,7 +17361,11 @@ echo "AGENT_INSTALLED_OK"
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             self.logger.info(f"Creating container {vmid} on {node}")
-            response = self._api_post(url, data=data)
+            if session is not None:
+                response = session.post(url, data=data, timeout=self.api_timeout)
+                self._auto_capture_upid(response)
+            else:
+                response = self._api_post(url, data=data)
             
             if response.status_code == 200:
                 task_data = response.json()
