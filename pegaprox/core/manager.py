@@ -1210,6 +1210,15 @@ _PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:
 _NEW_VOLUME_SIZE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*[gG]?')
 _PLAIN_NUMBER = re.compile(r'[0-9]+(?:\.[0-9]+)?')
 
+# pve-access-control's verify_poolname (nested pools: three levels), pve-common's tag and
+# dns-name, the latter with the 63 characters a DNS label has
+_PVE_POOL_ID = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,2}')
+_PVE_TAG = re.compile(r'[a-z0-9_][a-z0-9_\-+.]*', re.I)
+_DNS_LABEL = r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+_DNS_NAME = re.compile(rf'{_DNS_LABEL}(?:\.{_DNS_LABEL})*')
+GUEST_TAGS_MAX = 64
+GUEST_NOTES_MAX = 8192      # the maxLength of description in qemu-server and pve-container
+
 # qemu-server's Drive.pm and Network.pm
 QEMU_BUS_SLOTS = {'scsi': 31, 'virtio': 16, 'sata': 6, 'ide': 4}
 QEMU_SCSI_HW = ('lsi', 'lsi53c810', 'virtio-scsi-pci', 'virtio-scsi-single', 'megasas', 'pvscsi')
@@ -1339,6 +1348,62 @@ def _ip(value, version, what, field=None):
         raise CreateRefused(f'{what} must be an IPv{version} address', field)
 
 
+def _dns_name(value, what, field):
+    if not isinstance(value, str) or len(value) > 255 or not _DNS_NAME.fullmatch(value):
+        raise CreateRefused(f'{what} must be a DNS name: labels of letters, digits and hyphens, '
+                            'at most 63 characters each, joined by dots', field)
+    return value
+
+
+def guest_tags(value):
+    """The tags of a new guest from a list, or a string split where PVE splits a tag list
+    (';', ',' or blanks). Each is a pve-tag; a repeated one counts once."""
+    if value in (None, '', []):
+        return []
+    if isinstance(value, str):
+        items = [t for t in re.split(r'[;,\s]+', value) if t]
+    elif isinstance(value, list) and all(isinstance(t, str) for t in value):
+        items = value
+    else:
+        raise CreateRefused('Tags must be a list of tags', 'tags')
+    tags = []
+    for tag in items:
+        if not _PVE_TAG.fullmatch(tag):
+            raise CreateRefused(f"Tag '{tag[:40]}' may hold letters, digits and _ + - . only, "
+                                "and starts with a letter, digit or _", 'tags')
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > GUEST_TAGS_MAX:
+        raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
+    return tags
+
+
+def _guest_placement(cfg, data):
+    """What a VM and a container share of PVE's General step: resource pool, tags, notes,
+    start/shutdown order and protection. Whether the pool exists is create_pool_refused's."""
+    pool = cfg.get('pool')
+    if pool not in (None, ''):
+        if not isinstance(pool, str) or not _PVE_POOL_ID.fullmatch(pool):
+            raise CreateRefused('Resource pool must be the name of a pool, like prod or team/web', 'pool')
+        data['pool'] = pool
+    tags = guest_tags(cfg.get('tags'))
+    if tags:
+        data['tags'] = ';'.join(tags)
+    notes = cfg.get('description')
+    if notes not in (None, ''):
+        if not isinstance(notes, str) or '\x00' in notes or len(notes) > GUEST_NOTES_MAX:
+            raise CreateRefused(f'Notes are text of at most {GUEST_NOTES_MAX} characters', 'description')
+        data['description'] = notes
+    # pve-startup-order: only the parts given, PVE's defaults for the rest
+    startup = [f"{part}={_whole(cfg[f'startup_{part}'], what, 0, 10 ** 9, f'startup_{part}')}"
+               for part, what in (('order', 'Start order'), ('up', 'Startup delay'), ('down', 'Shutdown timeout'))
+               if cfg.get(f'startup_{part}') not in (None, '')]
+    if startup:
+        data['startup'] = ','.join(startup)
+    if cfg.get('protection'):
+        data['protection'] = '1'
+
+
 def _guest_disks_list(cfg):
     extra = cfg.get('additional_disks')
     if extra is None:
@@ -1354,13 +1419,15 @@ def vm_create_params(vm_config, vmid):
     resource, aio on OCFS2) is up to create_vm."""
     cfg = vm_config if isinstance(vm_config, dict) else {}
     vmid = _whole(vmid, 'VM ID', 100, 999999999, 'vmid')
+    name = cfg.get('name')
     data = CreateParams({
         'vmid': vmid,
-        'name': cfg.get('name', f'vm-{vmid}'),
+        'name': f'vm-{vmid}' if name in (None, '') else _dns_name(name, 'Name', 'name'),
         'memory': _whole(_given(cfg, 'memory', 2048), 'Memory (MiB)', 16, field='memory'),
         'cores': _whole(_given(cfg, 'cores', 2), 'Cores', 1, field='cores'),
         'sockets': _whole(_given(cfg, 'sockets', 1), 'Sockets', 1, field='sockets'),
     })
+    _guest_placement(cfg, data)
     if cfg.get('cpu'):
         data['cpu'] = cfg['cpu']
     if cfg.get('cpu_affinity'):
@@ -1541,15 +1608,19 @@ def ct_create_params(ct_config, vmid):
     if cred_err:
         raise CreateRefused(cred_err, 'password' if cred_err.startswith('Password') else 'ssh_public_keys')
 
-    # MK: defaults are conservative, users can change later
+    # MK: defaults are conservative, users can change later. The portal sends the hostname as name
+    hostname = cfg.get('hostname')
+    if hostname in (None, ''):
+        hostname = cfg.get('name')
     data = CreateParams({
         'vmid': vmid,
-        'hostname': cfg.get('hostname', cfg.get('name', f'ct-{vmid}')),
+        'hostname': f'ct-{vmid}' if hostname in (None, '') else _dns_name(hostname, 'Hostname', 'hostname'),
         'ostemplate': template,
         'memory': _whole(_given(cfg, 'memory', 512), 'Memory (MiB)', 16, field='memory'),
         'swap': _whole(_given(cfg, 'swap', 512), 'Swap (MiB)', 0, field='swap'),
         'cores': _whole(_given(cfg, 'cores', 1), 'Cores', 1, field='cores'),
     })
+    _guest_placement(cfg, data)
     # only a password the caller chose, a key-only container gets none from us
     if password:
         data['password'] = password
@@ -1840,6 +1911,17 @@ def create_storage_refused(mgr, node, params, kind):
             takes = ', '.join(f for f in supported if f != 'subvol')
             raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}",
                                 _param_field(params, key, 'format'))
+
+
+def create_pool_refused(mgr, params):
+    """Raises CreateRefused when the create puts the guest into a resource pool the cluster's
+    pool list does not have. A list that cannot be read leaves it to PVE (check_pool_exist)."""
+    pool = params.get('pool')
+    if not pool:
+        return
+    pools = mgr.get_pools_strict()
+    if isinstance(pools, list) and pool not in {p.get('poolid') for p in pools if isinstance(p, dict)}:
+        raise CreateRefused(f"Resource pool '{pool}' is not a pool of this cluster", 'pool')
 
 
 def create_disk_gb(params):
@@ -17422,6 +17504,7 @@ echo "AGENT_INSTALLED_OK"
             try:
                 data = vm_create_params(vm_config, vmid)
                 create_storage_refused(self, node, data, 'qemu')
+                create_pool_refused(self, data)
                 ha = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, **e.body()}
@@ -17491,6 +17574,7 @@ echo "AGENT_INSTALLED_OK"
             try:
                 data = ct_create_params(ct_config, vmid)
                 create_storage_refused(self, node, data, 'lxc')
+                create_pool_refused(self, data)
                 ct_mount_options_refused(self, node, data)
                 ha = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
@@ -20363,6 +20447,19 @@ echo "AGENT_INSTALLED_OK"
             self.logger.error(f"Error getting pools: {e}")
             return []
     
+    def get_pools_strict(self):
+        """GET /pools as a list, None when it could not be read: a create must tell a cluster
+        without that pool from a list that did not come"""
+        try:
+            r = self._api_get(f"https://{self.host}:{self.api_port}/api2/json/pools")
+            if r.status_code != 200:
+                return None
+            data = r.json().get('data')
+            return data if isinstance(data, list) else None
+        except Exception as e:
+            self.logger.debug(f"Error reading pools: {e}")
+            return None
+
     def get_pool_members(self, pool_id: str) -> Dict:
         """Get pool details including members.
 

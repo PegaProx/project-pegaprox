@@ -14675,7 +14675,8 @@ def _create_preflight(cluster_id, kind, preview=False):
     config = request.json or {}
     if not isinstance(config, dict):
         return (jsonify({'error': 'Expected a JSON object'}), 400), None
-    refused = _start_after_create_refused(config, manager) or _ha_after_create_refused(config)
+    refused = (_start_after_create_refused(config, manager) or _ha_after_create_refused(config)
+               or _pool_on_create_refused(config))
     if refused:
         return refused, None
 
@@ -14826,6 +14827,10 @@ def _create_guest(cluster_id, node, kind):
         log_audit(user, 'container.create', f"Created CT {vmid} ({name}) on {node}{_via}",
                   cluster=manager.config.name)
     broadcast_action('create', kind, str(vmid), {'node': node, 'name': name}, cluster_id, user)
+    if (flight.params or {}).get('pool'):
+        # pool membership drives who reaches the guest
+        from pegaprox.utils.rbac import invalidate_pool_cache
+        invalidate_pool_cache(cluster_id)
     # NS: Push immediate update for live UI
     push_immediate_update(cluster_id, delay=0.5)
     return jsonify(result)
@@ -14866,6 +14871,20 @@ def _create_preview(cluster_id, node, kind):
     })
 
 
+def _pool_on_create_refused(config):
+    """403 when the new guest is to go into a resource pool for someone who may not put guests
+    into pools: the pool member route asks for pool.assign, a create was a way around it.
+    PVE itself checks that the pool exists and VM.Allocate on /vms/{vmid} or /pool/{pool}
+    for the cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict) or config.get('pool') in (None, ''):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'pool.assign'):
+        return None
+    return jsonify({'error': 'Putting the new guest into a resource pool needs the pool.assign permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'pool.assign'}), 403
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
 @require_auth(perms=["vm.create"])
 def create_vm_api(cluster_id, node):
@@ -14880,6 +14899,12 @@ def create_vm_api(cluster_id, node):
     create comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed
     gets ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection
     (its user or API token), as on its HA routes. POST .../qemu/preview runs the same checks.
+
+    General options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,
+    else 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),
+    'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),
+    'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'
+    (whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.
     """
     return _create_guest(cluster_id, node, 'qemu')
 
@@ -14898,7 +14923,8 @@ def create_container_api(cluster_id, node):
     PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
     Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
     PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
-    POST .../lxc/preview runs the same checks.
+    POST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and
+    'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.
     """
     return _create_guest(cluster_id, node, 'lxc')
 
