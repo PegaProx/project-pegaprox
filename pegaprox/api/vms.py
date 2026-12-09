@@ -14559,20 +14559,79 @@ def get_cluster_nodes_status_api(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/nextid', methods=['GET'])
 @require_auth(perms=['vm.view'])
 def get_next_vmid_for_node_api(cluster_id, node):
+    """The VM ID a new guest of the create dialog gets: {vmid, range}
+
+    range is [start, end] of the caller's tenant VMID range, null without one. With a range
+    the answer is the lowest ID in it no guest of the cluster has, none an ESXi migration or
+    portal create here holds, and Proxmox VE takes (/cluster/nextid?vmid=N); a full range is
+    a 409 {error, range}. Without one it is Proxmox VE's next ID.
+
+    ?vmid=N checks a typed ID: {vmid, free, in_range, range, reason}; free is null when
+    Proxmox VE gave no answer, reason says why one is not free. N that is no whole number from
+    100 to 999999999 is a 400. Only for callers who may create (the whole cluster): a confined
+    caller gets 403. MK Dec 2026
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
-    
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
-    
     manager = cluster_managers[cluster_id]
+    from pegaprox.core import target_vmid
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown, DEFAULT_TENANT_ID
+    try:
+        tid = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
+        start, end = tenant_vmid_range(tid)
+    except TenantRangeUnknown:
+        return jsonify({'error': 'Cannot read the tenant VMID range right now - check the server logs'}), 503
+    rng = [start, end] if start else None
+
+    raw = request.args.get('vmid')
+    if raw is not None:
+        # whether an ID is taken is a question about the whole cluster's guests
+        _cerr = require_unconfined(cluster_id)
+        if _cerr:
+            return _cerr
+        try:
+            vmid = target_vmid.parse(raw, 'vmid')
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        if vmid is None:
+            return jsonify({'error': 'vmid is a whole number from 100 to 999999999'}), 400
+        state, why = 'taken', f'VM ID {vmid} is in use on this cluster'
+        if not _vmid_in_use(manager, vmid) and vmid not in target_vmid.claimed(cluster_id):
+            state, why = target_vmid.ask(manager, vmid)
+        return jsonify({'vmid': vmid, 'free': None if state == 'unknown' else state == 'free',
+                        'in_range': not rng or start <= vmid <= end, 'range': rng,
+                        'reason': '' if state == 'free' else why})
+
+    if rng:
+        try:
+            rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
+        except Exception:
+            rows = None
+        if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
+            return jsonify({'error': 'The guests of the cluster could not be read, so no free VM ID in '
+                                     f'your range {start}-{end} could be picked', 'range': rng}), 503
+        for tries, vmid in enumerate(target_vmid.free_ids(rows, start, end, skip=target_vmid.claimed(cluster_id))):
+            if tries >= target_vmid.PICK_TRIES:
+                return jsonify({'error': f'No free VM ID found in your range {start}-{end}: the first '
+                                         f'{target_vmid.PICK_TRIES} the guest list shows as free are taken',
+                                'range': rng}), 409
+            state, why = target_vmid.ask(manager, vmid)
+            # the guest list names candidates, Proxmox VE confirms them; without its answer the
+            # candidate stands, the create asks again
+            if state in ('free', 'unknown'):
+                return jsonify({'vmid': vmid, 'range': rng})
+            if state == 'range':
+                return jsonify({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {why}',
+                                'range': rng}), 409
+        return jsonify({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}), 409
+
     result = manager.get_next_vmid()
-    
     if result.get('success'):
-        return jsonify({'vmid': result['vmid']})
-    else:
-        return jsonify(result), 400
+        return jsonify({'vmid': result['vmid'], 'range': None})
+    return jsonify(result), 400
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/templates', methods=['GET'])
