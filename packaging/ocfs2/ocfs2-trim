@@ -249,10 +249,21 @@ root_only() {
         if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
     done
 }
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
 # written and made 0644 through the one descriptor of the file mktemp made, then renamed
 put_state() {
     local id=$1 tmp err=${ERROR//[![:print:]]/?}
-    mkdir -p -- "$STATE_DIR" 2>/dev/null || { log "${STATE_DIR#"$ROOT"} cannot be made"; return 0; }
+    if root_only_up "$STATE_DIR"; then
+        mkdir -p -- "$STATE_DIR" 2>/dev/null || { log "${STATE_DIR#"$ROOT"} cannot be made"; return 0; }
+    fi
     if ! root_only "$STATE_DIR"; then
         log "${STATE_DIR#"$ROOT"} or a directory above it can be changed by another user than root; the state of $id is not written there"
         return 0

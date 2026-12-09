@@ -62,6 +62,15 @@ root_only() {
         if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
     done
 }
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
 marked() { [ -f "$MARK" ] && [ ! -L "$MARK" ] && root_only "${MARK%/*}"; }
 
 # shellcheck disable=SC2317,SC2329 # read_conf calls these two by name
@@ -372,7 +381,7 @@ fi
 tmp=
 if ! marked; then
     d=${MARK%/*}
-    if ! mkdir -p -- "$d" 2>/dev/null; then
+    if root_only_up "$d" && ! mkdir -p -- "$d" 2>/dev/null; then
         log "the marker ${MARK#"$ROOT"} cannot be written, HA maintenance is not requested; the retry timer tries again"
         exit 1
     fi

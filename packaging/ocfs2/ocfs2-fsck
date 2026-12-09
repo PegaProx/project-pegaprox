@@ -243,6 +243,15 @@ root_only() {
         if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
     done
 }
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
 OID=
 MODE=
 HOST=
@@ -252,7 +261,7 @@ START=
 # renamed into place
 put_result() {
     local tmp why=${3//[![:print:]]/?} d=${RESULT%/*}
-    mkdir -p -- "$d" 2>/dev/null || return 1
+    if root_only_up "$d"; then mkdir -p -- "$d" 2>/dev/null || return 1; fi
     if ! root_only "$d"; then
         log "${d#"$ROOT"} or a directory above it can be changed by another user than root; no result is written there"
         return 1
