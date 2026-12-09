@@ -211,9 +211,10 @@
                 swapUnit: 'MB',  // NS: unit selector for swap
                 ssh_public_keys: '',
                 
-                // Network (extended for LXC). Static with no address configures nothing, PVE's own
-                // start: a DHCPv6 nobody answers held Debian containers at boot
-                net_ip_type: 'static',    // dhcp, static, manual
+                // Network (extended for LXC). IPv4 on DHCP, so a container clicked through gets a network;
+                // IPv6 static with no address configures nothing: a DHCPv6 nobody answers held Debian
+                // containers at boot
+                net_ip_type: 'dhcp',      // dhcp, static, manual
                 net_ip6_type: 'static',   // dhcp, static, slaac, manual
                 net_ip6: '',
                 net_gw6: '',
