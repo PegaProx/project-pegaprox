@@ -1,0 +1,291 @@
+"""A node or storage the Backup SLA could not read leaves its guests unknown, not breached (#1416).
+
+A 2 node cluster with a quorum device: one node rebooted and the Backup SLA alert went off with
+"compliance 0.0 %". The alert scan counted every store it could not read as a store without
+backups (a node offline, a storage list that failed, a backup server that did not answer), so
+every guest without a backup found was breached, and the result was kept for ten minutes as if
+it were complete. The /backup-sla route said the same per guest ("no-backup").
+
+  a) alert: a node offline during the evaluation is no breach of its guests (nor of a guest HA
+     moved off it); the share is of the guests that were read, and no guest read is no value
+     at all (no alert)
+  b) alert: a backup storage that does not answer is no breach either
+  c) alert: a real missed backup still fires, also while another node is offline
+  d) alert: once the node is back the scan is read anew on the next tick, its guests count again
+  e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
+
+MK Dec 2026
+"""
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import pegaprox.background.alerts as al
+
+CID = 'c1416'
+NOW = int(time.time())
+
+
+class _Answer:
+    def __init__(self, status, data):
+        self.status_code, self._data = status, data
+        self.text = '' if status == 200 else str(data)
+
+    def json(self):
+        return {'data': self._data}
+
+
+def _pbs(vmid, hours):
+    return {'volid': f'pbs:backup/vm/{vmid}/2026-12-01T00:00:00Z', 'vmid': vmid, 'ctime': NOW - int(hours * 3600)}
+
+
+def _local(vmid, hours):
+    return {'volid': f'local:backup/vzdump-qemu-{vmid}-2026_12_01-00_00_00.vma.zst', 'vmid': vmid,
+            'ctime': NOW - int(hours * 3600)}
+
+
+class _Pve:
+    """pve1 and pve2, each with the shared store pbs and its own store local."""
+
+    def __init__(self, offline=(), pbs=(), local=None, pbs_fails=False, list_fails=()):
+        self.offline, self.pbs, self.local = set(offline), list(pbs), dict(local or {})
+        self.pbs_fails, self.list_fails = pbs_fails, set(list_fails)
+        self.nodes_fail = False
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None, **kw):
+        path = url.split('/api2/json', 1)[1]
+        self.calls.append(path)
+        if path == '/nodes':
+            if self.nodes_fail:
+                return _Answer(500, 'cluster not ready')
+            return _Answer(200, [{'node': n, 'status': 'offline' if n in self.offline else 'online'}
+                                 for n in ('pve1', 'pve2')])
+        node = path.split('/')[2]
+        if node in self.offline:
+            return _Answer(595, 'no route to host')
+        if path.endswith('/storage'):
+            if node in self.list_fails:
+                return _Answer(500, 'pveproxy is not ready')
+            return _Answer(200, [{'storage': 'pbs', 'type': 'pbs', 'content': 'backup', 'shared': 1, 'active': 1},
+                                 {'storage': 'local', 'type': 'dir', 'content': 'backup,iso', 'shared': 0, 'active': 1}])
+        if path.split('/')[4] == 'pbs':
+            return _Answer(500, "pbs: error fetching datastores - 500 Can't connect") if self.pbs_fails \
+                else _Answer(200, self.pbs)
+        return _Answer(200, self.local.get(node, []))
+
+
+def _guest(vmid, node):
+    return {'type': 'qemu', 'vmid': vmid, 'node': node, 'name': f'g{vmid}', 'status': 'running'}
+
+
+def _mgr(pve, guests, online=('pve1', 'pve2')):
+    state = {'online': set(online)}
+    mgr = SimpleNamespace(config=SimpleNamespace(name=CID, backup_sla_max_age_hours=24), host='pve', api_port=8006, id=CID,
+                          get_vm_resources=lambda: guests,
+                          get_node_status=lambda: {n: {'status': 'online' if n in state['online'] else 'offline'}
+                                                   for n in ('pve1', 'pve2')},
+                          _create_session=lambda: SimpleNamespace(get=pve.get))
+    return mgr, state
+
+
+@pytest.fixture
+def tick(db, monkeypatch):
+    """One alert tick of a cluster rule 'backup_sla_compliance_pct < 90': (sent alerts, last evaluation)."""
+    monkeypatch.setattr(al, 'load_server_settings', lambda: {})
+    monkeypatch.setattr(al, 'active_mutes', lambda: [])
+    monkeypatch.setattr(al, '_upsert_active_alert', lambda *a, **k: None)
+
+    def _tick(mgr, metric='backup_sla_compliance_pct', operator='<', threshold=90):
+        monkeypatch.setattr(al, 'cluster_managers', {CID: mgr})
+        monkeypatch.setattr(al, '_alert_last_sent', {})
+        monkeypatch.setattr(al, 'load_alerts_config', lambda: {'enabled': True, 'alerts': [
+            {'id': 'sla', 'cluster_id': CID, 'metric': metric, 'threshold': threshold, 'operator': operator,
+             'target_type': 'cluster', 'channels': ['email']}]})
+        sent, seen = [], {}
+        monkeypatch.setattr(al, 'dispatch_alert', lambda rule, data, *a, **k: sent.append(data) or (['email'], True, 'ok', ''))
+        monkeypatch.setattr(al, '_record_eval', lambda alert_id, **fields: seen.update(fields))
+        al.check_and_send_alerts()
+        return sent, seen
+    return _tick
+
+
+# --- a) a node offline -------------------------------------------------------------------------------
+
+def test_a_node_that_reboots_is_no_breach_of_its_guests(tick):
+    # 100 on pve1 backed up an hour ago; 101 on pve2, which reboots, has its backups on pve2's own store
+    pve = _Pve(offline=('pve2',), local={'pve1': [_local(100, 1)], 'pve2': [_local(101, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [], sent
+    # the share is of the guest that was read, and says so
+    assert seen.get('current_value') == 100.0, seen
+    assert '1 guest(s) not read' in seen.get('reason', ''), seen
+    # nothing was asked of the node that is down
+    assert not [c for c in pve.calls if c.startswith('/nodes/pve2/')], pve.calls
+
+
+def test_the_reported_case_a_backup_server_on_the_rebooting_node_is_no_value(tick):
+    # every guest backs up to PBS, and PBS does not answer while the node it runs on reboots:
+    # this was the "compliance 0.0 %" of the report
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 2)], pbs_fails=True)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [], sent
+    assert 'current_value' not in seen, seen
+    assert 'backup SLA unknown' in seen.get('reason', ''), seen
+
+
+def test_a_guest_moved_off_the_rebooting_node_is_unknown_not_without_a_backup(tick):
+    # HA moved 101 to pve1 for the reboot of pve2; its only backups lie on pve2's own store
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2)], local={'pve2': [_local(101, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+
+
+def test_a_storage_list_that_failed_leaves_its_node_unknown(tick):
+    # pve2 is listed online but its API does not answer yet (it is still booting)
+    pve = _Pve(list_fails=('pve2',), local={'pve1': [_local(100, 1)], 'pve2': [_local(101, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+
+
+# --- b) a storage that cannot be read ---------------------------------------------------------------
+
+@pytest.mark.parametrize('metric,operator,threshold', [('backup_sla_compliance_pct', '<', 90),
+                                                       ('backup_sla_breached_pct', '>', 0)])
+def test_a_backup_server_that_does_not_answer_is_no_breach(tick, metric, operator, threshold):
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)], pbs_fails=True)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr, metric, operator, threshold)
+    assert sent == [], sent
+    assert 'current_value' not in seen and 'backup SLA unknown' in seen.get('reason', ''), seen
+
+
+def test_a_guest_with_a_backup_found_elsewhere_stays_compliant_while_a_store_does_not_answer(tick):
+    pve = _Pve(pbs_fails=True, local={'pve1': [_local(100, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+
+
+# --- c) a real missed backup -------------------------------------------------------------------------
+
+def test_a_real_missed_backup_still_fires(tick):
+    # everything read: 101's newest backup is 30 h old against a target of 24 h
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr)
+    assert len(sent) == 1, seen
+    assert sent[0]['current_value'] == 50.0
+    assert 'not read' not in sent[0]['message'], sent[0]['message']
+
+
+def test_a_guest_never_backed_up_fires_when_everything_was_read(tick):
+    pve = _Pve(pbs=[_pbs(100, 2)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, _ = tick(mgr, 'backup_sla_breached_pct', '>', 0)
+    assert [a['current_value'] for a in sent] == [50.0]
+
+
+def test_a_real_missed_backup_fires_while_another_node_is_offline(tick):
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 30)], local={'pve2': [_local(102, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve2')], online=('pve1',))
+    sent, _ = tick(mgr)
+    assert len(sent) == 1
+    # of the two guests that were read one is in the target; 102 on pve2 is left out and said
+    assert sent[0]['current_value'] == 50.0
+    assert '(1 guest(s) not read, left out)' in sent[0]['message'], sent[0]['message']
+
+
+# --- d) the node is back -------------------------------------------------------------------------------
+
+def test_once_the_node_is_back_its_guests_count_again_on_the_next_tick(tick):
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2)], local={'pve2': [_local(101, 30)]})
+    mgr, state = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+    # within the ten minutes of the cached scan, nothing changed: no second scan
+    scans = pve.calls.count('/nodes')
+    tick(mgr)
+    assert pve.calls.count('/nodes') == scans
+    # pve2 is back: the scan is read anew, and 101's backup of 30 h is a breach now
+    pve.offline.clear()
+    state['online'].add('pve2')
+    sent, seen = tick(mgr)
+    assert pve.calls.count('/nodes') == scans + 1, pve.calls
+    assert [a['current_value'] for a in sent] == [50.0], seen
+
+
+def test_a_scan_that_could_not_read_the_node_list_is_no_value_not_the_scan_of_before(tick, monkeypatch):
+    # 100's newest backup is 23.5 h old, inside the 24 h target
+    pve = _Pve(pbs=[_pbs(100, 23.5)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+    # an hour later the scan is due again and the node list does not answer: the ages read an
+    # hour ago say nothing of the backups made since
+    real = time.time
+    monkeypatch.setattr(time, 'time', lambda: real() + 3600)
+    pve.nodes_fail = True
+    sent, seen = tick(mgr)
+    assert sent == [] and 'current_value' not in seen, (sent, seen)
+    assert 'could not be read' in seen.get('reason', ''), seen
+
+
+# --- e) the route ------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def admin(api, seed):
+    return api.as_user(seed.user('root_admin', role='admin'))
+
+
+def _route_cluster(api, pve, guests):
+    m = api.make_fake_manager(CID)
+    m.is_connected = True
+    m.host, m.api_port = 'pve.test', 8006
+    m.config.backup_sla_max_age_hours = 24
+    m.id = CID
+    m.get_vm_resources.return_value = guests
+    m._create_session = lambda: SimpleNamespace(get=pve.get)
+    api.set_manager(CID, m)
+
+
+def _states(body):
+    return {v['vmid']: v['sla_status'] for v in body['vms']}
+
+
+def test_the_route_lists_the_guests_of_an_offline_node_as_unknown(api, admin):
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 30)], local={'pve2': [_local(102, 1)]})
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve2'), _guest(103, 'pve2')])
+    r = admin.get(f'/api/clusters/{CID}/backup-sla')
+    assert r.status_code == 200, r.get_data(as_text=True)
+    body = r.get_json()
+    assert _states(body) == {'100': 'ok', '101': 'breached', '102': 'unknown', '103': 'unknown'}
+    assert body['summary']['unknown'] == 2 and body['summary']['breached'] == 1
+    # of the two guests that were read one is compliant
+    assert body['summary']['compliance_pct'] == 50.0
+    assert body['unread'] == [{'storage': None, 'node': 'pve2', 'error': 'the node is offline'}]
+
+
+def test_the_route_lists_guests_of_a_store_that_did_not_answer_as_unknown(api, admin):
+    pve = _Pve(pbs_fails=True, local={'pve1': [_local(100, 1), _local(101, 30)]})
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve2')])
+    body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
+    assert _states(body) == {'100': 'ok', '101': 'unknown', '102': 'unknown'}
+    assert body['summary']['compliance_pct'] == 100.0
+    # the answer keeps its shape: what was not read, never how the scan judged it
+    assert [sorted(u) for u in body['unread']] == [['error', 'node', 'storage']]
+    assert body['unread'][0]['storage'] == 'pbs'
+
+
+def test_the_route_still_says_breached_and_no_backup_when_everything_was_read(api, admin):
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)])
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve2'), _guest(102, 'pve2')])
+    body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
+    assert _states(body) == {'100': 'ok', '101': 'breached', '102': 'no-backup'}
+    assert body['summary']['unknown'] == 0 and body['unread'] == []
+    assert body['summary']['compliance_pct'] == round(100 / 3, 1)

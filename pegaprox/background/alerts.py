@@ -26,7 +26,6 @@ from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.api.helpers import load_server_settings, save_server_settings
 from pegaprox.utils.email import send_email
-from pegaprox.utils.concurrent import run_concurrent  # H5: parallel backup-store scan
 from pegaprox.background.alert_events import EVENT_METRICS, active_mutes, mute_for
 
 def load_alerts_config():
@@ -197,6 +196,71 @@ def dispatch_alert(rule, alert_data, subject, body, html_body, recipients):
     return selected, sent_anywhere, email_status, webhook_status
 
 
+# H5 (scale audit): the backup-store walk runs on the alert tick, so its result is kept this long
+# whether an alert fired or not. Backups change slowly
+_SLA_SCAN_TTL = 600
+
+
+def _backup_sla_scan(manager, seen):
+    """The backups of a cluster as the /backup-sla route reads them (one shared scan, bounded
+    by its deadlines), or None when its node list was not read."""
+    from pegaprox.api.clusters import _sla_newest, _sla_offline, _sla_scan
+    base = f"https://{manager.host}:{manager.api_port}/api2/json"
+    try:
+        nr = manager._create_session().get(f"{base}/nodes", timeout=10)
+        if nr.status_code != 200:
+            return None
+        listed = nr.json().get('data') or []
+        online = [n['node'] for n in listed if isinstance(n, dict) and n.get('status') == 'online']
+        found, unread = _sla_scan(manager, base, online)
+    except Exception as e:
+        logging.debug(f"[AlertCheck] backup_sla scan failed: {e}")
+        return None
+    return {'at': time.time(), 'seen': seen, 'online': online, 'unread': _sla_offline(listed) + unread,
+            'newest': _sla_newest(found)}
+
+
+def _backup_sla_value(manager, metric, per_node):
+    """(value, guests not read, why there is no value) of a backup SLA metric of a cluster.
+
+    MK Dec 2026 (#1416) - a node that reboots is no missed backup. The scan used to count a
+    store or node it could not read as "no backups there": while one node of two rebooted,
+    every guest without a backup found read as breached, the empty result was kept for ten
+    minutes as if it were complete, and compliance went to 0 %. Now a guest whose backups
+    were not read is unknown (_sla_judge), the value is the share of the guests that were
+    read, and no guest read at all is no value (no alert). A scan is read anew as soon as
+    the nodes that are online differ from the ones it saw, so a node that is back counts
+    again on the next tick."""
+    from pegaprox.api.clusters import _sla_judge
+    max_age = int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0)
+    if max_age <= 0:
+        return None, 0, 'no backup SLA target is set on this cluster'
+    seen = frozenset(n for n, st in (per_node or {}).items()
+                     if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
+    ent = getattr(manager, '_backup_sla_cache', None)
+    if not (isinstance(ent, dict) and time.time() - ent['at'] < _SLA_SCAN_TTL
+            and (not seen or seen == ent['seen'])):
+        ent = _backup_sla_scan(manager, seen)
+        if ent is None:
+            # never the scan of before: its ages are older than the backups are now
+            return None, 0, 'backup SLA not evaluated: the backups of this cluster could not be read'
+        manager._backup_sla_cache = ent
+    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['online'], ent['unread'],
+                        max_age, int(time.time()))
+    states = [state for _, state, _ in judged]
+    unknown = states.count('unknown')
+    known = len(states) - unknown
+    if not known:
+        if unknown:
+            return None, unknown, (f'backup SLA unknown: the backups of all {unknown} guest(s) lie on '
+                                   f'nodes or storages that were not read')
+        return None, 0, None
+    missed = states.count('breached') + states.count('no-backup')
+    if metric == 'backup_sla_breached_pct':
+        return round(100 * missed / known, 1), unknown, None
+    return round(100 * (known - missed) / known, 1), unknown, None
+
+
 def check_and_send_alerts():
     """Check all alert conditions and send notifications.
 
@@ -268,6 +332,7 @@ def check_and_send_alerts():
         # Get current value
         current_value = None
         target_name = target_id
+        sla_unknown, no_value = 0, None
 
         if cluster_id not in cluster_managers:
             _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
@@ -331,103 +396,7 @@ def check_and_send_alerts():
                         # the alerting pipeline. Threshold direction depends on
                         # which metric: breached_pct >= X (warn when too many
                         # behind), compliance_pct <= Y (warn when below floor).
-                        try:
-                            from pegaprox.api.clusters import get_backup_sla as _ignored  # ensure import resolves
-                            # We can't call the Flask endpoint directly from a thread.
-                            # Inline the same evaluation: threshold + storage scan.
-                            import time as _t
-                            max_age = int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0)
-                            if max_age > 0:
-                                _now = int(_t.time())
-                                _max_s = max_age * 3600
-                                vms = manager.get_vm_resources() or []
-                                # H5 (scale audit): the backup-store walk (per node →
-                                # per backup storage → /content) is serial and can take
-                                # minutes on big PBS/NFS stores; backups change slowly, so
-                                # re-running it on every 60s alert tick stalled the whole
-                                # alert loop. Cache the last-backup map (10-min TTL,
-                                # regardless of whether an alert fired) + fan the per-node
-                                # walk out over the pool.
-                                _bk_ent = getattr(manager, '_backup_sla_cache', None)
-                                last_bk = None
-                                if _bk_ent and (_t.time() - _bk_ent[0]) < 600:
-                                    last_bk = _bk_ent[1]
-                                else:
-                                    _fresh = {}
-                                    _scan_ok = False
-                                    try:
-                                        sess = manager._create_session()
-                                        nr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes", timeout=10)
-                                        nodes = [n['node'] for n in (nr.json().get('data') or [])
-                                                 if n.get('status') == 'online'] if nr.status_code == 200 else []
-
-                                        def _scan_node(nd):
-                                            out = {}
-                                            try:
-                                                sr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{nd}/storage", timeout=10)
-                                                if sr.status_code != 200:
-                                                    return out
-                                                for st in sr.json().get('data') or []:
-                                                    if 'backup' not in (st.get('content') or ''): continue
-                                                    sname = st.get('storage')
-                                                    if not sname: continue
-                                                    try:
-                                                        cr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{nd}/storage/{sname}/content",
-                                                                      params={'content': 'backup'}, timeout=(5, 30))
-                                                    except Exception:
-                                                        continue
-                                                    if cr.status_code != 200: continue
-                                                    for it in cr.json().get('data') or []:
-                                                        ts = int(it.get('ctime') or 0)
-                                                        vmid = str(it.get('vmid') or '')
-                                                        if not ts or not vmid: continue
-                                                        volid = (it.get('volid') or '').split(':', 1)[-1]
-                                                        vt = 'qemu' if 'qemu' in volid or '/vm/' in volid else \
-                                                             'lxc' if 'lxc' in volid or '/ct/' in volid else ''
-                                                        if not vt: continue
-                                                        k = (vt, vmid)
-                                                        if k not in out or ts > out[k]:
-                                                            out[k] = ts
-                                            except Exception:
-                                                pass
-                                            return out
-
-                                        for _res in run_concurrent([lambda n=nd: _scan_node(n) for nd in nodes], timeout=120):
-                                            if not _res: continue
-                                            for k, ts in _res.items():
-                                                if k not in _fresh or ts > _fresh[k]:
-                                                    _fresh[k] = ts
-                                        # R1 (regression fix): only authoritative if we actually reached
-                                        # the cluster. Caching an empty map from a failed/zero-node walk
-                                        # fired a false "100% breached" SLA alert for the full 10-min TTL.
-                                        _scan_ok = (nr.status_code == 200 and bool(nodes))
-                                    except Exception:
-                                        _scan_ok = False
-                                    if _scan_ok:
-                                        last_bk = _fresh
-                                        manager._backup_sla_cache = (_t.time(), _fresh)
-                                    elif _bk_ent:
-                                        last_bk = _bk_ent[1]  # fall back to last good result, never alert on bad data
-                                    # else: scan failed + no prior result → last_bk stays None → skip eval this tick
-                                if last_bk is not None:
-                                    breached = 0
-                                    ok_cnt = 0
-                                    total = 0
-                                    for r in vms:
-                                        if r.get('type') not in ('qemu', 'lxc'): continue
-                                        total += 1
-                                        ts = last_bk.get((r.get('type'), str(r.get('vmid', ''))), 0)
-                                        if not ts or (_now - ts) >= _max_s:
-                                            breached += 1
-                                        else:
-                                            ok_cnt += 1
-                                    if total > 0:
-                                        if metric == 'backup_sla_breached_pct':
-                                            current_value = round(100 * breached / total, 1)
-                                        else:
-                                            current_value = round(100 * ok_cnt / total, 1)
-                        except Exception as _e:
-                            logging.debug(f"[AlertCheck] backup_sla eval failed: {_e}")
+                        current_value, sla_unknown, no_value = _backup_sla_value(manager, metric, per_node)
                     try:
                         target_name = manager.config.name
                     except Exception:
@@ -478,7 +447,7 @@ def check_and_send_alerts():
                 continue
         
         if current_value is None:
-            _record_eval(alert_id, reason=f"metric '{metric}' returned no value for {target_type} '{target_id}'",
+            _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
             logging.info(f"[AlertCheck]   skip {alert_id}: {target_type} '{target_id}' / {metric} → no value")
             continue
@@ -504,6 +473,9 @@ def check_and_send_alerts():
             _val_display = {0: 'OK', 1: 'WARNING', 2: 'CRITICAL'}.get(int(current_value), str(current_value))
         else:
             _val_display = f"{current_value:.1f}{unit}"
+        if sla_unknown:
+            # the share is of the guests whose backups were read (#1416)
+            _val_display += f" ({sla_unknown} guest(s) not read, left out)"
 
         if not triggered:
             _record_eval(alert_id, reason=f'below threshold ({metric}={_val_display} {operator} {threshold}{unit} → false)',
