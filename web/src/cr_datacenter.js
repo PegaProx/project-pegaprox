@@ -882,6 +882,9 @@
                           : n.devices.some(d => d.status === 'degraded') ? 'warning' : 'success';
                       return <CrBadge tone={tone}>{crFill(t('crDcMpPathsOf'), { a, t: all })}</CrBadge>;
                   } },
+                // a row opens its devices, as the other tables that open a row say
+                { key: 'chev', label: '', menuLabel: t('crDcMpDevices'), width: 36, sortable: false, resizable: false,
+                  render: n => <span className="cr-dc-mp-chev" aria-hidden="true">{open[n.name] ? <Icons.ChevronUp /> : <Icons.ChevronDown />}</span> },
             ];
             const detail = (n) => (
                 <div className="cr-dc-mp-detail">
@@ -906,34 +909,43 @@
                     {!n.devices.length && !n.error && <p className="cr-muted">{t('crDcMpNoDevices')}</p>}
                 </div>
             );
+            // a panel with the strip header of the storage table above it, so the two blocks of the page
+            // read alike: the title in capitals, the badge and a line of what it is, the actions right
             return (
-                <CrNcSection id="dc-mpath" title={t('crDcMpTitle')} desc={t('crDcMpDesc')} badge={badge}
-                    actions={(
-                        <>
+                <section className="cr-panel cr-dc-mp-panel" data-cr-dc-mpath="" aria-label={t('crDcMpTitle')}>
+                    <header className="cr-panel-header">
+                        <div className="cr-dc-mp-titleline">
+                            <h3 className="cr-panel-title">{t('crDcMpTitle')}</h3>
+                            {badge}
+                            <span className="cr-table-sub cr-dc-mp-desc" title={t('crDcMpDesc')}>{t('crDcMpDesc')}</span>
+                        </div>
+                        <div className="cr-panel-actions">
                             <CrButton icon={loading ? <span className="cr-spinner" /> : <Icons.RefreshCw />} onClick={onRefresh} disabled={loading}
                                 data-cr-dc-mp-refresh="">{t('refresh')}</CrButton>
                             <CrButton variant={st && num(sum.nodes_with_multipath) === 0 ? 'primary' : 'default'} icon={<Icons.Zap />} onClick={onSetup}
                                 data-cr-dc-mp-setup="">{t('crDcMpSetup')}</CrButton>
-                        </>
-                    )}>
-                    {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" /> : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
-                        <div className="cr-dc-mp">
-                            <div className="cr-stat-row cr-dc-mp-stats">
-                                <CrStat id="mp-nodes" label={t('nodes')} value={fig(sum.nodes_with_multipath)} sub={t('crDcMpNodesWith')}
-                                    unit={num(sum.total_nodes) !== null ? `/ ${sum.total_nodes}` : null} />
-                                <CrStat id="mp-devices" label={t('crDcMpDevices')} value={fig(total)} />
-                                <CrStat id="mp-healthy" label={t('crDcHealthy')} value={fig(sum.healthy_devices)} />
-                                <CrStat id="mp-degraded" label={t('crDcDegraded')} value={fig(degraded)} tone={degraded ? 'warning' : undefined} />
-                                <CrStat id="mp-failed" label={t('crDcMpFailed')} value={fig(failed)} tone={failed ? 'error' : undefined} />
-                            </div>
-                            {Array.isArray(st.name_conflicts) && st.name_conflicts.length > 0 && (
-                                <CrNcState id="dc-mp-names" kind="warning">{t('mpNameConflict').replace('{names}', () => st.name_conflicts.join(', '))}</CrNcState>
-                            )}
-                            <CrTable id="dc-mpath-nodes" columns={columns} rows={nodes} rowKey={n => n.name} rowHeight={30}
-                                columnMenu={false} ariaLabel={t('crDcMpTitle')}
-                                onRowClick={n => setOpen(o => ({ ...o, [n.name]: !o[n.name] }))} expanded={open} renderExpanded={detail} />
                         </div>
-                    )}
-                </CrNcSection>
+                    </header>
+                    <div className="cr-dc-mp-body">
+                        {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" /> : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
+                            <div className="cr-dc-mp">
+                                <div className="cr-stat-row cr-dc-mp-stats">
+                                    <CrStat id="mp-nodes" label={t('nodes')} value={fig(sum.nodes_with_multipath)} sub={t('crDcMpNodesWith')}
+                                        unit={num(sum.total_nodes) !== null ? `/ ${sum.total_nodes}` : null} />
+                                    <CrStat id="mp-devices" label={t('crDcMpDevices')} value={fig(total)} />
+                                    <CrStat id="mp-healthy" label={t('crDcHealthy')} value={fig(sum.healthy_devices)} />
+                                    <CrStat id="mp-degraded" label={t('crDcDegraded')} value={fig(degraded)} tone={degraded ? 'warning' : undefined} />
+                                    <CrStat id="mp-failed" label={t('crDcMpFailed')} value={fig(failed)} tone={failed ? 'error' : undefined} />
+                                </div>
+                                {Array.isArray(st.name_conflicts) && st.name_conflicts.length > 0 && (
+                                    <CrNcState id="dc-mp-names" kind="warning">{t('mpNameConflict').replace('{names}', () => st.name_conflicts.join(', '))}</CrNcState>
+                                )}
+                                <CrTable id="dc-mpath-nodes" columns={columns} rows={nodes} rowKey={n => n.name} rowHeight={30}
+                                    columnMenu={false} ariaLabel={t('crDcMpTitle')}
+                                    onRowClick={n => setOpen(o => ({ ...o, [n.name]: !o[n.name] }))} expanded={open} renderExpanded={detail} />
+                            </div>
+                        )}
+                    </div>
+                </section>
             );
         }

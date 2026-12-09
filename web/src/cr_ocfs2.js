@@ -1650,8 +1650,10 @@
         // --- what the wizard and the datastore dialog pick from -------------------------------------
 
         // a LUN of GET /luns in a body of its own: one line with its size, who makes it, its paths
-        // and whether it can be used; the paths per node and every refusal once a click away
-        function CrOcLunRow({ lun, nodes, control, extra }) {
+        // and whether it can be used; the paths per node and every refusal once a click away. A
+        // dialog that takes a LUN for a reason of its own (a former heartbeat LUN) names it in tag,
+        // which stands instead of free or refused
+        function CrOcLunRow({ lun, nodes, control, extra, tag }) {
             const { t } = useTranslation();
             const [open, setOpen] = useState(false);
             const per = lun.nodes && typeof lun.nodes === 'object' ? lun.nodes : {};
@@ -1665,6 +1667,7 @@
             });
             const on = paths.filter(p => p.there).length;
             const refusals = lun.eligible !== true ? crOcLunRefusals(lun.refusals) : [];
+            const kind = tag ? 'tag' : lun.eligible === true ? 'free' : 'refused';
             const worst = refusals[0];
             const why = !worst ? '' : crOcLunWhy(worst.code) ? t(crOcLunWhy(worst.code)) : crOcCodeKey(worst.code) ? t(crOcCodeKey(worst.code)) : worst.message;
             return (
@@ -1687,16 +1690,18 @@
                         </td>
                         <td>
                             <span className="cr-oc-row cr-oc-line">
-                                {lun.eligible === true ? <CrBadge tone="success">{t('ocfs2LunFree')}</CrBadge> : (
-                                    <>
-                                        <CrBadge tone="error">{t('ocfs2LunRefused')}</CrBadge>
-                                        {why && <span className="cr-oc-why" data-cr-oc-lun-why="" title={worst.all.join('\n')}>{why}</span>}
-                                        {refusals.length > 1 && <span className="cr-muted">{`+${refusals.length - 1}`}</span>}
-                                    </>
-                                )}
+                                <span data-cr-oc-lun-badge={kind}>
+                                    {kind === 'tag' ? <CrBadge tone="info">{tag}</CrBadge>
+                                        : kind === 'free' ? <CrBadge tone="success">{t('ocfs2LunFree')}</CrBadge>
+                                            : <CrBadge tone="error">{t('ocfs2LunRefused')}</CrBadge>}
+                                </span>
+                                {why && <span className="cr-oc-why" data-cr-oc-lun-why="" title={worst.all.join('\n')}>{why}</span>}
+                                {refusals.length > 1 && <span className="cr-muted">{`+${refusals.length - 1}`}</span>}
+                                {/* with refusals it counts them; without, it opens the paths per node */}
                                 <CrButton variant="ghost" className="cr-btn-xs" aria-expanded={open} onClick={() => setOpen(o => !o)} data-cr-oc-lun-more={lun.wwid}
-                                    title={t('ocfs2PathsAndReasons')} icon={open ? <Icons.ChevronUp /> : <Icons.ChevronDown />}>
-                                    {crFill(t('ocfs2LunDetails'), { n: refusals.length })}
+                                    title={refusals.length ? t('ocfs2PathsAndReasons') : paths.map(p => p.word).join('\n')}
+                                    icon={open ? <Icons.ChevronUp /> : <Icons.ChevronDown />}>
+                                    {refusals.length ? crFill(t('ocfs2LunDetails'), { n: refusals.length }) : t('ocfs2LunPathsCol')}
                                 </CrButton>
                             </span>
                         </td>
@@ -1720,7 +1725,7 @@
             );
         }
 
-        function CrOcLunTable({ id, luns, nodes, render, extra }) {
+        function CrOcLunTable({ id, luns, nodes, render, extra, tag }) {
             const { t } = useTranslation();
             return (
                 <div className="cr-table-scroll">
@@ -1743,7 +1748,8 @@
                                 <th>{t('ocfs2LunUsable')}</th>
                             </tr>
                         </thead>
-                        {luns.map(l => <CrOcLunRow key={l.wwid} lun={l} nodes={nodes} control={render(l)} extra={extra ? extra(l) : null} />)}
+                        {luns.map(l => <CrOcLunRow key={l.wwid} lun={l} nodes={nodes} control={render(l)} extra={extra ? extra(l) : null}
+                                                   tag={tag ? tag(l) : null} />)}
                     </table>
                 </div>
             );
@@ -1969,13 +1975,17 @@
                           ) : one(r, r.next, r.nextState, r.nextSource, '')}
                       </span>
                   ) },
-                { key: 'pin', label: t('ocfs2KqPin'), width: 130, sortValue: r => (r.pin ? crOcPinLine(t, r.pin) : ''),
-                  render: r => (
-                      <span data-cr-oc-kernel-pin={r.pin ? r.pin.by || 'set' : ''} title={r.pin ? crOcPinLine(t, r.pin) : undefined}
-                          className={r.pin && r.pin.by !== 'admin' ? '' : 'cr-muted'}>
-                          {r.pin ? crOcPinLine(t, r.pin) : t('none')}
-                      </span>
-                  ) },
+                // the pinned kernel in full; who pinned it and why is the title
+                { key: 'pin', label: t('ocfs2KqPin'), width: 150, sortValue: r => (r.pin ? crOcPinLine(t, r.pin) : ''),
+                  render: r => {
+                      const k = r.pin ? r.pin.kernel || r.pin.once || '' : '';
+                      return (
+                          <span data-cr-oc-kernel-pin={r.pin ? r.pin.by || 'set' : ''} title={r.pin ? crOcPinLine(t, r.pin) : undefined}
+                              className={r.pin && r.pin.by !== 'admin' ? '' : 'cr-muted'}>
+                              {k ? <span className="cr-mono">{k}</span> : r.pin ? crOcPinLine(t, r.pin) : t('none')}
+                          </span>
+                      );
+                  } },
             ];
             return (
                 <div data-cr-oc-kernel-table={id}>
@@ -2822,7 +2832,7 @@
                 );
             };
             return (
-                <CrUpdDialog id="oc-ds-options" title={crFill(t('ocfs2DsOptionsTitle'), { storeid: ds.storeid })} wide busy={busy} onCancel={onClose}
+                <CrUpdDialog id="oc-ds-options" title={crFill(t('ocfs2DsOptionsTitle'), { storeid: ds.storeid })} busy={busy} onCancel={onClose}
                     footer={(
                         <>
                             <CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close="ds-options">{t('cancel')}</CrButton>
@@ -3187,21 +3197,23 @@
             if (!mine) return null;
             return (
                 <span className="cr-oc-acts" {...crOcCellStop}>
+                    {/* one icon slot before the menu, as the gear and the bin of the Storage table */}
                     {gate.write && missing && !off && (
-                        <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-missing={sid} title={t('ocfs2MountMissing')}
+                        <button type="button" className="cr-icon-btn" data-cr-oc-mount-missing={sid} title={t('ocfs2MountMissing')}
+                            aria-label={`${t('ocfs2MountShort')} ${sid}`}
                             onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', form: { storeid: sid }, label: sid })}>
-                            {t('ocfs2MountShort')}
-                        </CrButton>
+                            <span className="cr-ico" aria-hidden="true"><Icons.Play /></span>
+                        </button>
                     )}
                     {again && (
-                        <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-again={sid} data-cr-oc-release={release ? '1' : '0'}
-                            title={t('ocfs2MountAgain')}
+                        <button type="button" className="cr-icon-btn" data-cr-oc-mount-again={sid} data-cr-oc-release={release ? '1' : '0'}
+                            title={t('ocfs2MountAgain')} aria-label={`${t('ocfs2MountAgain')} ${sid}`}
                             onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', label: sid,
                                                     form: release ? { storeid: sid, release: true } : { storeid: sid },
                                                     texts: { title: 'ocfs2MountAgainTitle', intro: 'ocfs2MountAgainIntro',
                                                              warn: release ? 'ocfs2MountReleaseWarn' : '' } })}>
-                            {t('ocfs2MountShort')}
-                        </CrButton>
+                            <span className="cr-ico" aria-hidden="true"><Icons.Play /></span>
+                        </button>
                     )}
                     <CrOcMenu id={sid} items={menu} />
                 </span>
@@ -3210,7 +3222,7 @@
 
         // the panel of one datastore, beside the list: its state and actions, space, mounts, upkeep,
         // the options its new disks get, and its LUN
-        function CrOcDsPanel({ clusterId, d, v, gate, mine, hints, onOpen, onChanged, onHints }) {
+        function CrOcDsPanel({ clusterId, d, v, gate, mine, hints, thin, onOpen, onChanged, onHints }) {
             const { t } = useTranslation();
             const { ds, sid, mounts, missing, fill, opts, prov, provAt, off, region, others, grown, trim, title, menu, risk } = v;
             const bytes = (x) => (Number.isFinite(x) ? crBytes(x) : null);
@@ -3277,7 +3289,7 @@
                     {upkeep && (
                         <CrNcGroup id="oc-ds-upkeep" title={t('ocfs2DsUpkeep')}>
                             <div className="cr-oc-stack">
-                                <CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />
+                                <CrOcGrowing d={d} sid={sid} may={mine && gate.config} fixing={thin.of(sid)} onFix={() => thin.fix(sid)} />
                                 {off && off.running && off.node && (
                                     <CrNcState id={`oc-fsck-${sid}`} kind="info" data-cr-oc-fsck-runs="">
                                         {crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}
@@ -3328,34 +3340,43 @@
             );
         }
 
-        // a datastore whose storage makes thin disks, and the images on it that still grow at their
-        // end, as the look names them. The fix sets the storage to metadata through the options
-        // route in one click; images made before stay as they are, the guide says how to change them
-        function CrOcGrowing({ clusterId, d, sid, may, onChanged }) {
+        // the thin fix of the datastores of a domain: their storage set to metadata through the options
+        // route in one click. It lives with the domain, which stays mounted while the panel of a
+        // datastore closes and opens: a fix that went through reads the status again, and a refusal
+        // waits for the panel to open again, whether the panel was open at the answer or not
+        function useCrOcThinFix(clusterId, onChanged) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
-            const [busy, setBusy] = useState(false);
-            const [why, setWhy] = useState('');
+            // storeid -> { busy, why }
+            const [fixes, setFixes] = useState({});
+            const running = useRef(new Set());
             const alive = useRef(true);
             useEffect(() => () => { alive.current = false; }, []);
+            const put = (sid, v) => setFixes(x => ({ ...x, [sid]: v }));
+            const fix = async (sid) => {
+                if (running.current.has(sid)) return;
+                running.current.add(sid);
+                put(sid, { busy: true, why: '' });
+                const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/datastores/${encodeURIComponent(sid)}/options`,
+                                         { preallocation: 'metadata' });
+                running.current.delete(sid);
+                if (!alive.current) return;
+                put(sid, { busy: false, why: r.ok ? '' : crOcWhy(t, r) });
+                if (r.ok && onChanged) onChanged();
+            };
+            return { of: (sid) => fixes[sid] || { busy: false, why: '' }, fix };
+        }
+
+        // a datastore whose storage makes thin disks, and the images on it that still grow at their
+        // end, as the look names them. The fix (useCrOcThinFix of the domain) sets the storage to
+        // metadata; images made before stay as they are, the guide says how to change them
+        function CrOcGrowing({ d, sid, may, fixing, onFix }) {
+            const { t } = useTranslation();
+            const { busy, why } = fixing || { busy: false, why: '' };
             const mine = crOcList(d.items).filter(i => i && i.storage === sid);
             const thin = mine.find(i => i.code === 'preallocation_exposes_writes');
             const grow = mine.find(i => i.code === 'images_growing');
             if (!thin && !grow) return null;
-            const fix = async () => {
-                if (busy) return;
-                setBusy(true);
-                setWhy('');
-                const r = await crOcCall(getAuthHeaders, 'PUT', `${crOcBase(clusterId)}/datastores/${encodeURIComponent(sid)}/options`,
-                                         { preallocation: 'metadata' });
-                if (!alive.current) return;
-                setBusy(false);
-                if (!r.ok) {
-                    setWhy(crOcWhy(t, r));
-                    return;
-                }
-                if (onChanged) onChanged();
-            };
             // guests and volumes come with the item for cluster.admin only; the others see the count
             const guests = grow ? crOcList(grow.guests).filter(g => g && Number.isInteger(Number(g.vmid))) : [];
             const vols = grow && Array.isArray(grow.volumes) ? grow.volumes.filter(v => typeof v === 'string') : [];
@@ -3371,7 +3392,7 @@
                             <div className="cr-oc-row">
                                 <span>{crFill(t('ocfs2PreallocFixNote'), { storeid: sid })}</span>
                                 {may && (
-                                    <CrButton className="cr-btn-xs" icon={<Icons.Wrench />} onClick={fix} disabled={busy} data-cr-oc-thin-fix={sid}>
+                                    <CrButton className="cr-btn-xs" icon={<Icons.Wrench />} onClick={onFix} disabled={busy} data-cr-oc-thin-fix={sid}>
                                         {t('ocfs2PreallocFix')}
                                     </CrButton>
                                 )}
@@ -3532,6 +3553,8 @@
             // the severity the Health list shows; null: what needs attention, else all
             const [filter, setFilter] = useState(null);
             const [width, setWidth] = useState(0);
+            // the thin fix outlives the panel of the datastore it was clicked in
+            const thinFix = useCrOcThinFix(clusterId, onChanged);
             const box = useRef(null);
             const lastDs = useRef(null);
             if (dsOpen) lastDs.current = dsOpen;
@@ -3573,10 +3596,10 @@
             const hbTone = typeof crOcsHbTone === 'function' && sh.worst !== null ? crOcsHbTone(sh.worst) : undefined;
             const tiles = (
                 <section className="cr-stat-row cr-oc-tiles" data-cr-oc-tiles={d.domain} aria-label={t('crSummary')}>
-                    {/* the count itself is no alarm: what needs a look is the note under it */}
+                    {/* the count itself is no alarm, and which datastores need a look is the Status
+                        column of the table under the tabs; the title still names them */}
                     <CrStat id="oc-stores" label={t('ocfs2Datastores')} value={ss.n}
                         sub={ss.size !== null ? crFill(t('ocfs2TileStoresSub'), { size: crBytes(ss.size), pct: Math.round(ss.pct) }) : ss.n ? missingText : null}
-                        note={ss.look.length ? crFill(t('ocfs2TileStoresNote'), { list: ss.look.join(', ') }) : null}
                         title={ss.look.length ? crFill(t('ocfs2TileStoresNote'), { list: ss.look.join(', ') }) : undefined}
                         meter={ss.pct} meterTone={ss.pct !== null ? crStoreTone(ss.pct) : undefined}
                         onClick={() => go('oc-datastores')} />
@@ -3660,7 +3683,7 @@
                           )}
                       </span>
                   ) },
-                mine && { key: 'act', label: '', menuLabel: t('actions'), width: 100, sortable: false, resizable: false,
+                mine && { key: 'act', label: '', menuLabel: t('actions'), width: 64, sortable: false, resizable: false,
                   render: v => <CrOcStoreActs v={v} gate={gate} mine={mine} onOpen={onOpen} /> },
             ].filter(Boolean);
             const storeActs = mine && gate.create ? (
@@ -3770,8 +3793,8 @@
                                         initialSort={{ key: 'name', dir: 'asc' }} searchable={stores.length > 12} ariaLabel={t('ocfs2Datastores')}
                                         onRowClick={v => setDsOpen(o => (o === v.sid ? null : v.sid))} selectedKey={shown ? shown.sid : null}
                                         rowAttrs={v => ({ 'data-cr-oc-ds': v.sid, 'data-cr-oc-locked': v.fill.locked ? '1' : '0' })}
-                                        toolbar={<span className="cr-table-title">{t('ocfs2Datastores')}</span>} actions={storeActs} />
-                                    <p className="cr-sb-fine">{t('ocfs2StoresFoot')}</p>
+                                        toolbar={<span className="cr-table-sub cr-oc-ell" title={t('ocfs2StoresFoot')} data-cr-oc-stores-hint="">{t('ocfs2StoresFoot')}</span>}
+                                        actions={storeActs} />
                                 </>
                             )}
                         </div>
@@ -3878,14 +3901,15 @@
                             {mine && d.options && typeof d.options === 'object' && (
                                 <CrOcOptions clusterId={clusterId} d={d} canWrite={gate.write} onJob={onJob} onChanged={onChanged} />
                             )}
+                            {/* a section like the options above it; the danger is its button, which a
+                                domain with datastores does not get: the description says why */}
                             {gate.domain && (
-                                <CrNcDanger id={`oc-remove-domain-${d.domain}`} title={t('ocfs2RemoveDomain')}
-                                    desc={t(stores.length ? 'ocfs2RemoveDomainNeedsEmpty' : 'ocfs2RemoveDomainDesc')}>
-                                    {!stores.length && (
+                                <CrNcSection id={`oc-remove-domain-${d.domain}`} title={t('ocfs2RemoveDomain')}
+                                    desc={t(stores.length ? 'ocfs2RemoveDomainNeedsEmpty' : 'ocfs2RemoveDomainDesc')}
+                                    actions={!stores.length ? (
                                         <CrButton variant="danger" icon={<Icons.Trash />} onClick={() => onOpen({ kind: 'simple', op: 'domain-delete', form: {}, label: name })}
                                             data-cr-oc-remove-domain={d.domain}>{t('ocfs2RemoveDomain')}</CrButton>
-                                    )}
-                                </CrNcDanger>
+                                    ) : null} />
                             )}
                         </div>
                     ))}
@@ -3896,7 +3920,7 @@
                             ? box.current.querySelector(`[data-cr-oc-ds="${CSS.escape(lastDs.current)}"]`) : null)}>
                         {shown && (
                             <CrOcDsPanel clusterId={clusterId} d={d} v={shown} gate={gate} mine={mine} hints={tabs.includes('oc-guests') ? hintsOf(shown.sid) : 0}
-                                onOpen={onOpen} onChanged={onChanged} onHints={() => go('oc-guests')} />
+                                thin={thinFix} onOpen={onOpen} onChanged={onChanged} onHints={() => go('oc-guests')} />
                         )}
                     </CrSidePanel>
                 </section>
@@ -4108,7 +4132,7 @@
                         </div>
                     )}
                     {picked && (
-                        <CrObjectHeader kind="ocfs2" icon={<Icons.Database />} name={picked.display_name || picked.domain}
+                        <CrObjectHeader kind="ocfs2" icon={<Icons.Layers />} name={picked.display_name || picked.domain}
                             id={picked.display_name && picked.display_name !== picked.domain ? picked.domain : null}
                             status={<CrBadge tone={pst[0]} title={pheads || undefined}>{t(pst[1])}</CrBadge>}
                             badges={<CrBadge tone={picked.managed === true ? 'info' : 'neutral'}>{t(picked.managed === true ? 'ocfs2Managed' : 'ocfs2NotManaged')}</CrBadge>}

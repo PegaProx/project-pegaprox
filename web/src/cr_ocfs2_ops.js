@@ -743,7 +743,8 @@
                             extra={l => {
                                 const f = crOcsFormer(l, d.domain);
                                 return f ? <p className="cr-nc-hint" data-cr-oc-former={l.wwid}>{crFill(t('ocfs2HbTakeBack'), { label: f.label })}</p> : null;
-                            }} />
+                            }}
+                            tag={l => (crOcsFormer(l, d.domain) ? t('ocfs2LunFormer') : null)} />
                     )}
                     {luns.state === 'ok' && (
                         <div className="cr-oc-row">
@@ -1214,13 +1215,14 @@
                   render: m => (m.online === null ? <CrNcMissing />
                       : <CrBadge tone={m.online ? 'success' : 'error'} title={t(m.online ? 'ocfs2NodeOnline' : 'ocfs2NodeOffline')}>
                           {t(m.online ? 'ocfs2NodeOnline' : 'ocfs2NodeOffline')}</CrBadge>) },
-                { key: 'read', label: t('ocfs2NodeReadCol'), width: 140, sortValue: m => (m.readable ? 1 : 0),
+                { key: 'read', label: t('ocfs2NodeReadCol'), flex: true, min: 140, sortValue: m => (m.readable ? 1 : 0),
                   render: m => (
                       <span data-cr-oc-member-read={m.node} data-on={m.readable ? '1' : '0'}>
                           <CrBadge tone={m.readable ? 'success' : 'error'}>{t(m.readable ? 'ocfs2NodeRead' : 'ocfs2NodeNotRead')}</CrBadge>
                       </span>
                   ) },
-                { key: 'state', label: t('ocfs2NodeState'), flex: true, min: 120, sortable: false,
+                // shown while a node is out, marked or gone: a column of dashes says nothing
+                { key: 'state', label: t('ocfs2NodeState'), flex: true, min: 120, sortable: false, hidden: !members.some(m => m.out || m.stale || m.gone),
                   render: m => (m.out || m.stale || m.gone ? (
                       <span className="cr-oc-badges" title={[m.out && t('ocfs2NodeLeft'), m.stale && t('ocfs2NodeMarkerStale'),
                                                              m.gone && t('ocfs2NodeGone')].filter(Boolean).join(', ')}>
@@ -1468,7 +1470,7 @@
                         autoComplete="current-password" onChange={e => setPassword(e.target.value)} data-cr-oc-kernel-password="" />
                 </CrNcField>
             );
-            const source = (k) => (k.bad ? <CrBadge tone="error">{t(k.source === 'cluster' ? 'ocfs2KqFailedHere' : 'ocfs2KernelBad')}</CrBadge>
+            const source = (k) => (k.bad ? <CrBadge tone="error" dot={false}>{t(k.source === 'cluster' ? 'ocfs2KqFailedHere' : 'ocfs2KernelBad')}</CrBadge>
                 : <CrBadge tone={k.source === 'shipped' ? 'success' : 'info'} dot={false}>
                     {k.source === 'shipped' ? t('ocfs2KernelShipped') : k.source === 'cluster' ? t('ocfs2KernelSrcCluster')
                         : crFill(t('ocfs2KernelAdded'), { user: k.by || '?' })}
@@ -1488,16 +1490,21 @@
                           {detail(k).join(' · ') || '-'}
                       </span>
                   ) },
-                { key: 'act', label: '', menuLabel: t('actions'), width: 110, sortable: false, resizable: false,
+                // a bin as in the Storage table: Remove takes an entry an admin added, Clear a check that failed here
+                { key: 'act', label: '', menuLabel: t('actions'), width: 44, sortable: false, resizable: false,
                   render: k => (
                       <span className="cr-oc-acts" {...crOcCellStop}>
                           {k.source === 'admin' && (
-                              <CrButton className="cr-btn-xs" icon={<Icons.Trash />} onClick={() => setListDlg({ mode: 'remove', kernel: k.kernel })} disabled={busy}
-                                  data-cr-oc-kernel-remove={k.kernel}>{t('ocfs2KernelRemoveOpen')}</CrButton>
+                              <button type="button" className="cr-icon-btn cr-icon-danger" onClick={() => setListDlg({ mode: 'remove', kernel: k.kernel })} disabled={busy}
+                                  title={t('ocfs2KernelRemoveOpen')} aria-label={`${t('ocfs2KernelRemove')} ${k.kernel}`} data-cr-oc-kernel-remove={k.kernel}>
+                                  <span className="cr-ico" aria-hidden="true"><Icons.Trash /></span>
+                              </button>
                           )}
                           {k.source === 'cluster' && k.bad && (
-                              <CrButton className="cr-btn-xs" icon={<Icons.Trash />} onClick={() => setListDlg({ mode: 'clear', kernel: k.kernel })} disabled={busy}
-                                  data-cr-oc-kernel-clear={k.kernel}>{t('ocfs2KqClearOpen')}</CrButton>
+                              <button type="button" className="cr-icon-btn cr-icon-danger" onClick={() => setListDlg({ mode: 'clear', kernel: k.kernel })} disabled={busy}
+                                  title={t('ocfs2KqClearOpen')} aria-label={`${t('ocfs2KqClear')} ${k.kernel}`} data-cr-oc-kernel-clear={k.kernel}>
+                                  <span className="cr-ico" aria-hidden="true"><Icons.Trash /></span>
+                              </button>
                           )}
                       </span>
                   ) },
@@ -1562,9 +1569,9 @@
                                 )}
                                 {mode === 'mark' ? (
                                     <div className="cr-nc-form">
-                                        <CrNcField id="oc-kernel" label={t('ocfs2KernelFormat')}
+                                        <CrNcField id="oc-kernel" label={t('ocfs2KernelReleaseOrSeries')}
                                             hintTone={kernel && !CR_OCS_KERNEL_RE.test(kernel.trim()) ? 'error' : undefined}
-                                            hint={kernel && !CR_OCS_KERNEL_RE.test(kernel.trim()) ? t('ocfs2KernelFormatBad') : ''}>
+                                            hint={kernel && !CR_OCS_KERNEL_RE.test(kernel.trim()) ? t('ocfs2KernelFormatBad') : t('ocfs2KernelFormat')}>
                                             <input id="cr-nc-oc-kernel" type="text" className="cr-input cr-nc-mono-input" value={kernel} maxLength={64} disabled={busy}
                                                 autoComplete="off" spellCheck={false} onChange={e => setKernel(e.target.value)} data-cr-oc-field="kernel" />
                                         </CrNcField>
@@ -1628,14 +1635,15 @@
             return (
                 <div data-cr-oc-kq-guard={stored ? 'on' : 'off'}>
                     <CrNcKv id={`oc-kq-guard-${d.domain}`} rows={[{ k: 'guard', label: t('ocfs2KqGuard'), note: t('ocfs2KqGuardLine'), value: (
-                        <span className="cr-oc-row">
-                            <CrBadge tone={stored ? 'success' : 'neutral'}>{t(stored ? 'ocfs2On' : 'ocfs2Off')}</CrBadge>
-                            {canWrite && (
-                                <CrButton className="cr-btn-xs" onClick={() => setWant(!stored)} disabled={busy} data-cr-oc-field="kernel_pin_guard">
-                                    {t(stored ? 'ocfs2KqGuardTurnOff' : 'ocfs2KqGuardTurnOn')}
-                                </CrButton>
-                            )}
-                        </span>
+                        canWrite ? (
+                            // the switch shows the state asked for while its dialog asks for the password
+                            <label className="cr-vc-switch" title={t(stored ? 'ocfs2KqGuardTurnOff' : 'ocfs2KqGuardTurnOn')} data-cr-oc-field="kernel_pin_guard">
+                                <input type="checkbox" role="switch" checked={on} disabled={busy} aria-label={t('ocfs2KqGuard')}
+                                    onChange={e => setWant(e.target.checked)} />
+                                <span className="cr-vc-switch-track" aria-hidden="true"><span className="cr-vc-switch-thumb" /></span>
+                                <span className="cr-vc-switch-label">{t(on ? 'ocfs2On' : 'ocfs2Off')}</span>
+                            </label>
+                        ) : <CrBadge tone={stored ? 'success' : 'neutral'}>{t(stored ? 'ocfs2On' : 'ocfs2Off')}</CrBadge>
                     ) }]} />
                     {why && !changed && <CrNcState id="oc-kq-guard" kind="error">{why}</CrNcState>}
                     {/* the change takes the password: it writes the boot configuration of every member */}
@@ -1844,14 +1852,16 @@
                               title={t(open[h.key] ? 'ocfs2HintHideVms' : 'ocfs2HintShowVms')} data-cr-oc-hint-vms={h.code}>{h.vmids.length}</CrButton>
                       </span>
                   ) : <CrNcMissing />) },
-                { key: 'fix', label: '', menuLabel: t('actions'), width: 170, sortable: false, resizable: false,
+                // the fix of a hint as one icon, the same place in every row; its words are its title
+                { key: 'fix', label: '', menuLabel: t('actions'), width: 44, sortable: false, resizable: false,
                   render: h => (mine && can.fix && h.fix && h.vmids.length > 0 ? (
-                      <span {...crOcCellStop}>
-                          <CrButton className="cr-btn-xs" icon={<Icons.Wrench />} data-cr-oc-hint-fix={h.code}
+                      <span className="cr-oc-acts" {...crOcCellStop}>
+                          <button type="button" className="cr-icon-btn" data-cr-oc-hint-fix={h.code}
                               title={t(h.fix === 'discard' ? 'ocfs2DiscardFix' : 'ocfs2ErrorPolicyFix')}
+                              aria-label={t(h.fix === 'discard' ? 'ocfs2DiscardFix' : 'ocfs2ErrorPolicyFix')}
                               onClick={() => setDlg({ fix: h.fix, vmids: h.vmids })}>
-                              {t(h.fix === 'discard' ? 'ocfs2DiscardFix' : 'ocfs2ErrorPolicyFix')}
-                          </CrButton>
+                              <span className="cr-ico" aria-hidden="true"><Icons.Wrench /></span>
+                          </button>
                       </span>
                   ) : null) },
             ];
@@ -2429,7 +2439,7 @@
             };
             const b = bundle;
             return (
-                <CrUpdDialog id="oc-bundle" title={crFill(t('ocfs2BundleTitle'), { domain: crOcsName(d) })} wide busy={busy} onCancel={onClose}
+                <CrUpdDialog id="oc-bundle" title={crFill(t('ocfs2BundleTitle'), { domain: crOcsName(d) })} busy={busy} onCancel={onClose}
                     footer={(
                         <>
                             <CrButton onClick={onClose} disabled={busy} data-cr-oc-dialog-close="bundle">{t('close')}</CrButton>
