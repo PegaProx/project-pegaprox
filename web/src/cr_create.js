@@ -43,7 +43,7 @@
 
         // the server's patterns (pegaprox/core/manager.py), so the wizard refuses what it refuses
         const CR_CW_POOL = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,2}$/;
-        const CR_CW_TAG = /^[a-z0-9_][a-z0-9_\-+.]*$/i;
+        const CR_CW_TAG = /^[A-Za-z0-9_][A-Za-z0-9_\-+.]*$/;
         const CR_CW_TAGS_MAX = 64;
         const CR_CW_CPU_TYPE = /^(?:custom-)?[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$/;
         const CR_CW_CPUSET = /^[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*$/;
@@ -582,7 +582,8 @@
                 crCwCheckId(f, x, bad);
                 const name = crCwTrim(f.hostname);
                 if (name && (!CR_VC_DNS.test(name) || name.length > 255)) bad('hostname', 'crCwHostnameBad');
-                if (f.password && f.password.length < 5) bad('password', 'ctPasswordTooShort');
+                // in characters as the server counts them: an emoji is two UTF-16 units
+                if (f.password && [...f.password].length < 5) bad('password', 'ctPasswordTooShort');
                 else if (f.password !== f.password_again) bad('password_again', 'passwordsDoNotMatch');
                 const keys = f.ssh_public_keys || '';
                 if (new TextEncoder().encode(keys).length > CR_CW_KEYS_MAX) bad('ssh_public_keys', 'crCwSshKeysMax');
