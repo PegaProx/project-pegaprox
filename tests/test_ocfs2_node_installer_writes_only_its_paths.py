@@ -34,7 +34,7 @@ import subprocess
 import pytest
 
 from pegaprox.core import ocfs2_files as F
-from _ocfs2_node import DATA, NodeRoot, stub
+from _ocfs2_node import DATA, NodeRoot, dirs, stub
 from _ocfs2_scripts import PKG, STOREID, link_tools
 
 INSTALLER = os.path.join(PKG, 'ocfs2-install')
@@ -51,7 +51,7 @@ class Box:
         # what the probe's node has of PegaProx is not the installer's to know
         shutil.rmtree(self.p('etc/pegaprox'))
         for d in ('etc/default', 'etc/sysctl.d', 'etc/apt/apt.conf.d', 'etc/systemd/system', 'usr/lib'):
-            os.makedirs(self.p(d), exist_ok=True)
+            dirs(self.p(d))
         for f in ('etc/default/o2cb', 'etc/ocfs2/cluster.conf', 'etc/systemd/system/o2cb.service.d/50-pegaprox.conf',
                   'etc/systemd/system/ocfs2.service.d/50-pegaprox.conf'):
             os.unlink(self.p(f))
@@ -60,7 +60,7 @@ class Box:
         return os.path.join(self.root, rel.lstrip('/'))
 
     def f(self, rel, text):
-        os.makedirs(os.path.dirname(self.p(rel)), exist_ok=True)
+        dirs(os.path.dirname(self.p(rel)))
         with open(self.p(rel), 'w') as fh:
             fh.write(text)
 

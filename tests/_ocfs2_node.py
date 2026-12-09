@@ -619,8 +619,21 @@ _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var
                      r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/log/pegaprox|dlm|run/qemu-server)/')
 
 
+def dirs(path):
+    """`path` and the directories above it that are not there yet, 0755 whatever the umask:
+    the node scripts write their state only where nobody but root (here: the user running the
+    test) can change the directory, and a umask of 002 would leave them group-writable."""
+    todo = []
+    while path and not os.path.isdir(path):
+        todo.append(path)
+        path = os.path.dirname(path)
+    for d in reversed(todo):
+        os.mkdir(d)
+        os.chmod(d, 0o755)
+
+
 def _write(path, text='', mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    dirs(os.path.dirname(path))
     with open(path, 'w') as f:
         f.write(text)
     if mode:
@@ -689,8 +702,8 @@ class NodeRoot:
         self.f('etc/pegaprox/ocfs2/domain.conf', f'CLUSTER={CLUSTER}\nHB_WWIDS={",".join(HB)}\n')
         self.f('etc/pegaprox/ocfs2/ocfsdata.conf', f'WWID={DATA}\nMOUNTPOINT=/mnt/pve/ocfsdata\n')
         self.f('etc/multipath.conf', 'defaults {\n    find_multipaths strict\n}\n')
-        os.makedirs(os.path.join(self.root, 'etc/pve/local'), exist_ok=True)
-        os.makedirs(os.path.join(self.root, 'etc/pve/firewall'), exist_ok=True)
+        dirs(os.path.join(self.root, 'etc/pve/local'))
+        dirs(os.path.join(self.root, 'etc/pve/firewall'))
         for k in ('6.17.13-21-pve', '7.0.14-26-pve', '7.0.6-2-pve'):
             self.f(f'lib/modules/{k}/kernel/fs/ocfs2/ocfs2.ko', '')
             self.f(f'lib/modules/{k}/kernel/fs/ocfs2/ocfs2_stack_o2cb.ko', '')
@@ -702,7 +715,7 @@ class NodeRoot:
             self.f(f'{d}/dev', f'252:{dm.split("-")[1]}\n')
             self.f(f'{d}/size', f'{SIZES[w] // 512}\n')
             self.f(f'{d}/queue/discard_max_bytes', '268435456\n')
-            os.makedirs(os.path.join(self.root, d, 'holders'), exist_ok=True)
+            dirs(os.path.join(self.root, d, 'holders'))
             for k, pth in enumerate(PATHS[w]):
                 self.f(f'{d}/slaves/{pth}', '')
                 self.f(f'sys/block/{pth}/dev', MAJMIN[pth] + '\n')
@@ -721,12 +734,12 @@ class NodeRoot:
             for a in ('recv_tmo', 'ping_tmo'):
                 self.f(f'sys/class/iscsi_connection/connection{sess[len("session"):]}:0/{a}', '5\n')
         self.f('sys/class/iscsi_session/session2/device/target8:0:0/8:0:0:0/block/sdh/dev', '8:112\n')
-        os.makedirs(os.path.join(self.root, 'var/lib/iscsi/ifaces'), exist_ok=True)
+        dirs(os.path.join(self.root, 'var/lib/iscsi/ifaces'))
         self.f('sys/class/net/lo/operstate', 'unknown\n')
         self.f('sys/class/net/eno1/device/vendor', '0x8086\n')
         self.f('sys/class/net/vmbr0/bridge/stp_state', '0\n')
         self.f('sys/class/net/vmbr0/lower_eno1/x', '')
-        os.makedirs(os.path.join(self.root, 'mnt/pve/ocfsdata'), exist_ok=True)
+        dirs(os.path.join(self.root, 'mnt/pve/ocfsdata'))
 
     def _mounted_ocfs2(self):
         """mounted.ocfs2 -d: every volume, or the one of the device it is given."""
@@ -826,7 +839,7 @@ EOF
         # a thin qcow2 under the mount and a raw one under a storage path below it, sparse
         for rel, size in IMAGE_FILES.items():
             path = os.path.join(self.root, 'mnt/pve/ocfsdata', rel)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            dirs(os.path.dirname(path))
             with open(path, 'wb') as f:
                 f.truncate(size)
         self.f('mnt/pve/ocfsdata/images/101/notes.txt', 'not an image\n')

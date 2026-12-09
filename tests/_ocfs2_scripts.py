@@ -34,7 +34,7 @@ import os
 import subprocess
 
 from _ocfs2_node import CLUSTER, DATA, DATA_UUID, HB, LUNS, NODES, PATHS, PORTALS, REGIONS, SIZES, TARGET, \
-    NodeRoot, dm_of, stub
+    NodeRoot, dirs, dm_of, stub
 from pegaprox.core import ocfs2_files as F
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -118,12 +118,12 @@ class ScriptNode(NodeRoot):
         for w in LUNS:
             dm = dm_of(self.i, w)
             dev = self.path(f'dev/{dm}')
-            os.makedirs(os.path.dirname(dev), exist_ok=True)
+            dirs(os.path.dirname(dev))
             with open(dev, 'wb') as fh:
                 fh.truncate(SIZES[w])
             self.f(f'sys/block/{dm}/queue/logical_block_size', '512\n')
             for d, target in (('dev/disk/by-id', f'../../{dm}'), ('dev/mapper', f'../{dm}')):
-                os.makedirs(self.path(d), exist_ok=True)
+                dirs(self.path(d))
                 name = f'dm-uuid-mpath-{w}' if 'by-id' in d else w
                 os.symlink(target, self.path(f'{d}/{name}'))
             self.set_sb(w, *(('o2cb', CLUSTER, 'G', REGIONS[HB.index(w)], f'{CLUSTER}-hb{HB.index(w) + 1}')
