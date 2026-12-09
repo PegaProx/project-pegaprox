@@ -14980,6 +14980,15 @@ def create_container_api(cluster_id, node):
     PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
     POST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and
     'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.
+
+    Container options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);
+    'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,
+    noatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',
+    'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',
+    'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.
+    'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),
+    'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'
+    (addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).
     """
     return _create_guest(cluster_id, node, 'lxc')
 

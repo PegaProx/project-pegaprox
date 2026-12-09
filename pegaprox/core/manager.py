@@ -1809,6 +1809,70 @@ def _ct_mount_path(value, what, field=None):
     return value
 
 
+# pve-container's mount options (LXC/Config.pm); its dialog offers no nodev or noexec for the
+# rootfs. A NIC name as lxc.network.name takes it within the 15 characters of a Linux
+# interface name. An OpenSSH public key line as PVE's ssh-keygen check reads one.
+CT_MOUNT_OPTIONS = ('discard', 'lazytime', 'noatime', 'nodev', 'noexec', 'nosuid')
+CT_ROOTFS_MOUNT_OPTIONS = ('discard', 'lazytime', 'noatime', 'nosuid')
+_CT_NIC_NAME = re.compile(r'[A-Za-z0-9_.-]{1,15}')
+_SSH_KEY_LINE = re.compile(r'(?:ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+)\s+[A-Za-z0-9+/=]+(?:\s.*)?')
+CT_SSH_KEYS_MAX = 64 * 1024
+
+
+def _ct_volume_options(get, rootfs, unprivileged, what, fld):
+    """The options of PVE's mount point dialog for the rootfs or a mount point: read-only (mount
+    points), quota, ACLs, mount options and replication"""
+    opts = []
+    if not rootfs and get('ro'):
+        opts.append('ro=1')
+    if get('quota'):
+        # the storage's own refusal (ZFS) is create_storage_refused's
+        if unprivileged:
+            raise CreateRefused(f'{what}: quotas need a privileged container on a storage other than ZFS',
+                                fld('quota'))
+        opts.append('quota=1')
+    acl = get('acl')
+    if acl not in (None, ''):
+        if acl not in (True, False, 1, 0, '1', '0'):
+            raise CreateRefused(f'{what}: ACLs are on (1), off (0) or the default', fld('acl'))
+        opts.append(f"acl={'1' if acl in (True, 1, '1') else '0'}")
+    wanted = get('mountoptions')
+    if wanted not in (None, '', []):
+        if isinstance(wanted, str):
+            wanted = [o for o in re.split(r'[;,\s]+', wanted) if o]
+        allowed = CT_ROOTFS_MOUNT_OPTIONS if rootfs else CT_MOUNT_OPTIONS
+        if not isinstance(wanted, list) or any(o not in allowed for o in wanted):
+            raise CreateRefused(f"{what}: mount options are {', '.join(allowed)}", fld('mountoptions'))
+        opts.append('mountoptions=' + ';'.join(o for o in allowed if o in wanted))
+    if get('replicate') in (False, 0, '0'):
+        opts.append('replicate=0')
+    return opts
+
+
+def _ssh_key_lines(keys):
+    if len(keys.encode()) > CT_SSH_KEYS_MAX:
+        raise CreateRefused('SSH public keys take at most 64 KiB', 'ssh_public_keys')
+    for n, line in enumerate(keys.splitlines(), start=1):
+        if line.strip() and not _SSH_KEY_LINE.fullmatch(line.strip()):
+            raise CreateRefused(f'SSH public keys: line {n} is no OpenSSH public key (ssh-ed25519 AAAA... comment)',
+                                'ssh_public_keys')
+    return keys
+
+
+def _ip_list(value, what, field):
+    """DNS servers: IPv4 or IPv6 addresses (a link-local one with its interface), as PVE splits a list"""
+    items = [v for v in re.split(r'[;,\s]+', value) if v] if isinstance(value, str) else None
+    for item in items or [None]:
+        try:
+            ip = ipaddress.ip_address(item)
+            ok = not getattr(ip, 'scope_id', None) or ip.is_link_local
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise CreateRefused(f'{what} must be IPv4 or IPv6 addresses, separated by spaces', field)
+    return ' '.join(items)
+
+
 def ct_create_params(ct_config, vmid):
     """The parameters of POST /nodes/{node}/lxc for a request of the container create dialog
     or the portal, every value checked. Raises CreateRefused. Whether the node takes the
@@ -1824,6 +1888,9 @@ def ct_create_params(ct_config, vmid):
     password, ssh_keys, cred_err = ct_root_credentials(cfg)
     if cred_err:
         raise CreateRefused(cred_err, 'password' if cred_err.startswith('Password') else 'ssh_public_keys')
+    if ssh_keys:
+        _ssh_key_lines(ssh_keys)
+    unprivileged = cfg.get('unprivileged', True) not in (False, 0, '0')
 
     # MK: defaults are conservative, users can change later. The portal sends the hostname as name
     hostname = cfg.get('hostname')
@@ -1841,21 +1908,38 @@ def ct_create_params(ct_config, vmid):
     # only a password the caller chose, a key-only container gets none from us
     if password:
         data['password'] = password
+    # MK Dec 2026 - CPU limit and weight as on the VM, in pve-container's ranges
+    if cfg.get('cpulimit') not in (None, ''):
+        limit = _cpu_limit(cfg['cpulimit'], 8192)
+        if limit != '0':
+            data['cpulimit'] = limit
+    if cfg.get('cpuunits') not in (None, ''):
+        units = _whole(cfg['cpuunits'], 'CPU weight', 1, 10000, 'cpuunits')
+        if units != 100:
+            data['cpuunits'] = units
 
     storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage', 'storage')
-    data['rootfs'] = f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size', 'disk_size')}"
+    rootfs = [f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size', 'disk_size')}"]
+    rootfs += _ct_volume_options(lambda name: cfg.get(f'rootfs_{name}'), True, unprivileged, 'Root disk',
+                                 lambda name: f'rootfs_{name}')
+    data['rootfs'] = ','.join(rootfs)
     data.fields['rootfs'] = 'rootfs_'
 
     # MK: Additional Mount Points. NS May 2026 - idmap=<map> and keepattrs=1 only when the
     # caller set them, so older clusters that don't know the keys aren't surprised.
     # MK Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of every
     # vzdump without backup=1, and its own dialog ticks the box for a new one
+    paths = set()
     for idx, mp in enumerate(_guest_disks_list(cfg)):
         what = f'Mount point {idx}'
         fld = lambda name, i=idx: f'additional_disks[{i}].{name}'
+        path = _ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path', fld('path'))
+        if path.rstrip('/') in paths:
+            raise CreateRefused(f'{what}: another mount point has the path {path}', fld('path'))
+        paths.add(path.rstrip('/'))
         parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage', fld('storage'))}:"
                  f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size', fld('size'))}",
-                 f"mp={_ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path', fld('path'))}"]
+                 f'mp={path}']
         if mp.get('backup', True) not in (False, 0, '0'):
             parts.append('backup=1')
         if mp.get('idmap'):
@@ -1865,11 +1949,16 @@ def ct_create_params(ct_config, vmid):
             parts.append(f"idmap={mp['idmap']}")
         if mp.get('keepattrs'):
             parts.append('keepattrs=1')
+        parts += _ct_volume_options(mp.get, False, unprivileged, what, fld)
         data[f'mp{idx}'] = ','.join(parts)
         data.fields[f'mp{idx}'] = f'additional_disks[{idx}].'
 
     # NS: this networking stuff is confusing, proxmox docs are not great
-    net = ['name=eth0', f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    nic = _given(cfg, 'net_name', 'eth0')
+    if not isinstance(nic, str) or not _CT_NIC_NAME.fullmatch(nic):
+        raise CreateRefused('Network device name must be up to 15 letters, digits and _ . -, like eth0',
+                            'net_name')
+    net = [f'name={nic}', f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
     ip_type = cfg.get('net_ip_type', 'dhcp')
     if ip_type == 'dhcp':
         net.append('ip=dhcp')
@@ -1899,22 +1988,30 @@ def ct_create_params(ct_config, vmid):
         net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 64, 65535, 'net_mtu')}")
     if not _unset(cfg.get('net_rate')):
         net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
+    # MK Dec 2026 - a DHCP client of the host in the container's network namespace
+    # (pve-container 6.0.15, see ct_mount_options_refused); PVE has no SLAAC for it
+    if cfg.get('net_host_managed'):
+        if ip6_type == 'slaac' and not cfg.get('net_disconnected'):
+            raise CreateRefused('A host-managed network device takes DHCP or a static IPv6 address, not SLAAC',
+                                'net_host_managed')
+        net.append('host-managed=1')
     data['net0'] = ','.join(net)
 
     if cfg.get('dns_domain'):
-        data['searchdomain'] = cfg['dns_domain']
+        domains = cfg['dns_domain'].split() if isinstance(cfg['dns_domain'], str) else [None]
+        data['searchdomain'] = ' '.join(_dns_name(d, 'DNS domain', 'dns_domain') for d in domains)
     if cfg.get('dns_servers'):
-        data['nameserver'] = cfg['dns_servers']
+        data['nameserver'] = _ip_list(cfg['dns_servers'], 'DNS servers', 'dns_servers')
     # MK Dec 2026 - always said: pve-container 6.0.6 and newer take a missing one for 1, so an
     # unticked box made a privileged container on PVE 8 and an unprivileged one on PVE 9
-    data['unprivileged'] = '0' if cfg.get('unprivileged', True) in (False, 0, '0') else '1'
+    data['unprivileged'] = '1' if unprivileged else '0'
     if cfg.get('onboot'):
         data['onboot'] = '1'
     if ssh_keys:
         data['ssh-public-keys'] = ssh_keys
 
-    # Features (nesting, keyctl, fuse, mount) - #278
-    features = [f for f in ('nesting', 'keyctl', 'fuse') if cfg.get(f)]
+    # Features (nesting, keyctl, fuse, mknod, mount) - #278
+    features = [f for f in ('nesting', 'keyctl', 'fuse', 'mknod') if cfg.get(f)]
     features = [f'{f}=1' for f in features]
     mount = cfg.get('mount', '')
     if mount:
@@ -1950,30 +2047,33 @@ def ct_features_need_root(params):
 
 
 # the pve-container releases that took these mount point options (pve-manager 9.1.6 and 9.1.12
-# show them in the dialog)
+# show them in the dialog), and host-managed of a network device (6.0.15)
 CT_MOUNT_OPTIONS_SINCE = {'keepattrs': (6, 1, 2), 'idmap': (6, 1, 6)}
+CT_NET_OPTIONS_SINCE = {'host-managed': (6, 0, 15)}
 
 
 def ct_mount_options_refused(mgr, node, params):
     """Raises CreateRefused when a mount point of the create parameters has an option the
-    node's pve-container does not know. A version that cannot be read refuses nothing, PVE
-    answers for itself then. MK Dec 2026 - they were dropped without a word below PVE 9.2,
-    which also dropped them on the 9.1 releases that have them."""
-    wanted = sorted({opt for key, value in params.items() if re.fullmatch(r'mp\d+', key)
+    node's pve-container does not know, or its network device host-managed. A version that
+    cannot be read refuses nothing, PVE answers for itself then. MK Dec 2026 - they were
+    dropped without a word below PVE 9.2, which also dropped them on the 9.1 releases that
+    have them."""
+    wanted = sorted({(opt, key) for key, value in params.items() if re.fullmatch(r'mp\d+', key)
                      for opt in CT_MOUNT_OPTIONS_SINCE if f',{opt}=' in f',{value}'})
+    wanted += [(opt, 'net0') for opt in CT_NET_OPTIONS_SINCE if f',{opt}=1' in f",{params.get('net0', '')}"]
     if not wanted:
         return
     from pegaprox.core import migration_tunnel
     have = (migration_tunnel.packages(mgr, node) or {}).get('pve-container')
     if have is None:
         return
-    for opt in wanted:
-        since = CT_MOUNT_OPTIONS_SINCE[opt]
+    for opt, key in wanted:
+        since = CT_MOUNT_OPTIONS_SINCE.get(opt) or CT_NET_OPTIONS_SINCE[opt]
         if tuple(have) < since:
-            key = next(k for k, v in params.items() if re.fullmatch(r'mp\d+', k) and f',{opt}=' in f',{v}')
-            raise CreateRefused(f"Mount point option {opt} needs pve-container {'.'.join(map(str, since))} "
-                                f"or newer on {node}, which has {'.'.join(map(str, have))}",
-                                _param_field(params, key, opt))
+            what, field = ((f'Mount point option {opt}', _param_field(params, key, opt)) if key != 'net0'
+                           else ('Host-managed networking', 'net_host_managed'))
+            raise CreateRefused(f"{what} needs pve-container {'.'.join(map(str, since))} "
+                                f"or newer on {node}, which has {'.'.join(map(str, have))}", field)
 
 
 # MK Dec 2026 - a guest the create puts into HA. The HA resource went in right after the create
@@ -2113,7 +2213,7 @@ def create_storage_refused(mgr, node, params, kind):
         vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
         m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
         if m and opts.get('media') != 'cdrom':
-            asked.append((key, m.group(1), opts.get('format')))
+            asked.append((key, m.group(1), opts.get('format'), opts))
             if _PVE_IMPORT_VOLUME.fullmatch(opts.get('import-from') or ''):
                 imports.append((key, opts['import-from']))
     if not asked:
@@ -2130,7 +2230,7 @@ def create_storage_refused(mgr, node, params, kind):
         if row is None or not storage_takes(row, 'import') or not storage_usable(row):
             raise CreateRefused(f"Storage '{sid}' ({key}) is no usable import storage of {node}",
                                 _param_field(params, key, 'import_from'))
-    for key, sid, fmt in asked:
+    for key, sid, fmt, opts in asked:
         row = by_name.get(sid)
         if row is None:
             continue
@@ -2146,6 +2246,10 @@ def create_storage_refused(mgr, node, params, kind):
             takes = ', '.join(f for f in supported if f != 'subvol')
             raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}",
                                 _param_field(params, key, 'format'))
+        # pve-container mounts a ZFS subvolume without user quotas
+        if opts.get('quota') == '1' and row.get('type') in ('zfs', 'zfspool'):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is ZFS: quotas need a privileged container on a "
+                                'storage other than ZFS', _param_field(params, key, 'quota'))
 
 
 def create_pool_refused(mgr, params):
