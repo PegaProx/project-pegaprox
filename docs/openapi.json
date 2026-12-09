@@ -16681,14 +16681,17 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit"
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
           },
           "502": {
             "description": "code PVE_ROOT_LOGIN_FAILED: the root@pam login for what only root@pam may set failed"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "Create a new VM on a node",
-        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'\n('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each\ndisk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403\nTENANT_VMID_RANGE (field vmid). ha_enabled needs ha.config; an HA add that failed after the\ncreate comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed\ngets ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection\n(its user or API token), as on its HA routes. POST .../qemu/preview runs the same checks.\n\nGeneral options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,\nelse 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),\n'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),\n'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'\n(whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.\n\nCD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console\non / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false\nleaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type\npattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the\nVM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out\nas cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).\n\nDisk options, on the first disk as disk_<name> and on each of 'additional_disks' as\n<name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'\n(io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),\n'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).\n'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the\nnode (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and\ntakes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403\nMISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any\nquota where that size cannot be read.\n\nCPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'\n(0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),\n'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam\nlogin of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server\n9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,\nVirtIO NIC only), 'net_mtu' 1 or 576 to 65520.",
+        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'\n('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each\ndisk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403\nTENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free\none of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add\nthat failed after the create comes back in 'warnings'. Without an HA group, a node whose\ncreate takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the\ncluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview\nruns the same checks.\n\nGeneral options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,\nelse 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),\n'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),\n'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'\n(whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.\n\nCD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console\non / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false\nleaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type\npattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the\nVM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out\nas cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).\n\nDisk options, on the first disk as disk_<name> and on each of 'additional_disks' as\n<name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'\n(io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),\n'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).\n'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the\nnode (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and\ntakes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403\nMISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any\nquota where that size cannot be read.\n\nCPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'\n(0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),\n'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam\nlogin of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server\n9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,\nVirtIO NIC only), 'net_mtu' 1 or 576 to 65520.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16716,7 +16719,7 @@
                 "properties": {
                   "vmid": {
                     "type": "integer",
-                    "description": "the ID, left out: the next free one",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
                     "minimum": 100,
                     "maximum": 999999999
                   },
@@ -17336,10 +17339,13 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit"
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
           },
           "502": {
             "description": "code PVE_ROOT_LOGIN_FAILED: the root@pam login for what only root@pam may set failed"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "Create a new container on a node",
@@ -17371,7 +17377,7 @@
                 "properties": {
                   "vmid": {
                     "type": "integer",
-                    "description": "the ID, left out: the next free one",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
                     "minimum": 100,
                     "maximum": 999999999
                   },
@@ -17754,7 +17760,10 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit"
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "What a VM create with this body would send to Proxmox VE, without creating it",
@@ -17786,7 +17795,7 @@
                 "properties": {
                   "vmid": {
                     "type": "integer",
-                    "description": "the ID, left out: the next free one",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
                     "minimum": 100,
                     "maximum": 999999999
                   },
@@ -18406,7 +18415,10 @@
             "description": "Cluster not found"
           },
           "409": {
-            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit"
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "What a container create with this body would send to Proxmox VE, without creating it",
@@ -18438,7 +18450,7 @@
                 "properties": {
                   "vmid": {
                     "type": "integer",
-                    "description": "the ID, left out: the next free one",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
                     "minimum": 100,
                     "maximum": 999999999
                   },
