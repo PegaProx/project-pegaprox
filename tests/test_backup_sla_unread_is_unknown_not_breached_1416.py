@@ -13,7 +13,9 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
   c) alert: a real missed backup still fires once everything was read; while a node or store
      was not read a guest with an older backup is unknown (HA or an evacuation may have moved
      it off the node that reboots, its newer backups stayed there)
-  d) alert: once the node is back the scan is read anew on the next tick, its guests count again
+  d) alert: once the node is back the scan is read anew on the next tick, its guests count again;
+     a scan that missed a store is read again after 90 s (or ten times what it took), a
+     complete one is kept ten minutes
   e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
   f) unknown lasts at most the target: a backup server or node not read for longer than that
      holds no guest back, and the alert says what has not been read for how long
@@ -44,8 +46,9 @@ def clock(monkeypatch):
     at = [NOW]
     monkeypatch.setattr(time, 'time', lambda: at[0])
 
-    def _set(hours):
-        at[0] = NOW + int(hours * 3600)
+    def _set(hours=0, seconds=0):
+        at[0] = NOW + int(hours * 3600) + seconds
+    _set.at = at
     return _set
 
 
@@ -75,6 +78,7 @@ class _Pve:
         self.offline, self.pbs, self.local = set(offline), list(pbs), dict(local or {})
         self.pbs_fails, self.list_fails, self.store = pbs_fails, set(list_fails), store
         self.nodes_fail = False
+        self.on_store = None
         self.calls = []
 
     def get(self, url, params=None, timeout=None, **kw):
@@ -94,6 +98,8 @@ class _Pve:
             return _Answer(200, [{'storage': self.store, 'type': 'pbs', 'content': 'backup', 'shared': 1, 'active': 1},
                                  {'storage': 'local', 'type': 'dir', 'content': 'backup,iso', 'shared': 0, 'active': 1}])
         if path.split('/')[4] == self.store:
+            if self.on_store:
+                self.on_store()
             return _Answer(500, "pbs: error fetching datastores - 500 Can't connect") if self.pbs_fails \
                 else _Answer(200, self.pbs)
         return _Answer(200, self.local.get(node, []))
@@ -259,6 +265,45 @@ def test_once_the_node_is_back_its_guests_count_again_on_the_next_tick(tick):
     # pve2 is back: the scan is read anew, and 101's backup of 30 h is a breach now
     pve.offline.clear()
     state['online'].add('pve2')
+    sent, seen = tick(mgr)
+    assert pve.calls.count('/nodes') == scans + 1, pve.calls
+    assert [a['current_value'] for a in sent] == [50.0], seen
+
+
+def test_a_scan_that_missed_a_store_is_read_again_after_90_seconds(tick, clock):
+    # pve2 is back, the backup server that runs on it is still starting
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)], pbs_fails=True)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    sent, seen = tick(mgr)
+    assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (sent, seen)
+    scans = pve.calls.count('/nodes')
+    # it answers a minute later: still the scan of before
+    pve.pbs_fails = False
+    clock(seconds=60)
+    assert tick(mgr)[0] == [] and pve.calls.count('/nodes') == scans
+    # after 90 s it is read again, and 101's backup of 30 h is a breach
+    clock(seconds=91)
+    sent, seen = tick(mgr)
+    assert pve.calls.count('/nodes') == scans + 1, pve.calls
+    assert [a['current_value'] for a in sent] == [50.0], seen
+    # a scan that read everything is kept for the ten minutes
+    clock(seconds=91 + 500)
+    tick(mgr)
+    assert pve.calls.count('/nodes') == scans + 1, pve.calls
+
+
+def test_a_slow_scan_that_missed_a_store_is_kept_ten_times_as_long_as_it_took(tick, clock):
+    # the backup server hangs: every read of it takes 10 s, from each of the two nodes
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)], pbs_fails=True)
+    pve.on_store = lambda: clock.at.__setitem__(0, clock.at[0] + 10)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    tick(mgr)
+    scans = pve.calls.count('/nodes')
+    # the scan took 20 s: it is kept 200 s, not 90, the alert loop is not held up by it
+    pve.on_store, pve.pbs_fails = None, False
+    clock(seconds=20 + 150)
+    assert tick(mgr)[0] == [] and pve.calls.count('/nodes') == scans
+    clock(seconds=20 + 201)
     sent, seen = tick(mgr)
     assert pve.calls.count('/nodes') == scans + 1, pve.calls
     assert [a['current_value'] for a in sent] == [50.0], seen

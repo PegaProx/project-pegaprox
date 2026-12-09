@@ -199,6 +199,18 @@ def dispatch_alert(rule, alert_data, subject, body, html_body, recipients):
 # H5 (scale audit): the backup-store walk runs on the alert tick, so its result is kept this long
 # whether an alert fired or not. Backups change slowly
 _SLA_SCAN_TTL = 600
+# MK Dec 2026 (#1416) - a scan that missed a node or store is read again sooner: a backup server
+# that answers a minute after its node is back kept its guests unknown for ten more minutes
+_SLA_PARTIAL_TTL = 90
+
+
+def _sla_kept(ent):
+    """How long a scan is kept. One that missed a node or store is kept _SLA_PARTIAL_TTL, or ten
+    times what it took when that is longer: the scan runs on the alert loop, and a backup server
+    that hangs until the deadline at every read would hold the loop up most of the time."""
+    if not ent['unread']:
+        return _SLA_SCAN_TTL
+    return min(_SLA_SCAN_TTL, max(_SLA_PARTIAL_TTL, 10 * ent.get('took', 0)))
 
 
 def _backup_sla_scan(manager, seen):
@@ -206,6 +218,7 @@ def _backup_sla_scan(manager, seen):
     by its deadlines), or None when its node list was not read."""
     from pegaprox.api.clusters import _sla_newest, _sla_offline, _sla_scan
     base = f"https://{manager.host}:{manager.api_port}/api2/json"
+    started = time.time()
     try:
         nr = manager._create_session().get(f"{base}/nodes", timeout=10)
         if nr.status_code != 200:
@@ -216,8 +229,8 @@ def _backup_sla_scan(manager, seen):
     except Exception as e:
         logging.debug(f"[AlertCheck] backup_sla scan failed: {e}")
         return None
-    return {'at': time.time(), 'seen': seen, 'unread': _sla_offline(manager, listed) + unread,
-            'newest': _sla_newest(found)}
+    return {'at': time.time(), 'took': max(time.time() - started, 0), 'seen': seen,
+            'unread': _sla_offline(manager, listed) + unread, 'newest': _sla_newest(found)}
 
 
 def _sla_lapsed_note(lapsed, now):
@@ -252,8 +265,7 @@ def _backup_sla_value(manager, metric, per_node):
     seen = frozenset(n for n, st in (per_node or {}).items()
                      if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
     ent = getattr(manager, '_backup_sla_cache', None)
-    if not (isinstance(ent, dict) and time.time() - ent['at'] < _SLA_SCAN_TTL
-            and (not seen or seen == ent['seen'])):
+    if not (isinstance(ent, dict) and time.time() - ent['at'] < _sla_kept(ent) and (not seen or seen == ent['seen'])):
         ent = _backup_sla_scan(manager, seen)
         if ent is None:
             # never the scan of before: its ages are older than the backups are now
