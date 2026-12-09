@@ -339,8 +339,10 @@ At boot, in this order:
    and cluster.conf again: where Repair regions rewrote them meanwhile (a node that is down
    during the change gets the new files while o2cb is stopped), it waits for the LUNs they
    name now, once both read whole and cluster.conf is the one domain.conf names by its hash.
-   A pair that changed and does not agree keeps the list it had, and the unit does not end
-   on it. Where that wait had already failed, the region job starts the node's retry run
+   The pair is hashed before the unit first reads it, so a rewrite that lands while it
+   reads them counts as a change in the first round. A pair that changed and does not
+   agree keeps the list it had, and the unit does not end on it. Where that wait had
+   already failed, the region job starts the node's retry run
    (`pegaprox-ocfs2-retry.service`) once the database keeps the change, if its timer runs
    and the node did not leave its domain for maintenance: the node joins then, not at the
    next run of the timer (2:06 after the job in the lab before). The job does not wait for
@@ -487,6 +489,17 @@ along, except for the records of what stays on the node:
 | `/var/lib/pegaprox/ocfs2-installed` | the files the installer wrote | removed with the last of them |
 | `/var/lib/pegaprox/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
 | `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`, `/var/log/pegaprox-ocfs2-apt.log` | the output of a filesystem check and of a package install | stays, a log |
+
+The node scripts write the fsck result, the trim state, the heartbeat watch figures, the
+SAN unit's note and the installer's list (and the installer its files and `/etc/fstab`) only
+into a directory that root alone can change, and so can every directory above it: owned by
+root, not writable by group or others, no symbolic link (node bundle 13). Another user who
+could change it could put a link where the temporary file is and have root write through it.
+The PegaProx package gives `/var/lib/pegaprox` to its service user, so on a node that also
+runs the package the fsck unit refuses (`/var/lib/pegaprox or a directory above it can be
+changed by another user than root; no result is written there`), the daily trim runs without
+its state, and an install stops at the list (`the list of what PegaProx wrote could not be
+updated: ...`). Run PegaProx on a host that is no node of the domain.
 
 A kernel check and the kernel pin guard change the boot configuration through
 `proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
