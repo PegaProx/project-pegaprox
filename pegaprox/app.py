@@ -1799,6 +1799,8 @@ def main(debug_mode=False):
         if _kx['https_out']['post_quantum']:
             print(f"  ✓ HTTPS key exchange {_kx['https_out']['group']} (post-quantum hybrid, "
                   f"{_kx['https_out']['library']})")
+        elif _kx['https_out']['post_quantum'] is None:
+            print(f"  ⚠ HTTPS key exchange cannot be told - {_kx['https_out']['reason']}")
         else:
             print(f"  ⚠ HTTPS key exchange classical only - {_kx['https_out']['reason']}")
 

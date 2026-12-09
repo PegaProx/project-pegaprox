@@ -63,51 +63,270 @@ SSHD_CRYPTO_CHECK = (
 )
 
 
+# MK Dec 2026 - openssl.cnf as OpenSSL's NCONF reads it. Only the section chain counts:
+# openssl_conf (default section) -> its ssl_conf module -> that section's system_default ->
+# the commands there, where the last Groups or Curves wins (names without regard to case, as
+# SSL_CONF reads a file). A key set twice in a section keeps the later value, and a .include is
+# read where it stands, the current section carried across it. Where OpenSSL would drop the
+# whole file (a line it refuses, a $variable with no value) or a value is quoted, escaped or
+# expanded, the answer is unknown rather than a value OpenSSL may not apply. Assumed: the other
+# modules of the openssl_conf section load.
+_CONF_ALNUM = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_')
+_CONF_NAME = _CONF_ALNUM | frozenset('!.%&*+,/;?@^~|-')
+_CONF_QUOTES = '\'"`'
+_CONF_WS = ' \t\r\n'
+_CONF_FILES_MAX = 32
+_CONF_DEPTH_MAX = 16
+_CONF_FILE_MAX = 1 << 20
+# the files of an included directory OpenSSL reads; others there are left alone
+_CONF_DIR_FILE = re.compile(r'.+\.(?:conf|cnf)\Z', re.I)
+
+
+class _Unsound(Exception):
+    """openssl.cnf says something this reader cannot take the way OpenSSL would."""
+
+    def __init__(self, path, why):
+        super().__init__(why)
+        self.path = path
+
+
+def _conf_uncomment(line):
+    # a # starts the comment, outside quotes and not escaped
+    i, q = 0, None
+    while i < len(line):
+        c = line[i]
+        if c == '\\':
+            i += 2
+            continue
+        if q:
+            if c == q:
+                q = None
+        elif c in _CONF_QUOTES:
+            q = c
+        elif c == '#':
+            return line[:i]
+        i += 1
+    return line
+
+
+def _conf_name_end(s, i):
+    while i < len(s) and (s[i] in _CONF_NAME or s[i] == '\\'):
+        i += 2 if s[i] == '\\' else 1
+    return min(i, len(s))
+
+
+def _conf_ws(s, i):
+    while i < len(s) and s[i] in _CONF_WS:
+        i += 1
+    return i
+
+
+class _ConfReader:
+    def __init__(self, start):
+        self.start = start
+        self.sections = {'default': {}}     # name -> {key: (file, value)}, the later key last
+        self.section = 'default'
+        self.files = 0
+        self.includedir = None
+        self.abspath = False
+        self.dollarid = False
+
+    def lookup(self, section, name):
+        got = self.sections.get(section, {}).get(name)
+        if got is None and section == 'ENV' and name in os.environ:
+            return os.environ[name]
+        if got is None:
+            got = self.sections['default'].get(name)
+        return None if got is None else got[1]
+
+    def check_variables(self, path, value, section):
+        # a $name, ${name}, $(name) or $section::name with no value so far drops the file
+        i = 0
+        while i < len(value):
+            c = value[i]
+            if c in _CONF_QUOTES:
+                j = i + 1
+                while j < len(value) and value[j] != c:
+                    j += 2 if value[j] == '\\' else 1
+                i = j + 1
+            elif c == '\\':
+                i += 2
+            elif c == '$' and (not self.dollarid or value[i + 1:i + 2] in ('{', '(')):
+                close = {'{': '}', '(': ')'}.get(value[i + 1:i + 2])
+                chars = _CONF_ALNUM | ({'$'} if self.dollarid else set())
+                j = k = i + 2 if close else i + 1
+                while k < len(value) and value[k] in chars:
+                    k += 1
+                sec, name = section, value[j:k]
+                if value[k:k + 2] == '::':
+                    sec, j = name, k + 2
+                    k = j
+                    while k < len(value) and value[k] in chars:
+                        k += 1
+                    name = value[j:k]
+                if close:
+                    if value[k:k + 1] != close:
+                        raise _Unsound(path, f'a {value[i:i + 2]} without its closing brace')
+                    k += 1
+                if self.lookup(sec, name) is None:
+                    raise _Unsound(path, f'${name} has no value there')
+                i = k
+            else:
+                i += 1
+
+    def read(self, path, in_dir=False, depth=0):
+        """False for a main file that is not there; OpenSSL then runs on its defaults."""
+        if self.files >= _CONF_FILES_MAX or depth > _CONF_DEPTH_MAX:
+            raise _Unsound(path, f'more than {_CONF_FILES_MAX} files, or includes deeper than {_CONF_DEPTH_MAX}')
+        self.files += 1
+        try:
+            with open(path, 'rb') as fh:
+                raw = fh.read(_CONF_FILE_MAX + 1)
+        except FileNotFoundError:
+            return depth > 0
+        except OSError:
+            if depth == 0:
+                raise _Unsound(path, 'it cannot be read')
+            # an include it cannot open is skipped by OpenSSL too, in this same process
+            return True
+        if len(raw) > _CONF_FILE_MAX:
+            raise _Unsound(path, 'it is larger than 1 MiB')
+        text = raw.decode('utf-8', 'replace')
+        if depth == 0 and text.startswith('\ufeff'):
+            text = text[1:]
+        lines, pending = text.split('\n'), ''
+        for n, line in enumerate(lines):
+            line = pending + line.rstrip('\r')
+            pending = ''
+            # a line that ends in one backslash goes on in the next
+            if line.endswith('\\') and not line.endswith('\\\\') and n + 1 < len(lines):
+                pending = line[:-1]
+                continue
+            self.line(path, _conf_uncomment(line).strip(_CONF_WS), in_dir, depth)
+        return True
+
+    def line(self, path, s, in_dir, depth):
+        if not s:
+            return
+        if s[0] == '[':
+            start = ss = _conf_ws(s, 1)
+            while True:
+                end = _conf_name_end(s, ss)
+                p = _conf_ws(s, end)
+                if p < len(s) and s[p] == ']':
+                    break
+                if p < len(s) and ss != p:
+                    ss = p
+                    continue
+                raise _Unsound(path, f'OpenSSL refuses the line {s[:60]}')
+            if '\\' in s[start:end]:
+                raise _Unsound(path, f'the section name {s[start:end]} has an escape')
+            self.section = s[start:end]
+            self.sections.setdefault(self.section, {})
+            return
+        pstart, sec = 0, self.section
+        end = _conf_name_end(s, 0)
+        if s[end:end + 2] == '::':
+            sec, pstart = s[:end], end + 2
+            end = _conf_name_end(s, pstart)
+        name = s[pstart:end]
+        p = _conf_ws(s, end)
+        for word, then in (('.pragma', self.pragma), ('.include', self.include)):
+            if name.startswith(word) and (p != pstart + len(word) or s[p:p + 1] == '='):
+                rest = s[pstart + len(word):].strip(_CONF_WS)
+                then(path, (rest[1:] if rest.startswith('=') else rest).strip(_CONF_WS), in_dir, depth)
+                return
+        if s[p:p + 1] != '=':
+            raise _Unsound(path, f'OpenSSL refuses the line {s[:60]}')
+        if '\\' in name or '\\' in sec:
+            raise _Unsound(path, f'the key {name} has an escape')
+        value = s[p + 1:].strip(_CONF_WS)
+        self.check_variables(path, value, sec)
+        keys = self.sections.setdefault(sec, {})
+        keys.pop(name, None)
+        keys[name] = (path, value)
+
+    def pragma(self, path, rest, in_dir, depth):
+        key, colon, val = rest.partition(':')
+        key, val = key.strip(_CONF_WS), val.strip(_CONF_WS)
+        if not colon or not key or not val or \
+                key in ('abspath', 'dollarid') and val not in ('on', 'true', 'off', 'false'):
+            raise _Unsound(path, f'OpenSSL refuses the pragma {rest[:60]}')
+        if key == 'includedir':
+            self.includedir = val
+        elif key in ('abspath', 'dollarid'):
+            setattr(self, key, val in ('on', 'true'))
+
+    def include(self, path, target, in_dir, depth):
+        if any(c in target for c in '$\\' + _CONF_QUOTES):
+            raise _Unsound(path, f'the .include of {target[:60]} is a path OpenSSL expands')
+        # config(5): OPENSSL_CONF_INCLUDE before a relative path, else the includedir pragma,
+        # else the working directory; never the directory of the file that includes it
+        prefix = os.environ.get('OPENSSL_CONF_INCLUDE') or self.includedir
+        if prefix and not os.path.isabs(target):
+            target = os.path.join(prefix, target)
+        if self.abspath and not os.path.isabs(target):
+            raise _Unsound(path, f'the .include of {target[:60]} is relative where abspath is on')
+        target = os.path.join(os.getcwd(), target)
+        if not os.path.isdir(target):
+            self.read(target, in_dir, depth + 1)
+        elif not in_dir:
+            # its .conf and .cnf files in the order of the directory, as OpenSSL reads them; a
+            # directory included from one is skipped, as by OpenSSL
+            try:
+                names = os.listdir(target)
+            except OSError:
+                return
+            for f in names:
+                if _CONF_DIR_FILE.fullmatch(f):
+                    self.read(os.path.join(target, f), True, depth + 1)
+
+    def plain(self, entry):
+        if any(c in entry[1] for c in '$\\' + _CONF_QUOTES):
+            raise _Unsound(entry[0], f'{entry[1][:60]} has quotes, escapes or variables')
+        return entry[1]
+
+    def groups(self):
+        got = self.sections['default'].get('openssl_conf')
+        init = self.sections.get(self.plain(got)) if got else None
+        mods = [v for k, v in (init or {}).items() if k.partition('.')[0] == 'ssl_conf']
+        if not mods:
+            return None
+        ssl_sect = self.sections.get(self.plain(mods[-1]))
+        # the ssl_conf module fails, and OpenSSL takes none of its sections, where it names one
+        # that is not there or empty (measured: the default groups then)
+        if not ssl_sect or not all(self.sections.get(self.plain(v)) for v in ssl_sect.values()):
+            return None
+        sysd = ssl_sect.get('system_default')
+        if sysd is None:
+            return None
+        last = None
+        for k, v in self.sections[self.plain(sysd)].items():
+            if k.lower() in ('groups', 'curves'):
+                last = v
+        return (last[0], self.plain(last)) if last else None
+
+
 def _openssl_config_groups():
-    """(file, value) of the first Groups or Curves line in the OpenSSL configuration the ssl
-    module reads (OPENSSL_CONF, else openssl.cnf next to its CA file, and what they .include),
-    or None. Such a line replaces the default groups, X25519MLKEM768 with them. A relative
-    .include is read as OpenSSL does: after OPENSSL_CONF_INCLUDE, else the includedir pragma,
-    else the working directory. What cannot be read is skipped, it never stops the caller."""
+    """(file, value) of the Groups or Curves line that applies to the TLS of the ssl module:
+    the last one in the system_default section openssl_conf -> ssl_conf names, in the
+    OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
+    file, and what that includes). None when none applies, and when the file is not there.
+    Such a line replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where
+    the answer cannot be told; nothing else."""
     start = os.environ.get('OPENSSL_CONF')
     if not start:
         cafile = ssl.get_default_verify_paths().openssl_cafile or ''
         start = os.path.join(os.path.dirname(cafile), 'openssl.cnf') if cafile else ''
-    prefix = os.environ.get('OPENSSL_CONF_INCLUDE')
-    todo, seen, includedir = [start] if start else [], set(), None
-    while todo and len(seen) < 32:
-        path = todo.pop(0)
-        if path in seen:
-            continue
-        seen.add(path)
-        try:
-            with open(path, encoding='utf-8', errors='replace') as fh:
-                text = fh.read(1 << 20)
-        except OSError:
-            continue
-        for raw in text.splitlines():
-            line = raw.split('#', 1)[0].strip()
-            pragma = re.match(r'\.pragma\s*=?\s*includedir\s*:\s*(\S+)$', line)
-            if pragma:
-                includedir = pragma.group(1)
-                continue
-            inc = re.match(r'\.include\s*=?\s*(\S+)$', line)
-            if inc:
-                target = inc.group(1)
-                if not os.path.isabs(target):
-                    target = os.path.join(prefix or includedir or os.getcwd(), target)
-                if os.path.isdir(target):
-                    try:
-                        todo += sorted(os.path.join(target, f) for f in os.listdir(target))
-                    except OSError:
-                        pass
-                else:
-                    todo.append(target)
-                continue
-            m = re.match(r'(groups|curves)\s*=\s*(.+)$', line, re.I)
-            if m:
-                return path, m.group(2).strip()
-    return None
+    if not start:
+        return None
+    r = _ConfReader(start)
+    try:
+        return r.groups() if r.read(start) else None
+    except _Unsound:
+        raise
+    except Exception as e:      # a diagnostic: what it does not expect is unknown, never a crash
+        raise _Unsound(start, f'{type(e).__name__}: {e}')
 
 
 def _groups_keep_hybrid(value):
@@ -126,12 +345,17 @@ def _groups_keep_hybrid(value):
 def tls_offers_pq():
     """(True, '', ('', {})) where HTTPS through the ssl module offers X25519MLKEM768: OpenSSL
     3.5 or newer, and no Groups line of the OpenSSL configuration that leaves it out. Else
-    (False, why, (code, values)). This reads the library and its configuration; it is not a
+    (False, why, (code, values)), or (None, why, ...) where the configuration cannot be read
+    the way OpenSSL reads it. This reads the library and its configuration; it is not a
     handshake. LibreSSL and others are not counted."""
     lib = ssl.OPENSSL_VERSION or ''
     if not (lib.startswith('OpenSSL ') and tuple(ssl.OPENSSL_VERSION_INFO[:3]) >= (3, 5, 0)):
         return False, f'{lib} has no ML-KEM; it takes OpenSSL 3.5 or newer', ('openssl_old', {'library': lib})
-    narrowed = _openssl_config_groups()
+    try:
+        narrowed = _openssl_config_groups()
+    except _Unsound as e:
+        return None, f'whether {e.path} keeps {TLS_GROUP} cannot be told: {e}', \
+            ('groups_unknown', {'file': e.path})
     if narrowed:
         path, value = narrowed
         if not _groups_keep_hybrid(value):
@@ -156,6 +380,7 @@ def key_exchange_status(behind_proxy=False):
       ssh        SSH to the nodes"""
     tls_pq, tls_why, (tls_code, tls_args) = tls_offers_pq()
     out = {
+        # None: the OpenSSL configuration cannot be read the way OpenSSL reads it
         'post_quantum': tls_pq,
         'group': TLS_GROUP if tls_pq else None,
         'library': ssl.OPENSSL_VERSION,

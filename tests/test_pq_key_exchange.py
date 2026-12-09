@@ -182,7 +182,7 @@ def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypa
     (base / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519:secp256r1\n')
     (conf / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519MLKEM768\n')
     pragma = f'.pragma includedir:{base}\n' if how == 'includedir pragma' else ''
-    (conf / 'openssl.cnf').write_text(f'{pragma}.include conf.d\n')
+    (conf / 'openssl.cnf').write_text(f'{pragma}{CHAIN}.include conf.d\n')
     monkeypatch.setenv('OPENSSL_CONF', str(conf / 'openssl.cnf'))
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
     if how == 'OPENSSL_CONF_INCLUDE':
@@ -190,6 +190,148 @@ def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypa
     monkeypatch.chdir(base if how == 'working directory' else tmp_path)
     assert pq_kex.tls_offers_pq()[:2] == (False, f'{base / "conf.d" / "tls.cnf"} sets the TLS groups to '
                                                  f'X25519:secp256r1, without X25519MLKEM768')
+
+
+# the section chain OpenSSL applies to every SSL_CTX: openssl_conf -> ssl_conf -> system_default
+CHAIN = 'openssl_conf = init\n[init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = sys\n'
+
+# name -> (openssl.cnf, other files under the same directory {d}, the line that applies: None
+# for none, else (file, value)); classical groups only, so the OpenSSL of any runner takes them
+CONFIGS = {
+    'groups-in-another-section-only': (CHAIN + '[sys]\nMinProtocol = TLSv1.2\n[app]\nGroups = secp384r1\n', {}, None),
+    'groups-in-another-section-first': ('openssl_conf = init\n[app]\nGroups = X25519\n[init]\nssl_conf = ssl_sect\n'
+                                        '[ssl_sect]\nsystem_default = sys\n[sys]\nGroups = secp384r1\n', {},
+                                        ('openssl.cnf', 'secp384r1')),
+    'the-later-key-wins': (CHAIN + '[sys]\nGroups = X25519\nGroups = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-section-opened-again': (CHAIN + '[sys]\nGroups = secp384r1\n[sys]\nGroups = X25519\n', {},
+                               ('openssl.cnf', 'X25519')),
+    'an-include-where-it-stands': (CHAIN + '[sys]\nGroups = X25519\n.include {d}/late.cnf\n',
+                                   {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    'the-section-carried-across-an-include': (CHAIN + '[sys]\nGroups = X25519:secp384r1\n.include {d}/other.cnf\n'
+                                              'Groups = secp384r1\n', {'other.cnf': '[other]\nx = y\n'},
+                                              ('openssl.cnf', 'X25519:secp384r1')),
+    'a-directory-gives-its-cnf-files-only': (CHAIN + '[sys]\nMinProtocol = TLSv1.2\n.include {d}/conf.d\n',
+                                             {'conf.d/tls.txt': '[sys]\nGroups = secp384r1\n'}, None),
+    'curves-in-any-case': (CHAIN + '[sys]\ncurves = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-key-for-another-section': ('openssl_conf = init\nsys::Groups = secp384r1\n[init]\nssl_conf = ssl_sect\n'
+                                  '[ssl_sect]\nsystem_default = sys\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-continued-line': (CHAIN + '[sys]\nGroups = X25519:\\\nsecp384r1 # X25519 alone\n', {},
+                         ('openssl.cnf', 'X25519:secp384r1')),
+    'no-openssl-conf-line': ('[sys]\nGroups = secp384r1\n', {}, None),
+}
+
+
+def _config(tmp_path, name):
+    main, others, want = CONFIGS[name]
+    for rel, text in others.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    (tmp_path / 'openssl.cnf').write_text(main.replace('{d}', str(tmp_path)))
+    return str(tmp_path / 'openssl.cnf'), want and (str(tmp_path / want[0]), want[1])
+
+
+@pytest.mark.parametrize('name', sorted(CONFIGS))
+def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name):
+    path, want = _config(tmp_path, name)
+    monkeypatch.setenv('OPENSSL_CONF', path)
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex._openssl_config_groups() == want
+
+
+def test_a_groups_line_in_another_section_first_is_not_the_one_reported(openssl_3_5, monkeypatch, tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text('openssl_conf = init\n[app]\nGroups = X25519MLKEM768:X25519\n[init]\nssl_conf = ssl_sect\n'
+                    '[ssl_sect]\nsystem_default = sys\n[sys]\nGroups = X25519:secp256r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    assert pq_kex.tls_offers_pq() == (False, f'{main} sets the TLS groups to X25519:secp256r1, without X25519MLKEM768',
+                                      ('groups_config', {'file': str(main), 'groups': 'X25519:secp256r1'}))
+    # and one that narrows outside the chain narrows nothing
+    main.write_text(CHAIN + '[sys]\nMinProtocol = TLSv1.2\n[app]\nGroups = X25519:secp256r1\n')
+    assert pq_kex.tls_offers_pq()[0] is True
+
+
+@pytest.mark.parametrize('text', [
+    CHAIN + '[sys]\nGroups = X25519MLKEM768\nthis line has no equal sign\n',
+    CHAIN + '[sys]\nGroups = X25519MLKEM768\n[ca]\ndir = $nothing_set/ca\n',
+    CHAIN + '[sys]\nGroups = "X25519:secp256r1"\n',
+    CHAIN + '[sys\nGroups = X25519:secp256r1\n',
+], ids=['a-line-openssl-refuses', 'a-variable-with-no-value', 'a-quoted-value', 'an-unclosed-section'])
+def test_a_configuration_it_cannot_read_as_openssl_does_is_unknown(openssl_3_5, monkeypatch, tmp_path, text):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(text)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    pq, why, (code, args) = pq_kex.tls_offers_pq()
+    assert pq is None and why.startswith(f'whether {main} keeps X25519MLKEM768 cannot be told: ')
+    assert (code, args) == ('groups_unknown', {'file': str(main)})
+    https = pq_kex.key_exchange_status()['https']
+    assert https['post_quantum'] is None and https['group'] is None and https['reason_code'] == 'groups_unknown'
+
+
+_PROBE = """
+import ssl, sys
+srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+srv.load_cert_chain(sys.argv[1], sys.argv[2])
+cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+cli.check_hostname, cli.verify_mode = False, ssl.CERT_NONE
+cli.set_ecdh_curve('X25519')
+bios = [ssl.MemoryBIO() for _ in range(4)]
+s = srv.wrap_bio(bios[0], bios[1], server_side=True)
+c = cli.wrap_bio(bios[2], bios[3])
+done = set()
+for _ in range(20):
+    for who, end in (('c', c), ('s', s)):
+        if who not in done:
+            try:
+                end.do_handshake()
+                done.add(who)
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError:
+                print('refused')
+                sys.exit(0)
+    bios[0].write(bios[3].read())
+    bios[2].write(bios[1].read())
+print('taken' if done == {'c', 's'} else 'stuck')
+"""
+
+
+@pytest.fixture(scope='module')
+def tls_pair(tmp_path_factory):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    d = tmp_path_factory.mktemp('tls')
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'probe')])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()) \
+        .serial_number(1).not_valid_before(now - datetime.timedelta(days=1)) \
+        .not_valid_after(now + datetime.timedelta(days=1)).sign(key, hashes.SHA256())
+    (d / 'cert.pem').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (d / 'key.pem').write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                  serialization.NoEncryption()))
+    (d / 'probe.py').write_text(_PROBE)
+    return d
+
+
+@pytest.mark.skipif(not ssl.OPENSSL_VERSION.startswith('OpenSSL 3'), reason='the probe reads an OpenSSL 3 configuration')
+@pytest.mark.parametrize('name', sorted(CONFIGS))
+def test_openssl_itself_takes_x25519_exactly_where_the_line_read_allows_it(tls_pair, monkeypatch, tmp_path, name):
+    # the property, not the reader's idea of it: a TLS server under that configuration, with
+    # the OpenSSL of this host, takes a client that offers X25519 alone
+    import subprocess
+    import sys
+    path, want = _config(tmp_path, name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('OPENSSL_')}
+    env['OPENSSL_CONF'] = path
+    out = subprocess.run([sys.executable, '-I', str(tls_pair / 'probe.py'), str(tls_pair / 'cert.pem'),
+                          str(tls_pair / 'key.pem')], env=env, capture_output=True, text=True, timeout=60)
+    took = out.stdout.strip()
+    assert took in ('taken', 'refused'), out
+    allowed = want is None or 'x25519' in want[1].lower().split(':')
+    assert (took == 'taken') is allowed, (name, want, took)
 
 
 @pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,
