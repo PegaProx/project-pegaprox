@@ -1,8 +1,8 @@
 """The source of the Corporate Redesigned create wizard (web/src/cr_create.js), without a browser:
 
 - Modern, Cloud and classic Corporate keep CreateVmModal: create_modals.js is the file of the bug
-  round before the wizard, the dashboard mounts CrCreateGuest for a Proxmox VE VM in Corporate
-  Redesigned only, and the Cloud shell still mounts the classic one.
+  round before the wizard, the dashboard mounts CrCreateGuest for a VM or a container of a Proxmox
+  VE cluster in Corporate Redesigned only, and the Cloud shell still mounts the classic one.
 - The file is built after the kit parts it draws on and shipped by the update.
 - Every text is a key that each of the ten languages has once, ahead of the pinned HA banners.
 - No em or en dash, no emoji, only the redesign's classes, the ESXi vendor's name in no label.
@@ -54,14 +54,14 @@ def _keys():
     return keys
 
 
-def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_proxmox_vms_only():
+def test_the_classic_wizard_is_untouched_and_the_redesigned_one_mounted_for_proxmox_ve_only():
     classic = _read('web', 'src', 'create_modals.js')
     assert hashlib.sha256(classic.encode('utf-8')).hexdigest() == CLASSIC_SHA256
     assert 'CrCreateGuest' not in classic and 'isCorpRedesigned' not in classic
     dash = _read('web', 'src', 'dashboard.js')
     assert dash.count('<CrCreateGuest') == 1
     mount = dash[dash.index('<CrCreateGuest') - 400:dash.index('<CrCreateGuest')]
-    assert "isCorpRedesigned && showCreateVm === 'qemu' && (selectedCluster.cluster_type || 'proxmox') === 'proxmox'" in mount
+    assert "{showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (" in mount
     # the Cloud shell keeps its own mount of the classic wizard
     cloud = re.search(r'\{showCreateVm && selectedCluster && \(\s*<CreateVmModal vmType=\{showCreateVm\}', dash)
     assert cloud, 'the Cloud mount of CreateVmModal'
@@ -112,7 +112,8 @@ def test_no_dash_no_emoji_and_only_the_redesigns_classes():
         if line.strip() and not line.strip().startswith('@media'):
             assert line.strip().startswith('body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-'), line
     for name in ('test_corp_redesigned_create_wizard_chrome_ui.py', 'test_corp_redesigned_create_wizard_vm_ui.py',
-                 'test_corp_redesigned_create_wizard_confirm_ui.py', '_cr_create_rig.py'):
+                 'test_corp_redesigned_create_wizard_ct_ui.py', 'test_corp_redesigned_create_wizard_confirm_ui.py',
+                 'test_corp_redesigned_create_wizard_source.py', '_cr_create_rig.py'):
         assert not any(d in _read('tests', name) for d in DASHES), name
 
 
@@ -136,6 +137,7 @@ def test_the_patterns_are_the_servers():
         'CR_CW_POOL': manager._PVE_POOL_ID, 'CR_CW_TAG': manager._PVE_TAG, 'CR_CW_CPU_TYPE': manager._QEMU_CPU_TYPE,
         'CR_CW_CPUSET': manager._CPUSET, 'CR_CW_MAC': manager._PVE_UNICAST_MAC, 'CR_CW_IMPORT': manager._PVE_IMPORT_VOLUME,
         'CR_CW_MBPS': manager._MBPS, 'CR_CW_CPU_LIMIT': manager._CPU_LIMIT,
+        'CR_CW_CT_NIC': manager._CT_NIC_NAME, 'CR_CW_NUMBER': manager._PLAIN_NUMBER,
     }
     for js, py in pairs.items():
         pattern, icase = _js_regex(js)
@@ -153,3 +155,52 @@ def test_the_data_hooks_of_the_tests_are_there():
                  'data-cr-cw-disk=', 'data-cr-cw-slot=', 'data-cr-cw-next=', 'data-cr-cw-back=', 'data-cr-cw-create=',
                  'data-cr-cw-kv=', 'data-cr-cw-server-error=', 'data-cr-cw-preview=', 'data-cr-cw-why='):
         assert hook in src, hook
+
+
+def _js_list(name):
+    m = re.search(rf"const {name} = \[([^\]]*)\];", _src())
+    assert m, name
+    return re.findall(r"'([^']*)'", m.group(1))
+
+
+def test_the_container_checks_are_the_servers():
+    # an idmap and an SSH key line: the same answer as the server's pattern for every sample
+    idmap = re.compile(_js_regex('CR_CW_IDMAP')[0])
+    for v in ('passthrough', 'u:0:100000:65536', 'u:0:100000:65536;g:0:100000:65536', 'u:0:100000', 'x:1:1:1',
+              'u:1:1:0', 'passthrough;u:1:1:1', 'u:1:1:1;', ' passthrough'):
+        assert bool(idmap.fullmatch(v)) == bool(manager._PVE_MP_IDMAP.fullmatch(v)), v
+    key = re.compile(_js_regex('CR_CW_SSH_KEY')[0])
+    for v in ('ssh-ed25519 AAAAC3Nza admin@lab', 'ssh-rsa AAAA+/=', 'ecdsa-sha2-nistp256 AAAA x y', 'sk-ssh-ed25519@openssh.com AAAA',
+              'command="x" ssh-rsa AAAA', 'ssh-ed25519', 'ssh-ed25519 AAAA!', 'rsa AAAA', 'ssh-RSA AAAA'):
+        assert bool(key.fullmatch(v)) == bool(manager._SSH_KEY_LINE.fullmatch(v)), v
+    src = _src()
+    assert int(re.search(r'const CR_CW_KEYS_MAX = (\d+);', src).group(1)) == manager.CT_SSH_KEYS_MAX
+    assert tuple(_js_list('CR_CW_MOUNT_OPTS')) == manager.CT_MOUNT_OPTIONS
+    assert tuple(_js_list('CR_CW_ROOTFS_OPTS')) == manager.CT_ROOTFS_MOUNT_OPTIONS
+    since = dict(re.findall(r"(\w+): '([\d.]+)'", re.search(r'const CR_CW_CT_SINCE = \{([^}]*)\}', src).group(1)))
+    server = {**manager.CT_MOUNT_OPTIONS_SINCE, 'host_managed': manager.CT_NET_OPTIONS_SINCE['host-managed']}
+    assert since == {k: '.'.join(map(str, v)) for k, v in server.items()}
+
+
+def test_every_field_a_container_refusal_names_leads_to_its_step():
+    """A field the server names in a refusal of a container create opens the step that has it"""
+    src = _src()
+    table = dict(re.findall(r"(\w+): '(\w+)'", src[src.index('const CR_CW_FIELD_STEP = {'):src.index('function crCwFieldStep(')]))
+    rules = re.findall(r"if \(/(.+?)/\.test\(field\)\) return '(\w+)';", src)
+
+    def step(field):
+        if field in table:
+            return table[field]
+        for pattern, sid in rules:
+            if re.search(pattern.replace('\\/', '/'), field):
+                return sid
+        return ''
+    steps = re.search(r"lxc: \[([^\]]*)\]", src).group(1)
+    for field, sid in {'hostname': 'general', 'password': 'general', 'ssh_public_keys': 'general', 'mount': 'general',
+                       'features': 'general', 'template': 'template', 'storage': 'disks', 'disk_size': 'disks',
+                       'rootfs_quota': 'disks', 'rootfs_mountoptions': 'disks', 'additional_disks[2].idmap': 'disks',
+                       'cores': 'cpu', 'cpulimit': 'cpu', 'cpuunits': 'cpu', 'memory': 'memory', 'swap': 'memory',
+                       'net_name': 'network', 'net_host_managed': 'network', 'net_ip6': 'network', 'dns_domain': 'dns',
+                       'dns_servers': 'dns', 'vmid': 'general', 'pool': 'general', 'tags': 'general'}.items():
+        assert step(field) == sid, (field, step(field))
+        assert f"'{sid}'" in steps, sid

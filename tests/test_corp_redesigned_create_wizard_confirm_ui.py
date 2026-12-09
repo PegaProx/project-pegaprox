@@ -1,6 +1,7 @@
 """Confirm of the Corporate Redesigned create wizard (web/src/cr_create.js): it shows what the server's
-preview route says goes to Proxmox VE, Create sends that very body, and a refusal stays inside the
-dialog with a way back to the field it is about.
+preview route says goes to Proxmox VE with a summary of the guest, Create sends that very body, an HA
+group is said to come after the create, and a refusal stays inside the dialog with a way back to the
+field it is about. The container's Confirm is in test_corp_redesigned_create_wizard_ct_ui.py.
 
 The runtime tests drive the built bundle in headless Chromium against tests/_cr_create_rig.py and skip
 where Playwright is not installed. MK Dec 2026
@@ -34,6 +35,21 @@ def test_runtime_confirm_shows_the_previews_parameters_and_create_sends_its_body
     assert created(app) == [body]
     page.get_by_text('VM 105 created').first.wait_for(timeout=3000)
     assert not app.errors, app.errors
+
+
+def test_runtime_the_summary_reads_the_vm_and_an_ha_group_comes_after_the_create(cr_app):
+    app = cr_app(ha_groups=(200, [{'group': 'lab', 'nodes': 'pve1', 'restricted': 0, 'nofailback': 0}]))
+    page = open_cr(app)
+    field(page, 'ha_enabled').check(force=True)
+    field(page, 'ha_group').select_option('lab')
+    _confirm(page)
+    wait_preview(page)
+    summary = page.locator(f'{DIALOG} [data-cr-cw-summary]').inner_text()
+    for text in ('pve1', '105', 'vm-105', '2 vCPUs · x86-64-v2-AES', '2 GiB', '1 disk · 32 GiB', 'vmbr0'):
+        assert text in summary, (text, summary)
+    assert page.locator(f'{DIALOG} [data-cr-cw-after="ha"]').inner_text() == 'vm:105 is added to HA as stopped (HA Group: lab)'
+    assert 'ha-managed' not in kv(page)
+    assert previews(app)[-1]['ha_group'] == 'lab'
 
 
 def test_runtime_start_after_created_checks_again_and_goes_with_the_create(cr_app):

@@ -1,11 +1,13 @@
 """The create wizard of Corporate Redesigned (web/src/cr_create.js) in headless Chromium, against the
 fake server of tests/_create_wizard_rig.py with the reads that wizard makes as well: the node status
 rows, the hardware options, the light pool list, the cluster's tags, the check of a typed VM ID,
-the images of an import storage and the preview of the create.
+the images of an import storage, the container templates of a template storage and the preview of
+the create.
 
-The preview answers what the server would: the parameters come from the very function the create
-route builds them with (pegaprox.core.manager.vm_create_params), a refused body is the 400 with its
-field. Nothing binds a port: every request is answered through page.route. MK Dec 2026
+The preview answers what the server would: the parameters come from the very functions the create
+routes build them with (pegaprox.core.manager.vm_create_params, ct_create_params), a refused body is
+the 400 with its field, and a container's root password comes back as the server hides it. Nothing
+binds a port: every request is answered through page.route. MK Dec 2026
 """
 import json
 import re
@@ -13,13 +15,16 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from _create_wizard_rig import NODE, OTHER_ISO, STORAGES, VIRTIO_ISO, WizardServer, browser  # noqa: F401
+from _create_wizard_rig import NODE, OTHER_ISO, STORAGES, TEMPLATE, VIRTIO_ISO, WizardServer, browser  # noqa: F401
 from test_ha_ui import BASE, CLUSTER
 
-from pegaprox.core.manager import CreateRefused, vm_create_params
+from pegaprox.core.manager import CreateRefused, ct_create_params, vm_create_params
 
 DASHES = (chr(0x2014), chr(0x2013))
 DIALOG = '[data-cr-upd-dialog="create-qemu"]'
+CT_DIALOG = '[data-cr-upd-dialog="create-lxc"]'
+# the one wizard that is open, of either kind
+WIZ = '[data-cr-upd-dialog^="create-"]'
 IMAGE = 'local:import/debian-13-generic-amd64.qcow2'
 IMAGES = [
     {'volid': IMAGE, 'format': 'qcow2', 'size': 3 * 1024 ** 3, 'content': 'import'},
@@ -27,8 +32,19 @@ IMAGES = [
     # an OVA needs an extraction storage, the wizard never offers it
     {'volid': 'local:import/appliance.ova', 'format': 'ova', 'size': 5 * 1024 ** 3, 'content': 'import'},
 ]
-# the node's storages, local with the import content as well
-CR_STORAGES = [dict(s, content=s['content'] + ',import') if s['storage'] == 'local' else dict(s) for s in STORAGES]
+# the node's storages, local with the import content as well, and a second one with templates
+CR_STORAGES = [dict(s, content=s['content'] + ',import') if s['storage'] == 'local' else dict(s) for s in STORAGES] + [
+    dict(STORAGES[2], storage='tpl-nfs', content='vztmpl')]
+# the container templates of the template storages (PVE's names: the architecture before .tar)
+ARM_TEMPLATE = 'local:vztmpl/debian-13-standard_13.1-2_arm64.tar.zst'
+TEMPLATES = [
+    {'volid': TEMPLATE, 'format': 'tzst', 'size': 126 * 1024 ** 2, 'content': 'vztmpl'},
+    {'volid': 'local:vztmpl/alpine-3.22-default_20250617_amd64.tar.xz', 'format': 'txz', 'size': 3 * 1024 ** 2, 'content': 'vztmpl'},
+    {'volid': ARM_TEMPLATE, 'format': 'tzst', 'size': 120 * 1024 ** 2, 'content': 'vztmpl'},
+    # no architecture in the name: shown on every node
+    {'volid': 'local:vztmpl/custom-rootfs.tar.gz', 'format': 'tgz', 'size': 2 * 1024 ** 3, 'content': 'vztmpl'},
+    {'volid': 'tpl-nfs:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst', 'format': 'tzst', 'size': 140 * 1024 ** 2, 'content': 'vztmpl'},
+]
 NODES_STATUS = [
     {'node': 'pve1', 'status': 'online', 'cpu_percent': 3, 'mem_percent': 20, 'mem_total': 64 * 1024 ** 3, 'cpus': 16, 'arch': 'amd64'},
     {'node': 'pve2', 'status': 'offline', 'cpu_percent': 0, 'mem_percent': 0, 'mem_total': 32 * 1024 ** 3, 'cpus': 8, 'arch': 'amd64'},
@@ -48,12 +64,13 @@ class CrWizardServer(WizardServer):
     """taken: VM IDs the ID check calls used. preview: (status, body) that replaces the answer the
     server's own parameter builder gives."""
 
-    def __init__(self, taken=(), preview=None, nodes_status=None, images=None, **kw):
+    def __init__(self, taken=(), preview=None, nodes_status=None, images=None, templates=None, **kw):
         kw.setdefault('storages', CR_STORAGES)
         super().__init__(**kw)
         self.taken = set(taken)
         self.preview = preview
         self.images = IMAGES if images is None else images
+        self.templates = TEMPLATES if templates is None else templates
         self.extra.update({
             ('GET', '/api/clusters/c1/nodes-status'): (200, NODES_STATUS if nodes_status is None else nodes_status),
             ('GET', '/api/clusters/c1/hardware-options'): (200, HARDWARE),
@@ -79,22 +96,29 @@ class CrWizardServer(WizardServer):
         if req.method == 'GET' and m:
             self.calls.append(('GET', parts.path))
             self.urls.append(req.url)
-            rows = [r for r in self.images if r['volid'].startswith(f'{m.group(1)}:')]
+            listed = self.templates if (query.get('content') or [''])[0] == 'vztmpl' else self.images
+            rows = [r for r in listed if r['volid'].startswith(f'{m.group(1)}:')]
             return self._json(route, 200, rows)
-        if req.method == 'POST' and parts.path == f'{NODE}/qemu/preview':
+        kind = re.fullmatch(rf'{NODE}/(qemu|lxc)/preview', parts.path)
+        if req.method == 'POST' and kind:
             body = json.loads(req.post_data or '{}')
             self.calls.append(('POST', parts.path))
             self.bodies.setdefault(parts.path, []).append(body)
             if self.preview:
                 return self._json(route, *self.preview)
+            build = vm_create_params if kind.group(1) == 'qemu' else ct_create_params
             try:
-                params = dict(vm_create_params(body, body.get('vmid') or 100))
+                params = dict(build(body, body.get('vmid') or 100))
             except CreateRefused as e:
                 return self._json(route, 400, e.body())
+            hidden = []
+            if 'password' in params:
+                params['password'] = '***'
+                hidden.append('password')
             how = 'param' if body.get('ha_enabled') and not body.get('ha_group') else ('post' if body.get('ha_enabled') else None)
             if how == 'param':
                 params['ha-managed'] = 1
-            return self._json(route, 200, {'params': params, 'hidden': [], 'ha': {'how': how, 'group': body.get('ha_group') or ''},
+            return self._json(route, 200, {'params': params, 'hidden': hidden, 'ha': {'how': how, 'group': body.get('ha_group') or ''},
                                            'root': {'needed': None, 'via': None}, 'quota': None, 'warnings': []})
         return super().handle(route)
 
@@ -144,13 +168,13 @@ def cr_app(browser):  # noqa: F811
 
 
 def open_cr(app, kind='VM'):
-    """Create new VM from the Resources tab of Testi, until the node's storages are in."""
+    """Create new VM (or Container) from the Resources tab of Testi, until the node's storages are in."""
     page = app.page
     page.locator('.corp-tree-item', has_text='Testi').first.click()
     page.wait_for_timeout(500)
     page.locator('button', has_text='Resources').first.click()
     page.locator('button', has_text=f'Create new {kind}').first.click()
-    page.locator(DIALOG).wait_for(timeout=8000)
+    page.locator(DIALOG if kind == 'VM' else CT_DIALOG).wait_for(timeout=8000)
     page.wait_for_function("""() => {
         const d = document.querySelector('[data-cr-cw]');
         const why = document.querySelector('[data-cr-cw-why]');
@@ -160,21 +184,21 @@ def open_cr(app, kind='VM'):
 
 
 def field(page, name):
-    return page.locator(f'{DIALOG} [data-cr-cw-field="{name}"]').first
+    return page.locator(f'{WIZ} [data-cr-cw-field="{name}"]').first
 
 
 def error_of(page, name):
-    return page.locator(f'{DIALOG} [data-cr-cw-error="{name}"]')
+    return page.locator(f'{WIZ} [data-cr-cw-error="{name}"]')
 
 
 def next_step(page, times=1):
     for _ in range(times):
-        page.locator(f'{DIALOG} [data-cr-cw-next]').click()
+        page.locator(f'{WIZ} [data-cr-cw-next]').click()
         page.wait_for_timeout(200)
 
 
 def step_id(page):
-    return page.locator(f'{DIALOG} [data-cr-cw-step]').get_attribute('data-cr-cw-step')
+    return page.locator(f'{WIZ} [data-cr-cw-step]').get_attribute('data-cr-cw-step')
 
 
 def to_step(page, sid):
@@ -187,26 +211,26 @@ def to_step(page, sid):
 
 
 def wait_preview(page, state='ok'):
-    page.locator(f'{DIALOG} [data-cr-cw-preview="{state}"]').wait_for(timeout=8000)
+    page.locator(f'{WIZ} [data-cr-cw-preview="{state}"]').wait_for(timeout=8000)
 
 
 def kv(page):
     """The Confirm rows: {PVE key: value as shown}"""
-    return page.locator(f'{DIALOG} [data-cr-cw-kv]').evaluate_all(
+    return page.locator(f'{WIZ} [data-cr-cw-kv]').evaluate_all(
         'rows => Object.fromEntries(rows.map(r => [r.dataset.crCwKv, r.querySelector("dd").textContent]))')
 
 
-def previews(app):
-    return app.server.bodies.get(f'{NODE}/qemu/preview', [])
+def previews(app, kind='qemu'):
+    return app.server.bodies.get(f'{NODE}/{kind}/preview', [])
 
 
-def created(app):
-    return [b for b in app.server.bodies.get(f'{NODE}/qemu', []) if b]
+def created(app, kind='qemu'):
+    return [b for b in app.server.bodies.get(f'{NODE}/{kind}', []) if b]
 
 
 def no_hscroll(page):
     """[page scrollWidth, innerWidth, dialog body scrollWidth, its clientWidth]"""
     return page.evaluate("""() => {
-        const b = document.querySelector('[data-cr-upd-dialog="create-qemu"] .cr-sb-dbody');
+        const b = document.querySelector('[data-cr-upd-dialog^="create-"] .cr-sb-dbody');
         return [document.scrollingElement.scrollWidth, window.innerWidth, b.scrollWidth, b.clientWidth];
     }""")
