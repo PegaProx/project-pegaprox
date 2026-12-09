@@ -3,6 +3,12 @@ preview route says goes to Proxmox VE with a summary of the guest, Create sends 
 group is said to come after the create, and a refusal stays inside the dialog with a way back to the
 field it is about. The container's Confirm is in test_corp_redesigned_create_wizard_ct_ui.py.
 
+A change on Confirm (the Start switch) made the preview stale only once the next one was asked, 300 ms
+later: Create stayed enabled meanwhile and sent the body of the old preview, a VM created stopped while
+the switch said started. The preview shown is the one of the body as it is now, else none: Create waits
+for it, and sends the body of this moment. A refusal with a code of its own (a full OCFS2 datastore)
+gets the headline its preview has; the classic wizard keeps the server's sentence alone.
+
 The runtime tests drive the built bundle in headless Chromium against tests/_cr_create_rig.py and skip
 where Playwright is not installed. MK Dec 2026
 """
@@ -172,3 +178,58 @@ def test_runtime_the_create_is_not_sent_twice_and_cannot_be_left_while_it_runs(c
     assert len(held) == 1
     held[0].fulfill(status=200, body='{"success": true, "vmid": 105}', headers={'Content-Type': 'application/json'})
     page.locator(DIALOG).wait_for(state='detached', timeout=5000)
+
+
+def test_runtime_a_change_on_confirm_holds_create_until_the_preview_of_the_new_body(cr_app):
+    app = cr_app()
+    page = open_cr(app)
+    _confirm(page)
+    wait_preview(page)
+    create = page.locator(f'{DIALOG} [data-cr-cw-create]')
+    held = []
+    page.route(f'**{NODE}/qemu/preview', lambda route: held.append(route))
+    field(page, 'start').check(force=True)
+    # at once, not after the debounce: the preview of the body before is no preview of this one
+    assert create.is_disabled()
+    assert page.locator(f'{DIALOG} [data-cr-cw-preview="ok"]').count() == 0
+    assert page.locator(f'{DIALOG} [data-cr-cw-preview="loading"]').count() == 1
+    assert page.locator(f'{DIALOG} [data-cr-cw-why]').inner_text() == 'Checking with the server...'
+    create.click(force=True)
+    page.wait_for_timeout(600)
+    assert len(held) == 1 and created(app) == []
+    assert create.is_disabled()
+    held[0].fallback()
+    wait_preview(page)
+    assert [b['start'] for b in previews(app)] == [False, True]
+    create.click()
+    page.locator(DIALOG).wait_for(state='detached', timeout=5000)
+    assert created(app) == [previews(app)[-1]] and created(app)[0]['start'] is True
+    assert not app.errors, app.errors
+
+
+def test_runtime_switched_back_before_the_check_the_preview_shown_stands(cr_app):
+    app = cr_app()
+    page = open_cr(app)
+    _confirm(page)
+    wait_preview(page)
+    field(page, 'start').check(force=True)
+    field(page, 'start').uncheck(force=True)
+    # the body is the one of the preview again
+    assert not page.locator(f'{DIALOG} [data-cr-cw-create]').is_disabled()
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    page.locator(DIALOG).wait_for(state='detached', timeout=5000)
+    assert created(app) == [previews(app)[0]] and created(app)[0]['start'] is False
+
+
+def test_runtime_a_full_ocfs2_datastore_gets_its_headline_on_create(cr_app):
+    said = ('ocfsdata is 90.2 % full counting the local alloc windows of its nodes (limit 90 %): PegaProx puts '
+            'no new disk, clone, copy, restore, import or snapshot on it.')
+    app = cr_app(created=(409, {'error': said, 'code': 'OCFS2_FILL_LOCKED'}))
+    page = open_cr(app)
+    _confirm(page)
+    wait_preview(page)
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    note = page.locator(f'{DIALOG} [data-cr-cw-server-error="OCFS2_FILL_LOCKED"]')
+    note.wait_for(timeout=5000)
+    assert f'The OCFS2 datastore is over its fill limit: {said}' in note.inner_text(), note.inner_text()
+    assert page.locator(DIALOG).count() == 1

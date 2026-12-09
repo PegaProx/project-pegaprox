@@ -107,6 +107,13 @@ def test_runtime_root_gets_a_password_of_five_with_its_twin_or_a_key(cr_app):
     assert page.evaluate('() => document.activeElement.dataset.crCwField') == 'password'
     field(page, 'password').fill('abc')
     assert error_of(page, 'password').inner_text() == 'The root password needs at least 5 characters'
+    # counted in characters as the server and Proxmox VE count them: three emoji are six UTF-16 units
+    emoji = chr(0x1F511) * 3
+    field(page, 'password').fill(emoji)
+    field(page, 'password_again').fill(emoji)
+    assert error_of(page, 'password').inner_text() == 'The root password needs at least 5 characters'
+    field(page, 'password').fill(chr(0x1F511) * 5)
+    assert error_of(page, 'password').count() == 0
     field(page, 'password').fill('secret1')
     field(page, 'password_again').fill('secret2')
     assert error_of(page, 'password_again').inner_text() == 'Passwords do not match'

@@ -12,6 +12,8 @@
   PVE_ROOT_REQUIRED for a container greys out keyctl and FUSE with the reason, so the next
   try goes without them.
 - A create that worked can carry warnings (an HA add PVE refused): each one is a warning toast.
+- A refusal with a code of its own (a full OCFS2 datastore) shows the server's sentence alone
+  here; the headline for the code is the Corporate Redesigned wizard's.
 
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
@@ -122,6 +124,18 @@ def test_runtime_a_refused_create_says_why_inside_the_wizard(open_app, layout):
     # gone once the step changes
     step(page, 'Back')
     assert REFUSED not in dialog.inner_text()
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_a_full_ocfs2_datastore_is_the_servers_sentence(open_app, layout):
+    said = ('ocfsdata is 90.2 % full counting the local alloc windows of its nodes (limit 90 %): PegaProx '
+            'puts no new disk, clone, copy, restore, import or snapshot on it.')
+    app = open_app(layout, created=(409, {'error': said, 'code': 'OCFS2_FILL_LOCKED'}))
+    page = _vm_last_step(app, layout)
+    _create(page)
+    text = _dialog(page, layout).inner_text()
+    assert said in text
+    assert 'over its fill limit' not in text
 
 
 def test_runtime_a_root_refusal_greys_out_keyctl_and_fuse(open_app):
