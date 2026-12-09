@@ -107,7 +107,7 @@ def test_runtime_the_all_zero_mac_stops_at_the_network_step(open_app, kind):
     app = open_app('modern')
     page = _vm_network(app, 'modern') if kind == 'VM' else _ct_network(app, 'modern')
     mac = _field(page, 'MAC Address')
-    mac.fill('00:00:00:00:00:00')                 # fits the pattern, PVE refuses it by name
+    mac.fill('00:00:00:00:00:00')                 # fits the pattern, QEMU reads it as unset
     step(page)
     assert _err(page, 'net_macaddr').count() == 1, 'the wizard went on with the all-zero MAC'
     assert _err(page, 'net_macaddr').inner_text().strip().startswith('Enter a unicast MAC address')

@@ -7,7 +7,8 @@ of the host into the guest, an ISO of '/dev/sda' passed the host's disk through 
 a cluster connected as root@pam. Each value is now checked against the format PVE has for
 it (pve-storage-id, pve-bridge-id, mac-addr, the NIC models, the idmap pattern ...) and the
 create is refused with a 400 before anything is sent. The all-zero MAC 00:00:00:00:00:00 fits
-the mac-addr pattern, but PVE's check refuses it by name, and so does the create.
+the mac-addr pattern and PVE takes it, but QEMU reads it as unset and gives the NIC an address
+of its own, so the create refuses it.
 """
 import pytest
 

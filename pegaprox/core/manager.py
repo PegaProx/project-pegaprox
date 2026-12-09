@@ -1286,7 +1286,8 @@ def _bridge_id(value, what='Bridge'):
 
 
 def _mac(value, what='MAC address'):
-    # the all-zero one passes the pattern, PVE's verify_mac_addr refuses it on its own
+    # the all-zero one passes the pattern and PVE takes it, but QEMU reads it as unset and gives
+    # the NIC a default of its own (52:54:00:12:34:56 on the first), not the address asked for
     if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()) \
             or value.strip() == '00:00:00:00:00:00':
         raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01')
