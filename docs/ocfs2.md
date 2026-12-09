@@ -366,7 +366,13 @@ At boot, in this order:
    node whose heartbeat started earlier was never evicted
    ([Heartbeat, dead time and fencing](#heartbeat-dead-time-and-fencing)). The wait logs
    one line, `up <n>s, the dead time is <n>s: the heartbeat starts in <n>s ...`; a clean
-   reboot waits the same.
+   reboot waits the same. After the wait o2cb starts only on the domain.conf and
+   cluster.conf the SAN unit checked last, whose hashes its run notes in
+   `/run/pegaprox/ocfs2-san.pair` (node bundle 13). A node without a running o2cb counts as
+   stopped for a region change, so PegaProx may write both files during that wait; o2cb
+   then fails instead of starting on regions the SAN unit never looked at, and the retry
+   timer runs the SAN unit on the new files before it starts o2cb. The jobs that start o2cb
+   run the SAN unit right before it.
 3. `pegaprox-ocfs2@<storeid>.service` mounts each datastore after checking the map, the
    superblock, cluster.conf and the running o2cb configuration against domain.conf.
 4. `pegaprox-ocfs2-gate.service` runs before `pve-ha-lrm` and `pve-guests`, whatever
@@ -473,6 +479,7 @@ along, except for the records of what stays on the node:
 | `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
 | `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
 | `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
+| `/run/pegaprox/ocfs2-san.pair` | the hashes of domain.conf and cluster.conf the SAN unit checked last, which o2cb starts on | stays until the next boot |
 | `/run/pegaprox-ocfs2-apt.rc`, `/run/pegaprox-ocfs2-apt.pid` | a package install a job started | removed once that install ended |
 | `/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf` | the drop-in of o2cb as an older PegaProx set it aside for a stop | removed |
 | `/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
@@ -2181,6 +2188,9 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `<file> is not in a format this version reads` | either unit | As above. |
 | `<target> at <portal> has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in` | SAN unit (not a stop) | A portal of the domain's targets did not take a login at boot, three times after the region LUNs were there either. The node runs on the other paths; the retry timer logs in to it while o2cb runs. Check the portal and the network to it. |
 | `up <seconds>s, the dead time is <seconds>s: the heartbeat starts in <seconds>s, so that the other nodes evict this node first if it went down without stopping it` | SAN unit (`deadtime`, before o2cb; not a stop) | The node booted less than the dead time and 15 s ago: o2cb waits the rest before its heartbeat starts ([Boot and shutdown](#boot-and-shutdown)). Nothing to do. With `(/etc/default/o2cb gives no threshold PegaProx sets, 61 counts)` the file lacks the threshold PegaProx writes; Update node scripts or Repair regions writes it again. |
+| `domain.conf or cluster.conf changed since the SAN unit checked them; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again` | SAN unit (`deadtime`, before o2cb) | PegaProx wrote the files again (a region change on a node it found without a running o2cb) after the SAN unit checked them, for instance while o2cb waited out the dead time. o2cb fails rather than start on regions nobody looked at. Nothing to do: the retry timer runs the SAN unit on the new files and then o2cb. |
+| `the SAN unit noted no domain.conf and cluster.conf it checked; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again` | SAN unit (`deadtime`, before o2cb) | o2cb was started while no run of the SAN unit since the boot left its note in `/run/pegaprox/ocfs2-san.pair`, such as a start by hand right after Update node scripts brought node bundle 13. Nothing to do: the retry timer runs the SAN unit and then o2cb. |
+| `the domain.conf and cluster.conf this run checked cannot be noted in /run/pegaprox/ocfs2-san.pair (a directory there or above it that another user than root can change, or no room); o2cb does not start on files it did not check` | SAN unit | The note goes only into a directory that root alone can change. Give `/run/pegaprox` back to root (`chown root:root /run/pegaprox; chmod 0755 /run/pegaprox`) or free `/run`; the retry timer starts the node then. |
 | `multipathd holds no map over <devices> yet` | SAN unit (not a stop) | A late login brought paths that multipathd had not added to their maps when the wait ended. Check `multipath -ll`. |
 <!-- /unit-messages -->
 
