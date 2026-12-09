@@ -3451,6 +3451,8 @@ def get_cluster_tasks(cluster_id):
 #   warning   — between 80% and 100% (approaching breach)
 #   breached  — past the threshold
 #   no-backup — never backed up
+#   unknown   - no backup within the target was found while a node or a store a
+#               newer one may lie on did not answer, for at most the target (#1416)
 #   disabled  — SLA tracking is off for this cluster
 @bp.route('/api/clusters/<cluster_id>/backup-sla', methods=['GET'])
 @require_auth(perms=['backup.view'])
@@ -3474,8 +3476,6 @@ def get_backup_sla(cluster_id):
         pass
 
     now = int(time.time())
-    max_age_seconds = max_age * 3600
-    warn_at = int(max_age_seconds * 0.8) if max_age else 0
 
     # 1) gather VMs from cluster
     try:
@@ -3492,7 +3492,6 @@ def get_backup_sla(cluster_id):
         return jsonify({'error': f'failed to enumerate VMs: {e}'}), 502
 
     # 2) most-recent backup ts per (vmtype, vmid) across local backup storages
-    last_backup = {}  # (type, vmid) -> {'ts': int, 'source': 'local|pbs', 'volid': str}
     base = f"https://{mgr.host}:{mgr.api_port}/api2/json"
     try:
         nodes_resp = mgr._create_session().get(f"{base}/nodes", timeout=10)
@@ -3502,78 +3501,40 @@ def get_backup_sla(cluster_id):
     # MK Nov 2026 - without the node list every guest read as never backed up
     if nodes_resp.status_code != 200:
         return pve_read_failed(nodes_resp.status_code, nodes_resp.text, 'the nodes of this cluster')
-    nodes = [n['node'] for n in (nodes_resp.json().get('data') or []) if n.get('status') == 'online']
+    listed = nodes_resp.json().get('data') or []
+    nodes = [n['node'] for n in listed if n.get('status') == 'online']
     found, unread = _sla_scan(mgr, base, nodes)
-    for st_type, items in found:
-        for item in items:
-            ts = int(item.get('ctime') or 0)
-            if not ts:
-                continue
-            vmid = str(item.get('vmid') or '')
-            if not vmid:
-                continue
-            # vmtype from volid prefix: "vzdump-qemu-100..." or "vzdump-lxc-..."
-            # JB Nov 2026 - after the colon: a storage named lxc-backups made every VM on it a container
-            volid = (item.get('volid') or '').split(':', 1)[-1]
-            if 'qemu' in volid:
-                vt = 'qemu'
-            elif 'lxc' in volid or 'openvz' in volid:
-                vt = 'lxc'
-            else:
-                # PBS volids: "<store>:backup/<type>/<id>/<time>"
-                after = volid.split('backup/', 1)[1] if 'backup/' in volid else ''
-                vt = 'qemu' if after.startswith('vm/') else 'lxc' if after.startswith('ct/') else ''
-            if not vt:
-                continue
-            key = (vt, vmid)
-            prev = last_backup.get(key)
-            if not prev or ts > prev['ts']:
-                last_backup[key] = {'ts': ts, 'source': 'pbs' if 'pbs' in (st_type or '').lower() else 'local', 'volid': volid}
+    unread = _sla_offline(mgr, listed) + unread
+    last_backup = _sla_newest(found)
 
     # 3) evaluate per VM
     out_vms = []
-    counts = {'ok': 0, 'warning': 0, 'breached': 0, 'no_backup': 0, 'disabled': 0}
-    for r in vms:
-        rtype = r.get('type')
-        if rtype not in ('qemu', 'lxc'):
-            continue
-        vmid = str(r.get('vmid', ''))
-        info = last_backup.get((rtype, vmid))
+    counts = {'ok': 0, 'warning': 0, 'breached': 0, 'no_backup': 0, 'unknown': 0, 'disabled': 0}
+    for r, status, info in _sla_judge(vms, last_backup, unread, max_age, now):
         ts = info['ts'] if info else 0
-        age_h = round((now - ts) / 3600, 1) if ts else None
-
-        if max_age == 0:
-            status = 'disabled'
-        elif not ts:
-            status = 'no-backup'
-        else:
-            age_s = now - ts
-            if age_s >= max_age_seconds:
-                status = 'breached'
-            elif age_s >= warn_at:
-                status = 'warning'
-            else:
-                status = 'ok'
         counts[status.replace('-', '_')] = counts.get(status.replace('-', '_'), 0) + 1
         out_vms.append({
-            'vmid': vmid,
-            'type': 'vm' if rtype == 'qemu' else 'ct',
+            'vmid': str(r.get('vmid', '')),
+            'type': 'vm' if r.get('type') == 'qemu' else 'ct',
             'name': r.get('name', ''),
             'node': r.get('node', ''),
             'status': r.get('status', ''),
             'last_backup_ts': ts,
-            'age_hours': age_h,
+            'age_hours': round((now - ts) / 3600, 1) if ts else None,
             'sla_status': status,
             'backup_source': info['source'] if info else None,
         })
 
-    # sort: breached > no-backup > warning > ok > disabled, then by age desc
-    rank = {'breached': 0, 'no-backup': 1, 'warning': 2, 'ok': 3, 'disabled': 4}
-    out_vms.sort(key=lambda v: (rank.get(v['sla_status'], 5), -(v['age_hours'] or 0)))
+    # sort: breached > no-backup > warning > unknown > ok > disabled, then by age desc
+    rank = {'breached': 0, 'no-backup': 1, 'warning': 2, 'unknown': 3, 'ok': 4, 'disabled': 5}
+    out_vms.sort(key=lambda v: (rank.get(v['sla_status'], 6), -(v['age_hours'] or 0)))
 
     total = len(out_vms)
-    measurable = total - counts.get('disabled', 0)
+    # a guest whose backups were not read is neither in nor out of the target
+    measurable = total - counts.get('disabled', 0) - counts.get('unknown', 0)
     pct = round(100 * counts.get('ok', 0) / measurable, 1) if measurable else None
+
+    unread = [{'storage': u.get('storage'), 'node': u.get('node'), 'error': u.get('error')} for u in unread]
 
     # MK Nov 2026 - a pool or ACL confined caller learns how many stores were not read, not
     # their names or the nodes they sit on (it may see neither)
@@ -3593,12 +3554,13 @@ def get_backup_sla(cluster_id):
             'warning': counts.get('warning', 0),
             'breached': counts.get('breached', 0),
             'no_backup': counts.get('no_backup', 0),
+            'unknown': counts.get('unknown', 0),
             'disabled': counts.get('disabled', 0),
             'compliance_pct': pct,
         },
         'vms': out_vms,
-        # the storages whose backups are not in the ages above: a guest backed up only there
-        # reads as without a backup or older than it is
+        # the storages and nodes whose backups are not in the ages above: a guest without a
+        # backup within the target that may have one there is unknown, not breached
         'unread': unread,
     })
 
@@ -3654,7 +3616,8 @@ def _sla_content(mgr, base, nodes, storage, end=None):
 
 def _sla_scan(mgr, base, nodes):
     """([(storage type, backup items)], unread) for the online `nodes`. unread: one
-    {storage, node, error} per storage list or store that was not read."""
+    {storage, node, error} per storage list or store that was not read, a store with
+    shared: whether every node could have written to it."""
     import time
     from pegaprox.utils.concurrent import run_per_node, yield_to_hub
     yield_to_hub()   # the hub's clock, which the deadlines go by, is the one of its last turn
@@ -3689,15 +3652,185 @@ def _sla_scan(mgr, base, nodes):
     left = max(end - time.monotonic(), 0)
     done = run_per_node(jobs, max_concurrent=_SLA_WORKERS, timeout=left, whole=True) if left > 0 else {}
     found = []
+    read = [(None, node) for node in nodes if isinstance(lists.get(node), list)]
     for key in jobs:
         items, node, why = done.get(key) or (None, key[1] if key[0] == 'local' else None, 'did not answer in time')
         if items is None:
-            unread.append({'storage': key[-1], 'node': node, 'error': why})
+            unread.append({'storage': key[-1], 'node': node, 'error': why, 'shared': key[0] == 'shared'})
         else:
             found.append((types[key], items))
+            read.append((key[1], None) if key[0] == 'shared' else (key[2], key[1]))
     if unread:
         logging.warning(f"[BACKUP_SLA] {len(unread)} backup storage read(s) failed for {getattr(mgr, 'id', '?')}")
-    return found, unread
+    return found, _sla_since(mgr, read, unread)
+
+
+def _sla_offline(mgr, listed):
+    """One unread entry per node of a /nodes answer that is not online: nothing on its own
+    storages was read. A rebooting node is one of them (#1416)."""
+    return _sla_since(mgr, (), [{'storage': None, 'node': n['node'], 'error': f"the node is {n.get('status') or 'not online'}"}
+                                for n in listed if isinstance(n, dict) and n.get('node') and n.get('status') != 'online'])
+
+
+# MK Dec 2026 (#1416) - a backup server that stays down kept every guest unknown, and so the
+# alert quiet, for as long as it was down: the very outage the alert is there for. So this
+# process keeps, per cluster, (first, last) of each node and store that does not answer: the
+# scans that first and last found it failing. A scan that reads it drops the entry.
+# Only hours the scans saw it down count. A cluster without an SLA alert rule is scanned only
+# when its SLA page is opened: a node found rebooting there, up again, and found rebooting
+# once more a day later read as lapsed at once, though it was no day down.
+# Keyed (store, node): (None, node) for a node, (store, node) for the own store of a node,
+# (store, None) for a shared store
+_SLA_DOWN_SINCE = {}
+# a failing scan longer than this after the last one that found the same node or store failing
+# starts a new count, the node or store may have been up in between: three times the longest
+# the alert loop keeps a scan (_SLA_SCAN_TTL in background/alerts.py). The loop looks at the
+# scan of a cluster an enabled SLA rule watches on every pass, also while the rule is held
+# back by the cooldown, so while it runs and keeps up its scans lie well within this; a pass
+# that takes longer widens it (_sla_gap). A cluster only its page scans (no SLA rule, alerts
+# off, or on an HA standby, which runs no loop) counts over page opens no more than this
+# apart, two far apart are never one count
+_SLA_DOWN_GAP = 30 * 60
+# how long a cluster none of whose scans reads even its node list keeps its counts running
+# (_sla_nothing_read): long enough for a restart of the PVE API or a short network cut, short
+# enough that a day without a view never joins two outages into one
+_SLA_NOTHING_READ_MAX = 2 * 3600
+# cluster id -> since when no scan has read its node list
+_SLA_NOTHING_READ_SINCE = {}
+
+
+def _sla_gap(now):
+    """_SLA_DOWN_GAP, or twice the longest of the last few passes of the alert loop when that is
+    longer: a cluster the loop scanned early in one pass and late in the next one."""
+    from pegaprox.background.alerts import longest_recent_pass
+    return max(_SLA_DOWN_GAP, 2 * longest_recent_pass(now))
+
+
+def _sla_since(mgr, read, unread):
+    """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
+    first found it not answering, of the scans since its last read that found it so with no
+    more than _sla_gap between two of them. Only a scan that read the node list gets here."""
+    import time
+    now = int(time.time())
+    _SLA_NOTHING_READ_SINCE.pop(getattr(mgr, 'id', None), None)
+    gap = _sla_gap(now)
+    down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
+    for key in read:
+        down.pop(key, None)
+    for u in unread:
+        key = (u.get('storage'), None if u.get('shared') else u.get('node'))
+        first, last = down.get(key) or (now, now)
+        if now - last > gap:
+            first = now
+        down[key] = (first, now)
+        u['since'] = first
+    return unread
+
+
+def _sla_nothing_read(mgr):
+    """A scan that read nothing of the cluster, not even its node list. Every node and store
+    found failing went on failing as far as anyone can tell, so each count that still runs
+    (last found failing no more than _sla_gap ago) runs on as if this scan had found it so
+    too, up to _SLA_NOTHING_READ_MAX after the first scan that read nothing. None is dropped,
+    nothing was read, and none starts, nothing was found failing either. A count that already
+    ended stays ended: the next scan that finds it failing starts it anew, as it would have
+    without this one. Past that time none is kept running, each ends by the gap: a node found
+    rebooting before and again after a day without a view was not down all day."""
+    import time
+    now = int(time.time())
+    cid = getattr(mgr, 'id', None)
+    if now - _SLA_NOTHING_READ_SINCE.setdefault(cid, now) > _SLA_NOTHING_READ_MAX:
+        return
+    gap = _sla_gap(now)
+    down = _SLA_DOWN_SINCE.get(cid) or {}
+    for key, (first, last) in list(down.items()):
+        if now - last <= gap:
+            down[key] = (first, now)
+
+
+def _sla_lapsed(unread, max_age, now):
+    """The entries of `unread` that have not answered for the target or longer: they hold no
+    guest back, whose backups went unseen as long as the target allows (the same bound as a
+    guest's own backup, which is breached at an age of the target)."""
+    return [u for u in unread if now - u.get('since', now) >= max_age * 3600]
+
+
+def _sla_newest(found):
+    """(type, vmid) -> {ts, source, volid} of the newest backup of each guest in what
+    _sla_scan found."""
+    newest = {}
+    for st_type, items in found:
+        for item in items:
+            ts = int(item.get('ctime') or 0)
+            if not ts:
+                continue
+            vmid = str(item.get('vmid') or '')
+            if not vmid:
+                continue
+            # vmtype from volid prefix: "vzdump-qemu-100..." or "vzdump-lxc-..."
+            # JB Nov 2026 - after the colon: a storage named lxc-backups made every VM on it a container
+            volid = (item.get('volid') or '').split(':', 1)[-1]
+            if 'qemu' in volid:
+                vt = 'qemu'
+            elif 'lxc' in volid or 'openvz' in volid:
+                vt = 'lxc'
+            else:
+                # PBS volids: "<store>:backup/<type>/<id>/<time>"
+                after = volid.split('backup/', 1)[1] if 'backup/' in volid else ''
+                vt = 'qemu' if after.startswith('vm/') else 'lxc' if after.startswith('ct/') else ''
+            if not vt:
+                continue
+            key = (vt, vmid)
+            prev = newest.get(key)
+            if not prev or ts > prev['ts']:
+                newest[key] = {'ts': ts, 'source': 'pbs' if 'pbs' in (st_type or '').lower() else 'local', 'volid': volid}
+    return newest
+
+
+def _sla_judge(rows, newest, unread, max_age, now):
+    """[(row, sla state, newest backup or None)] of the guests in `rows`.
+
+    MK Dec 2026 (#1416) - a node that reboots answered no storage list, a backup server that
+    runs on it no content, and every guest without a backup found read as breached: the
+    alert of a 2 node cluster went off at 0 %. While anything in `unread` was not read, a
+    guest without a backup within the target is unknown. A shared store could hold the
+    backups of any guest, and so could the own store of any node: HA or an evacuation moves
+    a guest off the node that reboots, and its newer backups stay behind on that node. Only
+    a guest judged on everything read is breached or without a backup, and so is every one
+    once all in `unread` has not answered for the target (_sla_lapsed).
+
+    This is the strict rule, on purpose: one entry still within the target keeps every such
+    guest unknown, also while another one has lapsed. A backup server down for two days
+    fires, and a node that reboots meanwhile pauses that alert until the node is read again
+    or lapses too: it has no value, or, when some guests have a recent backup on what was
+    read, the value of those alone, none of them missed. It is not sent again and may
+    resolve. Holding back only the guests that could have a newer backup on the entry within
+    the target cannot be decided per guest: the scan never saw what that entry holds now,
+    and a backup written there just before it stopped answering may be of any guest, by a
+    job or a manual vzdump to that store, or of one HA moved off the node since."""
+    max_s = max_age * 3600
+    warn_at = int(max_s * 0.8)
+    # strict: any entry within the target holds back every guest without a recent backup
+    held = len(_sla_lapsed(unread, max_age, now)) < len(unread)
+    out = []
+    for r in rows:
+        rtype = r.get('type')
+        if rtype not in ('qemu', 'lxc'):
+            continue
+        info = newest.get((rtype, str(r.get('vmid', ''))))
+        age = now - info['ts'] if info else None
+        if max_age <= 0:
+            state = 'disabled'
+        elif age is not None and age < warn_at:
+            state = 'ok'
+        elif age is not None and age < max_s:
+            state = 'warning'
+        elif held:
+            state = 'unknown'
+        else:
+            state = 'breached' if info else 'no-backup'
+        out.append((r, state, info))
+    return out
 
 
 @bp.route('/api/clusters/<cluster_id>/backup-sla/config', methods=['PUT'])

@@ -119,6 +119,7 @@ class Node:
         self.fsck_own = {}             # storeid -> the errors fsck.ocfs2 printed of its own in that run's log
         self.trim_states = {}          # storeid -> what its last daily trim here kept
         self.san_runs = 0              # how often the SAN unit ran its script, not a start of an active one
+        self.san_pair = None           # (domain.conf, cluster.conf) its last run checked
 
     # --- what the node runs -----------------------------------------------------------------
 
@@ -704,8 +705,14 @@ class FakeShell:
                         return f'a dependency failed: {why}'
                     san = n.units.setdefault('pegaprox-ocfs2-san.service', ['disabled', 'inactive'])
                     # systemd starts the SAN unit with o2cb only where it does not hold it active
-                    n.san_runs += san[1] != 'active'
+                    if san[1] != 'active':
+                        n.san_runs += 1
+                        n.san_pair = (n.files.get(F.DOMAIN_CONF), n.files.get(F.CLUSTER_CONF))
                     san[1] = 'active'
+                    # its ExecStartPre (node bundle 13): o2cb starts only on the pair that run checked
+                    if n.san_pair != (n.files.get(F.DOMAIN_CONF), n.files.get(F.CLUSTER_CONF)):
+                        return ('o2cb did not come online: domain.conf or cluster.conf changed since the SAN '
+                                'unit checked them')
                 if n.files.get(F.O2CB_DEFAULTS):
                     n.files[F.O2CB_DEFAULTS] = n.files[F.O2CB_DEFAULTS].replace('O2CB_ENABLED=false', 'O2CB_ENABLED=true')
                 n.online = True
@@ -714,6 +721,7 @@ class FakeShell:
                 if why:
                     return why
                 n.san_runs += 1
+                n.san_pair = (n.files.get(F.DOMAIN_CONF), n.files.get(F.CLUSTER_CONF))
             if verb == 'enable-now':
                 st[0] = 'enabled'
             st[1] = 'active'

@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 12
+# PegaProx OCFS2 node bundle 13
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Started by its timer on every node; the first node of the night trims each datastore, the
 # others find its stamp. Idle IO, so the guests come first.

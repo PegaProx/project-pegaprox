@@ -389,10 +389,20 @@ _b_ha() {
   done
   return 0
 }
+# MK Dec 2026 - the node state of PegaProx, and what node bundles before 13 left in
+# /var/lib/pegaprox. A file is read only from a directory root alone can change: the PegaProx
+# package gives /var/lib/pegaprox to its service user, whose link there would have root read
+# any file into the bundle. Of another one the bundle names what is there, links unfollowed
 _b_pegaprox_node() {
   local f
-  for f in /var/lib/pegaprox/ocfs2-* /run/pegaprox/ocfs2-maint; do
-    if [ -f "$f" ]; then
+  for f in /var/lib/pegaprox-ocfs2/* /var/lib/pegaprox/ocfs2-* /run/pegaprox/ocfs2-maint; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if ! _root_only "${f%/*}"; then
+      _h "${f%/*}, which another user than root can change"
+      find "$f" -maxdepth 1 -printf '%M %u %s %TY-%Tm-%Td %TH:%TM %p\n' 2>/dev/null | head -n 50
+    elif [ -L "$f" ]; then
+      _h "$f is a symbolic link"
+    elif [ -f "$f" ]; then
       _f "$f" 4096
     elif [ -d "$f" ]; then
       _h "$f/"

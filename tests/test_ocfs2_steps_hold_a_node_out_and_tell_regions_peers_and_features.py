@@ -23,11 +23,11 @@ import os
 import pytest
 
 from pegaprox.core import ocfs2_files as F, ocfs2_flows as FL, ocfs2_steps as T
-from _ocfs2_node import CLUSTER, DATA, REGIONS
+from _ocfs2_node import CLUSTER, DATA, REGIONS, dirs
 from _ocfs2_scripts import DOMAIN_ROW, ScriptNode
 
 MARKER = 'run/pegaprox/ocfs2-maint'
-HA_MARK = 'var/lib/pegaprox/ocfs2-ha-maint'
+HA_MARK = 'var/lib/pegaprox-ocfs2/ocfs2-ha-maint'
 
 
 @pytest.fixture
@@ -123,8 +123,8 @@ def test_state_discard_takes_what_the_runs_kept_and_leaves_the_notes_and_logs(no
     gone = [_rel(p) for p in T.STATE_FILES] + [_rel(T.STATE_FILES[0], 'ocfschain')]
     kept = {_rel(p): f'{p}\n' for p in T.KEPT_RECORDS}
     kept.update({_rel(T.UNITS_KEPT): 'o2cb.service=enabled\nocfs2.service=unmasked\n',
-                 'var/lib/pegaprox/ocfs2-sysctl-before': 'panic_on_oops=0\npanic=0\n', HA_MARK: '1764590400\n',
-                 'var/lib/pegaprox/ocfs2-installed': '/etc/ocfs2/cluster.conf\n',
+                 'var/lib/pegaprox-ocfs2/ocfs2-sysctl-before': 'panic_on_oops=0\npanic=0\n', HA_MARK: '1764590400\n',
+                 'var/lib/pegaprox-ocfs2/ocfs2-installed': '/etc/ocfs2/cluster.conf\n',
                  'run/pegaprox-ocfs2/o2cb-50-pegaprox.conf': '[Unit]\n'})
     for rel in gone:
         node.f(rel, 'x\n')
@@ -133,7 +133,7 @@ def test_state_discard_takes_what_the_runs_kept_and_leaves_the_notes_and_logs(no
     res = _run(node, T.units(['state-discard']))
     assert res['ok'] and res['actions'][0]['detail'] == f'{len(gone)} removed', res
     assert [rel for rel in gone if os.path.lexists(node.path(rel))] == []
-    assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-trim'))
+    assert not os.path.exists(node.path('var/lib/pegaprox-ocfs2/ocfs2-trim'))
     # the notes the later actions read, the records of what stays on the node, and the
     # drop-in o2cb-dropin-discard is for
     assert {rel: node.read(rel) for rel in kept} == kept
@@ -149,10 +149,11 @@ def test_state_discard_leaves_an_install_that_still_runs_its_pid(node):
     assert node.read('run/pegaprox-ocfs2-apt.pid') == '4242\n'
 
 
-def test_state_discard_does_not_go_through_a_link(node):
+@pytest.mark.parametrize('state', ['var/lib/pegaprox-ocfs2', 'var/lib/pegaprox'])
+def test_state_discard_does_not_go_through_a_link(node, state):
     node.f('etc/elsewhere/keep.state', 'x\n')
-    os.makedirs(node.path('var/lib/pegaprox'), exist_ok=True)
-    os.symlink(node.path('etc/elsewhere'), node.path('var/lib/pegaprox/ocfs2-trim'))
+    dirs(node.path(state))
+    os.symlink(node.path('etc/elsewhere'), node.path(f'{state}/ocfs2-trim'))
     res = _run(node, T.units(['state-discard']))
     assert not res['ok'] and 'symbolic link' in res['error'], res
     assert node.read('etc/elsewhere/keep.state') == 'x\n'

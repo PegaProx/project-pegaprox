@@ -176,7 +176,7 @@ def _probed(n, tmp_path):
     """pp_conf of the real probe on a node that keeps what `n` left of its runs."""
     root = NodeRoot(tmp_path / f'probe{len(os.listdir(tmp_path))}')
     root.probe_parts()
-    for rel in (f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result',) + LOGS:
+    for rel in (f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result',) + LOGS:
         if os.path.exists(n.path(rel)):
             os.makedirs(os.path.dirname(os.path.join(root.root, rel)), exist_ok=True)
             shutil.copy2(n.path(rel), os.path.join(root.root, rel))
@@ -218,7 +218,7 @@ def test_a_log_of_a_repair_that_was_stopped_or_did_not_end_ends_no_count(tmp_pat
     with open(n.path(LOGS[0]), 'a') as fh:
         fh.write('the unit was stopped while fsck.ocfs2 ran: exit 1 proves no finished run\n')
     os.utime(n.path(LOGS[0]), (1796725288, 1796725288))
-    os.remove(n.path(f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'))
+    os.remove(n.path(f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result'))
     pp = _probed(n, tmp_path)
     assert pp['fsck_logs'][STOREID]['log'] == {'mode': 'repair', 'rc': None, 'stopped': True, 'at': 1796725288}
     assert _after_restart(pp, SCAN)['kmsg_orphan_inode']['count'] == 6

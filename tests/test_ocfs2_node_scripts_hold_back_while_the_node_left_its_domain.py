@@ -57,7 +57,7 @@ def test_the_gate_leaves_ha_as_it_is_while_the_node_is_out(node):
     out = node.run_file('ocfs2-gate', wait=2)
     assert out.returncode == 0 and 'the gate leaves HA as it is' in out.stdout, out.stdout
     assert node.called('ha-manager') == [] and node.called('pvecm') == []
-    assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-ha-maint'))
+    assert not os.path.exists(node.path('var/lib/pegaprox-ocfs2/ocfs2-ha-maint'))
 
 
 def test_a_datastore_unit_does_not_mount_while_the_node_is_out(node):

@@ -407,7 +407,7 @@ def _grow_files(run, shells, d, ds, row, la_changed):
     kw = {'files': conf}
     if la_changed:
         kw['fstab_set'] = {ds['storeid']: line}
-    res = FL._install(shells, sorted(shells), **kw)
+    res = FL._install(run, 'files', shells, sorted(shells), **kw)
     bad = sorted(n for n, r in res.items() if not r.get('ok'))
     if bad:
         run.log('files', 'failed', f"MIN_SIZE stays old on {', '.join(bad)}: the node still mounts; a new Grow brings "

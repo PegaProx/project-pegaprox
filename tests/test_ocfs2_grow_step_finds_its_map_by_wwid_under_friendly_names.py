@@ -115,6 +115,30 @@ def test_measure_tells_every_fact_once(node):
     assert res['tunefs_running'] is False and res['kmsg'] == 0 and res['kernel']
 
 
+FS_STATE = f'sys/kernel/debug/ocfs2/{DATA_UUID}/fs_state'
+NO_RECOVERY = 'Recovery => Pid: -1  Nodes: None'
+
+
+@pytest.mark.parametrize('edit', [
+    lambda t: '\n'.join(ln for ln in t.split('\n') if 'Recovery =>' not in ln),
+    lambda t: t.replace(NO_RECOVERY, 'Recovery => Pid: 812  Slots: 3'),
+    lambda t: t.replace(NO_RECOVERY, 'Recovery => Pid: 812  Nodes:'),
+], ids=['no-recovery-line', 'another-shape', 'no-nodes'])
+def test_a_recovery_line_that_is_not_read_is_unknown_not_none(node, edit):
+    # the grow plan refuses an unknown recovery; one read as none let tunefs.ocfs2 -S through
+    node.f(FS_STATE, edit(node.read(FS_STATE)))
+    res = _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=0))
+    assert res['ok'] and res['fs'] == DATA_UUID, res
+    assert res['recovery'] is None
+
+
+def test_the_kernels_none_and_the_nodes_it_recovers_are_read(node):
+    assert NO_RECOVERY in node.read(FS_STATE)
+    assert _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=0))['recovery'] == []
+    node.f(FS_STATE, node.read(FS_STATE).replace(NO_RECOVERY, 'Recovery => Pid: 812  Nodes: 2 3'))
+    assert _run(node, T.grow_measure(DATA, STOREID, DATA_UUID, since=0))['recovery'] == [2, 3]
+
+
 def test_a_friendly_map_name_is_looked_up_by_the_wwid(friendly):
     res = _run(friendly, T.grow_measure(DATA, STOREID, DATA_UUID))
     assert res['ok'] and res['map']['name'] == 'mpatha', res

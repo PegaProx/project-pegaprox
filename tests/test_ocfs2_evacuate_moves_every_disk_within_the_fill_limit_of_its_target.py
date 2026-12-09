@@ -180,6 +180,15 @@ def test_a_member_over_its_limit_sheds_disks_to_the_emptiest_one_that_takes_them
     assert ST._over_limit([_member('a', 60), _member('b', 40)]) == (None, None)
 
 
+def test_a_member_over_its_limit_sends_nothing_to_one_as_full_or_fuller():
+    assert ST._over_limit([_member('a', 91, locked=True), _member('b', 97)]) == (None, None)
+    assert ST._over_limit([_member('a', 91, locked=True), _member('b', 91)]) == (None, None)
+    # the fullest locked member sheds first, to the emptiest member below it
+    over, to = ST._over_limit([_member('a', 91, locked=True), _member('b', 95, locked=True), _member('c', 93),
+                               _member('d', 97)])
+    assert (over['storage'], to['storage']) == ('b', 'c')
+
+
 @pytest.mark.parametrize('adds,ok', [(9 * GIB, True), (10 * GIB, False)])
 def test_a_move_is_allowed_only_below_the_limit_of_its_target(adds, ok):
     assert FI.balance_allows(_member('x', 80.0), adds) is True     # no OCFS2: no limit here

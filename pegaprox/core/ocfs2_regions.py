@@ -702,13 +702,13 @@ def _settle_back(run, shells, name, running, wrote_down, targets):
             elif r.get('cluster_conf') != ocfs2_files.sha256(want_conf):
                 reorder.append(n)
         if reorder:
-            got = FL._install(shells, reorder, files={ocfs2_files.CLUSTER_CONF: want_conf})
+            got = FL._install(run, 'rollback', shells, reorder, files={ocfs2_files.CLUSTER_CONF: want_conf})
             bad.update({n: r.get('error') for n, r in got.items() if not r.get('ok')})
-        got = FL._install(shells, [n for n in running if n not in bad],
+        got = FL._install(run, 'rollback', shells, [n for n in running if n not in bad],
                           files={ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
         bad.update({n: r.get('error') for n, r in got.items() if not r.get('ok')})
         if wrote_down:
-            got = FL._install(shells, sorted(set(wrote_down)), files={
+            got = FL._install(run, 'rollback', shells, sorted(set(wrote_down)), files={
                 ocfs2_files.CLUSTER_CONF: want_conf, ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
             bad.update({n: r.get('error') for n, r in got.items() if not r.get('ok')})
         if apart or bad:
@@ -741,7 +741,7 @@ def _transition(run, trail, shells, nodes, cur, nxt, targets):
         # first in, last out: a rollback that took everything back ends the pending change too
         trail.add('the pending region change dropped', lambda: ocfs2_state.clear_pending(
             cur['name'], run.cluster_id, run.id))
-    res = FL._install(shells, nodes, files={ocfs2_files.DOMAIN_CONF: _conf_text(cur, targets, 2, nxt)})
+    res = FL._install(run, step, shells, nodes, files={ocfs2_files.DOMAIN_CONF: _conf_text(cur, targets, 2, nxt)})
     FL._require(run, step, res, 'domain.conf names the regions before and after')
 
 
@@ -1050,7 +1050,7 @@ def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
         if r.get('cluster_conf') != ocfs2_files.sha256(want):
             reorder.append(n)
     if reorder:
-        got = FL._install(shells, reorder, files={ocfs2_files.CLUSTER_CONF: want})
+        got = FL._install(run, step, shells, reorder, files={ocfs2_files.CLUSTER_CONF: want})
         FL._require(run, step, got, 'cluster.conf in the order PegaProx keeps the regions')
     else:
         run.log(step, 'ok', f"cluster.conf lists the regions in their order already: "
@@ -1060,12 +1060,12 @@ def _settle_nodes(run, shells, cur, running, down, targets, wrote_down=None):
         run.check(step)
         if wrote_down is not None:
             wrote_down.extend(down)
-        got = FL._install(shells, down, files={ocfs2_files.CLUSTER_CONF: want,
-                                               ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
+        got = FL._install(run, step, shells, down, files={ocfs2_files.CLUSTER_CONF: want,
+                                                          ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
         FL._require(run, step, got, 'cluster.conf and domain.conf of the new regions where o2cb is stopped')
     step = 'regions-final'
     run.check(step)
-    got = FL._install(shells, running, files={ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
+    got = FL._install(run, step, shells, running, files={ocfs2_files.DOMAIN_CONF: files[ocfs2_files.DOMAIN_CONF]})
     FL._require(run, step, got, 'domain.conf names the regions as they are now')
     step = 'regions-verify'
     gen, o2sha, cfs = FL._expected(cur)
@@ -1625,10 +1625,13 @@ def params_add(args):
 def params_release(args):
     raw = args.get('wwids')
     got = raw.split(',') if isinstance(raw, str) else raw
-    if not isinstance(got, list) or not 1 <= len(got) <= RELEASE_MAX or len(set(got)) != len(got):
+    if not isinstance(got, list) or not 1 <= len(got) <= RELEASE_MAX:
         raise FL.ParamError(f'wwids: 1 to {RELEASE_MAX} heartbeat LUNs, each once')
-    return {'wwids': [_wwid(w, 'wwids') for w in got], 'placement_ack': _flag(args.get('placement_ack'),
-                                                                              'placement_ack')}
+    # each one a WWID before they are compared: a {} or [] of a JSON body cannot be hashed
+    wwids = [_wwid(w, 'wwids') for w in got]
+    if len(set(wwids)) != len(wwids):
+        raise FL.ParamError(f'wwids: 1 to {RELEASE_MAX} heartbeat LUNs, each once')
+    return {'wwids': wwids, 'placement_ack': _flag(args.get('placement_ack'), 'placement_ack')}
 
 
 def params_apply(args):
@@ -2709,8 +2712,8 @@ def _run_offline(run, plan, shells, d, step, trail):
     # on every node, one whose answer got lost too: the window's o2cb start comes after this
     # undo, and o2hb fences on nodes that start with different region sets
     trail.add('cluster.conf and domain.conf of the old regions back on every node',
-              FL._undo_install(shells, off['nodes'], 'old regions', files={k: old[k] for k in pair}))
-    got = FL._install(shells, off['nodes'], files={k: files[k] for k in pair})
+              FL._undo_install(run, shells, off['nodes'], 'old regions', files={k: old[k] for k in pair}))
+    got = FL._install(run, step[0], shells, off['nodes'], files={k: files[k] for k in pair})
     FL._require(run, step[0], got, 'cluster.conf and domain.conf of the new regions')
     step[0] = 'database'
     run.check(step[0])

@@ -145,8 +145,9 @@ def test_a_create_runs_the_san_unit_an_earlier_domain_left_active(db, monkeypatc
     row = run_job(env, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'done', row
     for n, node in env.c.nodes.items():
-        # its run against the new domain.conf, not the old one's
-        assert node.san_runs == 1 and (n, 'units:san-start', None) in env.c.calls, n
+        # its runs against the new domain.conf, not the old one's: on the regions, and once more
+        # on the domain.conf o2cb then starts with
+        assert node.san_runs == 2 and (n, 'units:san-start', None) in env.c.calls, n
         assert node.units[SAN] == ['enabled', 'active'] and node.online, n
 
 

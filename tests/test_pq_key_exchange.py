@@ -9,8 +9,12 @@ it since 5.1, which requirements.txt asks for.
   * nothing in PegaProx takes it out of a Transport's list
   * the status names a paramiko without it and a cryptography without ML-KEM as the reason
   * HTTPS: OpenSSL 3.5 and newer counts as post-quantum, older ones and LibreSSL do not, nor
-    does a Groups line of the OpenSSL configuration without the hybrid; behind a reverse proxy
-    it is up to that one; and nothing in PegaProx narrows the TLS groups
+    does a Groups line of the OpenSSL configuration without the hybrid, or for the HTTPS
+    PegaProx serves an ECDHParameters line; behind a reverse proxy it is up to that one; and
+    nothing in PegaProx narrows the TLS groups
+  * a Groups, Curves or ECDHParameters line whose list OpenSSL refuses leaves the groups before
+    it, the list read the way the OpenSSL that runs reads it
+  * the startup line names the HTTPS PegaProx serves, and the outgoing one as such
 
 MK Dec 2026
 """
@@ -153,8 +157,16 @@ def openssl_3_5(monkeypatch):
     ('DEFAULT:-X25519MLKEM768', False),
     ('?*X25519MLKEM768:-X25519MLKEM768', False),
     (None, True),
+    # 3.5 goes from left to right, and a later name puts it back (3.5.9 offered it)
+    ('-X25519MLKEM768:X25519MLKEM768', True),
+    ('DEFAULT:-X25519MLKEM768:?X25519MLKEM768', True),
+    # a ?name with a blank or a comma in it is one name 3.5 has not; 3.5.9 was left with no
+    # group at all
+    ('?X25519MLKEM768 X25519', False),
+    ('?X25519MLKEM768,X25519', False),
 ], ids=['classical list', 'with the hybrid', 'the default list', 'the default without it', 'named then taken out',
-        'no groups line'])
+        'no groups line', 'taken out then named', 'the default without it then named', 'a ?name with a blank',
+        'a ?name with a comma'])
 def test_a_groups_line_of_the_openssl_configuration_counts(openssl_3_5, monkeypatch, tmp_path,
                                                             groups, pq):
     # the line sits in a file the main configuration includes, as a distribution would place it
@@ -182,7 +194,7 @@ def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypa
     (base / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519:secp256r1\n')
     (conf / 'conf.d' / 'tls.cnf').write_text('[sys]\nGroups = X25519MLKEM768\n')
     pragma = f'.pragma includedir:{base}\n' if how == 'includedir pragma' else ''
-    (conf / 'openssl.cnf').write_text(f'{pragma}.include conf.d\n')
+    (conf / 'openssl.cnf').write_text(f'{pragma}{CHAIN}.include conf.d\n')
     monkeypatch.setenv('OPENSSL_CONF', str(conf / 'openssl.cnf'))
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
     if how == 'OPENSSL_CONF_INCLUDE':
@@ -190,6 +202,358 @@ def test_a_relative_include_is_read_where_openssl_reads_it(openssl_3_5, monkeypa
     monkeypatch.chdir(base if how == 'working directory' else tmp_path)
     assert pq_kex.tls_offers_pq()[:2] == (False, f'{base / "conf.d" / "tls.cnf"} sets the TLS groups to '
                                                  f'X25519:secp256r1, without X25519MLKEM768')
+
+
+# the section chain OpenSSL applies to every SSL_CTX: openssl_conf -> ssl_conf -> system_default
+CHAIN = 'openssl_conf = init\n[init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = sys\n'
+
+# name -> (openssl.cnf, other files under the same directory {d}, the line that applies: None
+# for none, else (file, value)); classical groups only, so the OpenSSL of any runner takes them
+CONFIGS = {
+    'groups-in-another-section-only': (CHAIN + '[sys]\nMinProtocol = TLSv1.2\n[app]\nGroups = secp384r1\n', {}, None),
+    'groups-in-another-section-first': ('openssl_conf = init\n[app]\nGroups = X25519\n[init]\nssl_conf = ssl_sect\n'
+                                        '[ssl_sect]\nsystem_default = sys\n[sys]\nGroups = secp384r1\n', {},
+                                        ('openssl.cnf', 'secp384r1')),
+    'the-later-key-wins': (CHAIN + '[sys]\nGroups = X25519\nGroups = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-section-opened-again': (CHAIN + '[sys]\nGroups = secp384r1\n[sys]\nGroups = X25519\n', {},
+                               ('openssl.cnf', 'X25519')),
+    'an-include-where-it-stands': (CHAIN + '[sys]\nGroups = X25519\n.include {d}/late.cnf\n',
+                                   {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    'the-section-carried-across-an-include': (CHAIN + '[sys]\nGroups = X25519:secp384r1\n.include {d}/other.cnf\n'
+                                              'Groups = secp384r1\n', {'other.cnf': '[other]\nx = y\n'},
+                                              ('openssl.cnf', 'X25519:secp384r1')),
+    'a-directory-gives-its-cnf-files-only': (CHAIN + '[sys]\nMinProtocol = TLSv1.2\n.include {d}/conf.d\n',
+                                             {'conf.d/tls.txt': '[sys]\nGroups = secp384r1\n'}, None),
+    'curves-in-any-case': (CHAIN + '[sys]\ncurves = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-key-for-another-section': ('openssl_conf = init\nsys::Groups = secp384r1\n[init]\nssl_conf = ssl_sect\n'
+                                  '[ssl_sect]\nsystem_default = sys\n', {}, ('openssl.cnf', 'secp384r1')),
+    'a-continued-line': (CHAIN + '[sys]\nGroups = X25519:\\\nsecp384r1 # X25519 alone\n', {},
+                         ('openssl.cnf', 'X25519:secp384r1')),
+    'no-openssl-conf-line': ('[sys]\nGroups = secp384r1\n', {}, None),
+    # conf_def.c takes the value of .include and .pragma after the whole name: more name characters
+    # after the word are part of it, and a path glued to the word is the name, with no value
+    'an-include-with-more-name': (CHAIN + '[sys]\nGroups = X25519\n.includex = {d}/late.cnf\n',
+                                  {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    'an-include-glued-to-its-path': (CHAIN + '[sys]\nGroups = secp384r1\n.include{d}/late.cnf\n',
+                                     {'late.cnf': '[sys]\nGroups = X25519\n'}, ('openssl.cnf', 'secp384r1')),
+    'a-pragma-with-more-name': (CHAIN + '[sys]\nGroups = X25519\n.pragmax = includedir:{d}\n.include late.cnf\n',
+                                {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    # module_find() cuts a module key at its last dot and takes what is left as the start of a
+    # module's name
+    'a-module-key-cut-at-its-last-dot': ('openssl_conf = init\n[init]\nssl_conf.a.b = ssl_sect\n[ssl_sect]\n'
+                                         'system_default = sys\n[sys]\nGroups = secp384r1\n', {}, None),
+    'a-module-key-that-starts-the-name': ('openssl_conf = init\n[init]\nssl = ssl_sect\n[ssl_sect]\n'
+                                          'system_default = sys\n[sys]\nGroups = secp384r1\n', {},
+                                          ('openssl.cnf', 'secp384r1')),
+    # a server takes ECDHParameters as a Groups line of one group where it stands; 'automatic'
+    # sets nothing, and a list fails the command, so the groups before it stay
+    'ecdhparameters-alone': (CHAIN + '[sys]\nECDHParameters = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'ecdhparameters-after-groups': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters = secp384r1\n', {},
+                                    ('openssl.cnf', 'secp384r1')),
+    'ecdhparameters-in-any-case': (CHAIN + '[sys]\necdhparameters = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'groups-after-ecdhparameters': (CHAIN + '[sys]\nECDHParameters = secp384r1\nGroups = X25519\n', {},
+                                    ('openssl.cnf', 'X25519')),
+    'ecdhparameters-automatic': (CHAIN + '[sys]\nCurves = X25519\nECDHParameters = +automatic\n', {},
+                                 ('openssl.cnf', 'X25519')),
+    'ecdhparameters-automatic-alone': (CHAIN + '[sys]\nECDHParameters = Automatic\n', {}, None),
+    'ecdhparameters-a-list': (CHAIN + '[sys]\nGroups = secp384r1\nECDHParameters = X25519:secp256r1\n', {},
+                              ('openssl.cnf', 'secp384r1')),
+    # a list OpenSSL refuses fails its command, and the groups before it stay: X25519 among them,
+    # so that taking the refused one would read as no X25519
+    'ecdhparameters-auto': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters = auto\n', {},
+                            ('openssl.cnf', 'X25519:secp384r1')),
+    'ecdhparameters-unknown': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters = X25519Kyber768Draft00\n',
+                               {}, ('openssl.cnf', 'X25519:secp384r1')),
+    'ecdhparameters-empty': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters =\n', {},
+                             ('openssl.cnf', 'X25519:secp384r1')),
+    'ecdhparameters-two-names': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters = secp384r1 X25519\n', {},
+                                 ('openssl.cnf', 'X25519:secp384r1')),
+    'ecdhparameters-refused-alone': (CHAIN + '[sys]\nECDHParameters = auto\n', {}, None),
+    'groups-auto': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups = auto\n', {},
+                    ('openssl.cnf', 'X25519:secp384r1')),
+    'groups-unknown': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups = X25519Kyber768Draft00:secp384r1\n', {},
+                       ('openssl.cnf', 'X25519:secp384r1')),
+    'groups-empty': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups =\n', {}, ('openssl.cnf', 'X25519:secp384r1')),
+    'groups-two-names': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups = secp384r1 X25519\n', {},
+                         ('openssl.cnf', 'X25519:secp384r1')),
+    'curves-refused-after-groups': (CHAIN + '[sys]\nGroups = X25519\nCurves = secp384r1:\n', {},
+                                    ('openssl.cnf', 'X25519')),
+    # 3.0 refuses a group named twice, under any of its names
+    'groups-a-group-named-twice': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups = secp384r1:P-384\n', {},
+                                   ('openssl.cnf', 'X25519:secp384r1')),
+}
+
+# what a client context takes where it differs from a server: it never runs ECDHParameters
+CLIENT = {'ecdhparameters-alone': None, 'ecdhparameters-after-groups': ('openssl.cnf', 'X25519:secp384r1'),
+          'ecdhparameters-in-any-case': None}
+# where OpenSSL 3.5 and newer differ from 3.0 (measured with 3.5.9): an empty list is taken, and
+# leaves no group at all; a group named twice is taken once
+NEWER = {('ecdhparameters-empty', 'server'): ('openssl.cnf', ''), ('groups-empty', 'server'): ('openssl.cnf', ''),
+         ('groups-empty', 'client'): ('openssl.cnf', ''),
+         ('groups-a-group-named-twice', 'server'): ('openssl.cnf', 'secp384r1:P-384'),
+         ('groups-a-group-named-twice', 'client'): ('openssl.cnf', 'secp384r1:P-384')}
+
+
+def _config(tmp_path, name, side='server'):
+    main, others, want = CONFIGS[name]
+    if side == 'client':
+        want = CLIENT.get(name, want)
+    if tuple(ssl.OPENSSL_VERSION_INFO[:2]) >= (3, 5):
+        want = NEWER.get((name, side), want)
+    for rel, text in others.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    (tmp_path / 'openssl.cnf').write_text(main.replace('{d}', str(tmp_path)))
+    return str(tmp_path / 'openssl.cnf'), want and (str(tmp_path / want[0]), want[1])
+
+
+@pytest.mark.parametrize('side', ['server', 'client'])
+@pytest.mark.parametrize('name', sorted(CONFIGS))
+def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name, side):
+    path, want = _config(tmp_path, name, side)
+    monkeypatch.setenv('OPENSSL_CONF', path)
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex._openssl_config_groups(server=side == 'server') == want
+
+
+# OpenSSL 3.5 reads a list in its own way (no regard to case, tuples, ?, *, -, DEFAULT, an
+# empty list taken); each answer was measured with 3.5.9, the earlier groups secp384r1
+@pytest.mark.parametrize('line, taken', [
+    ('Groups = SECP256R1', True),
+    ('Groups =', True),
+    ('Groups = ?X25519Kyber768Draft00', True),
+    ('Groups = X25519MLKEM768 / X25519:?secp256r1', True),
+    ('Groups = -?X25519Kyber768Draft00:DEFAULT', True),
+    ('Groups = DEFAULT:-X25519Kyber768Draft00', False),
+    ('Groups = ?*?X25519', False),
+    ('Groups = ?DEFAULT', False),
+    ('Groups = X25519:', False),
+    ('Groups = X25519//secp256r1', False),
+    ('Groups = X448MLKEM1024', False),
+    ('ECDHParameters = DEFAULT', True),
+    ('ECDHParameters = X25519MLKEM768', True),
+    ('ECDHParameters = secp256r1 X25519', False),
+    # more than 4 key shares fail the list. A group asks for one where it first comes in,
+    # under any of its names; '-' takes it back, a ?name OpenSSL has not adds none, and
+    # DEFAULT brings two
+    ('Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448', False),
+    ('Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448:-X448', True),
+    ('Groups = *P-256:*secp256r1:*prime256v1:*X25519:*X448:*X25519MLKEM768', True),
+    ('Groups = X25519:*X25519:*secp256r1:*X448:*secp384r1:*secp521r1', True),
+    ('Groups = ?*X25519Kyber768Draft00:*X25519:*secp256r1:*X448:*secp521r1', True),
+    ('Groups = DEFAULT:*X448:*secp384r1:*secp521r1', True),
+    ('Groups = DEFAULT:*brainpoolP256r1tls13:*brainpoolP384r1tls13:*brainpoolP512r1tls13', False),
+    ('ECDHParameters = *X25519MLKEM768/*X25519/*secp384r1/*secp256r1/*X448', False),
+])
+def test_openssl_3_5_takes_a_list_as_it_reads_it(openssl_3_5, monkeypatch, tmp_path, line, taken):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + f'[sys]\nCurves = secp384r1\n{line}\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex._openssl_config_groups() == (str(main), line.partition('=')[2].strip() if taken else 'secp384r1')
+
+
+@pytest.mark.parametrize('line', ['Groups = *X25519MLKEM768:*X25519:*secp384r1:*secp256r1:*X448',
+                                  'ECDHParameters = *X25519MLKEM768/*X25519/*secp384r1/*secp256r1/*X448'])
+def test_a_list_with_more_than_four_key_shares_is_not_the_one_reported(openssl_3_5, monkeypatch, tmp_path, line):
+    # 3.5 refuses it whole ("To many keyshares requested"), and secp384r1 stays: in a handshake
+    # with 3.5.9 the side it narrows took secp384r1 alone, not the hybrid it names
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + f'[sys]\nCurves = secp384r1\n{line}\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex.tls_offers_pq() == (False, f'{main} sets the TLS groups to secp384r1, without X25519MLKEM768',
+                                      ('groups_config', {'file': str(main), 'groups': 'secp384r1'}))
+
+
+def test_a_group_name_a_loaded_provider_may_have_cannot_be_told(openssl_3_5, monkeypatch, tmp_path):
+    # oqsprovider and the like bring groups of their own: a name OpenSSL has not may be one of
+    # theirs, and the line be the one that applies
+    main = tmp_path / 'openssl.cnf'
+    providers = '[prov]\ndefault = dflt\noqsprovider = oqs\n[dflt]\nactivate = 1\n[oqs]\nactivate = 1\n'
+    main.write_text('openssl_conf = init\n[init]\nproviders = prov\nssl_conf = ssl_sect\n[ssl_sect]\n'
+                    'system_default = sys\n[sys]\nGroups = X25519MLKEM768\nCurves = p384_mlkem1024\n' + providers)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    assert pq_kex.tls_offers_pq()[0] is None
+    assert pq_kex.key_exchange_status()['https']['reason_code'] == 'groups_unknown'
+    # OpenSSL's own providers alone: it refuses the name, and the line before stays
+    main.write_text(main.read_text().replace('oqsprovider = oqs\n', 'legacy = oqs\n'))
+    assert pq_kex._openssl_config_groups() == (str(main), 'X25519MLKEM768')
+    assert pq_kex.tls_offers_pq()[0] is True
+    # one of theirs from a module file, whatever its name
+    main.write_text(main.read_text().replace('[oqs]\nactivate = 1\n', '[oqs]\nmodule = /usr/lib/oqs.so\n'))
+    assert pq_kex.tls_offers_pq()[0] is None
+
+
+@pytest.mark.parametrize('version, info', [('OpenSSL 3.6.0 1 Oct 2025', (3, 6, 0, 0, 0)),
+                                           ('OpenSSL 4.0.1 9 Jun 2026', (4, 0, 1, 0, 0))])
+def test_a_group_name_a_newer_openssl_may_have_cannot_be_told(monkeypatch, tmp_path, version, info):
+    # the names are those of 3.5.9: a newer OpenSSL may take a classical line that names one
+    # 3.5 has not, and then the hybrid of the line before is gone
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768\nGroups = secp384r1:curveSM2\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex.tls_offers_pq() == (
+        None, f'whether {main} keeps X25519MLKEM768 cannot be told: secp384r1:curveSM2 names a group OpenSSL 3.5 '
+              f'has not, and {version} may have it', ('groups_unknown', {'file': str(main)}))
+    assert pq_kex.key_exchange_status()['https']['post_quantum'] is None
+    # 3.5 refuses that line, and the one before applies
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', 'OpenSSL 3.5.9 29 Sep 2026')
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', (3, 5, 9, 0, 0))
+    assert pq_kex.tls_offers_pq() == (True, '', ('', {}))
+    # a list written the way 3.5 never takes it stays refused on a newer one
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION', version)
+    monkeypatch.setattr(ssl, 'OPENSSL_VERSION_INFO', info)
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768\nGroups = secp384r1:\n')
+    assert pq_kex.tls_offers_pq() == (True, '', ('', {}))
+
+
+def test_ecdhparameters_narrows_the_https_pegaprox_serves_not_the_one_it_calls(openssl_3_5, monkeypatch, tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\nECDHParameters = secp384r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    status = pq_kex.key_exchange_status()
+    assert status['https']['post_quantum'] is False and status['https']['reason'] == \
+        f'{main} sets the TLS groups to secp384r1, without X25519MLKEM768'
+    assert status['https_out']['post_quantum'] is True and status['https_out']['reason'] == ''
+
+
+def test_the_startup_line_names_the_https_pegaprox_serves_and_the_outgoing_one_as_such(openssl_3_5, monkeypatch,
+                                                                                        tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\nECDHParameters = secp384r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    lines = pq_kex.startup_lines(pq_kex.key_exchange_status())
+    assert [ln for ln in lines if 'HTTPS' in ln] == [
+        f'  ⚠ HTTPS key exchange classical only - {main} sets the TLS groups to secp384r1, without X25519MLKEM768',
+        '  ✓ Outgoing HTTPS key exchange X25519MLKEM768 (post-quantum hybrid, OpenSSL 3.5.6 7 Apr 2026)']
+    # one line where the two are the same
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\n')
+    lines = pq_kex.startup_lines(pq_kex.key_exchange_status())
+    assert [ln for ln in lines if 'HTTPS' in ln] == [
+        '  ✓ HTTPS key exchange X25519MLKEM768 (post-quantum hybrid, OpenSSL 3.5.6 7 Apr 2026)']
+    # and these are the lines app.py prints, nothing of its own
+    src = (ROOT / 'pegaprox' / 'app.py').read_text()
+    assert re.search(r'\n( +)for (\w+) in startup_lines\(_kx\):\n\1    print\(\2\)\n', src)
+    assert "_kx['" not in src and 'HTTPS key exchange' not in src
+
+
+def test_an_include_glued_to_its_path_reads_no_directory(monkeypatch, tmp_path):
+    # the name is all of it and the value empty: stat("") finds nothing, so nothing is read,
+    # least of all the working directory with its .cnf files
+    (tmp_path / 'etc').mkdir()
+    (tmp_path / 'late.cnf').write_text('[sys]\nGroups = X25519\n')
+    main = tmp_path / 'etc' / 'openssl.cnf'
+    main.write_text(CHAIN + f'[sys]\nGroups = secp384r1\n.include{tmp_path}/late.cnf\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex._openssl_config_groups() == (str(main), 'secp384r1')
+
+
+def test_a_groups_line_in_another_section_first_is_not_the_one_reported(openssl_3_5, monkeypatch, tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text('openssl_conf = init\n[app]\nGroups = X25519MLKEM768:X25519\n[init]\nssl_conf = ssl_sect\n'
+                    '[ssl_sect]\nsystem_default = sys\n[sys]\nGroups = X25519:secp256r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    assert pq_kex.tls_offers_pq() == (False, f'{main} sets the TLS groups to X25519:secp256r1, without X25519MLKEM768',
+                                      ('groups_config', {'file': str(main), 'groups': 'X25519:secp256r1'}))
+    # and one that narrows outside the chain narrows nothing
+    main.write_text(CHAIN + '[sys]\nMinProtocol = TLSv1.2\n[app]\nGroups = X25519:secp256r1\n')
+    assert pq_kex.tls_offers_pq()[0] is True
+
+
+@pytest.mark.parametrize('text', [
+    CHAIN + '[sys]\nGroups = X25519MLKEM768\nthis line has no equal sign\n',
+    CHAIN + '[sys]\nGroups = X25519MLKEM768\n[ca]\ndir = $nothing_set/ca\n',
+    CHAIN + '[sys]\nGroups = "X25519:secp256r1"\n',
+    CHAIN + '[sys\nGroups = X25519:secp256r1\n',
+], ids=['a-line-openssl-refuses', 'a-variable-with-no-value', 'a-quoted-value', 'an-unclosed-section'])
+def test_a_configuration_it_cannot_read_as_openssl_does_is_unknown(openssl_3_5, monkeypatch, tmp_path, text):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(text)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    pq, why, (code, args) = pq_kex.tls_offers_pq()
+    assert pq is None and why.startswith(f'whether {main} keeps X25519MLKEM768 cannot be told: ')
+    assert (code, args) == ('groups_unknown', {'file': str(main)})
+    https = pq_kex.key_exchange_status()['https']
+    assert https['post_quantum'] is None and https['group'] is None and https['reason_code'] == 'groups_unknown'
+
+
+_PROBE = """
+import ssl, sys
+srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+srv.load_cert_chain(sys.argv[1], sys.argv[2])
+cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+cli.check_hostname, cli.verify_mode = False, ssl.CERT_NONE
+# the other end offers or takes X25519 alone: the side under test is left to the configuration
+(cli if sys.argv[3] == 'server' else srv).set_ecdh_curve('X25519')
+bios = [ssl.MemoryBIO() for _ in range(4)]
+s = srv.wrap_bio(bios[0], bios[1], server_side=True)
+c = cli.wrap_bio(bios[2], bios[3])
+done = set()
+for _ in range(20):
+    for who, end in (('c', c), ('s', s)):
+        if who not in done:
+            try:
+                end.do_handshake()
+                done.add(who)
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLError:
+                print('refused')
+                sys.exit(0)
+    bios[0].write(bios[3].read())
+    bios[2].write(bios[1].read())
+print('taken' if done == {'c', 's'} else 'stuck')
+"""
+
+
+@pytest.fixture(scope='module')
+def tls_pair(tmp_path_factory):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    d = tmp_path_factory.mktemp('tls')
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'probe')])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()) \
+        .serial_number(1).not_valid_before(now - datetime.timedelta(days=1)) \
+        .not_valid_after(now + datetime.timedelta(days=1)).sign(key, hashes.SHA256())
+    (d / 'cert.pem').write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (d / 'key.pem').write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                  serialization.NoEncryption()))
+    (d / 'probe.py').write_text(_PROBE)
+    return d
+
+
+@pytest.mark.skipif(not ssl.OPENSSL_VERSION.startswith('OpenSSL 3'), reason='the probe reads an OpenSSL 3 configuration')
+@pytest.mark.parametrize('side', ['server', 'client'])
+@pytest.mark.parametrize('name', sorted(CONFIGS))
+def test_openssl_itself_takes_x25519_exactly_where_the_line_read_allows_it(tls_pair, monkeypatch, tmp_path, name,
+                                                                          side):
+    # the property, not the reader's idea of it: a TLS server under that configuration, with
+    # the OpenSSL of this host, takes a client that offers X25519 alone; a client under it gets
+    # through to a server that takes X25519 alone
+    import subprocess
+    import sys
+    path, want = _config(tmp_path, name, side)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('OPENSSL_')}
+    env['OPENSSL_CONF'] = path
+    out = subprocess.run([sys.executable, '-I', str(tls_pair / 'probe.py'), str(tls_pair / 'cert.pem'),
+                          str(tls_pair / 'key.pem'), side], env=env, capture_output=True, text=True, timeout=60)
+    took = out.stdout.strip()
+    assert took in ('taken', 'refused'), out
+    allowed = want is None or 'x25519' in want[1].lower().split(':')
+    assert (took == 'taken') is allowed, (name, side, want, took)
 
 
 @pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,

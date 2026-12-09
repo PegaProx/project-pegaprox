@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 12
+# PegaProx OCFS2 node bundle 13
 #
 # pegaprox-ocfs2-san.service, before o2cb: logs in the iSCSI targets of the OCFS2 domain
 # and waits for every region LUN by its WWID, because o2cb needs all of them the moment it
@@ -34,7 +34,11 @@
 # at a time for about 2 s while it starts that region anew, never from all of them at once,
 # so they see no node go down, the DLM keeps the locks it held and their datastores stand
 # still. The up time is the least the node has been silent for, its last heartbeat was
-# written before this boot. A clean shutdown waits the same.
+# written before this boot. A clean shutdown waits the same. After that wait o2cb starts only
+# on the domain.conf and cluster.conf this unit checked last (their hashes in
+# /run/pegaprox/ocfs2-san.pair): PegaProx may have rewritten them meanwhile for a node it
+# found without a running o2cb, and the regions of such a pair were never looked at. Then
+# o2cb fails, and pegaprox-ocfs2-retry runs this unit again before it starts o2cb.
 #
 # A LUN the array maps (again) after the node logged in shows up only after a rescan of the
 # sessions: nothing else tells the node. While region LUNs are missing, the sessions to the
@@ -90,6 +94,8 @@ SLOT_READ=4
 SLOT_GAP=5
 CONF=$ROOT/etc/pegaprox/ocfs2/domain.conf
 CCONF=$ROOT/etc/ocfs2/cluster.conf
+# the hashes of the pair the last run of this unit checked, for o2cb's ExecStartPre
+PAIR=$ROOT/run/pegaprox/ocfs2-san.pair
 
 WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
@@ -100,6 +106,16 @@ MODE=${1:-}
 log() { printf 'pegaprox-ocfs2-san: %s\n' "$*"; }
 die() { log "$*"; exit 1; }
 case $MODE in ''|live|deadtime|rescan|portals) ;; *) echo "usage: ocfs2-san [live | deadtime | rescan <wwid>... | portals]"; exit 2 ;; esac
+
+# The sha256 of domain.conf and of cluster.conf, in SUMS; empty when either cannot be read
+SUMS=
+pair_sums() {
+    local a='' b=''
+    SUMS=
+    { read -r a _ && read -r b _; } < <(sha256sum -- "$CONF" "$CCONF" 2>/dev/null) || return 0
+    [[ $a =~ ^[0-9a-f]{64}$ && $b =~ ^[0-9a-f]{64}$ ]] && SUMS="$a $b"
+    return 0
+}
 
 # --- o2cb's ExecStartPre: the others evict this node before it heartbeats again ----------
 # the threshold o2cb starts with, from /etc/default/o2cb; one PegaProx would not set counts as
@@ -127,6 +143,12 @@ if [ "$MODE" = deadtime ]; then
         log "up ${up}s, the dead time is ${dead}s$said: the heartbeat starts in ${left}s, so that the other nodes evict this node first if it went down without stopping it"
         sleep "$left"
     fi
+    # o2cb starts on the pair this unit checked, or not at all
+    seen=
+    if [ -f "$PAIR" ] && [ ! -L "$PAIR" ]; then IFS= read -r seen < "$PAIR" || true; fi
+    [ -n "$seen" ] || die "the SAN unit noted no domain.conf and cluster.conf it checked; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again"
+    pair_sums
+    [ "$SUMS" = "$seen" ] || die "domain.conf or cluster.conf changed since the SAN unit checked them; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again"
     exit 0
 fi
 
@@ -454,16 +476,6 @@ region_list() {
     [ -z "${C[TARGETS]:-}" ] || IFS=, read -r -a targets <<< "${C[TARGETS]}"
 }
 
-# The sha256 of domain.conf and of cluster.conf, in SUMS; empty when either cannot be read
-SUMS=
-pair_sums() {
-    local a='' b=''
-    SUMS=
-    { read -r a _ && read -r b _; } < <(sha256sum -- "$CONF" "$CCONF" 2>/dev/null) || return 0
-    [[ $a =~ ^[0-9a-f]{64}$ && $b =~ ^[0-9a-f]{64}$ ]] && SUMS="$a $b"
-    return 0
-}
-
 # One round of the wait: the files again, the new list taken when the pair changed and holds
 # up; SEEN is the pair the list comes from, BAD one already said not to do
 SEEN=
@@ -497,6 +509,12 @@ reread() {
     log "domain.conf changed: waiting for the ${#hbs[@]} region LUN(s) it names now"
 }
 
+# the pair is hashed before either file is read: a file renamed in between shows in the first
+# round of the wait as a pair that changed, which reads both again and checks that they agree
+if [ -z "$MODE" ]; then
+    pair_sums
+    SEEN=$SUMS
+fi
 read_conf "$CONF" domain_key || die "$CONF_ERR"
 domain_format "$CONF" || die "$CONF_ERR"
 CLUSTER=${C[CLUSTER]:-}
@@ -559,8 +577,6 @@ read_cluster_conf "$host" || die "$CONF_ERR"
 # format 2 ties each LUN to its region: the ones cluster.conf does not name are no business
 # of this o2cb start
 region_list || die "$CONF_ERR"
-pair_sums
-SEEN=$SUMS
 
 GUARD=
 running=0
@@ -722,4 +738,45 @@ if [ -n "$GUARD" ]; then
 fi
 # last, once the regions are checked: a path that comes now joins its map before o2cb starts
 portal_logins $((SECONDS + spare)) "$PORTAL_TRIES"
+
+# The pair this run checked, for o2cb's ExecStartPre. It goes only into a directory that root
+# alone can change, and so can every directory above it: another user who could would put a
+# link where the temporary file is and have root write through it. Under a test root its owner
+# stands for root, and the directories above that root are not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
+note_pair() {
+    local d=${PAIR%/*} tmp
+    [ -n "$SEEN" ] || return 1
+    root_only_up "$d" || return 1
+    mkdir -p -- "$d" 2>/dev/null || return 1
+    root_only "$d" || return 1
+    tmp=$(mktemp "$d/.ocfs2-san.pair.XXXXXX" 2>/dev/null) || return 1
+    if { printf '%s\n' "$SEEN" >&3 && chmod 0644 /proc/self/fd/3; } 3> "$tmp" && mv -f -T -- "$tmp" "$PAIR"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+note_pair || die "the domain.conf and cluster.conf this run checked cannot be noted in /run/pegaprox/ocfs2-san.pair (a directory there or above it that another user than root can change, or no room); o2cb does not start on files it did not check"
 log "all ${#hbs[@]} region LUNs of $CLUSTER are there"

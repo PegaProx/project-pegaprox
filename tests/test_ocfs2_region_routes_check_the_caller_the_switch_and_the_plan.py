@@ -135,6 +135,23 @@ def test_bad_params_are_refused_before_the_plan(world):
     assert _send(a, 'apply', region_target=2, digest='a' * 64, password=PASSWORD).status_code == 400
 
 
+@pytest.mark.parametrize('wwids', [[{}], [[N.HB[0]]], [N.HB[0], {}], [None, []], [N.HB[0], N.HB[0]], [1, 2]],
+                         ids=['object', 'list', 'object-after-a-wwid', 'null-and-list', 'twice', 'numbers'])
+def test_a_release_list_of_anything_but_wwids_is_a_400_and_reaches_no_node(world, wwids):
+    r = _send(world.as_['admin'], 'release', wwids=wwids, digest='a' * 64, password=PASSWORD)
+    assert r.status_code == 400, (r.status_code, r.get_data(as_text=True))
+    _quiet(world)
+
+
+def test_the_release_params_check_each_wwid_before_they_are_compared():
+    from pegaprox.core import ocfs2_regions as RG
+    for bad in ([{}], [[N.HB[0]]], [None, {}], [N.HB[0], N.HB[0]], [], '', {'a': 1}):
+        with pytest.raises(FL.ParamError):
+            RG.params_release({'wwids': bad})
+    assert RG.params_release({'wwids': [N.HB[0], N.HB[1]]}) == {'wwids': [N.HB[0], N.HB[1]], 'placement_ack': False}
+    assert RG.params_release({'wwids': f'{N.HB[0]},{N.HB[1]}'})['wwids'] == [N.HB[0], N.HB[1]]
+
+
 def test_a_lun_gets_its_array_and_preference_with_storage_config(world):
     path = f'{BASE}/luns/{N.HB[1]}'
     assert world.as_['cluster_admin'].put(path, json={'array': 'east'}).status_code == 403

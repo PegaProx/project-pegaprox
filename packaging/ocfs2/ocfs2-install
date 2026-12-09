@@ -23,11 +23,26 @@
 # back. /etc/fstab gets a fresh copy as /etc/fstab.pegaprox-orig whenever its first
 # PegaProx entry goes in; once the last one is out, the copy goes if it matches the file
 # line for line and stays if other lines changed meanwhile. What
-# PegaProx wrote is listed in /var/lib/pegaprox/ocfs2-installed. A removal stops at a file
-# nobody can tell PegaProx wrote; a release leaves it where it is ("foreign"), so tearing a
-# domain down a second time finds the originals the first one put back and goes on. A
+# PegaProx wrote is listed in /var/lib/pegaprox-ocfs2/ocfs2-installed. A removal stops at a
+# file nobody can tell PegaProx wrote; a release leaves it where it is ("foreign"), so tearing
+# a domain down a second time finds the originals the first one put back and goes on. A
 # symbolic link is never written through, nor a directory on the way. "mode check" only
 # compares.
+#
+# Before it changes anything, a run that applies checks once that root alone can change each
+# directory it writes in and every directory above it (owned by root, not writable by group or
+# others, no symbolic link): another user who could would put a link where a temporary file
+# is and have root write through it. A manifest with one such directory changes nothing. The
+# list and the node state of the node scripts live in /var/lib/pegaprox-ocfs2, root:root
+# 0755, which such a run makes (a mode or group that keeps everyone else out already is set
+# right; another owner or a write bit for others is refused). Up to node bundle 12 they lay
+# in /var/lib/pegaprox: each such file moves over once, a regular file of root's that nobody
+# else can write and that has no other name, never a link. Where another user can change
+# /var/lib/pegaprox (the PegaProx package gives it to its service user on a node that runs it
+# too), that user can rename root's files there and a name proves nothing: only the list moves
+# over then, and only when each of its lines is a path this installer writes. The HA marker,
+# the notes of the units and the panic settings, the fsck results and the trim states stay
+# where they are, and the installer says so on stderr.
 #
 # /etc/ocfs2/cluster.conf of a cluster whose heartbeat runs on this node is written only
 # with the regions that run: the region set of a running cluster changes through o2cb
@@ -51,7 +66,9 @@ umask 022
 ROOT=${PEGAPROX_OCFS2_ROOT:-}
 PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
-LEDGER=/var/lib/pegaprox/ocfs2-installed
+STATE=/var/lib/pegaprox-ocfs2
+OLD_STATE=/var/lib/pegaprox
+LEDGER=$STATE/ocfs2-installed
 MAX_RECORDS=128
 MAX_LINE=$((1024 * 1024))
 MAX_TOTAL=$((8 * 1024 * 1024))
@@ -97,17 +114,20 @@ mode_of() {
 # directories this installer may create; every other one must be there already
 own_dir() {
     case $1 in
-        /usr/lib/pegaprox|/etc/ocfs2|/etc/pegaprox|/etc/pegaprox/ocfs2|/var/lib/pegaprox|\
+        /usr/lib/pegaprox|/etc/ocfs2|/etc/pegaprox|/etc/pegaprox/ocfs2|\
         /etc/systemd/system/o2cb.service.d|/etc/systemd/system/ocfs2.service.d) return 0 ;;
     esac
     return 1
 }
 
 OWNER=0
+# root and its group, as directories show them; under a test root its owner and group stand for them
+ROOT_IDS='0 0'
 if [ -z "$ROOT" ]; then
     [ "$(id -u)" = 0 ] || refuse "- it runs as root only"
 else
     OWNER=$(id -u)
+    ROOT_IDS=$(stat -c '%u %g' -- "$ROOT") || refuse "- the test root cannot be looked at"
 fi
 
 sha_of() { local s; s=$(sha256sum < "$1") || return 1; printf '%s' "${s%% *}"; }
@@ -141,33 +161,62 @@ ensure_dir() {
     done
 }
 
+# whether root alone can change the directory $1 and every one above it: each a directory and
+# no link, root's, not writable by group or others. Under a test root its owner stands for
+# root, and the directories above that root are not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+
+# the list: the one in the state directory; for "mode check" on a node no run has moved it
+# from /var/lib/pegaprox yet, that one while root alone can change it there. None from a
+# directory another user can change
+list_file() {
+    local d
+    for d in "$STATE" "$OLD_STATE"; do
+        if [ -e "$ROOT$d/ocfs2-installed" ] || [ -L "$ROOT$d/ocfs2-installed" ]; then
+            root_only "$ROOT$d" && printf '%s' "$ROOT$d/ocfs2-installed"
+            return 0
+        fi
+        [ "$CHECK" = 1 ] || return 0
+    done
+}
+
 # written by PegaProx: in the list, or carrying the header every file it renders has
 managed() {
-    local p=$1
-    [ -f "$ROOT$LEDGER" ] && grep -qxF -- "$p" "$ROOT$LEDGER" && return 0
+    local p=$1 l
+    l=$(list_file)
+    [ -n "$l" ] && [ -f "$l" ] && grep -qxF -- "$p" "$l" && return 0
     [ -f "$ROOT$p" ] && grep -Eq "$MARK" < <(head -n 3 -- "$ROOT$p" 2>/dev/null)
 }
 
 # An empty list is removed, but only when it came out empty: a copy that could not be
-# written whole keeps the old list in place
+# written whole keeps the old list in place. The copy is written and made 0644 through the
+# one descriptor of the file mktemp made, then renamed; the state directory passed the check
+# at the start of the run
+LEDGER_WHY=
 ledger() {
     local op=$1 p=$2 f=$ROOT$LEDGER tmp rc=0
-    ensure_dir "$LEDGER" || return 1
-    tmp=$(mktemp "$ROOT${LEDGER%/*}/.ocfs2-installed.XXXXXX") || return 1
-    if [ -f "$f" ]; then
-        # exit 1: no other line is left, which is no error
-        grep -vxF -- "$p" "$f" > "$tmp" || rc=$?
-        [ "$rc" -le 1 ] || { rm -f -- "$tmp"; return 1; }
-    fi
-    if [ "$op" = add ] && ! printf '%s\n' "$p" >> "$tmp"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-    if [ -s "$tmp" ]; then
-        if ! { chmod 0644 "$tmp" && mv -f -T -- "$tmp" "$f"; }; then
-            rm -f -- "$tmp"
-            return 1
+    tmp=$(mktemp "$ROOT$STATE/.ocfs2-installed.XXXXXX") || return 1
+    {
+        if [ -f "$f" ]; then
+            # exit 1: no other line is left, which is no error
+            grep -vxF -- "$p" "$f" >&3 || rc=$?
         fi
+        [ "$rc" -le 1 ] && { [ "$op" != add ] || printf '%s\n' "$p" >&3; } && chmod 0644 /proc/self/fd/3
+    } 3> "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if [ -s "$tmp" ]; then
+        mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
     else
         rm -f -- "$tmp" "$f"
     fi
@@ -281,11 +330,146 @@ for r in "${records[@]}"; do
     seen="$seen$p "
 done
 
+# --- before anything changes ----------------------------------------------------------------
+# Every directory a record writes in, or as much of it as is there (the rest being one this
+# installer makes), and the state directory: checked once, before the first change. Root
+# alone can change each of them, and only root can change that later
+DIR_WHY=
+dir_ok() {
+    local d=${1%/*}
+    plain_dirs "$1" || { DIR_WHY="$1 lies below a symbolic link"; return 1; }
+    while [ -n "$d" ] && [ ! -d "$ROOT$d" ]; do
+        if [ -e "$ROOT$d" ] || [ -L "$ROOT$d" ] || ! own_dir "$d"; then
+            DIR_WHY="the directory of $1 is not there and not one it creates"
+            return 1
+        fi
+        d=${d%/*}
+    done
+    root_only "$ROOT$d" || { DIR_WHY="${d:-/} or a directory above it can be changed by another user than root"; return 1; }
+}
+
+# what the state directory needs: new (made), fix (set to root:root 0755), or nothing
+STATE_DO=
+state_dir() {
+    local d=$ROOT$STATE u g m
+    root_only "${d%/*}" || refuse "${STATE%/*} or a directory above it can be changed by another user than root"
+    [ ! -L "$d" ] || refuse "$STATE is a symbolic link"
+    if [ ! -e "$d" ]; then STATE_DO=new; return 0; fi
+    [ -d "$d" ] || refuse "$STATE is not a directory"
+    read -r u g m < <(stat -c '%u %g %a' -- "$d") || refuse "$STATE cannot be looked at"
+    # what another user may have put there, nobody can tell
+    if [ "$u" != "${ROOT_IDS% *}" ] || [ $((8#$m & 8#022)) -ne 0 ]; then
+        refuse "$STATE belongs to user $u with mode $m: another user than root could have put files there; look at what it holds, then remove it or make it root:root 0755"
+    fi
+    if [ "$g" != "${ROOT_IDS#* }" ] || [ "$m" != 755 ]; then STATE_DO=fix; fi
+}
+
+if [ "$CHECK" = 0 ]; then
+    for r in "${records[@]}"; do
+        read -r -a fld <<< "$r"
+        case ${fld[0]} in
+            file) dir_ok "${fld[1]}" || refuse "$DIR_WHY" ;;
+            # a removal touches nothing where the directory is not there
+            remove|release)
+                if [ -e "$ROOT${fld[1]%/*}" ] || [ -L "$ROOT${fld[1]%/*}" ]; then dir_ok "${fld[1]}" || refuse "$DIR_WHY"; fi ;;
+            fstab-*) dir_ok /etc/fstab || refuse "$DIR_WHY" ;;
+        esac
+    done
+    state_dir
+fi
+
 # --- applying ----------------------------------------------------------------------------
 fail() { printf 'failed %s\n' "$*"; _end failed 1; }
+note() { printf 'pegaprox-ocfs2-install: %s\n' "$*" >&2; }
+
+# whether root alone can change /var/lib/pegaprox, and with it the names of the files there
+OLD_OK=0
+# what stays there because another user can rename the files in it
+LEFT=()
+
+# whether each line of the list $1 is a path this installer writes, and there is one
+list_ok() {
+    local line n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        mode_of "$line" > /dev/null || return 1
+        n=$((n + 1))
+    done < "$1"
+    [ "$n" -gt 0 ]
+}
+
+# $1 of /var/lib/pegaprox to $2 of the state directory, once: into the state directory under a
+# temporary name first, where nobody but root can swap it any more, and looked at there. Only
+# a regular file of root's that nobody else can write and that has no other name stays; anything
+# else goes back where it was. Where another user can change /var/lib/pegaprox, that user
+# can rename any file of root's there to the name of another: only the list comes along then,
+# when every line of it is a path this installer writes
+move_old() {
+    local o=$ROOT$1 n=$ROOT$2 tmp how why=
+    [ -e "$o" ] || [ -L "$o" ] || return 0
+    if [ "$OLD_OK" != 1 ] && [ "${1##*/}" != ocfs2-installed ]; then LEFT+=("${1#"$OLD_STATE"/}"); return 0; fi
+    if [ -e "$n" ] || [ -L "$n" ]; then note "$1 stays, $2 is there already"; return 0; fi
+    tmp=$(mktemp "${n%/*}/.moved.XXXXXX") || fail "no temporary file in ${2%/*}"
+    if ! mv -f -T -- "$o" "$tmp" 2>/dev/null; then rm -f -- "$tmp"; note "$1 could not be moved"; return 0; fi
+    how=$(stat -c '%u %h %a %F' -- "$tmp" 2>/dev/null) || how=
+    if ! [[ $how =~ ^$OWNER\ 1\ ([0-7]{3,4})\ regular\ (empty\ )?file$ ]] || [ $((8#${BASH_REMATCH[1]} & 8#022)) -ne 0 ]; then
+        why="it is no regular file of root's alone (${how:-gone})"
+    elif [ "$OLD_OK" != 1 ] && ! list_ok "$tmp"; then
+        why="another user than root can change ${OLD_STATE}, and a line of it is no path this installer writes"
+    fi
+    if [ -z "$why" ]; then
+        mv -f -T -- "$tmp" "$n" || fail "$1 could not be moved to $2"
+        note "moved $1 to $2"
+        return 0
+    fi
+    mv -f -T -- "$tmp" "$o" 2>/dev/null || rm -f -- "$tmp"
+    note "$1 stays where it is: $why"
+}
+
+if [ "$CHECK" = 0 ]; then
+    case $STATE_DO in
+        new)
+            mkdir -m 0755 -- "$ROOT$STATE" || fail "$STATE could not be made"
+            [ -n "$ROOT" ] || chown 0:0 -- "$ROOT$STATE" || fail "$STATE could not be given to root" ;;
+        fix)
+            if ! { [ -n "$ROOT" ] || chown 0:0 -- "$ROOT$STATE"; } || ! chmod 0755 -- "$ROOT$STATE"; then
+                fail "$STATE could not be made root:root 0755"
+            fi ;;
+    esac
+    # what node bundles before 13 kept in /var/lib/pegaprox: the list first, a removal needs it
+    if root_only "$ROOT$OLD_STATE"; then OLD_OK=1; fi
+    for f in ocfs2-installed ocfs2-units-before ocfs2-sysctl-before ocfs2-ha-maint ocfs2-san-added; do
+        move_old "$OLD_STATE/$f" "$STATE/$f"
+    done
+    for f in "$ROOT$OLD_STATE"/ocfs2-fsck-*.result; do
+        f=${f##*/ocfs2-fsck-}; f=${f%.result}
+        [[ $f =~ $STOREID_RX ]] || continue
+        move_old "$OLD_STATE/ocfs2-fsck-$f.result" "$STATE/ocfs2-fsck-$f.result"
+    done
+    # below a directory another user can change, the trim states stay: that user could swap
+    # ocfs2-trim for a link to another directory between a look and a move
+    if root_only "$ROOT$OLD_STATE/ocfs2-trim"; then
+        if [ ! -d "$ROOT$STATE/ocfs2-trim" ]; then
+            mkdir -m 0755 -- "$ROOT$STATE/ocfs2-trim" || fail "$STATE/ocfs2-trim could not be made"
+        fi
+        for f in "$ROOT$OLD_STATE"/ocfs2-trim/*.state; do
+            f=${f##*/}; f=${f%.state}
+            [[ $f =~ $STOREID_RX ]] || continue
+            move_old "$OLD_STATE/ocfs2-trim/$f.state" "$STATE/ocfs2-trim/$f.state"
+        done
+        rmdir -- "$ROOT$OLD_STATE/ocfs2-trim" 2>/dev/null || true
+    elif [ -e "$ROOT$OLD_STATE/ocfs2-trim" ] || [ -L "$ROOT$OLD_STATE/ocfs2-trim" ]; then
+        LEFT+=(ocfs2-trim)
+    fi
+    # one line for all of it: a job writes node files again and again, and it says the same
+    if [ "${#LEFT[@]}" -gt 0 ]; then
+        f="${LEFT[*]:0:8}"
+        [ "${#LEFT[@]}" -le 8 ] || f="$f and $((${#LEFT[@]} - 8)) more"
+        note "$OLD_STATE can be changed by another user than root, who can rename the files in it: what an older node bundle kept there stays and is not read, and an HA maintenance, unit states or panic settings noted in it are not set back. Look at it, then remove it: $f"
+    fi
+fi
 
 do_file() {
-    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp got orig=
+    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp why orig=
     plain_dirs "$p" || fail "$p lies below a symbolic link"
     [ ! -L "$t" ] || fail "$p is a symbolic link"
     [ ! -e "$t" ] || [ -f "$t" ] || fail "$p is not a regular file"
@@ -302,11 +486,19 @@ do_file() {
     fi
     ensure_dir "$p" || fail "the directory of $p is not there and not one it creates"
     tmp=$(mktemp "${t%/*}/.pegaprox-XXXXXX") || fail "no temporary file next to $p"
-    if ! printf '%s' "$b" | base64 -d > "$tmp" 2>/dev/null; then rm -f -- "$tmp"; fail "the content of $p does not decode"; fi
-    got=$(sha_of "$tmp") || got=
-    if [ "$got" != "$sha" ]; then rm -f -- "$tmp"; fail "the content of $p does not match its sha256"; fi
-    chmod "$mode" "$tmp"
-    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    # content, check, mode and owner through the one descriptor of the file mktemp made
+    why=
+    {
+        if ! printf '%s' "$b" | base64 -d >&3 2>/dev/null; then
+            why="the content of $p does not decode"
+        elif [ "$(sha_of /proc/self/fd/3)" != "$sha" ]; then
+            why="the content of $p does not match its sha256"
+        else
+            chmod "$mode" /proc/self/fd/3
+            [ -n "$ROOT" ] || chown 0:0 /proc/self/fd/3
+        fi
+    } 3> "$tmp"
+    if [ -n "$why" ]; then rm -f -- "$tmp"; fail "$why"; fi
     if [ -f "$t" ] && [ ! -e "$t.pegaprox-orig" ] && ! managed "$p"; then
         cp -p -- "$t" "$t.pegaprox-orig" || { rm -f -- "$tmp"; fail "$p could not be kept as $p.pegaprox-orig"; }
         orig=" original-kept"
@@ -314,7 +506,7 @@ do_file() {
     sync -- "$tmp" 2>/dev/null || true
     mv -f -T -- "$tmp" "$t" || { rm -f -- "$tmp"; fail "$p could not be put in place"; }
     [ "$(sha_of "$t")" = "$sha" ] || fail "$p reads back other than written"
-    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated"
+    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
     CHANGED=$((CHANGED + 1))
     echo "written $p$orig"
 }
@@ -328,7 +520,7 @@ do_remove() {
         # off the list before the original goes back: a run that stops in between leaves
         # the original kept and is repeated, while a listed file with its original already
         # back would be taken for PegaProx's own and removed by the next run
-        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
         mv -f -T -- "$o" "$t" || fail "the original of $p could not be put back"
         echo "restored $p"
     elif [ ! -e "$t" ]; then
@@ -344,7 +536,7 @@ do_remove() {
         if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
         rm -f -- "$t" || fail "$p could not be removed"
         echo "removed $p"
-        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
     fi
     CHANGED=$((CHANGED + 1))
     d=${p%/*}
@@ -431,9 +623,12 @@ do_fstab() {
         ORIG=' original-kept'
     fi
     tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-XXXXXX") || fail "no temporary file next to /etc/fstab"
-    if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" > "$tmp"; fi
-    chmod --reference="$f" -- "$tmp" 2>/dev/null || chmod 0644 -- "$tmp"
-    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    # its lines, mode and owner through the one descriptor of the file mktemp made
+    {
+        if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" >&3; fi
+        chmod --reference="$f" /proc/self/fd/3 2>/dev/null || chmod 0644 /proc/self/fd/3
+        [ -n "$ROOT" ] || chown 0:0 /proc/self/fd/3
+    } 3> "$tmp"
     sync -- "$tmp" 2>/dev/null || true
     mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; fail "/etc/fstab could not be put in place"; }
     if [ "$op" = set ]; then

@@ -285,6 +285,143 @@ def test_runtime_backup_jobs_not_read_are_not_reported_as_covered(open_app, answ
     _no_errors(app)
 
 
+# --- what the server could not read (#1416) ----------------------------------------------------------
+
+# pve2 reboots and the backup server does not answer: the route lists its guests without a backup within
+# the target as unknown and leaves them out of compliance_pct (clusters.py, _sla_judge)
+def _unread_fixture():
+    vms = [_sla_vm(201, 'expired01', 'breached', 30.0), _sla_vm(204, 'ok01', 'ok', 7.0),
+           _sla_vm(206, 'down01', 'unknown', None, node='pve2'), _sla_vm(207, 'down02', 'unknown', 30.0, node='pve2')]
+    report = dict(SLA_REPORT, vms=vms, summary={'total': 4, 'ok': 1, 'warning': 0, 'breached': 1, 'no_backup': 0, 'unknown': 2,
+                                                'disabled': 0, 'compliance_pct': 50.0},
+                  unread=[{'storage': None, 'node': 'pve2', 'error': 'the node is offline'},
+                          {'storage': 'pbs', 'node': 'pve1', 'error': 'HTTP 500'}])
+    return {('GET', SLA): (200, report), ('GET', COVERAGE): (200, dict(COVERAGE_OK, guests=[]))}
+
+
+def test_runtime_a_guest_whose_backups_were_not_read_is_unknown_and_left_out(open_app):
+    app = open_app(_unread_fixture())
+    page = _tab(app)
+    page.wait_for_function('() => document.querySelectorAll("[data-cr-table=sla-guests] [data-cr-sla-row]").length === 4', timeout=8000)
+    states = _states(page)
+    assert states == {201: 'breached', 204: 'ok', 206: 'unread', 207: 'unread'}
+    # after what needs a look, before the compliant ones
+    assert list(states)[0] == 201 and list(states)[-1] == 204, states
+    assert _row(page, 206).locator('[data-cr-sla-state]').inner_text().strip() == 'Unknown'
+    assert _row(page, 207).locator('[data-cr-sla-state]').inner_text().strip() == 'Unknown'
+    # neither expired nor missing: those tiles count only what was read
+    assert [_tile(page, k) for k in ('ok', 'breached', 'missing', 'unread')] == ['1', '1', '0', '2']
+    assert _tile(page, 'compliance') == '50%'
+    stat = page.locator('[data-cr-stat="sla-compliance"]')
+    assert '1 of 2 within the target, 2 unknown left out' in stat.inner_text(), stat.inner_text()
+    # a narrow tile cuts the line, its title keeps it
+    assert '2 unknown left out' in stat.get_attribute('title'), stat.get_attribute('title')
+    assert 'not read' in page.locator('[data-cr-stat="sla-unread"]').inner_text()
+    # the note names the node and the store
+    note = page.locator('[data-cr-sla-unread-stores]').inner_text()
+    assert 'could not read 2 storage(s) or node(s): pve2, pbs (pve1)' in note and 'listed as unknown' in note, note
+    # for at most the target: then the server counts such a guest as expired or missing again
+    assert 'until they have gone unread for longer than the target' in note, note
+    basis = page.locator('[data-cr-sla-basis]').inner_text()
+    assert 'is unknown, not missing or expired, until that node or storage has gone unread for longer than the target' in basis, basis
+    # the tile and its chip filter the table
+    page.locator('[data-cr-stat="sla-unread"]').click()
+    page.wait_for_timeout(300)
+    assert sorted(_states(page)) == [206, 207]
+    assert page.locator('[data-cr-sla-chips] button.active').get_attribute('data-cr-sla-chip') == 'unread'
+    _shot(page, 'unread')
+    _no_errors(app)
+
+
+def test_runtime_without_guests_left_unread_there_is_no_unknown_tile_or_chip(open_app):
+    app = open_app()
+    page = _tab(app)
+    assert page.locator('[data-cr-stat="sla-unread"]').count() == 0
+    assert page.locator('[data-cr-sla-chip="unread"]').count() == 0
+    assert 'unknown' not in page.locator('[data-cr-stat="sla-compliance"]').inner_text()
+    _no_errors(app)
+
+
+def test_runtime_the_unknown_tile_fits_at_1024(open_app):
+    app = open_app(_unread_fixture(), viewport=(1024, 900))
+    page = _tab(app)
+    over = page.evaluate("""() => { const el = document.querySelector('[data-cr-sla]');
+        return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                 view: el.scrollWidth - el.clientWidth }; }""")
+    assert over['page'] <= 0 and over['view'] <= 0, over
+    _no_errors(app)
+
+
+def test_runtime_the_classic_sub_tab_counts_and_says_the_guests_not_read(open_app):
+    app = open_app(_unread_fixture(), layout='corporate')
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
+    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
+    page.get_by_text('down01', exact=True).first.wait_for(timeout=8000)
+    note = page.locator('[data-sla-unread]')
+    assert note.get_attribute('data-sla-unread') == '2'
+    assert 'could not read 2 storage(s) or node(s): pve2, pbs (pve1)' in note.inner_text(), note.inner_text()
+    assert 'until they have gone unread for longer than the target' in note.inner_text(), note.inner_text()
+    tile = page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$'))
+    assert tile.count() == 1 and tile.inner_text().split()[0] == '2', tile.all_inner_texts()
+    # the sixth tile gets its column
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-6 gap-3 mb-4', 6]]
+    tile.click()
+    page.wait_for_timeout(300)
+    assert page.get_by_text('down02', exact=True).count() == 1
+    assert page.get_by_text('expired01', exact=True).count() == 0
+    _no_errors(app)
+
+
+# the tile row of the classic sub tab: (class, tiles)
+_CLASSIC_TILE_ROW = """() => [...document.querySelectorAll('div.grid')].filter(g => g.querySelector(':scope > button > .text-2xl'))
+    .map(g => [g.className, g.children.length])"""
+
+
+def _classic_sla(app, wait_for):
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
+    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
+    page.get_by_text(wait_for, exact=True).first.wait_for(timeout=8000)
+    return page
+
+
+def _classic_guests(page):
+    """The names in the guest table of the classic sub tab (the tree beside it lists guests too)."""
+    panel = page.locator('div', has=page.locator('h3', has_text='Backup SLA')).filter(has=page.locator('table')).last
+    return panel.locator('tbody tr td:nth-child(2)').all_inner_texts()
+
+
+def test_runtime_the_classic_sub_tab_keeps_its_row_of_five_while_every_guest_was_read(open_app):
+    # the pixel guards draw this row in Modern, Cloud and classic Corporate: no unknown guest, no
+    # sixth tile with a 0 in it
+    app = open_app(layout='corporate')
+    page = _classic_sla(app, 'db01')
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-5 gap-3 mb-4', 5]]
+    assert page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).count() == 0
+    _no_errors(app)
+
+
+def test_runtime_the_classic_unknown_filter_is_lifted_once_every_guest_was_read(open_app):
+    app = open_app(_unread_fixture(), layout='corporate')
+    page = _classic_sla(app, 'down01')
+    page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).click()
+    page.wait_for_timeout(300)
+    assert _classic_guests(page) == ['down01', 'down02']
+    # the node is back: the next read has no unknown guest, and its tile is gone
+    app.server.extra[('GET', SLA)] = (200, SLA_REPORT)
+    head = page.locator('div.flex.items-start.justify-between', has=page.locator('h3', has_text='Backup SLA'))
+    head.locator('button').first.click()
+    page.get_by_text('db01', exact=True).first.wait_for(timeout=8000)
+    page.wait_for_timeout(300)
+    # every guest is listed again, not a table filtered by a tile that is gone
+    assert sorted(_classic_guests(page)) == ['db01', 'mail01', 'proxy01', 'web01']
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-5 gap-3 mb-4', 5]]
+    _no_errors(app)
+
+
 # --- the target ----------------------------------------------------------------------------------
 
 def _classic_body(open_app, value='48'):

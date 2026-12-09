@@ -433,6 +433,27 @@ _sec() {
 }
 _v() { v=; [ -r "$1" ] && IFS= read -r v < "$1"; v=${v//[![:graph:]]/?}; v=${v:--}; }
 _t() { v=; [ -r "$1" ] && IFS= read -r v < "$1"; v=${v//[![:print:]]/?}; v=${v:--}; }
+# MK Dec 2026 - whether root alone can change the directory $1 and every one above it: each a
+# directory and no link, root's, not writable by group or others. The node state of PegaProx
+# is read only from such a one (the PegaProx package gives /var/lib/pegaprox to its service
+# user). base is the root the paths of the probe hang from: / on a node; a test that puts them
+# under a directory of its own moves this one along, and that directory's owner stands for root.
+# find, not stat: a stat that hangs on a mount stands for the mounts alone
+_root_only() {
+  local base=/var/lib/pegaprox-ocfs2/ cur owner=0 part how
+  local -a parts
+  base=${base%var/lib/pegaprox-ocfs2/}; base=${base%/}
+  if [ -n "$base" ]; then owner=$(find "$base" -maxdepth 0 -printf '%U' 2>/dev/null) || return 1; fi
+  cur=$base
+  IFS=/ read -r -a parts <<< "${1#"$base"}"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    cur=$cur/$part
+    if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+    how=$(find "$cur" -maxdepth 0 -printf '%U %m' 2>/dev/null) || return 1
+    if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+  done
+}
 # A read of a block device or of a cluster filesystem can wait in the kernel where no
 # signal reaches it, and timeout(1) would wait with it. Such a command runs behind a pipe
 # that is given up after $2 seconds without a line: whatever is stuck stays stuck, the
@@ -846,18 +867,25 @@ _pp_conf() {
     echo 'dir 0'
   fi
   # what the fsck unit left of its last run, and how many errors of its own fsck.ocfs2 printed
-  # in the log of that run (- where it cannot be read)
-  local l c
-  for f in /var/lib/pegaprox/ocfs2-fsck-*.result; do
-    [ -f "$f" ] || continue
-    n=${f##*/ocfs2-fsck-}; n=${n%.result}
-    printf 'result %s\n' "${n//[![:graph:]]/?}"
-    _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
-    l=/var/log/pegaprox/ocfs2-fsck-$n.log
-    [ -f "$l" ] || continue
-    c=$(grep -c -E -e '%%FSCK_OWN_ERROR%%' -- "$l" 2>/dev/null) || true
-    case $c in ''|*[!0-9]*) c=- ;; esac
-    printf 'ownerr %s %s\n' "${n//[![:graph:]]/?}" "$c"
+  # in the log of that run (- where it cannot be read). From the state directory, and where
+  # it has none of a datastore, from /var/lib/pegaprox, where node bundles before 13 kept it;
+  # each only while root alone can change it
+  local l c d seen=' '
+  for d in /var/lib/pegaprox-ocfs2/ /var/lib/pegaprox/; do
+    _root_only "${d%/}" || continue
+    for f in "$d"ocfs2-fsck-*.result; do
+      [ -f "$f" ] || continue
+      n=${f##*/ocfs2-fsck-}; n=${n%.result}
+      case $seen in *" $n "*) continue ;; esac
+      seen="$seen$n "
+      printf 'result %s\n' "${n//[![:graph:]]/?}"
+      _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+      l=/var/log/pegaprox/ocfs2-fsck-$n.log
+      [ -f "$l" ] || continue
+      c=$(grep -c -E -e '%%FSCK_OWN_ERROR%%' -- "$l" 2>/dev/null) || true
+      case $c in ''|*[!0-9]*) c=- ;; esac
+      printf 'ownerr %s %s\n' "${n//[![:graph:]]/?}" "$c"
+    done
   done
   # the logs of the last two runs on this node (the unit keeps the one before as .log.1):
   # what each ran, how it ended and when it was written last, which is its end. A check
@@ -898,14 +926,25 @@ _hbwatch() {
   echo 'file 1'
   head -c 65536 -- "$f" | sed 's/^/w /'
 }
+# the states of the nightly trim, from the state directory and, for a datastore it has none
+# of, from where node bundles before 13 kept them; each only while root alone can change it
 _trim_state() {
-  local f n d=/var/lib/pegaprox/ocfs2-trim
-  [ -d "$d" ] || { echo 'dir 0'; return 0; }
+  local f n d seen=' '
+  local -a at=()
+  for d in /var/lib/pegaprox-ocfs2/ocfs2-trim /var/lib/pegaprox/ocfs2-trim; do
+    if [ -d "$d" ] && _root_only "$d"; then at+=("$d"); fi
+  done
+  [ "${#at[@]}" -gt 0 ] || { echo 'dir 0'; return 0; }
   echo 'dir 1'
-  for f in "$d"/*.state; do
-    [ -f "$f" ] || continue
-    n=${f##*/}; printf 'file %s\n' "${n//[![:graph:]]/?}"
-    _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+  for d in "${at[@]}"; do
+    for f in "$d"/*.state; do
+      [ -f "$f" ] || continue
+      n=${f##*/}
+      case $seen in *" $n "*) continue ;; esac
+      seen="$seen$n "
+      printf 'file %s\n' "${n//[![:graph:]]/?}"
+      _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+    done
   done
 }
 # the I/O counters of every multipath map: the latency of a map is the change between two
@@ -2565,7 +2604,9 @@ _FSCKLOG = re.compile(r'^fscklog (\S{1,64}) ([01]) (repair|check|-) ([0-9]{1,3}|
 def parse_pp_conf(sec):
     """files {name: {KEY: value}} of /etc/pegaprox/ocfs2/*.conf ({} when the directory is not
     there), results {storeid: {KEY: value}} of what the fsck unit left of its last run
-    (/var/lib/pegaprox/ocfs2-fsck-<storeid>.result), own_errors {storeid: int|None} the lines
+    (/var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result, or where a node bundle before 13 left
+    it in /var/lib/pegaprox; neither from a directory another user than root can change),
+    own_errors {storeid: int|None} the lines
     of FSCK_OWN_ERROR in the log of that run, for each result whose log is there (None: it
     could not be read), and fsck_logs {storeid: {'log' | 'log.1': {'mode' 'repair' | 'check'
     | None, 'rc' int|None (None also for a run its unit was stopped under), 'stopped' bool,
@@ -2611,7 +2652,8 @@ def parse_pp_conf(sec):
 
 @_defaults(present=None, states={})
 def parse_trim_state(sec):
-    """present (bool: /var/lib/pegaprox/ocfs2-trim is there), states {storeid: {KEY: value}}
+    """present (bool: /var/lib/pegaprox-ocfs2/ocfs2-trim is there, or the one in /var/lib/pegaprox a node
+    bundle before 13 kept, and root alone can change it), states {storeid: {KEY: value}}
     of the <storeid>.state files the node's trim run leaves (FORMAT, STOREID, AT, RESULT,
     LAST_AT, LAST_BY, LAST_BYTES, ERROR; since bundle 8 also PARTS, FIRST, DONE), read the way
     parse_pp_conf reads its files."""

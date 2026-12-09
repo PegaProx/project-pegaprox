@@ -122,6 +122,9 @@ class FakeGitHub:
         self.mirror = (200, manifest())
         self.override = {}
         self.testing_list_limit = 100
+        self.hidden_from_compare = set()    # files a push changed and changed back
+        self.failing_compare_pages = set()
+        self.rate_left = '900'
         self.calls, self.writes = [], []
         self.write_status = {}
         self.notified = []
@@ -159,19 +162,25 @@ class FakeGitHub:
             d['files'] = [self.file_entry(f) for f in c['files']]
         return d
 
-    def compare(self, a, b):
+    def compare(self, a, b, page=1, per_page=100):
         if a not in self.commits or b not in self.commits:
             return 404, {'message': 'Not Found'}
+        if page in self.failing_compare_pages:
+            return 502, {'message': 'Server Error'}
         A, B = self.ancestors(a), self.ancestors(b)
         status = 'identical' if a == b else 'ahead' if a in B else 'behind' if b in A else 'diverged'
         new = [s for s in self.order if s in B - A]
         files = {}
         for s in new:
             for f in self.commits[s]['files']:
-                files[f if isinstance(f, str) else f[0]] = f
+                name = f if isinstance(f, str) else f[0]
+                if name not in self.hidden_from_compare:
+                    files[name] = f
+        # like GitHub with per_page: a page of commits, the oldest first, the files (300 at
+        # most) on the first page only
         return 200, {'status': status, 'ahead_by': len(B - A), 'behind_by': len(A - B), 'total_commits': len(new),
-                     'commits': [self.cjson(s, files=False) for s in new][:100],
-                     'files': [self.file_entry(files[k]) for k in sorted(files)][:300]}
+                     'commits': [self.cjson(s, files=False) for s in new][(page - 1) * per_page:page * per_page],
+                     'files': [self.file_entry(files[k]) for k in sorted(files)][:300] if page == 1 else []}
 
     def resolve(self, ref):
         return self.heads.get(ref, ref)
@@ -219,7 +228,7 @@ class FakeGitHub:
             status, data = self.override[path]
             return status, {'x-ratelimit-remaining': '0'} if status == 403 else {}, json.dumps(data).encode(), ''
         status, data, hdrs = self.route(path, q)
-        hdrs = dict(hdrs, **{'x-ratelimit-remaining': '900'})
+        hdrs = dict(hdrs, **{'x-ratelimit-remaining': self.rate_left})
         return status, hdrs, json.dumps(data).encode(), ''
 
     def route(self, path, q):
@@ -239,10 +248,16 @@ class FakeGitHub:
             return 200, out, {}
         m = re.fullmatch(re.escape(r) + r'/commits/([0-9a-f]{40})', path)
         if m:
-            return (200, self.cjson(m.group(1)), {}) if m.group(1) in self.commits else nf
+            if m.group(1) not in self.commits:
+                return nf
+            # like GitHub: 300 files a page, a Link to the next
+            d, page = self.cjson(m.group(1)), int(q.get('page', 1))
+            rest = d['files'][page * 300:]
+            d['files'] = d['files'][(page - 1) * 300:page * 300]
+            return 200, d, {'link': f'<{wd.API}{r}/commits/{m.group(1)}?page={page + 1}>; rel="next"'} if rest else {}
         m = re.fullmatch(re.escape(r) + r'/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})', path)
         if m:
-            status, data = self.compare(m.group(1), m.group(2))
+            status, data = self.compare(m.group(1), m.group(2), int(q.get('page', 1)), int(q.get('per_page', 100)))
             return status, data, {}
         if path == r + '/activity':
             ref = q.get('ref')
@@ -448,7 +463,8 @@ def test_the_normal_testing_push_flow_raises_nothing():
     rep = run(w)
     assert alarm_keys(rep) == []
     assert not_checked(rep) == []
-    assert any('2 commit(s) of them looked at' in t for t in rep.passed['workflow-files'])
+    # NS pushed, and both authors are on the list: the compare says so, no commit read on its own
+    assert any('2 commit(s) in them, 0 read one by one' in t for t in rep.passed['workflow-files'])
 
 
 def test_ns_changes_the_watchdog_on_testing_the_way_it_is_meant_to():
@@ -967,6 +983,115 @@ def test_rate_limited_reads_fail_the_run_red_without_a_freeze(tmp_path):
     assert code == 2
     assert (tmp_path / 'out').read_text() == 'alarm=false\n'
     assert 'rate limit used up' in out.getvalue() and 'rate limit left 0' in out.getvalue()
+
+
+# ---------------------------------------------------------------------------------------
+# a big merge: every commit is covered, and only the ones that can alarm cost a call
+
+BIG = 136   # the commits of the PR; with its merge commit 137, like the ocfs2 merge
+
+
+def _big_merge(w, actor='MrMasterbay', special=None):
+    """A PR of BIG commits by NS, MK and LW merged into Testing. Each commit changes three
+    files, so the merge changes more than the 300 the compare lists and nobody can tell from
+    it whether a guarded file is among them. special: {position: (login, email, files)}."""
+    team = [('MrMasterbay', NS_MAIL), ('mkellermann97', MK_MAIL), (None, LW_MAIL)]
+    base = prev = w.heads['Testing']
+    shas = []
+    for i in range(BIG):
+        login, email = team[i % 3]
+        files = [f'pegaprox/core/f{i}.py', f'web/src/f{i}.js', f'tests/test_f{i}.py']
+        login, email, files = (special or {}).get(i, (login, email, files))
+        prev = w.add(h(0x5000 + i), parents=[prev], login=login, email=email, files=files)
+        shas.append(prev)
+    m = w.add(h(0x5000 + BIG), parents=[base, prev], login='MrMasterbay', email=NS_MAIL)
+    w.push('pr_merge', 'refs/heads/Testing', actor, base, m, minutes_ago=6, aid=4242)
+    w.heads['Testing'] = m
+    return shas + [m]
+
+
+def _reads(w, shas):
+    """The commits of shas read on their own, one GET each."""
+    want = set(shas)
+    return [u for _, u, _ in w.calls if (m := re.search(r'/commits/([0-9a-f]{40})', urlparse(u).path))
+            and m.group(1) in want]
+
+
+def test_a_137_commit_merge_by_the_team_is_checked_whole_for_two_calls():
+    w = healthy()
+    shas = _big_merge(w)
+    rep = run(w)
+    assert alarm_keys(rep) == []
+    assert not_checked(rep) == [], not_checked(rep)
+    assert any('137 commit(s) in them, 0 read one by one' in t for t in rep.passed['workflow-files'])
+    # page 1 of the compare is shared with the other checks, page 2 is the one extra call
+    assert len([u for _, u, _ in w.calls if '/compare/' in u and 'page=2' in u]) == 1
+    assert _reads(w, shas) == []
+
+
+@pytest.mark.parametrize('pos', [0, 39, 40, 99, 100, BIG - 1])
+def test_an_outsider_anywhere_in_a_137_commit_merge_alarms(pos):
+    # 40 was the old cap, 100 the first compare page
+    w = healthy()
+    shas = _big_merge(w, special={pos: ('mallory', 'm@evil.invalid', ['.github/workflows/docker.yml'])})
+    rep = run(w)
+    assert ('workflow-files', f'workflow-file:{shas[pos]}') in alarm_keys(rep)
+    assert not_checked(rep) == [], not_checked(rep)
+    assert len(_reads(w, shas)) == 1
+
+
+def test_a_137_commit_merge_by_a_non_maintainer_reads_every_commit():
+    # MK merges, and in between the PR changed watchdog.py and changed it back: the compare
+    # does not show it, only the commits do
+    w = healthy()
+    w.hidden_from_compare = {wd.SCRIPT_PATH}
+    shas = _big_merge(w, actor='mkellermann97', special={
+        120: ('mkellermann97', MK_MAIL, [wd.SCRIPT_PATH]), 121: ('mkellermann97', MK_MAIL, [wd.SCRIPT_PATH])})
+    rep = run(w)
+    assert ('workflow-files', 'own-files:4242') in alarm_keys(rep)
+    assert not_checked(rep) == [], not_checked(rep)
+    assert len(_reads(w, shas)) == BIG + 1
+
+
+def test_the_read_budget_runs_out_loudly_and_the_outsiders_go_first(monkeypatch):
+    monkeypatch.setattr(wd, 'MAX_COMMIT_READS', 50, raising=False)
+    w = healthy()
+    shas = _big_merge(w, actor='mkellermann97',
+                      special={130: ('mallory', 'm@evil.invalid', ['.github/workflows/docker.yml'])})
+    rep = run(w)
+    assert ('workflow-files', f'workflow-file:{shas[130]}') in alarm_keys(rep)
+    assert any('87 of its commits not read one by one, 50 read in this run already' in t
+               for t in not_checked(rep, 'workflow-files')), not_checked(rep)
+    assert rep.blind and len(_reads(w, shas)) == 50
+
+
+def test_a_low_rate_limit_leaves_the_commits_unread_and_the_run_red():
+    w = healthy()
+    w.rate_left = '400'
+    shas = _big_merge(w, special={7: ('mallory', 'm@evil.invalid', ['.github/workflows/docker.yml'])})
+    rep = run(w)
+    assert any('1 of its commits not read one by one, the rate limit is down to 400' in t
+               for t in not_checked(rep, 'workflow-files')), not_checked(rep)
+    assert rep.blind and _reads(w, shas) == []
+
+
+def test_an_unreadable_page_of_a_big_merge_is_not_checked():
+    w = healthy()
+    w.failing_compare_pages = {2}
+    _big_merge(w)
+    rep = run(w)
+    assert any('page 2 of its commits unreadable, HTTP 502' in t for t in not_checked(rep, 'workflow-files'))
+    assert rep.blind
+
+
+def test_a_workflow_past_the_300th_file_of_a_commit_alarms():
+    # GitHub lists a commit's files 300 a page; the workflow is the 321st
+    w = healthy()
+    c = _testing_commit(w, 0x6000, [f'web/src/gen/f{i}.js' for i in range(320)] + ['.github/workflows/docker.yml'],
+                        login='mallory', email='m@evil.invalid', actor='MrMasterbay', kind='pr_merge')
+    rep = run(w)
+    assert ('workflow-files', f'workflow-file:{c}') in alarm_keys(rep)
+    assert not_checked(rep) == [], not_checked(rep)
 
 
 def test_an_ack_covers_one_problem_not_the_object():

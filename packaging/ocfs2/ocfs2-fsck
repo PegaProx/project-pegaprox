@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 12
+# PegaProx OCFS2 node bundle 13
 #
 # pegaprox-ocfs2-fsck@<storeid>.service: one fsck.ocfs2 of a datastore PegaProx took offline
 # on every node of the domain, on the one node its .conf names. The hold in
@@ -12,9 +12,10 @@
 # the slot map of the LUN saying no node has it mounted. fsck of an OCFS2 that is mounted
 # anywhere corrupts it.
 #
-# The result goes to /var/lib/pegaprox/ocfs2-fsck-<storeid>.result (KEY=value, written
-# whole), the output of fsck.ocfs2 to /var/log/pegaprox/ocfs2-fsck-<storeid>.log, the one
-# before kept as .log.1. A refusal writes STATE=refused with the reason and exits 2; fsck
+# The result goes to /var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result (KEY=value, written
+# whole, and only while root alone can change that directory and every one above it), the
+# output of fsck.ocfs2 to /var/log/pegaprox/ocfs2-fsck-<storeid>.log, the one before kept as
+# .log.1. A refusal writes STATE=refused with the reason and exits 2; fsck
 # exits 0 for a clean filesystem and 1 for one it fixed, which both end this with 0.
 # Never -F (it skips the cluster check) and never -p.
 #
@@ -54,7 +55,7 @@ if ! [[ $ID =~ $STOREID_RX ]] || [ "$ID" = domain ] || [ "$ID" = bundle ]; then
 fi
 MP=/mnt/pve/$ID
 DEV=/dev/disk/by-id/dm-uuid-mpath-
-RESULT=$ROOT/var/lib/pegaprox/ocfs2-fsck-$ID.result
+RESULT=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-fsck-$ID.result
 LOG=$ROOT/var/log/pegaprox/ocfs2-fsck-$ID.log
 
 # shellcheck disable=SC2317,SC2329 # read_conf calls these two by name
@@ -222,18 +223,53 @@ dlmfs_left() {
 }
 
 # --- the result, whole or not at all ----------------------------------------------------
+# A file goes only into a directory that root alone can change, and so can every directory
+# above it: another user who could (the service user of a PegaProx package on this node owns
+# /var/lib/pegaprox, where the result lay up to node bundle 12) would put a link where the
+# temporary file is and have root write and open up the file it leads to. Where nobody else
+# may add, remove or rename an entry, the name mktemp gave stays its file until root renames
+# it. Under a test root its owner stands for root, and the directories above that root are
+# not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
 OID=
 MODE=
 HOST=
 START=
-# a reason is cut at 512 characters: the one with the lock domain left in dlmfs takes about 400
+# a reason is cut at 512 characters: the one with the lock domain left in dlmfs takes about 400.
+# The file is written and made 0644 through the one descriptor of the file mktemp made, then
+# renamed into place
 put_result() {
-    local tmp why=${3//[![:print:]]/?}
-    mkdir -p -- "${RESULT%/*}" 2>/dev/null || return 1
-    tmp=$(mktemp "${RESULT%/*}/.ocfs2-fsck-$ID.XXXXXX" 2>/dev/null) || return 1
-    if printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nCOSMETIC=%s\nREASON=%s\n' \
-            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${7:-}" "${why:0:512}" > "$tmp" &&
-        chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$RESULT"; then
+    local tmp why=${3//[![:print:]]/?} d=${RESULT%/*}
+    if root_only_up "$d"; then mkdir -p -- "$d" 2>/dev/null || return 1; fi
+    if ! root_only "$d"; then
+        log "${d#"$ROOT"} or a directory above it can be changed by another user than root; no result is written there"
+        return 1
+    fi
+    tmp=$(mktemp "$d/.ocfs2-fsck-$ID.XXXXXX" 2>/dev/null) || return 1
+    if { printf 'FORMAT=1\nSTATE=%s\nOFFLINE_ID=%s\nMODE=%s\nNODE=%s\nSTART=%s\nEND=%s\nRC=%s\nPROBLEMS=%s\nFIXED=%s\nCOSMETIC=%s\nREASON=%s\n' \
+            "$1" "$OID" "$MODE" "$HOST" "$START" "${4:-}" "$2" "${5:-}" "${6:-}" "${7:-}" "${why:0:512}" >&3 &&
+            chmod 0644 /proc/self/fd/3; } 3> "$tmp" && mv -f -T -- "$tmp" "$RESULT"; then
         return 0
     fi
     rm -f -- "$tmp"

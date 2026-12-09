@@ -73,7 +73,7 @@ def test_the_panic_settings_the_node_had_come_back_when_ocfs2_goes(node):
     node.f('etc/sysctl.d/90-pegaprox-ocfs2.conf', 'kernel.panic_on_oops = 1\nkernel.panic = 30\n')
     node.f('proc/sys/kernel/panic_on_oops', '0\n')
     node.f('proc/sys/kernel/panic', '0\n')
-    kept = 'var/lib/pegaprox/ocfs2-sysctl-before'
+    kept = 'var/lib/pegaprox-ocfs2/ocfs2-sysctl-before'
     assert _run(node, T.units(['sysctl']))['ok']
     assert node.read(kept) == 'panic_on_oops=0\npanic=0\n'
     # what sysctl -p set; a second apply keeps the first values, the node's own
@@ -92,12 +92,12 @@ def test_the_panic_settings_the_node_had_come_back_when_ocfs2_goes(node):
 @pytest.mark.parametrize('text', ['panic_on_oops=0\npanic=0\npanic=1\n', 'panic_on_oops=$(reboot)\npanic=0\n',
                                   'panic_on_oops=0\n', 'panic_on_oops=0\nkernel.panic=0\n'])
 def test_kept_panic_settings_that_are_not_as_written_change_nothing(node, text):
-    node.f('var/lib/pegaprox/ocfs2-sysctl-before', text)
+    node.f('var/lib/pegaprox-ocfs2/ocfs2-sysctl-before', text)
     node.f('proc/sys/kernel/panic_on_oops', '1\n')
     res = _run(node, T.units(['sysctl-restore']))
     assert not res['ok'] and 'not as this step writes it' in res['error'], res
     assert node.read('proc/sys/kernel/panic_on_oops') == '1\n'
-    assert node.read('var/lib/pegaprox/ocfs2-sysctl-before') == text
+    assert node.read('var/lib/pegaprox-ocfs2/ocfs2-sysctl-before') == text
 
 
 def test_the_first_failing_action_stops_the_rest(node):
