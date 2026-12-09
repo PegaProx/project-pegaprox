@@ -2283,7 +2283,7 @@
             const [srvField, setSrvField] = useState(null);
             const [rootRefused, setRootRefused] = useState(null);
             const [busy, setBusy] = useState(false);
-            const [preview, setPreview] = useState({ state: 'idle', key: '', answer: null, body: null });
+            const [preview, setPreview] = useState({ state: 'idle', key: '', answer: null });
             const [idCheck, setIdCheck] = useState(null);
             const idRef = useRef(null);
             const [range, setRange] = useState(null);
@@ -2572,10 +2572,10 @@
                 crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent).then(r => {
                     if (!alive.current || pvTok.current !== my) return;
                     if (r.ok && r.data && r.data.params) {
-                        setPreview({ state: 'ok', key, answer: r.data, body: sent });
+                        setPreview({ state: 'ok', key, answer: r.data });
                         return;
                     }
-                    setPreview({ state: 'error', key, answer: null, body: null });
+                    setPreview({ state: 'error', key, answer: null });
                     if (r.code === 'PVE_ROOT_REQUIRED') setRootRefused((r.data && r.data.reason) || 'not_root');
                     setSrvErr(crCwRefusal(t, r, kind));
                 });
@@ -2592,6 +2592,9 @@
                 const timer = setTimeout(runPreview, 300);
                 return () => clearTimeout(timer);
             }, [onConfirm, bodyKey]);
+            // LW Dec 2026 - the preview of another body is none of this one from the change on, not once the
+            // next one is asked: Create waited only for the debounce and sent the old body meanwhile
+            const pv = preview.key === bodyKey ? preview : { ...preview, state: 'loading', answer: null };
 
             // a step change: the body back to the top, the step's heading takes the focus
             useEffect(() => {
@@ -2655,10 +2658,10 @@
                 setFocusReq(n => n + 1);
             };
             const create = async () => {
-                if (busy || preview.state !== 'ok' || !preview.body) return;
+                if (busy || pv.state !== 'ok') return;
                 setBusy(true);
                 setSrvErr(null);
-                const res = await onCreate(kind, f.node, preview.body);
+                const res = await onCreate(kind, f.node, body);
                 if (!alive.current) return;
                 setBusy(false);
                 if (!res || res.ok !== false) return;
@@ -2688,8 +2691,8 @@
             const loading = f.node && (!rd.storages || rd.storages.state === 'loading');
             let why = '';
             if (stepErrs.length) why = crCwT(t, 'crCwWhyFields', { n: stepErrs.length });
-            else if (onConfirm && preview.state === 'loading') why = t('crCwWhyPreview');
-            else if (onConfirm && preview.state === 'error') why = t('crCwWhyPreviewFailed');
+            else if (onConfirm && pv.state === 'loading') why = t('crCwWhyPreview');
+            else if (onConfirm && pv.state === 'error') why = t('crCwWhyPreviewFailed');
             else if (loading) why = crCwT(t, 'crCwWhyLoading', { node: f.node });
 
             const diskGib = Math.round(f.disks.reduce((n, d) => {
@@ -2700,7 +2703,7 @@
 
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
-                canHa, canPool, canStart, canImport, rootRefused, drivers, preview, diskGib, onBlueprints,
+                canHa, canPool, canStart, canImport, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
                 id: (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`,
@@ -2720,7 +2723,7 @@
                     <CrButton onClick={onClose} disabled={busy} data-cr-cw-cancel="">{t('cancel')}</CrButton>
                     {at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={back} disabled={busy} data-cr-cw-back="">{t('back')}</CrButton>}
                     {onConfirm ? (
-                        <CrButton variant="primary" icon={<Icons.Plus />} onClick={create} disabled={busy || preview.state !== 'ok'} data-cr-cw-create="">
+                        <CrButton variant="primary" icon={<Icons.Plus />} onClick={create} disabled={busy || pv.state !== 'ok'} data-cr-cw-create="">
                             {busy ? t('crCwCreating') : t(kind === 'qemu' ? 'crCwCreateVm' : 'crCwCreateCt')}
                         </CrButton>
                     ) : (
