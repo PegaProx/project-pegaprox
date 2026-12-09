@@ -1702,7 +1702,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Keine Gruppe',
                 haGroupsAreRules: 'Dieser Cluster platziert HA-Gäste über Regeln, nicht über Gruppen. Den Gast nach dem Anlegen in den HA-Einstellungen einer Node-Affinity-Regel zuordnen.',
-                cpuHostHint: 'host gibt der VM jede Funktion der CPU des Knotens, verhindert aber die Live-Migration auf Knoten mit einer anderen CPU',
+                cpuHostHint: 'host gibt der VM jede Funktion der CPU des Nodes, verhindert aber die Live-Migration auf Nodes mit einer anderen CPU',
                 // SSH Shell Login
                 dropKeyFileHere: 'Key-Datei hier ablegen oder klicken',
                 keyLoaded: 'Key geladen',
