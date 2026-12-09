@@ -464,16 +464,10 @@ def _openssl_config_groups(server=True):
 
 
 def _groups_keep_hybrid(value):
-    """Whether a Groups list of OpenSSL 3.5 keeps X25519MLKEM768: named, or DEFAULT without a
-    '-X25519MLKEM768' that takes it out again ('?' and '*' only mark how a name is used)."""
-    want, named, removed = TLS_GROUP.lower(), set(), set()
-    for entry in filter(None, (e.strip() for e in re.split(r'[:/,\s]+', value))):
-        name = entry.lstrip('?*')
-        if name.startswith('-'):
-            removed.add(name[1:].lstrip('?*').lower())
-        else:
-            named.add(name.lower())
-    return want not in removed and (want in named or 'default' in named)
+    """Whether a Groups list OpenSSL 3.5 takes keeps X25519MLKEM768: named or in DEFAULT, and
+    not taken out after that by a '-X25519MLKEM768' (a later name puts it back). A ?name with a
+    blank or a comma in it is one name OpenSSL has not, and adds nothing."""
+    return TLS_GROUP.lower() in (_groups_3_5(value)[1] or ())
 
 
 def tls_offers_pq(server=True):

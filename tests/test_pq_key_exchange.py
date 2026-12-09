@@ -157,8 +157,16 @@ def openssl_3_5(monkeypatch):
     ('DEFAULT:-X25519MLKEM768', False),
     ('?*X25519MLKEM768:-X25519MLKEM768', False),
     (None, True),
+    # 3.5 goes from left to right, and a later name puts it back (3.5.9 offered it)
+    ('-X25519MLKEM768:X25519MLKEM768', True),
+    ('DEFAULT:-X25519MLKEM768:?X25519MLKEM768', True),
+    # a ?name with a blank or a comma in it is one name 3.5 has not; 3.5.9 was left with no
+    # group at all
+    ('?X25519MLKEM768 X25519', False),
+    ('?X25519MLKEM768,X25519', False),
 ], ids=['classical list', 'with the hybrid', 'the default list', 'the default without it', 'named then taken out',
-        'no groups line'])
+        'no groups line', 'taken out then named', 'the default without it then named', 'a ?name with a blank',
+        'a ?name with a comma'])
 def test_a_groups_line_of_the_openssl_configuration_counts(openssl_3_5, monkeypatch, tmp_path,
                                                             groups, pq):
     # the line sits in a file the main configuration includes, as a distribution would place it
