@@ -405,6 +405,43 @@ def test_a_real_missed_backup_fires_again_once_a_node_has_been_offline_for_longe
     assert '(node pve2 not readable for 25 h, longer than the target)' in sent[0]['message'], sent[0]['message']
 
 
+def test_a_gap_of_more_than_30_minutes_between_two_scans_that_found_a_store_down_starts_a_new_count(tick, clock):
+    # pbs is down from the start and the alert loop finds it so every ten minutes, until no scan
+    # runs for 40 minutes (the rule was paused, or the loop held up): pbs may have been back in
+    # between, so the count starts anew at the next scan
+    pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True)
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
+    for s in _scans(0, 12):
+        clock(seconds=s)
+        tick(mgr)
+    # the last of those ran at 11:50 h, the next one runs at 12:30 h
+    for s in _scans(12.5, 36.5):
+        clock(seconds=s)
+        sent, seen = tick(mgr)
+        assert sent == [] and 'current_value' not in seen, (s, sent, seen)
+    clock(36.5)
+    sent, _ = tick(mgr, 'backup_sla_breached_pct', '>', 0)
+    assert [a['current_value'] for a in sent] == [100.0]
+    assert 'backups on pbs not readable for 24 h' in sent[0]['message'], sent[0]['message']
+
+
+def test_a_scan_30_minutes_after_the_last_that_found_a_store_down_keeps_its_count(clock):
+    # the alert loop keeps a scan ten minutes at most and ticks every minute: its scans of a
+    # store that stays down are never further apart than the gap that starts a new count
+    assert cl._SLA_DOWN_GAP == 3 * al._SLA_SCAN_TTL == 30 * 60
+    mgr = SimpleNamespace(id=CID)
+
+    def since(seconds):
+        clock(seconds=seconds)
+        return cl._sla_since(mgr, (), [{'storage': 'pbs', 'node': 'pve2', 'error': 'HTTP 500', 'shared': True}])[0]['since']
+    assert since(0) == NOW
+    assert since(30 * 60) == NOW
+    assert since(60 * 60) == NOW
+    # a second more is a new count, and that one goes on as well
+    assert since(90 * 60 + 1) == NOW + 90 * 60 + 1
+    assert since(120 * 60 + 1) == NOW + 90 * 60 + 1
+
+
 def _outage(pve, state, what, down):
     """pve2 reboots, the own store of pve2 does not answer, or pbs does not (down); or it is back."""
     if what == 'node':
