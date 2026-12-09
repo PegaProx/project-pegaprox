@@ -50,7 +50,7 @@ def test_runtime_the_ct_id_placeholder_is_in_the_language(open_app):
     assert page.locator('input[placeholder^="Nächste"]').count() == 0
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_the_template_is_asked_at_its_step(open_app, layout):
     app = open_app(layout)
     page = _general(app, layout)

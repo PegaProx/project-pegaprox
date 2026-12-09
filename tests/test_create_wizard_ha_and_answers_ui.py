@@ -99,8 +99,8 @@ def test_runtime_the_ha_group_is_picked_from_the_cluster(open_app, layout):
 
 
 def test_runtime_with_ha_rules_there_is_no_group_to_pick(open_app):
-    app = open_app('corporate-redesigned', ha_groups=RULES)
-    page = _ct_last_step(app, 'corporate-redesigned')
+    app = open_app('corporate', ha_groups=RULES)
+    page = _ct_last_step(app, 'corporate')
     page.locator('label', has_text=HA).locator('input').check()
     assert page.locator('input[placeholder^="Default group"]').count() == 0
     assert page.locator('select').filter(has=page.locator('option[value="keep-db"]')).count() == 0
@@ -160,8 +160,8 @@ def test_runtime_a_refusal_is_said_once(open_app, kind):
     # the root reason stood twice, after the server's sentence and next to the flags
     answer = (400, {'error': REFUSED, 'code': 'INVALID_CREATE'}) if kind == 'VM' else (
         403, {'error': ROOT, 'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
-    # a VM in classic Corporate: Corporate Redesigned has a wizard of its own for VMs (cr_create.js)
-    layout = 'corporate' if kind == 'VM' else 'corporate-redesigned'
+    # classic Corporate: Corporate Redesigned has a wizard of its own (cr_create.js)
+    layout = 'corporate'
     app = open_app(layout, created=answer)
     page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, layout)
     if kind == 'Container':

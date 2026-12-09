@@ -56,8 +56,8 @@ def _labels(page):
 
 @pytest.mark.parametrize('kind', ['VM', 'Container'])
 def test_runtime_the_rate_label_names_its_unit_once(open_app, kind):
-    # a VM in classic Corporate: Corporate Redesigned has a wizard of its own for VMs (cr_create.js)
-    layout = 'corporate' if kind == 'VM' else 'corporate-redesigned'
+    # classic Corporate: Corporate Redesigned has a wizard of its own (cr_create.js)
+    layout = 'corporate'
     app = open_app(layout)
     page = _vm_network(app, layout) if kind == 'VM' else _ct_network(app, layout)
     if kind == 'VM':
@@ -67,8 +67,8 @@ def test_runtime_the_rate_label_names_its_unit_once(open_app, kind):
 
 
 def test_runtime_the_container_mac_placeholder_fits(open_app):
-    app = open_app('corporate-redesigned')
-    page = _ct_network(app, 'corporate-redesigned')
+    app = open_app('corporate')
+    page = _ct_network(app, 'corporate')
     mac = _field(page, 'MAC Address')
     assert mac.get_attribute('placeholder') == 'auto'
     fits = mac.evaluate('''el => { const c = document.createElement('canvas').getContext('2d');
