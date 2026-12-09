@@ -3683,25 +3683,49 @@ def _sla_offline(mgr, listed):
 # (store, None) for a shared store
 _SLA_DOWN_SINCE = {}
 # a failing scan longer than this after the last one that found the same node or store failing
-# starts a new count: three times the longest the alert loop keeps a scan (_SLA_SCAN_TTL in
-# background/alerts.py), so its scans never break a count, and two page opens far apart are
-# never one
+# starts a new count, so two page opens far apart are never one: three times the longest the
+# alert loop keeps a scan (_SLA_SCAN_TTL in background/alerts.py)
 _SLA_DOWN_GAP = 30 * 60
+
+
+def _sla_down_gap(cluster_id):
+    """How far apart two failing scans of one count may lie on the cluster: _SLA_DOWN_GAP, or
+    twice the alert cooldown plus _SLA_SCAN_TTL when an enabled Backup SLA rule scans the
+    cluster and that is longer. The page and the alert loop both count by it."""
+    from pegaprox.background import alerts
+    try:
+        config = alerts.load_alerts_config()
+        if not (config.get('enabled') and any(
+                isinstance(r, dict) and r.get('enabled', True) and r.get('cluster_id', '') == cluster_id
+                and r.get('target_type', 'cluster') == 'cluster' and r.get('metric') in alerts.SLA_METRICS
+                for r in config.get('alerts') or [])):
+            return _SLA_DOWN_GAP
+        # the loop skips a rule in its cooldown, its scan with it, and the cooldown starts when
+        # the rule fires: with a cooldown of hours a lapsed outage counted anew after each alert,
+        # its guests read as unknown, its incident resolved, and it fired again a day later.
+        # Every rule is held for the one alert_cooldown, and twice that is how long an incident
+        # is kept without a new alert as well
+        cooldown = int(alerts.load_server_settings().get('alert_cooldown', 300))
+    except (TypeError, ValueError, AttributeError):
+        return _SLA_DOWN_GAP
+    return max(_SLA_DOWN_GAP, 2 * cooldown + alerts._SLA_SCAN_TTL)
 
 
 def _sla_since(mgr, read, unread):
     """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
     first found it not answering, of the scans since its last read that found it so with no
-    more than _SLA_DOWN_GAP between two of them."""
+    more than _sla_down_gap of the cluster between two of them."""
     import time
     now = int(time.time())
-    down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
+    cid = getattr(mgr, 'id', None)
+    down = _SLA_DOWN_SINCE.setdefault(cid, {})
     for key in read:
         down.pop(key, None)
+    gap = _sla_down_gap(cid) if unread else _SLA_DOWN_GAP
     for u in unread:
         key = (u.get('storage'), None if u.get('shared') else u.get('node'))
         first, last = down.get(key) or (now, now)
-        if now - last > _SLA_DOWN_GAP:
+        if now - last > gap:
             first = now
         down[key] = (first, now)
         u['since'] = first

@@ -202,6 +202,8 @@ _SLA_SCAN_TTL = 600
 # MK Dec 2026 (#1416) - a scan that missed a node or store is read again sooner: a backup server
 # that answers a minute after its node is back kept its guests unknown for ten more minutes
 _SLA_PARTIAL_TTL = 90
+# the rules that scan the backups of their cluster
+SLA_METRICS = ('backup_sla_breached_pct', 'backup_sla_compliance_pct')
 
 
 def _sla_kept(ent):
@@ -421,7 +423,7 @@ def check_and_send_alerts():
                             worst = code if worst is None else max(worst, code)
                         if worst is not None:
                             current_value = worst
-                    elif metric in ('backup_sla_breached_pct', 'backup_sla_compliance_pct'):
+                    elif metric in SLA_METRICS:
                         # MK May 2026 — Backup SLA-aware alerts. Run the same
                         # eval as the /backup-sla endpoint and feed the % into
                         # the alerting pipeline. Threshold direction depends on
