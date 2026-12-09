@@ -6451,7 +6451,7 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-iso-err { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--cr-error); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-iso-results { grid-template-columns: minmax(0, 1fr); margin-top: 6px; }
 
-        /* -- 45. the create wizard of a VM in Corporate Redesigned (cr_create.js): the steps in a sticky bar with the Advanced switch, cards of the kit, a card per disk, the Confirm grid -- */
+        /* -- 45. the create wizard of a VM or a container in Corporate Redesigned (cr_create.js): the steps in a sticky bar with the Advanced switch, cards of the kit, a card per disk or mount point, the Confirm grid -- */
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-upd-dialog[data-cr-upd-dialog="create-qemu"], body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-upd-dialog[data-cr-upd-dialog="create-lxc"] { height: min(820px, 100%); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-stepbar { position: sticky; top: -10px; z-index: 3; display: flex; align-items: center; gap: 8px 12px; margin: -10px -14px 0; padding: 10px 14px 8px; background: var(--cr-bg-panel); border-bottom: 1px solid var(--cr-border-secondary); }
@@ -6504,6 +6504,14 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-srv-text ul { padding-left: 18px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-srv-acts { display: flex; flex-wrap: wrap; gap: 6px; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-srv-acts:empty { display: none; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-keys { font-family: var(--font-mono); font-size: 12px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-keyrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-keyrow .cr-vc-error { margin: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-checks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; min-height: 30px; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-checks .cr-bp-check { height: 26px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-inline { display: flex; align-items: center; gap: 8px; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-inline .cr-input { flex: 1 1 auto; min-width: 0; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-disk .cr-vc-card-meta.cr-mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         @media (max-width: 1100px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-diskrow, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-cols, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-cw-grid-3 { grid-template-columns: minmax(0, 1fr); } }
 
         /* -- 44. the images of the library and the recent deploys on the Blueprints & Images sub tab (#1220) -- */

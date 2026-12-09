@@ -1,13 +1,15 @@
         // ═══════════════════════════════════════════════════════════
         // Corporate Layout - Redesigned: the create wizard - LW Dec 2026
-        // A new VM in the steps of the Proxmox VE wizard (General, OS, System, Disks, CPU, Memory,
-        // Network, Confirm), built from the kit of the redesign. Confirm shows what goes to
+        // A new VM or container in the steps of the Proxmox VE wizards (VM: General, OS, System,
+        // Disks, CPU, Memory, Network, Confirm; container: General, Template, Disks, CPU, Memory,
+        // Network, DNS, Confirm), built from the kit of the redesign. Confirm shows what goes to
         // Proxmox VE as the server's preview route builds it, nothing is copied from the server
         // here. Modern, Cloud and classic Corporate keep CreateVmModal (create_modals.js).
         // ═══════════════════════════════════════════════════════════
 
         const CR_CW_STEPS = {
             qemu: ['general', 'os', 'system', 'disks', 'cpu', 'memory', 'network', 'confirm'],
+            lxc: ['general', 'template', 'disks', 'cpu', 'memory', 'network', 'dns', 'confirm'],
         };
         const CR_CW_STEP_WORD = {
             general: 'crCwStepGeneral', os: 'crCwStepOs', system: 'crCwStepSystem', disks: 'crCwStepDisks', cpu: 'crCwStepCpu',
@@ -25,12 +27,17 @@
             sockets: 'cpu', cores: 'cpu', cpu: 'cpu', cpu_flags: 'cpu', vcpus: 'cpu', cpulimit: 'cpu', cpuunits: 'cpu', cpu_affinity: 'cpu', numa: 'cpu',
             memory: 'memory', ballooning: 'memory', min_memory: 'memory', shares: 'memory', allow_ksm: 'memory',
             start: 'confirm',
+            // a container's
+            hostname: 'general', password: 'general', password_again: 'general', ssh_public_keys: 'general', unprivileged: 'general',
+            nesting: 'general', keyctl: 'general', fuse: 'general', mknod: 'general', mount: 'general', features: 'general',
+            template: 'template', tmpl_storage: 'template', swap: 'memory',
         };
         function crCwFieldStep(field) {
             if (!field) return '';
             if (CR_CW_FIELD_STEP[field]) return CR_CW_FIELD_STEP[field];
-            if (/^disk_|^additional_disks/.test(field)) return 'disks';
+            if (/^disk_|^rootfs_|^additional_disks/.test(field)) return 'disks';
             if (/^net_/.test(field)) return 'network';
+            if (/^dns_/.test(field)) return 'dns';
             return '';
         }
 
@@ -45,6 +52,21 @@
         const CR_CW_SIZE = /^\d+(\.\d{1,3})?$/;
         const CR_CW_MBPS = /^[0-9]+(?:\.[0-9]{1,3})?$/;
         const CR_CW_CPU_LIMIT = /^[0-9]+(?:\.[0-9]{1,2})?$/;
+        // a container's: NIC name, a mount point's idmap, an OpenSSH key line (a group after each dash:
+        // the Tailwind check reads a dash and a bracket as a class), a rate
+        const CR_CW_CT_NIC = /^[A-Za-z0-9_.-]{1,15}$/;
+        const CR_CW_IDMAP = /^(?:passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*)$/;
+        const CR_CW_SSH_KEY = /^(?:ssh-(?:[a-z0-9-]+)|ecdsa-sha2-(?:[a-z0-9-]+)|sk-(?:[a-z0-9@.-]+))\s+[A-Za-z0-9+\/=]+(?:\s.*)?$/;
+        const CR_CW_NUMBER = /^[0-9]+(?:\.[0-9]+)?$/;
+        const CR_CW_KEYS_MAX = 65536;
+        // pve-container's mount options; the rootfs takes no nodev or noexec
+        const CR_CW_MOUNT_OPTS = ['discard', 'lazytime', 'noatime', 'nodev', 'noexec', 'nosuid'];
+        const CR_CW_ROOTFS_OPTS = ['discard', 'lazytime', 'noatime', 'nosuid'];
+        // the pve-container releases that took these options (the server refuses them on an older node)
+        const CR_CW_CT_SINCE = { keepattrs: '6.1.2', idmap: '6.1.6', host_managed: '6.0.15' };
+        // pve-manager's FileSelector: the architecture in a template's name, only one it knows
+        const CR_CW_TPL_ARCH = /_([a-z][a-z0-9]*)\.tar(?:\.\w+)?$/;
+        const CR_CW_TPL_ARCHES = ['amd64', 'arm64', 'i386', 'riscv64'];
         // qemu-server's Drive.pm: the slots of each bus; ide2 is the CD drive, ide3 the driver drive
         const CR_CW_BUS_SLOTS = { scsi: 31, virtio: 16, sata: 6, ide: 4 };
         const CR_CW_BUS_NAME = { scsi: 'SCSI', virtio: 'VirtIO Block', sata: 'SATA', ide: 'IDE' };
@@ -182,11 +204,8 @@
             return `additional_disks[${i - 1}].${key}`;
         }
 
-        // the request body of POST .../qemu (and its preview) from the wizard's state; nothing of the
-        // UI (filters, folds, what was touched) goes in
-        function crCwVmBody(f, x) {
-            const b = { vmid: crCwNum(f.vmid) };
-            if (crCwTrim(f.name)) b.name = crCwTrim(f.name);
+        // pool, tags, notes, start order, protection, start at boot and HA: a VM's and a container's alike
+        function crCwPlaceBody(b, f, x) {
             if (f.pool) b.pool = f.pool;
             if (f.tags.length) b.tags = f.tags.slice();
             if (f.description) b.description = f.description;
@@ -197,6 +216,14 @@
                 b.ha_enabled = true;
                 if (x.haGroups && x.haGroups.mode === 'groups' && x.haGroups.names.includes(f.ha_group)) b.ha_group = f.ha_group;
             }
+        }
+
+        // the request body of POST .../qemu (and its preview) from the wizard's state; nothing of the
+        // UI (filters, folds, what was touched) goes in
+        function crCwVmBody(f, x) {
+            const b = { vmid: crCwNum(f.vmid) };
+            if (crCwTrim(f.name)) b.name = crCwTrim(f.name);
+            crCwPlaceBody(b, f, x);
             b.ostype = f.ostype;
             b.cd_mode = f.cd_mode || 'none';
             if (b.cd_mode === 'iso') b.iso = f.iso;
@@ -281,29 +308,38 @@
             return b;
         }
 
+        // node and ID of General, a VM's and a container's alike
+        function crCwCheckId(f, x, bad) {
+            if (!f.node) bad('node', 'required');
+            const id = crCwTrim(f.vmid);
+            if (!crCwWhole(id, 100, 999999999)) bad('vmid', 'crCwVmidRange');
+            else if (x.idCheck && String(x.idCheck.vmid) === id) {
+                if (x.idCheck.free === false) bad('vmid', 'crCwVmidUsed', { id });
+                else if (x.idCheck.in_range === false && x.idCheck.range) bad('vmid', 'crCwVmidTenant', { start: x.idCheck.range[0], end: x.idCheck.range[1] });
+            }
+        }
+        // pool, start order, tags and notes
+        function crCwCheckPlace(f, bad) {
+            if (f.pool && !CR_CW_POOL.test(f.pool)) bad('pool', 'required');
+            ['startup_order', 'startup_up', 'startup_down'].forEach(k => {
+                if (crCwTrim(f[k]) !== '' && !crCwWhole(f[k], 0, 1000000000)) bad(k, 'crCwWholeRange', { min: 0, max: 1000000000 });
+            });
+            if (f.tags.length > CR_CW_TAGS_MAX) bad('tags', 'crCwTagsMax', { n: CR_CW_TAGS_MAX });
+            const badTag = f.tags.find(tg => !CR_CW_TAG.test(tg));
+            if (badTag) bad('tags', 'crCwTagBad', { tag: badTag });
+            if (f.description.length > CR_VC_DESC_MAX) bad('description', 'crVcErrDesc', { n: f.description.length, over: f.description.length - CR_VC_DESC_MAX });
+        }
+
         // The checks of one step: [{field, msg, args}], the same rules the server has. x carries what
         // the wizard read (storages, ISOs, bridges, the answer about the typed ID)
         function crCwCheckVm(step, f, x) {
             const out = [];
             const bad = (field, msg, args) => out.push({ field, msg, args: args || {} });
             if (step === 'general') {
-                if (!f.node) bad('node', 'required');
-                const id = crCwTrim(f.vmid);
-                if (!crCwWhole(id, 100, 999999999)) bad('vmid', 'crCwVmidRange');
-                else if (x.idCheck && String(x.idCheck.vmid) === id) {
-                    if (x.idCheck.free === false) bad('vmid', 'crCwVmidUsed', { id });
-                    else if (x.idCheck.in_range === false && x.idCheck.range) bad('vmid', 'crCwVmidTenant', { start: x.idCheck.range[0], end: x.idCheck.range[1] });
-                }
+                crCwCheckId(f, x, bad);
                 const name = crCwTrim(f.name);
                 if (name && (!CR_VC_DNS.test(name) || name.length > 255)) bad('name', 'crVcErrName', { v: name });
-                if (f.pool && !CR_CW_POOL.test(f.pool)) bad('pool', 'required');
-                ['startup_order', 'startup_up', 'startup_down'].forEach(k => {
-                    if (crCwTrim(f[k]) !== '' && !crCwWhole(f[k], 0, 1000000000)) bad(k, 'crCwWholeRange', { min: 0, max: 1000000000 });
-                });
-                if (f.tags.length > CR_CW_TAGS_MAX) bad('tags', 'crCwTagsMax', { n: CR_CW_TAGS_MAX });
-                const badTag = f.tags.find(tg => !CR_CW_TAG.test(tg));
-                if (badTag) bad('tags', 'crCwTagBad', { tag: badTag });
-                if (f.description.length > CR_VC_DESC_MAX) bad('description', 'crVcErrDesc', { n: f.description.length, over: f.description.length - CR_VC_DESC_MAX });
+                crCwCheckPlace(f, bad);
             }
             if (step === 'os') {
                 if (f.cd_mode === 'iso' && !f.iso) bad('iso', 'crCwIsoRequired');
@@ -381,6 +417,240 @@
             return out;
         }
 
+        // --- a container ---------------------------------------------------------------------------
+
+        // the root disk (disks[0]) and each mount point: a new volume of a container
+        let crCwMpSeq = 0;
+        function crCwNewVol(over) {
+            return {
+                id: `v${++crCwMpSeq}`, kind: 'new', storage: '', size: '8', path: '', backup: true, ro: false, quota: false, acl: '',
+                mountoptions: [], replicate: true, keepattrs: false, idmap: '', ...(over || {}),
+            };
+        }
+
+        function crCwCtStart(node) {
+            return {
+                node: node || '', vmid: '', hostname: '',
+                password: '', password_again: '', ssh_public_keys: '',
+                unprivileged: true, nesting: true, keyctl: false, fuse: false, mknod: false, mount_nfs: false, mount_cifs: false,
+                pool: '', ha_enabled: false, ha_group: '',
+                onboot: false, startup_order: '', startup_up: '', startup_down: '', tags: [], description: '', protection: false,
+                tmpl_storage: '', template: '', all_arch: false,
+                disks: [crCwNewVol()],
+                cores: '1', cpulimit: '', cpuunits: '',
+                memory: 512, swap: 512,
+                net_name: 'eth0', net_bridge: '', net_tag: '', net_firewall: true, net_macaddr: '',
+                net_ip_type: 'dhcp', net_ip: '', net_gw: '', net_ip6_type: 'static', net_ip6: '', net_gw6: '',
+                net_disconnected: false, net_mtu: '', net_rate: '', net_host_managed: false,
+                dns_domain: '', dns_servers: '',
+                start: false,
+            };
+        }
+
+        // the body field of a container volume's option: the rootfs is flat (storage, disk_size, rootfs_quota),
+        // the mount points in additional_disks
+        function crCwCtField(i, key) {
+            if (i === 0) return key === 'storage' ? 'storage' : key === 'size' ? 'disk_size' : `rootfs_${key}`;
+            return `additional_disks[${i - 1}].${key}`;
+        }
+
+        // the first /mnt/dataN no mount point has
+        function crCwFreePath(disks) {
+            const used = new Set(disks.slice(1).map(d => crCwTrim(d.path).replace(/\/+$/, '')));
+            let n = 0;
+            while (used.has(`/mnt/data${n}`)) n++;
+            return `/mnt/data${n}`;
+        }
+
+        const crCwZfs = (rows, name) => ['zfs', 'zfspool'].includes(((rows || []).find(s => s.storage === name) || {}).type);
+
+        // the options of a volume the body takes; a quota where PVE has none for it is left out
+        function crCwVolOpts(d, root, f, x) {
+            const o = {};
+            if (!root && d.ro) o.ro = true;
+            if (d.quota && !f.unprivileged && !crCwZfs(x.storages, d.storage)) o.quota = true;
+            if (d.acl === '1' || d.acl === '0') o.acl = d.acl;
+            const allowed = root ? CR_CW_ROOTFS_OPTS : CR_CW_MOUNT_OPTS;
+            const opts = allowed.filter(m => d.mountoptions.includes(m));
+            if (opts.length) o.mountoptions = opts;
+            if (!d.replicate) o.replicate = false;
+            return o;
+        }
+
+        // the request body of POST .../lxc (and its preview); the password check field stays here
+        function crCwCtBody(f, x) {
+            const b = { vmid: crCwNum(f.vmid) };
+            if (crCwTrim(f.hostname)) b.hostname = crCwTrim(f.hostname);
+            crCwPlaceBody(b, f, x);
+            b.template = f.template;
+            if (f.password) b.password = f.password;
+            if (crCwTrim(f.ssh_public_keys)) b.ssh_public_keys = crCwTrim(f.ssh_public_keys);
+            b.unprivileged = !!f.unprivileged;
+            // nesting, keyctl and mknod are an unprivileged container's, a mount a privileged one's;
+            // after a refusal for want of root@pam none of the flags only root@pam may set goes out
+            b.nesting = !!(f.unprivileged && f.nesting);
+            const root = !x.rootRefused;
+            b.keyctl = root && !!(f.unprivileged && f.keyctl);
+            b.fuse = root && !!f.fuse;
+            b.mknod = root && !!(f.unprivileged && f.mknod);
+            const mount = [f.mount_nfs && 'nfs', f.mount_cifs && 'cifs'].filter(Boolean);
+            if (root && !f.unprivileged && mount.length) b.mount = mount.join(';');
+            const extra = [];
+            f.disks.forEach((d, i) => {
+                const opts = crCwVolOpts(d, i === 0, f, x);
+                if (i === 0) {
+                    b.storage = d.storage;
+                    b.disk_size = crCwTrim(d.size);
+                    Object.keys(opts).forEach(k => { b[`rootfs_${k}`] = opts[k]; });
+                    return;
+                }
+                const mp = { storage: d.storage, size: crCwTrim(d.size), path: crCwTrim(d.path), backup: !!d.backup, ...opts };
+                if (d.keepattrs) mp.keepattrs = true;
+                if (crCwTrim(d.idmap)) mp.idmap = crCwTrim(d.idmap);
+                extra.push(mp);
+            });
+            if (extra.length) b.additional_disks = extra;
+            b.cores = crCwNum(f.cores);
+            ['cpulimit', 'cpuunits'].forEach(k => { if (crCwTrim(f[k]) !== '') b[k] = crCwTrim(f[k]); });
+            b.memory = crCwNum(f.memory);
+            b.swap = crCwNum(f.swap);
+            b.net_name = crCwTrim(f.net_name);
+            b.net_bridge = f.net_bridge;
+            b.net_firewall = !!f.net_firewall;
+            // static with no address: no IP configuration (the server never gets 'manual')
+            b.net_ip_type = f.net_ip_type;
+            if (f.net_ip_type === 'static' && crCwTrim(f.net_ip)) {
+                b.net_ip = crCwTrim(f.net_ip);
+                if (crCwTrim(f.net_gw)) b.net_gw = crCwTrim(f.net_gw);
+            }
+            b.net_ip6_type = f.net_ip6_type;
+            if (f.net_ip6_type === 'static' && crCwTrim(f.net_ip6)) {
+                b.net_ip6 = crCwTrim(f.net_ip6);
+                if (crCwTrim(f.net_gw6)) b.net_gw6 = crCwTrim(f.net_gw6);
+            }
+            if (crCwTrim(f.net_tag) !== '') b.net_tag = crCwNum(f.net_tag);
+            if (crCwTrim(f.net_macaddr) !== '') b.net_macaddr = crCwTrim(f.net_macaddr);
+            b.net_disconnected = !!f.net_disconnected;
+            if (crCwTrim(f.net_mtu) !== '') b.net_mtu = crCwNum(f.net_mtu);
+            if (crCwTrim(f.net_rate) !== '') b.net_rate = crCwTrim(f.net_rate);
+            if (f.net_host_managed) b.net_host_managed = true;
+            const domains = crCwTrim(f.dns_domain).split(/\s+/).filter(Boolean);
+            if (domains.length) b.dns_domain = domains.join(' ');
+            const servers = crCwTrim(f.dns_servers).split(/[;,\s]+/).filter(Boolean);
+            if (servers.length) b.dns_servers = servers.join(' ');
+            b.start = !!f.start;
+            return b;
+        }
+
+        // IPv4 and IPv6 as Python's ipaddress reads them: no leading zero in IPv4, eight groups or '::'
+        const crCwIp4 = (v) => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(String(v));
+        function crCwIp6(v) {
+            const s = String(v);
+            if (!/^[0-9a-f:.]+$/i.test(s) || (s.match(/::/g) || []).length > 1 || s.includes(':::')) return false;
+            const halves = s.split('::').map(h => (h === '' ? [] : h.split(':')));
+            const last = halves[halves.length - 1];
+            let n = halves.reduce((c, h) => c + h.length, 0);
+            if (last.length && last[last.length - 1].includes('.')) {
+                if (!crCwIp4(last.pop())) return false;
+                n += 1;
+            }
+            if (!halves.every(h => h.every(g => /^[0-9a-f]{1,4}$/i.test(g)))) return false;
+            return halves.length === 2 ? n <= 7 : n === 8;
+        }
+        function crCwCidr(v, ver) {
+            const [addr, len, more] = crCwTrim(v).split('/');
+            if (more !== undefined || len === undefined || !/^\d{1,3}$/.test(len)) return false;
+            return ver === 4 ? crCwIp4(addr) && Number(len) <= 32 : crCwIp6(addr) && Number(len) <= 128;
+        }
+        // a name server: IPv4, IPv6, or a link-local IPv6 with its interface (fe80::1%eth0)
+        function crCwNameserver(v) {
+            const [addr, scope, more] = String(v).split('%');
+            if (scope === undefined) return crCwIp4(addr) || crCwIp6(addr);
+            return more === undefined && scope !== '' && /^fe[89ab]/i.test(addr) && crCwIp6(addr);
+        }
+
+        // the architecture of a template, where its name says one PVE knows
+        function crCwTplArch(volid) {
+            const m = CR_CW_TPL_ARCH.exec(String(volid || ''));
+            return m && CR_CW_TPL_ARCHES.includes(m[1]) ? m[1] : '';
+        }
+
+        function crCwCheckCt(step, f, x) {
+            const out = [];
+            const bad = (field, msg, args) => out.push({ field, msg, args: args || {} });
+            if (step === 'general') {
+                crCwCheckId(f, x, bad);
+                const name = crCwTrim(f.hostname);
+                if (name && (!CR_VC_DNS.test(name) || name.length > 255)) bad('hostname', 'crCwHostnameBad');
+                if (f.password && f.password.length < 5) bad('password', 'ctPasswordTooShort');
+                else if (f.password !== f.password_again) bad('password_again', 'passwordsDoNotMatch');
+                const keys = f.ssh_public_keys || '';
+                if (new TextEncoder().encode(keys).length > CR_CW_KEYS_MAX) bad('ssh_public_keys', 'crCwSshKeysMax');
+                else {
+                    const n = keys.split(/\r\n|\r|\n/).findIndex(l => crCwTrim(l) && !CR_CW_SSH_KEY.test(crCwTrim(l)));
+                    if (n >= 0) bad('ssh_public_keys', 'crCwSshKeyBad', { n: n + 1 });
+                }
+                if (!f.password && !crCwTrim(keys)) bad('password', 'ctCredentialRequired');
+                crCwCheckPlace(f, bad);
+            }
+            if (step === 'template' && !f.template) bad('template', 'ctTemplateRequired');
+            if (step === 'disks') {
+                const names = (x.storages || []).map(s => s.storage);
+                if (x.storagesOk && !names.length) bad('storage', 'crCwNoCtStorage', { node: f.node });
+                const seen = new Set();
+                f.disks.forEach((d, i) => {
+                    const fld = (k) => crCwCtField(i, k);
+                    if (x.storagesOk && names.length && !names.includes(d.storage)) bad(fld('storage'), 'required');
+                    if (!CR_CW_SIZE.test(crCwTrim(d.size)) || Number(d.size) < 0.001) bad(fld('size'), 'diskSizeInvalid');
+                    if (i === 0) return;
+                    // pve-lxc-mp-string: absolute, no comma, no /./ or /../ in it
+                    const path = crCwTrim(d.path);
+                    if (!path.startsWith('/') || path.includes(',') || /\/\.\.?(?:\/|$)/.test(path)) bad(fld('path'), 'mountPointPathInvalid');
+                    else if (seen.has(path.replace(/\/+$/, ''))) bad(fld('path'), 'crCwMpPathTwice');
+                    seen.add(path.replace(/\/+$/, ''));
+                    if (crCwTrim(d.idmap) && !CR_CW_IDMAP.test(crCwTrim(d.idmap))) bad(fld('idmap'), 'mountPointIdmapInvalid');
+                });
+            }
+            if (step === 'cpu') {
+                if (!crCwWhole(f.cores, 1, 8192)) bad('cores', 'crCwWholeRange', { min: 1, max: 8192 });
+                const lim = crCwTrim(f.cpulimit);
+                if (lim !== '' && !(CR_CW_CPU_LIMIT.test(lim) && Number(lim) <= 8192)) bad('cpulimit', 'crCwNumberRange', { min: 0, max: 8192 });
+                if (crCwTrim(f.cpuunits) !== '' && !crCwWhole(f.cpuunits, 1, 10000)) bad('cpuunits', 'crCwWholeRange', { min: 1, max: 10000 });
+            }
+            if (step === 'memory') {
+                if (!crCwWhole(f.memory, 16)) bad('memory', 'crCwMemoryMin');
+                if (!crCwWhole(f.swap, 0)) bad('swap', 'crCwWholeMin', { min: 0 });
+            }
+            if (step === 'network') {
+                if (!CR_CW_CT_NIC.test(crCwTrim(f.net_name))) bad('net_name', 'crCwNicNameBad');
+                const names = (x.bridges || []).map(b => b.iface);
+                if (!f.net_bridge || (x.bridgesOk && !names.includes(f.net_bridge))) bad('net_bridge', 'crCwBridgeRequired');
+                if (crCwTrim(f.net_tag) !== '' && !crCwWhole(f.net_tag, 1, 4094)) bad('net_tag', 'vlanTagInvalid');
+                const mac = crCwTrim(f.net_macaddr);
+                if (mac && (!CR_CW_MAC.test(mac) || mac === '00:00:00:00:00:00')) bad('net_macaddr', 'macAddressInvalid');
+                [[4, 'net_ip_type', 'net_ip', 'net_gw', 'ipv4CidrInvalid', 'ipv4GwInvalid', crCwIp4],
+                 [6, 'net_ip6_type', 'net_ip6', 'net_gw6', 'ipv6CidrInvalid', 'ipv6GwInvalid', crCwIp6]].forEach(([ver, mode, ip, gw, ipMsg, gwMsg, isIp]) => {
+                    if (f[mode] !== 'static') return;
+                    const a = crCwTrim(f[ip]);
+                    const g = crCwTrim(f[gw]);
+                    if (a && !crCwCidr(a, ver)) bad(ip, ipMsg);
+                    if (g && !isIp(g)) bad(gw, gwMsg);
+                    else if (g && !a) bad(gw, 'crCwGwNeedsIp');
+                });
+                const mtu = crCwTrim(f.net_mtu);
+                if (mtu !== '' && !crCwWhole(mtu, 64, 65535)) bad('net_mtu', 'mtuInvalid', { min: 64, max: 65535 });
+                if (crCwTrim(f.net_rate) !== '' && !CR_CW_NUMBER.test(crCwTrim(f.net_rate))) bad('net_rate', 'rateInvalid');
+                if (f.net_host_managed && f.net_ip6_type === 'slaac' && !f.net_disconnected) bad('net_host_managed', 'crCwHostManagedSlaac');
+            }
+            if (step === 'dns') {
+                const domain = crCwTrim(f.dns_domain).split(/\s+/).filter(Boolean);
+                if (domain.some(d => !CR_VC_DNS.test(d) || d.length > 255)) bad('dns_domain', 'crCwDnsDomainBad');
+                const wrong = crCwTrim(f.dns_servers).split(/[;,\s]+/).filter(Boolean).find(s => !crCwNameserver(s));
+                if (wrong) bad('dns_servers', 'crCwDnsServerBad', { v: wrong });
+            }
+            return out;
+        }
+
         // one request of the wizard: {ok, status, data, error, code}
         async function crCwCall(getAuthHeaders, method, path, body) {
             try {
@@ -415,11 +685,15 @@
                 });
             };
             const base = node ? crCwBase(clusterId, node) : '';
-            const reads = {
-                storages: () => list('storages', `${base}/storage?content=${kind === 'qemu' ? 'images' : 'rootdir'}`, s => !s.select_existing),
+            const reads = kind === 'qemu' ? {
+                storages: () => list('storages', `${base}/storage?content=images`, s => !s.select_existing),
                 isoStorages: () => list('isoStorages', `${base}/storage?content=iso`),
                 isos: () => list('isos', `${base}/isos`, s => typeof s.volid === 'string'),
                 imports: () => list('imports', `${base}/storage?content=import`),
+                bridges: () => list('bridges', `${base}/networks`, b => typeof b.iface === 'string'),
+            } : {
+                storages: () => list('storages', `${base}/storage?content=rootdir`, s => !s.select_existing),
+                tmplStorages: () => list('tmplStorages', `${base}/storage?content=vztmpl`),
                 bridges: () => list('bridges', `${base}/networks`, b => typeof b.iface === 'string'),
             };
             useEffect(() => {
@@ -430,7 +704,9 @@
             }, [clusterId, node]);
             const images = (storage) => list(`img:${storage}`, `${base}/storage/${encodeURIComponent(storage)}/content?content=import`,
                 (c) => typeof c.volid === 'string' && CR_CW_IMPORT.test(c.volid));
-            return { rd, reload: (k) => reads[k] && reads[k](), images };
+            const templates = (storage) => list(`tpl:${storage}`, `${base}/storage/${encodeURIComponent(storage)}/content?content=vztmpl`,
+                (c) => typeof c.volid === 'string' && c.volid.startsWith(`${storage}:`));
+            return { rd, reload: (k) => reads[k] && reads[k](), images, templates };
         }
 
         const crCwRows = (x) => (x && x.state === 'ok' ? x.rows : []);
@@ -502,11 +778,11 @@
             );
         }
 
-        // label, control, hint and the field's error line
-        function CrCwF({ w, field, label, tip, hint, children, wide }) {
+        // label, control, hint and the field's error line; group: the control is a group, no input to label
+        function CrCwF({ w, field, label, tip, hint, children, wide, group }) {
             const msg = w.err(field);
             return (
-                <CrVcField label={label} htmlFor={w.id(field)} wide={wide} hint={hint}
+                <CrVcField label={label} htmlFor={group ? undefined : w.id(field)} wide={wide} hint={hint}
                     tip={tip ? <CrCwTip label={label} text={tip} /> : undefined}>
                     {children}
                     {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error={field}>{msg}</p>}
@@ -628,8 +904,7 @@
 
         function CrCwVmGeneral({ w }) {
             const { t, f } = w;
-            const nodeRows = w.nodeRows;
-            const arm = (nodeRows.find(n => n.node === f.node) || {}).arch === 'arm64';
+            const arm = (w.nodeRows.find(n => n.node === f.node) || {}).arch === 'arm64';
             return (
                 <>
                     <CrVcSection id="quick" title={t('crCwSecQuick')}
@@ -647,32 +922,43 @@
                         </div>
                     </CrVcSection>
                     <CrVcSection id="identity" title={t('crVcSecIdentity')}>
-                        <div className="cr-vc-grid">
-                            <CrCwF w={w} field="node" label={t('crVcNode')}>
-                                <select id={w.id('node')} {...w.ctl('node', 'cr-select cr-vc-input')} value={f.node} onChange={(e) => w.set('node', e.target.value)}>
-                                    {!f.node && <option value="">{t('crCwPick')}</option>}
-                                    {nodeRows.map(n => (
-                                        <option key={n.node} value={n.node} disabled={n.status !== 'online'}>
-                                            {n.status === 'online' ? n.node : `${n.node} (${t('crCwOffline')})`}
-                                        </option>
-                                    ))}
-                                </select>
-                            </CrCwF>
-                            <CrCwF w={w} field="vmid" label={t('crVcVmId')}
-                                hint={w.range ? crCwT(t, 'crCwVmidTenant', { start: w.range[0], end: w.range[1] }) : undefined}>
-                                <input id={w.id('vmid')} {...w.ctl('vmid', 'cr-input cr-vc-input')} type="number" min="100" step="1" value={f.vmid}
-                                    onChange={(e) => w.set('vmid', e.target.value)} onBlur={() => w.checkVmid()} />
-                            </CrCwF>
-                            <CrCwF w={w} field="name" label={t('name')}
-                                hint={crCwTrim(f.name) || !crCwTrim(f.vmid) ? undefined : crCwT(t, 'crCwNameDefault', { name: `vm-${crCwTrim(f.vmid)}` })}>
-                                <input id={w.id('name')} {...w.ctl('name', 'cr-input cr-vc-input')} value={f.name} spellCheck={false} autoComplete="off"
-                                    placeholder={`vm-${crCwTrim(f.vmid)}`} onChange={(e) => w.set('name', e.target.value)} />
-                            </CrCwF>
-                        </div>
+                        <CrCwIdentity w={w} />
                         {arm && <CrUpdNote tone="warning" id="arm">{crCwT(t, 'crCwArmNode', { node: f.node })}</CrUpdNote>}
                     </CrVcSection>
                     <CrCwPlacement w={w} />
                 </>
+            );
+        }
+
+        // node, ID and the name a VM (name) or a container (hostname) gets, with the server's default
+        function CrCwIdentity({ w }) {
+            const { t, f } = w;
+            const ct = w.kind === 'lxc';
+            const key = ct ? 'hostname' : 'name';
+            const fallback = `${ct ? 'ct' : 'vm'}-${crCwTrim(f.vmid)}`;
+            return (
+                <div className="cr-vc-grid">
+                    <CrCwF w={w} field="node" label={t('crVcNode')}>
+                        <select id={w.id('node')} {...w.ctl('node', 'cr-select cr-vc-input')} value={f.node} onChange={(e) => w.set('node', e.target.value)}>
+                            {!f.node && <option value="">{t('crCwPick')}</option>}
+                            {w.nodeRows.map(n => (
+                                <option key={n.node} value={n.node} disabled={n.status !== 'online'}>
+                                    {n.status === 'online' ? n.node : `${n.node} (${t('crCwOffline')})`}
+                                </option>
+                            ))}
+                        </select>
+                    </CrCwF>
+                    <CrCwF w={w} field="vmid" label={ct ? t('crCwCtId') : t('crVcVmId')}
+                        hint={w.range ? crCwT(t, 'crCwVmidTenant', { start: w.range[0], end: w.range[1] }) : undefined}>
+                        <input id={w.id('vmid')} {...w.ctl('vmid', 'cr-input cr-vc-input')} type="number" min="100" step="1" value={f.vmid}
+                            onChange={(e) => w.set('vmid', e.target.value)} onBlur={() => w.checkVmid()} />
+                    </CrCwF>
+                    <CrCwF w={w} field={key} label={ct ? t('hostname') : t('name')}
+                        hint={crCwTrim(f[key]) || !crCwTrim(f.vmid) ? undefined : crCwT(t, 'crCwNameDefault', { name: fallback })}>
+                        <input id={w.id(key)} {...w.ctl(key, 'cr-input cr-vc-input')} value={f[key]} spellCheck={false} autoComplete="off"
+                            placeholder={fallback} onChange={(e) => w.set(key, e.target.value)} />
+                    </CrCwF>
+                </div>
             );
         }
 
@@ -1316,10 +1602,483 @@
             );
         }
 
+        // --- the container steps -------------------------------------------------------------------
+
+        // the root-only flags of a container: [state key, label, tip, which kind of container has it]
+        const CR_CW_CT_FLAGS = [['keyctl', 'crCwKeyctl', 'crCwTipKeyctl', 'unpriv'], ['fuse', 'crCwFuse', 'crCwTipFuse', 'any'],
+                                ['mknod', 'crCwMknod', 'crCwTipMknod', 'unpriv'], ['mount_nfs', 'crCwMountNfs', 'crCwTipMount', 'priv'],
+                                ['mount_cifs', 'crCwMountCifs', 'crCwTipMount', 'priv']];
+
+        function CrCwCtGeneral({ w }) {
+            const { t, f } = w;
+            const fileRef = useRef(null);
+            const [fileErr, setFileErr] = useState('');
+            // key files as PVE's wizard loads them: appended, one key a line; more than the server takes is refused here
+            const loadKeys = (e) => {
+                const files = Array.from((e.target && e.target.files) || []);
+                e.target.value = '';
+                if (!files.length) return;
+                if (files.some(fl => fl.size > CR_CW_KEYS_MAX)) { setFileErr(t('crCwKeyFileTooBig')); return; }
+                setFileErr('');
+                Promise.all(files.map(fl => fl.text())).then(texts => {
+                    const add = texts.map(x => x.trim()).filter(Boolean).join('\n');
+                    if (add) w.setWith('ssh_public_keys', (old) => (crCwTrim(old) ? `${old.replace(/\s+$/, '')}\n${add}` : add));
+                }).catch(() => setFileErr(t('crCwKeyFileUnread')));
+            };
+            const unpriv = !!f.unprivileged;
+            const has = (which) => which === 'any' || (which === 'unpriv') === unpriv;
+            const flagCount = CR_CW_CT_FLAGS.filter(([k, , , which]) => f[k] && has(which) && !w.rootRefused).length;
+            const off = CR_CW_CT_FLAGS.filter(([, , , which]) => !has(which));
+            const flagErr = ['features', 'keyctl', 'fuse', 'mknod', 'mount'].map(k => w.err(k)).find(Boolean) || '';
+            return (
+                <>
+                    <CrVcSection id="identity" title={t('crVcSecIdentity')}>
+                        <CrCwIdentity w={w} />
+                    </CrVcSection>
+                    <CrVcSection id="root" title={t('crCwSecRoot')}>
+                        <div className="cr-vc-grid cr-vc-grid-2">
+                            <CrCwF w={w} field="password" label={t('password')} hint={t('crCwPasswordHint')}>
+                                <input id={w.id('password')} {...w.ctl('password', 'cr-input cr-vc-input')} type="password" autoComplete="new-password"
+                                    value={f.password} onChange={(e) => w.set('password', e.target.value)} />
+                            </CrCwF>
+                            <CrCwF w={w} field="password_again" label={t('crCwPasswordAgain')}>
+                                <input id={w.id('password_again')} {...w.ctl('password_again', 'cr-input cr-vc-input')} type="password" autoComplete="new-password"
+                                    value={f.password_again} onChange={(e) => w.set('password_again', e.target.value)} />
+                            </CrCwF>
+                        </div>
+                        <CrCwF w={w} field="ssh_public_keys" label={t('crCwSshKeys')} tip={t('crCwTipSshKeys')}>
+                            <textarea id={w.id('ssh_public_keys')} {...w.ctl('ssh_public_keys', 'cr-vc-textarea cr-cw-notes cr-cw-keys')} rows={3}
+                                spellCheck={false} autoComplete="off" placeholder="ssh-ed25519 AAAA... user@host" value={f.ssh_public_keys}
+                                onChange={(e) => w.set('ssh_public_keys', e.target.value)} />
+                            <div className="cr-cw-keyrow">
+                                <CrButton icon={<Icons.Upload />} onClick={() => fileRef.current && fileRef.current.click()} data-cr-cw-keyfile="">
+                                    {t('crCwLoadKeyFile')}
+                                </CrButton>
+                                <input ref={fileRef} type="file" accept=".pub,.txt,text/plain" multiple hidden onChange={loadKeys} data-cr-cw-keyfile-input="" />
+                                {fileErr && <p className="cr-vc-error" role="alert" data-cr-cw-error="keyfile">{fileErr}</p>}
+                            </div>
+                        </CrCwF>
+                    </CrVcSection>
+                    <CrVcSection id="container" title={t('crCwSecContainer')}>
+                        <div className="cr-cw-switches">
+                            <CrCwToggle field="unprivileged" checked={unpriv} label={t('crCwUnpriv')} tip={t('crCwTipUnpriv')} onChange={(c) => w.set('unprivileged', c)} />
+                            <CrCwToggle field="nesting" checked={unpriv && f.nesting} disabled={!unpriv} label={t('crCwNesting')} tip={t('crCwTipNesting')}
+                                onChange={(c) => w.set('nesting', c)} />
+                        </div>
+                        {!unpriv && <p className="cr-vc-hint" data-cr-cw-why-off="nesting">{`${t('crCwNesting')}: ${t('crCwUnprivOnly')}`}</p>}
+                        <CrCwFold id="ct-features" title={t('crCwFeatures')} count={flagCount} alert={!!flagErr} {...w.fold('ct-features')}>
+                            <p className="cr-vc-hint">{t('crCwRootFeatures')}</p>
+                            {w.rootRefused && <CrUpdNote tone="warning" id="rootrefused">{pveRootReasonText(t, w.rootRefused)}</CrUpdNote>}
+                            <div className="cr-cw-switches">
+                                {CR_CW_CT_FLAGS.map(([k, label, tip, which]) => (
+                                    <CrCwToggle key={k} field={k} checked={!!f[k] && has(which) && !w.rootRefused} disabled={!has(which) || !!w.rootRefused}
+                                        label={t(label)} tip={t(tip)} onChange={(c) => w.set(k, c)} />
+                                ))}
+                            </div>
+                            {!w.rootRefused && (
+                                <p className="cr-vc-hint" data-cr-cw-why-off="features">
+                                    {`${off.map(x => t(x[1])).join(', ')}: ${unpriv ? t('crCwPrivilegedOnly') : t('crCwUnprivOnly')}`}
+                                </p>
+                            )}
+                            {flagErr && <p className="cr-vc-error" role="alert" data-cr-cw-error="features">{flagErr}</p>}
+                        </CrCwFold>
+                    </CrVcSection>
+                    <CrCwPlacement w={w} />
+                </>
+            );
+        }
+
+        const crCwCores = (t, v) => (crCwTrim(v) === '1' ? t('crCwCoresSumOne') : crCwT(t, 'crCwCoresSum', { n: crCwWhole(v, 1) ? Number(v) : '-' }));
+        // a template's size: MiB below a GiB
+        const crCwSizeText = (bytes) => (Number(bytes) >= CR_CW_GIB ? `${crCwGib(bytes)} GiB` : `${Math.max(1, Math.round((Number(bytes) || 0) / 1048576))} MiB`);
+
+        function CrCwCtTemplate({ w }) {
+            const { t, f } = w;
+            const [filter, setFilter] = useState('');
+            const st = w.rd.tmplStorages;
+            const stores = crCwRows(st);
+            const read = f.tmpl_storage ? w.rd[`tpl:${f.tmpl_storage}`] : null;
+            const rows = crCwRows(read);
+            // PVE's archFilter: a template of another architecture than the node's is hidden until asked for
+            const nodeArch = (w.nodeRows.find(n => n.node === f.node) || {}).arch || 'amd64';
+            const foreign = (r) => { const a = crCwTplArch(r.volid); return !!a && a !== nodeArch; };
+            const hidden = f.all_arch ? 0 : rows.filter(r => foreign(r) && r.volid !== f.template).length;
+            const shown = rows.filter(r => r.volid === f.template
+                || ((f.all_arch || !foreign(r)) && (!filter || r.volid.toLowerCase().includes(filter.toLowerCase()))));
+            const pickedArch = crCwTplArch(f.template);
+            const fileOf = (v) => v.replace(/^[^:]+:(vztmpl\/)?/, '');
+            return (
+                <CrVcSection id="template" title={t('template')}>
+                    {st && st.state === 'error' && <CrNcState id="tmplstorages" kind="error" onRetry={() => w.reload('tmplStorages')}>{t('crCwReadFailed')}</CrNcState>}
+                    {(!st || st.state === 'loading') && !stores.length && <CrNcState id="tmplstorages" kind="loading" />}
+                    {st && st.state === 'ok' && !stores.length && <CrNcState id="notmplstorage" kind="info">{crCwT(t, 'crCwNoTmplStorage', { node: f.node })}</CrNcState>}
+                    {stores.length > 0 && (
+                        <>
+                            <div className="cr-vc-grid cr-vc-grid-2">
+                                <CrCwF w={w} field="tmpl_storage" label={t('crCwTemplateStorage')}>
+                                    <select id={w.id('tmpl_storage')} {...w.ctl('tmpl_storage', 'cr-select cr-vc-input')} value={f.tmpl_storage}
+                                        onChange={(e) => w.setMany({ tmpl_storage: e.target.value, template: '' })}>
+                                        {!f.tmpl_storage && <option value="">{t('crCwPick')}</option>}
+                                        {stores.map(s => <option key={s.storage} value={s.storage}>{s.storage}</option>)}
+                                    </select>
+                                </CrCwF>
+                                <div className="cr-vc-field">
+                                    <div className="cr-vc-label-row"><label className="cr-vc-label" htmlFor="cr-cw-tplfilter">{t('crCwTemplateFilter')}</label></div>
+                                    <span className="cr-cw-search">
+                                        <span className="cr-ico" aria-hidden="true"><Icons.Search className="w-3.5 h-3.5" /></span>
+                                        <input id="cr-cw-tplfilter" className="cr-input cr-vc-input" value={filter} spellCheck={false} autoComplete="off"
+                                            data-cr-cw-filter="template" onChange={(e) => setFilter(e.target.value)}
+                                            onKeyDown={(e) => { if (e.key === 'Escape' && filter) { e.preventDefault(); e.stopPropagation(); setFilter(''); } }} />
+                                    </span>
+                                </div>
+                            </div>
+                            <CrCwF w={w} field="template" label={t('template')} hint={crCwT(t, 'crCwNodeArch', { arch: nodeArch })}>
+                                {read && read.state === 'error' ? (
+                                    <CrNcState id="templates" kind="error" onRetry={() => w.templates(f.tmpl_storage)}>{t('crCwReadFailed')}</CrNcState>
+                                ) : (
+                                    <select id={w.id('template')} {...w.ctl('template', 'cr-select cr-vc-input')} value={f.template}
+                                        onChange={(e) => w.set('template', e.target.value)}>
+                                        <option value="">{!read || read.state === 'loading' ? t('crNcReading') : (rows.length ? t('crCwPick') : t('crCwNoTemplates'))}</option>
+                                        {shown.map(r => (
+                                            <option key={r.volid} value={r.volid} title={r.volid}>
+                                                {`${fileOf(r.volid)} · ${crCwTplArch(r.volid) || '-'} · ${crCwSizeText(r.size)}`}
+                                            </option>
+                                        ))}
+                                    </select>
+                                )}
+                            </CrCwF>
+                            <CrCwToggle field="all_arch" checked={f.all_arch} label={t('crCwAllArch')} onChange={(c) => w.set('all_arch', c)} />
+                            {hidden > 0 && <p className="cr-vc-hint" data-cr-cw-arch-hidden={hidden}>{crCwT(t, hidden === 1 ? 'crCwArchHiddenOne' : 'crCwArchHidden', { n: hidden })}</p>}
+                            {pickedArch && pickedArch !== nodeArch && (
+                                <CrUpdNote tone="warning" id="arch">{crCwT(t, 'crCwArchOther', { arch: pickedArch, node: f.node, nodeArch })}</CrUpdNote>
+                            )}
+                        </>
+                    )}
+                </CrVcSection>
+            );
+        }
+
+        // the mount options of a volume as a row of boxes
+        function CrCwMountOpts({ w, field, value, list, onPick }) {
+            const { t } = w;
+            return (
+                <CrCwF w={w} field={field} label={t('crCwMountOpts')} group>
+                    <div className="cr-cw-checks" role="group" aria-label={t('crCwMountOpts')} data-cr-cw-field={field}>
+                        {list.map(o => (
+                            <label key={o} className="cr-bp-check">
+                                <input type="checkbox" checked={value.includes(o)} data-cr-cw-opt={o}
+                                    onChange={(e) => onPick(e.target.checked ? [...value, o] : value.filter(x => x !== o))} />
+                                <span className="cr-mono">{o}</span>
+                            </label>
+                        ))}
+                    </div>
+                </CrCwF>
+            );
+        }
+
+        // the root disk (i 0) or a mount point of a container
+        function CrCwVolume({ w, d, i, rows }) {
+            const { t, f } = w;
+            const root = i === 0;
+            const fld = (k) => crCwCtField(i, k);
+            const set = (patch) => w.setDisk(i, patch);
+            const quotaOk = !f.unprivileged && !crCwZfs(rows, d.storage);
+            const slot = root ? 'rootfs' : `mp${i - 1}`;
+            const advKeys = ['ro', 'quota', 'acl', 'mountoptions', 'replicate', 'keepattrs', 'idmap'];
+            const advCount = (!root && d.ro ? 1 : 0) + (d.quota && quotaOk ? 1 : 0) + (d.acl ? 1 : 0) + (d.mountoptions.length ? 1 : 0)
+                + (d.replicate ? 0 : 1) + (!root && d.keepattrs ? 1 : 0) + (!root && crCwTrim(d.idmap) ? 1 : 0);
+            return (
+                <div className="cr-vc-card cr-cw-disk" data-cr-cw-disk={i} data-kind={root ? 'rootfs' : 'mp'}>
+                    <div className="cr-vc-card-head">
+                        <span className="cr-ico" aria-hidden="true"><Icons.HardDrive className="w-4 h-4" /></span>
+                        <span className="cr-vc-card-id cr-mono" data-cr-cw-slot={slot}>{slot}</span>
+                        {d.storage && <span className="cr-vc-chip">{d.storage}</span>}
+                        <span className="cr-vc-card-meta">{CR_CW_SIZE.test(crCwTrim(d.size)) ? `${crCwTrim(d.size)} GiB` : '-'}</span>
+                        <span className="cr-vc-card-meta cr-mono">{root ? t('crCwRootDisk') : crCwTrim(d.path)}</span>
+                        {!root && (
+                            <div className="cr-vc-card-acts">
+                                <button type="button" className="cr-icon-btn" aria-label={t('crCwRemoveMp')} title={t('crCwRemoveMp')}
+                                    data-cr-cw-remove={i} onClick={() => w.removeDisk(i)}>
+                                    <span className="cr-ico" aria-hidden="true"><Icons.Trash /></span>
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                    <div className={root ? 'cr-vc-grid cr-vc-grid-2' : 'cr-cw-grid-4'}>
+                        <CrCwStorage w={w} field={fld('storage')} label={t('crCwStorage')} rows={rows} value={d.storage} size={d.size}
+                            onPick={(v) => set({ storage: v })} />
+                        <CrCwF w={w} field={fld('size')} label={t('crCwSizeGib')}>
+                            <input id={w.id(fld('size'))} {...w.ctl(fld('size'), 'cr-input cr-vc-input')} type="number" min="0.001" step="1" value={d.size}
+                                onChange={(e) => set({ size: e.target.value })} />
+                        </CrCwF>
+                        {!root && (
+                            <CrCwF w={w} field={fld('path')} label={t('crCwMpPath')}>
+                                <input id={w.id(fld('path'))} {...w.ctl(fld('path'), 'cr-input cr-vc-input cr-mono')} value={d.path} spellCheck={false}
+                                    autoComplete="off" placeholder="/mnt/data0" onChange={(e) => set({ path: e.target.value })} />
+                            </CrCwF>
+                        )}
+                        {!root && (
+                            <div className="cr-vc-field">
+                                <div className="cr-vc-label-row"><span className="cr-vc-label">{t('crVcDiskBackup')}</span></div>
+                                <CrCwToggle field={fld('backup')} checked={d.backup} label={d.backup ? t('crVcOn') : t('crVcOff')} tip={t('crCwTipMpBackup')}
+                                    onChange={(c) => set({ backup: c })} />
+                            </div>
+                        )}
+                    </div>
+                    <CrCwFold id={`disk-${d.id}`} title={t('crVcAdvanced')} count={advCount} alert={advKeys.some(k => w.err(fld(k)))} {...w.fold(`disk-${d.id}`)}>
+                        <div className="cr-cw-switches">
+                            {!root && <CrCwToggle field={fld('ro')} checked={d.ro} label={t('crVcDiskRo')} tip={t('crVcTipDiskRo')} onChange={(c) => set({ ro: c })} />}
+                            <CrCwToggle field={fld('quota')} checked={d.quota && quotaOk} disabled={!quotaOk} label={t('crCwQuota')} tip={t('crCwTipQuota')}
+                                onChange={(c) => set({ quota: c })} />
+                            <CrCwToggle field={fld('replicate')} checked={d.replicate} label={t('crVcDiskReplicate')} tip={t('crVcTipDiskReplicate')}
+                                onChange={(c) => set({ replicate: c })} />
+                            {!root && (
+                                <CrCwToggle field={fld('keepattrs')} checked={d.keepattrs} label={t('crCwKeepattrs')}
+                                    tip={`${t('crCwTipKeepattrs')} ${crCwT(t, 'crCwNeedsVersion', { v: CR_CW_CT_SINCE.keepattrs })}`} onChange={(c) => set({ keepattrs: c })} />
+                            )}
+                        </div>
+                        {!quotaOk && <p className="cr-vc-hint" data-cr-cw-why-off={fld('quota')}>{t('crCwQuotaNo')}</p>}
+                        {['ro', 'quota', 'replicate', 'keepattrs'].filter(k => w.err(fld(k))).map(k => (
+                            <p key={k} className="cr-vc-error" role="alert" data-cr-cw-error={fld(k)}>{w.err(fld(k))}</p>
+                        ))}
+                        <div className="cr-cw-diskrow">
+                            <CrCwF w={w} field={fld('acl')} label={t('crCwAcl')} tip={t('crCwTipAcl')} group>
+                                <span className="cr-vc-seg" role="radiogroup" aria-label={t('crCwAcl')} data-cr-cw-field={fld('acl')}>
+                                    {[['', 'crVcFlagDefault'], ['1', 'crVcOn'], ['0', 'crVcOff']].map(([v, k]) => (
+                                        <button key={k} type="button" role="radio" aria-checked={d.acl === v} data-cr-cw-choice={v || 'default'}
+                                            className={`cr-vc-seg-btn${d.acl === v ? ' cr-vc-seg-on' : ''}${d.acl === v && v === '0' ? ' cr-vc-seg-off' : ''}`}
+                                            onClick={() => set({ acl: v })}>{t(k)}</button>
+                                    ))}
+                                </span>
+                            </CrCwF>
+                            <CrCwMountOpts w={w} field={fld('mountoptions')} value={d.mountoptions} list={root ? CR_CW_ROOTFS_OPTS : CR_CW_MOUNT_OPTS}
+                                onPick={(v) => set({ mountoptions: v })} />
+                        </div>
+                        {!root && (
+                            <CrCwF w={w} field={fld('idmap')} label={t('crCwIdmap')} tip={t('crCwTipIdmap')}
+                                hint={crCwT(t, 'crCwNeedsVersion', { v: CR_CW_CT_SINCE.idmap })}>
+                                <div className="cr-cw-inline">
+                                    <input id={w.id(fld('idmap'))} {...w.ctl(fld('idmap'), 'cr-input cr-vc-input cr-mono')} value={d.idmap} spellCheck={false}
+                                        autoComplete="off" placeholder="u:1000:1000:1;g:1000:1000:1" onChange={(e) => set({ idmap: e.target.value })} />
+                                    <CrButton variant="ghost" onClick={() => set({ idmap: 'passthrough' })} data-cr-cw-passthrough={i}>{t('crCwIdmapPassthrough')}</CrButton>
+                                </div>
+                            </CrCwF>
+                        )}
+                    </CrCwFold>
+                </div>
+            );
+        }
+
+        function CrCwCtDisks({ w }) {
+            const { t, f } = w;
+            const st = w.rd.storages;
+            const rows = crCwRows(st);
+            const sum = crCwT(t, f.disks.length === 1 ? 'crCwDiskSumOne' : 'crCwDisksSum', { n: f.disks.length, gib: w.diskGib });
+            return (
+                <CrVcSection id="disks" title={t('crVcSecDisks')}
+                    aside={<span className="cr-vc-sec-acts">
+                        <span className="cr-vc-sec-sum" data-cr-cw-disks-sum="">{sum}</span>
+                        <CrButton icon={<Icons.Plus />} onClick={() => w.addDisk('mp')} data-cr-cw-add="mp">{t('crCwAddMp')}</CrButton>
+                    </span>}>
+                    {st && st.state === 'error' && <CrNcState id="storages" kind="error" onRetry={() => w.reload('storages')}>{t('crCwReadFailed')}</CrNcState>}
+                    {(!st || st.state === 'loading') && !rows.length && <CrNcState id="storages" kind="loading" />}
+                    {w.err('storage') && !rows.length && st && st.state === 'ok' && (
+                        <p className="cr-vc-error" role="alert" data-cr-cw-error="storage">{w.err('storage')}</p>
+                    )}
+                    {st && st.state === 'ok' && !rows.length && !w.err('storage') && (
+                        <CrNcState id="nostorage" kind="info">{crCwT(t, 'crCwNoCtStorage', { node: f.node })}</CrNcState>
+                    )}
+                    {f.disks.map((d, i) => <CrCwVolume key={d.id} w={w} d={d} i={i} rows={rows} />)}
+                </CrVcSection>
+            );
+        }
+
+        function CrCwCtCpu({ w }) {
+            const { t, f } = w;
+            const nodeRow = w.nodeRows.find(n => n.node === f.node) || {};
+            const over = Number(nodeRow.cpus) > 0 && crCwWhole(f.cores, 1) && Number(f.cores) > Number(nodeRow.cpus);
+            const advKeys = ['cpulimit', 'cpuunits'];
+            return (
+                <CrVcSection id="cpu" title={t('crVcSecCpu')}
+                    aside={<span className="cr-vc-sec-sum" data-cr-cw-sum="cpu">{crCwCores(t, f.cores)}</span>}>
+                    <div className="cr-vc-grid">
+                        <CrCwF w={w} field="cores" label={t('cores')} tip={t('crCwTipCtCores')}
+                            hint={over ? crCwT(t, 'crCwCoresOverNode', { node: f.node, n: nodeRow.cpus }) : undefined}>
+                            <input id={w.id('cores')} {...w.ctl('cores', 'cr-input cr-vc-input')} type="number" min="1" max="8192" step="1" value={f.cores}
+                                onChange={(e) => w.set('cores', e.target.value)} />
+                        </CrCwF>
+                    </div>
+                    <CrCwFold id="cpu-adv" title={t('crVcAdvCpu')} count={advKeys.filter(k => crCwTrim(f[k]) !== '').length}
+                        alert={advKeys.some(k => w.err(k))} {...w.fold('cpu-adv')}>
+                        <div className="cr-vc-grid">
+                            <CrCwF w={w} field="cpulimit" label={t('crVcLblCpulimit')} tip={t('crVcTipCpulimit')}>
+                                <input id={w.id('cpulimit')} {...w.ctl('cpulimit', 'cr-input cr-vc-input')} type="number" min="0" max="8192" step="0.01" value={f.cpulimit}
+                                    placeholder={t('crVcUnlimited')} onChange={(e) => w.set('cpulimit', e.target.value)} />
+                            </CrCwF>
+                            <CrCwF w={w} field="cpuunits" label={t('crVcLblCpuunits')} tip={t('crCwTipCtCpuunits')}>
+                                <input id={w.id('cpuunits')} {...w.ctl('cpuunits', 'cr-input cr-vc-input')} type="number" min="1" max="10000" step="1" value={f.cpuunits}
+                                    placeholder="100" onChange={(e) => w.set('cpuunits', e.target.value)} />
+                            </CrCwF>
+                        </div>
+                    </CrCwFold>
+                </CrVcSection>
+            );
+        }
+
+        function CrCwCtMemory({ w }) {
+            const { t, f } = w;
+            const nodeRow = w.nodeRows.find(n => n.node === f.node) || {};
+            const nodeMib = Number(nodeRow.mem_total) ? Number(nodeRow.mem_total) / 1048576 : 0;
+            const over = nodeMib && crCwWhole(f.memory, 16) && Number(f.memory) > nodeMib;
+            const memGib = crCwWhole(f.memory, 1) ? Math.round(Number(f.memory) / 1024 * 100) / 100 : '-';
+            return (
+                <CrVcSection id="memory" title={t('crVcSecMemory')} aside={<span className="cr-vc-sec-sum" data-cr-cw-sum="memory">{`${memGib} GiB`}</span>}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrCwF w={w} field="memory" label={t('crCwMemory')} tip={t('crCwTipCtMemory')}
+                            hint={over ? crCwT(t, 'crCwMemoryOverNode', { node: f.node, gib: crCwGib(nodeRow.mem_total) }) : undefined}>
+                            <div data-cr-cw-field="memory">
+                                <CrVcSize id="cw-memory" t={t} label={t('crCwMemory')} value={f.memory} invalid={!!w.err('memory')}
+                                    onValue={(v) => w.set('memory', v)} />
+                            </div>
+                        </CrCwF>
+                        <CrCwF w={w} field="swap" label={t('swap')} tip={t('crCwTipSwap')}>
+                            <div data-cr-cw-field="swap">
+                                <CrVcSize id="cw-swap" t={t} label={t('swap')} value={f.swap} invalid={!!w.err('swap')} onValue={(v) => w.set('swap', v)} />
+                            </div>
+                        </CrCwF>
+                    </div>
+                </CrVcSection>
+            );
+        }
+
+        // an IPv4 or IPv6 card: the mode, and the address and gateway of a static one
+        function CrCwIpCard({ w, ver }) {
+            const { t, f } = w;
+            const [mode, ip, gw] = ver === 4 ? ['net_ip_type', 'net_ip', 'net_gw'] : ['net_ip6_type', 'net_ip6', 'net_gw6'];
+            const modes = [{ v: 'static', label: t('crCwIpStatic') }, { v: 'dhcp', label: t('crCwIpDhcp') }];
+            if (ver === 6) modes.push({ v: 'slaac', label: t('crCwIpSlaac') });
+            return (
+                <CrVcSection id={`ipv${ver}`} title={t(ver === 4 ? 'crCwSecIpv4' : 'crCwSecIpv6')}>
+                    <CrCwF w={w} field={mode} label={t('crCwIpMode')} group>
+                        <CrCwChoice field={mode} value={f[mode]} label={`${t(ver === 4 ? 'crCwSecIpv4' : 'crCwSecIpv6')}: ${t('crCwIpMode')}`}
+                            onPick={(v) => w.set(mode, v)} options={modes} />
+                    </CrCwF>
+                    {f[mode] === 'static' && (
+                        <div className="cr-vc-grid cr-vc-grid-2">
+                            <CrCwF w={w} field={ip} label={t(ver === 4 ? 'crCwIpv4Cidr' : 'crCwIpv6Cidr')}
+                                hint={crCwTrim(f[ip]) ? undefined : t(ver === 4 ? 'crCwIp4None' : 'crCwIp6None')}>
+                                <input id={w.id(ip)} {...w.ctl(ip, 'cr-input cr-vc-input cr-mono')} value={f[ip]} spellCheck={false} autoComplete="off"
+                                    placeholder={ver === 4 ? '192.0.2.10/24' : '2001:db8::10/64'} onChange={(e) => w.set(ip, e.target.value)} />
+                            </CrCwF>
+                            <CrCwF w={w} field={gw} label={t(ver === 4 ? 'crCwGw4' : 'crCwGw6')}>
+                                <input id={w.id(gw)} {...w.ctl(gw, 'cr-input cr-vc-input cr-mono')} value={f[gw]} spellCheck={false} autoComplete="off"
+                                    placeholder={ver === 4 ? '192.0.2.1' : '2001:db8::1'} onChange={(e) => w.set(gw, e.target.value)} />
+                            </CrCwF>
+                        </div>
+                    )}
+                </CrVcSection>
+            );
+        }
+
+        function CrCwCtNetwork({ w }) {
+            const { t, f } = w;
+            const br = w.rd.bridges;
+            const rows = crCwRows(br);
+            const local = rows.filter(b => b.source !== 'sdn');
+            const vnets = rows.filter(b => b.source === 'sdn');
+            const advKeys = ['net_mtu', 'net_rate', 'net_host_managed'];
+            const advCount = (f.net_disconnected ? 1 : 0) + (f.net_host_managed ? 1 : 0) + ['net_mtu', 'net_rate'].filter(k => crCwTrim(f[k]) !== '').length;
+            return (
+                <>
+                    <CrVcSection id="nic" title={t('crCwSecNic')}>
+                        {br && br.state === 'error' && <CrNcState id="bridges" kind="error" onRetry={() => w.reload('bridges')}>{t('crCwReadFailed')}</CrNcState>}
+                        <div className="cr-vc-grid">
+                            <CrCwF w={w} field="net_name" label={t('crCwNicName')} tip={t('crCwTipNicName')}>
+                                <input id={w.id('net_name')} {...w.ctl('net_name', 'cr-input cr-vc-input cr-mono')} value={f.net_name} spellCheck={false}
+                                    autoComplete="off" placeholder="eth0" onChange={(e) => w.set('net_name', e.target.value)} />
+                            </CrCwF>
+                            <CrCwF w={w} field="net_bridge" label={t('crVcNicBridge')} tip={t('crVcTipNicBridge')}>
+                                <select id={w.id('net_bridge')} {...w.ctl('net_bridge', 'cr-select cr-vc-input')} value={f.net_bridge} onChange={(e) => w.set('net_bridge', e.target.value)}>
+                                    {!f.net_bridge && <option value="">{t('crCwPick')}</option>}
+                                    {local.length > 0 && <optgroup label={t('crVcNicLocal')}>{local.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
+                                    {vnets.length > 0 && <optgroup label={t('crVcNicVnets')}>{vnets.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
+                                </select>
+                            </CrCwF>
+                            <CrCwF w={w} field="net_tag" label={t('crVcNicVlan')} tip={t('crVcTipNicVlan')}>
+                                <input id={w.id('net_tag')} {...w.ctl('net_tag', 'cr-input cr-vc-input')} type="number" min="1" max="4094" step="1" value={f.net_tag}
+                                    placeholder={t('crCwNone')} onChange={(e) => w.set('net_tag', e.target.value)} />
+                            </CrCwF>
+                            <CrCwF w={w} field="net_macaddr" label={t('crVcNicMac')} tip={t('crVcTipNicMac')}>
+                                <input id={w.id('net_macaddr')} {...w.ctl('net_macaddr', 'cr-input cr-vc-input cr-mono')} value={f.net_macaddr} placeholder={t('crCwAuto')}
+                                    spellCheck={false} autoComplete="off" onChange={(e) => w.set('net_macaddr', e.target.value)} />
+                            </CrCwF>
+                            <div className="cr-vc-field">
+                                <div className="cr-vc-label-row"><span className="cr-vc-label">{t('crVcNicFirewall')}</span></div>
+                                <CrCwToggle field="net_firewall" checked={f.net_firewall} label={f.net_firewall ? t('crVcOn') : t('crVcOff')} tip={t('crCwTipCtFirewall')}
+                                    onChange={(c) => w.set('net_firewall', c)} />
+                            </div>
+                        </div>
+                        <CrCwFold id="network-adv" title={t('crVcAdvanced')} count={advCount} alert={advKeys.some(k => w.err(k))} {...w.fold('network-adv')}>
+                            <div className="cr-cw-switches">
+                                <CrCwToggle field="net_disconnected" checked={f.net_disconnected} label={t('crCwDisconnected')} tip={t('crCwTipCtLink')}
+                                    onChange={(c) => w.set('net_disconnected', c)} />
+                                <CrCwToggle field="net_host_managed" checked={f.net_host_managed} label={t('crCwHostManaged')} tip={t('crCwTipHostManaged')}
+                                    onChange={(c) => w.set('net_host_managed', c)} />
+                            </div>
+                            {w.err('net_host_managed') && <p className="cr-vc-error" role="alert" data-cr-cw-error="net_host_managed">{w.err('net_host_managed')}</p>}
+                            <div className="cr-vc-grid">
+                                <CrCwF w={w} field="net_mtu" label={t('crCwMtu')} tip={t('crCwTipCtMtu')}>
+                                    <input id={w.id('net_mtu')} {...w.ctl('net_mtu', 'cr-input cr-vc-input')} type="number" min="64" max="65535" step="1"
+                                        value={f.net_mtu} placeholder={t('crCwSameAsBridge')} onChange={(e) => w.set('net_mtu', e.target.value)} />
+                                </CrCwF>
+                                <CrCwF w={w} field="net_rate" label={t('crVcNicRate')} tip={t('crVcTipNicRate')}>
+                                    <input id={w.id('net_rate')} {...w.ctl('net_rate', 'cr-input cr-vc-input')} type="number" min="0" step="any" value={f.net_rate}
+                                        placeholder={t('crVcUnlimited')} onChange={(e) => w.set('net_rate', e.target.value)} />
+                                </CrCwF>
+                            </div>
+                        </CrCwFold>
+                    </CrVcSection>
+                    <div className="cr-vc-cols cr-cw-cols">
+                        <CrCwIpCard w={w} ver={4} />
+                        <CrCwIpCard w={w} ver={6} />
+                    </div>
+                </>
+            );
+        }
+
+        function CrCwCtDns({ w }) {
+            const { t, f } = w;
+            return (
+                <CrVcSection id="dns" title={t('dns')}>
+                    <div className="cr-vc-grid cr-vc-grid-2">
+                        <CrCwF w={w} field="dns_domain" label={t('crCwDnsDomain')} hint={t('crCwDnsDomainHint')}>
+                            <input id={w.id('dns_domain')} {...w.ctl('dns_domain', 'cr-input cr-vc-input')} value={f.dns_domain} spellCheck={false}
+                                autoComplete="off" placeholder={t('useHostSettings')} onChange={(e) => w.set('dns_domain', e.target.value)} />
+                        </CrCwF>
+                        <CrCwF w={w} field="dns_servers" label={t('crCwDnsServers')} hint={t('crCwDnsServersHint')}>
+                            <input id={w.id('dns_servers')} {...w.ctl('dns_servers', 'cr-input cr-vc-input cr-mono')} value={f.dns_servers} spellCheck={false}
+                                autoComplete="off" placeholder={t('useHostSettings')} onChange={(e) => w.set('dns_servers', e.target.value)} />
+                        </CrCwF>
+                    </div>
+                </CrVcSection>
+            );
+        }
+
         // --- Confirm -------------------------------------------------------------------------------
 
         // which card of Confirm a PVE parameter goes to; the rest goes to Other, nothing is hidden
         function crCwKeyStep(kind, key) {
+            if (kind === 'lxc') {
+                if (['vmid', 'hostname', 'pool', 'tags', 'description', 'protection', 'onboot', 'startup', 'unprivileged', 'features',
+                     'password', 'ssh-public-keys', 'ha-managed'].includes(key)) return 'general';
+                if (key === 'ostemplate') return 'template';
+                if (key === 'rootfs' || /^mp\d+$/.test(key)) return 'disks';
+                if (['cores', 'cpulimit', 'cpuunits'].includes(key)) return 'cpu';
+                if (['memory', 'swap'].includes(key)) return 'memory';
+                if (key === 'net0') return 'network';
+                if (['searchdomain', 'nameserver'].includes(key)) return 'dns';
+                return 'other';
+            }
             if (['vmid', 'name', 'pool', 'tags', 'description', 'onboot', 'startup', 'protection', 'ha-managed'].includes(key)) return 'general';
             if (['ostype', 'ide2', 'ide3'].includes(key)) return 'os';
             if (['bios', 'machine', 'efidisk0', 'tpmstate0', 'scsihw', 'agent', 'vga'].includes(key) || /^serial[0-3]$/.test(key)) return 'system';
@@ -1355,17 +2114,25 @@
                 const s = crCwKeyStep(w.kind, k);
                 (groups[s] = groups[s] || []).push([k, hidden.includes(k) ? t('crCwHidden') : String(params[k])]);
             });
-            const total = crCwWhole(f.sockets, 1) && crCwWhole(f.cores, 1) ? Number(f.sockets) * Number(f.cores) : '-';
             const gib = w.diskGib;
             const ha = ans && ans.ha && ans.ha.how === 'post' ? ans.ha : null;
             const quota = ans && ans.quota;
             const notes = [...((ans && Array.isArray(ans.warnings)) ? ans.warnings : []),
                            ...(quota && quota.enforce === 'warn' && quota.ok === false && Array.isArray(quota.violations) ? [crCwT(t, 'crCwQuotaWarn', { v: quota.violations.join(', ') })] : [])];
-            const sum = [
+            const ct = w.kind === 'lxc';
+            const gibOf = (mb) => `${Math.round(Number(mb) / 1024 * 100) / 100} GiB`;
+            const bridge = crCwTrim(f.net_tag) ? `${f.net_bridge} / VLAN ${crCwTrim(f.net_tag)}` : f.net_bridge;
+            const disks = [t('crCwStepDisks'), crCwT(t, f.disks.length === 1 ? 'crCwDiskSumOne' : 'crCwDisksSum', { n: f.disks.length, gib })];
+            const sum = ct ? [
+                [t('crVcNode'), f.node], [t('crCwCtId'), crCwTrim(f.vmid)], [t('hostname'), crCwTrim(f.hostname) || `ct-${crCwTrim(f.vmid)}`],
+                [t('template'), String(f.template || '').replace(/^[^:]+:(vztmpl\/)?/, '')],
+                [t('crCwStepCpu'), crCwCores(t, f.cores)], [t('crCwStepMemory'), gibOf(f.memory)], [t('swap'), gibOf(f.swap)],
+                disks, [t('crCwStepNetwork'), bridge],
+            ] : [
                 [t('crVcNode'), f.node], [t('crVcVmId'), crCwTrim(f.vmid)], [t('name'), crCwTrim(f.name) || `vm-${crCwTrim(f.vmid)}`],
-                [t('crCwStepCpu'), crCwT(t, 'crVcCpuSum', { n: total, type: f.cpu })], [t('crCwStepMemory'), `${Math.round(Number(f.memory) / 1024 * 100) / 100} GiB`],
-                [t('crCwStepDisks'), crCwT(t, f.disks.length === 1 ? 'crCwDiskSumOne' : 'crCwDisksSum', { n: f.disks.length, gib })],
-                [t('crCwStepNetwork'), f.net_none ? t('crCwNoNic') : (crCwTrim(f.net_tag) ? `${f.net_bridge} / VLAN ${crCwTrim(f.net_tag)}` : f.net_bridge)],
+                [t('crCwStepCpu'), crCwT(t, 'crVcCpuSum', { n: crCwWhole(f.sockets, 1) && crCwWhole(f.cores, 1) ? Number(f.sockets) * Number(f.cores) : '-', type: f.cpu })],
+                [t('crCwStepMemory'), gibOf(f.memory)], disks,
+                [t('crCwStepNetwork'), f.net_none ? t('crCwNoNic') : bridge],
             ];
             return (
                 <>
@@ -1387,7 +2154,7 @@
                             {ha && (
                                 <CrVcSection id="after" title={t('crCwSecAfter')}>
                                     <p className="cr-cw-after" data-cr-cw-after="ha">
-                                        {crCwT(t, 'crCwHaPost', { sid: `vm:${params.vmid}`, state: f.start ? 'started' : 'stopped' })}
+                                        {crCwT(t, 'crCwHaPost', { sid: `${ct ? 'ct' : 'vm'}:${params.vmid}`, state: f.start ? 'started' : 'stopped' })}
                                         {ha.group ? ` (${t('haGroup')}: ${ha.group})` : ''}
                                     </p>
                                 </CrVcSection>
@@ -1431,8 +2198,12 @@
             );
         }
 
-        const CR_CW_STEP_VIEW = { general: CrCwVmGeneral, os: CrCwVmOs, system: CrCwVmSystem, disks: CrCwVmDisks, cpu: CrCwVmCpu,
-                                  memory: CrCwVmMemory, network: CrCwVmNetwork, confirm: CrCwConfirm };
+        const CR_CW_STEP_VIEW = {
+            qemu: { general: CrCwVmGeneral, os: CrCwVmOs, system: CrCwVmSystem, disks: CrCwVmDisks, cpu: CrCwVmCpu,
+                    memory: CrCwVmMemory, network: CrCwVmNetwork, confirm: CrCwConfirm },
+            lxc: { general: CrCwCtGeneral, template: CrCwCtTemplate, disks: CrCwCtDisks, cpu: CrCwCtCpu, memory: CrCwCtMemory,
+                   network: CrCwCtNetwork, dns: CrCwCtDns, confirm: CrCwConfirm },
+        };
 
         // --- the wizard ----------------------------------------------------------------------------
 
@@ -1447,7 +2218,9 @@
             const canStart = holds('vm.start');
             const canImport = holds('storage.view');
 
-            const [f, setF] = useState(() => crCwVmStart(''));
+            const [f, setF] = useState(() => (kind === 'qemu' ? crCwVmStart('') : crCwCtStart('')));
+            const check = kind === 'qemu' ? crCwCheckVm : crCwCheckCt;
+            const diskField = kind === 'qemu' ? crCwDiskField : crCwCtField;
             const touched = useRef(new Set());
             const [at, setAt] = useState(0);
             const [reached, setReached] = useState(0);
@@ -1522,7 +2295,7 @@
                 if (pick) setF(p => ({ ...p, node: pick.node }));
             }, [nodeRead]);
 
-            const { rd, reload, images } = useCrCwNode(getAuthHeaders, clusterId, f.node, kind);
+            const { rd, reload, images, templates } = useCrCwNode(getAuthHeaders, clusterId, f.node, kind);
 
             // the next free ID of the cluster (tenant range aware), once; a node change keeps the ID
             useEffect(() => {
@@ -1556,12 +2329,31 @@
                 setF(p => {
                     const keep = (n) => !n || names.includes(n);
                     const disks = p.disks.map((d, i) => (names.includes(d.storage) ? d
-                        : { ...d, storage: i === 0 || !p.disks[0] || !names.includes(p.disks[0].storage) ? fallback : p.disks[0].storage, format: '' }));
+                        : { ...d, storage: i === 0 || !p.disks[0] || !names.includes(p.disks[0].storage) ? fallback : p.disks[0].storage,
+                            ...(kind === 'qemu' ? { format: '' } : {}) }));
+                    if (kind !== 'qemu') return { ...p, disks };
                     return { ...p, disks,
                              efi_storage: keep(p.efi_storage) ? p.efi_storage : '', efi_format: keep(p.efi_storage) ? p.efi_format : '',
                              tpm_storage: keep(p.tpm_storage) ? p.tpm_storage : '', tpm_format: keep(p.tpm_storage) ? p.tpm_format : '' };
                 });
             }, [rd.storages]);
+            // a container's template storage: the one picked while the node has it, else its first, as PVE's
+            // wizard selects; its templates are read when it is picked, again on a node change
+            useEffect(() => {
+                if (!rd.tmplStorages || rd.tmplStorages.state !== 'ok') return;
+                const names = rd.tmplStorages.rows.map(s => s.storage);
+                setF(p => (names.includes(p.tmpl_storage) ? p : { ...p, tmpl_storage: names[0] || '', template: '' }));
+            }, [rd.tmplStorages]);
+            const tplKey = f.tmpl_storage ? `tpl:${f.tmpl_storage}` : '';
+            useEffect(() => {
+                if (kind === 'lxc' && f.node && tplKey && !rd[tplKey]) templates(f.tmpl_storage);
+            }, [tplKey, rd]);
+            useEffect(() => {
+                const read = tplKey ? rd[tplKey] : null;
+                if (!read || read.state !== 'ok') return;
+                const vols = read.rows.map(r => r.volid);
+                setF(p => (!p.template || vols.includes(p.template) ? p : { ...p, template: '' }));
+            }, [tplKey && rd[tplKey]]);
             const isoRows = crCwRows(rd.isos);
             useEffect(() => {
                 if (!rd.isos || rd.isos.state !== 'ok') return;
@@ -1597,7 +2389,7 @@
             const ctx = { storages: storageRows, storagesOk: !!rd.storages && rd.storages.state === 'ok', bridges: crCwRows(rd.bridges),
                           bridgesOk: !!rd.bridges && rd.bridges.state === 'ok', idCheck, drivers, rootRefused };
             const errs = {};
-            steps.forEach(s => { errs[s] = crCwCheckVm(s, f, ctx); });
+            steps.forEach(s => { errs[s] = check(s, f, ctx); });
             const errMap = {};
             steps.forEach(s => {
                 if (!shown[s]) return;
@@ -1617,14 +2409,21 @@
                 Object.keys(patch).forEach(k => touched.current.add(k));
                 setF(p => ({ ...p, ...patch }));
             };
+            // a change that builds on the value of the moment (a key file read in)
+            const setWith = (key, fn) => {
+                touched.current.add(key);
+                if (srvField && srvField.field === key) setSrvField(null);
+                setF(p => ({ ...p, [key]: fn(p[key]) }));
+            };
             const setDisk = (i, patch, touchKey) => {
                 if (touchKey) touched.current.add(touchKey);
-                Object.keys(patch).forEach(k => { if (srvField && srvField.field === crCwDiskField(i, k)) setSrvField(null); });
+                Object.keys(patch).forEach(k => { if (srvField && srvField.field === diskField(i, k)) setSrvField(null); });
                 setF(p => ({ ...p, disks: p.disks.map((d, n) => (n === i ? { ...d, ...patch } : d)) }));
             };
             const addDisk = (kindOf) => {
                 setF(p => {
                     const main = p.disks[0] || {};
+                    if (kindOf === 'mp') return { ...p, disks: [...p.disks, crCwNewVol({ storage: main.storage || '', path: crCwFreePath(p.disks) })] };
                     const imps = crCwRows(rd.imports);
                     const d = crCwNewDisk(kindOf, { storage: main.storage || '', import_storage: kindOf === 'import' ? ((imps[0] || {}).storage || '') : '' });
                     return { ...p, disks: [...p.disks, d] };
@@ -1708,7 +2507,8 @@
             };
 
             // the body and what the server said of it
-            const body = useMemo(() => crCwVmBody(f, { storages: storageRows, canHa, haGroups, rootRefused }), [f, storageRows, canHa, haGroups, rootRefused]);
+            const body = useMemo(() => (kind === 'qemu' ? crCwVmBody : crCwCtBody)(f, { storages: storageRows, canHa, haGroups, rootRefused }),
+                [f, storageRows, canHa, haGroups, rootRefused]);
             const bodyKey = JSON.stringify([f.node, body]);
             const onConfirm = steps[at] === 'confirm';
             const pvTok = useRef(0);
@@ -1727,7 +2527,7 @@
                     }
                     setPreview({ state: 'error', key, answer: null, body: null });
                     if (r.code === 'PVE_ROOT_REQUIRED') setRootRefused((r.data && r.data.reason) || 'not_root');
-                    setSrvErr(crCwRefusal(t, r));
+                    setSrvErr(crCwRefusal(t, r, kind));
                 });
             };
             const firstPreview = useRef(true);
@@ -1773,7 +2573,7 @@
             // Confirm checks every step first: the first one with an error opens instead
             const toConfirm = (extra) => {
                 const ctxNow = { ...ctx, ...(extra || {}) };
-                const bad = steps.find(s => s !== 'confirm' && crCwCheckVm(s, f, ctxNow).length > 0);
+                const bad = steps.find(s => s !== 'confirm' && check(s, f, ctxNow).length > 0);
                 if (bad) {
                     setShown(sh => ({ ...sh, [bad]: true }));
                     setAt(steps.indexOf(bad));
@@ -1790,7 +2590,7 @@
                 if (sid === 'general') extra = { idCheck: await checkVmid() };
                 if (!alive.current) return;
                 setShown(sh => ({ ...sh, [sid]: true }));
-                if (crCwCheckVm(sid, f, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
+                if (check(sid, f, { ...ctx, ...(extra || {}) }).length) { setFocusReq(n => n + 1); return; }
                 if (steps[at + 1] === 'confirm') { toConfirm(extra); return; }
                 setAt(at + 1);
                 setReached(r => Math.max(r, at + 1));
@@ -1816,7 +2616,7 @@
                               required: res.required || '', quota: res.quota || null };
                 if (err.code === 'PVE_ROOT_REQUIRED') {
                     setRootRefused(err.reason || 'not_root');
-                    err.field = 'cpu_affinity';
+                    err.field = kind === 'qemu' ? 'cpu_affinity' : 'features';
                 }
                 setPreview(p => ({ ...p, state: 'error' }));
                 setSrvErr(err);
@@ -1851,7 +2651,7 @@
             const w = {
                 t, kind, f, at, rd, reload, images, hw, nodeRows, pools, clusterTags, haGroups, range, preset, osNote,
                 canHa, canPool, canStart, canImport, rootRefused, drivers, preview, diskGib, onBlueprints,
-                set, setMany, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn,
+                set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
                 id: (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`,
                 err: (field) => errMap[field] || '',
@@ -1859,7 +2659,7 @@
                                          'aria-invalid': errMap[field] ? 'true' : undefined }),
                 fold,
             };
-            const View = CR_CW_STEP_VIEW[sid];
+            const View = CR_CW_STEP_VIEW[kind][sid];
             const label = (s) => t(CR_CW_STEP_WORD[s]);
             const nodeNow = f.node || '-';
             const idNow = crCwTrim(f.vmid) || '-';
@@ -1871,7 +2671,7 @@
                     {at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={back} disabled={busy} data-cr-cw-back="">{t('back')}</CrButton>}
                     {onConfirm ? (
                         <CrButton variant="primary" icon={<Icons.Plus />} onClick={create} disabled={busy || preview.state !== 'ok'} data-cr-cw-create="">
-                            {busy ? t('crCwCreating') : t('crCwCreateVm')}
+                            {busy ? t('crCwCreating') : t(kind === 'qemu' ? 'crCwCreateVm' : 'crCwCreateCt')}
                         </CrButton>
                     ) : (
                         <CrButton variant="primary" onClick={next} data-cr-cw-next="">{t('next')}</CrButton>
@@ -1880,8 +2680,8 @@
             );
 
             return (
-                <CrUpdDialog id={`create-${kind}`} title={crCwT(t, 'crCwTitleVm', { cluster: clusterName || clusterId })}
-                    sub={crCwT(t, 'crCwSubVm', { node: nodeNow, id: idNow })} busy={busy} onCancel={onClose} footer={footer} wide sticky>
+                <CrUpdDialog id={`create-${kind}`} title={crCwT(t, kind === 'qemu' ? 'crCwTitleVm' : 'crCwTitleCt', { cluster: clusterName || clusterId })}
+                    sub={crCwT(t, kind === 'qemu' ? 'crCwSubVm' : 'crCwSubCt', { node: nodeNow, id: idNow })} busy={busy} onCancel={onClose} footer={footer} wide sticky>
                     <div className="cr-cw" data-cr-cw={kind} ref={rootRef}>
                         <div className="cr-cw-stepbar">
                             <CrSteps id="create" steps={steps.map(s => ({ id: s, label: label(s) }))} at={at} reached={reached} onPick={go} label={t('crCwSteps')} />
@@ -1900,11 +2700,12 @@
         }
 
         // a refused preview as the note shows it
-        function crCwRefusal(t, r) {
+        function crCwRefusal(t, r, kind) {
             const d = r.data && typeof r.data === 'object' ? r.data : {};
+            const root = kind === 'lxc' ? 'features' : 'cpu_affinity';
             return {
                 error: PegaProxApiErrors.coded(d, t, r.status ? t('creationFailed') : t('connectionError')),
-                code: r.code || '', field: typeof d.field === 'string' ? d.field : (r.code === 'PVE_ROOT_REQUIRED' ? 'cpu_affinity' : ''),
+                code: r.code || '', field: typeof d.field === 'string' ? d.field : (r.code === 'PVE_ROOT_REQUIRED' ? root : ''),
                 reason: typeof d.reason === 'string' ? d.reason : '', required: typeof d.required === 'string' ? d.required : '',
                 quota: d.quota && typeof d.quota === 'object' ? d.quota : null,
             };
