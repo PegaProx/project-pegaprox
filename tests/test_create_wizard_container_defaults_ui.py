@@ -4,6 +4,8 @@
   an unprivileged container, IPv4 by DHCP so a container clicked through has a network, IPv6
   static with no address, which configures nothing (it was DHCP: a DHCPv6 nobody answers held
   Debian containers at boot).
+- The swap field is labelled Swap: its MB/GB select names the unit, the label said (MB) next
+  to GB too.
 - Unprivileged off greys out and clears nesting and keyctl, as PVE's wizard does; a feature
   flag on a privileged container is root@pam's.
 - A mount point has a Backup box, ticked: PVE leaves a volume mount point out of every backup
@@ -62,6 +64,17 @@ def test_runtime_a_container_starts_with_pves_defaults(open_app, layout):
                              'nesting': True, 'net_ip_type': 'dhcp', 'net_ip': '', 'net_ip6_type': 'static',
                              'net_ip6': ''},
                             {'ipv4': 'dhcp', 'ipv6': 'static', 'address': None, 'nesting': True})
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+def test_runtime_swap_is_labelled_without_a_unit(open_app, layout):
+    app = open_app(layout)
+    page = _to(app, layout, 2)
+    unit = page.locator('select').filter(has=page.locator('option[value="GB"]')).last
+    unit.select_option('GB')
+    labels = page.locator('label').evaluate_all('ls => ls.map(l => l.textContent.trim())')
+    assert 'Swap' in labels and not [x for x in labels if '(MB)' in x], labels
     assert not app.errors, app.errors
 
 

@@ -1,9 +1,10 @@
 """The network step of the create wizard holds what the server refuses, and reads right.
 
 The server checks every NIC value against PVE's format before it builds net0 (a VLAN tag of
-1-4094, a unicast MAC, the MTU range of a VM or a container, a rate, a container's static
-address with its prefix length). The wizard sent them unchecked and the refusal came after the
-last step; now each stops at the network step with the reason under its field, and the
+1-4094, a unicast MAC other than the all-zero one, the MTU range of a VM or a container, a
+rate, a container's static address with its prefix length). The wizard sent them unchecked and
+the refusal came after the last step; now each stops at the network step with the reason
+under its field, and the
 advanced fold of the VM opens when one of its fields is refused. The rate label read
 'Rate Limit (MB/s) (MB/s)' (its translation carries the unit), and the container's MAC
 placeholder was cut off in a third of the row; it says 'auto' as PVE does.
@@ -99,6 +100,25 @@ def test_runtime_vm_nic_values_the_server_refuses_stop_at_their_step(open_app, l
     page.wait_for_timeout(500)
     [body] = sent(app)
     assert (body['net_tag'], body['net_macaddr'], body['net_mtu']) == ('10', 'BC:24:11:00:00:01', '9000'), body
+
+
+@pytest.mark.parametrize('kind', ['VM', 'Container'])
+def test_runtime_the_all_zero_mac_stops_at_the_network_step(open_app, kind):
+    app = open_app('modern')
+    page = _vm_network(app, 'modern') if kind == 'VM' else _ct_network(app, 'modern')
+    mac = _field(page, 'MAC Address')
+    mac.fill('00:00:00:00:00:00')                 # fits the pattern, PVE refuses it by name
+    step(page)
+    assert _err(page, 'net_macaddr').count() == 1, 'the wizard went on with the all-zero MAC'
+    assert _err(page, 'net_macaddr').inner_text().strip().startswith('Enter a unicast MAC address')
+    mac.fill('BC:24:11:00:00:00')
+    step(page)
+    assert page.locator('[data-step-error]').count() == 0
+    page.locator('button', has_text=re.compile(rf'^\s*Create new {kind}\s*$')).last.click()
+    page.wait_for_timeout(500)
+    [body] = sent(app, 'qemu' if kind == 'VM' else 'lxc')
+    assert body['net_macaddr'] == 'BC:24:11:00:00:00', body
+    assert not app.errors, app.errors
 
 
 def test_runtime_a_container_static_address_needs_its_prefix(open_app):
