@@ -516,6 +516,18 @@ def test_strict_rule_a_node_that_reboots_while_a_store_has_lapsed_keeps_every_st
     assert '(backups on pbs not readable for 26 h, longer than the target)' in sent[0]['message'], sent[0]['message']
 
 
+def test_strict_rule_a_guest_with_a_recent_backup_read_keeps_a_value_while_a_node_reboots_and_a_store_has_lapsed(tick, monkeypatch):
+    # pbs has not answered on any scan for 25 h, and pve2 reboots; 102 has a backup of an hour
+    # on the own store of pve1, which was read. The alert is paused all the same: the value is
+    # that of 102 alone, which is not missed
+    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): _down_for(25)}})
+    pve = _Pve(offline=('pve2',), pbs_fails=True, local={'pve1': [_local(102, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve1')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
+    assert '(2 guest(s) not read, left out)' in seen.get('reason', ''), seen
+
+
 def test_the_alert_mail_escapes_the_store_the_note_names(tick, clock):
     pve = _Pve(pbs=[_pbs(100, 2)], pbs_fails=True, store='<pbs>')
     mgr, _ = _mgr(pve, [_guest(100, 'pve1')])
