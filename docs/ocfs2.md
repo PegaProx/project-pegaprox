@@ -476,30 +476,62 @@ along, except for the records of what stays on the node:
 
 | Path | What it is | After a teardown |
 |---|---|---|
-| `/var/lib/pegaprox/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
-| `/var/lib/pegaprox/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
+| `/var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
+| `/var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
 | `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
 | `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
 | `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
 | `/run/pegaprox/ocfs2-san.pair` | the hashes of domain.conf and cluster.conf the SAN unit checked last, which o2cb starts on | stays until the next boot |
 | `/run/pegaprox-ocfs2-apt.rc`, `/run/pegaprox-ocfs2-apt.pid` | a package install a job started | removed once that install ended |
 | `/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf` | the drop-in of o2cb as an older PegaProx set it aside for a stop | removed |
-| `/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
-| `/var/lib/pegaprox/ocfs2-ha-maint` | the gate asked HA for maintenance of the node | removed once that maintenance is lifted |
-| `/var/lib/pegaprox/ocfs2-installed` | the files the installer wrote | removed with the last of them |
-| `/var/lib/pegaprox/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
+| `/var/lib/pegaprox-ocfs2/ocfs2-units-before`, `/var/lib/pegaprox-ocfs2/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
+| `/var/lib/pegaprox-ocfs2/ocfs2-ha-maint` | the gate asked HA for maintenance of the node | removed once that maintenance is lifted |
+| `/var/lib/pegaprox-ocfs2/ocfs2-installed` | the files the installer wrote | removed with the last of them |
+| `/var/lib/pegaprox-ocfs2/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
 | `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`, `/var/log/pegaprox-ocfs2-apt.log` | the output of a filesystem check and of a package install | stays, a log |
 
-The node scripts write the fsck result, the trim state, the heartbeat watch figures, the
-SAN unit's note and the installer's list (and the installer its files and `/etc/fstab`) only
-into a directory that root alone can change, and so can every directory above it: owned by
-root, not writable by group or others, no symbolic link (node bundle 13). Another user who
-could change it could put a link where the temporary file is and have root write through it.
-The PegaProx package gives `/var/lib/pegaprox` to its service user, so on a node that also
-runs the package the fsck unit refuses (`/var/lib/pegaprox or a directory above it can be
-changed by another user than root; no result is written there`), the daily trim runs without
-its state, and an install stops at the list (`the list of what PegaProx wrote could not be
-updated: ...`). Run PegaProx on a host that is no node of the domain.
+`/var/lib/pegaprox-ocfs2` is a directory of PegaProx's node state alone, root:root 0755
+(node bundle 13); the installer makes it at its first run that applies a manifest. The node
+scripts, the installer and the jobs write there, to `/run/pegaprox`, `/run/pegaprox-ocfs2`
+and, for the installer, to the paths of its files and `/etc/fstab` only where root alone can
+change the directory and every directory above it: owned by root, not writable by group or
+others, no symbolic link. Each file is written whole and gets its mode through the
+descriptor of the temporary file mktemp made, then it is renamed into place. Another user
+who could change such a directory could put a link where the temporary file is and have root
+write through it. Node state is read only from such a directory as well: a fsck result, a
+trim state, a note of the units or the HA marker in a directory another user can change
+counts as none (the fsck status reads `noresult`, a job step that would act on a note stops
+with `<path> is in a directory another user than root can change; it is not read`).
+
+An install that applies a manifest checks every directory it would write in, and the state
+directory, once before it changes anything, and refuses the whole manifest where one fails
+(`<directory> or a directory above it can be changed by another user than root`). It sets
+the state directory to root:root 0755 where only its group or a mode that keeps everyone
+else out is off; one that another user owns or can write to is refused, as nobody can tell
+what that user put there (`/var/lib/pegaprox-ocfs2 belongs to user <uid> with mode <mode>:
+...`). Look at what it holds, then remove it or make it root:root 0755, and run the job
+again.
+
+Up to node bundle 12 this state lay in `/var/lib/pegaprox`. The PegaProx package gives that
+directory to its service user (pegaprox:pegaprox 0750), so on a node that also runs the
+package that user could have had root write through a link or read a file of its own. The
+first install of node bundle 13 on a node (**Update node scripts**, or any job that writes
+node files, a teardown included) moves these files to the same name in
+`/var/lib/pegaprox-ocfs2`, once: `/var/lib/pegaprox/ocfs2-installed`,
+`/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before`,
+`/var/lib/pegaprox/ocfs2-ha-maint`, `/var/lib/pegaprox/ocfs2-san-added`,
+`/var/lib/pegaprox/ocfs2-fsck-<storeid>.result` and
+`/var/lib/pegaprox/ocfs2-trim/<storeid>.state`. It moves a file only when it is a regular
+file of root's that nobody else can write and that has no other name, and looks at it again
+once it is in the new place, where nobody else can swap it any more; anything else stays
+where it is, and so does a file whose name is taken in the new place already. Where another
+user can change `/var/lib/pegaprox`, the trim states stay in it (that user could swap
+`ocfs2-trim` for a link to another directory), and the next nightly trim writes new ones.
+Until that first install, the jobs and the status read a file of the old place only while
+root alone can change `/var/lib/pegaprox`. A teardown removes the fsck results and trim
+states of both places, except trim states below a `/var/lib/pegaprox` another user can
+change, which it leaves and counts in its line. `/var/lib/pegaprox-ocfs2` itself stays,
+empty.
 
 A kernel check and the kernel pin guard change the boot configuration through
 `proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
