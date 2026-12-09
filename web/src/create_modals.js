@@ -2117,8 +2117,10 @@
                                 </div>
                             )}
 
-                            {/* Steps as a numbered stepper, corporate flat style */}
-                            <div className="corp-vm-stepper">
+                            {/* Steps as a numbered stepper, corporate flat style. LW Dec 2026 - it wraps: six
+                                steps are wider than the dialog (857 of 758 px in English), and the scroll bar is
+                                hidden, so the last one read '6' even while it was the step open */}
+                            <div className="corp-vm-stepper" style={{ flexWrap: 'wrap', rowGap: '6px' }} data-create-stepper="">
                                 {steps.map((step, idx) => {
                                     const cls = idx === activeStep ? 'active' : (idx < activeStep ? 'done' : 'todo');
                                     return (
@@ -2164,7 +2166,7 @@
                                     <button
                                         onClick={() => setActiveStep(Math.max(0, activeStep - 1))}
                                         disabled={activeStep === 0}
-                                        className="corp-vm-btn corp-vm-btn-ghost"
+                                        className="corp-vm-btn corp-vm-btn-ghost disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                         {t('back') || 'Back'}
                                     </button>
@@ -2195,9 +2197,11 @@
 
             return (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
-                    <div className="w-full max-w-2xl bg-proxmox-card border border-proxmox-border shadow-2xl overflow-hidden rounded-xl animate-scale-in">
+                    {/* LW Dec 2026 - no taller than the window: the step scrolls between header and footer.
+                        OVMF with TPM and HA made step 6 taller than 1000 px and Create unreachable */}
+                    <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-proxmox-card border border-proxmox-border shadow-2xl overflow-hidden rounded-xl animate-scale-in">
                         {/* Header */}
-                        <div className="flex items-center justify-between border-b border-proxmox-border bg-proxmox-dark px-6 py-4">
+                        <div className="flex-shrink-0 flex items-center justify-between border-b border-proxmox-border bg-proxmox-dark px-6 py-4">
                             <div className="flex items-center gap-3">
                                 <div className={`p-2 rounded-lg ${isQemu ? 'bg-blue-500/10' : 'bg-purple-500/10'}`}>
                                     {isQemu ? <Icons.VM /> : <Icons.Container />}
@@ -2237,7 +2241,7 @@
                         )}
 
                         {/* Steps Navigation */}
-                        <div className="flex border-b border-proxmox-border bg-proxmox-dark/50">
+                        <div className="flex-shrink-0 flex border-b border-proxmox-border bg-proxmox-dark/50">
                             {steps.map((step, idx) => (
                                 <button
                                     key={step}
@@ -2254,14 +2258,14 @@
                         </div>
 
                         {/* Content */}
-                        <div className="p-6 min-h-[300px]">
+                        <div className="p-6 min-h-[300px] flex-1 overflow-y-auto" data-create-body="">
                             {renderStepContent()}
                             {renderCreateError()}
                         </div>
 
                         {/* Footer */}
                         {/* NS May 2026 — Cancel left, Back+Next right (misclick safety) */}
-                        <div className="flex items-center justify-between px-6 py-4 border-t border-proxmox-border bg-proxmox-dark">
+                        <div className="flex-shrink-0 flex items-center justify-between px-6 py-4 border-t border-proxmox-border bg-proxmox-dark">
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">
                                 {t('cancel')}
                             </button>
