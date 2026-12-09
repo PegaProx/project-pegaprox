@@ -553,7 +553,8 @@
             const networkProblems = () => {
                 const errs = {};
                 if (!unsetNum(config.net_tag) && !wholeIn(config.net_tag, 1, 4094)) errs.net_tag = t('vlanTagInvalid');
-                // a unicast MAC, as PVE's mac-addr format wants it; the all-zero one fits it, PVE refuses it by name
+                // a unicast MAC, as PVE's mac-addr format wants it; the all-zero one fits it and PVE takes it,
+                // but QEMU reads it as unset and gives the NIC an address of its own
                 const mac = (config.net_macaddr || '').trim();
                 if (mac && (!/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(mac) || mac === '00:00:00:00:00:00')) {
                     errs.net_macaddr = t('macAddressInvalid');
