@@ -596,11 +596,13 @@ def _locked(storage, monkeypatch, name='full', limit=90):
     (_store('nfs', 85), '2G', True),                    # 87 % against 89 %
     (_store('nfs', 25, total=20 * GiB), '16G', False),  # 15 GiB free
     (_store('nfs', 25, total=20 * GiB), '4G', True),
-], ids=['fuller', 'fuller-after', 'emptier-after', 'no-room', 'room'])
+    # no size= on the line: as 0 bytes it would fit anywhere, and nobody knows what it takes
+    (_store('nfs', 25, total=20 * GiB), None, False),
+], ids=['fuller', 'fuller-after', 'emptier-after', 'no-room', 'room', 'no-size'])
 def test_a_member_over_its_ocfs2_limit_sheds_only_what_leaves_the_target_emptier(storage, pve, monkeypatch,
                                                                                  target, size, moved):
-    fake = pve(_Pve({'n1': [_store('full', 91), target]}, guests=[_guest(100)],
-                    configs={100: {'scsi0': f'full:vm-100-disk-0,size={size}'}}),
+    line = 'full:vm-100-disk-0' + (f',size={size}' if size else '')
+    fake = pve(_Pve({'n1': [_store('full', 91), target]}, guests=[_guest(100)], configs={100: {'scsi0': line}}),
                [_group(['full', 'nfs'], auto_balance=True)])
     _locked(storage, monkeypatch)
     _cycles(monkeypatch, storage)
@@ -613,6 +615,15 @@ def test_the_status_of_a_locked_member_with_no_emptier_one_recommends_nothing(ad
         [_group(['full', 'nfs'])])
     _locked(storage, monkeypatch)
     assert _status(admin)['recommendations'] == []
+
+
+def test_the_status_of_a_locked_member_recommends_no_disk_whose_size_it_cannot_read(admin, pve, storage, monkeypatch):
+    pve(_Pve({'n1': [_store('full', 91), _store('nfs', 25, total=20 * GiB)]}, guests=[_guest(100), _guest(101)],
+             configs={100: {'scsi0': 'full:vm-100-disk-0'}, 101: {'scsi0': 'full:vm-101-disk-0,size=4G'}}),
+        [_group(['full', 'nfs'])])
+    _locked(storage, monkeypatch)
+    recs = _status(admin)['recommendations']
+    assert [(r['vmid'], r['target']) for r in recs] == [(101, 'nfs')], recs
 
 
 def test_the_status_of_a_locked_member_answers_while_the_guest_list_is_rate_limited(admin, pve, storage, monkeypatch):

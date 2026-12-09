@@ -687,8 +687,10 @@ def _sheds_to(source, target, disk_size):
     """Whether a disk of disk_size bytes leaving `source`, a member over its OCFS2 fill limit,
     may go to `target`: it fits in what is free there, and the target with it stays emptier
     than the source without it. ocfs2_fill.balance_allows still holds an OCFS2 target to its
-    own limit."""
-    size = max(int(disk_size or 0), 0)
+    own limit. A disk whose size cannot be read (None) stays: as 0 bytes it would fit anywhere."""
+    if disk_size is None:
+        return False
+    size = max(int(disk_size), 0)
     free = target.get('avail')
     if not isinstance(free, (int, float)) or size >= free:
         return False
@@ -1220,13 +1222,14 @@ def get_storage_cluster_status(cluster_id, sc_id):
                     # Check disk is on source storage (must be in this storage cluster)
                     if value.startswith(source_storage['storage'] + ':'):
                         from pegaprox.core import ocfs2_fill
-                        disk_size = ocfs2_fill.size_of(value) or 0
+                        read = ocfs2_fill.size_of(value)
+                        disk_size = read or 0
                         # a move that would take an OCFS2 target past its fill limit is no recommendation
                         if not ocfs2_fill.balance_allows(target_storage, disk_size):
                             continue
-                        # nor one off a member over its limit that does not fit or leaves the target
-                        # the fuller of the two
-                        if over is not None and not _sheds_to(source_storage, target_storage, disk_size):
+                        # nor one off a member over its limit that does not fit, has no size to tell,
+                        # or leaves the target the fuller of the two
+                        if over is not None and not _sheds_to(source_storage, target_storage, read):
                             continue
                         
                         rec = {
@@ -1802,9 +1805,8 @@ def run_auto_storage_balance():
                                     if not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
                                         continue
                                     # off a member over its limit, only what fits and leaves the target
-                                    # the emptier of the two
-                                    if over is not None and not _sheds_to(source, target,
-                                                                          ocfs2_fill.size_of(value) or 0):
+                                    # the emptier of the two; a disk without a size to tell stays
+                                    if over is not None and not _sheds_to(source, target, ocfs2_fill.size_of(value)):
                                         continue
                                     fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type,
                                                                      {key: target_storage})
