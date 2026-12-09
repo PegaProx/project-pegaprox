@@ -10,7 +10,9 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      moved off it); the share is of the guests that were read, and no guest read is no value
      at all (no alert)
   b) alert: a backup storage that does not answer is no breach either
-  c) alert: a real missed backup still fires, also while another node is offline
+  c) alert: a real missed backup still fires once everything was read; while a node or store
+     was not read a guest with an older backup is unknown (HA or an evacuation may have moved
+     it off the node that reboots, its newer backups stayed there)
   d) alert: once the node is back the scan is read anew on the next tick, its guests count again
   e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
 
@@ -135,6 +137,8 @@ def test_the_reported_case_a_backup_server_on_the_rebooting_node_is_no_value(tic
     assert sent == [], sent
     assert 'current_value' not in seen, seen
     assert 'backup SLA unknown' in seen.get('reason', ''), seen
+    # the guests are unknown because their backups may lie there, not because they do
+    assert 'may lie on nodes or storages that were not read' in seen['reason'], seen
 
 
 def test_a_guest_moved_off_the_rebooting_node_is_unknown_not_without_a_backup(tick):
@@ -208,14 +212,15 @@ def test_a_guest_never_backed_up_fires_when_everything_was_read(tick):
     assert [a['current_value'] for a in sent] == [50.0]
 
 
-def test_a_real_missed_backup_fires_while_another_node_is_offline(tick):
-    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 30)], local={'pve2': [_local(102, 1)]})
-    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1'), _guest(102, 'pve2')], online=('pve1',))
-    sent, _ = tick(mgr)
-    assert len(sent) == 1
-    # of the two guests that were read one is in the target; 102 on pve2 is left out and said
-    assert sent[0]['current_value'] == 50.0
-    assert '(1 guest(s) not read, left out)' in sent[0]['message'], sent[0]['message']
+def test_a_guest_moved_off_the_rebooting_node_with_an_older_backup_read_elsewhere_is_unknown(tick):
+    # 101 ran on pve2 and was moved to pve1 for its reboot: its weekly backup on pbs is 100 h
+    # old, its daily ones lie on pve2's own store, which was not read
+    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 100)], local={'pve2': [_local(101, 1)]})
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve1')], online=('pve1',))
+    sent, seen = tick(mgr)
+    assert sent == [], sent
+    assert seen.get('current_value') == 100.0, seen
+    assert '(1 guest(s) not read, left out)' in seen.get('reason', ''), seen
 
 
 # --- d) the node is back -------------------------------------------------------------------------------
@@ -281,10 +286,11 @@ def test_the_route_lists_the_guests_of_an_offline_node_as_unknown(api, admin):
     r = admin.get(f'/api/clusters/{CID}/backup-sla')
     assert r.status_code == 200, r.get_data(as_text=True)
     body = r.get_json()
-    assert _states(body) == {'100': 'ok', '101': 'breached', '102': 'unknown', '103': 'unknown'}
-    assert body['summary']['unknown'] == 2 and body['summary']['breached'] == 1
-    # of the two guests that were read one is compliant
-    assert body['summary']['compliance_pct'] == 50.0
+    # 101 on pve1 with a backup of 30 h may have been moved off pve2, its newer ones may lie there
+    assert _states(body) == {'100': 'ok', '101': 'unknown', '102': 'unknown', '103': 'unknown'}
+    assert body['summary']['unknown'] == 3 and body['summary']['breached'] == 0
+    # the one guest judged is compliant
+    assert body['summary']['compliance_pct'] == 100.0
     assert body['unread'] == [{'storage': None, 'node': 'pve2', 'error': 'the node is offline'}]
 
 

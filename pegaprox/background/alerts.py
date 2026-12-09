@@ -216,8 +216,7 @@ def _backup_sla_scan(manager, seen):
     except Exception as e:
         logging.debug(f"[AlertCheck] backup_sla scan failed: {e}")
         return None
-    return {'at': time.time(), 'seen': seen, 'online': online, 'unread': _sla_offline(listed) + unread,
-            'newest': _sla_newest(found)}
+    return {'at': time.time(), 'seen': seen, 'unread': _sla_offline(listed) + unread, 'newest': _sla_newest(found)}
 
 
 def _backup_sla_value(manager, metric, per_node):
@@ -245,14 +244,13 @@ def _backup_sla_value(manager, metric, per_node):
             # never the scan of before: its ages are older than the backups are now
             return None, 0, 'backup SLA not evaluated: the backups of this cluster could not be read'
         manager._backup_sla_cache = ent
-    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['online'], ent['unread'],
-                        max_age, int(time.time()))
+    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['unread'], max_age, int(time.time()))
     states = [state for _, state, _ in judged]
     unknown = states.count('unknown')
     known = len(states) - unknown
     if not known:
         if unknown:
-            return None, unknown, (f'backup SLA unknown: the backups of all {unknown} guest(s) lie on '
+            return None, unknown, (f'backup SLA unknown: the backups of all {unknown} guest(s) may lie on '
                                    f'nodes or storages that were not read')
         return None, 0, None
     missed = states.count('breached') + states.count('no-backup')

@@ -3451,8 +3451,8 @@ def get_cluster_tasks(cluster_id):
 #   warning   — between 80% and 100% (approaching breach)
 #   breached  — past the threshold
 #   no-backup — never backed up
-#   unknown   - no backup within the target was found, and the node or a store
-#               its newest one may lie on did not answer (#1416)
+#   unknown   - no backup within the target was found while a node or a store a
+#               newer one may lie on did not answer (#1416)
 #   disabled  — SLA tracking is off for this cluster
 @bp.route('/api/clusters/<cluster_id>/backup-sla', methods=['GET'])
 @require_auth(perms=['backup.view'])
@@ -3510,7 +3510,7 @@ def get_backup_sla(cluster_id):
     # 3) evaluate per VM
     out_vms = []
     counts = {'ok': 0, 'warning': 0, 'breached': 0, 'no_backup': 0, 'unknown': 0, 'disabled': 0}
-    for r, status, info in _sla_judge(vms, last_backup, nodes, unread, max_age, now):
+    for r, status, info in _sla_judge(vms, last_backup, unread, max_age, now):
         ts = info['ts'] if info else 0
         counts[status.replace('-', '_')] = counts.get(status.replace('-', '_'), 0) + 1
         out_vms.append({
@@ -3702,22 +3702,18 @@ def _sla_newest(found):
     return newest
 
 
-def _sla_judge(rows, newest, online, unread, max_age, now):
+def _sla_judge(rows, newest, unread, max_age, now):
     """[(row, sla state, newest backup or None)] of the guests in `rows`.
 
     MK Dec 2026 (#1416) - a node that reboots answered no storage list, a backup server that
     runs on it no content, and every guest without a backup found read as breached: the
-    alert of a 2 node cluster went off at 0 %. A guest without a backup within the target is
-    unknown when its newest one may lie on what was not read: a shared store that did not
-    answer (any guest could have written there), its own node offline or not read, and for a
-    guest without any backup found any node that was not read (HA may have moved it off the
-    node that reboots, its backups stayed on that node's own store). Only a guest whose
-    stores were all read is breached or without a backup."""
+    alert of a 2 node cluster went off at 0 %. While anything in `unread` was not read, a
+    guest without a backup within the target is unknown. A shared store could hold the
+    backups of any guest, and so could the own store of any node: HA or an evacuation moves
+    a guest off the node that reboots, and its newer backups stay behind on that node. Only
+    a guest judged on everything read is breached or without a backup."""
     max_s = max_age * 3600
     warn_at = int(max_s * 0.8)
-    anywhere = any(u.get('shared') for u in unread)
-    blind = {u.get('node') for u in unread if not u.get('shared')}
-    online = set(online)
     out = []
     for r in rows:
         rtype = r.get('type')
@@ -3725,14 +3721,13 @@ def _sla_judge(rows, newest, online, unread, max_age, now):
             continue
         info = newest.get((rtype, str(r.get('vmid', ''))))
         age = now - info['ts'] if info else None
-        node = r.get('node')
         if max_age <= 0:
             state = 'disabled'
         elif age is not None and age < warn_at:
             state = 'ok'
         elif age is not None and age < max_s:
             state = 'warning'
-        elif anywhere or node not in online or node in blind or (info is None and blind):
+        elif unread:
             state = 'unknown'
         else:
             state = 'breached' if info else 'no-backup'
