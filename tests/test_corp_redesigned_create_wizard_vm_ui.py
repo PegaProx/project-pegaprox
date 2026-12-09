@@ -160,6 +160,11 @@ def test_runtime_an_imported_disk_lists_disk_images_only_and_takes_their_size(cr
     assert step_id(page) == 'disks' and error_of(page, 'additional_disks[0].import_from').inner_text() == 'Pick an image to import'
     image.select_option(IMAGE)
     assert page.locator(f'{DIALOG} [data-cr-cw-disk="1"] [data-cr-cw-import-size]').inner_text() == '3'
+    # binary units as every other size of the wizard: the head, the hint and the image's option
+    card = page.locator(f'{DIALOG} [data-cr-cw-disk="1"]')
+    assert card.locator('.cr-vc-card-meta').inner_text() == '3 GiB'
+    assert 'Size of the image: 3 GiB' in card.inner_text() and image.locator('option:checked').inner_text().endswith('· 3 GiB')
+    assert ' GB' not in card.inner_text() + ''.join(image.locator('option').all_inner_texts())
     rows = _confirm(page)
     extra = previews(app)[-1]['additional_disks'][0]
     assert extra['import_from'] == IMAGE and 'size' not in extra, extra
@@ -259,7 +264,6 @@ def test_runtime_pool_and_tags_are_sent_as_the_server_takes_them(cr_app, kind):
     if kind == 'pool':
         field(page, 'pool').select_option('team/web')
     else:
-        page.locator(f'{DIALOG} [data-cr-cw-fold="general-adv"] > button').click()
         field(page, 'tags').fill('Bad,Tag')
         field(page, 'tags').press('Enter')
         assert '"Bad,Tag" is no tag' in error_of(page, 'tags').inner_text()

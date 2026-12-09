@@ -45,8 +45,10 @@ def test_runtime_the_summary_reads_the_vm_and_an_ha_group_comes_after_the_create
     _confirm(page)
     wait_preview(page)
     summary = page.locator(f'{DIALOG} [data-cr-cw-summary]').inner_text()
-    for text in ('pve1', '105', 'vm-105', '2 vCPUs · x86-64-v2-AES', '2 GiB', '1 disk · 32 GiB', 'vmbr0'):
+    for text in ('pve1', '105', 'vm-105', '2 vCPUs', '2 GiB', '1 disk · 32 GiB', 'vmbr0'):
         assert text in summary, (text, summary)
+    # the type of CPU is in the CPU card, the summary keeps to short facts
+    assert 'x86-64-v2-AES' not in summary and kv(page)['cpu'] == 'x86-64-v2-AES', summary
     assert page.locator(f'{DIALOG} [data-cr-cw-after="ha"]').inner_text() == 'vm:105 is added to HA as stopped (HA Group: lab)'
     assert 'ha-managed' not in kv(page)
     assert previews(app)[-1]['ha_group'] == 'lab'

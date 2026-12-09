@@ -113,7 +113,7 @@ def test_no_dash_no_emoji_and_only_the_redesigns_classes():
             assert line.strip().startswith('body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-'), line
     for name in ('test_corp_redesigned_create_wizard_chrome_ui.py', 'test_corp_redesigned_create_wizard_vm_ui.py',
                  'test_corp_redesigned_create_wizard_ct_ui.py', 'test_corp_redesigned_create_wizard_confirm_ui.py',
-                 'test_corp_redesigned_create_wizard_source.py', '_cr_create_rig.py'):
+                 'test_corp_redesigned_create_wizard_source.py', 'test_corp_redesigned_create_wizard_look_ui.py', '_cr_create_rig.py'):
         assert not any(d in _read('tests', name) for d in DASHES), name
 
 

@@ -84,8 +84,11 @@ def test_runtime_a_container_clicked_through_is_what_pves_wizard_makes(cr_app):
                     'features': 'nesting=1', 'rootfs': 'local-lvm:8', 'cores': '1', 'memory': '512', 'swap': '512',
                     'net0': 'name=eth0,bridge=vmbr0,ip=dhcp,firewall=1'}, rows
     summary = page.locator(f'{CT_DIALOG} [data-cr-cw-summary]').inner_text()
-    for text in ('CT ID', 'ct-105', 'debian-12-standard_12.7-1_amd64.tar.zst', '1 core', '0.5 GiB', '1 disk · 8 GiB', 'vmbr0'):
+    for text in ('CT ID', 'ct-105', 'debian-12-standard_12.7-1_amd64', '1 core', '0.5 GiB', '1 disk · 8 GiB', 'vmbr0'):
         assert text in summary, (text, summary)
+    # the template by its short name, the volume ID in its title
+    assert 'tar.zst' not in summary and 'local:' not in summary, summary
+    assert page.locator(f'{CT_DIALOG} [data-cr-cw-tile="template"] strong').get_attribute('title') == TEMPLATE
     cards = page.locator(f'{CT_DIALOG} [data-cr-cw-edit]').evaluate_all('bs => bs.map(b => b.dataset.crCwEdit)')
     assert cards == ['general', 'template', 'disks', 'cpu', 'memory', 'network'], cards
     page.locator(f'{CT_DIALOG} [data-cr-cw-create]').click()

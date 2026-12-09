@@ -97,7 +97,6 @@ def test_runtime_the_wizard_is_a_modal_dialog_that_keeps_and_gives_back_the_focu
         page.keyboard.press('Tab')
         assert page.evaluate(f"() => document.querySelector('{DIALOG}').contains(document.activeElement)")
     # Escape in the open tag list closes the list, the next one the dialog
-    page.locator(f'{DIALOG} [data-cr-cw-fold="general-adv"] > button').click()
     tags = field(page, 'tags')
     tags.click()
     page.locator(f'{DIALOG} [data-cr-cw-suggest]').wait_for(timeout=3000)
