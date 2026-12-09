@@ -44,7 +44,7 @@ def _refused(res, posted):
     {'net_model': 'e1000x'}, {'net_macaddr': 'not-a-mac'}, {'net_macaddr': '01:00:5e:00:00:01'},
     {'net_macaddr': 'BC:24:11:00:00:01,bridge=vmbr9'}, {'net_tag': '5,trunks=1-4094'}, {'net_tag': 4095},
     {'net_mtu': 70000}, {'net_mtu': '1500,queues=8'}, {'net_rate': 'fast'}, {'net_rate': -1},
-    {'memory': '2048,x=1'}, {'cores': 'all'}, {'sockets': 0}, {'min_memory': 'half'}, {'shares': 60000},
+    {'memory': '2048,x=1'}, {'cores': 'all'}, {'sockets': 0}, {'min_memory': 'half'}, {'min_memory': 256, 'shares': 60000},
     {'vmid': [100]}, {'vmid': 99},
     {'additional_disks': [{'storage': 'local,import-from=/dev/sda', 'size': '4'}]},
     {'additional_disks': [{'type': 'nvme', 'size': '4'}]},

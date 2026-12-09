@@ -1343,13 +1343,21 @@ def vm_create_params(vm_config, vmid):
     if cfg.get('numa'):
         data['numa'] = '1'
 
-    # MK: Advanced Memory - Ballooning
-    if cfg.get('min_memory'):
-        data['balloon'] = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0)
-    elif cfg.get('ballooning') is False:
-        data['balloon'] = '0'  # Disable ballooning
-    if cfg.get('shares'):
-        data['shares'] = _whole(cfg['shares'], 'Memory shares', 0, 50000)
+    # MK Dec 2026 - ballooning as the PVE dialog sends it: off is balloon=0 whatever minimum was
+    # typed (that one came first and kept ballooning on), a minimum equal to the memory is none,
+    # and the shares only count below the memory. 1000 is PVE's default, no line for it.
+    if cfg.get('ballooning', True) in (False, 0, '0'):
+        data['balloon'] = 0
+    elif cfg.get('min_memory') not in (None, ''):
+        balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0)
+        if balloon > data['memory']:
+            raise CreateRefused('Minimum memory cannot be more than the memory')
+        if balloon < data['memory']:
+            data['balloon'] = balloon
+            if balloon and cfg.get('shares') not in (None, ''):
+                shares = _whole(cfg['shares'], 'Memory shares', 0, 50000)
+                if shares != 1000:
+                    data['shares'] = shares
 
     if cfg.get('bios'):
         data['bios'] = cfg['bios']
@@ -1364,6 +1372,9 @@ def vm_create_params(vm_config, vmid):
     storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
     bus = _one_of(cfg.get('disk_type') or 'scsi', tuple(QEMU_BUS_SLOTS), 'Disk bus')
     scsi_hw = _one_of(cfg.get('scsihw') or 'virtio-scsi-pci', QEMU_SCSI_HW, 'SCSI controller')
+    # MK Dec 2026 - an IO thread as PVE's dialog offers it: on VirtIO Block, and on SCSI behind
+    # VirtIO SCSI single. qemu-server ignores it on any other controller and says so at each start
+    threads = ('virtio', 'scsi') if scsi_hw == 'virtio-scsi-single' else ('virtio',)
 
     def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what):
         opts = []
@@ -1373,7 +1384,7 @@ def vm_create_params(vm_config, vmid):
             opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache')}")
         if discard:
             opts.append('discard=on')
-        if iothread and on_bus == 'scsi':
+        if iothread and on_bus in threads:
             opts.append('iothread=1')
         # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
         if ssd and on_bus in ('scsi', 'sata', 'ide'):
@@ -1384,18 +1395,27 @@ def vm_create_params(vm_config, vmid):
     data[f'{bus}0'] = drive(storage, _given(cfg, 'disk_size', '32'), cfg.get('disk_format'),
                             cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
                             cfg.get('disk_ssd'), bus, 'Disk')
-    if bus == 'scsi':
-        data['scsihw'] = scsi_hw
 
-    # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's)
-    counters = {'scsi': 1, 'virtio': 1, 'sata': 1}
+    # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's). ide2 is the CD drive
+    # and ide3 the VirtIO driver CD, an IDE disk takes the next slot after them
+    cds = {'ide2'} | ({'ide3'} if cfg.get('virtio_iso') else set())
+    counters = {}
     for n, add in enumerate(_guest_disks_list(cfg), start=2):
         add_type = _one_of(add.get('type') or 'scsi', tuple(QEMU_BUS_SLOTS), f'Disk {n} bus')
         idx = counters.get(add_type, 1)
+        while f'{add_type}{idx}' in cds:
+            idx += 1
+        if idx >= QEMU_BUS_SLOTS[add_type]:
+            raise CreateRefused(f'Disk {n}: no {add_type.upper()} slot is left, a VM has '
+                                f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''))
         data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, _given(add, 'size', '32'),
                                          add.get('format'), add.get('cache'), add.get('discard', True),
                                          add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}')
         counters[add_type] = idx + 1
+    # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
+    # the first disk (PVE took its default LSI for a SCSI disk next to a VirtIO first disk)
+    if any(re.fullmatch(r'scsi\d+', k) for k in data):
+        data['scsihw'] = scsi_hw
 
     if cfg.get('bios') == 'ovmf':
         # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
@@ -1407,8 +1427,8 @@ def vm_create_params(vm_config, vmid):
         if cfg.get('efi_format'):
             efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format')}"
         data['efidisk0'] = efi
-        # UEFI requires q35 machine type
-        if not machine or machine in ('i440fx', 'pc'):
+        # q35 where no machine was chosen; OVMF runs on i440fx too, a choice of it stays
+        if not machine:
             data['machine'] = 'q35'
 
     if cfg.get('tpm_storage'):
@@ -1434,10 +1454,13 @@ def vm_create_params(vm_config, vmid):
         net.append('link_down=1')
     data['net0'] = ','.join(net)
 
-    boot_order = [f'{bus}0']
-    if cfg.get('iso'):
+    # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
+    # any media" gives it: an ISO can go in later without a new drive
+    boot_order = [f'{bus}0', 'ide2']
+    if cfg.get('iso') in (None, '', 'none'):
+        data['ide2'] = 'none,media=cdrom'
+    else:
         data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image')},media=cdrom"
-        boot_order.append('ide2')
     # VirtIO drivers ISO for Windows (secondary CD-ROM)
     if cfg.get('virtio_iso'):
         data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO')},media=cdrom"
@@ -1446,6 +1469,10 @@ def vm_create_params(vm_config, vmid):
 
     if cfg.get('vga'):
         data['vga'] = cfg['vga']
+        # a serial terminal as display needs the port behind it, PVE's dialog adds it the same way
+        serial = re.fullmatch(r'serial([0-3])', str(cfg['vga']).split(',')[0])
+        if serial:
+            data[f'serial{serial.group(1)}'] = 'socket'
     if cfg.get('agent'):
         data['agent'] = '1'
     if cfg.get('onboot'):
