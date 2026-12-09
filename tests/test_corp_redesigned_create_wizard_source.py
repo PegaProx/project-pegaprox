@@ -1,8 +1,8 @@
 """The source of the Corporate Redesigned create wizard (web/src/cr_create.js), without a browser:
 
-- Modern, Cloud and classic Corporate keep CreateVmModal: create_modals.js is the file of the bug
-  round before the wizard, the dashboard mounts CrCreateGuest for a VM or a container of a Proxmox
-  VE cluster in Corporate Redesigned only, and the Cloud shell still mounts the classic one.
+- Modern, Cloud and classic Corporate keep CreateVmModal: create_modals.js is the file the create
+  fixes before the wizard left, the dashboard mounts CrCreateGuest for a VM or a container of a
+  Proxmox VE cluster in Corporate Redesigned only, and the Cloud shell still mounts the classic one.
 - The file is built after the kit parts it draws on and shipped by the update.
 - Every text is a key that each of the ten languages has once, ahead of the pinned HA banners.
 - No em or en dash, no emoji, only the redesign's classes, the ESXi vendor's name in no label.
@@ -22,7 +22,7 @@ DASHES = (chr(0x2014), chr(0x2013))
 VENDOR = ''.join(map(chr, (86, 77, 119, 97, 114, 101)))
 LANGS = ('de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru')
 BANNER = '// LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user'
-# create_modals.js as the bug round before the wizard left it
+# create_modals.js as the create fixes before the wizard left it
 CLASSIC_SHA256 = 'c8eba6859789e43ddc0de4499fcfc7a560c875845068ec00439bae478ac261cd'
 
 
