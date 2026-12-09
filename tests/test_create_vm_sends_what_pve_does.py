@@ -141,7 +141,7 @@ def test_other_displays_get_no_serial_port(vga):
 
 # ---- the CD drive -----------------------------------------------------------------------------
 
-@pytest.mark.parametrize('iso', ['', None, 'none', 'absent'])
+@pytest.mark.parametrize('iso', ['', None, False, 'none', 'absent'])
 def test_no_iso_still_makes_an_empty_cd_drive(iso):
     data = _created(**({} if iso == 'absent' else {'iso': iso}))
     assert data['ide2'] == 'none,media=cdrom'

@@ -1194,7 +1194,7 @@ class CreateRefused(ValueError):
 _PVE_STORAGE_ID = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]', re.I)                  # pve-storage-id
 _PVE_BRIDGE_ID = re.compile(r'[-_.A-Za-z0-9]+')                                     # pve-bridge-id
 _PVE_UNICAST_MAC = re.compile(r'[a-f0-9][02468ace](?::[a-f0-9]{2}){5}', re.I)       # mac-addr
-_PVE_ISO_VOLUME = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:iso/[^/,=\s][^/,=]*', re.I)
+_PVE_ISO_VOLUME = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*', re.I)
 _PVE_CT_TEMPLATE = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:[^/\s][^\x00]{0,250}', re.I)
 # the pattern pve-container has for a mount point's idmap
 _PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*')
@@ -1460,7 +1460,7 @@ def vm_create_params(vm_config, vmid):
     # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
     # any media" gives it: an ISO can go in later without a new drive
     boot_order = [f'{bus}0', 'ide2']
-    if cfg.get('iso') in (None, '', 'none'):
+    if not cfg.get('iso') or cfg.get('iso') == 'none':
         data['ide2'] = 'none,media=cdrom'
     else:
         data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image')},media=cdrom"

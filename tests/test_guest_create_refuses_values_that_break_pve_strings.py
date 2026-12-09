@@ -37,7 +37,7 @@ def _refused(res, posted):
     {'disk_format': 'qcow2,import-from=/dev/sda'}, {'disk_format': 'qcow'},
     {'disk_cache': 'none,aio=io_uring'}, {'disk_type': 'nvme'}, {'scsihw': 'virtio-scsi-pci,x=1'},
     {'iso': '/dev/sda'}, {'iso': 'local:iso/a.iso,file=/dev/sda'}, {'iso': 'local:images/100/vm-100-disk-0.raw'},
-    {'iso': 'local:iso/../../etc/shadow'}, {'virtio_iso': '/dev/cdrom'},
+    {'iso': 'local:iso/../../etc/shadow'}, {'iso': 'local:iso/a.iso\nb.iso'}, {'virtio_iso': '/dev/cdrom'},
     {'bios': 'ovmf', 'efi_storage': '/dev/sdb'}, {'bios': 'ovmf', 'efi_format': 'raw,x=1'},
     {'tpm_storage': 'local-lvm,import-from=/x'}, {'tpm_storage': 'local-lvm', 'tpm_version': 'v3'},
     {'net_bridge': 'vmbr0,tag=5'}, {'net_bridge': ''}, {'net_model': 'virtio,bridge=vmbr9'},
