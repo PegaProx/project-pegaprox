@@ -8175,7 +8175,12 @@ def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/storage', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_storage_list_api(cluster_id, node):
-    """Get available storage on a node"""
+    """Get available storage on a node
+
+    Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,
+    rootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that
+    content can go to are listed: enabled, active and holding it. Another content is a 400.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -14632,7 +14637,14 @@ def _ha_after_create_refused(config):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
 @require_auth(perms=["vm.create"])
 def create_vm_api(cluster_id, node):
-    """Create a new VM on a node"""
+    """Create a new VM on a node
+
+    A value that Proxmox VE would not read as that value (a size that is no number of GiB, a
+    storage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)
+    is a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the
+    EFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create
+    comes back in 'warnings'.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
@@ -14746,8 +14758,12 @@ def create_vm_api(cluster_id, node):
 def create_container_api(cluster_id, node):
     """Create a new container on a node
 
-    The body needs a root password ('password', a non-empty string) or an SSH public key
+    The body needs a root password ('password', 5 characters or more) or an SSH public key
     ('ssh_public_keys', or 'ssh_key'), else 400. With only a key no root password is set.
+    Values are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts
+    the rootfs and every mount point. Feature flags other than nesting, and any flag of a
+    privileged container, go through a root@pam login of the cluster or are a 403
+    PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
