@@ -737,3 +737,203 @@
                 </div>
             );
         }
+
+        // --- Datacenter > Storage in the redesign ------------------------------------------------
+        // LW Dec 2026 - storage.cfg as a kit table and the multipath state of the nodes. The reads
+        // and writes stay in DatacenterTab and come in as props. A datastore of an OCFS2 domain
+        // PegaProx manages is removed in the OCFS2 view; one whose state is not read yet waits for it.
+
+        const CR_DC_SHARED_TYPES = ['nfs', 'cifs', 'rbd', 'cephfs', 'iscsi', 'pbs', 'starlvm'];
+        const crDcWhere = (s) => s.path || s.server || s.pool || s.portal || s.export || '';
+        const crDcNodeList = (s) => (s.nodes ? String(s.nodes).split(',').map(n => n.trim()).filter(Boolean) : []);
+
+        function CrDcStorage({ rows, managed, unread, onRefresh, onAdd, onEdit, onDelete, onOpenOcfs2 }) {
+            const { t } = useTranslation();
+            const list = Array.isArray(rows) ? rows : [];
+            const shared = (s) => !!s.shared || CR_DC_SHARED_TYPES.includes(s.type);
+            const anyManaged = list.some(s => managed(s.storage));
+            const columns = [
+                { key: 'name', label: t('name'), flex: true, min: 150, sortValue: s => s.storage, text: s => s.storage,
+                  render: s => (
+                      <span className="cr-dc-stor-name">
+                          <span className="cr-strong">{s.storage}</span>
+                          {managed(s.storage) && <CrBadge tone="info" dot={false}>OCFS2</CrBadge>}
+                      </span>
+                  ) },
+                { key: 'type', label: t('type'), width: 80, mono: true, render: s => s.type },
+                { key: 'content', label: t('crDcStorContent'), flex: true, min: 120, hidden: true, text: s => s.content || '',
+                  render: s => {
+                      const c = String(s.content || '').split(',').map(x => x.trim()).filter(Boolean).join(', ');
+                      return <span title={c}>{c || '-'}</span>;
+                  } },
+                { key: 'path', label: t('crDcStorPath'), flex: true, min: 180, sortValue: crDcWhere, text: crDcWhere,
+                  render: s => <span className="cr-mono cr-muted" title={crDcWhere(s) || undefined}>{crDcWhere(s) || '-'}</span> },
+                { key: 'nodes', label: t('nodes'), width: 120, sortValue: s => crDcNodeList(s).join(','),
+                  render: s => {
+                      const n = crDcNodeList(s);
+                      if (!n.length) return <span className="cr-muted">{t('crDcStorAllNodes')}</span>;
+                      return <span className="cr-muted" title={n.join(', ')}>{n.slice(0, 2).join(', ')}{n.length > 2 ? ` +${n.length - 2}` : ''}</span>;
+                  } },
+                { key: 'shared', label: t('crDcStorShared'), width: 76, sortValue: s => (shared(s) ? 0 : 1),
+                  render: s => (shared(s) ? <CrBadge tone="success" dot={false}>{t('yes')}</CrBadge> : <span className="cr-muted">-</span>) },
+                { key: 'state', label: t('status'), width: 90, sortValue: s => (s.disable ? 1 : 0),
+                  render: s => <CrBadge tone={s.disable ? 'neutral' : 'success'}>{t(s.disable ? 'disabled' : 'enabled')}</CrBadge> },
+                { key: 'act', label: '', menuLabel: t('actions'), width: 72, sortable: false, resizable: false,
+                  render: s => {
+                      const sid = s.storage;
+                      return (
+                          <span className="cr-dc-stor-acts">
+                              <button type="button" className="cr-icon-btn" title={t('edit')} aria-label={t('edit')} data-cr-dc-stor-edit={sid}
+                                  onClick={() => onEdit(s)}>
+                                  <span className="cr-ico" aria-hidden="true"><Icons.Cog /></span>
+                              </button>
+                              {managed(sid) ? (onOpenOcfs2 ? (
+                                  <button type="button" className="cr-icon-btn" title={t('ocfs2DeleteInPanel')} aria-label={t('ocfs2DeleteInPanel')}
+                                      data-ocfs2-managed={sid} onClick={onOpenOcfs2}>
+                                      <span className="cr-ico" aria-hidden="true"><Icons.Lock /></span>
+                                  </button>
+                              ) : (
+                                  <span className="cr-icon-btn" title={t('ocfs2DeleteInPanel')} data-ocfs2-managed={sid}>
+                                      <span className="cr-ico" aria-hidden="true"><Icons.Lock /></span>
+                                  </span>
+                              )) : unread(sid) ? (
+                                  <span className="cr-icon-btn cr-dc-stor-wait" aria-disabled="true" title={t('ocfs2DeleteUnread')} data-ocfs2-unread={sid}>
+                                      <span className="cr-ico" aria-hidden="true"><Icons.Trash /></span>
+                                  </span>
+                              ) : (
+                                  <button type="button" className="cr-icon-btn cr-icon-danger" title={t('delete')} aria-label={t('delete')}
+                                      data-cr-dc-stor-delete={sid} onClick={() => onDelete(sid)}>
+                                      <span className="cr-ico" aria-hidden="true"><Icons.Trash /></span>
+                                  </button>
+                              )}
+                          </span>
+                      );
+                  } },
+            ];
+            return (
+                <section className="cr-dc-stor" data-cr-dc-storage="">
+                    <CrTable id="dc-storage" columns={columns} rows={list} rowKey={s => s.storage} rowHeight={30}
+                        searchable={list.length > 12} emptyText={t('crDcStorNone')} ariaLabel={t('crDcStorTitle')}
+                        toolbar={<span className="cr-table-title">{t('crDcStorTitle')}</span>}
+                        actions={(
+                            <>
+                                <button type="button" className="cr-icon-btn" onClick={onRefresh} title={t('refresh')} aria-label={t('refresh')}
+                                    data-cr-dc-stor-refresh="">
+                                    <span className="cr-ico" aria-hidden="true"><Icons.RefreshCw /></span>
+                                </button>
+                                <CrButton variant="primary" icon={<Icons.Plus />} onClick={onAdd} data-cr-dc-stor-add="">{t('crDcStorAdd')}</CrButton>
+                            </>
+                        )} />
+                    {onOpenOcfs2 && anyManaged && (
+                        <p className="cr-sb-fine cr-dc-stor-foot" data-cr-dc-ocfs2-link="">
+                            <span>{t('crDcStorOcfs2Foot')}</span>
+                            <CrButton variant="ghost" className="cr-btn-xs" icon={<Icons.Layers />} onClick={onOpenOcfs2}>{t('crDcStorOcfs2Open')}</CrButton>
+                        </p>
+                    )}
+                </section>
+            );
+        }
+
+        // multipathd on every node, as Datacenter > Storage reads it on Refresh: a figure the answer
+        // does not carry is "-", never 0
+        function crDcMpDaemon(n) {
+            if (!n || n.state === 'unknown') return ['neutral', 'mpNoAnswer'];
+            if (n.state === 'error') return ['error', 'mpNotReadable'];
+            if (n.running) return ['success', 'crDcMpRunning'];
+            if (n.installed) return ['warning', 'crDcMpStopped'];
+            return ['neutral', 'crDcMpAbsent'];
+        }
+        const crDcMpTone = (status) => (status === 'healthy' ? 'success' : status === 'degraded' ? 'warning' : 'error');
+
+        function CrDcMultipath({ status, loading, onRefresh, onSetup }) {
+            const { t } = useTranslation();
+            const [open, setOpen] = useState({});
+            const st = status && typeof status === 'object' ? status : null;
+            const sum = st && st.summary && typeof st.summary === 'object' ? st.summary : {};
+            const num = (v) => (crDcNum(v) ? v : null);
+            const fig = (v) => (num(v) === null ? '-' : v);
+            const total = num(sum.total_devices);
+            const degraded = num(sum.degraded_devices);
+            const failed = num(sum.failed_devices);
+            const nodes = st && st.nodes && typeof st.nodes === 'object' ? Object.keys(st.nodes).sort(crCompare).map(name => {
+                const n = st.nodes[name] && typeof st.nodes[name] === 'object' ? st.nodes[name] : {};
+                const devices = Array.isArray(n.devices) ? n.devices.filter(x => x && typeof x === 'object') : [];
+                return { ...n, name, devices };
+            }) : [];
+            const badge = !st || !total ? null
+                : failed ? <CrBadge tone="error">{crFill(t('crDcMpSomeFailed'), { n: failed })}</CrBadge>
+                    : degraded ? <CrBadge tone="warning">{crFill(t('crDcMpSomeDegraded'), { n: degraded })}</CrBadge>
+                        : <CrBadge tone="success">{t('crDcMpAllHealthy')}</CrBadge>;
+            const columns = [
+                { key: 'name', label: t('node'), width: 120, mono: true, render: n => n.name },
+                { key: 'daemon', label: t('crDcMpDaemon'), width: 150, sortValue: n => crDcMpDaemon(n)[1],
+                  render: n => { const d = crDcMpDaemon(n); return <CrBadge tone={d[0]}>{t(d[1])}</CrBadge>; } },
+                { key: 'pve', label: t('crDcMpByPve'), width: 130, sortValue: n => (n.managed_by_pve ? 0 : 1),
+                  render: n => (n.managed_by_pve
+                      ? <span title={t('mpManagedByPveHint')}><CrBadge tone="info" dot={false}>{t('mpManagedByPve')}</CrBadge></span>
+                      : <span className="cr-muted">-</span>) },
+                { key: 'devices', label: t('crDcMpDevices'), width: 80, align: 'right', sortValue: n => n.devices.length, render: n => n.devices.length },
+                { key: 'paths', label: t('crDcMpPaths'), flex: true, min: 120, sortable: false,
+                  render: n => {
+                      if (!n.devices.length) return <span className="cr-muted">-</span>;
+                      const a = n.devices.reduce((x, d) => x + (crDcNum(d.active_paths) ? d.active_paths : 0), 0);
+                      const all = n.devices.reduce((x, d) => x + (crDcNum(d.total_paths) ? d.total_paths : 0), 0);
+                      const tone = n.devices.some(d => d.status !== 'healthy' && d.status !== 'degraded') ? 'error'
+                          : n.devices.some(d => d.status === 'degraded') ? 'warning' : 'success';
+                      return <CrBadge tone={tone}>{crFill(t('crDcMpPathsOf'), { a, t: all })}</CrBadge>;
+                  } },
+            ];
+            const detail = (n) => (
+                <div className="cr-dc-mp-detail">
+                    {n.devices.length > 0 && (
+                        <table className="corp-datagrid cr-table cr-nn-table" aria-label={crFill(t('crDcMpDevicesOf'), { node: n.name })}>
+                            <thead>
+                                <tr><th>{t('crDcMpDevice')}</th><th>{t('mpWwid')}</th><th className="cr-right">{t('size')}</th><th>{t('crDcMpPaths')}</th></tr>
+                            </thead>
+                            <tbody>
+                                {n.devices.map((dev, i) => (
+                                    <tr key={`${dev.name}-${i}`}>
+                                        <td className="cr-mono">/dev/mapper/{dev.name}</td>
+                                        <td className="cr-mono" title={dev.by_id || dev.wwid || undefined}>{dev.wwid || '-'}</td>
+                                        <td className="cr-right">{crDcNum(dev.size_gb) ? `${dev.size_gb} GB` : '-'}</td>
+                                        <td><CrBadge tone={crDcMpTone(dev.status)}>{crFill(t('crDcMpPathsOf'), { a: fig(dev.active_paths), t: fig(dev.total_paths) })}</CrBadge></td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                    {n.error && <CrNcState id={`dc-mp-${n.name}`} kind="error">{String(n.error)}</CrNcState>}
+                    {!n.devices.length && !n.error && <p className="cr-muted">{t('crDcMpNoDevices')}</p>}
+                </div>
+            );
+            return (
+                <CrNcSection id="dc-mpath" title={t('crDcMpTitle')} desc={t('crDcMpDesc')} badge={badge}
+                    actions={(
+                        <>
+                            <CrButton icon={loading ? <span className="cr-spinner" /> : <Icons.RefreshCw />} onClick={onRefresh} disabled={loading}
+                                data-cr-dc-mp-refresh="">{t('refresh')}</CrButton>
+                            <CrButton variant={st && num(sum.nodes_with_multipath) === 0 ? 'primary' : 'default'} icon={<Icons.Zap />} onClick={onSetup}
+                                data-cr-dc-mp-setup="">{t('crDcMpSetup')}</CrButton>
+                        </>
+                    )}>
+                    {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" /> : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
+                        <div className="cr-dc-mp">
+                            <div className="cr-stat-row cr-dc-mp-stats">
+                                <CrStat id="mp-nodes" label={t('nodes')} value={fig(sum.nodes_with_multipath)} sub={t('crDcMpNodesWith')}
+                                    unit={num(sum.total_nodes) !== null ? `/ ${sum.total_nodes}` : null} />
+                                <CrStat id="mp-devices" label={t('crDcMpDevices')} value={fig(total)} />
+                                <CrStat id="mp-healthy" label={t('crDcHealthy')} value={fig(sum.healthy_devices)} />
+                                <CrStat id="mp-degraded" label={t('crDcDegraded')} value={fig(degraded)} tone={degraded ? 'warning' : undefined} />
+                                <CrStat id="mp-failed" label={t('crDcMpFailed')} value={fig(failed)} tone={failed ? 'error' : undefined} />
+                            </div>
+                            {Array.isArray(st.name_conflicts) && st.name_conflicts.length > 0 && (
+                                <CrNcState id="dc-mp-names" kind="warning">{t('mpNameConflict').replace('{names}', () => st.name_conflicts.join(', '))}</CrNcState>
+                            )}
+                            <CrTable id="dc-mpath-nodes" columns={columns} rows={nodes} rowKey={n => n.name} rowHeight={30}
+                                columnMenu={false} ariaLabel={t('crDcMpTitle')}
+                                onRowClick={n => setOpen(o => ({ ...o, [n.name]: !o[n.name] }))} expanded={open} renderExpanded={detail} />
+                        </div>
+                    )}
+                </CrNcSection>
+            );
+        }
