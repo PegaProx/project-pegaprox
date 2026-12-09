@@ -9,8 +9,9 @@ it since 5.1, which requirements.txt asks for.
   * nothing in PegaProx takes it out of a Transport's list
   * the status names a paramiko without it and a cryptography without ML-KEM as the reason
   * HTTPS: OpenSSL 3.5 and newer counts as post-quantum, older ones and LibreSSL do not, nor
-    does a Groups line of the OpenSSL configuration without the hybrid; behind a reverse proxy
-    it is up to that one; and nothing in PegaProx narrows the TLS groups
+    does a Groups line of the OpenSSL configuration without the hybrid, or for the HTTPS
+    PegaProx serves an ECDHParameters line; behind a reverse proxy it is up to that one; and
+    nothing in PegaProx narrows the TLS groups
 
 MK Dec 2026
 """
@@ -233,11 +234,30 @@ CONFIGS = {
     'a-module-key-that-starts-the-name': ('openssl_conf = init\n[init]\nssl = ssl_sect\n[ssl_sect]\n'
                                           'system_default = sys\n[sys]\nGroups = secp384r1\n', {},
                                           ('openssl.cnf', 'secp384r1')),
+    # a server takes ECDHParameters as a Groups line of one group where it stands; 'automatic'
+    # sets nothing, and a list fails the command, so the groups before it stay
+    'ecdhparameters-alone': (CHAIN + '[sys]\nECDHParameters = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'ecdhparameters-after-groups': (CHAIN + '[sys]\nGroups = X25519:secp384r1\nECDHParameters = secp384r1\n', {},
+                                    ('openssl.cnf', 'secp384r1')),
+    'ecdhparameters-in-any-case': (CHAIN + '[sys]\necdhparameters = secp384r1\n', {}, ('openssl.cnf', 'secp384r1')),
+    'groups-after-ecdhparameters': (CHAIN + '[sys]\nECDHParameters = secp384r1\nGroups = X25519\n', {},
+                                    ('openssl.cnf', 'X25519')),
+    'ecdhparameters-automatic': (CHAIN + '[sys]\nCurves = X25519\nECDHParameters = +automatic\n', {},
+                                 ('openssl.cnf', 'X25519')),
+    'ecdhparameters-automatic-alone': (CHAIN + '[sys]\nECDHParameters = Automatic\n', {}, None),
+    'ecdhparameters-a-list': (CHAIN + '[sys]\nGroups = secp384r1\nECDHParameters = X25519:secp256r1\n', {},
+                              ('openssl.cnf', 'secp384r1')),
 }
 
+# what a client context takes where it differs from a server: it never runs ECDHParameters
+CLIENT = {'ecdhparameters-alone': None, 'ecdhparameters-after-groups': ('openssl.cnf', 'X25519:secp384r1'),
+          'ecdhparameters-in-any-case': None}
 
-def _config(tmp_path, name):
+
+def _config(tmp_path, name, side='server'):
     main, others, want = CONFIGS[name]
+    if side == 'client':
+        want = CLIENT.get(name, want)
     for rel, text in others.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text)
@@ -245,12 +265,24 @@ def _config(tmp_path, name):
     return str(tmp_path / 'openssl.cnf'), want and (str(tmp_path / want[0]), want[1])
 
 
+@pytest.mark.parametrize('side', ['server', 'client'])
 @pytest.mark.parametrize('name', sorted(CONFIGS))
-def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name):
-    path, want = _config(tmp_path, name)
+def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name, side):
+    path, want = _config(tmp_path, name, side)
     monkeypatch.setenv('OPENSSL_CONF', path)
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
-    assert pq_kex._openssl_config_groups() == want
+    assert pq_kex._openssl_config_groups(server=side == 'server') == want
+
+
+def test_ecdhparameters_narrows_the_https_pegaprox_serves_not_the_one_it_calls(openssl_3_5, monkeypatch, tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\nECDHParameters = secp384r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    status = pq_kex.key_exchange_status()
+    assert status['https']['post_quantum'] is False and status['https']['reason'] == \
+        f'{main} sets the TLS groups to secp384r1, without X25519MLKEM768'
+    assert status['https_out']['post_quantum'] is True and status['https_out']['reason'] == ''
 
 
 def test_an_include_glued_to_its_path_reads_no_directory(monkeypatch, tmp_path):
@@ -301,7 +333,8 @@ srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 srv.load_cert_chain(sys.argv[1], sys.argv[2])
 cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 cli.check_hostname, cli.verify_mode = False, ssl.CERT_NONE
-cli.set_ecdh_curve('X25519')
+# the other end offers or takes X25519 alone: the side under test is left to the configuration
+(cli if sys.argv[3] == 'server' else srv).set_ecdh_curve('X25519')
 bios = [ssl.MemoryBIO() for _ in range(4)]
 s = srv.wrap_bio(bios[0], bios[1], server_side=True)
 c = cli.wrap_bio(bios[2], bios[3])
@@ -345,21 +378,24 @@ def tls_pair(tmp_path_factory):
 
 
 @pytest.mark.skipif(not ssl.OPENSSL_VERSION.startswith('OpenSSL 3'), reason='the probe reads an OpenSSL 3 configuration')
+@pytest.mark.parametrize('side', ['server', 'client'])
 @pytest.mark.parametrize('name', sorted(CONFIGS))
-def test_openssl_itself_takes_x25519_exactly_where_the_line_read_allows_it(tls_pair, monkeypatch, tmp_path, name):
+def test_openssl_itself_takes_x25519_exactly_where_the_line_read_allows_it(tls_pair, monkeypatch, tmp_path, name,
+                                                                          side):
     # the property, not the reader's idea of it: a TLS server under that configuration, with
-    # the OpenSSL of this host, takes a client that offers X25519 alone
+    # the OpenSSL of this host, takes a client that offers X25519 alone; a client under it gets
+    # through to a server that takes X25519 alone
     import subprocess
     import sys
-    path, want = _config(tmp_path, name)
+    path, want = _config(tmp_path, name, side)
     env = {k: v for k, v in os.environ.items() if not k.startswith('OPENSSL_')}
     env['OPENSSL_CONF'] = path
     out = subprocess.run([sys.executable, '-I', str(tls_pair / 'probe.py'), str(tls_pair / 'cert.pem'),
-                          str(tls_pair / 'key.pem')], env=env, capture_output=True, text=True, timeout=60)
+                          str(tls_pair / 'key.pem'), side], env=env, capture_output=True, text=True, timeout=60)
     took = out.stdout.strip()
     assert took in ('taken', 'refused'), out
     allowed = want is None or 'x25519' in want[1].lower().split(':')
-    assert (took == 'taken') is allowed, (name, want, took)
+    assert (took == 'taken') is allowed, (name, side, want, took)
 
 
 @pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,

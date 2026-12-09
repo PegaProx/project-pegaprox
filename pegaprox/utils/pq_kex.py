@@ -66,11 +66,14 @@ SSHD_CRYPTO_CHECK = (
 # MK Dec 2026 - openssl.cnf as OpenSSL's NCONF reads it. Only the section chain counts:
 # openssl_conf (default section) -> its ssl_conf module -> that section's system_default ->
 # the commands there, where the last Groups or Curves wins (names without regard to case, as
-# SSL_CONF reads a file). A key set twice in a section keeps the later value, and a .include is
-# read where it stands, the current section carried across it. Where OpenSSL would drop the
-# whole file (a line it refuses, a $variable with no value) or a value is quoted, escaped or
-# expanded, the answer is unknown rather than a value OpenSSL may not apply. Assumed: the other
-# modules of the openssl_conf section load.
+# SSL_CONF reads a file). For a server, ECDHParameters sets the groups the same way at its
+# place among them: one group, as 'automatic' and '+automatic' set nothing and a list with ':'
+# fails the command (cmd_ECDHParameters in ssl_conf.c); a client context never runs it. A key
+# set twice in a section keeps the later value, and a .include is read where it stands, the
+# current section carried across it. Where OpenSSL would drop the whole file (a line it
+# refuses, a $variable with no value) or a value is quoted, escaped or expanded, the answer is
+# unknown rather than a value OpenSSL may not apply. Assumed: the other modules of the
+# openssl_conf section load.
 _CONF_ALNUM = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_')
 _CONF_NAME = _CONF_ALNUM | frozenset('!.%&*+,/;?@^~|-')
 _CONF_QUOTES = '\'"`'
@@ -305,7 +308,7 @@ class _ConfReader:
             raise _Unsound(entry[0], f'{entry[1][:60]} has quotes, escapes or variables')
         return entry[1]
 
-    def groups(self):
+    def groups(self, server=True):
         got = self.sections['default'].get('openssl_conf')
         init = self.sections.get(self.plain(got)) if got else None
         mods = [v for k, v in (init or {}).items() if _conf_module(k) == 'ssl_conf']
@@ -323,16 +326,21 @@ class _ConfReader:
         for k, v in self.sections[self.plain(sysd)].items():
             if k.lower() in ('groups', 'curves'):
                 last = v
+            elif server and k.lower() == 'ecdhparameters':
+                one = self.plain(v)
+                if one.lower() not in ('automatic', '+automatic') and ':' not in one:
+                    last = v
         return (last[0], self.plain(last)) if last else None
 
 
-def _openssl_config_groups():
+def _openssl_config_groups(server=True):
     """(file, value) of the Groups or Curves line that applies to the TLS of the ssl module:
     the last one in the system_default section openssl_conf -> ssl_conf names, in the
     OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
-    file, and what that includes). None when none applies, and when the file is not there.
-    Such a line replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where
-    the answer cannot be told; nothing else."""
+    file, and what that includes); for a server context (`server`) an ECDHParameters line of
+    one group as well. None when none applies, and when the file is not there. Such a line
+    replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where the answer
+    cannot be told; nothing else."""
     start = os.environ.get('OPENSSL_CONF')
     if not start:
         cafile = ssl.get_default_verify_paths().openssl_cafile or ''
@@ -341,7 +349,7 @@ def _openssl_config_groups():
         return None
     r = _ConfReader(start)
     try:
-        return r.groups() if r.read(start) else None
+        return r.groups(server) if r.read(start) else None
     except _Unsound:
         raise
     except Exception as e:      # a diagnostic: what it does not expect is unknown, never a crash
@@ -361,17 +369,18 @@ def _groups_keep_hybrid(value):
     return want not in removed and (want in named or 'default' in named)
 
 
-def tls_offers_pq():
+def tls_offers_pq(server=True):
     """(True, '', ('', {})) where HTTPS through the ssl module offers X25519MLKEM768: OpenSSL
-    3.5 or newer, and no Groups line of the OpenSSL configuration that leaves it out. Else
-    (False, why, (code, values)), or (None, why, ...) where the configuration cannot be read
-    the way OpenSSL reads it. This reads the library and its configuration; it is not a
-    handshake. LibreSSL and others are not counted."""
+    3.5 or newer, and no Groups line of the OpenSSL configuration that leaves it out (for a
+    server context, `server`, no ECDHParameters line either). Else (False, why, (code,
+    values)), or (None, why, ...) where the configuration cannot be read the way OpenSSL
+    reads it. This reads the library and its configuration; it is not a handshake. LibreSSL
+    and others are not counted."""
     lib = ssl.OPENSSL_VERSION or ''
     if not (lib.startswith('OpenSSL ') and tuple(ssl.OPENSSL_VERSION_INFO[:3]) >= (3, 5, 0)):
         return False, f'{lib} has no ML-KEM; it takes OpenSSL 3.5 or newer', ('openssl_old', {'library': lib})
     try:
-        narrowed = _openssl_config_groups()
+        narrowed = _openssl_config_groups(server)
     except _Unsound as e:
         return None, f'whether {e.path} keeps {TLS_GROUP} cannot be told: {e}', \
             ('groups_unknown', {'file': e.path})
@@ -397,17 +406,21 @@ def key_exchange_status(behind_proxy=False):
                  post_quantum is None
       https_out  HTTPS from PegaProx to Proxmox VE, PBS and the other PegaProx instances
       ssh        SSH to the nodes"""
-    tls_pq, tls_why, (tls_code, tls_args) = tls_offers_pq()
-    out = {
-        # None: the OpenSSL configuration cannot be read the way OpenSSL reads it
-        'post_quantum': tls_pq,
-        'group': TLS_GROUP if tls_pq else None,
-        'library': ssl.OPENSSL_VERSION,
-        'reason': tls_why,
-        'reason_code': tls_code,
-        'reason_args': tls_args,
-    }
-    served = dict(out)
+    def tls(server):
+        pq, why, (code, args) = tls_offers_pq(server)
+        return {
+            # None: the OpenSSL configuration cannot be read the way OpenSSL reads it
+            'post_quantum': pq,
+            'group': TLS_GROUP if pq else None,
+            'library': ssl.OPENSSL_VERSION,
+            'reason': why,
+            'reason_code': code,
+            'reason_args': args,
+        }
+
+    # a server context and a client one: ECDHParameters narrows the first only
+    out = tls(False)
+    served = tls(True)
     if behind_proxy:
         served = {'post_quantum': None, 'group': None, 'library': None,
                   'reason': 'a reverse proxy in front serves HTTPS; what browsers get is up to it',
