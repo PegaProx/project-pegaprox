@@ -646,6 +646,11 @@ const items = [{ code: 'preallocation_exposes_writes', severity: 'critical', sto
 let told = 0;
 const P = (its, fixing) => ({ d: { domain: 'pp1', items: its }, sid: 'san-ds1', may: true, fixing, onFix: () => {} });
 const puts = () => asked.filter(a => a.method === 'PUT').map(a => [a.url, a.body]);
+// every PUT still waiting gets the answer, so a second one asked by mistake ends as well and the
+// count says so instead of the scenario waiting for ever
+const answerAll = async (status, body) => {
+    while (asked.some(a => a.method === 'PUT' && !a.answered)) await answer('/datastores/san-ds1/options', status, body);
+};
 // the fix lives with the domain: rendered here on its own, as the domain renders it again
 const Fix = () => useCrOcThinFix('c1', () => { told += 1; });
 async function scenario() {
@@ -658,18 +663,18 @@ async function scenario() {
     f = render(Fix, {});
     const running = f.of('san-ds1');
     // a second click while it runs asks nothing more
-    f.fix('san-ds1');
+    const twice = f.fix('san-ds1');
     await settle();
     const once = puts().length;
     // the panel that was clicked in plays no part in the answer: it counts and reads the status again
-    await answer('/datastores/san-ds1/options', 200, { success: true, datastore: {} });
-    await fixing;
+    await answerAll(200, { success: true, datastore: {} });
+    await Promise.all([fixing, twice]);
     f = render(Fix, {});
     const done = [f.of('san-ds1'), told];
     // a refusal waits with the domain for the panel to show it
     const again = f.fix('san-ds1');
     await settle();
-    await answer('/datastores/san-ds1/options', 500, { error: 'The storage could not be written.' });
+    await answerAll(500, { error: 'The storage could not be written.' });
     await again;
     f = render(Fix, {});
     const refused = f.of('san-ds1');
@@ -680,7 +685,8 @@ async function scenario() {
 }""")
     assert got['none'] is None
     assert got['seen'] == [True, 2, ['101 web1']]
-    assert got['running'] == {'busy': True, 'why': ''} and got['once'] == 1
+    assert got['running'] == {'busy': True, 'why': ''}
+    assert got['once'] == 1, 'a second click while the fix runs asked again'
     assert got['done'] == [{'busy': False, 'why': ''}, 1]
     assert got['puts'] == [['/api/clusters/c1/ocfs2/datastores/san-ds1/options', {'preallocation': 'metadata'}]] * 2
     assert got['refused'] == {'busy': False, 'why': 'The storage could not be written.'}

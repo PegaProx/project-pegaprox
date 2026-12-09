@@ -715,8 +715,11 @@ def test_a_former_heartbeat_lun_of_the_domain_is_offered_without_what_only_says_
     # only what says it carries that region goes; another signature, or one not named, stays
     assert got == [['deep_signature', ['ocfs2', 'LVM2_member']], ['deep_signature', None], ['lun_is_lvm_pv', None]]
     dlg = _fn(mod, 'CrOcHbAddDialog')
-    # the dialog lets it be picked; the form is the one of any other LUN
-    assert 'const pickable = (l) => l.eligible === true || !!crOcsFormer(l, d.domain);' in dlg
+    # the dialog lets it be picked while no refusal is left, and says it takes it back only then;
+    # the form is the one of any other LUN
+    assert 'const back = (l) => (crOcList(l.refusals).length ? null : crOcsFormer(l, d.domain));' in dlg
+    assert 'const pickable = (l) => l.eligible === true || !!back(l);' in dlg
+    assert 'const f = back(l);' in dlg
     assert 'const lun = shown.find(l => l.wwid === wwid && pickable(l)) || null;' in dlg
     assert 'disabled={!pickable(l)}' in dlg and 'l.eligible !== true' not in dlg
     assert "refusals: crOcsFormerRefusals(l.refusals)" in dlg
@@ -909,7 +912,7 @@ def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import _gets  # noqa: E402
 
 SPREAD = {'array-a': 1, 'array-b': 1, 'array-c': 1}
-FORMER, OTHER, FREE = wwid(0xa2), wwid(0xa3), wwid(0xa9)
+FORMER, OTHER, LEFT, FREE = wwid(0xa2), wwid(0xa3), wwid(0xa4), wwid(0xa9)
 FORMER_UUID = 'A2' * 16
 NO_LUNS = {'luns': [], 'nodes': {}, 'unread_clusters': [], 'unread_other_clusters': 0}
 
@@ -1006,7 +1009,10 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
         dict(_lun_entry(FORMER, 1024 ** 3, 's2', eligible=False, refusals=has_ocfs2(FORMER, 'ppexample012-hb2')),
              former_region={'uuid': FORMER_UUID, 'label': 'ppexample012-hb2', 'domain': 'ppexample012'}),
         dict(_lun_entry(OTHER, 1024 ** 3, 's3', eligible=False, refusals=has_ocfs2(OTHER, 'ppother000001-hb1')),
-             former_region={'uuid': 'B3' * 16, 'label': 'ppother000001-hb1', 'domain': 'ppother000001'})])
+             former_region={'uuid': 'B3' * 16, 'label': 'ppother000001-hb1', 'domain': 'ppother000001'}),
+        dict(_lun_entry(LEFT, 1024 ** 3, 's4', eligible=False, refusals=has_ocfs2(LEFT, 'ppexample012-hb4') + [
+            {'code': 'lun_is_lvm_pv', 'severity': 'refusal', 'node': 'node1', 'message': f'{LEFT} is an LVM PV on node1.'}]),
+             former_region={'uuid': 'A4' * 16, 'label': 'ppexample012-hb4', 'domain': 'ppexample012'})])
     three = [wwid(1), wwid(2), wwid(3)]
     take = _plan('heartbeat-add',
                  facts={'wwid': FORMER, 'label': 'ppexample012-hb2', 'size_bytes': 1024 ** 3, 'former_region': FORMER_UUID,
@@ -1056,6 +1062,17 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
     assert other.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
     assert 'cr-badge-error' in other.locator('[data-cr-oc-lun-badge] .cr-badge').get_attribute('class')
     assert other.locator(f'[data-cr-oc-lun-more="{OTHER}"]').inner_text().strip() == 'Details (1)'
+    # one of this domain with a refusal left (an LVM PV as well) is refused like any other LUN: no
+    # badge of its own, not offered, and nothing says it is taken back
+    left = dlg.locator(f'[data-cr-oc-lun="{LEFT}"]')
+    assert dlg.locator(f'[data-cr-oc-pick="{LEFT}"]').is_disabled()
+    assert dlg.locator(f'[data-cr-oc-former="{LEFT}"]').count() == 0
+    assert left.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
+    assert left.locator('[data-cr-oc-lun-badge] .cr-badge-error').inner_text().strip() == 'refused'
+    assert 'former heartbeat LUN' not in left.inner_text()
+    assert left.locator('[data-cr-oc-lun-why]').inner_text().strip() == 'an LVM physical volume'
+    assert left.locator(f'[data-cr-oc-lun-more="{LEFT}"]').inner_text().strip() == 'Details (1)'
+    assert left.locator('[data-cr-oc-item]').evaluate_all('xs => xs.map(x => x.dataset.crOcItem)') == ['lun_is_lvm_pv']
     assert dlg.locator(f'[data-cr-oc-pick="{FREE}"]').is_enabled()
     # a free LUN: free, and a click opens its paths per node, not "Details (0)"
     free = dlg.locator(f'[data-cr-oc-lun="{FREE}"]')
@@ -1063,6 +1080,9 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
     assert free.locator('[data-cr-oc-lun-badge]').inner_text().strip() == 'free'
     more = free.locator(f'[data-cr-oc-lun-more="{FREE}"]')
     assert more.inner_text().strip() == 'Paths' and 'Details' not in free.inner_text()
+    # its title lists the paths per node, one line each
+    title = more.get_attribute('title').split('\n')
+    assert len(title) == 3 and title[0] == 'node1: 2 of 2 paths'
     assert not free.locator('[data-cr-oc-paths="node1"]').is_visible()
     more.click()
     assert free.locator('[data-cr-oc-paths]').count() == 3 and free.locator('[data-cr-oc-paths="node1"]').is_visible()
