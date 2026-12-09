@@ -2303,6 +2303,20 @@ def pools_below(poolid, pools):
     return sorted(below)
 
 
+# the machine of a node's running kernel as Debian and the container templates name it
+_KERNEL_ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64', 'i686': 'i386', 'armv7l': 'armhf'}
+
+
+def node_arch(status_data):
+    """amd64, arm64, ... of a node from current-kernel.machine of its status (PVE 8.1 on), None
+    where the status names none"""
+    kernel = status_data.get('current-kernel') if isinstance(status_data, dict) else None
+    machine = kernel.get('machine') if isinstance(kernel, dict) else None
+    if not isinstance(machine, str) or not machine:
+        return None
+    return _KERNEL_ARCH.get(machine, machine)
+
+
 class PegaProxManager:
     """
     main cluster manager - NS
@@ -3928,6 +3942,7 @@ class PegaProxManager:
                             'pveversion': status_data.get('pveversion', ''),
                             'ksm': status_data.get('ksm', {}),
                             'kversion': status_data.get('kversion', ''),
+                            'arch': node_arch(status_data),
                             'maintenance_mode': in_maintenance,
                             'maintenance_task': maintenance_task,
                             'maintenance_acknowledged': maintenance_acknowledged,

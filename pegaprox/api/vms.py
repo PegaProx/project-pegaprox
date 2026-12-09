@@ -14524,7 +14524,10 @@ def cross_cluster_migrate_api():
 @bp.route('/api/clusters/<cluster_id>/nodes-status', methods=['GET'])
 @require_auth(perms=["node.view"])
 def get_cluster_nodes_status_api(cluster_id):
-    """Get list of nodes with status info - LW: alternative endpoint with more details"""
+    """Get list of nodes with status info - LW: alternative endpoint with more details
+
+    Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null
+    unknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none)."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -14549,7 +14552,12 @@ def get_cluster_nodes_status_api(cluster_id):
             'node': node_name,
             'status': status.get('status', 'unknown'),
             'cpu_percent': status.get('cpu_percent', 0),
-            'mem_percent': status.get('mem_percent', 0)
+            'mem_percent': status.get('mem_percent', 0),
+            # MK Dec 2026 - what the create dialog fits a guest to: the templates of the node's
+            # architecture, a memory hint
+            'mem_total': status.get('mem_total', 0),
+            'cpus': (status.get('cpuinfo') or {}).get('cpus'),
+            'arch': status.get('arch'),
         })
     
     return jsonify(nodes)
