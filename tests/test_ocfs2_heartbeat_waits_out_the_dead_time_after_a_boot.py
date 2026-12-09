@@ -14,6 +14,7 @@ and their datastores stand still until its heartbeat stops.
 
 MK Dec 2026
 """
+import hashlib
 import os
 import re
 
@@ -22,16 +23,33 @@ import pytest
 from _ocfs2_scripts import PKG, ScriptNode
 from pegaprox.core import ocfs2_files as F, ocfs2_state
 
+PAIR = 'run/pegaprox/ocfs2-san.pair'
+
 
 @pytest.fixture
 def node(tmp_path):
     n = ScriptNode(os.path.realpath(tmp_path))
     n.rec('sleep')
+    _checked(n)
     return n
+
+
+def _sums(node):
+    out = []
+    for rel in ('etc/pegaprox/ocfs2/domain.conf', 'etc/ocfs2/cluster.conf'):
+        with open(node.path(rel), 'rb') as fh:
+            out.append(hashlib.sha256(fh.read()).hexdigest())
+    return ' '.join(out)
+
+
+def _checked(node):
+    """The note the SAN unit leaves of the pair it checked, for the files there are now"""
+    node.f(PAIR, _sums(node) + '\n')
 
 
 def _o2cb(node, threshold):
     node.f('etc/default/o2cb', F.o2cb_defaults('ppq7w2e9r4t1', threshold))
+    _checked(node)
 
 
 def _wait(node, up):
