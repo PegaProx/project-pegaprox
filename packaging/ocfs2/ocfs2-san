@@ -497,6 +497,12 @@ reread() {
     log "domain.conf changed: waiting for the ${#hbs[@]} region LUN(s) it names now"
 }
 
+# the pair is hashed before either file is read: a file renamed in between shows in the first
+# round of the wait as a pair that changed, which reads both again and checks that they agree
+if [ -z "$MODE" ]; then
+    pair_sums
+    SEEN=$SUMS
+fi
 read_conf "$CONF" domain_key || die "$CONF_ERR"
 domain_format "$CONF" || die "$CONF_ERR"
 CLUSTER=${C[CLUSTER]:-}
@@ -559,8 +565,6 @@ read_cluster_conf "$host" || die "$CONF_ERR"
 # format 2 ties each LUN to its region: the ones cluster.conf does not name are no business
 # of this o2cb start
 region_list || die "$CONF_ERR"
-pair_sums
-SEEN=$SUMS
 
 GUARD=
 running=0
