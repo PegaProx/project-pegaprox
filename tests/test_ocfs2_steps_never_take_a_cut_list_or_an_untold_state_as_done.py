@@ -20,14 +20,14 @@ import re
 import pytest
 
 from pegaprox.core import ocfs2_steps as T
-from _ocfs2_node import CLUSTER, stub
+from _ocfs2_node import CLUSTER, dirs, stub
 from _ocfs2_scripts import STOREID, ScriptNode
 
 MP = f'/mnt/pve/{STOREID}'
 DROPIN = 'etc/systemd/system/o2cb.service.d/50-pegaprox.conf'
 HELD = 'run/pegaprox-ocfs2/o2cb-50-pegaprox.conf'
 STOPPABLE = 'run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf'
-KEPT = 'var/lib/pegaprox/ocfs2-sysctl-before'
+KEPT = 'var/lib/pegaprox-ocfs2/ocfs2-sysctl-before'
 
 
 @pytest.fixture
@@ -115,14 +115,14 @@ def test_a_drop_in_already_in_place_is_reloaded_all_the_same(node):
 def test_a_baseline_that_cannot_be_written_whole_stops_the_sysctl_action(node):
     node.f('etc/sysctl.d/90-pegaprox-ocfs2.conf', 'kernel.panic_on_oops = 1\nkernel.panic = 30\n')
     node.f('proc/sys/kernel/panic_on_oops', '0\n')
-    os.makedirs(node.path('var/lib/pegaprox'), exist_ok=True)
+    dirs(node.path('var/lib/pegaprox-ocfs2'))
     # a stub that notes its call without writing a byte
     stub(node.bin, 'sysctl', f'mkdir "{node.state}/sysctl-ran"\n')
     # a disk that takes no more data: files can be made, nothing written into them
     script = "trap '' XFSZ\nulimit -f 0\n" + T.script('units')
     res = _run(node, T.units(['sysctl']), script=script)
     assert not res['ok'] and 'could not be written' in res['error'], res
-    assert os.listdir(node.path('var/lib/pegaprox')) == []
+    assert os.listdir(node.path('var/lib/pegaprox-ocfs2')) == []
     assert not os.path.exists(os.path.join(node.state, 'sysctl-ran'))
 
 

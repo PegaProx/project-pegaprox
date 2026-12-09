@@ -616,7 +616,8 @@ IMAGE_FILES = {'images/101/vm-101-disk-0.qcow2': 2 * GIB + 196608, 'chain/images
 REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', 'cat', 'find', 'sha256sum',
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
 _ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
-                     r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/log/pegaprox|dlm|run/qemu-server)/')
+                     r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/lib/pegaprox-ocfs2|var/log/pegaprox|dlm'
+                     r'|run/qemu-server)/')
 
 
 def dirs(path):
@@ -642,6 +643,36 @@ def _write(path, text='', mode=None):
 
 def stub(bindir, name, body):
     _write(os.path.join(bindir, name), '#!/bin/sh\n' + textwrap.dedent(body), 0o755)
+
+
+# the PegaProx package's service user
+PACKAGE_UID = 999
+
+
+def package_layout(node):
+    """/var/lib/pegaprox of `node` as the PegaProx package leaves it on a node that runs it too:
+    0750 and its service user's. The test owns every file, so stand-ins of stat and find (what
+    the scripts, the steps and the probe ask about an owner) give that one directory the
+    service user's uid. Returns its path."""
+    d = os.path.join(node.root, 'var/lib/pegaprox')
+    dirs(d)
+    os.chmod(d, 0o750)
+    for tool, which in (('stat', '"$last"'), ('find', '"$1"')):
+        # over a stand-in the node has already (block devices for stat), not instead of it
+        own = os.path.join(node.bin, tool)
+        if os.path.exists(own):
+            os.rename(own, own + '-before')
+            own += '-before'
+        else:
+            own = os.path.join(node.real, tool)
+        stub(node.bin, tool, f'''\
+            for last; do :; done
+            case {which} in
+              */var/lib/pegaprox) "{own}" "$@" | sed 's/^[0-9][0-9]*/{PACKAGE_UID}/' ;;
+              *) exec "{own}" "$@" ;;
+            esac
+        ''')
+    return d
 
 
 class NodeRoot:
@@ -829,10 +860,10 @@ EOF
         peers = ' '.join(str(n) for nm, (_ip, n) in NODES.items() if nm != name)
         self.f('sys/kernel/debug/o2net/connected_nodes', peers + ' \n')
         self.f('run/pegaprox-ocfs2/hbwatch', '\n'.join(hbwatch_lines(i)) + '\n')
-        self.f('var/lib/pegaprox/ocfs2-trim/ocfsdata.state',
+        self.f('var/lib/pegaprox-ocfs2/ocfs2-trim/ocfsdata.state',
                f'FORMAT=1\nSTOREID=ocfsdata\nAT={CLOCK - 3600}\nRESULT=done\nLAST_AT={CLOCK - 3600}\n'
                'LAST_BY=node2\nLAST_BYTES=91697037312\nERROR=\n')
-        self.f('var/lib/pegaprox/ocfs2-fsck-ocfsdata.result',
+        self.f('var/lib/pegaprox-ocfs2/ocfs2-fsck-ocfsdata.result',
                f'FORMAT=1\nSTATE=done\nOFFLINE_ID=00112233aabbccdd\nMODE=check\nNODE=node2\nSTART={CLOCK - 900}\n'
                f'END={CLOCK - 600}\nRC=0\nREASON=\n')
         self.f('proc/uptime', '4711.25 9100.00\n')

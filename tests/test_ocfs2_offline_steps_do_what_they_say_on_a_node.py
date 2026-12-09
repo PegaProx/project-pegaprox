@@ -19,12 +19,15 @@ import os
 import pytest
 
 from pegaprox.core import ocfs2_steps as T
-from _ocfs2_node import CLUSTER, DATA, DATA_UUID, dm_of
+from _ocfs2_node import CLUSTER, DATA, DATA_UUID, dm_of, package_layout
 from _ocfs2_scripts import STOREID, ScriptNode, store_conf_v2
 
 OID = '0123456789abcdef'
 UNIT = f'pegaprox-ocfs2-fsck@{STOREID}.service'
-RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
+RESULT = f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result'
+# where node bundles before 13 left it
+OLD_RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
+LINES = f'FORMAT=1\nSTATE=done\nOFFLINE_ID={OID}\nMODE=check\nNODE=node1\nSTART=1\nEND=2\nRC=0\nREASON=\n'
 
 
 @pytest.fixture
@@ -190,6 +193,28 @@ def test_the_status_reads_the_result_and_the_log(node):
     # a result of another hold is no answer for this one
     other = T.fsck('status', STOREID, offline_id='fedcba9876543210')
     assert _run(node, other)['ours'] is False
+
+
+def test_a_result_an_older_bundle_left_counts_while_root_alone_can_change_its_directory(node):
+    node.f(OLD_RESULT, LINES)
+    res = _run(node, _status())
+    assert res['ok'] and res['ours'] and res['result']['STATE'] == 'done', res
+    # the one in the state directory comes first
+    node.f(RESULT, LINES.replace('RC=0', 'RC=1'))
+    assert _run(node, _status())['result']['RC'] == '1'
+
+
+@pytest.mark.parametrize('where,how', [('var/lib/pegaprox-ocfs2', 0o777), ('var/lib/pegaprox', 0o770),
+                                       ('var/lib/pegaprox', 'package')], ids=['state-777', 'old-770', 'old-package'])
+def test_a_result_in_a_directory_another_user_can_change_is_none(node, where, how):
+    # what that user could put there: STATE=done with the id of the hold, which anyone reads
+    node.f(f'{where}/ocfs2-fsck-{STOREID}.result', LINES)
+    if how == 'package':
+        package_layout(node)
+    else:
+        os.chmod(node.path(where), how)
+    res = _run(node, _status())
+    assert res['ok'] and res['result'] is None and not res['ours'], res
 
 
 def test_a_result_line_the_unit_never_writes_fails_the_status(node):
