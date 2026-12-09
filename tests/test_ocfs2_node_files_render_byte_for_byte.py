@@ -8,7 +8,12 @@
   * the canonical configfs text, domain.conf, <storeid>.conf and the fstab line
   * every value is checked again: an IPv6 address, a newline, a shell word, a second node
     with the same number, a storage id PegaProx keeps for itself are refused
-  * the bundle carries one version in every file and one sha256 over all of them
+  * the bundle carries one version in every file and one sha256 over all of them; the version
+    is 4 since the SAN unit reads a region list rewritten while it waits (3 brought its rescans
+    and the stop before blk-availability), and every unit a node runs has its way up in
+    NODE_UNITS
+  * a node script that changes without a new version fails here: a node that ran the old one
+    would read as current by its number while its stamp says otherwise
 
 MK Nov 2026
 """
@@ -80,7 +85,8 @@ def test_the_hash_of_cluster_conf_does_not_depend_on_the_order_of_the_rows():
     # the regions keep the order o2cb learnt them in, which a sort would change
     swapped = F.cluster_conf(CLUSTER, NODE_ROWS, [REGIONS[2], REGIONS[0], REGIONS[1]])
     assert re.findall(r'region = (\w+)', swapped) == [REGIONS[2], REGIONS[0], REGIONS[1]]
-    assert F.generation(dict(name=CLUSTER, nodes=NODE_ROWS, hb_luns=[{'region': r} for r in REGIONS])) == F.sha256(a)
+    regions = [{'wwid': w, 'uuid': r, 'position': i} for i, (w, r) in enumerate(zip(HB, REGIONS), 1)]
+    assert F.generation(dict(name=CLUSTER, nodes=NODE_ROWS, regions=regions)) == F.sha256(a)
 
 
 @pytest.mark.parametrize('rows, field', [
@@ -172,10 +178,23 @@ def test_the_fstab_line_names_the_lun_by_wwid_and_orders_the_mount_before_the_gu
     line = F.fstab_line('ocfsdata', DATA, 4096)
     assert line == (f'/dev/disk/by-id/dm-uuid-mpath-{DATA} /mnt/pve/ocfsdata ocfs2 _netdev,noauto,noatime,nointr,'
                     'errors=remount-ro,localalloc=4096,x-systemd.requires=o2cb.service,x-systemd.after=o2cb.service,'
-                    'x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service 0 0')
+                    'x-systemd.before=pve-guests.service,x-systemd.before=pve-ha-lrm.service,X-fstrim.notrim 0 0')
     for la in (0, 32769, '4096', None):
         with pytest.raises(F.Ocfs2FilesError):
             F.fstab_line('ocfsdata', DATA, la)
+
+
+def test_an_fstab_line_of_an_older_pegaprox_is_no_line_it_sends():
+    # the trim marker keeps the node's own fstrim.timer off the volume; a line without it
+    # is what "Update node scripts" replaces, never what a manifest carries
+    line = F.fstab_line('ocfsdata', DATA, 4096)
+    assert F._fstab_fields('ocfsdata', line) == line
+    for old in (line.replace(',X-fstrim.notrim', ''), line.replace(',X-fstrim.notrim', ',x-fstrim.notrim'),
+                line.replace('X-fstrim.notrim', 'X-fstrim.notrim,discard')):
+        with pytest.raises(F.Ocfs2FilesError, match='options other than'):
+            F._fstab_fields('ocfsdata', old)
+        with pytest.raises(F.Ocfs2FilesError):
+            F.manifest(fstab_set={'ocfsdata': old})
 
 
 @pytest.mark.parametrize('storeid', ['domain', 'bundle', 'a', '-x', 'x/../y', 'x y', 'ocfs data', 'x' * 65])
@@ -191,15 +210,16 @@ def test_a_storage_id_that_is_none_or_one_pegaprox_keeps_is_refused(storeid):
 
 def test_the_domain_and_datastore_files_come_from_the_rows_of_the_database():
     domain = {'name': CLUSTER, 'threshold': 61, 'nodes': NODE_ROWS,
-              'hb_luns': [{'wwid': w, 'array': 'a', 'region': r} for w, r in zip(HB, REGIONS)]}
+              'regions': [{'wwid': w, 'uuid': r, 'role': 'heartbeat', 'position': i}
+                          for i, (w, r) in enumerate(zip(HB, REGIONS), 1)]}
     files = F.domain_files(domain, ha_maintenance=False)
     assert set(files) == {F.CLUSTER_CONF, F.O2CB_DEFAULTS, F.DOMAIN_CONF}
     assert files[F.CLUSTER_CONF] == F.cluster_conf(CLUSTER, NODE_ROWS, REGIONS)
     assert f'CONF_SHA256={F.sha256(files[F.CLUSTER_CONF])}' in files[F.DOMAIN_CONF]
     assert f'CONFIGFS_SHA256={F.sha256(F.configfs_text(CLUSTER, 61, NODE_ROWS, REGIONS))}' in files[F.DOMAIN_CONF]
-    # before mkfs no heartbeat LUN has a region: nothing to write yet
+    # a domain without a region has nothing to write yet
     with pytest.raises(F.Ocfs2FilesError):
-        F.domain_files(dict(domain, hb_luns=[{'wwid': w, 'array': 'a'} for w in HB]))
+        F.domain_files(dict(domain, regions=[]))
     conf, line = F.datastore_files(CLUSTER, {'storeid': 'ocfsdata', 'wwid': DATA, 'fs_uuid': DATA_UUID,
                                              'size_bytes': 5 * 1024 ** 3, 'localalloc_mb': 256})
     assert list(conf) == ['/etc/pegaprox/ocfs2/ocfsdata.conf'] and 'MIN_SIZE=5368709120\n' in conf[
@@ -210,8 +230,31 @@ def test_the_domain_and_datastore_files_come_from_the_rows_of_the_database():
         F.cluster_conf(CLUSTER, CLUSTER_NODES, REGIONS)
 
 
+# the sha256 of each bundle version as it ships. A change to a file of packaging/ocfs2 that
+# BUNDLE_FILES names: raise the version line in every one of them and put the new sum here
+SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e',
+           4: '59b01b33327143c0f90f5c1f077248ff3ff9188ce251976f1f264dfbd42b65a5',
+           5: '7a4168aacd20840c7ab748f17ec16fc667a82ce396a74f23ef8bbd1d5273cf13',
+           6: '900bfb3e45396d31dcb7419df0a61b3e693bfe246c2524a3f80d6d75d3efb88f',
+           7: '268d313583b7149a174314d0430507406552512381e66862ea8d20fdfb7a2589',
+           8: 'a0eb3919e7963c6d741f5431ca11c85ea9a039fca6fe54c66b9ae2bd9145c92e',
+           9: 'e7c2051afc47ccdfd27414e4ebffca01db7e4b538fce3593c4cacb535877eec7',
+           10: '896aa33b53965e87e7b10947e2d2bca9abd06a45fe65b2d2bb47f2a9ac7b597e',
+           11: 'ea2e8686f78650302c34171652f3ec895fd2272325ef955bafaadb475e8c7440',
+           12: '19671fd5b44d6c2d4b0e3e0c7ee941238f8706c9d5289e0e88a7c942596ce7dd'}
+
+
+def test_a_changed_node_script_comes_with_a_new_version():
+    b = F.bundle()
+    assert b['version'] in SHIPPED, f"bundle version {b['version']} has no sha256 here yet: {b['sha256']}"
+    assert b['sha256'] == SHIPPED[b['version']], \
+        f"packaging/ocfs2 changed under version {b['version']}: raise the version and record {b['sha256']}"
+    assert b['version'] == max(SHIPPED)
+
+
 def test_the_bundle_has_one_version_in_every_file_and_one_sha256():
     b = F.bundle()
+    assert b['version'] == 12
     assert len(b['files']) == len(F.BUNDLE_FILES) and re.fullmatch(r'[0-9a-f]{64}', b['sha256'])
     for src, path, mode in F.BUNDLE_FILES:
         with open(os.path.join(F.packaging_dir(), src), 'rb') as fh:
@@ -231,17 +274,46 @@ def test_a_bundle_file_without_its_version_or_with_another_is_refused(tmp_path, 
         with open(os.path.join(F.packaging_dir(), src), 'rb') as a, open(tmp_path / src, 'wb') as b:
             b.write(a.read())
     monkeypatch.setattr(F, 'packaging_dir', lambda: str(tmp_path))
-    assert F.bundle()['version'] == 1
-    text = (tmp_path / 'ocfs2-gate').read_text().replace('node bundle 1', 'node bundle 2')
+    v = F.bundle()['version']
+    text = (tmp_path / 'ocfs2-gate').read_text().replace(f'node bundle {v}', f'node bundle {v + 1}')
     (tmp_path / 'ocfs2-gate').write_text(text)
     with pytest.raises(F.Ocfs2FilesError, match='different versions'):
         F.bundle()
-    (tmp_path / 'ocfs2-gate').write_text(text.replace('# PegaProx OCFS2 node bundle 2\n', ''))
+    (tmp_path / 'ocfs2-gate').write_text(text.replace(f'# PegaProx OCFS2 node bundle {v + 1}\n', ''))
     with pytest.raises(F.Ocfs2FilesError, match='no version line'):
         F.bundle()
     os.unlink(tmp_path / 'ocfs2-gate')
     with pytest.raises(F.Ocfs2FilesError, match='not part of this install'):
         F.bundle()
+
+
+def _sections(src):
+    with open(os.path.join(F.packaging_dir(), src)) as fh:
+        return re.findall(r'^\[([A-Za-z]+)\]$', fh.read(), re.M)
+
+
+def test_every_unit_a_node_runs_has_its_way_up_and_no_other_is_listed():
+    shipped = {src for src, _p, _m in F.BUNDLE_FILES}
+    names = [u for u, _how in F.NODE_UNITS]
+    assert len(set(names)) == len(names)
+    assert {how for _u, how in F.NODE_UNITS} <= set(F.NODE_UNIT_MODES)
+    # every unit of the bundle that can be enabled, templates aside, is brought up; a unit only
+    # ever started by another (its timer, a job) is not
+    installable = {s for s in shipped if s.endswith(('.service', '.timer')) and '@' not in s
+                   and 'Install' in _sections(s)}
+    assert set(names) == installable
+    assert dict(F.NODE_UNITS)['pegaprox-ocfs2-hbwatch.service'] == 'restart-on-update'
+    assert dict(F.NODE_UNITS)['pegaprox-ocfs2-trim.timer'] == 'enable-now'
+    for u in ('pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-retry.service'):
+        assert u in shipped and 'Install' not in _sections(u)
+    # the new files reach the nodes with the rest of the bundle, with the modes the installer gives
+    for path, mode in (('/usr/lib/pegaprox/ocfs2-hbwatch', 0o755), ('/usr/lib/pegaprox/ocfs2-fsck', 0o755),
+                       ('/usr/lib/pegaprox/ocfs2-trim', 0o755),
+                       ('/etc/systemd/system/pegaprox-ocfs2-hbwatch.service', 0o644),
+                       ('/etc/systemd/system/pegaprox-ocfs2-fsck@.service', 0o644),
+                       ('/etc/systemd/system/pegaprox-ocfs2-trim.service', 0o644),
+                       ('/etc/systemd/system/pegaprox-ocfs2-trim.timer', 0o644)):
+        assert F.ALLOWED[path] == mode and path in F.bundle_files()
 
 
 def test_the_manifest_names_each_record_once_and_only_allowed_paths():

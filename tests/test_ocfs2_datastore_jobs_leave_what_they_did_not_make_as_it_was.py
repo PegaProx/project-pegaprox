@@ -6,7 +6,8 @@ the fake cluster of _ocfs2_flows.
     the admin had disabled stays disabled when the removal is taken back
   * mounting the missing nodes does not take another OCFS2 at the mountpoint for the
     datastore
-  * a node whose systemd did not reload the new node scripts is not done
+  * a node whose systemd did not reload the new node scripts is not done, and the reload has
+    its line in the job log like every other step the plan lists
   * the HA maintenance option renders domain.conf from the row as it is under the claim
   * the switch turned off while the LUN is checked before mkfs stops mkfs, for a datastore
     and for a heartbeat LUN
@@ -20,9 +21,13 @@ MK Nov 2026
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import (CID, DOMAIN_PARAMS, WITH_DATASTORE, Cluster, db_domain, make_env, plan,
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import (CID, WITH_DATASTORE, Cluster, db_domain, make_env, plan,
                           run_job)
 from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_state
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
 
 NEW = {'wwid': N.FREE, 'storeid': 'ocfsnew', 'slots': 0, 'snapshot_mode': 'internal'}
 OTHER = 'iqn.2005-10.org.example:other@192.0.2.60:3260'
@@ -168,6 +173,19 @@ def test_a_node_whose_systemd_did_not_reload_the_new_scripts_is_not_done(env):
     assert row['state'] == 'partial', row
     assert 'node2' in row['error'] and 'node1' not in row['error'] and 'node3' not in row['error']
     assert [s for s in row['steps'] if s['step'] == 'reload' and s['state'] == 'failed']
+    assert [s['message'] for s in row['steps'] if s['step'] == 'reload' and s['state'] == 'ok'] == \
+        ['systemd reloaded on node1, node3']
+
+
+def test_each_step_the_plan_lists_has_its_line_in_the_job_log(env):
+    for node in env.c.nodes.values():
+        node.files[F.BUNDLE_CONF] = node.files[F.BUNDLE_CONF].replace('VERSION=', 'VERSION=0')
+    steps = [s['id'] for s in plan(env, 'scripts-update', {}).public()['steps']]
+    row = run_job(env, 'scripts-update', {})
+    assert row['state'] == 'done', row
+    ok = {s['step']: s['message'] for s in row['steps'] if s['state'] == 'ok'}
+    assert set(steps) <= set(ok), (steps, row['steps'])
+    assert ok['reload'] == 'systemd reloaded on node1, node2, node3'
 
 
 # --- domain options ------------------------------------------------------------------------------
@@ -223,7 +241,8 @@ def test_the_switch_turned_off_while_the_lun_is_checked_stops_mkfs_of_a_heartbea
     _off_after_recheck(monkeypatch)
     row = run_job(e, 'domain-create', DOMAIN_PARAMS)
     assert row['state'] == 'failed' and row['error'].startswith(J.SWITCHED_OFF), row
-    assert _failed_at(row) == 'mkfs_hb1'
+    # the datastore LUN of the domain is the first one checked and formatted
+    assert _failed_at(row) == 'mkfs'
     assert e.c.called('mkfs') == [] and not e.c.formatted
     assert ocfs2_state.list_domains(CID) == []
 

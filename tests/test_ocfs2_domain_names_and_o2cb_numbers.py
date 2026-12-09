@@ -15,6 +15,7 @@
 
 MK Nov 2026
 """
+import hashlib
 import re
 import secrets
 
@@ -25,8 +26,10 @@ from pegaprox.core import ocfs2_state as st
 
 
 def _domain(name, cluster_id='c1'):
-    st.insert_domain(cluster_id, name, threshold=31, hb_luns=[{'wwid': '36001405' + name[2:].rjust(25, '0'),
-                                                              'array': 'array-1'}])
+    region = hashlib.sha256(name.encode()).hexdigest()[:32].upper()
+    st.insert_domain(cluster_id, name, threshold=31, nodes=[],
+                     luns=[{'wwid': '36001405' + name[2:].rjust(25, '0'), 'uuid': region, 'role': 'heartbeat',
+                            'array_key': 'array-1', 'array_source': 'admin'}])
 
 
 # --- a) names ------------------------------------------------------------------------------

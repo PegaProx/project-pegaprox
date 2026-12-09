@@ -181,8 +181,9 @@ def test_an_end_the_database_never_takes_gives_up_after_a_few_tries(on, monkeypa
 # --- the rows of a domain ----------------------------------------------------------------------
 
 def _domain(name=NAME, cid=CID, nodes=None, **kw):
-    S.insert_domain(cid, name, threshold=31, hb_luns=[{'wwid': HB if name == NAME else HB[:-2] + 'e2',
-                                                       'array': 'a', 'region': 'A' * 32 if name == NAME else 'B' * 32}],
+    S.insert_domain(cid, name, threshold=31, luns=[{'wwid': HB if name == NAME else HB[:-2] + 'e2',
+                                                    'uuid': 'A' * 32 if name == NAME else 'B' * 32, 'role': 'heartbeat',
+                                                    'array_key': 'a', 'array_source': 'admin'}],
                     nodes=nodes if nodes is not None else [{'node': 'node1', 'number': 1, 'ip': '192.0.2.11'},
                                                            {'node': 'node2', 'number': 2, 'ip': '192.0.2.12'}], **kw)
 

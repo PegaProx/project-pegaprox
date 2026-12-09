@@ -7,8 +7,8 @@ A pending aio change counts only after a stop and start.
 Several PVE storages can point into one OCFS2 mount (one at the mountpoint, one in a sub
 directory with snapshots as volume chains). Each is checked: is_mountpoint must name the
 OCFS2 mount, or Proxmox VE writes into the empty directory of an unmounted mountpoint;
-preallocation must be off to stay thin; shared, content, nodes, and Proxmox VE 9 for volume
-chains.
+its preallocation is told as information (a warning next to volume chains); shared,
+content, nodes, and Proxmox VE 9 for volume chains. discard=on is fine on OCFS2.
 
 MK Nov 2026
 """
@@ -23,7 +23,9 @@ V93 = {'node1': (9, 3, 1), 'node2': (9, 3, 1), 'node3': (9, 3, 1)}
 
 
 def scan(config, kind='qemu', pending=None):
-    return E.disk_scan([{'node': 'node1', 'vmid': 101, 'type': kind, 'config': config, 'pending': pending}], ON)
+    # the items of one disk; the counted hints per storage have a test of their own
+    return [i for i in E.disk_scan([{'node': 'node1', 'vmid': 101, 'type': kind, 'config': config,
+                                     'pending': pending}], ON) if 'count' not in i]
 
 
 def test_both_storages_on_the_mount_are_found_and_nothing_else():
@@ -79,13 +81,13 @@ def test_a_pending_fix_still_needs_a_stop_and_start():
     assert item['severity'] == 'critical' and item['pending_fix'] is True and 'pending' in item['message']
 
 
-def test_discard_on_is_a_warning_and_a_cdrom_or_another_storage_is_not_looked_at():
+def test_discard_on_is_fine_and_a_cdrom_or_another_storage_is_not_looked_at():
     items = scan({'scsi0': 'ocfschain:101/vm-101-disk-0.qcow2,aio=native,discard=on,iothread=1,size=10G',
                   'ide2': 'ocfsdata:101/vm-101-cloudinit.qcow2,media=cdrom',
                   'scsi1': 'local-lvm:vm-101-disk-1,size=4G',
                   'unused0': 'ocfsdata:101/vm-101-disk-9.qcow2',
                   'net0': 'virtio=BC:24:11:00:00:01,bridge=vmbr0', 'memory': 2048})
-    assert [(i['code'], i['disk'], i['severity']) for i in items] == [('disk_discard_on', 'scsi0', 'warning')]
+    assert items == []
 
 
 def test_containers_and_drives_that_take_no_aio():
@@ -114,7 +116,8 @@ def codes(found, severity=None):
 def test_the_storages_as_the_wizard_creates_them_raise_only_information():
     found = items(STORAGES)
     assert codes(found) == {('snapshots_internal', 'ocfsdata'), ('snapshots_volume_chain', 'ocfschain'),
-                            ('storages_share_mount', None)}
+                            ('storages_share_mount', None), ('storage_preallocation_mode', 'ocfsdata'),
+                            ('storage_preallocation_mode', 'ocfschain')}
 
 
 def _with(sid, **change):
@@ -140,8 +143,16 @@ def _with(sid, **change):
     # waits for a mount that never comes: never active, but nothing is written either
     ('ocfschain', {'is_mountpoint': 'yes'}, 'storage_mountpoint_wrong_path', 'warning'),
     ('ocfschain', {'is_mountpoint': '/mnt/pve/ocfsdata/chain'}, 'storage_mountpoint_wrong_path', 'warning'),
-    ('ocfsdata', {'preallocation': None}, 'storage_preallocation', 'warning'),
-    ('ocfsdata', {'preallocation': 'full'}, 'storage_preallocation', 'warning'),
+    # a choice of the datastore; drift from it is the data path part's to tell. Metadata (PVE's
+    # own default when the key is left out), falloc and full give each image its full length:
+    # a note. Thin images grow, which the current kernels can lose writes of
+    ('ocfsdata', {'preallocation': None}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'metadata'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'falloc'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'full'}, 'storage_preallocation_mode', 'info'),
+    ('ocfsdata', {'preallocation': 'off'}, 'preallocation_exposes_writes', 'critical'),
+    ('ocfschain', {'preallocation': 'falloc'}, 'storage_falloc_chain', 'warning'),
+    ('ocfschain', {'preallocation': 'full'}, 'storage_falloc_chain', 'warning'),
     ('ocfsdata', {'shared': None}, 'storage_not_shared', 'warning'),
     ('ocfsdata', {'content': 'images,rootdir,backup'}, 'storage_content_unsupported', 'warning'),
     ('ocfsdata', {'nodes': 'node1,node2,node3,node4'}, 'storage_nodes_outside_domain', 'warning'),

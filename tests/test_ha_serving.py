@@ -1122,9 +1122,19 @@ LEADER_VIEWS = {
     '/api/timeline': f'/api/timeline?cluster={CID}',
     '/api/timeline/evidence': f'/api/timeline/evidence?clusters={CID}',
     '/api/clusters/<cluster_id>/ocfs2/status': f'/api/clusters/{CID}/ocfs2/status',
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/volumes':
+        f'/api/clusters/{CID}/ocfs2/datastores/ocfsdata/volumes',
     '/api/clusters/<cluster_id>/ocfs2/plan': f'/api/clusters/{CID}/ocfs2/plan?op=scripts-update',
     '/api/clusters/<cluster_id>/ocfs2/jobs': f'/api/clusters/{CID}/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>': f'/api/clusters/{CID}/ocfs2/jobs/0123456789abcdef',
+    '/api/ocfs2/kernels': '/api/ocfs2/kernels',
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone': f'/api/clusters/{CID}/ocfs2/fast-clone?node=node1&vmid=100',
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone/<job_id>':
+        f'/api/clusters/{CID}/ocfs2/fast-clone/0123456789abcdef',
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>':
+        f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef',
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>/download':
+        f'/api/clusters/{CID}/ocfs2/support-bundles/0123456789abcdef/download',
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history':
         f'/api/clusters/{CID}/nodes/n1/disks/smart-history?key=serial:d1&hours=48',
 }

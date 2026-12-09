@@ -25,9 +25,13 @@ MK Nov 2026
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import (CID, DOMAIN_PARAMS, PLAIN, WITH_DATASTORE, Cluster, FakeShell, db_domain, make_env,
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import (CID, PLAIN, WITH_DATASTORE, Cluster, FakeShell, db_domain, make_env,
                           pegaprox_files, plan, run_job)
 from pegaprox.core import ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_state, ocfs2_steps
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
 
 NOTED = {'o2cb': 'enabled', 'ocfs2': 'masked'}
 CHANGES = ('install', 'apt:', 'mkfs', 'region', 'units:')
@@ -90,6 +94,8 @@ def test_a_domain_made_and_torn_down_leaves_the_units_as_they_were(db, monkeypat
     _set(env.c.nodes['node1'], 'enabled', 'masked')
     assert run_job(env, 'domain-create', dict(DOMAIN_PARAMS, packages=True))['state'] == 'done'
     name = ocfs2_state.list_domains(CID)[0]['name']
+    # its datastore first; the LUN stays a heartbeat LUN and goes with the domain
+    assert run_job(env, 'datastore-delete', {'storeid': 'ocfsdata', 'keep_as_heartbeat': True})['state'] == 'done'
     assert [s['id'] for s in plan(env, 'domain-delete', {}).steps][-2:] == ['database', 'unit-states']
     row = run_job(env, 'domain-delete', {})
     assert row['state'] == 'done', row
@@ -144,7 +150,7 @@ def test_a_node_that_could_not_take_its_note_is_left_alone(db, monkeypatch):
     {('node1', 'install'): ['read-only file system']},
     {('node1', 'mkfs'): 'mkfs.ocfs2 failed'},
     {('node1', 'region'): 'o2cb add-heartbeat failed'},
-    {('node2', 'units:start:pegaprox-ocfs2-san.service'): 'a heartbeat LUN is gone'},
+    {('node2', 'units:san-start'): 'a heartbeat LUN is gone'},
 ], ids=['units', 'files', 'mkfs', 'regions', 'san'])
 def test_o2cb_the_package_enabled_ends_disabled_when_the_job_fails_before_its_o2cb_step(db, monkeypatch, fail):
     env = make_env(monkeypatch, Cluster(missing={'node2': ['ocfs2-tools']}))

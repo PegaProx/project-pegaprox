@@ -210,19 +210,22 @@ def test_every_critical_and_warning_code_of_the_evaluation_has_a_text():
     with open(os.path.join(ROOT, 'pegaprox', 'core', 'ocfs2_eval.py'), encoding='utf-8') as fh:
         src = fh.read()
     health = src[src.index('def health('):]
-    codes = set()
+    codes, notes = set(), set()
     for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'item' and node.args \
                 and isinstance(node.args[0], ast.Constant):
             sev = node.args[1]
             if not isinstance(sev, ast.Constant) or sev.value in ('critical', 'warning'):
                 codes.add(node.args[0].value)
-    codes |= set(re.findall(r"'(kmsg_[a-z_]+)'", health))
+            elif sev.value == 'info':
+                notes.add(node.args[0].value)
+    # the kernel line codes of the tables; one emitted as a note only opens no incident
+    codes |= set(re.findall(r"'(kmsg_[a-z0-9_]+)'", health)) - (notes - codes)
     deep_or_lun = {c for c in codes if c.startswith(('deep_', 'lun_')) and c != 'lun_missing'}
     preflight_only = {'domain_even_size', 'corosync_second_link', 'link0_single_nic', 'multipathd_not_running',
-                      'multipath_managed_by_pve', 'multipath_owner_unknown', 'wwid_not_in_pve_allowlist',
-                      'mixed_kernel_series'}
-    missing = sorted(codes - deep_or_lun - preflight_only - set(H.TITLES))
+                      'multipath_managed_by_pve', 'multipath_owner_unknown', 'wwid_not_in_pve_allowlist'}
+    # with the codes of the parts of the look in other modules (mixed_kernel_series is one now)
+    missing = sorted(codes - deep_or_lun - preflight_only - set(H.titles()))
     assert missing == []
     for t in list(H.TITLES.values()) + list(H.INFO_TITLES.values()):
         assert not re.search(r'[0-9a-f]{16}|/mnt|/dev|\{', t), t

@@ -1631,7 +1631,8 @@ def _attach_pve_volumes(tgt_mgr, task, new_vmid, volumes):
     # target that had no disk. A copy that is not attached is no copy yet
     # PUT, the synchronous call: a 200 means the disk is in the config. POST answers 200 with a task that can still fail.
     # PVE itself waits up to 10 s for the config lock, so more than the default timeout here
-    # MK Nov 2026 - onto an OCFS2 datastore with aio=native: PVE's io_uring fails there once the disk grows
+    # MK Nov 2026 - onto an OCFS2 datastore with aio=native: PVE's io_uring fails there once the disk grows.
+    # The datastore's discard and error policy go along; the volume id is all the drive names otherwise
     from pegaprox.background import ocfs2_aio
     cid = getattr(task, 'target_cluster', None)
     failed = []
@@ -1639,7 +1640,7 @@ def _attach_pve_volumes(tgt_mgr, task, new_vmid, volumes):
         try:
             resp = tgt_mgr._api_put(
                 f"https://{tgt_mgr.host}:{tgt_mgr.api_port}/api2/json/nodes/{task.target_node}/qemu/{new_vmid}/config",
-                data={f'scsi{vol["index"]}': vol['vol_id'] + ocfs2_aio.attach_suffix(cid, vol['vol_id'])},
+                data={f'scsi{vol["index"]}': vol['vol_id'] + ocfs2_aio.attach_suffix(cid, vol['vol_id'], options='')},
                 timeout=60)
             if resp.status_code == 200:
                 task.log(f"Attached {vol['vol_id']} as scsi{vol['index']}")

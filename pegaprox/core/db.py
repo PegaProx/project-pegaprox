@@ -2972,9 +2972,13 @@ class PegaProxDB:
         # files on the nodes stay what counts, these rows are what PegaProx expects there.
         # No credentials anywhere in here. Shared with the standbys, parents before children
         # in core/ha.py SYNC_TABLES: a sync empties each table before it fills it, and
-        # emptying ocfs2_domains takes the nodes and datastores with it.
+        # emptying ocfs2_domains takes the LUNs, nodes and datastores with it.
         # Never INSERT OR REPLACE a domain row: the replace is a delete, and the cascade
-        # with it drops its nodes and datastores.
+        # with it drops its nodes, datastores and LUNs. Nor a row of ocfs2_luns: its
+        # region_position is the place o2cb gave the region, and a second insert would hand
+        # out another one.
+        # hb_luns is the heartbeat list from before ocfs2_luns. The move further down takes
+        # it over once and leaves '[]' behind; nothing reads it after that.
         try:
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ocfs2_domains (
@@ -2994,21 +2998,76 @@ class PegaProxDB:
                     targets TEXT NOT NULL DEFAULT '[]'
                         CHECK (json_valid(targets) AND json_type(targets) = 'array'),
                     held TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND json_type(held) = 'array'),
+                    region_target INTEGER NOT NULL DEFAULT 4 CHECK (region_target IN (3, 4, 5)),
+                    primary_array TEXT NOT NULL DEFAULT '' CHECK (length(primary_array) <= 64),
+                    placement_ack TEXT NOT NULL DEFAULT '' CHECK (length(placement_ack) <= 80),
+                    retired TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(retired) AND json_type(retired) = 'array'),
+                    pending TEXT NOT NULL DEFAULT ''
+                        CHECK (pending = '' OR (json_valid(pending) AND json_type(pending) = 'object')),
+                    ha_expected INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1)),
+                    pause_on_error INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1)),
+                    dead_time TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN ('standard', 'fast')),
+                    dead_time_basis TEXT NOT NULL DEFAULT ''
+                        CHECK (dead_time_basis IN ('', 'spread', 'measured')),
+                    plan_nodes INTEGER NOT NULL DEFAULT 0
+                        CHECK (typeof(plan_nodes) = 'integer' AND plan_nodes BETWEEN 0 AND 32),
+                    kernel_pin_guard INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1)),
+                    kernel_check TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN ('after', 'later')),
+                    kernel_check_node TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63),
+                    kernel_check_kernel TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_kernel) <= 64),
+                    kernel_check_why TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300),
+                    known_regions TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(known_regions) AND json_type(known_regions) = 'array'),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE (name, cluster_id)
                 )
             ''')
-            # what domain.conf carries besides the rows above: the switch of the gate, the
-            # iSCSI targets the SAN unit logs in, the packages the apt hook guards. Tables
-            # made before these columns get them here
+            # what domain.conf carries besides the rows above (the switch of the gate, the
+            # iSCSI targets the SAN unit logs in, the packages the apt hook guards), how many
+            # regions the domain aims for and on which arrays, the o2cb numbers that left, a
+            # node or region change not finished yet, two options, the dead time mode its
+            # threshold was worked out with and what allowed a fast one (the spread of the
+            # regions, or the measured paths the admin vouched for), and the most nodes it is
+            # planned for (0: never said, older rows), whether PegaProx pins a tested kernel on
+            # a member whose next boot is not (off for a domain made before: it changes the boot
+            # configuration, so an administrator turns it on), and the kernel check chosen at the
+            # creation, the node and kernel it named and why it did not start, and the heartbeat
+            # regions it has and had, each with its LUN and the N of its <name>-hbN label where
+            # known (the LUN of a removed one may come back with that label). Tables made before
+            # these columns get them here
             have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_domains)').fetchall()}
             for col, decl in (('ha_maintenance', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_maintenance IN (0, 1))"),
                               ('targets', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(targets) AND "
                                           "json_type(targets) = 'array')"),
                               ('held', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(held) AND "
-                                       "json_type(held) = 'array')")):
+                                       "json_type(held) = 'array')"),
+                              ('region_target', "INTEGER NOT NULL DEFAULT 4 CHECK (region_target IN (3, 4, 5))"),
+                              ('primary_array', "TEXT NOT NULL DEFAULT '' CHECK (length(primary_array) <= 64)"),
+                              ('placement_ack', "TEXT NOT NULL DEFAULT '' CHECK (length(placement_ack) <= 80)"),
+                              ('retired', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(retired) AND "
+                                          "json_type(retired) = 'array')"),
+                              ('pending', "TEXT NOT NULL DEFAULT '' CHECK (pending = '' OR "
+                                          "(json_valid(pending) AND json_type(pending) = 'object'))"),
+                              ('ha_expected', "INTEGER NOT NULL DEFAULT 1 CHECK (ha_expected IN (0, 1))"),
+                              ('pause_on_error', "INTEGER NOT NULL DEFAULT 0 CHECK (pause_on_error IN (0, 1))"),
+                              ('dead_time', "TEXT NOT NULL DEFAULT 'standard' CHECK (dead_time IN "
+                                            "('standard', 'fast'))"),
+                              ('dead_time_basis', "TEXT NOT NULL DEFAULT '' CHECK (dead_time_basis IN "
+                                                  "('', 'spread', 'measured'))"),
+                              ('plan_nodes', "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(plan_nodes) = 'integer' "
+                                             "AND plan_nodes BETWEEN 0 AND 32)"),
+                              ('kernel_pin_guard', "INTEGER NOT NULL DEFAULT 0 CHECK (kernel_pin_guard IN (0, 1))"),
+                              ('kernel_check', "TEXT NOT NULL DEFAULT 'later' CHECK (kernel_check IN "
+                                               "('after', 'later'))"),
+                              ('kernel_check_node', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_node) <= 63)"),
+                              ('kernel_check_kernel', "TEXT NOT NULL DEFAULT '' CHECK "
+                                                      "(length(kernel_check_kernel) <= 64)"),
+                              ('kernel_check_why', "TEXT NOT NULL DEFAULT '' CHECK (length(kernel_check_why) <= 300)"),
+                              ('known_regions', "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(known_regions) AND "
+                                                "json_type(known_regions) = 'array')")):
                 if col not in have:
                     cursor.execute(f'ALTER TABLE ocfs2_domains ADD COLUMN {col} {decl}')
             cursor.execute('''
@@ -3051,6 +3110,15 @@ class PegaProxDB:
                     fill_limit INTEGER NOT NULL DEFAULT 90
                         CHECK (typeof(fill_limit) = 'integer' AND fill_limit BETWEEN 80 AND 95),
                     snapshot_mode TEXT NOT NULL CHECK (snapshot_mode IN ('internal', 'volume-chain')),
+                    preallocation TEXT NOT NULL DEFAULT 'off'
+                        CHECK (preallocation IN ('off', 'metadata', 'falloc', 'full')),
+                    guest_trim INTEGER NOT NULL DEFAULT 0 CHECK (guest_trim IN (0, 1)),
+                    space_reclaim TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN ('daily', 'off')),
+                    fs_features TEXT NOT NULL DEFAULT ''
+                        CHECK (length(fs_features) <= 512 AND fs_features NOT GLOB '*[^a-z0-9 -]*'),
+                    subclusters INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1)),
+                    overcommit_warn INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR
+                        (typeof(overcommit_warn) = 'integer' AND overcommit_warn BETWEEN 100 AND 1000)),
                     created_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -3059,6 +3127,57 @@ class PegaProxDB:
                         ON DELETE CASCADE
                 )
             ''')
+            # how new disks are allocated, whether guests may discard, the daily trim, the
+            # superblock features as the last look read them ('' = not read yet), whether
+            # PegaProx makes the new qcow2 disks there itself, with subclusters, and from which
+            # share of its size the virtual disks there make the status warn (NULL: never)
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_datastores)').fetchall()}
+            for col, decl in (('preallocation', "TEXT NOT NULL DEFAULT 'off' CHECK (preallocation IN "
+                                                "('off', 'metadata', 'falloc', 'full'))"),
+                              ('guest_trim', "INTEGER NOT NULL DEFAULT 0 CHECK (guest_trim IN (0, 1))"),
+                              ('space_reclaim', "TEXT NOT NULL DEFAULT 'daily' CHECK (space_reclaim IN "
+                                                "('daily', 'off'))"),
+                              ('fs_features', "TEXT NOT NULL DEFAULT '' CHECK (length(fs_features) <= 512 AND "
+                                              "fs_features NOT GLOB '*[^a-z0-9 -]*')"),
+                              ('subclusters', "INTEGER NOT NULL DEFAULT 0 CHECK (subclusters IN (0, 1))"),
+                              ('overcommit_warn', "INTEGER DEFAULT NULL CHECK (overcommit_warn IS NULL OR "
+                                                  "(typeof(overcommit_warn) = 'integer' AND overcommit_warn "
+                                                  "BETWEEN 100 AND 1000))")):
+                if col not in have:
+                    cursor.execute(f'ALTER TABLE ocfs2_datastores ADD COLUMN {col} {decl}')
+            # Every LUN a domain owns, one row each: a datastore's (role datastore, the same
+            # wwid and uuid = fs_uuid as its datastore row) or one that only heartbeats (a
+            # formatted heartbeat LUN, or a datastore LUN kept as a region after its
+            # datastore went). region_position is the order o2cb learnt the regions in, NULL
+            # for a LUN that is no region; a heartbeat LUN always is one. A removal leaves a
+            # gap, a region added again goes last, as o2cb does it.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_luns (
+                    wwid TEXT PRIMARY KEY CHECK (length(wwid) BETWEEN 2 AND 128
+                        AND wwid GLOB '[0-9A-Za-z]*' AND wwid NOT GLOB '*[^0-9A-Za-z._:-]*'),
+                    domain TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    uuid TEXT NOT NULL UNIQUE CHECK (length(uuid) = 32 AND uuid NOT GLOB '*[^0-9A-F]*'),
+                    role TEXT NOT NULL CHECK (role IN ('datastore', 'heartbeat')),
+                    origin TEXT NOT NULL CHECK (origin IN ('datastore', 'formatted', 'kept')),
+                    former_storeid TEXT NOT NULL DEFAULT '' CHECK (length(former_storeid) <= 64),
+                    array_key TEXT NOT NULL DEFAULT '' CHECK (length(array_key) <= 64),
+                    array_source TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK (array_source IN ('probe', 'admin', 'unknown')),
+                    region_pref TEXT NOT NULL DEFAULT 'auto' CHECK (region_pref IN ('auto', 'prefer', 'exclude')),
+                    region_position INTEGER CHECK (region_position IS NULL OR
+                        (typeof(region_position) = 'integer' AND region_position BETWEEN 1 AND 1000000)),
+                    added_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (domain, region_position),
+                    CHECK (role = 'datastore' OR region_position IS NOT NULL),
+                    CHECK ((role = 'datastore') = (origin = 'datastore')),
+                    CHECK (origin = 'kept' OR former_storeid = ''),
+                    FOREIGN KEY (domain, cluster_id) REFERENCES ocfs2_domains (name, cluster_id)
+                        ON DELETE CASCADE
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS ocfs2_luns_domain ON ocfs2_luns (domain, region_position)')
             # A job outlives its domain (the log of removing one is kept), so no key to it.
             # The claim is held while the row is running: the partial index lets one running
             # job per claim exist, and only a change of state lets go of it, a lease that ran
@@ -3074,6 +3193,7 @@ class PegaProxDB:
                         CHECK (state IN ('running', 'done', 'failed', 'partial', 'interrupted')),
                     holder TEXT NOT NULL DEFAULT '',
                     lease_until INTEGER NOT NULL DEFAULT 0,
+                    cover_until INTEGER NOT NULL DEFAULT 0,
                     digest TEXT NOT NULL DEFAULT '' CHECK (digest = '' OR
                         (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')),
                     started_by TEXT NOT NULL DEFAULT '',
@@ -3085,12 +3205,94 @@ class PegaProxDB:
                     finished_at TEXT
                 )
             ''')
+            # the deadline of the last command a job sent to a node: after a restart a job of
+            # this host whose process is gone lets go of its claim once that is past, not only
+            # when its lease runs out. Tables made before get it here
+            have = {r[1] for r in cursor.execute('PRAGMA table_info(ocfs2_jobs)').fetchall()}
+            if 'cover_until' not in have:
+                cursor.execute('ALTER TABLE ocfs2_jobs ADD COLUMN cover_until INTEGER NOT NULL DEFAULT 0')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_jobs_cluster '
                            'ON ocfs2_jobs(cluster_id, created_at)')
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ocfs2_jobs_claim "
                            "ON ocfs2_jobs(claim) WHERE state = 'running'")
+            # the kernels an administrator marked as tested with OCFS2, on top of the list
+            # PegaProx ships (core/ocfs2_kernels.py): an exact uname -r or a series like 7.0.
+            # Server-wide, no cluster_id, so a cluster delete leaves them
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernels (
+                    kernel TEXT PRIMARY KEY CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 200),
+                    added_by TEXT NOT NULL DEFAULT '',
+                    added_at TEXT NOT NULL
+                )
+            ''')
+            # a kernel check that ran on a node of a cluster (core/ocfs2_kq.py): it rates that
+            # exact release for that cluster only, tested or bad. A later run of the same
+            # release replaces it; an admin deletes a bad one
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_checks (
+                    cluster_id TEXT NOT NULL,
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    result TEXT NOT NULL CHECK (result IN ('ok', 'bad')),
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    soak_minutes INTEGER NOT NULL DEFAULT 0 CHECK (soak_minutes BETWEEN 0 AND 1440),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    checked_by TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, kernel)
+                )
+            ''')
+            # the kernel pins PegaProx set on a node: the guard's, one a check runs with, and the
+            # one a failed check keeps. A pin that is not here is the admin's, and PegaProx never
+            # touches it
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_pins (
+                    cluster_id TEXT NOT NULL,
+                    node TEXT NOT NULL CHECK (length(node) BETWEEN 1 AND 63 AND node NOT GLOB '*[^A-Za-z0-9-]*'),
+                    kernel TEXT NOT NULL CHECK (length(kernel) BETWEEN 1 AND 64 AND kernel GLOB '[0-9]*'
+                        AND kernel NOT GLOB '*[^A-Za-z0-9.+_~-]*'),
+                    reason TEXT NOT NULL CHECK (reason IN ('guard', 'failed', 'check')),
+                    held TEXT NOT NULL DEFAULT '' CHECK (length(held) <= 64),
+                    why TEXT NOT NULL DEFAULT '' CHECK (length(why) <= 300),
+                    hold INTEGER NOT NULL DEFAULT 0 CHECK (hold IN (0, 1)),
+                    job_id TEXT NOT NULL DEFAULT '',
+                    pinned_at TEXT NOT NULL,
+                    PRIMARY KEY (cluster_id, node)
+                )
+            ''')
+            # where a kernel check stands, one row per job: what the job view and the status
+            # say of it, and the pin the node had before (put back after a run that passed)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ocfs2_kernel_runs (
+                    job_id TEXT PRIMARY KEY CHECK (length(job_id) = 16 AND job_id NOT GLOB '*[^0-9a-f]*'),
+                    cluster_id TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    node TEXT NOT NULL,
+                    kernel TEXT NOT NULL,
+                    variant TEXT NOT NULL CHECK (variant IN ('candidate', 'running')),
+                    step TEXT NOT NULL DEFAULT '' CHECK (length(step) <= 40),
+                    soak_until INTEGER,
+                    checks TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(checks) AND json_type(checks) = 'array'),
+                    result TEXT NOT NULL DEFAULT '' CHECK (result IN ('', 'tested', 'bad')),
+                    pinned TEXT NOT NULL DEFAULT '' CHECK (pinned = '' OR json_valid(pinned)),
+                    before_pin TEXT NOT NULL DEFAULT '' CHECK (length(before_pin) <= 64),
+                    out TEXT NOT NULL DEFAULT '' CHECK (out IN ('', 'yes', 'no')),
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ocfs2_kernel_runs_node '
+                           'ON ocfs2_kernel_runs(cluster_id, node, updated_at)')
         except Exception as e:
             logging.error(f"Error creating the OCFS2 tables: {e}")
+        try:
+            conn.commit()
+            self._move_ocfs2_hb_luns(conn)
+        except Exception as e:
+            logging.error(f"Error moving the OCFS2 heartbeat LUNs into ocfs2_luns: {e}")
 
         # MK Dec 2026 (#1132) - the SMART values of every physical disk, one sample per disk
         # and pass of background/smart_history.py; ts is the epoch second of the pass. A
@@ -3123,7 +3325,52 @@ class PegaProxDB:
 
         conn.commit()
         logging.info("DB schema initialized")
-    
+
+    # MK Dec 2026 - the heartbeat LUNs of a domain sat in ocfs2_domains.hb_luns until
+    # ocfs2_luns took over. Each domain moves once, in a transaction of its own: every entry
+    # becomes a heartbeat row at its place in the list (the order o2cb learnt the regions
+    # in), every datastore a row that is no region, then hb_luns is emptied. Plain SQL on
+    # purpose, ocfs2_state imports this module. A domain that has rows in ocfs2_luns
+    # already, or an entry without its region, stays as it was and is logged.
+    _OCFS2_REGION = re.compile(r'[0-9A-F]{32}')
+    _OCFS2_ARRAY = re.compile(r'[^\x00-\x1f\x7f,]{1,64}')
+
+    def _move_ocfs2_hb_luns(self, conn):
+        rows = conn.execute("SELECT name, cluster_id, hb_luns FROM ocfs2_domains WHERE hb_luns != '[]'").fetchall()
+        for r in rows:
+            name, cid = r['name'], r['cluster_id']
+            try:
+                if conn.execute('SELECT 1 FROM ocfs2_luns WHERE domain = ?', (name,)).fetchone():
+                    raise ValueError('it has rows in ocfs2_luns already')
+                entries = []
+                for lun in json.loads(r['hb_luns']):
+                    lun = lun if isinstance(lun, dict) else {}
+                    region = lun.get('region')
+                    region = region.replace('-', '').upper() if isinstance(region, str) else ''
+                    if not self._OCFS2_REGION.fullmatch(region) or not isinstance(lun.get('wwid'), str):
+                        raise ValueError(f"heartbeat LUN {str(lun.get('wwid'))[:40]} has no region")
+                    # a label the new column would refuse is dropped: the array counts as
+                    # unknown then, and the admin names it again
+                    array = lun.get('array') if isinstance(lun.get('array'), str) else ''
+                    named = bool(self._OCFS2_ARRAY.fullmatch(array))
+                    entries.append((lun['wwid'], region, array if named else '', 'admin' if named else 'unknown'))
+                now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                for position, (wwid, region, key, source) in enumerate(entries, 1):
+                    conn.execute("INSERT INTO ocfs2_luns (wwid, domain, cluster_id, uuid, role, origin, array_key, "
+                                 "array_source, region_position, added_at, updated_at) "
+                                 "VALUES (?, ?, ?, ?, 'heartbeat', 'formatted', ?, ?, ?, ?, ?)",
+                                 (wwid, name, cid, region, key, source, position, now, now))
+                for ds in conn.execute('SELECT wwid, fs_uuid FROM ocfs2_datastores WHERE domain = ? AND cluster_id = ?',
+                                       (name, cid)).fetchall():
+                    conn.execute("INSERT INTO ocfs2_luns (wwid, domain, cluster_id, uuid, role, origin, added_at, "
+                                 "updated_at) VALUES (?, ?, ?, ?, 'datastore', 'datastore', ?, ?)",
+                                 (ds['wwid'], name, cid, ds['fs_uuid'], now, now))
+                conn.execute("UPDATE ocfs2_domains SET hb_luns = '[]' WHERE name = ? AND cluster_id = ?", (name, cid))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logging.error(f"[OCFS2] the heartbeat LUNs of domain {name} stay in hb_luns: {e}")
+
     def _encrypt(self, data: str) -> str:
         """encrypt sensitive stuff"""
         if not data:

@@ -21438,34 +21438,53 @@
                 try {
                     if (enable) {
                         addToast(`${t('startingMaintenanceMode') || 'Starting maintenance mode'}: ${nodeName}...`, 'info');
-                        const response = await authFetch(`${API_URL}/clusters/${cid}/nodes/${nodeName}/maintenance`, {
+                        const put = (accept) => authFetch(`${API_URL}/clusters/${cid}/nodes/${nodeName}/maintenance`, {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
                                 enable: true,
                                 migrate_templates: options?.migrate_templates === true,
                                 relax_anti_affinity: options?.relax_anti_affinity === true,
+                                ...(accept ? { accept_small_domain: accept } : {}),
                             })
                         });
-                        
+                        let response = await put('');
+                        let err = response && !response.ok ? await response.json().catch(() => null) : null;
+                        // LW Dec 2026 - an OCFS2 domain below three nodes spares a node only on the admin's
+                        // word: the refusal names it in typed, and the node name typed sends it again
+                        if (err && err.code === 'OCFS2_MAINTENANCE_REFUSED' && err.typed === nodeName) {
+                            const typed = prompt(`${PegaProxApiErrors.coded(err, t, '')}\n\n${t('rollingOcfs2TypeNode').replace('{node}', nodeName)}`);
+                            if (typed === null) return;
+                            if (typed.trim() === nodeName) {
+                                response = await put(nodeName);
+                                err = response && !response.ok ? await response.json().catch(() => null) : null;
+                            }
+                        }
+
                         if (response && response.ok) {
                             addToast(`${t('maintenanceModeEnabled') || 'Maintenance mode enabled'}: ${nodeName}`);
                             await fetchClusterMetrics(cid);
                         } else {
-                            const err = await response.json();
-                            addToast(err.error || t('activationError') || 'Activation error', 'error');
+                            addToast(PegaProxApiErrors.coded(err, t, t('activationError') || 'Activation error'), 'error');
                         }
                     } else {
                         const response = await authFetch(`${API_URL}/clusters/${cid}/nodes/${nodeName}/maintenance`, {
                             method: 'DELETE'
                         });
-                        
-                        if (response && response.ok) {
+
+                        // LW Dec 2026 - a node of an OCFS2 domain mounts its datastores again before
+                        // HA takes guests back: 202, a job does that and ends maintenance after it.
+                        // Accepted, not done yet, so the message says what runs instead of "exited"
+                        if (response && response.status === 202) {
+                            const body = await response.json().catch(() => null);
+                            addToast(PegaProxApiErrors.coded(body, t, `${t('apiErrOcfs2RejoinStarted')}: ${nodeName}`), 'info');
+                            await fetchClusterMetrics(cid);
+                        } else if (response && response.ok) {
                             addToast(`${t('nodeMaintenanceExited') || 'Maintenance mode exited'}: ${nodeName}`);
                             await fetchClusterMetrics(cid);
                         } else {
                             const err = await response.json();
-                            addToast(err.error || t('deactivationError') || 'Deactivation error', 'error');
+                            addToast(PegaProxApiErrors.coded(err, t, t('deactivationError') || 'Deactivation error'), 'error');
                         }
                     }
                     if (forCluster) fetchSidebarClusterData(cid);
@@ -21521,7 +21540,7 @@
                         if (err.error?.includes('sudo')) {
                             addToast(t('sudoNotAvailable'), 'error');
                         } else {
-                            addToast(err.error || t('nodeActionFailed'), 'error');
+                            addToast(PegaProxApiErrors.coded(err, t, t('nodeActionFailed')), 'error');
                         }
                     }
                 } catch (error) {
@@ -21742,9 +21761,38 @@
                 }
             };
 
+            // LW Dec 2026 - a fast clone runs as a job and the VM is there only once it ended, which
+            // the 202 does not wait for. Read every 2 s for up to 10 min, from here and not from the
+            // dialog, so the end is told after the dialog closed too
+            const followFastClone = async (cId, jobId, newid) => {
+                const url = `${API_URL}/clusters/${cId}/ocfs2/fast-clone/${encodeURIComponent(jobId)}`;
+                const until = Date.now() + FAST_CLONE_FOLLOW_MS;
+                let why = '';
+                while (Date.now() < until) {
+                    await new Promise(ok => setTimeout(ok, FAST_CLONE_POLL_MS));
+                    const r = await authFetch(url);
+                    const job = r && r.ok ? await r.json().catch(() => null) : null;
+                    if (job && typeof job === 'object' && typeof job.state === 'string') {
+                        if (job.state === 'running') continue;
+                        fetchClusterResources(cId);
+                        if (job.state === 'done') addToast(t('fastCloneDone').replace('{newid}', String(job.newid ?? newid)), 'success');
+                        else addToast(t('fastCloneFailed').replace('{why}', (typeof job.error === 'string' && job.error) || job.state), 'error');
+                        return;
+                    }
+                    // gone, or not this account's to read: asking again changes nothing. A failed
+                    // read or a standby in between is tried again until the time is up
+                    if (r && [401, 403, 404].includes(r.status)) {
+                        why = (await PegaProxApiErrors.message(r, '')) || `HTTP ${r.status}`;
+                        break;
+                    }
+                }
+                addToast(t('fastCloneLost').replace('{newid}', String(newid)).replace('{why}', why || t('fastCloneNoEnd')), 'error');
+            };
+
             const handleCloneVm = async (vm, cloneConfig) => {
                 const cId = vm._clusterId || selectedCluster?.id;
                 if (!cId) return;
+                const fast = cloneConfig.method === 'reflink';
 
                 try {
                     const response = await authFetch(
@@ -21763,11 +21811,23 @@
                                 // NS Nov 2026 - Proxmox takes sshkeys urlencoded, one key a line with a closing newline
                                 ...Object.fromEntries(['ciuser', 'cipassword', 'sshkeys', 'ipconfig0', 'nameserver', 'searchdomain']
                                     .filter(k => String(cloneConfig[k] || '').trim())
-                                    .map(k => [k, k === 'sshkeys' ? encodeURIComponent(cloneConfig[k].trim() + '\n') : cloneConfig[k]]))
+                                    .map(k => [k, k === 'sshkeys' ? encodeURIComponent(cloneConfig[k].trim() + '\n') : cloneConfig[k]])),
+                                // only what the dialog picked: without it the route copies, as it always did
+                                ...(cloneConfig.method === 'reflink' || cloneConfig.method === 'copy' ? { method: cloneConfig.method } : {})
                             })
                         }
                     );
-                    
+
+                    if (fast && response && response.status === 202) {
+                        const result = await response.json().catch(() => null);
+                        const jobId = result && typeof result.job_id === 'string' ? result.job_id : '';
+                        const newid = (result && result.newid) || cloneConfig.newid;
+                        addToast(t('fastCloneStarted').replace('{vmid}', String(vm.vmid)), 'info');
+                        setDashCloneVm(null);
+                        if (jobId) followFastClone(cId, jobId, newid);
+                        else addToast(t('fastCloneLost').replace('{newid}', String(newid)).replace('{why}', t('fastCloneNoJob')), 'error');
+                        return true;
+                    }
                     if (response && response.ok) {
                         const result = await response.json();
                         addToast(result.message || `${t('cloneStarted') || 'Clone started'}: ${vm.vmid} ↑ ${cloneConfig.newid}`);
@@ -21777,6 +21837,11 @@
                         return true;   // #702 — signal success so the table-view modal can self-close
                     } else if (response) {
                         const err = await response.json();
+                        // a fast clone the server turned down: the dialog stays open, says why and
+                        // offers the plain clone, which posts again with method copy
+                        if (fast && response.status === 409 && err && typeof err.code === 'string' && err.code) {
+                            return { refused: { code: err.code, error: PegaProxApiErrors.said(err, err.code) } };
+                        }
                         addToast(err.error || t('cloneFailed'), 'error');
                     } else {
                         addToast(t('connectionError'), 'error');
@@ -22003,6 +22068,9 @@
                     const res = await authFetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
                     if (res && res.ok) {
                         addToast(`${t('snapshotCreated') || 'Snapshot created'}: '${snapname}'`);
+                        // the answer warns of a snapshot that lands inside a qcow2 on OCFS2; it goes next to the success
+                        const done = await res.json().catch(() => null);
+                        if (done && typeof done.warning === 'string' && done.warning) addToast(done.warning, 'warning');
                         setDashSnapshotVm(null);
                     } else if (res) {
                         const err = await res.json();

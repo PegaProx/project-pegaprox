@@ -2846,6 +2846,134 @@
             );
         }
 
+        // LW Dec 2026 - the OCFS2 switches (core/ocfs2_state.py) in Settings > Server. They hold for
+        // every cluster of the installation: the block shows to an admin who sees every cluster, and
+        // the server decides again on each save (it also refuses an admin a tenant caps). Read here on
+        // their own and saved one by one, nothing else in the body: the form-data save of the tab never
+        // carries them, and a switch read a while ago is not sent back over what another admin set since
+        const OCFS2_SWITCH_ROWS = [
+            { key: 'ocfs2_enabled', label: 'srvOcfs2Enabled', hint: 'srvOcfs2EnabledHint' },
+            { key: 'ocfs2_online_grow', label: 'srvOcfs2Grow', hint: 'srvOcfs2GrowHint' },
+            { key: 'ocfs2_online_regions', label: 'srvOcfs2Regions', hint: 'srvOcfs2RegionsHint' },
+            { key: 'ocfs2_fast_clone', label: 'srvOcfs2FastClone', hint: 'srvOcfs2FastCloneHint' },
+        ];
+        // a stored true is on and anything else off, as the server reads them
+        function ocfs2SwitchesRead(settings) {
+            return Object.fromEntries(OCFS2_SWITCH_ROWS.map(r => [r.key, !!settings && typeof settings === 'object' && settings[r.key] === true]));
+        }
+        // what a save sends: the switches turned over since they were read, and nothing else
+        function ocfs2SwitchChanges(read, draft) {
+            const out = {};
+            if (!read || !draft) return out;
+            OCFS2_SWITCH_ROWS.forEach(({ key }) => {
+                if (typeof draft[key] === 'boolean' && typeof read[key] === 'boolean' && draft[key] !== read[key]) out[key] = draft[key];
+            });
+            return out;
+        }
+
+        function Ocfs2SwitchesSection({ t, addToast, getAuthHeaders }) {
+            const { haStandby } = useAuth();
+            const [read, setRead] = useState(null);
+            const [draft, setDraft] = useState(null);
+            const [loadError, setLoadError] = useState('');
+            const [refused, setRefused] = useState('');
+            const [saving, setSaving] = useState(false);
+
+            const load = useCallback(async () => {
+                try {
+                    const r = await fetch(`${API_URL}/settings/server`, { credentials: 'include', headers: getAuthHeaders() });
+                    if (!r.ok) { setLoadError(await PegaProxApiErrors.message(r, t('srvOcfs2LoadFailed'))); return; }
+                    const d = await r.json().catch(() => null);
+                    if (!d || typeof d !== 'object') { setLoadError(t('srvOcfs2LoadFailed')); return; }
+                    const got = ocfs2SwitchesRead(d);
+                    setRead(got);
+                    setDraft(got);
+                    setLoadError('');
+                } catch (_) {
+                    setLoadError(t('srvOcfs2LoadFailed'));
+                }
+            }, [getAuthHeaders, t]);
+            useEffect(() => { load(); }, [load]);
+
+            const changes = ocfs2SwitchChanges(read, draft);
+            const dirty = Object.keys(changes).length > 0;
+            const save = async () => {
+                if (!dirty || saving || haStandby) return;
+                setSaving(true);
+                setRefused('');
+                try {
+                    const r = await fetch(`${API_URL}/settings/server`, {
+                        method: 'POST', credentials: 'include',
+                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify(changes),
+                    });
+                    if (r.ok) {
+                        addToast(t('srvOcfs2Saved'), 'success');
+                        await load();
+                    } else {
+                        setRefused(await PegaProxApiErrors.message(r, t('srvOcfs2SaveFailed')));
+                    }
+                } catch (_) {
+                    setRefused(t('srvOcfs2SaveFailed'));
+                }
+                setSaving(false);
+            };
+
+            const mainOn = !!(draft && draft.ocfs2_enabled);
+            return (
+                <div className="bg-proxmox-dark border border-proxmox-border rounded-xl p-4 space-y-4" data-ocfs2-switches="">
+                    <div>
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Database />
+                            {t('srvOcfs2Title')}
+                        </h4>
+                        <p className="text-sm text-gray-400 mt-1">{t('srvOcfs2Intro')}</p>
+                    </div>
+                    {loadError && (
+                        <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" data-ocfs2-switches-error="">
+                            <span>{loadError}</span>
+                            <button onClick={load} className="shrink-0 text-xs text-gray-300 hover:text-white underline">{t('retry')}</button>
+                        </div>
+                    )}
+                    {read && draft && OCFS2_SWITCH_ROWS.map((row, i) => {
+                        const sub = row.key !== 'ocfs2_enabled';
+                        return (
+                            <div key={row.key} className={`flex items-center justify-between gap-4 ${i ? 'border-t border-proxmox-border pt-4' : ''} ${sub ? 'pl-4' : ''}`}
+                                data-ocfs2-switch={row.key} data-on={read[row.key] ? '1' : '0'}>
+                                <div>
+                                    <div className="text-sm font-medium text-white">{t(row.label)}</div>
+                                    <p className="text-sm text-gray-400 mt-1">{t(row.hint)}</p>
+                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t('srvOcfs2NeedsMain')}</p>}
+                                </div>
+                                <label className="flex items-center gap-2 cursor-pointer shrink-0">
+                                    <input type="checkbox" checked={!!draft[row.key]} disabled={haStandby || saving}
+                                        onChange={e => { const on = e.target.checked; setDraft(d => ({ ...d, [row.key]: on })); }}
+                                        className="rounded border-proxmox-border bg-proxmox-darker" data-ocfs2-switch-input={row.key} />
+                                    <span className="text-sm text-gray-300">{t('enabled')}</span>
+                                </label>
+                            </div>
+                        );
+                    })}
+                    {read && draft && draft.ocfs2_enabled && !read.ocfs2_enabled && (
+                        <p className="px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-ocfs2-switch-warn="on">{t('srvOcfs2TurnOn')}</p>
+                    )}
+                    {read && draft && !draft.ocfs2_enabled && read.ocfs2_enabled && (
+                        <p className="px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30 text-xs text-yellow-400" data-ocfs2-switch-warn="off">{t('srvOcfs2TurnOff')}</p>
+                    )}
+                    {refused && <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-400" role="alert" data-ocfs2-switches-refused="">{refused}</div>}
+                    {read && (haStandby ? <HaSettingsOnActive /> : (
+                        <div className="pt-3 flex justify-end border-t border-proxmox-border">
+                            <button onClick={save} disabled={!dirty || saving} data-ocfs2-switches-save=""
+                                className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50">
+                                {saving ? <Icons.RotateCw /> : <Icons.Save />}
+                                {t('srvOcfs2Save')}
+                            </button>
+                        </div>
+                    ))}
+                </div>
+            );
+        }
+
         // ═══════════════════════════════════════════════
         // PegaProx - Settings Modal
         // PegaProxSettingsModal (Server, SSL, SMTP, RBAC, Audit, Tenants)
@@ -9455,6 +9583,10 @@
                                         </button>
                                         )}
                                     </div>
+
+                                    {/* LW Dec 2026 - an admin who sees every cluster, the same answer that opens the
+                                        Federation tab. Saves on its own; the button above leaves the switches alone */}
+                                    {isAdmin && fedManage && <Ocfs2SwitchesSection t={t} addToast={addToast} getAuthHeaders={getAuthHeaders} />}
 
                                     {/* Restart Server Section */}
                                     <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl">

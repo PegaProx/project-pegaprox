@@ -148,6 +148,24 @@
             );
         }
 
+        // LW Dec 2026 - fast clone: a stopped VM whose disks sit on one OCFS2 datastore is cloned
+        // by reflink in seconds (POST .../clone with method reflink, a job). The dialog asks
+        // GET .../ocfs2/fast-clone once when it opens; the server checks everything again at the start
+        const FAST_CLONE_POLL_MS = 2000;
+        const FAST_CLONE_FOLLOW_MS = 600000;
+
+        // what the dialog makes of that answer: offer it (on the storage it names), or the first
+        // reason it cannot be done here. A guest that is not on OCFS2 at all gets no line
+        function fastCloneOffer(answer) {
+            if (!answer || typeof answer !== 'object') return { offer: false, storage: '', why: '' };
+            if (answer.eligible === true && typeof answer.storage === 'string' && answer.storage) {
+                return { offer: true, storage: answer.storage, why: '' };
+            }
+            if (typeof answer.datastore !== 'string' || !answer.datastore) return { offer: false, storage: '', why: '' };
+            const first = (Array.isArray(answer.refusals) ? answer.refusals : []).find(r => r && typeof r === 'object');
+            return { offer: false, storage: '', why: first ? String(first.message || first.code || '').trim() : '' };
+        }
+
         // Clone VM Modal
         // LW: Supports both linked clones and full clones
         // Full clone takes longer but is independent from source
@@ -193,6 +211,37 @@
             }, []);  // intentionally empty deps — snapshot once on mount
 
             const isQemu = vm.type === 'qemu';
+
+            // asked once, for a VM of a cluster of this site: a request relayed to another site is
+            // refused a fast clone anyway. Nothing comes of a refused or failed check
+            const askFast = isQemu && !!clusterId && !String(clusterId).includes('~');
+            const [fastAnswer, setFastAnswer] = useState(askFast ? 'checking' : null);
+            const [useFast, setUseFast] = useState(false);
+            const [fastRefused, setFastRefused] = useState(null);
+            useEffect(() => {
+                if (!askFast) return;
+                let gone = false;
+                (async () => {
+                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/ocfs2/fast-clone?node=${encodeURIComponent(vm.node)}&vmid=${encodeURIComponent(vm.vmid)}`);
+                    const d = r?.ok ? await r.json().catch(() => null) : null;
+                    if (gone) return;
+                    setFastAnswer(d);
+                    // ticked from the start where it can be done, as the source storage
+                    if (fastCloneOffer(d).offer) {
+                        setUseFast(true);
+                        setCloneConfig(prev => ({ ...prev, target_storage: '' }));
+                    }
+                })();
+                return () => { gone = true; };
+                // eslint-disable-next-line react-hooks/exhaustive-deps
+            }, []);
+            const fastView = fastCloneOffer(fastAnswer === 'checking' ? null : fastAnswer);
+            const fastOn = fastView.offer && useFast && cloneConfig.full;
+            // another storage than the one the disks are on is a copy, so picking it unticks the fast clone
+            const pickStorage = (name) => {
+                if (name && name !== fastView.storage) setUseFast(false);
+                setCloneConfig(prev => ({ ...prev, target_storage: name }));
+            };
 
             // LW Nov 2026 (#1218) - the cluster's datastores are refused to an account confined to some
             // guests, so `storages` comes empty: the picker then lists the target node's own storages
@@ -270,15 +319,18 @@
                 })();
             }, [clusterId]);
 
-            const handleClone = async () => {
+            const handleClone = async (method) => {
                 if (!cloneConfig.newid) return;
                 setLoading(true);
-                const ok = await onClone(vm, cloneConfig);
+                setFastRefused(null);
+                const ok = await onClone(vm, method ? { ...cloneConfig, method } : cloneConfig);
                 setLoading(false);
                 // #702 — close on success. Covers the table view too (its modal is ResourceTable's
                 // own state, which the parent's onClone can't reach); onClose maps to the right
                 // setter in both card and table callers.
-                if (ok) onClose();
+                if (ok === true) onClose();
+                // a fast clone turned down stays here with the reason and the plain clone next to it
+                else if (ok && ok.refused) { setFastRefused(ok.refused); setUseFast(false); }
             };
 
             return(
@@ -386,7 +438,7 @@
                                     <label className="block text-xs text-gray-400 mb-1">{t('targetStorage')}</label>
                                     <select
                                         value={cloneConfig.target_storage}
-                                        onChange={(e) => setCloneConfig({...cloneConfig, target_storage: e.target.value})}
+                                        onChange={(e) => pickStorage(e.target.value)}
                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white text-sm"
                                     >
                                         <option value="">{t('sourceStorageDefault') || 'Source storage (default)'}</option>
@@ -399,6 +451,33 @@
                                             );
                                         })}
                                     </select>
+                                </div>
+                            )}
+
+                            {/* fast clone on an OCFS2 datastore: a full clone only, the disks stay where they are */}
+                            {cloneConfig.full && fastAnswer === 'checking' && (
+                                <p className="text-xs text-gray-500" data-fast-clone="checking">{t('fastCloneChecking')}</p>
+                            )}
+                            {cloneConfig.full && fastView.offer && (
+                                <label className="flex items-start gap-3 p-3 rounded-lg border border-proxmox-border cursor-pointer" data-fast-clone="offer">
+                                    <input type="checkbox" checked={useFast} className="mt-0.5"
+                                        onChange={e => { setUseFast(e.target.checked); if (e.target.checked) setCloneConfig(prev => ({ ...prev, target_storage: '' })); }} />
+                                    <span>
+                                        <span className="flex items-center gap-1.5 text-sm text-white"><Icons.Zap /> {t('fastCloneLabel')}</span>
+                                        <span className="block text-xs text-gray-500 mt-1">{t('fastCloneHint')}</span>
+                                    </span>
+                                </label>
+                            )}
+                            {cloneConfig.full && !fastView.offer && fastView.why && (
+                                <p className="text-xs text-gray-500" data-fast-clone="not-here">{t('fastCloneNotHere').replace('{why}', fastView.why)}</p>
+                            )}
+                            {fastRefused && (
+                                <div className="flex items-start justify-between gap-3 p-3 rounded-lg border border-yellow-500/30 bg-yellow-500/10" role="alert" data-fast-clone="refused" data-code={fastRefused.code}>
+                                    <span className="text-xs text-yellow-300">{t('fastCloneFailed').replace('{why}', fastRefused.error)}</span>
+                                    <button type="button" onClick={() => handleClone('copy')} disabled={loading || !cloneConfig.newid}
+                                        className="shrink-0 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg text-white text-xs" data-fast-clone="normally">
+                                        {t('fastCloneCloneNormally')}
+                                    </button>
                                 </div>
                             )}
 
@@ -469,12 +548,12 @@
                                 {t('cancel')}
                             </button>
                             <button
-                                onClick={handleClone}
+                                onClick={() => handleClone(fastOn ? 'reflink' : undefined)}
                                 disabled={loading || !cloneConfig.newid}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}
-                                <Icons.Copy />
+                                {fastOn ? <Icons.Zap /> : <Icons.Copy />}
                                 {t('startClone')}
                             </button>
                         </div>
@@ -1791,7 +1870,13 @@
                         method: 'POST', headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify({ snapname: snapName, description: snapDesc, vmstate: snapRam ? 1 : 0 })
                     });
-                    if (r?.ok) { addToast?.(t('snapshotCreated') || 'Snapshot created'); setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots(); }
+                    if (r?.ok) {
+                        // LW Dec 2026 - a snapshot inside a qcow2 on OCFS2 comes back with a warning: its images grow again
+                        const body = await r.json().catch(() => null);
+                        addToast?.(t('snapshotCreated') || 'Snapshot created');
+                        if (body && typeof body.warning === 'string' && body.warning) addToast?.(body.warning, 'warning');
+                        setShowCreateSnap(false); setSnapName(''); setSnapDesc(''); setSnapRam(false); fetchSnapshots();
+                    }
                     else addToast?.(await PegaProxApiErrors.message(r, t('snapshotFailed')), 'error');
                 } catch { addToast?.(t('snapshotFailed'), 'error'); }
             };
@@ -4104,8 +4189,10 @@
                     res = await authFetch(`${base}/config`, json('PUT', next.length ? { tags: next.join(';') } : { delete: 'tags' }));
                 }
                 if (!res) return { state: 'failed', note: t('connectionError') };
-                if (res.ok) return { state: action === 'tags' ? 'done' : 'started' };
+                if (res.ok && action !== 'snapshot') return { state: action === 'tags' ? 'done' : 'started' };
                 const body = await res.json().catch(() => null);
+                // the warning of a snapshot inside a qcow2 on OCFS2 stays on its row
+                if (res.ok) return { state: 'started', warning: body && typeof body.warning === 'string' ? body.warning : '' };
                 return { state: 'failed', note: guestBulkError(body && body.error, `${t('actionFailed')} (HTTP ${res.status})`) };
             };
 
@@ -4127,7 +4214,7 @@
             const boxCls = isCorporate ? 'p-2 space-y-1 overflow-y-auto' : 'p-3 bg-proxmox-dark rounded-lg space-y-1 overflow-y-auto';
             const boxStyle = isCorporate ? { maxHeight: '240px', background: 'var(--corp-surface-2)', border: '1px solid var(--corp-border-medium)' } : { maxHeight: '240px' };
 
-            const guestRow = (g, right, note, key) => (
+            const guestRow = (g, right, note, key, warn) => (
                 <div key={key} className="text-sm" data-guest={g.vmid}>
                     <div className="flex items-center gap-2">
                         <span className="font-mono text-xs text-gray-400">{g.vmid}</span>
@@ -4135,7 +4222,7 @@
                         <span className="text-xs text-gray-500 truncate">{g.node}</span>
                         {right}
                     </div>
-                    {note && <div className="text-xs text-red-400 pl-10 break-all">{note}</div>}
+                    {note && <div className={`text-xs ${warn ? 'text-yellow-400' : 'text-red-400'} pl-10 break-all`} data-guest-bulk-warning={warn ? '1' : undefined}>{note}</div>}
                 </div>
             );
 
@@ -4215,7 +4302,8 @@
                                 {targets.map((g, i) => {
                                     const r = results[i] || { state: 'wait' };
                                     return guestRow(g, <span className={`text-xs ${GUEST_BULK_BADGE[r.state] || ''}`} data-state={r.state}>{stateText(r)}{r.state === 'skipped' && r.note ? ` (${r.note})` : ''}</span>,
-                                        r.state === 'failed' ? r.note : null, `r-${g._clusterId}-${g.vmid}`);
+                                        r.state === 'failed' ? r.note : (r.warning || null), `r-${g._clusterId}-${g.vmid}`,
+                                        r.state !== 'failed' && !!r.warning);
                                 })}
                             </div>
                         )}

@@ -13,18 +13,26 @@ What is derived, and therefore trustworthy:
   * the permissions / roles require_auth demands, published as _pp_auth and
     emitted as x-pegaprox-permissions so a generator can reason about scope
 
-What is NOT derived: request and response BODY schemas. Flask does not carry
-them and guessing would be worse than leaving them out, so bodies are described
-as generic JSON objects. Those are filled in per resource group by hand; see
-docs/openapi-schemas.md for which ones are done.
+What is NOT derived: query strings, request and response BODY schemas, and the
+answers beyond the generic ones. Flask does not carry them and guessing would be
+worse than leaving them out, so bodies are described as generic JSON objects.
+Where a route's query, body or answers are pinned down, they are written by hand
+in a module next to the routes (_HAND_WRITTEN) and put on the derived operation
+by build(), so the committed file and the served description carry the same;
+see docs/openapi.md, "Hand-written parts".
 
 Usage:  venv/bin/python -m pegaprox.cli.gen_openapi [-o openapi.json]
 """
 import argparse
+import copy
+import importlib
 import inspect
 import json
+import logging
 import re
 import sys
+
+log = logging.getLogger(__name__)
 
 # A handler without @require_auth is not automatically public: several
 # authenticate inline (the websocket-adjacent ones, webauthn, the session list)
@@ -90,6 +98,15 @@ _CONVERTER_TYPES = {
 # not describable as an OpenAPI operation).
 _SKIP_ENDPOINT = re.compile(r'^(static|.*\.static)$')
 _SKIP_RULE = re.compile(r'^/(static|images|favicon|assets)\b|websocket|/ws/')
+
+# MK Dec 2026 - what the route table cannot say: one module per area, each with a
+# parts() function. A part may set these four keys and nothing else; who may call a
+# route and how it authenticates stays derived, a part cannot overrule the decorator.
+_HAND_WRITTEN = ('pegaprox.api.ocfs2_openapi',)
+_PART_KEYS = {'query': list, 'requestBody': dict, 'responses': dict, 'description': str}
+_QUERY_KEYS = frozenset(('name', 'required', 'schema', 'description'))
+_METHODS = frozenset(('get', 'post', 'put', 'patch', 'delete'))
+_STATUS = re.compile(r'[1-5][0-9][0-9]')
 
 
 def _split_rule(rule):
@@ -292,6 +309,7 @@ def build(app):
                     op['x-pegaprox-roles'] = auth['roles']
             _place(app, paths, path, method.lower(), op, rule.endpoint)
     _dedupe_operation_ids(paths)
+    _apply_parts(paths)
     return paths
 
 
@@ -357,6 +375,87 @@ def _dedupe_operation_ids(paths):
             slug = re.sub(r'[^a-zA-Z0-9]+', '_', path).strip('_')
             paths[path][method]['operationId'] = f"{base}__{slug}"
 
+
+def _check_part(source, key, part):
+    """ValueError unless `part` is something the generator may put on (path, method)."""
+    where = f'{source}: {key!r}'
+    if not (isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str)
+            and key[0].startswith('/') and key[1] in _METHODS):
+        raise ValueError(f'{where}: a part is keyed by (openapi path, lower-case method)')
+    if not isinstance(part, dict) or not part:
+        raise ValueError(f'{where}: a part is a dict with at least one key')
+    stray = sorted(set(part) - set(_PART_KEYS))
+    if stray:
+        raise ValueError(f"{where}: {', '.join(stray)} is not for a part to set; "
+                         f"only {', '.join(sorted(_PART_KEYS))}")
+    for k, v in part.items():
+        if not isinstance(v, _PART_KEYS[k]):
+            raise ValueError(f'{where}: {k} is a {_PART_KEYS[k].__name__}')
+    for q in part.get('query', ()):
+        if not isinstance(q, dict) or not isinstance(q.get('name'), str) or set(q) - _QUERY_KEYS:
+            raise ValueError(f'{where}: a query parameter is {{name, required, schema, description}}')
+    for status, text in part.get('responses', {}).items():
+        if not (isinstance(status, str) and _STATUS.fullmatch(status) and isinstance(text, str) and text):
+            raise ValueError(f'{where}: an answer is "<status>": "<text>", got {status!r}')
+
+
+def hand_written_parts():
+    """{(path, method): part} of every module in _HAND_WRITTEN.
+
+    ValueError for a route two modules describe, or for a part that reaches beyond the
+    query, the body, the answers and the description."""
+    out = {}
+    for name in _HAND_WRITTEN:
+        for key, part in importlib.import_module(name).parts().items():
+            _check_part(name, key, part)
+            if key in out:
+                raise ValueError(f'{name}: {key[1].upper()} {key[0]} is described in another module too')
+            out[key] = part
+    return out
+
+
+def _apply_hand_written(op, part):
+    """Put one part on a derived operation.
+
+    The path parameters stay and the query follows them; the body and the description are
+    replaced; the answers are added to the generated ones, a part's text winning, and
+    sorted by status. Copies throughout, so nothing that reads the document can change the
+    module the part came from."""
+    if 'query' in part:
+        params = [p for p in op.get('parameters', ()) if p.get('in') == 'path']
+        for q in part['query']:
+            params.append({'name': q['name'], 'in': 'query',
+                           **copy.deepcopy({k: v for k, v in q.items() if k != 'name'})})
+        if params:
+            op['parameters'] = params
+        else:
+            op.pop('parameters', None)
+    if 'requestBody' in part:
+        op['requestBody'] = copy.deepcopy(part['requestBody'])
+    if 'responses' in part:
+        answers = dict(op.get('responses', {}))
+        answers.update((status, {'description': text}) for status, text in part['responses'].items())
+        op['responses'] = {status: answers[status] for status in sorted(answers)}
+    if 'description' in part:
+        op['description'] = part['description']
+
+
+def _apply_parts(paths):
+    try:
+        parts = hand_written_parts()
+    except Exception as e:
+        # GET /api/pegaprox/openapi.json builds through here: a broken part costs the
+        # served description its hand-written answers, never the whole document. main()
+        # asks first and refuses to write a file without them.
+        log.error(f"[OPENAPI] hand-written parts left out: {type(e).__name__}: {e}")
+        return
+    for (path, method), part in parts.items():
+        op = paths.get(path, {}).get(method)
+        if op is None:
+            log.warning(f"[OPENAPI] a hand-written part for {method.upper()} {path}, "
+                        f"which no route serves, is left out")
+            continue
+        _apply_hand_written(op, part)
 
 
 def spec(app, version):
@@ -449,6 +548,8 @@ def main(argv=None):
     from pegaprox.constants import PEGAPROX_VERSION
 
     app = create_app()
+    # a broken part stops the run here; build() would only log it and write the file without them
+    hand = hand_written_parts()
     doc = spec(app, PEGAPROX_VERSION)
     with open(args.out, 'w', encoding='utf-8') as fh:
         json.dump(doc, fh, indent=2, ensure_ascii=False, sort_keys=False)
@@ -459,9 +560,9 @@ def main(argv=None):
     from collections import Counter
     kinds = Counter(o.get('x-pegaprox-auth') for p in doc['paths'].values()
                     for o in p.values())
-    print(f"{args.out}: {len(doc['paths'])} Pfade, {ops} Operationen, "
-          f"{gated} mit Rechte-Angabe")
-    print("  Authentifizierung: " + ', '.join(f"{k}={v}" for k, v in sorted(kinds.items())))
+    print(f"{args.out}: {len(doc['paths'])} paths, {ops} operations, "
+          f"{gated} naming a permission or role, {len(hand)} with hand-written parts")
+    print("  authentication: " + ', '.join(f"{k}={v}" for k, v in sorted(kinds.items())))
     return 0
 
 

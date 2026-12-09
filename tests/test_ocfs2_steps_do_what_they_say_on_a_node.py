@@ -4,8 +4,8 @@ real bash:
   units       checks every action before the first runs, refuses a plain stop of o2cb and
               any unit outside its list, verifies the state after each action and stops at
               the first failure; stop and disable of a unit systemd has no file of pass;
-              o2cb-stop is refused while OCFS2 is mounted, takes the
-              drop-in aside and puts it back when o2cb does not stop; sysctl keeps the panic
+              o2cb-stop is refused while OCFS2 is mounted and lifts the stop refusal
+              only through a runtime drop-in, whatever the stop did; sysctl keeps the panic
               settings the node had, sysctl-restore sets them back
   mount       starts the datastore's unit and checks the mount; a busy mount is not
               unmounted, the processes using it are named and nothing is killed
@@ -13,7 +13,7 @@ real bash:
               not fail the step
   verify      the hashes of both o2cb files and the canonical configfs text, the same
               PegaProx computes for the domain
-  region      adds the regions cluster.conf lacks, refuses a LUN of another cluster
+  region      adds the regions cluster.conf lacks, refuses a LUN of another cluster or a local one
   superblock  what is on a LUN, and that a LUN that is not there says so
   apt         install simulates again and refuses removals and upgrades of other packages;
               hold and unhold are checked against apt-mark showhold
@@ -59,6 +59,14 @@ def test_unit_actions_run_in_order_and_are_checked_afterwards(node):
     # without its file the sysctl action has nothing to apply
     os.unlink(node.path('etc/sysctl.d/90-pegaprox-ocfs2.conf'))
     assert 'is not there' in _run(node, T.units(['sysctl']))['error']
+
+
+def test_the_retry_run_is_queued_and_not_waited_for(node):
+    node.set_unit('pegaprox-ocfs2-retry.service', 'static', 'inactive')
+    res = _run(node, T.units([('trigger', 'pegaprox-ocfs2-retry.service')]))
+    assert res['ok'], res
+    assert [(a['result'], a['detail']) for a in res['actions']] == [('done', 'queued')]
+    assert node.called('systemctl') == ['start --no-block -- pegaprox-ocfs2-retry.service']
 
 
 def test_the_panic_settings_the_node_had_come_back_when_ocfs2_goes(node):
@@ -113,7 +121,9 @@ def test_stop_and_disable_pass_where_the_unit_file_is_gone_and_nothing_else_does
     # a start of it still fails
     res = _run(node, T.units([('start', 'pegaprox-ocfs2-retry.timer')]))
     assert not res['ok'] and 'ended with exit 5' in res['error'], res
-    # and a stop that fails stays a failure where the unit has its file, or still runs without it
+    # and a stop that fails stays a failure where the unit has its file, or still runs without it;
+    # o2cb is down here, or the SAN unit would not be stopped at all
+    node.set_unit('o2cb.service', 'enabled', 'inactive')
     node.set_unit('pegaprox-ocfs2-san.service', 'enabled', 'inactive')
     node.set_unit('pegaprox-ocfs2-retry.timer', 'disabled', 'active')
     for u in ('pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-retry.timer'):
@@ -134,7 +144,7 @@ def test_a_unit_that_is_not_what_the_action_should_make_it_fails(node):
 @pytest.mark.parametrize('actions', [
     'stop:o2cb.service', 'restart:o2cb.service', 'start:ssh.service', 'mask:o2cb.service', 'start:ocfs2.service',
     'enable:pegaprox-ocfs2@domain.service', 'start:pegaprox-ocfs2@x;reboot.service', 'reboot',
-    'daemon-reload,stop:o2cb.service',
+    'daemon-reload,stop:o2cb.service', 'trigger:o2cb.service', 'trigger:pegaprox-ocfs2-san.service',
 ])
 def test_an_action_outside_the_list_refuses_all_of_them(node, actions):
     with pytest.raises(T.StepError):
@@ -145,26 +155,52 @@ def test_an_action_outside_the_list_refuses_all_of_them(node, actions):
     assert res['status'] == 'refused' and node.called('systemctl') == []
 
 
-def test_o2cb_stops_only_with_nothing_mounted_and_its_drop_in_taken_aside(node):
+def test_o2cb_stops_only_with_nothing_mounted_and_its_drop_in_stays(node):
     dropin = node.path('etc/systemd/system/o2cb.service.d/50-pegaprox.conf')
-    held = node.path('run/pegaprox-ocfs2/o2cb-50-pegaprox.conf')
+    stoppable = node.path('run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf')
     node.f('proc/self/mounts', f'/dev/mapper/x {MP} ocfs2 rw 0 0\n')
     res = _run(node, T.units(['o2cb-stop']))
     assert not res['ok'] and 'mounted at' in res['error'] and os.path.exists(dropin)
-    assert node.called('systemctl') == []
+    assert node.called('systemctl') == [] and not os.path.exists(stoppable)
     node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
-    # o2cb that does not stop gets its drop-in back
+    # o2cb that does not stop: the runtime drop-in goes all the same
     node.flag('fail-o2cb.service')
     res = _run(node, T.units(['o2cb-stop']))
-    assert not res['ok'] and 'its drop-in is back' in res['error'] and os.path.exists(dropin)
+    assert not res['ok'] and 'its stop is refused again' in res['error'] and os.path.exists(dropin)
+    assert not os.path.exists(stoppable)
     node.flag('fail-o2cb.service', False)
     res = _run(node, T.units(['o2cb-stop']))
-    assert res['ok'] and not os.path.exists(dropin) and os.path.exists(held)
-    assert node.called('systemctl')[-3:] == ['daemon-reload', 'stop -- o2cb.service', 'is-active -- o2cb.service']
+    assert res['ok'] and res['actions'][0]['detail'] == 'stopped', res
+    assert os.path.exists(dropin) and not os.path.exists(stoppable)
+    assert node.called('systemctl')[-4:] == ['daemon-reload', 'stop -- o2cb.service', 'is-active -- o2cb.service',
+                                             'daemon-reload']
     res = _run(node, T.units(['o2cb-dropin-restore']))
-    assert res['ok'] and os.path.exists(dropin) and not os.path.exists(held)
-    res = _run(node, T.units(['o2cb-dropin-restore']))
-    assert res['ok'] and res['actions'][0]['detail'] == 'in place'
+    assert res['ok'] and res['actions'][0]['detail'] == 'in place' and os.path.exists(dropin)
+
+
+def test_o2cb_start_stops_an_o2cb_taken_offline_by_hand_first(node):
+    # o2cb.init offline by hand leaves o2cb.service active with no cluster in configfs: a
+    # start alone does nothing for it
+    import shutil
+    node.f('proc/self/mounts', 'ocfs2_dlmfs /dlm ocfs2_dlmfs rw 0 0\n')
+    shutil.rmtree(node.path(f'sys/kernel/config/cluster/{CLUSTER}'), ignore_errors=True)
+    res = _run(node, T.units([('start', 'o2cb.service')]))
+    assert res['ok'] and not os.path.isdir(node.path(f'sys/kernel/config/cluster/{CLUSTER}')), res
+    res = _run(node, T.units(['o2cb-start']))
+    assert res['ok'] and res['actions'][0]['detail'] == 'stopped (active with no cluster online), then started', res
+    assert os.path.isdir(node.path(f'sys/kernel/config/cluster/{CLUSTER}'))
+    calls = node.called('systemctl')
+    assert calls.index('stop -- o2cb.service') < len(calls) - 1 - calls[::-1].index('start -- o2cb.service')
+    # with its cluster online it is only started, which changes nothing
+    node.calls_before = len(node.called('systemctl'))
+    res = _run(node, T.units(['o2cb-start']))
+    assert res['ok'] and res['actions'][0]['detail'] == 'started', res
+    assert 'stop -- o2cb.service' not in node.called('systemctl')[node.calls_before:]
+    # never while OCFS2 is mounted
+    shutil.rmtree(node.path(f'sys/kernel/config/cluster/{CLUSTER}'))
+    node.f('proc/self/mounts', f'/dev/mapper/x {MP} ocfs2 rw 0 0\n')
+    res = _run(node, T.units(['o2cb-start']))
+    assert not res['ok'] and 'mounted at' in res['error'], res
 
 
 # --- mount ------------------------------------------------------------------------------
@@ -254,17 +290,17 @@ def test_region_adds_what_cluster_conf_lacks_and_refuses_a_foreign_lun(node):
     node.rec('o2cb', f'''\
         case $1 in add-heartbeat) printf 'heartbeat:\\n\\tcluster = {CLUSTER}\\n\\tregion = {REGIONS[2]}\\n\\n' >> "{node.root}/etc/ocfs2/cluster.conf" ;; esac
     ''')
-    res = _run(node, T.regions(CLUSTER, HB))
+    res = _run(node, T.region_add(CLUSTER, HB, online=False, mode_global=True))
     assert res['ok'], res
     assert [(r['wwid'], r['added']) for r in res['regions']] == [(HB[0], False), (HB[1], False), (HB[2], True)]
     assert node.called('o2cb') == [f'add-heartbeat {CLUSTER} /dev/disk/by-id/dm-uuid-mpath-{HB[2]}',
                                    f'heartbeat-mode {CLUSTER} global']
     assert res['conf_sha256'] == F.sha256(node.read('etc/ocfs2/cluster.conf'))
-    # a data LUN is no heartbeat region, though it is of this cluster
+    # a filesystem of this cluster formatted for a local heartbeat carries no global region
     node.set_sb(DATA, 'o2cb', CLUSTER, '', 'D0000000000000000000000000000001', STOREID)
-    assert _run(node, T.regions(CLUSTER, [DATA]))['status'] == 'refused'
+    assert _run(node, T.region_add(CLUSTER, [DATA], online=False))['status'] == 'refused'
     node.set_sb(FREE, 'o2cb', 'ppzzzzzzzzzz', 'G', 'C' * 32, 'x-hb1')
-    res = _run(node, T.regions(CLUSTER, [FREE]))
+    res = _run(node, T.region_add(CLUSTER, [FREE], online=False))
     assert res['status'] == 'refused' and 'no global heartbeat region' in res['error']
 
 

@@ -17,9 +17,13 @@ import time
 import pytest
 
 import _ocfs2_node as N
-from _ocfs2_flows import (CID, DOMAIN_PARAMS, WITH_DATASTORE, Cluster, FakeShell, db_domain, make_env, run_job)
+import _ocfs2_fake_regions as FR
+from _ocfs2_flows import (CID, WITH_DATASTORE, Cluster, FakeShell, db_domain, make_env, run_job)
 from pegaprox.core import ha, ocfs2_eval, ocfs2_files as F, ocfs2_flows as FL, ocfs2_jobs as J, ocfs2_state as S
 from pegaprox.core import ocfs2_steps
+
+# the domain of three heartbeat LUNs, now with its first datastore on DATA
+DOMAIN_PARAMS = FR.create_params(hb=list(N.HB), arrays=['array-a', 'array-b', 'array-c'])
 
 # what a job sends through its node logins
 SENT = {F.installer_script(), *ocfs2_steps.SCRIPTS.values()}
@@ -128,7 +132,8 @@ def test_the_domain_options_job_writes_domain_conf_under_a_lease_that_outlasts_i
     run.start()
     FL.run_domain_options(run, d, False)
     assert run.row()['state'] == 'done'
-    assert len(seen) == 3 and all(left >= t for _n, t, left in seen), seen
+    # the verify of every node first, then domain.conf
+    assert len(seen) == 6 and all(left >= t for _n, t, left in seen), seen
 
 
 # --- a sweep while a command runs ----------------------------------------------------------

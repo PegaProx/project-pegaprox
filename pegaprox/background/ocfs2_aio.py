@@ -227,6 +227,49 @@ def _managed_storeids(cluster_id):
     return {r['storeid']: r['domain'] for r in rows}
 
 
+def _managed_rows(cluster_id):
+    """{storeid: {'domain', 'guest_trim', 'pause_on_error'}} of the managed datastores of a
+    cluster: what a disk PegaProx makes there gets besides aio. Raises when the tables cannot
+    be read."""
+    out = {}
+    for d in ocfs2_state.list_domains(cluster_id):
+        for s in d['datastores']:
+            out[s['storeid']] = {'domain': d['name'], 'guest_trim': bool(s.get('guest_trim')),
+                                 'pause_on_error': bool(d.get('pause_on_error'))}
+    return out
+
+
+def _extras_of(cluster_id):
+    # a table that cannot be read adds nothing: aio still goes on, and the status lists
+    # what a disk lacks
+    try:
+        return _managed_rows(cluster_id)
+    except Exception as e:
+        log.debug(f"[OCFS2] datastore options of {cluster_id} unreadable: {e}")
+        return {}
+
+
+def _extra_parts(row, have):
+    """The parts a new disk on a managed datastore gets besides aio, for the keys `have` it
+    does not name: discard=on where the datastore takes guest TRIM, werror and rerror stop
+    where the domain pauses its guests on an I/O error."""
+    out = []
+    if row and row['guest_trim'] and 'discard' not in have:
+        out.append('discard=on')
+    if row and row['pause_on_error']:
+        out += [f'{k}=stop' for k in ('werror', 'rerror') if k not in have]
+    return out
+
+
+def with_extras(value, row):
+    """`value` with what _extra_parts() adds; a string that does not parse whole stays."""
+    try:
+        have = {k for k, _p in drive_parts(value)}
+    except DriveUnreadable:
+        return value
+    return ','.join([value] + _extra_parts(row, have))
+
+
 def ocfs2_storages(cluster_id, storages=None):
     """The PVE storages of a cluster on an OCFS2 datastore, as far as the database and the
     status cache know: the storage of each managed datastore, every dir storage the last
@@ -284,18 +327,32 @@ def on_ocfs2(cluster_id, storage, entry=None):
     return storage in ocfs2_storages(cluster_id, [entry] if isinstance(entry, dict) else None)
 
 
-def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
+def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None, controller=False, scsihw=None):
     """Set aio in the drives of a config PegaProx is about to write, where they land on an
     OCFS2 datastore. Without `keys` only the drives that make a new volume (store:<GiB>,
     import-from); with them the drives of those keys, the volumes PegaProx imported and now
     attaches. With `mgr` and no `storages`, a storage the database and the cache do not know
     is looked up once in /storage while the cluster has OCFS2 mounts at all: a dir storage
     made below a mount since the last look. Changes `config` in place and returns the keys
-    it changed."""
+    it changed. A drive on a managed datastore also gets discard=on where the datastore takes
+    guest TRIM and werror=stop,rerror=stop where its domain pauses guests on an I/O error,
+    each only when the drive names none of its own.
+
+    controller: the caller (a create) chose no SCSI controller. Then a new VM whose SCSI disks
+    land on an OCFS2 datastore gets VirtIO SCSI single instead of the shared VirtIO SCSI (or
+    none, which Proxmox VE takes for LSI), and those disks iothread=1 where they name no
+    iothread: without one a guest stood still as a whole for 73.7 s after a node crash, with
+    one only its disk waited. The status flags the shared controller (disk_controller_shared).
+
+    scsihw: the controller of the VM the drives go to, where the caller knows it (an added
+    disk). On VirtIO SCSI single, new SCSI disks on an OCFS2 datastore get iothread=1 as a
+    create gives them, where they name no iothread; on another controller Proxmox VE would
+    ignore it."""
     if not isinstance(config, dict):
         return []
     on = None
-    changed = []
+    extras = None
+    changed, scsi = [], []
     for key in sorted(config):
         value = config[key]
         if (keys is not None and key not in keys) or not _is_disk(key, value):
@@ -312,24 +369,53 @@ def native_on_ocfs2(cluster_id, config, keys=None, storages=None, mgr=None):
         if drive_storage(value) not in on:
             continue
         new = drive_aio(value)
+        if extras is None:
+            extras = _extras_of(cluster_id)
+        new = with_extras(new, extras.get(drive_storage(value)))
         if new != value:
             config[key] = new
             changed.append(key)
+        if key.startswith('scsi'):
+            scsi.append(key)
+    single = False
+    if controller and keys is None and scsi and config.get('scsihw') in (None, '', 'virtio-scsi-pci'):
+        config['scsihw'] = 'virtio-scsi-single'
+        changed.append('scsihw')
+        single = True
+    elif keys is None and scsi and (config.get('scsihw') or scsihw) == 'virtio-scsi-single':
+        single = True
+    if single:
+        for key in scsi:
+            try:
+                have = {k for k, _p in drive_parts(config[key])}
+            except DriveUnreadable:
+                continue
+            if 'iothread' not in have:
+                config[key] += ',iothread=1'
+                if key not in changed:
+                    changed.append(key)
     return changed
 
 
-def attach_suffix(cluster_id, volume, cache=None):
+def attach_suffix(cluster_id, volume, cache=None, options=None, aio=None):
     """What an attach command appends for a volume PegaProx imported: ',aio=native' or
     ',aio=threads' (by `cache`) when the volume is on an OCFS2 datastore, '' otherwise. The
     suffix is a fixed text, never anything read elsewhere; a caller with an aio of its own
-    other than io_uring keeps that one."""
+    other than io_uring keeps that one (aio='native' or 'threads'). options: the other
+    options the caller writes for the drive ('discard=on,ssd=1', '' for none); only with it
+    does the suffix also carry discard and the error policy of a managed datastore
+    (with_extras), since a key named twice makes Proxmox VE refuse the whole attach."""
     storage = volume.split(':', 1)[0] if isinstance(volume, str) and ':' in volume else None
     if not storage or not on_ocfs2(cluster_id, storage):
         return ''
     try:
-        return f',aio={aio_for(cache or None)}'
+        suffix = f",aio={aio if aio in ('native', 'threads') else aio_for(cache or None)}"
     except DriveUnreadable:
         return ''
+    if isinstance(options, str):
+        have = {p.partition('=')[0].strip() for p in options.split(',') if p.strip()} | {'aio'}
+        suffix += ''.join(f',{p}' for p in _extra_parts(_extras_of(cluster_id).get(storage), have))
+    return suffix
 
 
 def live_copy_refusal(mgr, cluster_id, node, vmid, target_storage, drives=None, targetstorage=None,

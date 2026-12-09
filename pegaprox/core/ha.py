@@ -238,13 +238,23 @@ LEADER_ONLY_READS = frozenset((
     '/api/timeline',
     '/api/timeline/evidence',
     # the OCFS2 status is the cache of the active's own looks (background/ocfs2_health.py):
-    # a standby has none, and its empty one would read as domains without trouble
+    # a standby has none, and its empty one would read as domains without trouble. The
+    # volumes of a datastore come from the same looks
     '/api/clusters/<cluster_id>/ocfs2/status',
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/volumes',
     # a plan's digest is held to the claim of the instance that runs the job, and the jobs
     # (their claims and leases) are the active's: a standby's would be stale rows
     '/api/clusters/<cluster_id>/ocfs2/plan',
     '/api/clusters/<cluster_id>/ocfs2/jobs',
     '/api/clusters/<cluster_id>/ocfs2/jobs/<job_id>',
+    # the tested kernels are a table the active writes; its reboot gate reads it there
+    '/api/ocfs2/kernels',
+    # whether a fast clone can run reads the active's status cache and jobs; the job is its row
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone',
+    '/api/clusters/<cluster_id>/ocfs2/fast-clone/<job_id>',
+    # a support bundle lives in the process of the active that collected it, file and all
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>',
+    '/api/clusters/<cluster_id>/ocfs2/support-bundles/<bundle_id>/download',
     # MK Dec 2026 (#1132) - only the active collects the SMART samples, and the table is
     # one of this host's: a standby's own is empty and would read as a disk without history
     '/api/clusters/<cluster_id>/nodes/<node>/disks/smart-history',
@@ -316,6 +326,10 @@ FORWARDED_READS = LEADER_ONLY_READS | XCPNG_TASK_READS | frozenset((
     '/api/clusters/<cluster_id>/ocfs2/luns',
     '/api/clusters/<cluster_id>/ocfs2/luns/<wwid>/check',
     '/api/clusters/<cluster_id>/ocfs2/preflight',
+    # and the live read of who holds a cluster lock (core/ocfs2_watch.py)
+    '/api/clusters/<cluster_id>/ocfs2/datastores/<storeid>/locks',
+    # the guest disk timeouts: read through the guest agents, kept for the status of the active
+    '/api/clusters/<cluster_id>/ocfs2/guest-timeouts',
 ))
 # The one rule every plugin route is served behind (api/plugins.py plugin_proxy). A
 # plugin handler serves every method from one function and most never look at which
@@ -385,10 +399,12 @@ SYNC_TABLES = (
     # which tenant and role of this instance a federation member's tenants and roles map
     # onto: the group is one member, and a promoted standby keeps the admin's mapping
     'federation_identity_map',
-    # the OCFS2 domains with their nodes and datastores, and the jobs with their claims, so
-    # an instance taking over mid-job sees the claim. The domains stay first: emptying
-    # that table cascades to the two after it (core/db.py)
-    'ocfs2_domains', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs',
+    # the OCFS2 domains with their LUNs, nodes and datastores, the jobs with their claims, so
+    # an instance taking over mid-job sees the claim, and the kernels marked as tested, those
+    # a check rated on a cluster, the pins PegaProx set and where each check stands. The
+    # domains stay first: emptying that table cascades to the three after it (core/db.py)
+    'ocfs2_domains', 'ocfs2_luns', 'ocfs2_domain_nodes', 'ocfs2_datastores', 'ocfs2_jobs', 'ocfs2_kernels',
+    'ocfs2_kernel_checks', 'ocfs2_kernel_pins', 'ocfs2_kernel_runs',
 )
 LOCAL_TABLES = (
     'sessions', 'audit_log', 'task_users', 'migration_history', 'metrics_history',
@@ -446,7 +462,7 @@ VOLATILE_COLUMNS = {
     # a log line of a rolling update; its phases step the config version and take the log along
     'rolling_update_runs': ('logs', 'updated_at'),
     # the same for an OCFS2 job, and the lease it renews while it runs
-    'ocfs2_jobs': ('steps', 'updated_at', 'lease_until'),
+    'ocfs2_jobs': ('steps', 'updated_at', 'lease_until', 'cover_until'),
 }
 
 # Encrypted columns, the same inventory db.rotate_encryption_key walks. A value

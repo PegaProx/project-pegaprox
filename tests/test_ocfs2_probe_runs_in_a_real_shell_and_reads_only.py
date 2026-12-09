@@ -21,7 +21,7 @@ import pytest
 
 from pegaprox.core import ocfs2_eval as E
 from pegaprox.core import ocfs2_probe as P
-from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, HB, REGIONS, NodeRoot, dm_of, stub
+from _ocfs2_node import CLUSTER, DATA, DATA_UUID, FREE, HB, IMAGE_FILES, REGIONS, NodeRoot, dm_of, stub
 
 pytestmark = pytest.mark.skipif(not os.path.exists('/bin/bash') and not os.path.exists('/usr/bin/bash'),
                                 reason='needs bash')
@@ -29,7 +29,9 @@ pytestmark = pytest.mark.skipif(not os.path.exists('/bin/bash') and not os.path.
 
 @pytest.fixture
 def node(tmp_path):
-    return NodeRoot(tmp_path)
+    n = NodeRoot(tmp_path)
+    n.probe_parts()
+    return n
 
 
 def _snapshot(root):
@@ -67,6 +69,8 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     assert res['fs_state']['volumes'][DATA_UUID]['la_size_bits'] == 4096
     assert sorted(res['iscsi_sys']['sessions']) == ['session1', 'session2', 'session3']
     assert res['iscsi_sys']['sessions']['session2']['recovery_tmo'] == 120
+    # the NOP-out interval and timeout of each session's connection
+    assert {(s['recv_tmo'], s['ping_tmo']) for s in res['iscsi_sys']['sessions'].values()} == {(5, 5)}
     assert {d['wwid'] for d in res['multipath']['devices']} == set(res['blockdev']['maps'])
     assert res['mp_extra']['queueing'][DATA] == {'kind': 'retry', 'checks': 6}
     assert res['mp_extra']['config']['defaults']['polling_interval'] == '5'
@@ -75,9 +79,44 @@ def test_the_health_probe_reads_every_section_of_a_node(node):
     assert res['fw_status']['enabled'] is False and res['cluster_fw']['present'] is False
     assert res['net']['addrs']['192.0.2.11'] == 'vmbr0' and res['net']['listen_7777'] == 1
     assert res['pp_conf']['files']['domain.conf']['CLUSTER'] == CLUSTER
-    # what the threshold budget makes of it: 5 s recovery, 5 s polling, 6 checks
+    # what the threshold budget makes of it: 5 + 5 s NOP-out, 5 s recovery, 5 s polling, 6 checks
     b = E.effective_budget({'node1': res}, {DATA} | set(HB))
-    assert b['known'] and b['budget_s'] == 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
+    assert b['known'] and b['complete'] and b['budget_s'] == 10 + 5 + 5 + 30 and b['threshold'] == E.THRESHOLD_FLOOR
+    assert res['hb_labels']['regions'] == {r: {'dev': dm_of(1, HB[k]), 'label': f'{CLUSTER}-hb{k + 1}', 'read': True}
+                                           for k, r in enumerate(REGIONS)}
+    # the image files with their length, the hostile mountpoint not walked
+    (mp,) = res['images']['mounts']
+    assert mp.endswith('/mnt/pve/ocfsdata') and res['images']['mounts'][mp] == {'files': IMAGE_FILES, 'why': None,
+                                                                                 'odd': 0}
+
+
+def test_an_image_listing_that_hangs_is_given_up_and_the_probe_ends(node):
+    stub(node.bin, 'find', f'case "$*" in *images*) exec sleep 30 ;; esac\nexec {node.real}/find "$@"\n')
+    t0 = time.monotonic()
+    res = P.parse_probe(node.run(node.rooted(P.HEALTH_SCRIPT).replace('_bnd img 10 ', '_bnd img 1 ')).stdout)
+    assert time.monotonic() - t0 < 20
+    assert res['readable'] and res['images']['state'] == 'ok'
+    assert [m['why'] for m in res['images']['mounts'].values()] == ['the listing hangs']
+    # what else reads the mount is not held up by it
+    assert res['modules']['state'] == 'ok' and res['mounts']['mounts'][0]['check'] == 'ok'
+
+
+def test_a_region_label_is_read_only_from_a_device_whose_heartbeat_writes(node):
+    # the last heartbeat write of one region ended 30 s ago: a read of its device could hang
+    node.f(f'sys/kernel/debug/o2hb/{REGIONS[1]}/elapsed_time_in_ms', '30000\n')
+    # one whose read hangs nonetheless is given up on, and the probe ends
+    stub(node.bin, 'mounted.ocfs2', f'echo "$*" >> {node.base}/scans\n'
+                                    f'case "$*" in *{dm_of(1, HB[2])}) exec sleep 30 ;; esac\n'
+                                    'exit 1\n')
+    t0 = time.monotonic()
+    res = P.parse_probe(node.run(node.rooted(P.HEALTH_SCRIPT).replace('_bnd scan 5 ', '_bnd scan 1 ')).stdout)
+    assert time.monotonic() - t0 < 20
+    got = res['hb_labels']['regions']
+    assert res['hb_labels']['state'] == 'ok'
+    assert got[REGIONS[1]] == {'dev': None, 'label': None, 'read': False}
+    assert got[REGIONS[2]] == {'dev': dm_of(1, HB[2]), 'label': None, 'read': False}
+    with open(os.path.join(node.base, 'scans')) as f:
+        assert f.read().split('\n')[:-1] == [f'-d /dev/{dm_of(1, HB[0])}', f'-d /dev/{dm_of(1, HB[2])}']
 
 
 def test_the_full_probe_reads_signatures_volumes_and_ocfs2_devices(node):

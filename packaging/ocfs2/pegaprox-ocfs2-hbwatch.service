@@ -1,0 +1,26 @@
+# PegaProx OCFS2 node bundle 12
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# Ordered after o2cb and requiring nothing: the watch has to keep looking while o2cb fails.
+# Its state lives in /run/pegaprox-ocfs2, where the unit steps of PegaProx keep things of
+# their own, so the directory stays when the watch stops; the script takes its file along.
+[Unit]
+Description=PegaProx OCFS2 heartbeat watch
+After=o2cb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/pegaprox/ocfs2-hbwatch
+Restart=always
+RestartSec=10
+SyslogIdentifier=pegaprox-ocfs2-hbwatch
+RuntimeDirectory=pegaprox-ocfs2
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

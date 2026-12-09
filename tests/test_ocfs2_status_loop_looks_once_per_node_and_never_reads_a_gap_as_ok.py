@@ -70,7 +70,7 @@ def test_a_look_logs_in_to_each_node_once_and_keeps_what_it_found(loop):
     assert v['unknown'] == [] and v['age_s'] == 0
     assert loop.count == {'node1': 1, 'node2': 1, 'node3': 1}
     assert all(s.closed for s in loop.shells)
-    assert v['nodes'] == {n: {'readable': True, 'error': None} for n in N.NODES}
+    assert v['nodes'] == {n: {'readable': True, 'error': None, 'online': True} for n in N.NODES}
     assert [d['storeid'] for d in v['datastores']] == ['ocfsdata']
     # the health probe, never the full one with its reads of every LUN
     assert all(s.scripts[0][0] == H.ocfs2_probe.HEALTH_SCRIPT for s in loop.shells)
@@ -116,6 +116,20 @@ def test_a_node_offline_in_proxmox_is_not_logged_in_to(loop):
     assert 'node3' not in loop.count and loop.count == {'node1': 1, 'node2': 1}
     assert v['state'] == 'unknown'
     assert 'not online' in v['nodes']['node3']['error']
+
+
+def test_a_node_whose_stats_stopped_coming_is_read_all_the_same(loop):
+    # the lab: a datastore hung on two nodes, their pvestatd stood still on it, Proxmox VE listed
+    # them as unknown, and the status read neither of them from the second look on
+    seed_domain()
+    pve = _pve()
+    pve.data['/nodes'] = [{'node': 'node1', 'status': 'online'}, {'node': 'node2', 'status': 'unknown'},
+                          {'node': 'node3', 'status': 'unknown'}]
+    H.run_cycle()
+    v = _one()
+    assert loop.count == {'node1': 1, 'node2': 1, 'node3': 1}
+    assert v['nodes']['node2']['readable'] is True and v['nodes']['node2']['online'] is False
+    assert not [u for u in v['unknown'] if u['what'] == 'probe']
 
 
 def test_a_cluster_that_is_no_proxmox_cluster_is_unknown_without_a_login(loop):
@@ -372,10 +386,11 @@ def test_a_look_that_fails_leaves_the_domain_unknown(loop, monkeypatch):
 def test_the_local_alloc_moves_are_compared_with_the_last_look(loop):
     seed_domain()
     _pve()
-    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=3)
+    # a window the mount set below the recommendation, so the moves are a warning
+    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=3, la_bits=256)
     H.run_cycle()
     assert 'localalloc_window_moves' not in _codes(_one())
-    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=5)
+    loop.answers = health_answers(pve='9.2.25', fw=N.cluster_fw(), la_moves=5, la_bits=256)
     H.run_cycle()
     assert 'localalloc_window_moves' in _codes(_one(), 'warning')
 

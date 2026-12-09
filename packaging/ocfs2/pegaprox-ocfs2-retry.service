@@ -1,12 +1,14 @@
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 12
 # Managed by PegaProx: "Update node scripts" replaces this file.
-# One run at the most: the SAN unit (240 s), o2cb (90 s), the datastore units side by side
-# (280 s) and the gate (300 s), one after the other.
+# One run at the most: the SAN unit once (330 s), o2cb with its wait after a boot and its
+# heartbeat check (435 s), a rescan for the datastores whose LUN is missing (40 s), the
+# datastore units side by side (280 s), the logins of portals without a session (45 s) and
+# the gate (300 s), one after the other.
 [Unit]
 Description=PegaProx OCFS2 retry of what did not come up
 After=pve-cluster.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=1200
+TimeoutStartSec=1445
 ExecStart=/usr/lib/pegaprox/ocfs2-retry

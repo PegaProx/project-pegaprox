@@ -1,0 +1,442 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 12
+#
+# pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
+# returns the free space of each datastore to the array with fstrim. One fstrim trims the
+# whole shared volume, so one node a day is enough: the node that gets the cluster-wide
+# flock on <mountpoint>/.pegaprox-trim.lock trims, and the stamp <mountpoint>/.pegaprox-trim.last
+# tells the nodes after it that the day's trim is done. The datastore lines in /etc/fstab
+# carry X-fstrim.notrim, so the node's own fstrim.timer leaves the OCFS2 volumes to this.
+#
+# Per datastore, in order: off in /etc/pegaprox/ocfs2/reclaim, not mounted (or not on its
+# map), mounted read-only, the map takes no discard, the mount hangs, another node trims it
+# right now (busy), one did within 20 hours (done-elsewhere; a pass a slow part ended counts
+# for 6 hours, the rest of that night); then fstrim, in parts (slow when a part took too long
+# and ended the run). What came of it
+# goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx. A
+# .conf it cannot read whole is a failure of that datastore and the next one goes on.
+# Exits 1 only when every datastore failed.
+#
+# NS Dec 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+CONF_DIR=$ROOT/etc/pegaprox/ocfs2
+STATE_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
+# a day minus the timer's spread: tonight's run on another node counts, yesterday's does not
+FRESH=72000
+# a pass a slow part ended (<mountpoint>/.pegaprox-trim.open names it) holds the others back
+# for the rest of that night only (the timer spreads the nodes over 02:00 to 06:00): the array
+# took a part slowly once tonight, the parts left go on the next night. With FRESH it held a
+# pass stopped during the day over the whole next night as well (NS Dec 2026)
+SLOW_FRESH=21600
+TRIM_FOR=7200
+# fstrim holds every allocating write of every node of the volume until it ends, which on an
+# array with slow discards takes minutes: the volume is trimmed in parts (at least PART_BYTES,
+# at most PARTS_MAX of them), the next part waits as long as the last one took, and a part
+# slower than SLOW_PART ends the night's run (a part of 33 s held those writes 20 s of it in
+# the lab; a healthy array trims a part in well under a second). <mountpoint>/.pegaprox-trim.next,
+# which every node writes, says where the next night begins: right after the last part
+# trimmed, counted from 0 (the journal and the state count from 1)
+PART_BYTES=8589934592
+PARTS_MAX=1024
+SLOW_PART=10
+
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+UUID_RX='^[0-9A-F]{32}$'
+NODE_RX='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+
+log() { printf 'pegaprox-ocfs2-trim: %s\n' "$*"; }
+
+# shellcheck disable=SC2317,SC2329 # read_conf calls these by name
+store_key() {
+    case $1 in
+        FORMAT) echo '^[12]$' ;;
+        STOREID) echo "$STOREID_RX" ;;
+        WWID) echo "$WWID_RX" ;;
+        UUID) echo "$UUID_RX" ;;
+        CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
+        MOUNTPOINT) echo '^/mnt/pve/[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$' ;;
+        MIN_SIZE) echo '^[1-9][0-9]{0,17}$' ;;
+        OFFLINE) echo '^(fsck|slots)$' ;;
+        OFFLINE_ID) echo '^[0-9a-f]{16}$' ;;
+        OFFLINE_SINCE) echo '^[0-9]{1,12}$' ;;
+        FSCK_MODE) echo '^(check|repair)$' ;;
+        FSCK_NODE) echo "$NODE_RX" ;;
+        REMOUNT) echo '^[01]$' ;;
+        REENABLE) echo "list:0:16:$STOREID_RX" ;;
+        *) return 1 ;;
+    esac
+}
+# shellcheck disable=SC2317,SC2329
+reclaim_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        OFF) echo "list:0:256:$STOREID_RX" ;;
+        *) return 1 ;;
+    esac
+}
+# the stamp on the volume, which every node of the domain writes
+# shellcheck disable=SC2317,SC2329
+stamp_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        AT) echo '^[0-9]{1,12}$' ;;
+        NODE) echo "$NODE_RX" ;;
+        BYTES) echo '^[0-9]{1,20}$' ;;
+        *) return 1 ;;
+    esac
+}
+# the pass a slow part ended: when it ran (the AT of the stamp it left), who ran it, of how
+# many parts, from which (counted from 1) and how many it trimmed
+# shellcheck disable=SC2317,SC2329
+open_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        AT) echo '^[0-9]{1,12}$' ;;
+        NODE) echo "$NODE_RX" ;;
+        PARTS|FIRST) echo '^[1-9][0-9]{0,3}$' ;;
+        DONE) echo '^(0|[1-9][0-9]{0,3})$' ;;
+        *) return 1 ;;
+    esac
+}
+# where the next night begins, and of how many parts (a grown volume has more)
+# shellcheck disable=SC2317,SC2329
+next_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        NEXT) echo '^(0|[1-9][0-9]{0,3})$' ;;
+        PARTS) echo '^[1-9][0-9]{0,3}$' ;;
+        *) return 1 ;;
+    esac
+}
+# this node's last state of a datastore
+# shellcheck disable=SC2317,SC2329
+state_key() {
+    case $1 in
+        FORMAT) echo '^1$' ;;
+        STOREID) echo "$STOREID_RX" ;;
+        AT|LAST_AT) echo '^[0-9]{0,12}$' ;;
+        RESULT) echo '^[a-z-]{1,20}$' ;;
+        LAST_BY) echo "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)?$" ;;
+        LAST_BYTES) echo '^[0-9]{0,20}$' ;;
+        PARTS|FIRST|DONE) echo '^[0-9]{0,4}$' ;;
+        ERROR) echo '^[ -~]{0,200}$' ;;
+        *) return 1 ;;
+    esac
+}
+
+declare -A C=()
+CONF_ERR=
+_fits() {
+    local v=$1 rx=$2 lo hi el n=0
+    if [ "${rx#list:}" = "$rx" ]; then
+        [[ $v =~ $rx ]]
+        return
+    fi
+    rx=${rx#list:}; lo=${rx%%:*}; rx=${rx#*:}; hi=${rx%%:*}; rx=${rx#*:}
+    if [ -z "$v" ]; then
+        [ "$lo" -eq 0 ]
+        return
+    fi
+    case $v in ,*|*,|*,,*) return 1 ;; esac
+    while IFS= read -r -d , el; do
+        n=$((n + 1))
+        [[ $el =~ $rx ]] || return 1
+    done <<< "$v,"
+    [ "$n" -ge "$lo" ] && [ "$n" -le "$hi" ]
+}
+read_conf() {
+    local f=$1 spec=$2 line k v n=0 rx
+    C=()
+    if [ -L "$f" ] || [ ! -f "$f" ]; then CONF_ERR="${f#"$ROOT"} is missing"; return 1; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 300 ] || [ "${#line}" -gt 8192 ]; then CONF_ERR="${f#"$ROOT"} is longer than PegaProx writes it"; return 1; fi
+        case $line in ''|'#'*) continue ;; esac
+        k=${line%%=*}
+        v=${line#*=}
+        if [ "$k" = "$line" ] || ! [[ $k =~ ^[A-Z][A-Z0-9_]{0,31}$ ]]; then CONF_ERR="line $n of ${f#"$ROOT"} is no KEY=value"; return 1; fi
+        if ! rx=$("$spec" "$k"); then CONF_ERR="${f#"$ROOT"} has the key $k, which this version does not know"; return 1; fi
+        if [ -n "${C[$k]+x}" ]; then CONF_ERR="${f#"$ROOT"} has $k twice"; return 1; fi
+        if ! _fits "$v" "$rx"; then CONF_ERR="${f#"$ROOT"} has a value for $k that is not one"; return 1; fi
+        C[$k]=$v
+    done < "$f"
+    [ -n "${C[FORMAT]:-}" ] || { CONF_ERR="${f#"$ROOT"} is not in a format this version reads"; return 1; }
+}
+
+OUT=
+RC=0
+_bounded() {
+    local t=$1 fd line stop end
+    shift
+    OUT=; RC=124
+    end="~~rc$RANDOM$RANDOM"
+    # errexit holds in here too: the exit code is caught, or a failing command would end the
+    # subshell before the end line and read as one that hangs
+    exec {fd}< <(rc=0; "$@" 2>/dev/null </dev/null || rc=$?; printf '\n%s %s\n' "$end" "$rc")
+    stop=$((SECONDS + t))
+    while [ "$SECONDS" -lt "$stop" ]; do
+        IFS= read -r -t "$((stop - SECONDS))" -u "$fd" line || break
+        case $line in "$end "*) RC=${line#"$end "}; break ;; esac
+        [ "${#OUT}" -lt 65536 ] && OUT+=$line$'\n'
+    done
+    exec {fd}<&-
+    return 0
+}
+
+DM=
+DMDEV=
+dm_of() {
+    local w=$1 link t d u dev maj min
+    DM=; DMDEV=
+    link=$ROOT/dev/disk/by-id/dm-uuid-mpath-$w
+    [ -L "$link" ] || return 1
+    t=$(readlink -f -- "$link") || return 1
+    d=${t##*/}
+    [[ $d =~ ^dm-[0-9]{1,6}$ ]] && [ "$t" = "$ROOT/dev/$d" ] || return 1
+    u=; IFS= read -r u 2>/dev/null < "$ROOT/sys/block/$d/dm/uuid" || [ -n "$u" ] || return 1
+    [ "$u" = "mpath-$w" ] || return 1
+    dev=; IFS= read -r dev 2>/dev/null < "$ROOT/sys/block/$d/dev" || [ -n "$dev" ] || return 1
+    [[ $dev =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]] || return 1
+    maj=${dev%%:*}; min=${dev#*:}
+    [ "$(stat -L -c '%F %t:%T' -- "$t" 2>/dev/null)" = "$(printf 'block special file %x:%x' "$maj" "$min")" ] || return 1
+    DM=$d; DMDEV=$dev
+}
+
+# behind _bounded, which keeps only stdout
+# shellcheck disable=SC2317,SC2329
+_fstrim_part() { fstrim -v -o "$2" -l "$3" -- "$1" 2>&1; }
+# shellcheck disable=SC2317,SC2329
+_fssize() { stat -f -c '%b %S' -- "$1"; }
+# shellcheck disable=SC2317,SC2329
+_statfs() { stat -f -c %T -- "$1"; }
+
+# --- what came of one datastore ---------------------------------------------------------
+NOW=0
+RESULT=
+ERROR=
+LAST_AT=
+LAST_BY=
+LAST_BYTES=
+# the parts of this run: how many the volume has, the first one trimmed (counted from 1) and
+# how many were trimmed; empty when nothing was
+PARTS=
+FIRST=
+DONE=
+SIZE_TXT=
+put_state() {
+    local id=$1 tmp err=${ERROR//[![:print:]]/?}
+    mkdir -p -- "$STATE_DIR" 2>/dev/null || { log "${STATE_DIR#"$ROOT"} cannot be made"; return 0; }
+    tmp=$(mktemp "$STATE_DIR/.$id.XXXXXX" 2>/dev/null) || { log "no temporary file in ${STATE_DIR#"$ROOT"}"; return 0; }
+    if printf 'FORMAT=1\nSTOREID=%s\nAT=%s\nRESULT=%s\nLAST_AT=%s\nLAST_BY=%s\nLAST_BYTES=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\nERROR=%s\n' \
+            "$id" "$NOW" "$RESULT" "$LAST_AT" "$LAST_BY" "$LAST_BYTES" "$PARTS" "$FIRST" "$DONE" "${err:0:200}" > "$tmp" &&
+        chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$STATE_DIR/$id.state"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    log "the state of $id could not be written"
+}
+# the last trim the stamp on the volume names, or the one this node noted before
+last_from_stamp() {
+    read_conf "$1" stamp_key || return 1
+    LAST_AT=${C[AT]:-}; LAST_BY=${C[NODE]:-}; LAST_BYTES=${C[BYTES]:-}
+    [ -n "$LAST_AT" ] && [ -n "$LAST_BY" ]
+}
+last_from_state() {
+    LAST_AT=; LAST_BY=; LAST_BYTES=
+    read_conf "$STATE_DIR/$1.state" state_key || return 0
+    [ "${C[STOREID]:-}" = "$1" ] || return 0
+    LAST_AT=${C[LAST_AT]:-}; LAST_BY=${C[LAST_BY]:-}; LAST_BYTES=${C[LAST_BYTES]:-}
+}
+
+trim_one() {
+    local id=$1 f mp what fstype opts got lk max bytes stamp openf fresh unfinished tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf
+    f=$CONF_DIR/$id.conf
+    RESULT=failed; ERROR=; PARTS=; FIRST=; DONE=; SIZE_TXT=
+    last_from_state "$id"
+    CONF_ERR=
+    if ! read_conf "$f" store_key || ! store_format "$f" || [ "${C[STOREID]:-}" != "$id" ]; then
+        ERROR=${CONF_ERR:-${f#"$ROOT"} describes another datastore}
+        return 0
+    fi
+    mp=${C[MOUNTPOINT]:-}
+    if [ "$mp" != "/mnt/pve/$id" ] || [ -z "${C[WWID]:-}" ]; then ERROR="${f#"$ROOT"} is incomplete"; return 0; fi
+    if one_off "$id"; then RESULT=off; return 0; fi
+    what=$(findmnt -rn -o FSTYPE,MAJ:MIN,OPTIONS --mountpoint "$mp" 2>/dev/null || true)
+    read -r fstype got opts <<< "$what"
+    if [ "$fstype" != ocfs2 ]; then RESULT=not-mounted; return 0; fi
+    if ! dm_of "${C[WWID]}"; then RESULT=not-mounted; ERROR="the multipath map of ${C[WWID]} is not there"; return 0; fi
+    if [ "$got" != "$DMDEV" ]; then RESULT=not-mounted; ERROR="$mp holds an OCFS2 filesystem that is not on its map"; return 0; fi
+    case ,$opts, in *,ro,*) RESULT=read-only; return 0 ;; esac
+    max=; IFS= read -r max 2>/dev/null < "$ROOT/sys/block/$DM/queue/discard_max_bytes" || true
+    case $max in ''|*[!0-9]*) ERROR="the discard limit of $DM cannot be read"; return 0 ;; esac
+    if [ "$max" = 0 ]; then RESULT=unsupported; return 0; fi
+    # a hung volume answers nothing, a lock or an fstrim on it would hang this run for good
+    _bounded 10 _statfs "$ROOT$mp"
+    if [ "$RC" != 0 ]; then ERROR=hanging; return 0; fi
+    # flock on OCFS2 holds across the nodes: whoever has it trims, the others go on
+    if ! exec {lk}<>"$ROOT$mp/.pegaprox-trim.lock"; then ERROR="the lock file on $mp cannot be opened"; return 0; fi 2>/dev/null
+    if ! flock -n "$lk"; then
+        exec {lk}>&-
+        RESULT=busy
+        return 0
+    fi
+    stamp=$ROOT$mp/.pegaprox-trim.last
+    openf=$ROOT$mp/.pegaprox-trim.open
+    prev="$LAST_AT $LAST_BY $LAST_BYTES"
+    if last_from_stamp "$stamp"; then
+        fresh=$FRESH; unfinished=
+        if [ -e "$openf" ] && read_conf "$openf" open_key && [ "${C[AT]:-}" = "$LAST_AT" ] &&
+                [ -n "${C[PARTS]:-}" ] && [ -n "${C[FIRST]:-}" ] && [ -n "${C[DONE]:-}" ]; then
+            fresh=$SLOW_FRESH; unfinished="${C[PARTS]} ${C[FIRST]} ${C[DONE]}"
+        fi
+        # a stamp a little ahead of this clock is another node's; one far ahead is no stamp
+        if [ "$LAST_AT" -le $((NOW + 3600)) ] && [ $((NOW - LAST_AT)) -lt "$fresh" ]; then
+            exec {lk}>&-
+            RESULT=done-elsewhere
+            # how far the pass the stamp names got, for the status: the node that ran it keeps
+            # it in its own state only until its next run
+            [ -z "$unfinished" ] || read -r PARTS FIRST DONE <<< "$unfinished"
+            return 0
+        fi
+    else
+        read -r LAST_AT LAST_BY LAST_BYTES <<< "$prev"
+    fi
+    _bounded 10 _fssize "$ROOT$mp"
+    blocks=; bsize=
+    read -r blocks bsize <<< "$OUT"
+    if [ "$RC" != 0 ] || ! [[ $blocks =~ ^[1-9][0-9]{0,17}$ ]] || ! [[ $bsize =~ ^[1-9][0-9]{0,8}$ ]]; then
+        exec {lk}>&-
+        ERROR="the size of $mp cannot be read"
+        return 0
+    fi
+    size=$((blocks * bsize))
+    part=$PART_BYTES
+    [ $((size / PARTS_MAX)) -le "$part" ] || part=$(( (size + PARTS_MAX - 1) / PARTS_MAX ))
+    parts=$(( (size + part - 1) / part ))
+    # a night begins where the last one stopped, so a run a slow part ended leaves the parts
+    # after it to the next night, not the same ones again; without a note of it, or one of
+    # another number of parts, the UTC day picks the first part
+    first=$(( NOW / 86400 % parts ))
+    nextf=$ROOT$mp/.pegaprox-trim.next
+    if [ -e "$nextf" ] && read_conf "$nextf" next_key && [ "${C[PARTS]:-}" = "$parts" ] &&
+            [ -n "${C[NEXT]:-}" ] && [ "${C[NEXT]}" -lt "$parts" ]; then
+        first=${C[NEXT]}
+    fi
+    if [ $((part % 1073741824)) = 0 ]; then SIZE_TXT="$((part / 1073741824)) GiB"; else SIZE_TXT="$((part / 1048576)) MiB"; fi
+    bytes=0; slow=; done_parts=0; began=$SECONDS
+    while [ "$done_parts" -lt "$parts" ]; do
+        left=$((TRIM_FOR - (SECONDS - began)))
+        if [ "$left" -le 0 ]; then RC=124; break; fi
+        t0=$SECONDS
+        _bounded "$left" _fstrim_part "$mp" "$(( (first + done_parts) % parts * part ))" "$part"
+        [ "$RC" = 0 ] || break
+        cut=$(printf '%s' "$OUT" | sed -n 's/.*(\([0-9]\{1,20\}\) bytes) trimmed.*/\1/p' | head -n 1)
+        if [ -z "$cut" ]; then RC=silent; break; fi
+        bytes=$((bytes + cut))
+        took=$((SECONDS - t0))
+        done_parts=$((done_parts + 1))
+        if [ "$took" -gt "$SLOW_PART" ]; then slow=$took; break; fi
+        # the writers of every node waited that long; they get as long again before the next part
+        if [ "$done_parts" -lt "$parts" ] && [ "$took" -gt 0 ]; then sleep "$took"; fi
+    done
+    PARTS=$parts; FIRST=$((first + 1)); DONE=$done_parts
+    if [ "$RC" != 0 ]; then
+        exec {lk}>&-
+        case $RC in
+            124) ERROR="fstrim did not end within ${TRIM_FOR}s" ;;
+            silent) ERROR="fstrim said nothing of what it trimmed" ;;
+            *) ERROR=$(printf '%s' "$OUT" | head -n 1) ;;
+        esac
+        return 0
+    fi
+    # where the next night begins, then the stamp; both go in whole: written next to their
+    # place, then renamed, which the cluster sees at once
+    tmp=$nextf.$HOST
+    if ! { printf 'FORMAT=1\nNEXT=%s\nPARTS=%s\n' "$(( (first + done_parts) % parts ))" "$parts" > "$tmp" &&
+            mv -f -T -- "$tmp" "$nextf"; }; then
+        rm -f -- "$tmp"
+        log "$id: where the next night begins could not be noted on $mp"
+    fi
+    # a pass a slow part ended is named on the volume, a whole one takes that note away; the
+    # note goes before the stamp, so no node reads a stamp without it
+    if [ -n "$slow" ]; then
+        tmp=$openf.$HOST
+        if ! { printf 'FORMAT=1\nAT=%s\nNODE=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\n' "$NOW" "$HOST" "$parts" \
+                "$((first + 1))" "$done_parts" > "$tmp" && mv -f -T -- "$tmp" "$openf"; }; then
+            rm -f -- "$tmp"
+            log "$id: that the pass stopped early could not be noted on $mp"
+        fi
+    else
+        rm -f -- "$openf"
+    fi
+    tmp=$stamp.$HOST
+    if printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes" > "$tmp" && mv -f -T -- "$tmp" "$stamp"; then
+        LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
+        if [ -n "$slow" ]; then
+            RESULT=slow
+            ERROR="part $(( (first + done_parts - 1) % parts + 1 )) of $parts took ${slow}s, after $((done_parts - 1)) other(s) tonight; the next night goes on after it"
+        else
+            RESULT=trimmed
+        fi
+    else
+        rm -f -- "$tmp"
+        ERROR="trimmed, but the stamp on $mp could not be written"
+    fi
+    exec {lk}>&-
+    return 0
+}
+
+# the offline hold came with format 2 of <storeid>.conf, and only with its reason, id and start
+store_format() {
+    local k any=
+    for k in OFFLINE OFFLINE_ID OFFLINE_SINCE FSCK_MODE FSCK_NODE REMOUNT REENABLE; do
+        [ -z "${C[$k]+x}" ] || any=$k
+    done
+    [ -n "$any" ] || return 0
+    [ "${C[FORMAT]}" = 2 ] || { CONF_ERR="${1#"$ROOT"} is in format 1 and has $any"; return 1; }
+    if [ -z "${C[OFFLINE]:-}" ] || [ -z "${C[OFFLINE_ID]:-}" ] || [ -z "${C[OFFLINE_SINCE]:-}" ]; then
+        CONF_ERR="${1#"$ROOT"} holds the datastore offline without its reason, id or start"
+        return 1
+    fi
+}
+
+OFF=
+one_off() { case ",$OFF," in *",$1,"*) return 0 ;; esac; return 1; }
+
+# --- the run ----------------------------------------------------------------------------
+HOST=$(hostname -s 2>/dev/null || true)
+[[ $HOST =~ $NODE_RX ]] || { log "the short host name of this node is not one Proxmox VE takes"; exit 1; }
+if [ -e "$CONF_DIR/reclaim" ] || [ -L "$CONF_DIR/reclaim" ]; then
+    read_conf "$CONF_DIR/reclaim" reclaim_key || { log "$CONF_ERR; nothing is trimmed"; exit 1; }
+    OFF=${C[OFF]:-}
+fi
+NOW=$(date +%s)
+total=0
+bad=0
+for f in "$CONF_DIR"/*.conf; do
+    [ -e "$f" ] || continue
+    id=${f##*/}; id=${id%.conf}
+    case $id in domain|bundle) continue ;; esac
+    [[ $id =~ $STOREID_RX ]] || continue
+    total=$((total + 1))
+    trim_one "$id"
+    if [ "$RESULT" = failed ]; then
+        bad=$((bad + 1)); log "$id: $ERROR"
+    elif [ -n "$DONE" ] && [ -n "$SIZE_TXT" ]; then
+        log "$id: $RESULT, $DONE of $PARTS part(s) of $SIZE_TXT from part $FIRST"
+    elif [ -n "$DONE" ]; then
+        log "$id: $RESULT, its pass stopped after $DONE of $PARTS part(s) from part $FIRST"
+    else
+        log "$id: $RESULT"
+    fi
+    put_state "$id"
+done
+[ "$total" = 0 ] || [ "$bad" -lt "$total" ] || exit 1
+exit 0

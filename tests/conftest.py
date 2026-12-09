@@ -371,6 +371,16 @@ def _history_reports_forgotten():
     helpers.forget_reports()
 
 
+@pytest.fixture(autouse=True)
+def _ocfs2_fill_holds_forgotten():
+    """A datastore the fill lock holds stays held for as long as the process lives
+    (core/ocfs2_fill.py), and the next test's ocfsdata is another datastore."""
+    from pegaprox.core import ocfs2_fill
+    ocfs2_fill.forget()
+    yield
+    ocfs2_fill.forget()
+
+
 def _reset_api_rate_window():
     """Forget every client the API rate limiter has seen. Shared process state, and the
     whole harness looks like one client to it."""

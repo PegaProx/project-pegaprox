@@ -1,4 +1,4 @@
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 12
 # Managed by PegaProx: "Update node scripts" replaces this file.
 # Ordering only: a failed SAN unit, o2cb or datastore unit must not keep the gate from running.
 [Unit]

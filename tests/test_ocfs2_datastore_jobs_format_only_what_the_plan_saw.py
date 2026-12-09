@@ -30,6 +30,9 @@ NEW = {'wwid': N.FREE, 'storeid': 'ocfsnew', 'slots': 0, 'snapshot_mode': 'inter
 def env(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=WITH_DATASTORE)
     db_domain()
+    # the datastore job alone: with online region changes on, a create also moves the regions,
+    # which the region tests cover
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 
@@ -53,7 +56,7 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
     assert row['state'] == 'done', row
     mkfs = env.c.called('mkfs')
     assert [(c[0], c[2]['KIND'], c[2]['WWID'], c[2]['LABEL'], c[2]['SLOTS']) for c in mkfs] == \
-        [('node1', 'data', N.FREE, 'ocfsnew', '6')]
+        [('node1', 'data', N.FREE, 'ocfsnew', '11')]
     uuid = env.c.formatted[N.FREE]['uuid']
     line = F.fstab_line('ocfsnew', N.FREE, 4096)
     for n, node in env.c.nodes.items():
@@ -62,13 +65,13 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
         assert node.units['pegaprox-ocfs2@ocfsnew.service'][0] == 'enabled'
     assert _storage(env, 'ocfsnew') == {'storage': 'ocfsnew', 'type': 'dir', 'path': '/mnt/pve/ocfsnew',
                                         'content': 'images', 'is_mountpoint': 'yes', 'shared': 1,
-                                        'preallocation': 'off', 'format': 'qcow2', 'nodes': 'node1,node2,node3'}
+                                        'preallocation': 'metadata', 'format': 'qcow2', 'nodes': 'node1,node2,node3'}
     calls = [c[1] for c in env.c.calls]
     storage_at = calls.index('POST /storage')
     assert max(i for i, c in enumerate(calls) if c in ('mount:ocfsnew', 'probe')) < storage_at
     ds = [s for s in ocfs2_state.list_domains(CID)[0]['datastores'] if s['storeid'] == 'ocfsnew'][0]
     assert (ds['wwid'], ds['fs_uuid'], ds['slots'], ds['localalloc_mb'], ds['snapshot_mode'], ds['cluster_size']) == \
-        (N.FREE, uuid, 6, 4096, 'internal', 1048576)
+        (N.FREE, uuid, 11, 4096, 'internal', 1048576)
     probe = [s for s in row['steps'] if s['step'] == 'probe' and s['state'] == 'warning']
     assert probe and 'EIO' in probe[0]['message']
 
@@ -94,8 +97,8 @@ def test_the_plan_tells_slots_sizes_and_the_local_alloc_window(env):
     assert f['journal_bytes'] == 12 * 128 * 1024 ** 2 and f['localalloc_cost_bytes'] == 3 * 4096 * 1024 ** 2
     assert f['min_size_bytes'] == 12 * 128 * 1024 ** 2 * 20 + 1024 ** 3
     assert p['confirm']['type_text'] == [N.FREE[-8:]]
-    # fewer slots than two per node are raised to that
-    assert plan(env, 'datastore-create', dict(NEW, slots=1)).public()['facts']['slots'] == 6
+    # fewer slots than the nodes the domain is planned for and 8 more are raised to that
+    assert plan(env, 'datastore-create', dict(NEW, slots=1)).public()['facts']['slots'] == 11
 
 
 @pytest.mark.parametrize('change,code', [
@@ -212,6 +215,7 @@ def lost(db, monkeypatch):
     """The database lost the datastore; the nodes and Proxmox VE still have it."""
     e = make_env(monkeypatch, Cluster(domain=True), storages=WITH_DATASTORE)
     db_domain(datastore=False)
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     return e
 
 
@@ -358,6 +362,7 @@ def test_another_ocfs2_at_the_mountpoint_refuses_an_import(lost):
 def test_an_import_onto_a_new_storage_creates_it(db, monkeypatch):
     e = make_env(monkeypatch, Cluster(domain=True), storages=PLAIN)
     db_domain(datastore=False)
+    ocfs2_state.save_switch('ocfs2_online_regions', False)
     row = run_job(e, 'datastore-import', IMPORT)
     assert row['state'] == 'done', row
     assert _storage(e, 'ocfsdata')['path'] == '/mnt/pve/ocfsdata'
@@ -527,10 +532,14 @@ def test_a_storage_delete_that_fails_brings_mounts_files_and_storage_back(env):
 
 # --- mount the missing, update the scripts, options ----------------------------------------
 
-def test_mount_missing_starts_units_and_mounts_where_it_is_missing_only(env):
+@pytest.mark.parametrize('o2cb', ['active', 'inactive'])
+def test_mount_missing_starts_units_and_mounts_where_it_is_missing_only(env, o2cb):
+    # active: taken offline by hand (o2cb.init offline), which leaves o2cb.service active, so
+    # a plain start would do nothing; inactive: stopped through systemd
     n2 = env.c.nodes['node2']
     del n2.mounts['ocfsdata']
     n2.online = False
+    n2.units['o2cb.service'][1] = o2cb
     p = plan(env, 'datastore-mount', {'storeid': 'ocfsdata'}).public()
     assert p['facts']['nodes'] == ['node2'] and p['confirm']['password'] is False
     row = run_job(env, 'datastore-mount', {'storeid': 'ocfsdata'})
@@ -630,6 +639,29 @@ def test_a_storage_inside_the_new_mountpoint_refuses_its_id(db, monkeypatch):
     db_domain()
     p = plan(e, 'datastore-create', NEW).public()
     assert 'mountpoint_taken' in {r['code'] for r in p['refusals']}
+
+
+@pytest.mark.parametrize('features,refused', [('sparse refcount', True), ('sparse refcount unwritten', False),
+                                              ('', False)])
+def test_an_ocfs2_without_unwritten_extents_is_not_taken_over(lost, features, refused):
+    # the direct I/O of the guests needs them; features nobody told are left to the status
+    lost.c.formatted[N.DATA]['features'] = features
+    p = plan(lost, 'datastore-import', IMPORT).public()
+    said = [r['message'] for r in p['refusals'] if r['code'] == 'import_needs_unwritten']
+    assert bool(said) is refused
+    if refused:
+        assert 'tunefs.ocfs2 --fs-features=unwritten' in said[0]
+
+
+def test_a_datastore_without_unwritten_extents_is_named_in_the_status():
+    from pegaprox.core import ocfs2_datapath as DP
+    dom = {'datastores': [{'storeid': 'old', 'uuid': 'A' * 32, 'fs_features': 'sparse refcount'},
+                          {'storeid': 'new', 'uuid': 'B' * 32, 'fs_features': 'sparse refcount unwritten'}]}
+    items, view = DP.refcount_items(dom, {})
+    assert [(i['code'], i['severity'], i['storage']) for i in items] == [('datastore_no_unwritten', 'warning', 'old')]
+    assert view['old']['unwritten'] is False and view['new']['unwritten'] is True
+    from pegaprox.background import ocfs2_health as H
+    assert 'datastore_no_unwritten' in H.titles()
 
 
 def test_an_ocfs2_for_local_heartbeat_is_not_taken_over(lost):

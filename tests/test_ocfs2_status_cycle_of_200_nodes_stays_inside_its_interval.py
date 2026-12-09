@@ -52,11 +52,12 @@ def fleet(db, monkeypatch):
             c = k // per_cluster
             cid = f'cl{c}'
             name = _name(k)
-            ocfs2_state.insert_domain(cid, name, threshold=61, hb_luns=[{'wwid': _hb(k), 'array': 'a'}])
-            for j in range(PER_DOMAIN):
-                node = f'c{c}d{k:02d}n{j}'
-                ocfs2_state.insert_domain_node(name, node, j + 1, f'10.{c}.{k}.{j + 1}')
-                answers[node] = answer
+            rows = [{'node': f'c{c}d{k:02d}n{j}', 'number': j + 1, 'ip': f'10.{c}.{k}.{j + 1}'}
+                    for j in range(PER_DOMAIN)]
+            ocfs2_state.insert_domain(cid, name, threshold=61, nodes=rows,
+                                      luns=[{'wwid': _hb(k), 'uuid': f'{k:032X}', 'role': 'heartbeat'}])
+            for r in rows:
+                answers[r['node']] = answer
         for c in range(clusters):
             nodes = sorted(n for n in answers if n.startswith(f'c{c}d'))
             cluster_managers[f'cl{c}'] = Pve(nodes=nodes, storages=[], cluster_nodes=[]).manager(f'cl{c}')
@@ -164,3 +165,26 @@ def test_a_domain_whose_nodes_hang_holds_up_no_other_cluster(fleet, looks, monke
     assert _within(took, cpu, 1.0), (took, cpu)
     others = [b for c, _n, _a, b in looks if c != 'cl0']
     assert _within(max(others) - t0, cpu, 0.7), (max(others) - t0, cpu)
+
+
+
+def test_nodes_with_a_thousand_maps_and_every_later_part_still_fit_the_interval(fleet, looks):
+    """Every node answers with all later parts filled: the multipath tables of a thousand
+    maps on four paths, lock waits, MTU, kernels, the heartbeat watch - half a megabyte each.
+    The waits of a cycle do not grow with the answers (the test above holds them to the
+    interval); what grows is the CPU to read them, which runs at real speed here. It stays a
+    small share of the interval, and the cycle still looks at every domain once."""
+    logins = fleet(5)
+    heavy = N.frame(N.bodies(1, mp_extra=1000, waiters=[(N.lock_name('M', 0x2c41 + k), 2_000_000 * k, 3, 5)
+                                                        for k in range(10)]), full=False)
+    assert len(heavy) > 500_000
+    logins.answers = {n: heavy for n in logins.answers}
+    c0 = time.process_time()
+    assert H.run_cycle() is True
+    cpu = time.process_time() - c0
+    assert cpu < 0.3 * H.INTERVAL * SCALE, cpu
+    assert len(logins.count) == DOMAINS * PER_DOMAIN and set(logins.count.values()) == {1}
+    assert sorted(name for _c, name, _a, _b in looks) == sorted(_name(k) for k in range(DOMAINS))
+    for k in range(DOMAINS):
+        e = H._cache[(f'cl{k // (DOMAINS // 5)}', _name(k))]
+        assert e['checked_at'] and e['state'] in ('critical', 'warning', 'unknown', 'ok')

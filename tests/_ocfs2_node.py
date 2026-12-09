@@ -12,7 +12,8 @@ UUIDs and serials are invented. Two ways in:
 The domain: node1..node3 on 192.0.2.11-13, o2cb cluster CLUSTER with three heartbeat LUNs,
 the datastore 'ocfsdata' on DATA (mounted everywhere), a thick LVM LUN THICK, an empty LUN
 FREE, each map on two iSCSI paths; a second target with one LUN that LVM uses without
-multipath.
+multipath. Every look happens at CLOCK. NodeRoot.probe_parts() adds what the later probe
+sections read (heartbeat watch, kernels in /boot, lock state, path MTU, multipath tables).
 """
 import os
 import re
@@ -110,12 +111,13 @@ DATA_OPTS = ('rw,noatime,_netdev,heartbeat=global,nointr,data=ordered,errors=rem
              'localalloc=4096,cluster_stack=o2cb,coherency=full,user_xattr,acl')
 
 
-def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None'):
+def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None', incompat='0xF750', rocompat='0x1',
+                  la_default=None):
     maj, mnr = '252', dm_of(i, DATA).split('-')[1]
     return f"""    Device => Id: {maj},{mnr}  Uuid: {DATA_UUID}  Gen: 0x1A2B3C4D  Label: ocfsdata
     Volume => State: 2  Flags: 0x0
      Sizes => Block: 4096  Cluster: 1048576
-  Features => Compat: 0x3  Incompat: 0xF750  ROcompat: 0x1
+  Features => Compat: 0x3  Incompat: {incompat}  ROcompat: {rocompat}
      Mount => Opts: 0x24104  AtimeQuanta: 60
    Cluster => Stack: o2cb  Name: {DATA_UUID}  Version: 1.0
   DownCnvt => Pid: 4505  Count: 0  WakeSeq: 170  WorkSeq: 170
@@ -123,7 +125,7 @@ def fs_state_text(i, la_moves=0, la_state=1, la_bits=4096, recovery='None'):
     Commit => Pid: 4510  Interval: 0
    Journal => State: 1  TxnId: 3  NumTxns: 0
      Stats => GlobalAllocs: 0  LocalAllocs: 21548  SubAllocs: 51  LAWinMoves: {la_moves}  SAExtends: 0
-LocalAlloc => State: {la_state}  Descriptor: 0  Size: {la_bits} bits  Default: {la_bits} bits
+LocalAlloc => State: {la_state}  Descriptor: 0  Size: {la_bits} bits  Default: {la_bits if la_default is None else la_default} bits
      Steal => InodeSlot: 65535  StolenInodes: 0, MetaSlot: 65535  StolenMeta: 0
 OrphanScan => Local: 8  Global: 27  Last Scan: 1092 seconds ago
      Slots => Num     RecoGen
@@ -169,6 +171,24 @@ def mounted_ocfs2_text(i):
     return rows
 
 
+def mounted_ocfs2_one(dev, uuid, label, cluster=CLUSTER):
+    """What `mounted.ocfs2 -d <dev>` prints for one volume with global heartbeat."""
+    w = max(len(dev), len('Device')) + 2
+    return [f"{'Device':<{w}}{'Stack':<7}{'Cluster':<14}{'F':<3}{'UUID':<34}Label",
+            f"{dev:<{w}}{'o2cb':<7}{cluster:<14}{'G':<3}{uuid:<34}{label}"]
+
+
+def hb_labels_lines(i):
+    """The label section of node i: each region read from its device."""
+    out = []
+    for k, r in enumerate(REGIONS):
+        dm = dm_of(i, HB[k])
+        out.append(f'region {r} {dm}')
+        out += [f'scan | {ln}' for ln in mounted_ocfs2_one(f'/dev/{dm}', r, f'{CLUSTER}-hb{k + 1}')]
+        out.append('scan rc 0')
+    return out
+
+
 KMSG = [
     '2026-11-28T21:45:44,000000+01:00 ocfs2: Registered cluster interface o2cb',
     '2026-11-28T21:45:44,000000+01:00 o2hb: Heartbeat mode set to global',
@@ -178,6 +198,77 @@ KMSG = [
     '2026-11-28T21:46:05,000000+01:00 ocfs2: Mounting device (252,10) on (node 1, slot 0) with ordered data mode.',
 ]
 DIO_FAILED = '2026-11-28T22:10:01,000000+01:00 (kvm,4711,0):ocfs2_dio_end_io:2419 ERROR: Direct IO failed, bytes = -5'
+
+CLOCK = 1795902600              # 2026-11-28 21:50 UTC: every look here happens then
+BOOT_ID = '0c7a4e2b-6d1f-4a3e-9b8c-5f2e1d0a9c34'
+# what /boot holds: the kernels of /lib/modules in bodies()' modules section
+VMLINUZ = ('6.17.13-21-pve', '6.17.2-1-pve', '7.0.14-26-pve', '7.0.2-6-pve', '7.0.6-2-pve')
+MAJMIN_OF = {p: MAJMIN[p] for pair in PATHS.values() for p in pair}
+
+
+def lock_name(kind, block, gen=0):
+    """An OCFS2 lock name: type, six pad zeros, block number, generation"""
+    return f'{kind}000000{block:016x}{gen:08x}'
+
+
+def lockstate_line(name, *, level=5, flags=0x40, ro=0, ex=1, requested=5, blocking=-1, gets=(12, 30), fails=(0, 0),
+                   total_ns=(250000, 900000), max_us=(80, 310), wait_us=0, version='0x4'):
+    """One line of /sys/kernel/debug/ocfs2/<UUID>/locking_state in version 4: tab separated,
+    the 64 LVB bytes after the holders, the stats last, and a tab at the very end"""
+    flags = flags if isinstance(flags, str) else hex(flags)
+    head = [version, name, str(level), flags, '0x0', '0x0', str(ro), str(ex), str(requested), str(blocking)]
+    stats = [gets[0], gets[1], fails[0], fails[1], total_ns[0], total_ns[1], max_us[0], max_us[1], 3,
+             CLOCK * 10 ** 6 - 5000000, CLOCK * 10 ** 6 - 2000000, wait_us]
+    return '\t'.join(head + ['0x0'] * 64 + [str(x) for x in stats]) + '\t'
+
+
+DLM_STATE = """Domain: {uuid}  Key: 0x8a7b6c5d  Protocol: 1.3
+Thread Pid: 4512  Node: {num}  State: JOINED
+Number of Joins: 1  Joining Node: 255
+Domain Map: 1 2 3
+Exit Domain Map:
+Live Map: 1 2 3
+Lock Resources: 1520 (1874)
+MLEs: 0 (12)
+  Blocking: 0 (0)
+  Mastery: 0 (12)
+  Migration: 0 (0)
+Lists: Dirty=Empty  Purge=Empty  PendingASTs=Empty  PendingBASTs=Empty
+Purge Count: 0  Refs: 1
+Dead Node: 255
+Recovery Pid: 4513  Master: 255  State: INACTIVE
+Recovery Map:
+Recovery Node State:
+"""
+
+
+def dlm_state_lines(i, uuid=DATA_UUID):
+    keep = ('Domain:', 'Thread Pid:', 'Domain Map:', 'Live Map:', 'Lock Resources:', 'Lists:', 'Dead Node:',
+            'Recovery Pid:', 'Recovery Map:')
+    text = DLM_STATE.format(uuid=uuid, num=i)
+    return ['= ' + ln for ln in text.splitlines() if ln.startswith(keep)]
+
+
+def mpath_table(wwid, paths, *, features='1 queue_if_no_path', hw='1 alua', selector='service-time 0',
+                groups=None):
+    """`dmsetup table` of a map: one group of every path by default, or groups [[path...]]"""
+    groups = groups or [list(paths)]
+    out = f'{wwid}: 0 {SIZES.get(wwid, 100 * GIB) // 512} multipath {features} {hw} {len(groups)} 1'
+    for g in groups:
+        out += f' {selector} {len(g)} 2' + ''.join(f' {MAJMIN_OF.get(p, "8:250")} 1 1' for p in g)
+    return out
+
+
+def hbwatch_lines(i, *, now=CLOCK - 4, dead_ms=120000, o2hb=1, failed=(0, 0), regions=None, version=1):
+    """the state file of the heartbeat watch, healthy unless regions {uuid: {field: value}} says otherwise"""
+    out = [f'hbwatch {version}', f'started {CLOCK - 86400}', f'now {now}', 'step 2', f'dead_ms {dead_ms}',
+           f'o2hb {o2hb}']
+    for k, r in enumerate(REGIONS):
+        row = {'num': k, 'cur': 1004, 'p1h': 2045, 'p24h': 2210, 't25': 0, 't50': 0, 'n25': 0, 'n50': 0}
+        row.update((regions or {}).get(r, {}))
+        out.append(f'region {r} ' + ' '.join(f'{f} {row[f]}' for f in ('num', 'cur', 'p1h', 'p24h', 't25', 't50',
+                                                                       'n25', 'n50')))
+    return out + [f'failed {failed[0]} {failed[1]}', 'end']
 
 
 def _fw(enabled=None, ipset=None, rule=True):
@@ -198,13 +289,26 @@ def cluster_fw(enabled=1, ipset=None, rule=True):
 
 def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, failed='', live='0 1 2',
            quorum='0 1 2', livenodes='1 2 3', mounted=True, mount_opts=DATA_OPTS, check='ok', la_moves=0,
-           la_state=1, la_bits=4096, recovery='None', recovery_tmo=5, queueing='6 chk', polling=5,
+           la_state=1, la_bits=4096, la_default=None, recovery='None', recovery_tmo=5, nop=(5, 5), queueing='6 chk', polling=5,
            ifaces=(), fstrim='enabled', kmsg_extra=(), fw=None, host_fw=('absent',), conf_sha=CLUSTER_CONF_SHA,
            configfs_clusters=None, free_sig=None, sysconfig=False, o2cb_active='active',
            ocfs2_unit='masked', dropins=(1, 1), panic=('1', '30'), pkgs=None, managed_by_pve=False,
-           listen=1, link_iface='vmbr0', extra_maps=(), override=None):
+           listen=1, link_iface='vmbr0', extra_maps=(), connected=None, hold='-', fsck_units=(), offline=None,
+           fsck_result=None, conf_extra=None, incompat='0xF750', rocompat='0x1', alua=None, fc=None, hbwatch=True,
+           trim=True, boot=None, mp_extra=0, mtu=1500, mtu_route=None, pings=None, fs_stats='1', waiters=(),
+           lockres=1520, override=None):
     """The section bodies of node i (1..3), as lists of lines. The keywords change one
-    thing each against the healthy domain; override replaces whole sections."""
+    thing each against the healthy domain; override replaces whole sections.
+
+    The later parts: connected (o2net peers, '?' unreadable), hold (the maintenance marker:
+    '-', '?' or an epoch), fsck_units [(storeid, active, sub)], offline {KEY: value} added to
+    ocfsdata.conf, fsck_result {KEY: value}, conf_extra {file: {KEY: value}}, incompat and
+    rocompat (fs_state features), alua {path: (dh_state, access_state, preferred)}, fc
+    [rport lines], hbwatch (False: no state file, a dict: keywords of hbwatch_lines), trim
+    (False: no state directory), boot {nextpin, pin, grubdefault, grubenv, kernels {release:
+    (initrd, missing)}}, mp_extra (that many more maps of four paths in mp_policy only), mtu
+    (of every interface), mtu_route {ip: route mtu}, pings {ip: (small, large)}, fs_stats,
+    waiters [(name, age_us, level, requested)], lockres."""
     name = hostname or f'node{i}'
     ip, num = list(NODES.values())[i - 1]
     kernel = kernel or KERNELS[i]
@@ -239,12 +343,17 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['configfs'] = cf
     b['o2hb'] = ['debugfs 1', 'o2hb 1', f'live_regions = {live} ', f'quorum_regions = {quorum} ',
                  f'failed_regions = {failed} ', f'livenodes = {livenodes} ']
+    peers = connected if connected is not None else \
+        ' '.join(str(n) for nm, (_ip, n) in NODES.items() if nm != name)
+    b['o2hb'] += ['connected ?' if peers == '?' else f'connected = {peers} ']
     b['o2hb'] += [f'hbregion {r} {k} 1004 0 = {livenodes} ' for k, r in enumerate(REGIONS)]
     b['units'] = [f'unit o2cb.service enabled {o2cb_active}', f'unit ocfs2.service {ocfs2_unit} inactive',
                   'unit pegaprox-ocfs2-san.service enabled active', 'unit pegaprox-ocfs2-gate.service enabled active',
                   'unit pegaprox-ocfs2-retry.timer enabled active', f'unit fstrim.timer {fstrim} active',
-                  'inst pegaprox-ocfs2@ocfsdata.service loaded active exited enabled', 'inst_rc 0',
-                  f'dropin o2cb {dropins[0]}', f'dropin ocfs2 {dropins[1]}',
+                  'unit pegaprox-ocfs2-hbwatch.service enabled active', 'unit pegaprox-ocfs2-trim.timer enabled active',
+                  'inst pegaprox-ocfs2@ocfsdata.service loaded active exited enabled', 'inst_rc 0'] + \
+        [f'fsckinst pegaprox-ocfs2-fsck@{sid}.service loaded {act} {sub}' for sid, act, sub in fsck_units] + \
+        ['fsckinst_rc 0', f'hold {hold}', f'dropin o2cb {dropins[0]}', f'dropin ocfs2 {dropins[1]}',
                   f'sysctl panic_on_oops {panic[0]}', f'sysctl panic {panic[1]}',
                   'fstrim_last Sat 2026-11-28 15:42:35 CET']
     dmn = dm_of(i, DATA).split('-')[1]
@@ -261,20 +370,23 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['fs_state'] = ['debugfs 1', 'ocfs2 1']
     if mounted:
         b['fs_state'] += [f'fs {DATA_UUID}'] + [
-            '= ' + ln.strip() for ln in fs_state_text(i, la_moves, la_state, la_bits, recovery).splitlines()
-            if re.match(r'^ *(Device|Volume|Sizes|Cluster|Recovery|Journal|Stats|LocalAlloc|Mount) =>', ln)]
+            '= ' + ln.strip() for ln in fs_state_text(i, la_moves, la_state, la_bits, recovery, incompat,
+                                                      rocompat, la_default).splitlines()
+            if re.match(r'^ *(Device|Volume|Sizes|Features|Cluster|Recovery|Journal|Stats|LocalAlloc|Mount) =>', ln)]
     b['iscsi'] = iscsiadm_text(i)
     first = [PATHS[w][0] for w in LUNS]
     second = [PATHS[w][1] for w in LUNS] if paths >= 2 else []
-    b['iscsi_sys'] = [f'session session1 {recovery_tmo} LOGGED_IN default {TARGET}'] + \
+    # nop: the NOP-out interval and timeout of the connections (open-iscsi's defaults), None for none told
+    told = (lambda sid: [f'nop {sid} {nop[0]} {nop[1]}']) if nop else (lambda sid: [])
+    b['iscsi_sys'] = [f'session session1 {recovery_tmo} LOGGED_IN default {TARGET}'] + told('session1') + \
         [f'dev session1 {d}' for d in first]
     if paths >= 2:
-        b['iscsi_sys'] += [f'session session3 {recovery_tmo} LOGGED_IN default {TARGET}'] + \
+        b['iscsi_sys'] += [f'session session3 {recovery_tmo} LOGGED_IN default {TARGET}'] + told('session3') + \
             [f'dev session3 {d}' for d in second]
-    b['iscsi_sys'] += [f'session session2 120 LOGGED_IN default {LVM_TARGET}', 'dev session2 sdh',
+    b['iscsi_sys'] += [f'session session2 120 LOGGED_IN default {LVM_TARGET}'] + told('session2') + ['dev session2 sdh',
                        'ifacedir /var/lib/iscsi/ifaces 1'] + \
         [f'iface /var/lib/iscsi/ifaces {f}' for f in ifaces] + ['ifacedir /etc/iscsi/ifaces 0']
-    b['fc'] = ['fc 0']
+    b['fc'] = ['fc 1'] + list(fc) if fc else ['fc 0']
     mp = ['uid=0', 'bin=1', 'pkg=install ok installed', 'active=active', 'conf=1',
           'pvefs=1', f'pvecfg={1 if managed_by_pve else 0}', '#maps']
     luns = LUNS + list(extra_maps)
@@ -297,8 +409,10 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
         dm = dm_of(i, w)
         bd.append(f'map {dm} {w} 252:{dm.split("-")[1]} {SIZES[w] // 512} 268435456')
         for pth in PATHS[w][:paths]:
+            dh, ac, pref = (alua or {}).get(pth, ('alua', 'active/optimized', '0'))
             bd += [f'slave {dm} {pth} running unmap', f'vendor {dm} {pth} {VENDOR} ',
-                   f'model {dm} {pth} {MODEL}      ', f'serial {dm} {pth} {serial(w)}']
+                   f'model {dm} {pth} {MODEL}      ', f'serial {dm} {pth} {serial(w)}',
+                   f'alua {dm} {pth} {MAJMIN[pth]} {dh} {ac} {pref}']
     bd += ['mnt 0:22', 'mnt 252:2', f'mnt 252:{dmn}' if mounted else 'mnt 0:25', 'swap /dev/dm-1', 'done']
     b['blockdev'] = bd
     b['kmsg'] = KMSG + list(kmsg_extra) + ['~~klog 0']
@@ -308,10 +422,17 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['net'] = ['addr lo 127.0.0.1/8', f'addr {link_iface} {ip}/24', 'addr_rc 0', 'if lo other', 'if eno1 phys',
                 'if eno2 phys', 'if bond0 bond eno1 eno2', 'if vmbr0 bridge eno1', 'if vmbr1 bridge bond0',
                 f'listen7777 {listen}']
-    b['pp_conf'] = ['dir 1', 'file domain.conf', f'kv CLUSTER={CLUSTER}', f"kv HB_WWIDS={','.join(HB)}",
-                    f'kv TARGETS={TARGET}@{PORTALS[0]}:3260', 'file ocfsdata.conf', f'kv WWID={DATA}',
-                    f'kv UUID={dashed(DATA_UUID)}', f'kv CLUSTER={CLUSTER}', 'kv MOUNTPOINT=/mnt/pve/ocfsdata',
-                    'file bundle.conf', f"kv VERSION={SHIPPED['version']}", f"kv SHA256={SHIPPED['sha256']}"]
+    confs = {'domain.conf': {'CLUSTER': CLUSTER, 'HB_WWIDS': ','.join(HB), 'TARGETS': f'{TARGET}@{PORTALS[0]}:3260'},
+             'ocfsdata.conf': {'WWID': DATA, 'UUID': dashed(DATA_UUID), 'CLUSTER': CLUSTER,
+                               'MOUNTPOINT': '/mnt/pve/ocfsdata', **(offline or {})},
+             'bundle.conf': {'VERSION': SHIPPED['version'], 'SHA256': SHIPPED['sha256']}}
+    for f, kv in (conf_extra or {}).items():
+        confs.setdefault(f, {}).update(kv)
+    b['pp_conf'] = ['dir 1']
+    for f, kv in confs.items():
+        b['pp_conf'] += [f'file {f}'] + [f'kv {k}={v}' for k, v in kv.items()]
+    if fsck_result:
+        b['pp_conf'] += ['result ocfsdata'] + [f'kv {k}={v}' for k, v in fsck_result.items()]
     sig = []
     for w in LUNS:
         dm = dm_of(i, w)
@@ -342,7 +463,73 @@ def bodies(i, *, paths=2, hostname=None, kernel=None, pve=None, threshold=61, fa
     b['pvs'] = [f'pvs | pv {dm_of(i, THICK)} thickvg', 'pvs | pv sda3 pve', 'pvs | pv sdh sharedvg', 'pvs | ',
                 'pvs rc 0']
     b['ocfs2_devs'] = [f'scan | {ln}' for ln in mounted_ocfs2_text(i)] + ['scan | ', 'scan rc 0']
+    b['hb_labels'] = hb_labels_lines(i)
+    # the datastore lists no image file of its own: whatever a test puts on it it names
+    b['images'] = (['mount /mnt/pve/ocfsdata', 'img rc 0', 'walked 1'] if mounted else ['walked 0'])
+    b.update(_later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats,
+                    waiters, lockres, luns))
     b.update(override or {})
+    return b
+
+
+def _later(i, name, ip, kernel, mounted, hbwatch, trim, boot, mp_extra, mtu, mtu_route, pings, fs_stats, waiters,
+           lockres, luns):
+    """the sections that run last in the probe"""
+    b = {}
+    if hbwatch is False:
+        b['hbwatch'] = [f'clock {CLOCK}', 'file 0']
+    else:
+        b['hbwatch'] = [f'clock {CLOCK}', 'file 1'] + ['w ' + ln for ln in hbwatch_lines(
+            i, **(hbwatch if isinstance(hbwatch, dict) else {}))]
+    b['trim_state'] = ['dir 0'] if trim is False else [
+        'dir 1', 'file ocfsdata.state', 'kv FORMAT=1', 'kv STOREID=ocfsdata', f'kv AT={CLOCK - 3600}', 'kv RESULT=done',
+        f'kv LAST_AT={CLOCK - 3600}', 'kv LAST_BY=node2', 'kv LAST_BYTES=91697037312', 'kv ERROR=']
+    st = []
+    for w in luns:
+        dm = dm_of(i, w) if w in LUNS else 'dm-99'
+        st.append(f'stat {dm} {w} 18233 12 1203342 9310 40211 77 3102230 61022 0 52310 70332 0 0 0 0 811 402')
+    b['dmstat'] = ['up 4711.25', f'boot {BOOT_ID}'] + st + ['done']
+    bt = {'nextpin': '-', 'pin': '-', 'grubdefault': '0', 'grubenv': ('-', '-'),
+          'kernels': {k: (1, '-') for k in VMLINUZ}}
+    bt.update(boot or {})
+    b['boot'] = [f'running {kernel}', f"nextpin {bt['nextpin']}", f"pin {bt['pin']}",
+                 f"grubdefault {bt['grubdefault']}", f"grubenv {bt['grubenv'][0]} {bt['grubenv'][1]}"] + \
+        [f'kernel {k} {ini} {miss}' for k, (ini, miss) in bt['kernels'].items()] + ['done']
+    mp = ['running 1'] + ['t ' + mpath_table(w, PATHS[w]) for w in LUNS]
+    # mp_extra: ALUA maps of two groups, two optimized and two non-optimized paths each
+    extra = [f'36001405{k:08x}{"e" * 17}' for k in range(mp_extra)]
+    devs = {w: [f'{70 + k // 4000}:{k % 4000 * 4 + n}' for n in range(4)] for k, w in enumerate(extra)}
+    for w in extra:
+        d = devs[w]
+        mp.append(f't {w}: 0 209715200 multipath 1 queue_if_no_path 1 alua 2 1 service-time 0 2 2 {d[0]} 1 1 '
+                  f'{d[1]} 1 1 service-time 0 2 2 {d[2]} 1 1 {d[3]} 1 1')
+    mp.append('t_rc 0')
+    mp += [f'm {w}|{w}|immediate|0|1 alua' for w in LUNS + extra] + ['m_rc 0']
+    for w in LUNS:
+        mp += [f'p {w}|{p}|{MAJMIN[p]}|50|tur|active' for p in PATHS[w]]
+    for k, w in enumerate(extra):
+        mp += [f'p {w}|sdx{k}{x}|{devs[w][n]}|{50 if n < 2 else 10}|tur|active' for n, x in enumerate('abcd')]
+    mp += ['p_rc 0', 'c d 1 vendor "EXAMPLE"', 'c d 1 product "iSCSI Disk"', 'c d 1 path_grouping_policy "group_by_prio"',
+           'c d 1 prio "alua"', 'c d 1 failback "immediate"', 'c d 1 no_path_retry "6"', 'c_rc 0']
+    b['mp_policy'] = mp
+    mt = ['conn session1 ' + PORTALS[0], 'conn session3 ' + PORTALS[1]]
+    mt += [f'o2net {nip} {1 if nm == name else 0}' for nm, (nip, _n) in NODES.items()]
+    dsts = list(PORTALS) + [nip for nm, (nip, _n) in NODES.items() if nm != name]
+    for d in dsts:
+        route = (mtu_route or {}).get(d, '-')
+        mt.append(f'dst {d} dev vmbr0 mtu {mtu} route {route} lower {mtu} src {ip}')
+    for d in dsts:
+        a, l = (pings or {}).get(d, (0, 0))
+        mt.append(f'ping {d} {a} {l}')
+    b['mtu'] = mt
+    lk = ['debugfs 1', f'fs_stats {fs_stats}', f'now {CLOCK * 10 ** 6}', 'ocfs2 1']
+    if mounted:
+        lk += [f'fs {DATA_UUID}', f'count {lockres} {len(waiters)} {len(waiters)} 0 0',
+               'tot 18233 40211 0 0 4558250000 30155500000']
+        lk += [f'wait {n} {age} {lv} {rq} -1 0 0' for n, age, lv, rq in waiters]
+        lk += [f'slow {lock_name("M", 0x1a2b)} 2210 41022', f'end {lockres * 590}']
+        lk += [f'dlm {DATA_UUID}'] + dlm_state_lines(i)
+    b['locks'] = lk
     return b
 
 
@@ -376,7 +563,7 @@ def domain(full=True, per_node=None, **kw):
     return out
 
 
-FRESH = {'configfs_clusters': [], 'mounted': False, 'listen': 0,
+FRESH = {'configfs_clusters': [], 'mounted': False, 'listen': 0, 'hbwatch': False, 'trim': False,
          'override': {'cluster_conf': ['absent'], 'o2hb': ['debugfs 1', 'o2hb 0'], 'pp_conf': ['dir 0']}}
 
 
@@ -389,11 +576,11 @@ STORAGES = [
     {'storage': 'sanlvm', 'type': 'iscsi', 'portal': PORTALS[0], 'target': LVM_TARGET, 'content': 'none'},
     {'storage': 'shared', 'type': 'lvm', 'vgname': 'sharedvg', 'content': 'images,rootdir', 'shared': 1},
     {'storage': 'ocfsdata', 'type': 'dir', 'path': '/mnt/pve/ocfsdata', 'content': 'images', 'is_mountpoint': 'yes',
-     'nodes': 'node3,node1,node2', 'preallocation': 'off', 'shared': 1},
+     'nodes': 'node3,node1,node2', 'preallocation': 'metadata', 'shared': 1},
     {'storage': 'thick', 'type': 'lvm', 'vgname': 'thickvg', 'content': 'images', 'nodes': 'node2,node1,node3',
      'shared': 1},
     {'storage': 'ocfschain', 'type': 'dir', 'path': '/mnt/pve/ocfsdata/chain', 'content': 'images',
-     'is_mountpoint': '/mnt/pve/ocfsdata', 'preallocation': 'off', 'shared': 1, 'snapshot-as-volume-chain': 1},
+     'is_mountpoint': '/mnt/pve/ocfsdata', 'preallocation': 'metadata', 'shared': 1, 'snapshot-as-volume-chain': 1},
 ]
 
 DOMAIN = {'cluster_name': CLUSTER, 'threshold': 61, 'generation': CLUSTER_CONF_SHA,
@@ -424,9 +611,12 @@ class FakeShell:
 # a node in a directory, for the script through a real bash
 # ---------------------------------------------------------------------------
 
+# what NodeRoot.probe_parts() puts on the datastore, as the images section lists it
+IMAGE_FILES = {'images/101/vm-101-disk-0.qcow2': 2 * GIB + 196608, 'chain/images/102/vm-102-disk-0.raw': GIB}
 REAL_TOOLS = ('bash', 'sh', 'awk', 'head', 'tail', 'sed', 'grep', 'tr', 'cut', 'cat', 'find', 'sha256sum',
               'timeout', 'sleep', 'seq', 'wc', 'readlink', 'stat', 'dd', 'perl', 'env', 'mkdir', 'touch')
-_ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi)/')
+_ROOTED = re.compile(r'(?<![A-Za-z0-9_.])/(sys|etc|lib/modules|proc|run/udev|var/lib/iscsi|boot|run/pegaprox'
+                     r'|run/pegaprox-ocfs2|var/lib/pegaprox|var/log/pegaprox|dlm|run/qemu-server)/')
 
 
 def _write(path, text='', mode=None):
@@ -528,6 +718,8 @@ class NodeRoot:
         for sess, tmo, target in (('session1', '5', TARGET), ('session3', '5', TARGET), ('session2', '120', LVM_TARGET)):
             for a, v in (('recovery_tmo', tmo), ('state', 'LOGGED_IN'), ('ifacename', 'default'), ('targetname', target)):
                 self.f(f'sys/class/iscsi_session/{sess}/{a}', v + '\n')
+            for a in ('recv_tmo', 'ping_tmo'):
+                self.f(f'sys/class/iscsi_connection/connection{sess[len("session"):]}:0/{a}', '5\n')
         self.f('sys/class/iscsi_session/session2/device/target8:0:0/8:0:0:0/block/sdh/dev', '8:112\n')
         os.makedirs(os.path.join(self.root, 'var/lib/iscsi/ifaces'), exist_ok=True)
         self.f('sys/class/net/lo/operstate', 'unknown\n')
@@ -536,10 +728,20 @@ class NodeRoot:
         self.f('sys/class/net/vmbr0/lower_eno1/x', '')
         os.makedirs(os.path.join(self.root, 'mnt/pve/ocfsdata'), exist_ok=True)
 
+    def _mounted_ocfs2(self):
+        """mounted.ocfs2 -d: every volume, or the one of the device it is given."""
+        i = self.i
+        one = ''.join(f"  '-d /dev/{dm_of(i, HB[k])}') cat <<'EOF'\n"
+                      + '\n'.join(mounted_ocfs2_one(f'/dev/{dm_of(i, HB[k])}', r, f'{CLUSTER}-hb{k + 1}'))
+                      + '\nEOF\n  ;;\n' for k, r in enumerate(REGIONS))
+        stub(self.bin, 'mounted.ocfs2', 'case "$*" in\n' + one + "  *) cat <<'EOF'\n"
+             + '\n'.join(mounted_ocfs2_text(i)) + '\nEOF\n  ;;\nesac\n')
+
     def _stubs(self):
         i = self.i
         ip = list(NODES.values())[i - 1][0]
         dmn = dm_of(i, DATA).split('-')[1]
+        self._mounted_ocfs2()
         stub(self.bin, 'id', 'echo 0\n')
         stub(self.bin, 'hostname', f'echo node{i}\n')
         stub(self.bin, 'uname', f'echo {KERNELS[i]}\n')
@@ -606,6 +808,134 @@ EOF
                              f"printf '%s\\n' '4: vmbr0    inet {ip}/24 brd 192.0.2.255 scope global vmbr0'\n")
         stub(self.bin, 'ss', 'echo "LISTEN 0 128 192.0.2.11:7777 0.0.0.0:*"\n')
 
+    def probe_parts(self):
+        """What the later probe sections read: the heartbeat watch, trim and fsck results,
+        kernels in /boot, map counters, lock state, the path MTU and multipath tables."""
+        i, name = self.i, f'node{self.i}'
+        ip = NODES[name][0]
+        peers = ' '.join(str(n) for nm, (_ip, n) in NODES.items() if nm != name)
+        self.f('sys/kernel/debug/o2net/connected_nodes', peers + ' \n')
+        self.f('run/pegaprox-ocfs2/hbwatch', '\n'.join(hbwatch_lines(i)) + '\n')
+        self.f('var/lib/pegaprox/ocfs2-trim/ocfsdata.state',
+               f'FORMAT=1\nSTOREID=ocfsdata\nAT={CLOCK - 3600}\nRESULT=done\nLAST_AT={CLOCK - 3600}\n'
+               'LAST_BY=node2\nLAST_BYTES=91697037312\nERROR=\n')
+        self.f('var/lib/pegaprox/ocfs2-fsck-ocfsdata.result',
+               f'FORMAT=1\nSTATE=done\nOFFLINE_ID=00112233aabbccdd\nMODE=check\nNODE=node2\nSTART={CLOCK - 900}\n'
+               f'END={CLOCK - 600}\nRC=0\nREASON=\n')
+        self.f('proc/uptime', '4711.25 9100.00\n')
+        # a thin qcow2 under the mount and a raw one under a storage path below it, sparse
+        for rel, size in IMAGE_FILES.items():
+            path = os.path.join(self.root, 'mnt/pve/ocfsdata', rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.truncate(size)
+        self.f('mnt/pve/ocfsdata/images/101/notes.txt', 'not an image\n')
+        self.f('proc/sys/kernel/random/boot_id', BOOT_ID + '\n')
+        for w in LUNS:
+            self.f(f'sys/block/{dm_of(i, w)}/stat', '   18233       12  1203342     9310    40211       77  3102230'
+                                                    '    61022        0    52310    70332        0        0        0'
+                                                    '        0      811      402\n')
+            for pth in PATHS[w]:
+                self.f(f'sys/block/{pth}/device/dh_state', 'alua\n')
+                self.f(f'sys/block/{pth}/device/access_state', 'active/optimized\n')
+                self.f(f'sys/block/{pth}/device/preferred_path', '0\n')
+        # /lib/modules has 7.1.0-1-pve without OCFS2: it boots next, by version
+        for k in ('6.17.13-21-pve', '7.0.14-26-pve', '7.0.6-2-pve', '7.1.0-1-pve'):
+            self.f(f'boot/vmlinuz-{k}', '')
+            self.f(f'boot/initrd.img-{k}', '')
+        self.f(f'boot/config-{KERNELS[i]}', '# CONFIG_OCFS2_DEBUG_FS is not set\nCONFIG_OCFS2_FS_STATS=y\n')
+        self.f('boot/grub/grubenv', '# GRUB Environment Block\n' + '#' * 64 + '\n')
+        self.f('etc/default/grub', 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+        self.f('sys/class/iscsi_connection/connection1:0/persistent_address', PORTALS[0] + '\n')
+        self.f('sys/class/iscsi_connection/connection3:0/persistent_address', PORTALS[1] + '\n')
+        self.f('sys/class/iscsi_connection/connection2:0/persistent_address', PORTALS[0] + '\n')
+        for dev in ('vmbr0', 'eno1', 'lo'):
+            self.f(f'sys/class/net/{dev}/mtu', ('65536' if dev == 'lo' else '1500') + '\n')
+        waiter = lock_name('M', 0x2c41, 0x5e)
+        self.f(f'sys/kernel/debug/ocfs2/{DATA_UUID}/locking_state', '\n'.join([
+            lockstate_line(lock_name('S', 2)),
+            lockstate_line(waiter, flags=0x43, level=3, requested=5, wait_us=CLOCK * 10 ** 6 - 12_500_000),
+            lockstate_line(lock_name('W', 0x2c41, 0x5e), max_us=(90, 52000)),
+            lockstate_line(lock_name('N', 0x1001, 0x2c41)),
+        ]) + '\n')
+        self.f(f'sys/kernel/debug/o2dlm/{DATA_UUID}/dlm_state', DLM_STATE.format(uuid=DATA_UUID, num=i))
+        tables = '\n'.join(mpath_table(w, PATHS[w]) for w in LUNS)
+        stub(self.bin, 'dmsetup', f"""\
+            case "$*" in
+              "table --target multipath") cat <<'EOF'
+{tables}
+EOF
+              ;;
+              *) exit 1 ;;
+            esac
+        """)
+        maps = '\n'.join(f'{w} {w} {dm_of(i, w)} 2' for w in LUNS)
+        rows = '\n'.join(f'{w}|{w}|immediate|0|1 alua' for w in LUNS)
+        paths = '\n'.join(f'{w} {p} active ready {VENDOR},{MODEL},0100' for w in LUNS for p in PATHS[w])
+        prows = '\n'.join(f'{w}|{p}|{MAJMIN[p]}|50|tur|active' for w in LUNS for p in PATHS[w])
+        q = '\n'.join(f'{w} 6 chk' for w in LUNS)
+        stub(self.bin, 'multipathd', f"""\
+            case "$*" in
+              *"%w %Q"*) cat <<'EOF'
+{q}
+EOF
+              ;;
+              *"%n|%w|%F|%1|%h"*) cat <<'EOF'
+{rows}
+EOF
+              ;;
+              *"%w|%d|%D|%p|%c|%t"*) cat <<'EOF'
+{prows}
+EOF
+              ;;
+              *"show maps"*) cat <<'EOF'
+{maps}
+EOF
+              ;;
+              *"show paths"*) cat <<'EOF'
+{paths}
+EOF
+              ;;
+              "show config local") printf 'defaults {{\\n\\tpolling_interval 5\\n}}\\ndevices {{\\n\\tdevice {{\\n\\t\\tvendor "EXAMPLE"\\n\\t\\tproduct "iSCSI Disk"\\n\\t\\tpath_grouping_policy "group_by_prio"\\n\\t}}\\n}}\\n' ;;
+              *"show config"*) printf 'defaults {{\\n\\tverbosity 2\\n\\tpolling_interval 5\\n\\tno_path_retry 6\\n}}\\ndevices {{\\n\\tdevice {{\\n\\t\\tno_path_retry 12\\n\\t}}\\n}}\\n' ;;
+            esac
+        """)
+        stub(self.bin, 'systemctl', """\
+            case "$1" in
+              is-enabled) case "$2" in ocfs2.service) echo masked ;; nothing*) exit 1 ;; *) echo enabled ;; esac ;;
+              is-active) case "$2" in ocfs2.service) echo inactive ;; *) echo active ;; esac ;;
+              list-units) case "$*" in
+                            *fsck@*) echo "UNIT LOAD ACTIVE SUB DESCRIPTION"
+                                     echo "pegaprox-ocfs2-fsck@ocfsdata.service loaded inactive dead PegaProx OCFS2 fsck of ocfsdata" ;;
+                            *) echo "pegaprox-ocfs2@ocfsdata.service loaded active exited PegaProx OCFS2 datastore ocfsdata" ;;
+                          esac ;;
+              show) echo "Sat 2026-11-28 15:42:35 CET" ;;
+            esac
+        """)
+        mods = ' '.join(ocfs2_probe.BOOT_MODULES)
+        stub(self.bin, 'modinfo', f"""\
+            k=$2
+            [ -e "{self.root}/lib/modules/$k/kernel/fs/ocfs2/ocfs2.ko" ] || exit 1
+            for m in {mods}; do echo "/lib/modules/$k/kernel/fs/ocfs2/$m.ko"; done
+        """)
+        stub(self.bin, 'grub-editenv', 'cat -- "$1"\n')
+        stub(self.bin, 'ip', f"""\
+            case "$*" in
+              *"route get"*) for last; do :; done
+                             printf '%s\\n' "$last dev vmbr0 src {ip} uid 0 \\    cache " ;;
+              *) printf '%s\\n' '1: lo    inet 127.0.0.1/8 scope host lo'
+                 printf '%s\\n' '4: vmbr0    inet {ip}/24 brd 192.0.2.255 scope global vmbr0' ;;
+            esac
+        """)
+        # a ping of full size that is allowed to fragment proves nothing: the stub refuses it
+        stub(self.bin, 'ping', """\
+            case " $* " in
+              *" -s 56 "*) exit 0 ;;
+              *" -M do "*) exit 0 ;;
+              *) echo "a large ping without -M do" >&2; exit 9 ;;
+            esac
+        """)
+
     def full_stubs(self):
         i = self.i
         lines = {dm_of(i, DATA): ('DEVICE OFFSET TYPE  UUID                                 LABEL',
@@ -619,7 +949,7 @@ EOF
             esac
         ''')
         stub(self.bin, 'pvs', f'echo "  /dev/mapper/{THICK} thickvg"\necho "  /dev/sda3 pve"\n')
-        stub(self.bin, 'mounted.ocfs2', "cat <<'EOF'\n" + '\n'.join(mounted_ocfs2_text(i)) + '\nEOF\n')
+        self._mounted_ocfs2()
 
     def rooted(self, script):
         return _ROOTED.sub(lambda m: f'{self.root}/{m.group(1)}/', script)

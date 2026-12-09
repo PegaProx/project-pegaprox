@@ -2,8 +2,11 @@
 
 The domain options save only the flag the admin changed and show every other flag as the
 latest status read has it, also right after a save. A LUN pick only counts while the last LUN
-read offers it and while it is not a heartbeat LUN of the domain being set up; an answer for
-the nodes picked before never lands under the nodes picked now. A response body that stalls
+read offers it; the wizard starts with two small free LUNs ticked for the heartbeat beside the
+datastore LUN, never the datastore LUN itself, and a domain on one region waits for the admin's
+word and a check that carries it; the acknowledgement of the placement names both arrays where
+the last check left half of the regions on each of two. An answer for the nodes picked before
+never lands under the nodes picked now. A response body that stalls
 until the request timer aborts it is a timeout. A node whose mounts the look did not read is
 not shown as "not mounted". The panel needs storage.view, the route of the status, even for an
 account with cluster.admin, and with cluster.admin it reads the job list on its timer, so an
@@ -147,7 +150,7 @@ def _lun(w, eligible=True):
 def _options(mod, scenario):
     logic = _logic(mod, 'CrOcOptions', '\n            const box = (', ['draft', 'changed', 'flip', 'save'])
     return _run(HOOKS + _head(mod) + logic + """
-const dom = (aio, ha) => ({ domain: 'pp1', options: { aio_autofix: aio, ha_maintenance: ha } });
+const dom = (aio, ha) => ({ domain: 'pp1', options: { aio_autofix: aio, ha_maintenance: ha, ha_expected: true, pause_on_error: false } });
 const P = (d) => ({ clusterId: 'c1', d, canWrite: true, onJob: null, onChanged: () => {} });
 async function scenario() {
 %s
@@ -167,7 +170,7 @@ def test_a_save_sends_only_the_flag_changed_here_and_shows_the_others_as_stored(
     const put = asked.filter(a => a.method === 'PUT');
     return { shown, changed, sent: put.map(a => a.body), url: put.map(a => a.url) };
 """)
-    assert got['shown'] == {'aio_autofix': False, 'ha_maintenance': False}
+    assert got['shown'] == {'aio_autofix': False, 'ha_maintenance': False, 'ha_expected': True, 'pause_on_error': False}
     assert got['changed'] is True
     # the other admin's change stays: the flag nobody touched here does not go out
     assert got['sent'] == [{'aio_autofix': False}]
@@ -201,20 +204,23 @@ def test_after_a_save_the_boxes_show_the_latest_status_read(mod):
     v = render(CrOcOptions, P(dom(false, true)));
     return { after, later, failed: { draft: { ...v.draft }, changed: v.changed } };
 """)
-    assert got['after'] == {'draft': {'aio_autofix': False, 'ha_maintenance': True}, 'changed': False}
-    assert got['later'] == {'draft': {'aio_autofix': True, 'ha_maintenance': True}, 'changed': False}
-    assert got['failed'] == {'draft': {'aio_autofix': False, 'ha_maintenance': False}, 'changed': True}
+    flags = {'ha_expected': True, 'pause_on_error': False}
+    assert got['after'] == {'draft': {'aio_autofix': False, 'ha_maintenance': True, **flags}, 'changed': False}
+    assert got['later'] == {'draft': {'aio_autofix': True, 'ha_maintenance': True, **flags}, 'changed': False}
+    assert got['failed'] == {'draft': {'aio_autofix': False, 'ha_maintenance': False, **flags}, 'changed': True}
 
 
 def test_the_options_body_takes_only_flags_that_were_changed(mod):
     got = _run(HOOKS + _head(mod) + """
 async function scenario() {
-    const stored = { aio_autofix: true, ha_maintenance: false };
+    const stored = { aio_autofix: true, ha_maintenance: false, ha_expected: true, pause_on_error: false };
     return [crOcOptionsBody({}, stored), crOcOptionsBody({ aio_autofix: false }, stored),
             crOcOptionsBody({ aio_autofix: true }, stored), crOcOptionsBody({ ha_maintenance: 'yes' }, stored),
-            crOcOptionsBody({ aio_autofix: false, ha_maintenance: true }, stored)];
+            crOcOptionsBody({ aio_autofix: false, ha_maintenance: true }, stored),
+            crOcOptionsBody({ ha_expected: false, pause_on_error: true, other: true }, stored)];
 }""")
-    assert got == [{}, {'aio_autofix': False}, {}, {}, {'aio_autofix': False, 'ha_maintenance': True}]
+    assert got == [{}, {'aio_autofix': False}, {}, {}, {'aio_autofix': False, 'ha_maintenance': True},
+                   {'ha_expected': False, 'pause_on_error': True}]
 
 
 # --- the LUN picks -------------------------------------------------------------------------
@@ -236,73 +242,219 @@ async function scenario() {
     assert got == {'state': 'ok', 'key': 'node1,node2,node4', 'rows': [OTHER], 'fresh': True}
 
 
-def test_a_datastore_lun_that_became_a_heartbeat_lun_is_no_pick(mod):
+def _wizard(mod, scenario, luns, more=()):
     logic = _logic(mod, 'CrOcWizard', '\n            return (',
-                   ['step', 'next', 'lun', 'set', 'setLun', 'setStep', 'setPick', 'setName', 'toggleHb', 'labelHb', 'runPre', 'runCheck',
-                    'go'])
+                   ['step', 'next', 'lun', 'hb', 'few', 'checkKey', 'set', 'setLunArray', 'setStep', 'setPick', 'setName', 'setSingle',
+                    'setAck', 'toggleHb', 'labelHb', 'pickLun', 'runPre', 'runCheck', 'go', *more])
     plan = {'op': 'domain-create', 'ok': True, 'digest': DIGEST, 'refusals': [], 'warnings': [], 'infos': [], 'steps': [],
             'facts': {}, 'confirm': {'password': True, 'type_text': []}}
-    got = _run(HOOKS + _head(mod) + _fn(mod, 'useCrOcLuns') + _store_ok(mod) + "const CR_OC_WIZARD = [];\n" + logic + """
+    return _run(HOOKS + _head(mod) + _fn(mod, 'useCrOcLuns') + _store_ok(mod) + "const CR_OC_WIZARD = [];\n" + logic + """
 const P = { clusterId: 'c1', onClose: () => {}, onChanged: () => {} };
-const HB = %s, DATA = %s;
-async function scenario() {
-    let w = render(CrOcWizard, P);
+const HB = %s, DATA = %s, OTHER = %s, LUNS = %s, PLAN = %s;
+let w;
+const again = () => { w = render(CrOcWizard, P); };
+// the nodes picked and checked, the LUN step opened: its one read of the LUNs answered
+async function toLuns() {
+    again();
     await answer('/clusters/c1/nodes', 200, ['node1', 'node2', 'node3'].map(node => ({ node, status: 'online' })));
-    w = render(CrOcWizard, P);
+    again();
     ['node1', 'node2', 'node3'].forEach(n => w.setPick(list => [...list, n]));
-    w = render(CrOcWizard, P);
+    again();
     w.runPre();
     await answer('/preflight', 200, { ok: true, items: [] });
-    w = render(CrOcWizard, P);
-    w.go('domain');
-    w = render(CrOcWizard, P);
-    await answer('/luns', 200, { luns: %s });
-    w = render(CrOcWizard, P);
-    const domain = async (hb) => {
-        hb.forEach(x => w.toggleHb(x, true));
-        w = render(CrOcWizard, P);
-        hb.forEach(x => w.labelHb(x, 'array-a'));
-        w.setName('SAN one');
-        w = render(CrOcWizard, P);
-        w.runCheck();
-        await answer('/plan', 200, %s);
-        w = render(CrOcWizard, P);
-        w.go('lun');
-        w = render(CrOcWizard, P);
-    };
-    await domain(HB);
-    w.setLun(DATA);
-    w = render(CrOcWizard, P);
-    const picked = [w.step, w.next];
-    // the options of the datastore filled in: Next leads to the plan
+    again();
+    w.go('lun');
+    again();
+    await answer('/luns', 200, { luns: LUNS });
+    again();
+}
+async function check() {
+    w.runCheck();
+    await answer('/plan', 200, PLAN);
+    again();
+}
+async function scenario() {
+%s
+}""" % (json.dumps(HB), json.dumps(DATA), json.dumps(OTHER), json.dumps(luns), json.dumps(plan), scenario))
+
+
+def _big(w):
+    return dict(_lun(w), size_bytes=100 * 1024 ** 3)
+
+
+def test_the_wizard_starts_with_two_small_heartbeat_luns_beside_the_datastore_lun(mod):
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    again();
+    // PegaProx could not tell the array of the LUN: Next waits for a name
+    const unnamed = w.next;
+    w.setLunArray('array-c');
+    again();
+    const named = w.next;
     w.go('options');
-    w = render(CrOcWizard, P);
+    again();
     w.set('storeid', 'san-ds1');
-    w = render(CrOcWizard, P);
-    const filled = [w.step, w.next];
-    // Back to the domain step: the LUN picked for the datastore goes into the heartbeat set
-    w.setStep('domain');
-    w = render(CrOcWizard, P);
-    w.toggleHb(HB[2], false);
-    w = render(CrOcWizard, P);
-    await domain([DATA]);
-    const stale = [w.step, w.lun, w.next];
-    w.setStep('options');
-    w = render(CrOcWizard, P);
+    again();
     const options = w.next;
+    w.go('domain');
+    again();
+    // the two smallest free LUNs up to 16 GiB, never the datastore LUN or a big one
+    const ticked = w.hb.map(h => h.wwid);
+    const before = w.next;
+    w.hb.forEach(h => w.labelHb(h.wwid, 'array-a'));
+    w.setName('SAN one');
+    again();
+    await check();
+    const checked = w.next;
+    return { unnamed, named, options, ticked, before, checked, few: w.few };
+""", [_lun(HB[2]), _big(OTHER), _big(DATA), _lun(HB[0]), _lun(HB[1])])
+    assert not got['unnamed'] and got['named'] == 'options' and got['options'] == 'domain'
+    assert got['ticked'] == HB[:2]
+    assert not got['before'] and got['checked'] == 'kernel' and got['few'] is False
+
+
+def test_one_region_needs_the_admins_word_and_a_new_check(mod):
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    w.setLunArray('array-c');
+    again();
+    w.go('options');
+    again();
+    w.set('storeid', 'san-ds1');
+    again();
+    w.go('domain');
+    again();
+    // nothing small is free: no heartbeat LUN comes ticked, and one region is all there is
+    const ticked = w.hb.length;
+    w.setName('SAN one');
+    again();
+    await check();
+    const without = [w.few, w.next];
+    w.setSingle(true);
+    again();
+    // the word is part of the plan: it is asked again with it
+    const stale = w.next;
+    const key = JSON.parse(w.checkKey);
+    await check();
+    const acked = w.next;
+    // a heartbeat LUN ticked after all: two LUNs still make one region
+    w.toggleHb(OTHER, true);
+    w.labelHb(OTHER, 'array-b');
+    again();
+    await check();
+    const two = [w.few, w.next, JSON.parse(w.checkKey).single_region_ack];
+    return { ticked, without, stale, key, acked, two };
+""", [_big(OTHER), _big(DATA)])
+    assert got['ticked'] == 0
+    assert got['without'] == [True, False]
+    assert not got['stale'] and got['key']['single_region_ack'] == 1 and got['acked'] == 'kernel'
+    assert got['two'] == [True, 'kernel', 1]
+
+
+def test_the_acknowledgement_of_the_wizard_names_both_arrays_of_an_even_split(mod):
+    arrays = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
+              'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
+
+    def regions(halves, **kw):
+        return dict({'verdict_after': 'half_on', 'half_on_array': halves[0] if halves else '', 'half_on_arrays': halves,
+                     'primary_array': '', 'arrays': arrays, 'ack_needed': True}, **kw)
+    checks = [regions(['array-a', 'array-b']), regions(['array-a']),
+              # a server without the list names the one array; nothing at half names the primary one
+              {k: v for k, v in regions(['array-b']).items() if k != 'half_on_arrays'},
+              regions([], verdict_after='spread', primary_array='array-b', ack_needed=False)]
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    w.setLunArray('array-a');
+    again();
+    w.go('options');
+    again();
+    w.set('storeid', 'san-ds1');
+    again();
+    w.go('domain');
+    again();
+    w.hb.forEach((h, n) => w.labelHb(h.wwid, n ? 'array-b' : 'array-a'));
+    w.setName('SAN one');
+    again();
+    const seen = [[w.ackNames, w.even, w.arrayKeys]];
+    for (const regions of %s) {
+        w.runCheck();
+        await answer('/plan', 200, Object.assign({}, PLAN, { facts: { regions } }));
+        again();
+        seen.push([w.ackNames, w.even, w.arrayKeys]);
+    }
+    return seen;
+""" % json.dumps(checks), [_lun(HB[0]), _lun(HB[1]), _big(DATA)], more=('ackNames', 'even', 'arrayKeys'))
+    both = ['array-a', 'array-b']
+    assert got == [[[], False, []], [['SAN A', 'SAN B'], True, both], [['SAN A'], False, both], [['SAN B'], False, both],
+                   [['SAN B'], False, both]]
+
+
+def test_a_heartbeat_lun_picked_for_the_datastore_leaves_the_heartbeat_set(mod):
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    w.setLunArray('array-c');
+    again();
+    w.go('options');
+    again();
+    w.set('storeid', 'san-ds1');
+    again();
+    w.go('domain');
+    again();
+    const ticked = w.hb.map(h => h.wwid);
+    // Back to the LUN step: a heartbeat LUN becomes the datastore LUN
     w.setStep('lun');
-    w.setLun(HB[2]);
-    w = render(CrOcWizard, P);
-    const other = w.next;
-    w.setLun('');
-    w = render(CrOcWizard, P);
-    return { picked, filled, stale, options, other, none: w.next };
-}""" % (json.dumps(HB), json.dumps(DATA), json.dumps([_lun(w) for w in HB + [DATA]]), json.dumps(plan)))
-    assert got['picked'] == ['lun', 'options'] and got['filled'] == ['options', 'plan']
-    # nothing on the LUN step is checked any more; Next waits for a choice
-    assert got['stale'][:2] == ['lun', DATA] and not got['stale'][2]
-    assert not got['options']
-    assert got['other'] == 'options' and got['none'] == 'options'
+    w.pickLun(HB[0]);
+    again();
+    const after = [w.lun, w.hb.map(h => h.wwid)];
+    // the datastore LUN is ticked by hand as a heartbeat LUN: that is no heartbeat LUN
+    w.setStep('domain');
+    w.toggleHb(HB[0], true);
+    w.labelHb(HB[0], 'array-a');
+    w.setName('SAN one');
+    again();
+    w.hb.forEach(h => w.labelHb(h.wwid, 'array-a'));
+    again();
+    await check();
+    const stray = w.next;
+    w.toggleHb(HB[0], false);
+    w.toggleHb(HB[2], true);
+    w.labelHb(HB[2], 'array-b');
+    again();
+    await check();
+    return { ticked, after, stray, fixed: w.next };
+""", [_lun(HB[0]), _lun(HB[1]), _big(DATA), _big(HB[2])])
+    assert got['ticked'] == HB[:2]
+    assert got['after'] == [HB[0], [HB[1]]]
+    assert not got['stray'] and got['fixed'] == 'kernel'
+
+
+def test_a_lun_a_read_again_no_longer_offers_is_no_pick_in_the_wizard(mod):
+    got = _wizard(mod, """
+    await toLuns();
+    w.pickLun(DATA);
+    w.setLunArray('array-c');
+    again();
+    const first = w.next;
+    // Back to the nodes, other nodes, the LUN step again: what was picked on the old nodes is gone
+    w.setStep('pre');
+    w.setPick(list => [...list, 'node4']);
+    again();
+    w.runPre();
+    await answer('/preflight', 200, { ok: true, items: [] });
+    again();
+    w.go('lun');
+    again();
+    const reading = [w.lun, w.next];
+    await answer('/luns', 200, { luns: [%s] });
+    again();
+    return { first, reading, after: [w.lun, w.next] };
+""" % json.dumps(_lun(OTHER)), [_big(DATA)])
+    assert got['first'] == 'options'
+    assert got['reading'] == ['', False] and got['after'] == ['', False]
 
 
 def test_a_lun_a_read_again_no_longer_offers_is_no_pick_in_the_datastore_dialog(mod):
@@ -403,7 +555,7 @@ def test_the_panel_needs_storage_view_even_with_cluster_admin(mod):
     AUTH.user = { role: 'user', permissions: ['cluster.admin'] };
     let p = render(CrOcfs2, { clusterId: 'c1' });
     const without = { view: p.gate.view, admin: p.gate.admin, write: p.gate.write, discover: urls('/discover'), jobs: urls('/jobs') };
-    return { without, gate: crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view'] }, false, true) };
+    return { without, gate: crOcGate({ role: 'user', permissions: ['cluster.admin', 'storage.view'] }, false, { enabled: true }) };
 """)
     # the status is storage.view: no panel, no login on every node, no job list
     assert got['without'] == {'view': False, 'admin': False, 'write': False, 'discover': 0, 'jobs': 0}
@@ -665,10 +817,9 @@ def test_every_dialog_whose_end_tells_the_panel_hands_it_the_job(mod):
     forward = 'onEnd={(j) => { if (onChanged) onChanged(j); }}'
     for name in ('CrOcStoreDialog', 'CrOcSimpleDialog', 'CrOcJobDialog'):
         assert _fn(mod, name).count(forward) == 1, name
-    wizard = _fn(mod, 'CrOcWizard')
-    assert wizard.count(forward) == 1
-    ended = wizard[wizard.index('const domainEnded = (job) => {'):]
-    assert ended[:ended.index('};')].rstrip().endswith('if (onChanged) onChanged(job);')
+    # the wizard's one job sets up the domain with its first datastore
+    for name in ('CrOcWizard', 'CrOcRemoveStoreDialog'):
+        assert _fn(mod, name).count(forward) == 1, name
     assert 'onChanged={(' not in _fn(mod, 'CrOcfs2')
 
 # --- the storage list ----------------------------------------------------------------------

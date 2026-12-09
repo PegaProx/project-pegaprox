@@ -11,7 +11,10 @@ files that run as root at every boot.
                     (cluster, then the regions in the order given, then the nodes by number,
                     a tab before each key, an empty line after each stanza): the o2cb tool
                     rewrites what it finds the same way, so the sha256 - the domain's
-                    generation - stays what PegaProx computed
+                    generation - stays what PegaProx computed. The order of the regions is
+                    the one o2cb learnt them in: it appends a region it adds, drops one
+                    where it stands, and a region added again goes last. ocfs2_state keeps
+                    that order as the place of each region (regions_of)
   o2cb defaults     /etc/default/o2cb as o2cb.init writes it on enable and disable, all
                     seven keys, so a stop and start of o2cb leaves the same bytes behind.
                     Neither file carries a PegaProx header: the tools that rewrite them
@@ -19,8 +22,12 @@ files that run as root at every boot.
   configfs text     the running cluster as the mount script and the verify step read it
                     from configfs, in one canonical text; its sha256 goes into domain.conf
   domain.conf       /etc/pegaprox/ocfs2/domain.conf for the SAN unit, the gate, the mount
-                    script and the apt hook
-  <storeid>.conf    one datastore for its mount unit
+                    script and the apt hook. FORMAT 2 names the volume of each region LUN
+                    and takes two hashes of each kind while the nodes move from one
+                    cluster.conf to the next; FORMAT 1 is what older node scripts read
+  <storeid>.conf    one datastore for its mount unit; FORMAT 2 only while it is held
+                    offline (fsck, a slot change), which older scripts would not read
+  reclaim           the datastores whose daily trim is off
   fstab line        the /etc/fstab entry of a datastore; the installer puts a marker line
                     in front of it
   bundle            the node scripts and units of packaging/ocfs2: one version, which every
@@ -41,6 +48,9 @@ from pegaprox.core import nodejobs
 from pegaprox.core import ocfs2_state as S
 
 CONF_FORMAT = 1
+CONF_FORMATS = (1, 2)
+# while the nodes go from one cluster.conf to the next, either one is the domain's
+HASHES_MAX = 2
 MANIFEST_FORMAT = 1
 
 CLUSTER_CONF = '/etc/ocfs2/cluster.conf'
@@ -50,6 +60,9 @@ CONF_DIR = '/etc/pegaprox/ocfs2'
 FSTAB_ORIG = '/etc/fstab.pegaprox-orig'
 DOMAIN_CONF = CONF_DIR + '/domain.conf'
 BUNDLE_CONF = CONF_DIR + '/bundle.conf'
+# no .conf: the mount and gate scripts take every .conf in CONF_DIR for a datastore
+RECLAIM_CONF = CONF_DIR + '/reclaim'
+RECLAIM_FORMAT = 1
 MOUNT_BASE = '/mnt/pve'
 BY_ID = '/dev/disk/by-id/dm-uuid-mpath-'
 # names a datastore cannot have: its .conf would be one of these
@@ -80,10 +93,39 @@ BUNDLE_FILES = (
     ('ocfs2.service.d-50-pegaprox.conf', '/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf', 0o644),
     ('sysctl-90-pegaprox-ocfs2.conf', '/etc/sysctl.d/90-pegaprox-ocfs2.conf', 0o644),
     ('apt-90-pegaprox-ocfs2', '/etc/apt/apt.conf.d/90-pegaprox-ocfs2', 0o644),
+    ('ocfs2-hbwatch', '/usr/lib/pegaprox/ocfs2-hbwatch', 0o755),
+    ('pegaprox-ocfs2-hbwatch.service', '/etc/systemd/system/pegaprox-ocfs2-hbwatch.service', 0o644),
+    ('ocfs2-fsck', '/usr/lib/pegaprox/ocfs2-fsck', 0o755),
+    ('pegaprox-ocfs2-fsck@.service', '/etc/systemd/system/pegaprox-ocfs2-fsck@.service', 0o644),
+    ('ocfs2-trim', '/usr/lib/pegaprox/ocfs2-trim', 0o755),
+    ('pegaprox-ocfs2-trim.service', '/etc/systemd/system/pegaprox-ocfs2-trim.service', 0o644),
+    ('pegaprox-ocfs2-trim.timer', '/etc/systemd/system/pegaprox-ocfs2-trim.timer', 0o644),
+)
+# The units of the bundle a domain node runs, each with how it comes up there: 'enable'
+# (the boot starts it, or the job that needs it first), 'enable-now' (started at once as
+# well) and 'restart-on-update' (enable-now, and restarted once the node scripts are
+# replaced: a process that runs keeps the old script). Templates are not listed: the
+# datastore and fsck units run per datastore, the trim service from its timer
+NODE_UNIT_MODES = ('enable', 'enable-now', 'restart-on-update')
+NODE_UNITS = (
+    ('pegaprox-ocfs2-san.service', 'enable'),
+    ('pegaprox-ocfs2-gate.service', 'enable'),
+    ('pegaprox-ocfs2-retry.timer', 'enable-now'),
+    ('pegaprox-ocfs2-hbwatch.service', 'restart-on-update'),
+    ('pegaprox-ocfs2-trim.timer', 'enable-now'),
 )
 INSTALLER = 'ocfs2-install'
-RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644}
+RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644}
 ALLOWED = dict(RENDERED, **{path: mode for _src, path, mode in BUNDLE_FILES})
+# every file a domain node holds that is no datastore's own, for the jobs that set a node
+# up or take it back
+NODE_FILES = tuple(sorted(ALLOWED))
+
+# the offline hold of a datastore in its <storeid>.conf
+OFFLINE_REASONS = ('fsck', 'slots')
+FSCK_MODES = ('check', 'repair')
+OFFLINE_KEYS = ('reason', 'id', 'since', 'mode', 'node', 'remount', 'reenable')
+REENABLE_MAX = 16
 
 _VERSION_LINE = re.compile(r'^(?:#|//) PegaProx OCFS2 node bundle ([0-9]{1,6})$', re.M)
 BUNDLE_FILE_MAX = 256 * 1024
@@ -274,15 +316,38 @@ def _regions(regions):
     out = [check_region(r) for r in regions or ()]
     if len(set(out)) != len(out):
         _err('a heartbeat region is there twice', 'regions')
-    if len(out) > S.HB_LUNS_MAX:
-        _err(f'o2cb takes at most {S.HB_LUNS_MAX} heartbeat regions', 'regions')
+    if len(out) > S.REGIONS_MAX:
+        _err(f'o2cb takes at most {S.REGIONS_MAX} heartbeat regions', 'regions')
     return out
+
+
+def regions_of(domain):
+    """[(wwid, uuid)] of the domain's regions in the order o2cb learnt them, from
+    domain['regions'] as ocfs2_state keeps them (each with its wwid, uuid and position).
+    Ocfs2FilesError when there is none or one is not right: no node file describes a
+    domain without a heartbeat region."""
+    regions = domain.get('regions') if isinstance(domain, dict) else None
+    if not isinstance(regions, list) or not regions:
+        _err('a domain has one heartbeat region at least', 'regions')
+    if len(regions) > S.REGIONS_MAX:
+        _err(f'o2cb takes at most {S.REGIONS_MAX} heartbeat regions', 'regions')
+    placed = []
+    for r in regions:
+        if not isinstance(r, dict) or type(r.get('position')) is not int or r['position'] < 1 \
+                or not isinstance(r.get('wwid'), str) or not S.WWID_RE.fullmatch(r['wwid']):
+            _err('a region is its wwid, uuid and place', 'regions')
+        placed.append((r['position'], r['wwid'], check_region(r.get('uuid'))))
+    placed.sort()
+    for i, what in ((0, 'place'), (1, 'LUN'), (2, 'region')):
+        if len({p[i] for p in placed}) != len(placed):
+            _err(f'two regions of the domain have the same {what}', 'regions')
+    return [(w, u) for _p, w, u in placed]
 
 
 def cluster_conf(name, nodes, regions):
     """/etc/ocfs2/cluster.conf of a global-heartbeat domain. `nodes` as ocfs2_state keeps them
-    ([{'node', 'number', 'ip'}], any order), `regions` the UUIDs of the heartbeat LUNs in the
-    order o2cb learnt them (the order of the domain's hb_luns)."""
+    ([{'node', 'number', 'ip'}], any order), `regions` the region UUIDs in the order o2cb
+    learnt them (regions_of)."""
     name = check_name(name)
     members = _members(nodes)
     lines = ['cluster:', f'\tname = {name}', '\theartbeat_mode = global', f'\tnode_count = {len(members)}', '']
@@ -359,37 +424,123 @@ def _list(values, check, field, low, high):
     return out
 
 
-def domain_conf(name, hb_wwids, targets=(), *, ha_maintenance=True, conf_sha256, configfs_sha256, held=()):
-    """/etc/pegaprox/ocfs2/domain.conf. targets: the iSCSI targets the SAN unit logs in, as
-    check_target takes them (none for FC); held: the packages the apt hook guards besides
-    ocfs2-tools."""
+def _hashes(value, field, fmt):
+    """One sha256, or in FORMAT 2 up to two of them, as the comma list domain.conf holds."""
+    if isinstance(value, str):
+        value = [value]
+    elif fmt == 1 or not isinstance(value, (list, tuple)):
+        _err(f'{field} is one sha256 in FORMAT 1, one or two in FORMAT 2', field)
+    return ','.join(_list(value, lambda v: check_sha256(v, field), field, 1, HASHES_MAX))
+
+
+def domain_conf(name, region_wwids, targets=(), *, ha_maintenance=True, conf_sha256, configfs_sha256, held=(),
+                region_uuids=None, fmt=CONF_FORMAT):
+    """/etc/pegaprox/ocfs2/domain.conf. region_wwids: the region LUNs in the order o2cb
+    learnt them; targets: the iSCSI targets the SAN unit logs in, as check_target takes them
+    (none for FC); held: the packages the apt hook guards besides ocfs2-tools.
+
+    FORMAT 2 adds REGION_UUIDS, the volume each region LUN must carry in the same order,
+    and takes one or two hashes of each kind (the cluster.conf the nodes have and the one
+    they go to). FORMAT 1 has one hash each and no UUIDs; node scripts of bundle 1 read
+    nothing else."""
+    if type(fmt) is not int or fmt not in CONF_FORMATS:
+        _err('domain.conf is FORMAT 1 or 2', 'fmt')
     if not isinstance(ha_maintenance, bool):
         _err('ha_maintenance is true or false', 'ha_maintenance')
-    wwids = _list(hb_wwids, check_wwid, 'hb_wwids', 1, S.HB_LUNS_MAX)
+    wwids = _list(region_wwids, check_wwid, 'region_wwids', 1, S.REGIONS_MAX)
     tgts = _list(targets, lambda t: '@'.join(check_target(t)), 'targets', 0, 16)
     pkgs = _list(held, check_package, 'held', 0, 64)
-    lines = [HEADER, f'FORMAT={CONF_FORMAT}', f'CLUSTER={check_name(name)}', f"HB_WWIDS={','.join(wwids)}",
-             f"TARGETS={','.join(tgts)}", f'HA_MAINTENANCE={1 if ha_maintenance else 0}',
-             f"CONF_SHA256={check_sha256(conf_sha256, 'conf_sha256')}",
-             f"CONFIGFS_SHA256={check_sha256(configfs_sha256, 'configfs_sha256')}", f"HELD={','.join(pkgs)}"]
+    lines = [HEADER, f'FORMAT={fmt}', f'CLUSTER={check_name(name)}', f"HB_WWIDS={','.join(wwids)}"]
+    if fmt == 1 and region_uuids is not None:
+        _err('FORMAT 1 names no region UUIDs', 'region_uuids')
+    if fmt == 2:
+        uuids = _list(region_uuids, check_region, 'region_uuids', 1, S.REGIONS_MAX)
+        if len(uuids) != len(wwids):
+            _err('domain.conf names one region UUID for each region LUN', 'region_uuids')
+        lines.append(f"REGION_UUIDS={','.join(uuids)}")
+    lines += [f"TARGETS={','.join(tgts)}", f'HA_MAINTENANCE={1 if ha_maintenance else 0}',
+              f"CONF_SHA256={_hashes(conf_sha256, 'conf_sha256', fmt)}",
+              f"CONFIGFS_SHA256={_hashes(configfs_sha256, 'configfs_sha256', fmt)}", f"HELD={','.join(pkgs)}"]
     return '\n'.join(lines) + '\n'
 
 
-def datastore_conf(storeid, *, wwid, fs_uuid, cluster, min_size):
+_OFFLINE_ID = re.compile(r'[0-9a-f]{16}')
+
+
+def _storage_id(sid):
+    # a PVE storage on the mount, which need not be a datastore: no check of the names
+    # PegaProx keeps in CONF_DIR
+    if not isinstance(sid, str) or not S.STOREID_RE.fullmatch(sid):
+        _err('that is no storage id', 'offline')
+    return sid
+
+
+def _offline_lines(offline):
+    """The keys of an offline hold, in the order the node scripts expect them after
+    MIN_SIZE: why, which hold, since when, how fsck runs and where, whether PegaProx mounts
+    it again, and the PVE storages it switched off."""
+    if not isinstance(offline, dict) or set(offline) != set(OFFLINE_KEYS):
+        _err('an offline hold is {' + ', '.join(OFFLINE_KEYS) + '}', 'offline')
+    o = offline
+    if o['reason'] not in OFFLINE_REASONS:
+        _err('a datastore is held offline for fsck or a slot change', 'offline')
+    if not isinstance(o['id'], str) or not _OFFLINE_ID.fullmatch(o['id']):
+        _err('the id of an offline hold is 16 hex digits', 'offline')
+    if type(o['since']) is not int or not 0 <= o['since'] < 10 ** 12:
+        _err('since is a time in whole seconds', 'offline')
+    if o['mode'] not in FSCK_MODES:
+        _err('fsck checks or repairs', 'offline')
+    if not isinstance(o['remount'], bool):
+        _err('remount is true or false', 'offline')
+    if not isinstance(o['reenable'], (list, tuple)):
+        _err('reenable is a list of storage ids', 'offline')
+    reenable = _list(o['reenable'], _storage_id, 'reenable', 0, REENABLE_MAX)
+    return [f"OFFLINE={o['reason']}", f"OFFLINE_ID={o['id']}", f"OFFLINE_SINCE={o['since']}",
+            f"FSCK_MODE={o['mode']}", f"FSCK_NODE={check_node(o['node'])}", f"REMOUNT={1 if o['remount'] else 0}",
+            f"REENABLE={','.join(reenable)}"]
+
+
+def datastore_conf(storeid, *, wwid, fs_uuid, cluster, min_size, offline=None):
     """/etc/pegaprox/ocfs2/<storeid>.conf. min_size: the bytes the device must have at least,
-    the size of the filesystem."""
+    the size of the filesystem. offline {'reason', 'id', 'since', 'mode', 'node', 'remount',
+    'reenable'} holds it offline: its mount unit leaves it alone and the gate does not miss
+    it. Only then is it FORMAT 2, so a node with older scripts still reads every other."""
     uuid = S.canonical_uuid(fs_uuid)
     if uuid is None:
         _err('fs_uuid is not a UUID', 'fs_uuid')
-    lines = [HEADER, f'FORMAT={CONF_FORMAT}', f'STOREID={check_storeid(storeid)}', f'WWID={check_wwid(wwid)}',
-             f'UUID={uuid}', f'CLUSTER={check_name(cluster)}', f'MOUNTPOINT={mountpoint(storeid)}',
-             f'MIN_SIZE={check_size(min_size, "min_size")}']
+    lines = [HEADER, f'FORMAT={CONF_FORMAT if offline is None else 2}', f'STOREID={check_storeid(storeid)}',
+             f'WWID={check_wwid(wwid)}', f'UUID={uuid}', f'CLUSTER={check_name(cluster)}',
+             f'MOUNTPOINT={mountpoint(storeid)}', f'MIN_SIZE={check_size(min_size, "min_size")}']
+    if offline is not None:
+        lines += _offline_lines(offline)
     return '\n'.join(lines) + '\n'
 
 
+def reclaim_conf(datastores):
+    """/etc/pegaprox/ocfs2/reclaim: the datastores of the domain whose daily trim is off, as
+    ocfs2_state keeps them (one without space_reclaim trims)."""
+    off, seen = [], set()
+    for ds in datastores or ():
+        if not isinstance(ds, dict):
+            _err('a datastore is a dict', 'datastores')
+        sid = check_storeid(ds.get('storeid'))
+        if sid in seen:
+            _err(f'{sid} is there twice', 'datastores')
+        seen.add(sid)
+        mode = ds.get('space_reclaim', 'daily')
+        if mode not in S.RECLAIM_MODES:
+            _err("space_reclaim is 'daily' or 'off'", 'space_reclaim')
+        if mode == 'off':
+            off.append(sid)
+    return '\n'.join([HEADER, f'FORMAT={RECLAIM_FORMAT}', f"OFF={','.join(sorted(off))}"]) + '\n'
+
+
+# X-fstrim.notrim last: the node's own fstrim.timer leaves the volume to ocfs2-trim, which
+# trims it from one node a night instead of from every node
 FSTAB_OPTIONS = ('_netdev', 'noauto', 'noatime', 'nointr', 'errors=remount-ro', 'localalloc={la}',
                  'x-systemd.requires=o2cb.service', 'x-systemd.after=o2cb.service',
-                 'x-systemd.before=pve-guests.service', 'x-systemd.before=pve-ha-lrm.service')
+                 'x-systemd.before=pve-guests.service', 'x-systemd.before=pve-ha-lrm.service',
+                 'X-fstrim.notrim')
 
 
 def fstab_line(storeid, wwid, localalloc_mb):
@@ -406,6 +557,9 @@ _FSTAB_RE = re.compile(r'(/dev/disk/by-id/dm-uuid-mpath-(\S+)) (/mnt/pve/(\S+)) 
 
 
 def _fstab_fields(storeid, line):
+    """`line` when it is exactly what fstab_line() renders for `storeid`. An entry of an
+    older PegaProx (without X-fstrim.notrim) is no such line; the node installer refuses it
+    as well, and "Update node scripts" replaces those on the nodes."""
     m = _FSTAB_RE.fullmatch(line) if isinstance(line, str) else None
     if not m or m.group(4) != storeid:
         _err(f'that is no fstab entry of {storeid}', 'fstab')
@@ -420,41 +574,90 @@ def _fstab_fields(storeid, line):
 # whole domains and datastores, from the rows of ocfs2_state
 # ---------------------------------------------------------------------------
 
-def domain_files(domain, targets=(), *, ha_maintenance=True, held=()):
-    """{path: text} of cluster.conf, /etc/default/o2cb and domain.conf for `domain` as
-    ocfs2_state.get_domain() returns it. Every heartbeat LUN needs its region by now: the
-    files describe a domain whose heartbeat LUNs are formatted."""
+def _confs(domain):
+    """(cluster.conf, configfs text, [(wwid, uuid)]) of a domain dict."""
     if not isinstance(domain, dict):
         _err('a domain is a dict', 'domain')
-    luns = domain.get('hb_luns') or []
-    if not luns or any(not isinstance(lun, dict) or not lun.get('region') for lun in luns):
-        _err('every heartbeat LUN needs its region before the domain files can be written', 'hb_luns')
+    regions = regions_of(domain)
+    uuids = [u for _w, u in regions]
     name, threshold, nodes = domain.get('name'), domain.get('threshold'), domain.get('nodes')
-    regions = [lun['region'] for lun in luns]
-    conf = cluster_conf(name, nodes, regions)
-    cfs = configfs_text(name, threshold, nodes, regions)
+    return cluster_conf(name, nodes, uuids), configfs_text(name, threshold, nodes, uuids), regions
+
+
+def domain_files(domain, targets=(), *, ha_maintenance=True, held=(), fmt=CONF_FORMAT, transition_to=None):
+    """{path: text} of cluster.conf, /etc/default/o2cb and domain.conf for `domain` as
+    ocfs2_state.get_domain() returns it, its regions from regions_of.
+
+    transition_to, a domain dict of the state a job moves the nodes to, gives the files of
+    the way there: cluster.conf of that state, and a FORMAT 2 domain.conf with the region
+    LUNs of both (those the next state adds go last) and the hashes of both, so a node is
+    right with either while the change runs. The SAN unit waits only for the LUNs whose
+    region the node's cluster.conf names, so a region dropped because its LUN died does not
+    hold a node back that already has the cluster.conf without it."""
+    conf, cfs, regions = _confs(domain)
+    name, threshold = domain.get('name'), domain.get('threshold')
+    confs, cfss = [sha256(conf)], [sha256(cfs)]
+    if transition_to is not None:
+        if fmt != 2:
+            _err('only FORMAT 2 holds two states at once', 'fmt')
+        if not isinstance(transition_to, dict) or transition_to.get('name') != name \
+                or transition_to.get('threshold') != threshold:
+            _err('a change keeps the cluster name and the threshold', 'transition_to')
+        conf, cfs, after = _confs(transition_to)
+        uuid_of, lun_of = dict(regions), {u: w for w, u in regions}
+        for w, u in after:
+            if uuid_of.get(w, u) != u or lun_of.get(u, w) != w:
+                _err(f'LUN {w} and region {u} do not go together in both states', 'transition_to')
+            if w not in uuid_of:
+                regions.append((w, u))
+                uuid_of[w], lun_of[u] = u, w
+        if len(regions) > S.REGIONS_MAX:
+            _err(f'the SAN unit waits for at most {S.REGIONS_MAX} region LUNs', 'transition_to')
+        confs += [h for h in (sha256(conf),) if h not in confs]
+        cfss += [h for h in (sha256(cfs),) if h not in cfss]
     return {
         CLUSTER_CONF: conf,
         O2CB_DEFAULTS: o2cb_defaults(name, threshold),
-        DOMAIN_CONF: domain_conf(name, [lun['wwid'] for lun in luns], targets, ha_maintenance=ha_maintenance,
-                                 conf_sha256=sha256(conf), configfs_sha256=sha256(cfs), held=held),
+        DOMAIN_CONF: domain_conf(name, [w for w, _u in regions], targets, ha_maintenance=ha_maintenance,
+                                 conf_sha256=confs if fmt == 2 else confs[0],
+                                 configfs_sha256=cfss if fmt == 2 else cfss[0], held=held,
+                                 region_uuids=[u for _w, u in regions] if fmt == 2 else None, fmt=fmt),
     }
+
+
+def with_nodes(domain, rows):
+    """A copy of `domain` with the node set `rows` [{'node', 'number', 'ip'}], for the files
+    a member gets before the database knows the new set."""
+    if not isinstance(domain, dict):
+        _err('a domain is a dict', 'domain')
+    _members(rows)
+    return dict(domain, nodes=[dict(n) for n in rows])
+
+
+def member_files(domain, targets, *, ha_maintenance, held, fmt=CONF_FORMAT, transition_to=None):
+    """{CLUSTER_CONF, DOMAIN_CONF} of domain_files: what a running member gets when the node
+    set changes. /etc/default/o2cb stays as it is there."""
+    files = domain_files(domain, targets, ha_maintenance=ha_maintenance, held=held, fmt=fmt,
+                         transition_to=transition_to)
+    return {CLUSTER_CONF: files[CLUSTER_CONF], DOMAIN_CONF: files[DOMAIN_CONF]}
 
 
 def generation(domain):
     """The sha256 of the domain's cluster.conf: what ocfs2_domains.generation holds."""
-    return sha256(cluster_conf(domain.get('name'), domain.get('nodes'),
-                               [lun.get('region') for lun in domain.get('hb_luns') or []]))
+    if not isinstance(domain, dict):
+        _err('a domain is a dict', 'domain')
+    return sha256(cluster_conf(domain.get('name'), domain.get('nodes'), [u for _w, u in regions_of(domain)]))
 
 
-def datastore_files(cluster, datastore):
+def datastore_files(cluster, datastore, offline=None):
     """({path: text}, fstab line) of one datastore row of ocfs2_state in the domain named
-    `cluster`. MIN_SIZE is the size the datastore row records."""
+    `cluster`. MIN_SIZE is the size the datastore row records; offline as datastore_conf
+    takes it."""
     if not isinstance(datastore, dict):
         _err('a datastore is a dict', 'datastore')
     sid = datastore.get('storeid')
     conf = datastore_conf(sid, wwid=datastore.get('wwid'), fs_uuid=datastore.get('fs_uuid'), cluster=cluster,
-                          min_size=datastore.get('size_bytes'))
+                          min_size=datastore.get('size_bytes'), offline=offline)
     return {datastore_conf_path(sid): conf}, fstab_line(sid, datastore.get('wwid'), datastore.get('localalloc_mb'))
 
 

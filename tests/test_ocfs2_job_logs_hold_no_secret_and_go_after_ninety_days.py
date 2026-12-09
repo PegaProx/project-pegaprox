@@ -10,8 +10,9 @@
   c) The jobs that ended more than 90 days ago go with their logs; a running one stays
      however old it is.
   d) The write helpers refuse what no node could take before the database sees it, and a
-     LUN in two roles: a datastore on a heartbeat LUN, a heartbeat LUN another domain
-     formatted, a LUN of another domain's datastore.
+     LUN or a volume in two places: a datastore on a heartbeat LUN, a heartbeat LUN another
+     domain formatted, a LUN of another domain's datastore, a region UUID another domain
+     heartbeats on.
   e) The reads: one domain only from its own cluster, the WWIDs every domain uses, the
      names of all domains. A table that cannot be read raises, it never reads as "no
      domains".
@@ -24,9 +25,10 @@ from datetime import datetime, timezone
 
 import pytest
 
+from pegaprox.core import ocfs2_files as F
 from pegaprox.core import ocfs2_state as st
 from pegaprox.core.nodejobs import LOG_MAX, MESSAGE_MAX
-from test_ocfs2_schema_refuses_rows_no_node_could_hold import fs_uuid, seed_domain, wwid
+from test_ocfs2_schema_refuses_rows_no_node_could_hold import fs_uuid, region, seed_domain, wwid
 
 CLAIM = 'domain:pptest000001'
 DAY = 86400
@@ -154,21 +156,31 @@ def test_a_job_without_an_end_time_goes_by_its_last_update(db):
 
 # --- d) the write helpers ------------------------------------------------------------------
 
-DOMAIN = dict(cluster_id='c1', name='ppcheck00001', threshold=31,
-              hb_luns=[{'wwid': wwid(8, 1), 'array': 'array-1'}])
+HB = {'wwid': wwid(8, 1), 'uuid': region(8, 1), 'role': 'heartbeat', 'array_key': 'array-1', 'array_source': 'admin'}
+DOMAIN = dict(cluster_id='c1', name='ppcheck00001', threshold=31, nodes=[], luns=[HB])
+
+
+def _hb(**kw):
+    return [dict(HB, **kw)]
 
 
 @pytest.mark.parametrize('kw', [
     {'name': 'ppCHECK00001'}, {'name': 'check0000001'}, {'cluster_id': ''}, {'cluster_id': 5},
     {'threshold': 2}, {'threshold': 62}, {'threshold': True}, {'threshold': 31.0},
-    {'hb_luns': []}, {'hb_luns': [{'wwid': wwid(8, i), 'array': ''} for i in range(33)]},
-    {'hb_luns': [{'wwid': '/dev/sdb', 'array': ''}]}, {'hb_luns': [{'wwid': wwid(8, 1)}]},
-    {'hb_luns': [{'wwid': wwid(8, 1), 'array': '', 'path': '/dev/sdb'}]},
-    {'hb_luns': [{'wwid': wwid(8, 1), 'array': ''}, {'wwid': wwid(8, 1), 'array': ''}]},
-    {'hb_luns': [{'wwid': wwid(8, 1), 'array': 'a\nb'}]},
-    {'hb_luns': [{'wwid': wwid(8, 1), 'array': '', 'region': 'xyz'}]},
-    {'display_name': 'x' * 65}, {'display_name': 'tab\there'}, {'generation': 'A' * 64},
-    {'aio_autofix': 1}, {'created_by': 'x' * 200},
+    {'luns': []}, {'luns': [dict(HB, wwid=wwid(8, i), uuid=region(8, i)) for i in range(33)]},
+    {'luns': _hb(wwid='/dev/sdb')}, {'luns': [{'wwid': wwid(8, 1), 'role': 'heartbeat'}]},
+    {'luns': _hb(path='/dev/sdb')}, {'luns': [HB, dict(HB, uuid=region(8, 2))]},
+    {'luns': [HB, dict(HB, wwid=wwid(8, 2))]}, {'luns': _hb(array_key='a\nb')}, {'luns': _hb(array_key='a,b')},
+    {'luns': _hb(uuid='xyz')}, {'luns': _hb(origin='datastore')}, {'luns': _hb(origin='kept', former_storeid='9x')},
+    {'luns': _hb(array_source='guess')}, {'luns': _hb(region_pref='always')},
+    # a region of role datastore without the datastore it names
+    {'luns': _hb(role='datastore')}, {'luns': 'nope'},
+    {'nodes': 'node1'}, {'nodes': [{'node': 'node1', 'number': 1, 'ip': '10.0.0.1'},
+                                   {'node': 'node2', 'number': 1, 'ip': '10.0.0.2'}]},
+    {'display_name': 'x' * 65}, {'display_name': 'tab\there'}, {'region_target': 2}, {'region_target': 6},
+    {'region_target': '4'}, {'primary_array': 'a,b'}, {'placement_ack': 'x' * 81},
+    {'aio_autofix': 1}, {'pause_on_error': 1}, {'ha_expected': 'yes'}, {'created_by': 'x' * 200},
+    {'datastore': 'ds1'}, {'datastore': {'storeid': 'ds1'}},
 ])
 def test_a_domain_no_node_could_take_is_refused_before_the_database(db, kw):
     with pytest.raises(st.Ocfs2StateError):
@@ -177,9 +189,8 @@ def test_a_domain_no_node_could_take_is_refused_before_the_database(db, kw):
 
 
 def test_a_domain_keeps_the_region_of_a_heartbeat_lun_in_one_form(db):
-    st.insert_domain(**dict(DOMAIN, hb_luns=[{'wwid': wwid(8, 1), 'array': 'a',
-                                              'region': 'b1c2d3e4-0a0b-4c0d-8e0f-a1b2c3d4e5f6'}]))
-    assert st.get_domain('ppcheck00001')['hb_luns'][0]['region'] == 'B1C2D3E40A0B4C0D8E0FA1B2C3D4E5F6'
+    st.insert_domain(**dict(DOMAIN, luns=_hb(uuid='b1c2d3e4-0a0b-4c0d-8e0f-a1b2c3d4e5f6')))
+    assert st.get_domain('ppcheck00001')['regions'][0]['uuid'] == 'B1C2D3E40A0B4C0D8E0FA1B2C3D4E5F6'
 
 
 @pytest.mark.parametrize('node,number,ip', [
@@ -234,14 +245,23 @@ def test_a_lun_of_another_domain_is_refused_in_either_role(db):
     other = seed_domain(1, 'c2')
     taken = st.get_domain(other)
     with pytest.raises(st.Ocfs2StateError, match=other):
-        st.insert_domain(**dict(DOMAIN, hb_luns=[{'wwid': taken['datastores'][0]['wwid'], 'array': ''}]))
+        st.insert_domain(**dict(DOMAIN, luns=_hb(wwid=taken['datastores'][0]['wwid'])))
     with pytest.raises(st.Ocfs2StateError, match=other):
-        st.insert_domain(**dict(DOMAIN, hb_luns=[{'wwid': taken['hb_luns'][2]['wwid'], 'array': ''}]))
+        st.insert_domain(**dict(DOMAIN, luns=_hb(wwid=taken['regions'][2]['wwid'])))
+    # the volume counts as well: the same region on another LUN is a copy of it
+    with pytest.raises(st.Ocfs2StateError, match=other):
+        st.insert_domain(**dict(DOMAIN, luns=_hb(uuid=taken['regions'][1]['uuid'])))
+    with pytest.raises(st.Ocfs2StateError, match=other):
+        st.insert_domain(**dict(DOMAIN, luns=_hb(uuid=taken['datastores'][0]['fs_uuid'])))
+    assert st.list_domains('c1') == []
     st.insert_domain(**DOMAIN)
     with pytest.raises(st.Ocfs2StateError, match=other):
-        st.insert_datastore('ppcheck00001', **dict(DATASTORE, wwid=taken['hb_luns'][0]['wwid']))
+        st.insert_datastore('ppcheck00001', **dict(DATASTORE, wwid=taken['regions'][0]['wwid']))
     with pytest.raises(st.Ocfs2StateError):
         st.insert_datastore('ppcheck00001', **dict(DATASTORE, wwid=taken['datastores'][0]['wwid']))
+    with pytest.raises(st.Ocfs2StateError, match=other):
+        st.insert_datastore('ppcheck00001', **dict(DATASTORE, fs_uuid=taken['regions'][2]['uuid']))
+    assert st.get_domain('ppcheck00001')['datastores'] == []
 
 
 # --- e) the reads --------------------------------------------------------------------------
@@ -261,9 +281,15 @@ def test_the_luns_and_names_every_domain_uses(db):
     a = seed_domain(1, 'c1')
     b = seed_domain(2, 'c2')
     used = st.wwids_in_use()
-    assert used[wwid(1, 0xa0)] == {'cluster_id': 'c1', 'domain': a, 'role': 'heartbeat', 'storeid': ''}
-    assert used[wwid(2, 0xd0)] == {'cluster_id': 'c2', 'domain': b, 'role': 'datastore', 'storeid': 'ocfs2data2'}
+    assert used[wwid(1, 0xa0)] == {'cluster_id': 'c1', 'domain': a, 'role': 'heartbeat', 'origin': 'formatted',
+                                   'storeid': '', 'former_storeid': '', 'region': True}
+    assert used[wwid(2, 0xd0)] == {'cluster_id': 'c2', 'domain': b, 'role': 'datastore', 'origin': 'datastore',
+                                   'storeid': 'ocfs2data2', 'former_storeid': '', 'region': False}
     assert len(used) == 8
+    volumes = st.uuids_in_use()
+    assert volumes[region(1, 2)] == {'cluster_id': 'c1', 'domain': a, 'role': 'heartbeat', 'wwid': wwid(1, 0xa2),
+                                     'storeid': '', 'region': True}
+    assert volumes[fs_uuid(2)]['storeid'] == 'ocfs2data2' and len(volumes) == 8
     assert st.managed_names() == {a, b}
 
 
@@ -271,19 +297,29 @@ def test_a_domain_reads_back_with_its_nodes_by_number_and_its_datastores(db):
     name = seed_domain(1, 'c1', nodes=3)
     d = st.get_domain(name)
     assert d['heartbeat_mode'] == 'global' and d['threshold'] == 61 and d['display_name'] == 'SAN 1'
-    assert d['generation'] == '01' * 32 and d['aio_autofix'] is True and d['created_by'] == 'root'
+    assert d['generation'] == F.generation(d) and d['aio_autofix'] is True and d['created_by'] == 'root'
+    assert (d['region_target'], d['primary_array'], d['placement_ack'], d['retired'], d['pending'],
+            d['ha_expected'], d['pause_on_error']) == (4, '', '', [], None, True, False)
+    assert [(lun['wwid'], lun['role'], lun['position'], lun['storeid']) for lun in d['luns']] == \
+        [(wwid(1, 0xa0 + i), 'heartbeat', i + 1, '') for i in range(3)] + [(wwid(1, 0xd0), 'datastore', None,
+                                                                            'ocfs2data1')]
+    assert [r['wwid'] for r in d['regions']] == [wwid(1, 0xa0 + i) for i in range(3)]
     assert [(n['node'], n['number'], n['ip']) for n in d['nodes']] == \
         [('node11', 1, '10.0.1.1'), ('node12', 2, '10.0.1.2'), ('node13', 3, '10.0.1.3')]
     ds = d['datastores'][0]
     assert (ds['storeid'], ds['slots'], ds['cluster_size'], ds['size_bytes'], ds['localalloc_mb'],
             ds['fill_limit'], ds['snapshot_mode']) == ('ocfs2data1', 8, 1048576, 100 * 2 ** 30, 4096, 85,
                                                        'volume-chain')
+    assert (ds['preallocation'], ds['guest_trim'], ds['space_reclaim'], ds['fs_features']) == \
+        ('metadata', False, 'daily', '')
 
 
 @pytest.mark.parametrize('read,table', [
     (lambda: st.list_domains('c1'), 'ocfs2_datastores'), (lambda: st.list_domains(), 'ocfs2_domain_nodes'),
     (lambda: st.get_domain('pptest000001'), 'ocfs2_datastores'), (st.managed_names, 'ocfs2_domains'),
     (st.wwids_in_use, 'ocfs2_datastores'), (lambda: st.list_jobs('c1'), 'ocfs2_jobs'),
+    (lambda: st.get_domain('pptest000001'), 'ocfs2_luns'), (st.wwids_in_use, 'ocfs2_luns'),
+    (st.uuids_in_use, 'ocfs2_luns'), (st.list_kernels, 'ocfs2_kernels'),
 ])
 def test_a_table_that_cannot_be_read_raises_rather_than_reading_as_none(db, read, table):
     seed_domain(1, 'c1')

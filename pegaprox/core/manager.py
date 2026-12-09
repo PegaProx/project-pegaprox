@@ -539,6 +539,8 @@ class UpdateTask:
         # out, and the task already saw the node come back from it
         self.reboot_issued = False
         self.back_online = False
+        # MK Dec 2026 - why an OCFS2 domain held the reboot back (core/ocfs2_maint.py), None when it did not
+        self.reboot_held = None
 
     def add_output(self, line: str):
         self.output_lines.append({
@@ -560,6 +562,7 @@ class UpdateTask:
             'output_lines': self.output_lines[-20:],  # Last 20 lines for UI
             'error': self.error,
             'packages_upgraded': self.packages_upgraded,
+            'reboot_held': self.reboot_held,
             'duration_seconds': (datetime.now() - self.started_at).total_seconds()
         }
 
@@ -1257,6 +1260,8 @@ class PegaProxManager:
 
         # maintenance mode
         self.nodes_in_maintenance = {}
+        # node -> why its exit waits on the OCFS2 side ('rejoin job <id>' while that runs)
+        self._maint_exit_held = {}
         self._cached_node_dict = {}
         self._nodes_cache_time = 0
         # cache ttl is 8 seconds, not 10 - api returns stale data for up to 6s after a migration
@@ -5471,6 +5476,13 @@ class PegaProxManager:
             task.status = 'completed'
             task.total_vms = 0
             task.migrated_vms = 0
+            try:
+                from pegaprox.core import ocfs2_maint
+                if ocfs2_maint.domain_of(self.id, node_name) is not None:
+                    task.ocfs2 = {'state': 'skipped', 'users': [], 'job_id': None,
+                                  'message': 'guests were not moved off; the OCFS2 datastores stay mounted'}
+            except Exception as e:
+                self.logger.debug(f"[MAINT] OCFS2 domains unreadable for {node_name}: {e}")
         else:
             # NS Mar 2026 - set HA maintenance flag first if available, then always evacuate ourselves.
             # Before we just did "return True" after ha-manager succeeded and assumed PVE handles it,
@@ -6023,8 +6035,7 @@ class PegaProxManager:
             if task.total_vms == 0:
                 self.logger.info(f"[OK] No running VMs on {node_name}, maintenance mode ready")
                 self._evacuate_templates(node_name, task, templates)
-                if not self._evacuation_called_off(node_name, task):
-                    task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 return
 
             self.logger.info(f"[PKG] Found {task.total_vms} VMs to evacuate from {node_name}")
@@ -6065,8 +6076,7 @@ class PegaProxManager:
                                  f"They stay running (a reboot will take them down).")
                     self.logger.warning(f"[MAINT] {task.note}")
                     self._evacuate_templates(node_name, task, templates)
-                    if not self._evacuation_called_off(node_name, task):
-                        task.status = 'completed_with_errors'
+                    self._maintenance_ready(node_name, task, 'completed_with_errors')
                     return
             if self.get_best_target_node(exclude_nodes=[node_name], node_status=nodes) is None:
                 self.logger.warning(
@@ -6078,8 +6088,7 @@ class PegaProxManager:
                 task.note = (f"Single node: {task.total_vms} guest(s) not evacuated — no other "
                              f"node to migrate to. They stay running (a reboot will take them down).")
                 self._evacuate_templates(node_name, task, templates)
-                if not self._evacuation_called_off(node_name, task):
-                    task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 return
 
             # Sort VMs by memory (smallest first for faster evacuation)
@@ -6277,10 +6286,10 @@ class PegaProxManager:
                 self.logger.warning(f"[PROXLB] evacuated off-pin from {node_name}: {_names}")
 
             if len(task.failed_vms) == 0:
-                task.status = 'completed'
+                self._maintenance_ready(node_name, task, 'completed')
                 self.logger.info(f"[OK] Maintenance mode ready for {node_name} - all VMs evacuated")
             else:
-                task.status = 'completed_with_errors'
+                self._maintenance_ready(node_name, task, 'completed_with_errors')
                 self.logger.warning(f"[WARN] Maintenance mode for {node_name} completed with {len(task.failed_vms)} failed migrations")
 
         except Exception as e:
@@ -6288,6 +6297,32 @@ class PegaProxManager:
             task.status = 'failed'
             task.error = str(e)
     
+    def _maintenance_ready(self, node_name, task, status):
+        """MK Dec 2026 - the end of an evacuation: a node of an OCFS2 domain leaves the domain
+        first (core/ocfs2_maint.py), then the task takes the status a rolling update waits for.
+        Never raises; a leave that did not happen is on task.ocfs2, and one that was refused,
+        failed or found a busy mount on task.error as well; the units unmount at shutdown."""
+        if self._evacuation_called_off(node_name, task):
+            return
+        try:
+            from pegaprox.core import ocfs2_maint
+            got = ocfs2_maint.leave(self, node_name, who='system', ha_asked=bool(getattr(task, 'native_ha', False)),
+                                    wanted=lambda: not self._evacuation_called_off(node_name, task))
+            if got is not None:
+                task.ocfs2 = got
+                if got.get('state') != 'left':
+                    self.logger.warning(f"[MAINT] {node_name} did not leave its OCFS2 domain ({got.get('state')}): "
+                                        f"{got.get('message')}")
+                if got.get('state') not in ('left', 'skipped'):
+                    # the guests moved all the same: the status stays theirs. The message stays on
+                    # task.ocfs2, which a confined caller does not get (it names what held a mount)
+                    task.error = (f"{node_name} is in maintenance but did not leave its OCFS2 domain "
+                                  f"({got.get('state')}): its datastores stay mounted there")
+        except Exception as e:
+            self.logger.error(f"[MAINT] OCFS2 leave of {node_name} broke off: {e}")
+        if not self._evacuation_called_off(node_name, task):
+            task.status = status
+
     def _only_failed_guests_left(self, node_name, task, remaining):
         """Whether the `remaining` running guests still on the node are all ones whose move
         already failed and that are not on their way elsewhere (no HA state, no migrate lock).
@@ -6363,7 +6398,7 @@ class PegaProxManager:
         except:
             return -1
 
-    def exit_maintenance_mode(self, node_name, who='system'):
+    def exit_maintenance_mode(self, node_name, who='system', ocfs2='async'):
         # NS May 2026 — clear native HA flag *before* clearing the internal state.
         # Old order: del state -> ssh call. If ssh failed (e.g. node still booting
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
@@ -6371,6 +6406,22 @@ class PegaProxManager:
             if node_name not in self.nodes_in_maintenance:
                 return False
             native = self.nodes_in_maintenance[node_name].native_ha
+
+        # MK Dec 2026 - a node of an OCFS2 domain mounts its datastores again before HA may send
+        # guests back. 'sync' waits for that, 'async' starts the rejoin job that comes back here
+        # with 'checked' once it is through, and returns False meanwhile
+        from pegaprox.core import ocfs2_maint
+        if not isinstance(getattr(self, '_maint_exit_held', None), dict):
+            self._maint_exit_held = {}
+        held = ocfs2_maint.exit_gate(self, node_name, who, ocfs2 if ocfs2 in ocfs2_maint.MODES else 'async')
+        if held:
+            self._maint_exit_held[node_name] = held
+            self.logger.warning(f"[MAINT] {node_name} stays in maintenance for now: {held}")
+            return False
+        with self.maintenance_lock:
+            if node_name not in self.nodes_in_maintenance:
+                # the rejoin job an earlier exit started took the node out while this one waited
+                return True
 
         if native:
             ok = False
@@ -6415,6 +6466,7 @@ class PegaProxManager:
                 self._maint_left_at = {}
             self._maint_left_at[node_name] = time.monotonic()
             self._node_status_cache = None
+            self._maint_exit_held.pop(node_name, None)
         self.logger.info(f"[OK] Exited maintenance mode for {node_name}")
 
         # #954 - the negative affinity rules this maintenance switched off go
@@ -14781,37 +14833,22 @@ echo "AGENT_INSTALLED_OK"
                             else:
                                 self.logger.info(f"Node {node_name} does NOT require a restart (needrestart utility mode)")
 
-                        # Run reboot only if this got validated for the related node
+                        # MK Dec 2026 - a node of an OCFS2 domain reboots only when the domain can spare it
+                        # and it can come back (core/ocfs2_maint.py); a held reboot ends the task without one
                         if needrestart_validated:
+                            task.reboot_held = self._ocfs2_reboot_gate(node_name)
+                            if task.reboot_held:
+                                task.add_output(f"[HOLD] OCFS2: {task.reboot_held.get('message')}")
+                                task.phase = 'reboot_held'
+
+                        # Run reboot only if this got validated for the related node
+                        if needrestart_validated and not task.reboot_held:
                             self.logger.info(f"Sending reboot command to {node_name} (root={is_root})")
                             task.add_output(f"Running as {'root' if is_root else 'non-root user'}")
                             
-                            # Get transport and open channel with PTY for sudo support
-                            transport = ssh.get_transport()
-                            # past exec_command, so asked here (#625)
-                            ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
-                            channel = transport.open_session()
-                            channel.get_pty()
-                            channel.settimeout(10)
-                            
-                            # Execute reboot command
-                            if is_root:
-                                channel.exec_command('shutdown -r now')
-                            else:
-                                channel.exec_command('sudo shutdown -r now')
-                            
-                            # Wait briefly for command to be sent
-                            time.sleep(3)
-                            
-                            # Try to read any output (will fail when connection drops, that's ok)
-                            try:
-                                output = channel.recv(1024).decode()
-                                if output:
-                                    task.add_output(f"Reboot output: {output.strip()}")
-                            except:
-                                pass
-                            
-                            channel.close()
+                            output = self._send_reboot(ssh, node_ip, is_root)
+                            if output:
+                                task.add_output(f"Reboot output: {output}")
                             task.add_output("Reboot command sent / Reboot-Befehl gesendet")
                             task.reboot_issued = True   # #715 — let the RU loop skip the offline-wait
                             # A rolling update may elect not to reboot a fully patched node.
@@ -14886,15 +14923,17 @@ echo "AGENT_INSTALLED_OK"
 
             # Done!
             task.status = 'completed'
-            task.phase = 'done'
+            task.phase = 'reboot_held' if getattr(task, 'reboot_held', None) else 'done'
             task.completed_at = datetime.now()
             task.add_output(f"[OK] Update completed / abgeschlossen!")
             
-            # Auto-exit maintenance mode after successful update
-            if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued):
+            # Auto-exit maintenance mode after successful update; a reboot an OCFS2 domain held keeps it
+            if node_name in self.nodes_in_maintenance and (task.back_online or not task.reboot_issued) \
+                    and not getattr(task, 'reboot_held', None):
                 task.add_output(f"Exiting maintenance mode / Beende Wartungsmodus...")
                 try:
-                    self.exit_maintenance_mode(node_name)
+                    if not self.exit_maintenance_mode(node_name, ocfs2='sync'):
+                        raise RuntimeError(self._maint_exit_held.get(node_name) or 'the exit did not go through')
                     task.add_output(f"[OK] Maintenance mode exited / Wartungsmodus beendet")
                 except Exception as e:
                     task.add_output(f"[WARN] Could not exit maintenance mode / Konnte Wartungsmodus nicht beenden: {e}")
@@ -14918,6 +14957,80 @@ echo "AGENT_INSTALLED_OK"
             # badge stuck until a service restart. Clear it server-side after a grace period.
             if task.status in ('completed', 'failed'):
                 self._schedule_update_clear(node_name, task)
+
+    def _send_reboot(self, ssh, node_ip, is_root, went=None):
+        """MK Dec 2026 - the reboot command of a node update, on a login that is open already.
+        What the node printed, '' for nothing; a connection that drops on the way raises, as a
+        reboot does. went: a list that gets an entry right before the command goes out, so a
+        caller can tell an error that sent nothing from one the reboot itself caused."""
+        # Get transport and open channel with PTY for sudo support
+        transport = ssh.get_transport()
+        # past exec_command, so asked here (#625)
+        ha_transport.guard_ssh(node_ip, 'shutdown', cluster_id=getattr(self, 'id', None))
+        channel = transport.open_session()
+        channel.get_pty()
+        channel.settimeout(10)
+        if went is not None:
+            went.append('exec')
+        channel.exec_command('shutdown -r now' if is_root else 'sudo shutdown -r now')
+        # Wait briefly for command to be sent
+        time.sleep(3)
+        output = ''
+        # Try to read any output (will fail when connection drops, that's ok)
+        try:
+            output = channel.recv(1024).decode()
+        except Exception:
+            pass
+        channel.close()
+        return output.strip()
+
+    def reboot_node_now(self, node_name):
+        """MK Dec 2026 - one node rebooted the way a node update reboots it, for a caller that
+        did its own checks first (core/ocfs2_kq.py). (sent, why): sent once the command went
+        out, also when the login dropped on the way; why says what kept it from going out. An
+        error before the command (no channel, no transport) sent nothing."""
+        node_ip = self._get_node_ip(node_name)
+        if not node_ip:
+            return False, f'the address of {node_name} is not known'
+        failure = {}
+        ssh = self._ssh_connect(node_ip, failure=failure)
+        if not ssh:
+            why = failure.get('detail') or failure.get('kind')
+            return False, 'no SSH connection to the node' + (f' ({why})' if why else '')
+        try:
+            stdin, stdout, stderr = ssh.exec_command('id -u', timeout=15)
+            is_root = login_uid(_read_capped(stdout)) == '0'
+            went = []
+            try:
+                self._send_reboot(ssh, node_ip, is_root, went=went)
+            except (ha.GuardRefused, LeaseRefused) as e:
+                return False, f'the reboot was not sent: {e}'
+            except Exception as e:
+                if not went:
+                    return False, f'the reboot was not sent ({type(e).__name__})'
+                self.logger.info(f"Reboot command sent to {node_name} (connection closed as expected): {e}")
+            return True, ''
+        except Exception as e:
+            return False, f'the reboot could not be sent ({type(e).__name__})'
+        finally:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+
+    def _ocfs2_reboot_gate(self, node_name):
+        """MK Dec 2026 - why the OCFS2 domain of node_name holds its reboot, None when it does not.
+        A rolling update passes what its admin accepted for this node."""
+        rolling = getattr(self, '_rolling_update', None) or {}
+        accepted = [a.split(':', 1)[1] for a in rolling.get('ocfs2_risk_accepted') or ()
+                    if isinstance(a, str) and a.startswith(f'{node_name}:')] if rolling.get('status') == 'running' else []
+        try:
+            from pegaprox.core import ocfs2_maint
+            return ocfs2_maint.reboot_refusal(self, node_name, accepted)
+        except Exception as e:
+            self.logger.error(f"[OCFS2] reboot check of {node_name} broke off: {e}")
+            return {'ok': False, 'code': 'ocfs2_unreadable', 'node': node_name,
+                    'message': f'The OCFS2 reboot check of {node_name} broke off ({type(e).__name__})'}
 
     def _schedule_update_clear(self, node_name: str, task) -> None:
         # mirror the UI banner timing (#183): 30s after success, 2min after a failure so the
@@ -15126,6 +15239,13 @@ echo "AGENT_INSTALLED_OK"
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/qemu/{vmid}/clone"
             else:
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/clone"
+
+            # MK Dec 2026 - a copy onto an OCFS2 datastore at its fill limit, or one it would take past it
+            from pegaprox.core import ocfs2_fill
+            full_copy = full or vm_type != 'qemu'
+            fill = ocfs2_fill.clone_refusal(self, self.id, node, vmid, vm_type, full_copy, target_storage, snapname)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             data = {'newid': newid}
 
@@ -15277,6 +15397,11 @@ echo "AGENT_INSTALLED_OK"
                 if copied is None:
                     return {'success': False, 'error': f'The config of VM {vmid} could not be read; PegaProx '
                                                        f'migrates no disk of it onto OCFS2 blind'}
+                from pegaprox.core import ocfs2_fill
+                fill = ocfs2_fill.migrate_refusal(self, self.id, node, vmid, vm_type, options.get('targetstorage'),
+                                                  copied)
+                if fill:
+                    return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             self.logger.info(f"Migrating {vm_type}/{vmid} from {node} to {target_node}" + 
                            (f" (storage: {options.get('targetstorage')})" if options.get('targetstorage') else ""))
@@ -16852,10 +16977,21 @@ echo "AGENT_INSTALLED_OK"
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
             from pegaprox.background import ocfs2_aio
-            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
+            # a VM whose SCSI disks land on an OCFS2 datastore gets VirtIO SCSI single with iothreads
+            # where the caller chose no controller
+            ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self, controller=not vm_config.get('scsihw'))
+            # MK Dec 2026 - no new disk on an OCFS2 datastore at its fill limit
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
-            response = self._api_post(url, data=data)
+            # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
+            # on the node first; anything that does not work out goes to PVE's own allocation
+            from pegaprox.core import ocfs2_subclusters
+            response, subdisks = ocfs2_subclusters.create(self, self.id, node, vmid, url, data)
+            sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
             
             if response.status_code == 200:
                 task_data = response.json()
@@ -16878,11 +17014,11 @@ echo "AGENT_INSTALLED_OK"
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] VM creation failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] VM creation error: {e}")
@@ -17052,6 +17188,12 @@ echo "AGENT_INSTALLED_OK"
             ha_enabled = ct_config.get('ha_enabled', False)
             ha_group = ct_config.get('ha_group', '')
             
+            # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+
             self.logger.info(f"Creating container {vmid} on {node}")
             response = self._api_post(url, data=data)
             
@@ -17260,6 +17402,13 @@ echo "AGENT_INSTALLED_OK"
                 data['description'] = description
             if vmstate and vm_type == 'qemu':
                 data['vmstate'] = 1  # include RAM
+
+            # MK Dec 2026 - a snapshot grows the files of every disk; none on an OCFS2 datastore
+            # at its fill limit. The config is read only while some datastore is at it
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.snapshot_refusal(self, self.id, node, vmid, vm_type, bool(vmstate))
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             # self.logger.info(f"creating snapshot {snapname}")  # DEBUG
             response = self._api_post(url, data=data)
@@ -19056,21 +19205,31 @@ echo "AGENT_INSTALLED_OK"
                 # a disk this adds (store:<GiB>, import-from); the drives it rewrites keep what the
                 # user sent, the aio fix looks at them once the change is in
                 ocfs2_aio.native_on_ocfs2(self.id, config_updates, mgr=self)
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, config_updates)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             # PVE gets a cloud-init or root password as sent, the log line its key only
             self.logger.info(f"Updating {vm_type}/{vmid} config: {redact_secrets(config_updates)}")
             
-            response = self._api_put(url, data=config_updates)
+            sub = {}
+            if vm_type == 'qemu':
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, config_updates)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=config_updates)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Config updated for {vm_type}/{vmid}")
                 if vm_type == 'qemu':
                     ocfs2_aio.touch(self.id, vmid)
-                return {'success': True, 'message': 'Configuration updated'}
+                return {'success': True, 'message': 'Configuration updated', **sub}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Config update failed: {error_msg}")
-                return {'success': False, 'error': error_msg}
+                return {'success': False, 'error': error_msg, **sub}
                 
         except Exception as e:
             self.logger.error(f"[ERROR] Update config error: {e}")
@@ -20148,7 +20307,9 @@ echo "AGENT_INSTALLED_OK"
 
                 data = {disk_id: disk_str}
                 from pegaprox.background import ocfs2_aio
-                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self)
+                # on VirtIO SCSI single a SCSI disk on OCFS2 gets its iothread as a create gives it
+                ocfs2_aio.native_on_ocfs2(self.id, data, mgr=self,
+                                          scsihw=(current.json().get('data') or {}).get('scsihw'))
                 
             else:  # LXC
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/config"
@@ -20176,15 +20337,28 @@ echo "AGENT_INSTALLED_OK"
                     mp_str += ",backup=0"
                 
                 data = {disk_id: mp_str}
+
+            # MK Dec 2026 - no new volume on an OCFS2 datastore at its fill limit
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.config_refusal(self, self.id, data)
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             
             # MK: Use PUT for config updates (not POST)
-            response = self._api_put(url, data=data)
+            sub = {}
+            if vm_type == 'qemu':
+                # MK Dec 2026 - on an OCFS2 datastore with subclusters the node makes the qcow2 first
+                from pegaprox.core import ocfs2_subclusters
+                response, subdisks = ocfs2_subclusters.put(self, self.id, node, vmid, url, data)
+                sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
+            else:
+                response = self._api_put(url, data=data)
             
             if response.status_code == 200:
                 self.logger.info(f"[OK] Added disk {disk_id} to {vm_type}/{vmid}")
-                return {'success': True, 'message': f'Disk {disk_id} added'}
+                return {'success': True, 'message': f'Disk {disk_id} added', **sub}
             else:
-                return {'success': False, 'error': response.text}
+                return {'success': False, 'error': response.text, **sub}
                 
         except Exception as e:
             return {'success': False, 'error': str(e)}
@@ -20381,6 +20555,10 @@ echo "AGENT_INSTALLED_OK"
             }
 
             from pegaprox.background import ocfs2_aio
+            from pegaprox.core import ocfs2_fill
+            fill = ocfs2_fill.drives_refusal(self, self.id, node, vmid, vm_type, {disk_id: target_storage})
+            if fill:
+                return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             onto_ocfs2 = vm_type == 'qemu' and ocfs2_aio.on_ocfs2(self.id, target_storage)
             if onto_ocfs2:
                 refusal = ocfs2_aio.live_copy_refusal(self, self.id, node, vmid, target_storage, [disk_id])

@@ -1,14 +1,32 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 12
 #
 # pegaprox-ocfs2-retry.service, from its timer: starts again what did not come up at boot
-# (a SAN that came later than the node, a heartbeat LUN that was away), the SAN unit and
-# o2cb when o2cb is not running, then every enabled datastore unit whose datastore is not
+# (a SAN that came later than the node, a region LUN that was away), the SAN unit and o2cb
+# when o2cb is not running, then every enabled datastore unit whose datastore is not
 # mounted, all in one go as at boot, and last the gate, which sets or lifts the HA
 # maintenance for what it finds.
 #
-# The timer fires 3 minutes after boot and then 2 minutes after each run; once the node is
-# up for half an hour this script makes that every 10 minutes. It never starts a disabled
+# When o2cb is down while the SAN unit still counts as done, the SAN unit runs again
+# first: PegaProx may have rewritten domain.conf for a node that was away during a change
+# of regions, and only a new run checks the LUNs against it. That happens only while o2cb
+# is inactive or failed; a restart of the SAN unit would restart a running o2cb with it.
+# o2cb itself is only ever started through systemd, never through o2cb or o2cb.init.
+#
+# While the node left its domain for maintenance in PegaProx (/run/pegaprox/ocfs2-maint)
+# nothing is started: leaving maintenance in PegaProx mounts again.
+#
+# A datastore whose LUN has no map gets its sessions rescanned first (ocfs2-san rescan): a
+# node that booted while the LUN was unmapped does not see it come back by itself. The SAN
+# unit rescans for the region LUNs on its own.
+#
+# While o2cb runs, a portal of the domain's targets without a session gets one login
+# (ocfs2-san portals): iscsid gives a login up after its own retries, and an array that
+# came back later than the SAN unit's wait would leave the node on fewer paths for good.
+#
+# The timer fires 3 minutes after boot and then 2 minutes after each run ends; a run that
+# waits for a missing region LUN takes 2 minutes itself, so it starts every 4 minutes then.
+# Once the node is up for half an hour this script makes that every 10 minutes. It never starts a disabled
 # unit: a datastore PegaProx is removing, or o2cb during a teardown. Both disable first and
 # stop or unmount afterwards, so this script looks at what calls for a start (o2cb down, a
 # datastore not mounted) before it looks at whether the unit is enabled: whatever stop it
@@ -24,15 +42,20 @@ PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 CONF_DIR=$ROOT/etc/pegaprox/ocfs2
 STAMP=$ROOT/run/pegaprox-ocfs2-retry.stamp
+MAINT=$ROOT/run/pegaprox/ocfs2-maint
+SAN=$ROOT/usr/lib/pegaprox/ocfs2-san
 SLOW_AFTER=1800
 SLOW_EVERY=600
 
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 
 log() { printf 'pegaprox-ocfs2-retry: %s\n' "$*"; }
 
 enabled() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = enabled ]; }
 active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+# active, inactive, failed, activating, deactivating, ...
+state() { systemctl is-active "$1" 2>/dev/null || true; }
 mounted() {
     local t
     t=$(findmnt -rn -o FSTYPE --mountpoint "$1" 2>/dev/null) || return 1
@@ -41,6 +64,10 @@ mounted() {
 
 if [ ! -e "$CONF_DIR/domain.conf" ]; then
     log "no OCFS2 domain is set up on this node"
+    exit 0
+fi
+if [ -e "$MAINT" ] || [ -L "$MAINT" ]; then
+    log "the node left its OCFS2 domain for maintenance; nothing is started"
     exit 0
 fi
 
@@ -60,24 +87,42 @@ mkdir -p -- "${STAMP%/*}"
 printf '%s\n' "$now" > "$STAMP"
 
 failed=0
-if ! active o2cb.service; then
-    # a teardown disables the SAN unit before it stops o2cb
-    if ! enabled pegaprox-ocfs2-san.service; then
-        log "the SAN unit is not enabled, leaving o2cb as it is"
-        failed=1
-    elif enabled o2cb.service; then
-        # o2cb requires the SAN unit through its drop-in: this starts that one first
-        if systemctl start pegaprox-ocfs2-san.service o2cb.service; then
-            log "o2cb is up again"
-        else
-            log "o2cb did not come up, the SAN unit says why"
+o2cb=$(state o2cb.service)
+case $o2cb in
+    active) ;;
+    inactive|failed|'')
+        # a teardown disables the SAN unit before it stops o2cb
+        if ! enabled pegaprox-ocfs2-san.service; then
+            log "the SAN unit is not enabled, leaving o2cb as it is"
             failed=1
-        fi
-    else
-        log "o2cb is not enabled, leaving it as it is"
-        failed=1
-    fi
-fi
+        elif ! enabled o2cb.service; then
+            log "o2cb is not enabled, leaving it as it is"
+            failed=1
+        else
+            go=1
+            if active pegaprox-ocfs2-san.service; then
+                # o2cb is asked again right before: it may have been started meanwhile
+                case $(state o2cb.service) in
+                    inactive|failed|'')
+                        if ! systemctl restart pegaprox-ocfs2-san.service; then
+                            log "the SAN unit failed on its new run, it says why"
+                            go=0
+                        fi ;;
+                    *) log "o2cb is starting meanwhile, the SAN unit is not run again"; go=0 ;;
+                esac
+            fi
+            # o2cb requires the SAN unit through its drop-in: this starts that one first
+            if [ "$go" = 0 ]; then
+                failed=1
+            elif systemctl start pegaprox-ocfs2-san.service o2cb.service; then
+                log "o2cb is up again"
+            else
+                log "o2cb did not come up, the SAN unit and o2cb say why"
+                failed=1
+            fi
+        fi ;;
+    *) log "o2cb is $o2cb right now, it is left to finish" ;;
+esac
 
 if active o2cb.service; then
     ids=()
@@ -96,6 +141,15 @@ if active o2cb.service; then
     # takes its own wait, not the time of the ones after it. A unit that ran already stays
     # active without its mount: restart, not start
     if [ "${#units[@]}" -gt 0 ]; then
+        lost=()
+        for id in "${ids[@]}"; do
+            w=$(sed -n 's/^WWID=//p' "$CONF_DIR/$id.conf" 2>/dev/null | head -n 1) || w=
+            [[ $w =~ $WWID_RX ]] || continue
+            [ -e "$ROOT/dev/disk/by-id/dm-uuid-mpath-$w" ] || lost+=("$w")
+        done
+        if [ "${#lost[@]}" -gt 0 ]; then
+            "$SAN" rescan "${lost[@]}" || log "the rescan for ${lost[*]} failed, its lines say why"
+        fi
         systemctl restart "${units[@]}" || true
         for id in "${ids[@]}"; do
             if mounted "/mnt/pve/$id"; then
@@ -106,6 +160,11 @@ if active o2cb.service; then
             fi
         done
     fi
+fi
+
+# a teardown disables the SAN unit first: its targets are nothing to log in then
+if active o2cb.service && enabled pegaprox-ocfs2-san.service; then
+    "$SAN" portals || log "the logins of portals without a session failed, their lines say why"
 fi
 
 if enabled pegaprox-ocfs2-gate.service; then

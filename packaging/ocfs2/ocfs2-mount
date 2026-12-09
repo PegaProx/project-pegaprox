@@ -1,12 +1,19 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 1
+# PegaProx OCFS2 node bundle 12
 #
 # pegaprox-ocfs2@<storeid>.service: mounts one datastore of the OCFS2 domain, and only
 # after the device proved to be the one PegaProx formatted: the multipath map of the
 # datastore's WWID, at least as large as the filesystem, carrying its UUID and the domain's
 # cluster name, with o2cb online in exactly the configuration PegaProx set up (cluster.conf
 # and the cluster in configfs, both against domain.conf). Anything else is a non-zero exit
-# with the reason in the journal, and the gate keeps HA off this node.
+# with the reason in the journal, and the gate keeps HA off this node. While a change of
+# regions or nodes runs, domain.conf (format 2) holds the hashes of the old and of the new
+# configuration, and either one is fine. A datastore whose LUN is a heartbeat region must
+# heartbeat on the very map it is mounted from.
+#
+# Two states keep it from mounting on purpose: the node left its domain for maintenance in
+# PegaProx (the marker /run/pegaprox/ocfs2-maint, which a reboot clears), and the datastore
+# is offline for a filesystem check or a slot change (OFFLINE in its .conf, exit 3).
 #
 # The stop unmounts without -l or -f and never kills a process: a mount that stays busy
 # is left mounted and the processes holding it are listed.
@@ -27,6 +34,9 @@ WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
 TARGET_RX='^(iqn\.[0-9]{4}-[0-9]{2}\.[A-Za-z0-9.-]+(:[A-Za-z0-9.:_-]{1,200})?|eui\.[0-9A-Fa-f]{16}|naa\.[0-9A-Fa-f]{16,32})@([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:]{2,39}\]):[0-9]{1,5}$'
 PKG_RX='^[a-z0-9][a-z0-9+.-]{0,63}$'
+UUID_RX='^[0-9A-F]{32}$'
+NODE_RX='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+MAINT=$ROOT/run/pegaprox/ocfs2-maint
 
 ACTION=${1:-}
 ID=${2:-}
@@ -44,25 +54,33 @@ DEV=/dev/disk/by-id/dm-uuid-mpath-
 
 domain_key() {
     case $1 in
-        FORMAT) echo '^1$' ;;
+        FORMAT) echo '^[12]$' ;;
         CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
         HB_WWIDS) echo "list:1:32:$WWID_RX" ;;
+        REGION_UUIDS) echo "list:1:32:$UUID_RX" ;;
         TARGETS) echo "list:0:16:$TARGET_RX" ;;
         HA_MAINTENANCE) echo '^[01]$' ;;
-        CONF_SHA256|CONFIGFS_SHA256) echo '^[0-9a-f]{64}$' ;;
+        CONF_SHA256|CONFIGFS_SHA256) echo 'list:1:2:^[0-9a-f]{64}$' ;;
         HELD) echo "list:0:64:$PKG_RX" ;;
         *) return 1 ;;
     esac
 }
 store_key() {
     case $1 in
-        FORMAT) echo '^1$' ;;
+        FORMAT) echo '^[12]$' ;;
         STOREID) echo "$STOREID_RX" ;;
         WWID) echo "$WWID_RX" ;;
-        UUID) echo '^[0-9A-F]{32}$' ;;
+        UUID) echo "$UUID_RX" ;;
         CLUSTER) echo '^pp[a-z0-9]{10}$' ;;
         MOUNTPOINT) echo '^/mnt/pve/[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$' ;;
         MIN_SIZE) echo '^[1-9][0-9]{0,17}$' ;;
+        OFFLINE) echo '^(fsck|slots)$' ;;
+        OFFLINE_ID) echo '^[0-9a-f]{16}$' ;;
+        OFFLINE_SINCE) echo '^[0-9]{1,12}$' ;;
+        FSCK_MODE) echo '^(check|repair)$' ;;
+        FSCK_NODE) echo "$NODE_RX" ;;
+        REMOUNT) echo '^[01]$' ;;
+        REENABLE) echo "list:0:16:$STOREID_RX" ;;
         *) return 1 ;;
     esac
 }
@@ -103,8 +121,46 @@ read_conf() {
         if ! _fits "$v" "$rx"; then CONF_ERR="$f has a value for $k that is not one"; return 1; fi
         C[$k]=$v
     done < "$f"
-    if [ "${C[FORMAT]:-}" != 1 ]; then CONF_ERR="$f is not in a format this version reads"; return 1; fi
+    case ${C[FORMAT]:-} in 1|2) ;; *) CONF_ERR="$f is not in a format this version reads"; return 1 ;; esac
 }
+
+# Format 2 brought the region UUIDs, one for each LUN of HB_WWIDS in the same order, and a
+# second hash for the time a change of regions or nodes runs; format 1 has neither
+domain_format() {
+    local -a luns ids
+    if [ "${C[FORMAT]}" = 1 ]; then
+        if [ -n "${C[REGION_UUIDS]+x}" ] || [[ ${C[CONF_SHA256]:-}${C[CONFIGFS_SHA256]:-} == *,* ]]; then
+            CONF_ERR="$1 is in format 1 and has keys of format 2"
+            return 1
+        fi
+        return 0
+    fi
+    [ -n "${C[REGION_UUIDS]:-}" ] || { CONF_ERR="$1 names no region UUIDs"; return 1; }
+    IFS=, read -r -a luns <<< "${C[HB_WWIDS]:-}"
+    IFS=, read -r -a ids <<< "${C[REGION_UUIDS]}"
+    [ "${#luns[@]}" = "${#ids[@]}" ] || { CONF_ERR="$1 names ${#luns[@]} region LUNs and ${#ids[@]} region UUIDs"; return 1; }
+}
+
+# The offline hold came with format 2 of <storeid>.conf, and it always says why, which run
+# set it and since when
+store_format() {
+    local k any=
+    for k in OFFLINE OFFLINE_ID OFFLINE_SINCE FSCK_MODE FSCK_NODE REMOUNT REENABLE; do
+        [ -z "${C[$k]+x}" ] || any=$k
+    done
+    [ -n "$any" ] || return 0
+    [ "${C[FORMAT]}" = 2 ] || { CONF_ERR="$1 is in format 1 and has $any"; return 1; }
+    if [ -z "${C[OFFLINE]:-}" ] || [ -z "${C[OFFLINE_ID]:-}" ] || [ -z "${C[OFFLINE_SINCE]:-}" ]; then
+        CONF_ERR="$1 holds the datastore offline without its reason, id or start"
+        return 1
+    fi
+}
+
+# a value in a comma list of them
+one_of() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
+
+# the marker of a node maintenance in PegaProx; whatever is there, a link included, counts
+left_domain() { [ -e "$MAINT" ] || [ -L "$MAINT" ]; }
 
 OUT=
 RC=0
@@ -196,21 +252,37 @@ on_map() {
 }
 
 do_start() {
-    local f domain dconf want_conf want_cfs size have uuid row cl got was=0
+    local f domain dconf want_conf want_cfs regions size have uuid row cl got since was=0
     # one mounted already goes through every check below as well, only the mount is left out:
     # an OCFS2 at this mountpoint is not by that alone this datastore
     if is_mounted; then was=1; fi
+    # leaving maintenance in PegaProx takes the marker away and mounts through this unit
+    if [ "$was" = 0 ] && left_domain; then
+        die "this node left its OCFS2 domain for maintenance in PegaProx; leaving maintenance in PegaProx mounts it again"
+    fi
     f=$ROOT/etc/pegaprox/ocfs2/$ID.conf
     read_conf "$f" store_key || die "$CONF_ERR"
+    store_format "$f" || die "$CONF_ERR"
     [ "${C[STOREID]:-}" = "$ID" ] || die "$f is the description of another datastore"
     [ "${C[MOUNTPOINT]:-}" = "$MP" ] || die "$f names a mountpoint other than $MP"
+    if [ -n "${C[OFFLINE]:-}" ]; then
+        since=$(date -d "@${C[OFFLINE_SINCE]}" '+%F %T' 2>/dev/null) || since=${C[OFFLINE_SINCE]}
+        if [ "$was" = 1 ]; then
+            log "$ID is offline for ${C[OFFLINE]} since $since but mounted on this node; it stays mounted until PegaProx takes it down"
+        else
+            log "$ID is offline for ${C[OFFLINE]} since $since; PegaProx brings it back when that is done"
+        fi
+        exit 3
+    fi
     WWID=${C[WWID]:-}; UUID=${C[UUID]:-}; CLUSTER=${C[CLUSTER]:-}; MIN=${C[MIN_SIZE]:-}
     [[ -n $WWID && -n $UUID && -n $CLUSTER && -n $MIN ]] || die "$f is incomplete"
     dconf=$ROOT/etc/pegaprox/ocfs2/domain.conf
     read_conf "$dconf" domain_key || die "$CONF_ERR"
+    domain_format "$dconf" || die "$CONF_ERR"
     domain=${C[CLUSTER]:-}
     want_conf=${C[CONF_SHA256]:-}
     want_cfs=${C[CONFIGFS_SHA256]:-}
+    regions=${C[REGION_UUIDS]:-}
     [ "$domain" = "$CLUSTER" ] || die "the datastore belongs to cluster $CLUSTER, the domain of this node is ${domain:-none}"
     [[ -n $want_conf && -n $want_cfs ]] || die "$dconf holds no configuration hashes to check against"
 
@@ -253,9 +325,15 @@ do_start() {
 
     [ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER" ] || die "o2cb cluster $CLUSTER is not online"
     got=$(sha256sum < "$ROOT/etc/ocfs2/cluster.conf" 2>/dev/null) || die "/etc/ocfs2/cluster.conf cannot be read"
-    [ "${got%% *}" = "$want_conf" ] || die "/etc/ocfs2/cluster.conf is not the one PegaProx wrote for $CLUSTER"
+    one_of "${got%% *}" "$want_conf" || die "/etc/ocfs2/cluster.conf is not the one PegaProx wrote for $CLUSTER"
     got=$(configfs_text "$CLUSTER" | sha256sum) || die "the configuration of $CLUSTER in configfs cannot be read"
-    [ "${got%% *}" = "$want_cfs" ] || die "o2cb runs $CLUSTER with another configuration than PegaProx set up"
+    one_of "${got%% *}" "$want_cfs" || die "o2cb runs $CLUSTER with another configuration than PegaProx set up"
+    # a datastore that is a heartbeat region: o2cb found its region by UUID, and a copy of the
+    # LUN would let the heartbeat and the mount use two devices for one filesystem
+    if one_of "$UUID" "$regions" && [ -d "$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat/$UUID" ]; then
+        _read1 "$ROOT/sys/kernel/config/cluster/$CLUSTER/heartbeat/$UUID/dev" || R=
+        [ "$R" = "$DM" ] || die "region $UUID runs on ${R:-no device} here, another device than $DM, the map of $WWID"
+    fi
 
     if [ "$was" = 1 ]; then
         log "$MP is mounted already"
