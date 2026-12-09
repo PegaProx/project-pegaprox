@@ -717,7 +717,10 @@
             const taken = r ? r.list.map(x => x.wwid) : [];
             const shown = luns.rows.filter(l => !taken.includes(l.wwid))
                 .map(l => (crOcsFormer(l, d.domain) ? { ...l, refusals: crOcsFormerRefusals(l.refusals) } : l));
-            const pickable = (l) => l.eligible === true || !!crOcsFormer(l, d.domain);
+            // a former heartbeat LUN is taken back only while no refusal is left: one that is also an
+            // LVM PV, or carries a signature next to its OCFS2, stays refused like any other LUN
+            const back = (l) => (crOcList(l.refusals).length ? null : crOcsFormer(l, d.domain));
+            const pickable = (l) => l.eligible === true || !!back(l);
             const lun = shown.find(l => l.wwid === wwid && pickable(l)) || null;
             const detected = lun && crOcsObj(lun.array) ? crOcsStr(lun.array.label) : '';
             const detectedBy = t(lun && crOcsObj(lun.array) && lun.array.source === 'admin' ? 'ocfs2ArraySourceAdmin' : 'ocfs2ArraySourceProbe');
@@ -741,7 +744,7 @@
                                     disabled={!pickable(l)} onChange={() => pick(l)} />
                             )}
                             extra={l => {
-                                const f = crOcsFormer(l, d.domain);
+                                const f = back(l);
                                 return f ? <p className="cr-nc-hint" data-cr-oc-former={l.wwid}>{crFill(t('ocfs2HbTakeBack'), { label: f.label })}</p> : null;
                             }}
                             tag={l => (crOcsFormer(l, d.domain) ? t('ocfs2LunFormer') : null)} />

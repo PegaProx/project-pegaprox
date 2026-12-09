@@ -1652,7 +1652,7 @@
         // a LUN of GET /luns in a body of its own: one line with its size, who makes it, its paths
         // and whether it can be used; the paths per node and every refusal once a click away. A
         // dialog that takes a LUN for a reason of its own (a former heartbeat LUN) names it in tag,
-        // which stands instead of free or refused
+        // which stands instead of refused only while no refusal is left; one that is left wins
         function CrOcLunRow({ lun, nodes, control, extra, tag }) {
             const { t } = useTranslation();
             const [open, setOpen] = useState(false);
@@ -1667,7 +1667,7 @@
             });
             const on = paths.filter(p => p.there).length;
             const refusals = lun.eligible !== true ? crOcLunRefusals(lun.refusals) : [];
-            const kind = tag ? 'tag' : lun.eligible === true ? 'free' : 'refused';
+            const kind = tag && !refusals.length ? 'tag' : lun.eligible === true ? 'free' : 'refused';
             const worst = refusals[0];
             const why = !worst ? '' : crOcLunWhy(worst.code) ? t(crOcLunWhy(worst.code)) : crOcCodeKey(worst.code) ? t(crOcCodeKey(worst.code)) : worst.message;
             return (
