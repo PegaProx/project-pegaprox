@@ -492,10 +492,10 @@ along, except for the records of what stays on the node:
 
 `/var/lib/pegaprox-ocfs2` is a directory of PegaProx's node state alone, root:root 0755
 (node bundle 13); the installer makes it at its first run that applies a manifest. The node
-scripts, the installer and the jobs write there, to `/run/pegaprox`, `/run/pegaprox-ocfs2`
-and, for the installer, to the paths of its files and `/etc/fstab` only where root alone can
-change the directory and every directory above it: owned by root, not writable by group or
-others, no symbolic link. Each file is written whole and gets its mode through the
+scripts and the jobs write the files of the table above that lie in it, the heartbeat watch
+figures and the SAN unit's note, and the installer its list, its files and `/etc/fstab`, only
+where root alone can change the directory and every directory above it: owned by root, not
+writable by group or others, no symbolic link. Each file is written whole and gets its mode through the
 descriptor of the temporary file mktemp made, then it is renamed into place. Another user
 who could change such a directory could put a link where the temporary file is and have root
 write through it. Node state is read only from such a directory as well: a fsck result, a
