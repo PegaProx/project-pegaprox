@@ -320,6 +320,10 @@ def test_runtime_a_guest_whose_backups_were_not_read_is_unknown_and_left_out(ope
     # the note names the node and the store
     note = page.locator('[data-cr-sla-unread-stores]').inner_text()
     assert 'could not read 2 storage(s) or node(s): pve2, pbs (pve1)' in note and 'listed as unknown' in note, note
+    # for at most the target: then the server counts such a guest as expired or missing again
+    assert 'until they have gone unread for longer than the target' in note, note
+    basis = page.locator('[data-cr-sla-basis]').inner_text()
+    assert 'is unknown, not missing or expired, until that node or storage has gone unread for longer than the target' in basis, basis
     # the tile and its chip filter the table
     page.locator('[data-cr-stat="sla-unread"]').click()
     page.wait_for_timeout(300)
@@ -358,12 +362,63 @@ def test_runtime_the_classic_sub_tab_counts_and_says_the_guests_not_read(open_ap
     note = page.locator('[data-sla-unread]')
     assert note.get_attribute('data-sla-unread') == '2'
     assert 'could not read 2 storage(s) or node(s): pve2, pbs (pve1)' in note.inner_text(), note.inner_text()
+    assert 'until they have gone unread for longer than the target' in note.inner_text(), note.inner_text()
     tile = page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$'))
     assert tile.count() == 1 and tile.inner_text().split()[0] == '2', tile.all_inner_texts()
+    # the sixth tile gets its column
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-6 gap-3 mb-4', 6]]
     tile.click()
     page.wait_for_timeout(300)
     assert page.get_by_text('down02', exact=True).count() == 1
     assert page.get_by_text('expired01', exact=True).count() == 0
+    _no_errors(app)
+
+
+# the tile row of the classic sub tab: (class, tiles)
+_CLASSIC_TILE_ROW = """() => [...document.querySelectorAll('div.grid')].filter(g => g.querySelector(':scope > button > .text-2xl'))
+    .map(g => [g.className, g.children.length])"""
+
+
+def _classic_sla(app, wait_for):
+    page = app.page
+    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
+    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
+    page.get_by_text(wait_for, exact=True).first.wait_for(timeout=8000)
+    return page
+
+
+def _classic_guests(page):
+    """The names in the guest table of the classic sub tab (the tree beside it lists guests too)."""
+    panel = page.locator('div', has=page.locator('h3', has_text='Backup SLA')).filter(has=page.locator('table')).last
+    return panel.locator('tbody tr td:nth-child(2)').all_inner_texts()
+
+
+def test_runtime_the_classic_sub_tab_keeps_its_row_of_five_while_every_guest_was_read(open_app):
+    # the pixel guards draw this row in Modern, Cloud and classic Corporate: no unknown guest, no
+    # sixth tile with a 0 in it
+    app = open_app(layout='corporate')
+    page = _classic_sla(app, 'db01')
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-5 gap-3 mb-4', 5]]
+    assert page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).count() == 0
+    _no_errors(app)
+
+
+def test_runtime_the_classic_unknown_filter_is_lifted_once_every_guest_was_read(open_app):
+    app = open_app(_unread_fixture(), layout='corporate')
+    page = _classic_sla(app, 'down01')
+    page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).click()
+    page.wait_for_timeout(300)
+    assert _classic_guests(page) == ['down01', 'down02']
+    # the node is back: the next read has no unknown guest, and its tile is gone
+    app.server.extra[('GET', SLA)] = (200, SLA_REPORT)
+    head = page.locator('div.flex.items-start.justify-between', has=page.locator('h3', has_text='Backup SLA'))
+    head.locator('button').first.click()
+    page.get_by_text('db01', exact=True).first.wait_for(timeout=8000)
+    page.wait_for_timeout(300)
+    # every guest is listed again, not a table filtered by a tile that is gone
+    assert sorted(_classic_guests(page)) == ['db01', 'mail01', 'proxy01', 'web01']
+    assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-5 gap-3 mb-4', 5]]
     _no_errors(app)
 
 
