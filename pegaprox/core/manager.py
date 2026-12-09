@@ -1200,14 +1200,15 @@ class CreateRefused(ValueError):
         return {'error': str(self), 'code': self.code, **({'field': self.field} if self.field else {})}
 
 
-_PVE_STORAGE_ID = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]', re.I)                  # pve-storage-id
+# the letters spelt out: IGNORECASE folds Unicode, and [a-z] took the long s and the Kelvin sign
+_PVE_STORAGE_ID = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]')                 # pve-storage-id
 _PVE_BRIDGE_ID = re.compile(r'[-_.A-Za-z0-9]+')                                     # pve-bridge-id
 _PVE_UNICAST_MAC = re.compile(r'[a-f0-9][02468ace](?::[a-f0-9]{2}){5}', re.I)       # mac-addr
-_PVE_ISO_VOLUME = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*', re.I)
+_PVE_ISO_VOLUME = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*')
 # an image of an 'import' storage as pve-storage lists it: no directory, the safe characters of
 # its listing, a disk format (an OVA and what is inside one need an extraction storage)
 _PVE_IMPORT_VOLUME = re.compile(r'([A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]):import/[A-Za-z0-9\-.+=_]+\.(?:qcow2|raw|vmdk)')
-_PVE_CT_TEMPLATE = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:[^/\s][^\x00]{0,250}', re.I)
+_PVE_CT_TEMPLATE = re.compile(r'[A-Za-z][A-Za-z0-9\-_.]*[A-Za-z0-9]:[^/\s][^\x00]{0,250}')
 # the pattern pve-container has for a mount point's idmap
 _PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*')
 _NEW_VOLUME_SIZE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*[gG]?')
@@ -1216,7 +1217,7 @@ _PLAIN_NUMBER = re.compile(r'[0-9]+(?:\.[0-9]+)?')
 # pve-access-control's verify_poolname (nested pools: three levels), pve-common's tag and
 # dns-name, the latter with the 63 characters a DNS label has
 _PVE_POOL_ID = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,2}')
-_PVE_TAG = re.compile(r'[a-z0-9_][a-z0-9_\-+.]*', re.I)
+_PVE_TAG = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_\-+.]*')
 _DNS_LABEL = r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
 _DNS_NAME = re.compile(rf'{_DNS_LABEL}(?:\.{_DNS_LABEL})*')
 GUEST_TAGS_MAX = 64
@@ -1265,6 +1266,22 @@ def _unset(value):
     if isinstance(value, str):
         return value.strip() in ('', '0')
     return value is None or (value == 0 and not isinstance(value, bool))
+
+
+# a switch of the body set off: false or 0, or as text the ways an API client writes it. The
+# dialogs send JSON's true and false
+_OFF_WORDS = ('0', 'false', 'off', 'no')
+
+
+def _switched_off(value):
+    if isinstance(value, str):
+        return value.strip().lower() in _OFF_WORDS
+    return value is False or (isinstance(value, (int, float)) and value == 0)
+
+
+def _switched_on(value):
+    """A switch that is off unless set: on for anything set that is not _switched_off"""
+    return bool(value) and not _switched_off(value)
 
 
 def _float(value):
@@ -1424,7 +1441,7 @@ def _guest_placement(cfg, data):
                if cfg.get(f'startup_{part}') not in (None, '')]
     if startup:
         data['startup'] = ','.join(startup)
-    if cfg.get('protection'):
+    if _switched_on(cfg.get('protection')):
         data['protection'] = '1'
 
 
@@ -1486,7 +1503,7 @@ def vm_create_params(vm_config, vmid):
     # MK Dec 2026 - ballooning as the PVE dialog sends it: off is balloon=0 whatever minimum was
     # typed (that one came first and kept ballooning on), a minimum equal to the memory is none,
     # and the shares only count below the memory. 1000 is PVE's default, no line for it.
-    if cfg.get('ballooning', True) in (False, 0, '0'):
+    if _switched_off(cfg.get('ballooning', True)):
         data['balloon'] = 0
     elif cfg.get('min_memory') not in (None, ''):
         balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0, field='min_memory')
@@ -1499,7 +1516,7 @@ def vm_create_params(vm_config, vmid):
                 if shares != 1000:
                     data['shares'] = shares
     # KSM is on unless the VM opts out; PVE's default needs no line
-    if cfg.get('allow_ksm', True) in (False, 0, '0'):
+    if _switched_off(cfg.get('allow_ksm', True)):
         data['allow-ksm'] = 0
 
     if cfg.get('bios'):
@@ -1586,7 +1603,7 @@ def vm_create_params(vm_config, vmid):
 
     # MK Dec 2026 - OVMF without an EFI disk is what PVE's wizard gives with "Add EFI Disk"
     # unticked: the UEFI settings then last until the VM stops
-    if cfg.get('bios') == 'ovmf' and cfg.get('efi_disk', True) not in (False, 0, '0'):
+    if cfg.get('bios') == 'ovmf' and not _switched_off(cfg.get('efi_disk', True)):
         # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
         # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
         efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage', 'efi_storage')}:1,efitype=4m"
@@ -1611,7 +1628,7 @@ def vm_create_params(vm_config, vmid):
         data.fields['tpmstate0'] = 'tpm_'
 
     # "No network device" in PVE's wizard: no net0, and none in the boot order
-    if not cfg.get('net_none'):
+    if not _switched_on(cfg.get('net_none')):
         data['net0'] = _vm_nic(cfg)
 
     # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
@@ -1681,12 +1698,12 @@ def _drive_advanced(get, on_bus, what, fld):
     VirtIO Block only), out of backups or replication, async IO, bandwidth and IOPS limits with
     their bursts"""
     opts = []
-    if get('ro'):
+    if _switched_on(get('ro')):
         if on_bus not in ('scsi', 'virtio'):
             raise CreateRefused(f'{what}: read-only takes a SCSI or VirtIO Block disk', fld('ro'))
         opts.append('ro=1')
     for key in ('backup', 'replicate'):
-        if get(key) in (False, 0, '0'):
+        if _switched_off(get(key)):
             opts.append(f'{key}=0')
     if get('aio'):
         opts.append(f"aio={_one_of(get('aio'), QEMU_AIO, f'{what} async IO', fld('aio'))}")
@@ -1831,9 +1848,9 @@ def _ct_volume_options(get, rootfs, unprivileged, what, fld):
     """The options of PVE's mount point dialog for the rootfs or a mount point: read-only (mount
     points), quota, ACLs, mount options and replication"""
     opts = []
-    if not rootfs and get('ro'):
+    if not rootfs and _switched_on(get('ro')):
         opts.append('ro=1')
-    if get('quota'):
+    if _switched_on(get('quota')):
         # the storage's own refusal (ZFS) is create_storage_refused's
         if unprivileged:
             raise CreateRefused(f'{what}: quotas need a privileged container on a storage other than ZFS',
@@ -1852,7 +1869,7 @@ def _ct_volume_options(get, rootfs, unprivileged, what, fld):
         if not isinstance(wanted, list) or any(o not in allowed for o in wanted):
             raise CreateRefused(f"{what}: mount options are {', '.join(allowed)}", fld('mountoptions'))
         opts.append('mountoptions=' + ';'.join(o for o in allowed if o in wanted))
-    if get('replicate') in (False, 0, '0'):
+    if _switched_off(get('replicate')):
         opts.append('replicate=0')
     return opts
 
@@ -1898,6 +1915,7 @@ def ct_create_params(ct_config, vmid):
         raise CreateRefused(cred_err, 'password' if cred_err.startswith('Password') else 'ssh_public_keys')
     if ssh_keys:
         _ssh_key_lines(ssh_keys)
+    # only an explicit false or 0 makes a privileged container; 'false' as text stays unprivileged
     unprivileged = cfg.get('unprivileged', True) not in (False, 0, '0')
 
     # MK: defaults are conservative, users can change later. The portal sends the hostname as name
@@ -1948,7 +1966,7 @@ def ct_create_params(ct_config, vmid):
         parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage', fld('storage'))}:"
                  f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size', fld('size'))}",
                  f'mp={path}']
-        if mp.get('backup', True) not in (False, 0, '0'):
+        if not _switched_off(mp.get('backup', True)):
             parts.append('backup=1')
         if mp.get('idmap'):
             if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
@@ -1998,7 +2016,7 @@ def ct_create_params(ct_config, vmid):
         net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
     # MK Dec 2026 - a DHCP client of the host in the container's network namespace
     # (pve-container 6.0.15, see ct_mount_options_refused); PVE has no SLAAC for it
-    if cfg.get('net_host_managed'):
+    if _switched_on(cfg.get('net_host_managed')):
         if ip6_type == 'slaac' and not cfg.get('net_disconnected'):
             raise CreateRefused('A host-managed network device takes DHCP or a static IPv6 address, not SLAAC',
                                 'net_host_managed')
@@ -2019,7 +2037,7 @@ def ct_create_params(ct_config, vmid):
         data['ssh-public-keys'] = ssh_keys
 
     # Features (nesting, keyctl, fuse, mknod, mount) - #278
-    features = [f for f in ('nesting', 'keyctl', 'fuse', 'mknod') if cfg.get(f)]
+    features = [f for f in ('nesting', 'keyctl', 'fuse', 'mknod') if _switched_on(cfg.get(f))]
     features = [f'{f}=1' for f in features]
     mount = cfg.get('mount', '')
     if mount:
@@ -2092,7 +2110,7 @@ def ct_mount_options_refused(mgr, node, params):
 # The releases whose create takes 'ha-managed' and adds the guest once it is made, as stopped
 # or started as 'start' says:
 HA_MANAGED_SINCE = {'qemu': ('qemu-server', (9, 0, 24)), 'lxc': ('pve-container', (6, 0, 14))}
-_PVE_CONFIG_ID = re.compile(r'[a-z][a-z0-9_\-]+', re.I)     # pve-configid, what a HA group is named
+_PVE_CONFIG_ID = re.compile(r'[A-Za-z][A-Za-z0-9_\-]+')     # pve-configid, what a HA group is named
 
 
 def _ha_group_check(mgr, group):
