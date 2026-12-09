@@ -14606,32 +14606,45 @@ def get_next_vmid_for_node_api(cluster_id, node):
                         'reason': '' if state == 'free' else why})
 
     if rng:
-        try:
-            rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
-        except Exception:
-            rows = None
-        if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
-            return jsonify({'error': 'The guests of the cluster could not be read, so no free VM ID in '
-                                     f'your range {start}-{end} could be picked', 'range': rng}), 503
-        for tries, vmid in enumerate(target_vmid.free_ids(rows, start, end, skip=target_vmid.claimed(cluster_id))):
-            if tries >= target_vmid.PICK_TRIES:
-                return jsonify({'error': f'No free VM ID found in your range {start}-{end}: the first '
-                                         f'{target_vmid.PICK_TRIES} the guest list shows as free are taken',
-                                'range': rng}), 409
-            state, why = target_vmid.ask(manager, vmid)
-            # the guest list names candidates, Proxmox VE confirms them; without its answer the
-            # candidate stands, the create asks again
-            if state in ('free', 'unknown'):
-                return jsonify({'vmid': vmid, 'range': rng})
-            if state == 'range':
-                return jsonify({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {why}',
-                                'range': rng}), 409
-        return jsonify({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}), 409
+        vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end)
+        if refused:
+            return jsonify(refused[0]), refused[1]
+        return jsonify({'vmid': vmid, 'range': rng})
 
     result = manager.get_next_vmid()
     if result.get('success'):
         return jsonify({'vmid': result['vmid'], 'range': None})
     return jsonify(result), 400
+
+
+def _free_vmid_in_range(manager, cluster_id, start, end):
+    """(vmid, None): the lowest ID from start to end that no guest of the cluster has, none an
+    ESXi migration or portal create here holds, and Proxmox VE takes. (None, (body, status))
+    when there is none (409) or the guests cannot be read (503). The create dialog's nextid
+    offers it, and a create without a VM ID takes it. MK Dec 2026"""
+    from pegaprox.core import target_vmid
+    rng = [start, end]
+    try:
+        rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
+    except Exception:
+        rows = None
+    if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
+        return None, ({'error': 'The guests of the cluster could not be read, so no free VM ID in '
+                                f'your range {start}-{end} could be picked', 'range': rng}, 503)
+    for tries, vmid in enumerate(target_vmid.free_ids(rows, start, end, skip=target_vmid.claimed(cluster_id))):
+        if tries >= target_vmid.PICK_TRIES:
+            return None, ({'error': f'No free VM ID found in your range {start}-{end}: the first '
+                                    f'{target_vmid.PICK_TRIES} the guest list shows as free are taken',
+                           'range': rng}, 409)
+        state, why = target_vmid.ask(manager, vmid)
+        # the guest list names candidates, Proxmox VE confirms them; without its answer the
+        # candidate stands, the create asks again
+        if state in ('free', 'unknown'):
+            return vmid, None
+        if state == 'range':
+            return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {why}',
+                           'range': rng}, 409)
+    return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/templates', methods=['GET'])
@@ -14775,6 +14788,20 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         flight.tenant = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
     except Exception:
         flight.tenant = DEFAULT_TENANT_ID
+    # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
+    # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
+    if ctype == 'proxmox' and config.get('vmid') in (None, ''):
+        from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+        try:
+            _start, _end = tenant_vmid_range(flight.tenant)
+        except TenantRangeUnknown:
+            return (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                             'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 403), None
+        if _start:
+            _picked, _nopick = _free_vmid_in_range(manager, cluster_id, _start, _end)
+            if _nopick:
+                return (jsonify({**_nopick[0], 'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), _nopick[1]), None
+            config['vmid'] = _picked
     try:
         _rok, _rmsg = check_tenant_vmid(flight.tenant, config.get('vmid'))
     except Exception as _re:
@@ -14997,10 +15024,12 @@ def create_vm_api(cluster_id, node):
     is a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'
     ('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each
     disk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403
-    TENANT_VMID_RANGE (field vmid). ha_enabled needs ha.config; an HA add that failed after the
-    create comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed
-    gets ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection
-    (its user or API token), as on its HA routes. POST .../qemu/preview runs the same checks.
+    TENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free
+    one of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add
+    that failed after the create comes back in 'warnings'. Without an HA group, a node whose
+    create takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the
+    cluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview
+    runs the same checks.
 
     General options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,
     else 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),

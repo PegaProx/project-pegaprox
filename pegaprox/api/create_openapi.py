@@ -26,6 +26,15 @@ _REFUSED_403 = ("Insufficient permissions; code MISSING_PERMISSION with 'require
                 "set; or the caller does not reach the whole cluster")
 
 
+# a body without vmid from a tenant with a VMID range gets the lowest free ID of the range, the one
+# GET .../nextid offers
+_CONFLICT_409 = ("code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported "
+                 "image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no "
+                 "vmid given and no free ID in the caller's tenant range")
+_NO_PICK_503 = ("code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster "
+                "could not be read to pick a free ID in the caller's tenant range")
+
+
 def _s(kind, text, **more):
     return {'type': kind, 'description': text, **more}
 
@@ -37,7 +46,8 @@ def _flag(text):
 def _general():
     """What a VM and a container share of PVE's General step"""
     return {
-        'vmid': _s('integer', 'the ID, left out: the next free one', minimum=100, maximum=999999999),
+        'vmid': _s('integer', "the ID, left out: the next free one, the lowest free one of the caller's tenant "
+                             'range where the caller has one', minimum=100, maximum=999999999),
         'pool': _s('string', 'a resource pool the cluster lists (pve-poolid, up to three levels); needs pool.assign'),
         'tags': {'description': "a list of pve-tags, or one string split on ';', ',' and blanks; 64 at most",
                  'oneOf': [{'type': 'array', 'items': {'type': 'string'}, 'maxItems': 64}, {'type': 'string'}]},
@@ -236,8 +246,9 @@ def parts():
                 '400': _INVALID_400,
                 '403': _REFUSED_403,
                 '404': 'Cluster not found',
-                '409': 'code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit',
+                '409': _CONFLICT_409,
                 '502': 'code PVE_ROOT_LOGIN_FAILED: the root@pam login for what only root@pam may set failed',
+                '503': _NO_PICK_503,
             },
         }
         out[(f'{NODE}/{kind}/preview', 'post')] = {
@@ -249,7 +260,8 @@ def parts():
                 '400': _INVALID_400 + '; a VM ID the cluster has (field vmid)',
                 '403': _REFUSED_403,
                 '404': 'Cluster not found',
-                '409': 'code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit',
+                '409': _CONFLICT_409,
+                '503': _NO_PICK_503,
             },
         }
     out[(f'{NODE}/nextid', 'get')] = {
