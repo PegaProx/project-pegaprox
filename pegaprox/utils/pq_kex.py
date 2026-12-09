@@ -129,10 +129,10 @@ def _groups_refused(value):
     the configuration from 3.5 on; the rules of the older ones are here for the tests, which
     hold the reader to the OpenSSL they run on."""
     if tuple(ssl.OPENSSL_VERSION_INFO[:2]) < (3, 5):
-        # name:name, each spelled as OpenSSL spells it (a group named twice, which 3.0 refuses
-        # too, is not looked at)
+        # name:name, each spelled as OpenSSL spells it, and no group twice under any of its names
         names = [n.strip(_TLS_BLANKS) for n in value.split(':')]
-        if not all(names):
+        groups = [_TLS_ALIASES.get(n.lower(), n.lower()) if n in _TLS_GROUPS else n for n in names]
+        if not all(names) or len(set(groups)) < len(groups):
             return 'form'
         return '' if all(n in _TLS_GROUPS for n in names) else 'name'
     return _groups_3_5(value)[0]

@@ -278,15 +278,20 @@ CONFIGS = {
                          ('openssl.cnf', 'X25519:secp384r1')),
     'curves-refused-after-groups': (CHAIN + '[sys]\nGroups = X25519\nCurves = secp384r1:\n', {},
                                     ('openssl.cnf', 'X25519')),
+    # 3.0 refuses a group named twice, under any of its names
+    'groups-a-group-named-twice': (CHAIN + '[sys]\nCurves = X25519:secp384r1\nGroups = secp384r1:P-384\n', {},
+                                   ('openssl.cnf', 'X25519:secp384r1')),
 }
 
 # what a client context takes where it differs from a server: it never runs ECDHParameters
 CLIENT = {'ecdhparameters-alone': None, 'ecdhparameters-after-groups': ('openssl.cnf', 'X25519:secp384r1'),
           'ecdhparameters-in-any-case': None}
 # where OpenSSL 3.5 and newer differ from 3.0 (measured with 3.5.9): an empty list is taken, and
-# leaves no group at all
+# leaves no group at all; a group named twice is taken once
 NEWER = {('ecdhparameters-empty', 'server'): ('openssl.cnf', ''), ('groups-empty', 'server'): ('openssl.cnf', ''),
-         ('groups-empty', 'client'): ('openssl.cnf', '')}
+         ('groups-empty', 'client'): ('openssl.cnf', ''),
+         ('groups-a-group-named-twice', 'server'): ('openssl.cnf', 'secp384r1:P-384'),
+         ('groups-a-group-named-twice', 'client'): ('openssl.cnf', 'secp384r1:P-384')}
 
 
 def _config(tmp_path, name, side='server'):
