@@ -15,11 +15,24 @@ import hashlib
 import shlex
 import unicodedata
 from datetime import datetime
+from functools import partial
 
 from pegaprox.globals import cluster_managers, vmware_managers, _v2p_migrations
-from pegaprox.utils.ssh import _ssh_exec, _pve_node_exec, forget_key_refusal
+from pegaprox.utils import ssh as _ssh
+from pegaprox.utils.ssh import _pve_node_exec, forget_key_refusal
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.audit import log_audit
+
+# MK Dec 2026 (#1414) - every _ssh_exec of this module logs in to the ESXi host with the
+# password from the migration dialog, and ESXi locks the account after a few failed logins:
+# one login per call, and none after the host refused that password (utils/ssh.py)
+_ssh_exec = partial(_ssh._ssh_exec, one_login=True)
+
+
+def esxi_password_refused(user, host):
+    """What a run says when ESXi refused the password of the dialog"""
+    return (f"ESXi refused the password for {user}@{host}: authentication failed; check the password "
+            f"before starting again, the account may lock after repeated failures")
 
 
 class V2PCutoverCancelled(Exception):
@@ -545,6 +558,9 @@ class V2PMigrationTask:
         self.esxi_host = self.config.get('esxi_host', '')
         self.esxi_user = self.config.get('esxi_user', 'root')
         self.esxi_password = self.config.pop('esxi_password', '')
+        # the run stopped because ESXi refused that password (#1414): a bulk run starts no
+        # further guest with it
+        self.login_refused = False
         self.esxi_datastore = self.config.get('esxi_datastore', '')
         self.esxi_vm_dir = self.config.get('esxi_vm_dir', '')
         # Advanced options
@@ -1417,7 +1433,22 @@ def _run_v2p_migration(task):
         # ================================================================
         task.set_phase('planning')
         task.log(f"Planning migration of '{task.vm_name}' from {esxi_host}")
-        
+
+        # Verify SSH access to ESXi
+        # MK Dec 2026 (#1414) - first, and once: a password ESXi refuses stops the run here,
+        # before anything else is read or changed, and the run says what it was. A start tries
+        # the password again (whoever started it may have fixed what refused it), nothing
+        # after the refusal in this run does
+        _ssh.forget_login_refusal(esxi_host, esxi_user, esxi_pass)
+        task.log(f"Testing SSH to {esxi_host}...")
+        rc, out, err = _ssh_exec(esxi_host, esxi_user, esxi_pass, 'hostname', timeout=10)
+        if rc != 0 and _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+            task.login_refused = True
+            task.set_phase('failed', esxi_password_refused(task.esxi_user or 'root', esxi_addr)); return
+        if rc != 0:
+            task.set_phase('failed', f'Cannot SSH to ESXi {esxi_host}: {err}'); return
+        task.log(f"SSH OK: {out.strip()}")
+
         # Get VM disk layout from VMware REST API
         disk_info = vmware_mgr.get_vm_disks_for_export(task.vm_id)
         if 'error' in disk_info:
@@ -1437,13 +1468,6 @@ def _run_v2p_migration(task):
             task.set_phase('failed', 'No disks found on source VM'); return
         
         task.log(f"VM has {len(disks)} disk(s), {vm_data.get('total_disk_gb', 0):.1f} GB total")
-        
-        # Verify SSH access to ESXi
-        task.log(f"Testing SSH to {esxi_host}...")
-        rc, out, err = _ssh_exec(esxi_host, esxi_user, esxi_pass, 'hostname', timeout=10)
-        if rc != 0:
-            task.set_phase('failed', f'Cannot SSH to ESXi {esxi_host}: {err}'); return
-        task.log(f"SSH OK: {out.strip()}")
 
         # MK: pre-flight check — which disk transfer tools are installed on the PVE node
         import shutil
@@ -4157,14 +4181,20 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
         login = ssh_login_args(esxi_user, esxi_host)
     except ValueError as e:
         return 1, '', str(e)
+    # MK Dec 2026 (#1414) - a password ESXi refused in this run is not sent again
+    if _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+        return 255, '', f'{esxi_user}@{esxi_host} refused this password a moment ago (authentication failed)'
     _hkc, _kh = cli_hostkey_opts()
     # MK Jul 2026 — feed the ESXi password via SSHPASS env (`sshpass -e`), never
     # `-p <pw>` on argv: the argv of a running process is world-readable in
     # /proc/<pid>/cmdline, so any local user could scrape the ESXi root password
     # mid-migration. Same fix as the HA-fencing/smbios sinks.
+    # One prompt: ssh asked up to three times, and sshpass only stops at the second, after
+    # ESXi opened one more login for it
     full = ['sshpass', '-e', 'ssh',
             '-o', f'StrictHostKeyChecking={_hkc}', '-o', f'UserKnownHostsFile={_kh}', '-o', 'HashKnownHosts=no',
-            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10']
+            '-o', 'BatchMode=no', '-o', 'ConnectTimeout=10',
+            '-o', 'PreferredAuthentications=keyboard-interactive,password', '-o', 'NumberOfPasswordPrompts=1']
     try:
         from pegaprox.utils.ssh_pool import controlmaster_args
         full.extend(controlmaster_args(esxi_host, esxi_user))
@@ -4176,9 +4206,11 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
         from pegaprox.core.ha_transport import node_cmd
         r = node_cmd(full, capture_output=True, timeout=timeout, text=True,
                      env={**os.environ, 'SSHPASS': esxi_pass or ''}, host=esxi_host)
-        return r.returncode, r.stdout, r.stderr
     except Exception as e:
         return 1, '', str(e)
+    if r.returncode and _ssh.sshpass_refused(r.returncode, r.stdout, r.stderr):
+        _ssh.note_login_refused(esxi_host, esxi_user, esxi_pass)
+    return r.returncode, r.stdout, r.stderr
 
 
 def _esxi_vmkfstools_clone(esxi_host, esxi_user, esxi_pass, datastore, vm_dir, desc_file, clone_basename, task=None, timeout=86400):
@@ -4215,6 +4247,11 @@ def _esxi_vmkfstools_clone(esxi_host, esxi_user, esxi_pass, datastore, vm_dir, d
             f"kill -0 {pid} 2>/dev/null && echo RUN || echo DONE", timeout=20)
         if 'DONE' in (out_p or ''):
             break
+        if rc_p and _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
+            # polling on waits for nothing, and tries the password again each time the
+            # refusal runs out, for up to a day (#1414)
+            _log(f"  vmkfstools clone: {esxi_password_refused(esxi_user, esxi_host)}")
+            return None, None
         _t.sleep(10); waited += 10
     # success = log reports 100% done, no error keyword
     rc_l, out_l, _ = _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass,

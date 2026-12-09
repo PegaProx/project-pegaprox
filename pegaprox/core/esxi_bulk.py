@@ -28,7 +28,8 @@ started, a cancel, the run stopped or over.
 
 Cancel starts no further guest. A migration that already started runs on to its end (or
 to its switchover gate, where it can be cancelled): stopping a copy half way leaves more
-to clean up than it saves.
+to clean up than it saves. A migration that failed because ESXi refused the password of the
+run stops it the same way, as 'stopped': no other guest tries that password again.
 
 One guest is migrated by one job at a time. A guest is held from the moment a start of it
 is decided until that job is over: by its run from the submit until its turn
@@ -86,6 +87,8 @@ class EsxiBulkRun:
         self.state = 'running'          # running, done, cancelled, stopped
         self.reason = ''
         self.cancelled_by = ''
+        # set once a migration of the run failed because ESXi refused its password
+        self.refused = ''
         self.created = time.time()
         self.finished = None
 
@@ -325,7 +328,7 @@ def _drop_logins(run):
 def _drop_password_when_done(run):
     # nothing is left to start: the password is not needed any more
     with _lock:
-        if run.cancelled_by or run.state != 'running' or \
+        if run.cancelled_by or run.refused or run.state != 'running' or \
                 not any(it['state'] in (WAITING, STARTING) for it in run.items):
             _drop_logins(run)
 
@@ -416,6 +419,29 @@ def _begin(run, item, starter):
     return True
 
 
+def _note_refused(run, t):
+    """True when ESXi refused the password of the run to this migration: the run starts no
+    further guest, and says why"""
+    if getattr(t, 'login_refused', False) is not True:
+        return False
+    with _lock:
+        if not run.refused:
+            run.refused = run.reason = str(getattr(t, 'error', '') or 'ESXi refused the password')[:500]
+    return True
+
+
+def _refused_in_flight(run, flying, lookup):
+    # a migration may end on it before _follow looks again: its first step is the login
+    for it in flying:
+        try:
+            t = lookup(it.get('migration_id'))
+        except Exception:
+            continue
+        if t is not None and _note_refused(run, t):
+            return True
+    return False
+
+
 def _follow(run, item, lookup):
     """Look at one migration in flight. True when it is over."""
     try:
@@ -444,6 +470,7 @@ def _follow(run, item, lookup):
         _item_set(item, 'cancelled', 'Cancelled at the switchover - the source was left running', **now)
     else:
         _item_set(item, 'failed', str(getattr(t, 'error', '') or 'The migration failed'), **now)
+        _note_refused(run, t)
     # a starter that did not hand the guest to its migration leaves it with the run till here
     let_go(run.vmware_id, item['vm_id'], run.holder)
     return True
@@ -469,11 +496,18 @@ def work(run, starter, lookup):
                 _let_go(run)
                 return
             with _lock:
-                cancelled_by = run.cancelled_by
+                cancelled_by, refused = run.cancelled_by, run.refused
             if cancelled_by:
                 _end_waiting(run, 'cancelled', f'Not started: cancelled by {cancelled_by}')
+            elif refused:
+                # MK Dec 2026 (#1414) - every guest starts with the one password of the run:
+                # after ESXi refused it, each further start was one more failed login there,
+                # and ESXi locks the account after a few
+                _end_waiting(run, 'cancelled', 'Not started: ESXi refused the password of the run')
             else:
                 while len(flying) < run.width and not _settling(flying, lookup):
+                    if _refused_in_flight(run, flying, lookup):
+                        break
                     item = _claim(run)
                     if item is None:
                         break
@@ -500,7 +534,7 @@ def _finish(run):
     from pegaprox.utils.audit import log_audit
     with _lock:
         if run.state == 'running':
-            run.state = 'cancelled' if run.cancelled_by else 'done'
+            run.state = 'cancelled' if run.cancelled_by else ('stopped' if run.refused else 'done')
         run.finished = time.time()
         _drop_logins(run)
         items = [dict(it) for it in run.items]
