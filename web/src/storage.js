@@ -60,6 +60,8 @@
                             setSlaData(d);
                             setSlaDraftHours(d.max_age_hours || 0);
                             setSlaError('');
+                            // the unknown tile is gone once every guest was read, so is its filter
+                            if (!(d.summary?.unknown > 0)) setSlaFilter(f => (f === 'unknown' ? 'all' : f));
                         } else setSlaError((d && d.error) || t('crSlaNoAnswer'));
                     })
                     .catch(() => setSlaError(t('crSlaNoAnswer')))
@@ -1513,15 +1515,16 @@
 
                             {/* Summary tiles */}
                             {slaData && (
-                                <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
+                                <div className={`grid grid-cols-2 ${slaData.summary?.unknown > 0 ? 'md:grid-cols-6' : 'md:grid-cols-5'} gap-3 mb-4`}>
                                     {[
                                         { key: 'compliance_pct', label: t('compliance') || 'Compliance', val: slaData.summary?.compliance_pct === null ? '—' : `${slaData.summary?.compliance_pct ?? 0}%`, color: 'text-blue-400', bg: 'bg-blue-500/10', filter: 'all' },
                                         { key: 'ok', label: t('compliant') || 'Compliant', val: slaData.summary?.ok ?? 0, color: 'text-green-400', bg: 'bg-green-500/10', filter: 'ok' },
                                         { key: 'warning', label: t('warning') || 'Warning', val: slaData.summary?.warning ?? 0, color: 'text-yellow-400', bg: 'bg-yellow-500/10', filter: 'warning' },
                                         { key: 'breached', label: t('breached') || 'Breached', val: slaData.summary?.breached ?? 0, color: 'text-red-400', bg: 'bg-red-500/10', filter: 'breached' },
                                         { key: 'no_backup', label: t('noBackup') || 'No backup', val: slaData.summary?.no_backup ?? 0, color: 'text-orange-400', bg: 'bg-orange-500/10', filter: 'no-backup' },
-                                        // #1416 - its node or a store it may be backed up on did not answer: not counted
-                                        { key: 'unknown', label: t('unknown') || 'Unknown', val: slaData.summary?.unknown ?? 0, color: 'text-gray-300', bg: 'bg-gray-500/10', filter: 'unknown' },
+                                        // #1416 - a node or store its backup may lie on did not answer: not counted.
+                                        // Only while there are such guests, the row of five stays as it was otherwise
+                                        ...(slaData.summary?.unknown > 0 ? [{ key: 'unknown', label: t('unknown') || 'Unknown', val: slaData.summary.unknown, color: 'text-gray-300', bg: 'bg-gray-500/10', filter: 'unknown' }] : []),
                                     ].map(tile => (
                                         <button
                                             key={tile.key}
