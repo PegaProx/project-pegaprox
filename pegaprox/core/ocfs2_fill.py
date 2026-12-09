@@ -494,37 +494,39 @@ def refusal(mgr, cluster_id, targets, action='copy', adds=None):
         return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
 
 
+def _drives(config):
+    """(key, volume, {option: value}) of the drive and mount point values of a config, read
+    as the tenant quota reads them (rbac.drive_property): Proxmox VE takes the volume bare or
+    as file= in any part of the string, and import-from in any part as well. MK Dec 2026 - only
+    the first part was looked at, so 'import-from=IMAGE,ocfsdata:0' or 'discard=on,ocfsdata:5'
+    in a config change put a disk on a datastore at its limit"""
+    from pegaprox.utils.rbac import drive_property
+    for key, value in (config or {}).items():
+        if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
+            continue
+        vol, opts = drive_property(key, value)
+        yield key, vol or '', opts
+
+
 def new_volumes(config):
     """{storage: bytes} of the volumes a config PegaProx is about to write would create:
     store:<GiB> drives and import-from (0 here, config_refusal adds the image's size)."""
     out = {}
-    for key, value in (config or {}).items():
-        if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
-            continue
-        parts = value.split(',')
-        vol = parts[0].strip()
-        if vol.startswith('file='):
-            vol = vol[5:]
+    for _key, vol, opts in _drives(config):
         m = _ALLOCATE.match(vol)
         if m:
             out[m.group(1)] = out.get(m.group(1), 0) + int(float(m.group(2)) * GIB)
-        elif any(p.strip().startswith('import-from=') for p in parts[1:]) and ':' in vol:
+        elif opts.get('import-from') and ':' in vol:
             out.setdefault(vol.split(':', 1)[0], 0)
     return out
 
 
 def imports(config):
     """[(storage, image)] of the drives of a config that fill a new volume from an image
-    (STORAGE:0,import-from=IMAGE)"""
+    (STORAGE:0,import-from=IMAGE in any order)"""
     out = []
-    for key, value in (config or {}).items():
-        if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
-            continue
-        parts = value.split(',')
-        vol = parts[0].strip()
-        if vol.startswith('file='):
-            vol = vol[5:]
-        src = next((p.strip()[len('import-from='):] for p in parts[1:] if p.strip().startswith('import-from=')), '')
+    for _key, vol, opts in _drives(config):
+        src = opts.get('import-from') or ''
         if src and ':' in vol:
             out.append((vol.split(':', 1)[0], src))
     return out
@@ -588,15 +590,12 @@ def _config(mgr, node, vmid, vm_type, snapname=None):
 def _volumes(cfg):
     """[(key, storage, bytes|None)] of the volumes of a guest config (cd-roms left out)."""
     out = []
-    for key, value in sorted((cfg or {}).items()):
-        if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
+    for key, vol, opts in sorted(_drives(cfg), key=lambda d: d[0]):
+        if opts.get('media') == 'cdrom':
             continue
-        if 'media=cdrom' in value.split(',')[1:]:
-            continue
-        vol = value.split(',')[0].strip()
         if ':' not in vol or vol.startswith('/'):
             continue
-        out.append((key, vol.split(':', 1)[0], size_of(value)))
+        out.append((key, vol.split(':', 1)[0], size_of(cfg[key])))
     return out
 
 

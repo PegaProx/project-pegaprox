@@ -968,19 +968,32 @@ def raw_guest_config(got):
     return raw if isinstance(raw, dict) else cfg
 
 
-def property_string(value, default_key):
-    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1' and
-    'file=x,ssd=1' are the same drive"""
+def property_string(value, default_key, aliases=()):
+    """(value of the default key, {other key: value}) of a property string: 'x,ssd=1',
+    'ssd=1,x' and 'file=x,ssd=1' are the same drive. MK Dec 2026 - as parse_property_string
+    reads it: a part without '=' is the default key's wherever it stands, not only first, and
+    an alias (a drive's volume= for file=) is that key too. Where PVE refuses a string for
+    two of them, the first one counts here."""
     main, opts = None, {}
-    for i, part in enumerate(str(value if value is not None else '').split(',')):
+    for part in str(value if value is not None else '').split(','):
         if '=' in part:
             k, v = part.split('=', 1)
             opts[k.strip()] = v.strip()
-        elif i == 0 and part.strip():
+        elif part.strip() and main is None:
             main = part.strip()
-    if main is None:
-        main = opts.pop(default_key, None)
+    for key in (default_key, *aliases):
+        if main is None:
+            main = opts.pop(key, None)
     return main, opts
+
+
+def drive_property(key, value):
+    """(volume, {option: value}) of a drive or mount point value: the volume bare or as file=
+    (volume=) in any part on a VM, as volume= on a container (rootfs, mpN). The quota, the
+    create's storage check and the OCFS2 fill check read a drive with this one"""
+    if str(key).startswith(('mp', 'rootfs')):
+        return property_string(value, 'volume')
+    return property_string(value, 'file', aliases=('volume',))
 
 
 def memory_mb(value, default=512):
@@ -1000,7 +1013,7 @@ def drive_new_gb(key, value):
     key = str(key)
     if not QUOTA_DISK_KEY_RE.fullmatch(key):
         return 0.0
-    vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+    vol, opts = drive_property(key, value)
     if not vol or opts.get('media') == 'cdrom':
         return 0.0
     m = _NEW_VOLUME_RE.fullmatch(vol)

@@ -2231,12 +2231,12 @@ def create_storage_refused(mgr, node, params, kind):
     enabled and active one with 'import' content. A storage the list does not show (an import
     source excepted), or a list that cannot be read, is left to PVE. MK Dec 2026 - PVE refused
     all of these, at the very end"""
-    from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, property_string
+    from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, drive_property
     asked, imports = [], []
     for key, value in params.items():
         if not QUOTA_DISK_KEY_RE.fullmatch(str(key)):
             continue
-        vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+        vol, opts = drive_property(key, value)
         m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
         if m and opts.get('media') != 'cdrom':
             asked.append((key, m.group(1), opts.get('format'), opts))
