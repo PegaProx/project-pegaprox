@@ -36,11 +36,13 @@
 # list and the node state of the node scripts live in /var/lib/pegaprox-ocfs2, root:root
 # 0755, which such a run makes (a mode or group that keeps everyone else out already is set
 # right; another owner or a write bit for others is refused). Up to node bundle 12 they lay
-# in /var/lib/pegaprox, which the PegaProx package gives its service user: each such file
-# moves over once, a regular file of root's that nobody else can write and that has no other
-# name, never a link. Where another user can change /var/lib/pegaprox, the states of the
-# nightly trim in its subdirectory stay where they are (that user could swap the
-# subdirectory), and the next trim writes new ones.
+# in /var/lib/pegaprox: each such file moves over once, a regular file of root's that nobody
+# else can write and that has no other name, never a link. Where another user can change
+# /var/lib/pegaprox (the PegaProx package gives it to its service user on a node that runs it
+# too), that user can rename root's files there and a name proves nothing: only the list moves
+# over then, and only when each of its lines is a path this installer writes. The HA marker,
+# the notes of the units and the panic settings, the fsck results and the trim states stay
+# where they are, and the installer says so on stderr.
 #
 # /etc/ocfs2/cluster.conf of a cluster whose heartbeat runs on this node is written only
 # with the regions that run: the region set of a running cluster changes through o2cb
@@ -380,24 +382,47 @@ fi
 fail() { printf 'failed %s\n' "$*"; _end failed 1; }
 note() { printf 'pegaprox-ocfs2-install: %s\n' "$*" >&2; }
 
+# whether root alone can change /var/lib/pegaprox, and with it the names of the files there
+OLD_OK=0
+# what stays there because another user can rename the files in it
+LEFT=()
+
+# whether each line of the list $1 is a path this installer writes, and there is one
+list_ok() {
+    local line n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        mode_of "$line" > /dev/null || return 1
+        n=$((n + 1))
+    done < "$1"
+    [ "$n" -gt 0 ]
+}
+
 # $1 of /var/lib/pegaprox to $2 of the state directory, once: into the state directory under a
 # temporary name first, where nobody but root can swap it any more, and looked at there. Only
 # a regular file of root's that nobody else can write and that has no other name stays; anything
-# else goes back where it was
+# else goes back where it was. Where another user can change /var/lib/pegaprox, that user
+# can rename any file of root's there to the name of another: only the list comes along then,
+# when every line of it is a path this installer writes
 move_old() {
-    local o=$ROOT$1 n=$ROOT$2 tmp how
+    local o=$ROOT$1 n=$ROOT$2 tmp how why=
     [ -e "$o" ] || [ -L "$o" ] || return 0
+    if [ "$OLD_OK" != 1 ] && [ "${1##*/}" != ocfs2-installed ]; then LEFT+=("${1#"$OLD_STATE"/}"); return 0; fi
     if [ -e "$n" ] || [ -L "$n" ]; then note "$1 stays, $2 is there already"; return 0; fi
     tmp=$(mktemp "${n%/*}/.moved.XXXXXX") || fail "no temporary file in ${2%/*}"
     if ! mv -f -T -- "$o" "$tmp" 2>/dev/null; then rm -f -- "$tmp"; note "$1 could not be moved"; return 0; fi
     how=$(stat -c '%u %h %a %F' -- "$tmp" 2>/dev/null) || how=
-    if [[ $how =~ ^$OWNER\ 1\ ([0-7]{3,4})\ regular\ (empty\ )?file$ ]] && [ $((8#${BASH_REMATCH[1]} & 8#022)) -eq 0 ]; then
+    if ! [[ $how =~ ^$OWNER\ 1\ ([0-7]{3,4})\ regular\ (empty\ )?file$ ]] || [ $((8#${BASH_REMATCH[1]} & 8#022)) -ne 0 ]; then
+        why="it is no regular file of root's alone (${how:-gone})"
+    elif [ "$OLD_OK" != 1 ] && ! list_ok "$tmp"; then
+        why="another user than root can change ${OLD_STATE}, and a line of it is no path this installer writes"
+    fi
+    if [ -z "$why" ]; then
         mv -f -T -- "$tmp" "$n" || fail "$1 could not be moved to $2"
         note "moved $1 to $2"
         return 0
     fi
     mv -f -T -- "$tmp" "$o" 2>/dev/null || rm -f -- "$tmp"
-    note "$1 stays where it is: it is no regular file of root's alone (${how:-gone})"
+    note "$1 stays where it is: $why"
 }
 
 if [ "$CHECK" = 0 ]; then
@@ -411,6 +436,7 @@ if [ "$CHECK" = 0 ]; then
             fi ;;
     esac
     # what node bundles before 13 kept in /var/lib/pegaprox: the list first, a removal needs it
+    if root_only "$ROOT$OLD_STATE"; then OLD_OK=1; fi
     for f in ocfs2-installed ocfs2-units-before ocfs2-sysctl-before ocfs2-ha-maint ocfs2-san-added; do
         move_old "$OLD_STATE/$f" "$STATE/$f"
     done
@@ -431,6 +457,14 @@ if [ "$CHECK" = 0 ]; then
             move_old "$OLD_STATE/ocfs2-trim/$f.state" "$STATE/ocfs2-trim/$f.state"
         done
         rmdir -- "$ROOT$OLD_STATE/ocfs2-trim" 2>/dev/null || true
+    elif [ -e "$ROOT$OLD_STATE/ocfs2-trim" ] || [ -L "$ROOT$OLD_STATE/ocfs2-trim" ]; then
+        LEFT+=(ocfs2-trim)
+    fi
+    # one line for all of it: a job writes node files again and again, and it says the same
+    if [ "${#LEFT[@]}" -gt 0 ]; then
+        f="${LEFT[*]:0:8}"
+        [ "${#LEFT[@]}" -le 8 ] || f="$f and $((${#LEFT[@]} - 8)) more"
+        note "$OLD_STATE can be changed by another user than root, who can rename the files in it: what an older node bundle kept there stays and is not read, and an HA maintenance, unit states or panic settings noted in it are not set back. Look at it, then remove it: $f"
     fi
 fi
 
