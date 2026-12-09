@@ -449,18 +449,33 @@
             ];
 
             // validate current step before advancing
+            // LW Dec 2026 - a size as the server takes it for a new volume (GiB, 0.001 or more, up to three
+            // decimals, as PVE's dialog). An emptied field or 1e3 was sent as it was and refused at the end
+            const goodSize = (v) => /^\d+(\.\d{1,3})?$/.test(String(v ?? '').trim()) && Number(v) >= 0.001;
             const validateStep = (step) => {
                 const errs = {};
                 if (step === 0) {
                     if (!config.name || !config.name.trim()) errs.name = t('required') || 'Required';
                 }
+                if (step === 2 && isQemu && !isXcpng) {
+                    // PVE refuses a minimum above the memory; ballooning off sends none
+                    if (config.ballooning && config.min_memory !== '' && Number(config.min_memory) > Number(config.memory)) {
+                        errs.min_memory = t('minMemoryAboveMemory');
+                    }
+                }
                 if (step === 3 && !isXcpng) {
                     // a storage the node's list offers for this disk, not the 'local-lvm' it started with
                     if (!config.storage || !storageList.some(s => s.storage === config.storage)) errs.storage = t('required') || 'Required';
+                    if (!goodSize(config.disk_size)) errs.disk_size = t('diskSizeInvalid');
+                    config.additional_disks.forEach((d, i) => {
+                        if (!goodSize(d.size)) errs[`disk${i}_size`] = t('diskSizeInvalid');
+                    });
                 }
                 setStepErrors(errs);
                 return Object.keys(errs).length === 0;
             };
+            const errLine = (key) => stepErrors[key] ? <p className="text-xs text-red-400 mt-1" data-step-error={key}>{stepErrors[key]}</p> : null;
+            const errBorder = (key) => stepErrors[key] ? 'border-red-500' : 'border-proxmox-border';
 
             // LW Dec 2026 - the formats of a storage come from the storage itself (formats.supported
             // of the node's list), as PVE's DiskStorageSelector reads them, no longer from a table by
@@ -737,7 +752,7 @@
                                                 value={config.memoryUnit === 'GB' ? (config.memory / 1024) : config.memory} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, memory: config.memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, memory: Math.round(config.memoryUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.memoryUnit || 'MB'} onChange={e => setConfig({...config, memoryUnit: e.target.value})}
@@ -772,8 +787,10 @@
                                         </div>
                                     </details>
                                     
-                                    {/* MK: Advanced Memory Section */}
-                                    <details className="group">
+                                    {/* MK: Advanced Memory Section. LW Dec 2026 - the minimum and the shares only count with
+                                        the ballooning device on (PVE's MemoryEdit greys them out the same way), the shares
+                                        only below the memory */}
+                                    <details className="group" data-create-balloon="">
                                         <summary className="flex items-center justify-between cursor-pointer p-3 bg-purple-500/10 border border-purple-500/30 rounded-lg hover:bg-purple-500/20">
                                             <span className="text-sm font-medium text-purple-400">{t('advancedMemory') || 'Advanced Memory'}</span>
                                             <Icons.ChevronDown className="w-4 h-4 text-purple-400 group-open:rotate-180 transition-transform" />
@@ -782,20 +799,20 @@
                                             <div>
                                                 <label className="block text-sm text-gray-400 mb-1">{t('minimumMemory') || 'Minimum Memory'}</label>
                                                 <div className="flex gap-2">
-                                                    <input type="number" min="0" 
+                                                    <input type="number" min="0" disabled={!config.ballooning} data-create-min-memory=""
                                                         value={config.min_memoryUnit === 'GB' ? (config.min_memory ? config.min_memory / 1024 : '') : (config.min_memory || '')}
                                                         onChange={e => {
                                                             const val = parseFloat(e.target.value) || '';
                                                             if (val === '') {
                                                                 setConfig({...config, min_memory: ''});
                                                             } else {
-                                                                setConfig({...config, min_memory: config.min_memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                                setConfig({...config, min_memory: Math.round(config.min_memoryUnit === 'GB' ? val * 1024 : val)});
                                                             }
                                                         }}
                                                         placeholder={t('sameAsMemory') || 'Same as Memory'}
-                                                        className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                                    <select value={config.min_memoryUnit || 'MB'} onChange={e => setConfig({...config, min_memoryUnit: e.target.value})}
-                                                        className="w-20 px-2 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                                        className={`flex-1 px-3 py-2 bg-proxmox-dark border rounded-lg text-white disabled:opacity-50 ${stepErrors.min_memory ? 'border-red-500' : 'border-proxmox-border'}`} />
+                                                    <select value={config.min_memoryUnit || 'MB'} onChange={e => setConfig({...config, min_memoryUnit: e.target.value})} disabled={!config.ballooning}
+                                                        className="w-20 px-2 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white disabled:opacity-50">
                                                         <option value="MB">MB</option>
                                                         <option value="GB">GB</option>
                                                     </select>
@@ -811,11 +828,14 @@
                                             <div>
                                                 <label className="block text-sm text-gray-400 mb-1">{t('memoryShares') || 'Memory Shares'}</label>
                                                 <input type="number" min="0" max="50000" value={config.shares} onChange={e => setConfig({...config, shares: parseInt(e.target.value) || 0})}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                    disabled={!config.ballooning || config.min_memory === '' || Number(config.min_memory) >= Number(config.memory)} data-create-shares=""
+                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white disabled:opacity-50" />
                                                 <p className="text-xs text-gray-500 mt-1">{t('memorySharesHint') || 'Weight for memory auto-ballooning (0-50000, default: 1000)'}</p>
                                             </div>
                                         </div>
                                     </details>
+                                    {/* outside the fold, which may be closed */}
+                                    {stepErrors.min_memory && <p className="text-xs text-red-400" data-step-error="min_memory">{stepErrors.min_memory}</p>}
                                 </div>
                             );
                         case 3: // Disk
@@ -842,8 +862,47 @@
                                 );
                             };
                             
+                            // LW Dec 2026 - one SCSI controller for the whole VM (scsihw), as PVE has it, offered while
+                            // any disk is on SCSI and not only the first one. The select each extra disk had went
+                            // nowhere: the server reads one scsihw per VM.
+                            const anyScsi = config.disk_type === 'scsi' || config.additional_disks.some(d => (d.type || 'scsi') === 'scsi');
+                            // an IO thread where qemu-server uses it: VirtIO Block, and SCSI behind VirtIO SCSI single
+                            const threadOk = (bus) => bus === 'virtio' || (bus === 'scsi' && config.scsihw === 'virtio-scsi-single');
+                            const renderIoThread = (bus, on, setOn) => (bus === 'scsi' || bus === 'virtio') && (
+                                <label className={`flex items-center gap-2 text-xs ${threadOk(bus) ? 'text-gray-300' : 'text-gray-500 opacity-60'}`}
+                                    title={threadOk(bus) ? undefined : t('ioThreadNeedsSingle')} data-create-iothread={bus}>
+                                    <input type="checkbox" checked={!!on && threadOk(bus)} disabled={!threadOk(bus)} onChange={e => setOn(e.target.checked)} className="rounded" />
+                                    {t('ioThread')}
+                                </label>
+                            );
+                            // the slot each extra disk gets, counted as the server counts: per bus from 1 in list
+                            // order, around ide2 (the CD drive) and ide3 (the VirtIO driver CD)
+                            const extraSlots = (() => {
+                                const taken = new Set(['ide2'].concat(config.virtio_iso ? ['ide3'] : []));
+                                const next = {};
+                                return config.additional_disks.map(d => {
+                                    const bus = d.type || 'scsi';
+                                    let n = next[bus] || 1;
+                                    while (taken.has(`${bus}${n}`)) n++;
+                                    next[bus] = n + 1;
+                                    return `${bus}${n}`;
+                                });
+                            })();
+
                             return (
                                 <div className="space-y-4">
+                                    {!isXcpng && anyScsi && (
+                                        <div className="grid grid-cols-2 gap-4" data-create-scsihw="">
+                                            <div>
+                                                <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
+                                                <select value={config.scsihw} onChange={e => setConfig({...config, scsihw: e.target.value})}
+                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                    {scsiControllers.map(sc => <option key={sc.value} value={sc.value}>{sc.label}</option>)}
+                                                </select>
+                                            </div>
+                                            <p className="text-xs text-gray-500 self-end pb-1.5">{t('scsiControllerAllDisks')}</p>
+                                        </div>
+                                    )}
                                     {/* MK: Primary Disk with ALL options */}
                                     <div className="p-4 bg-proxmox-dark/50 rounded-lg border border-proxmox-border">
                                         <h4 className="text-sm font-medium text-white mb-3">{isXcpng ? (t('virtualDisk') || 'Virtual Disk') : `${t('primaryDisk') || 'Disk'} 0 (${config.disk_type}0)`}</h4>
@@ -898,7 +957,8 @@
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
                                                 <input type="number" min="1" value={config.disk_size} onChange={e => setConfig({...config, disk_size: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('disk_size')}`} />
+                                                {errLine('disk_size')}
                                             </div>
                                         </div>
                                         <div className="grid grid-cols-4 gap-3 mb-3">
@@ -918,27 +978,13 @@
                                                     <option value="none">{t('none') || 'None'}</option>
                                                 </select>
                                             </div>
-                                            {config.disk_type === 'scsi' && (
-                                                <div>
-                                                    <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
-                                                    <select value={config.scsihw} onChange={e => setConfig({...config, scsihw: e.target.value})}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
-                                                        {scsiControllers.map(sc => <option key={sc.value} value={sc.value}>{sc.label}</option>)}
-                                                    </select>
-                                                </div>
-                                            )}
                                         </div>
                                         <div className="flex flex-wrap gap-4">
                                             <label className="flex items-center gap-2 text-xs text-gray-300">
                                                 <input type="checkbox" checked={config.disk_discard} onChange={e => setConfig({...config, disk_discard: e.target.checked})} className="rounded" />
                                                 {t('discard')} (TRIM)
                                             </label>
-                                            {config.disk_type === 'scsi' && (
-                                                <label className="flex items-center gap-2 text-xs text-gray-300">
-                                                    <input type="checkbox" checked={config.disk_iothread} onChange={e => setConfig({...config, disk_iothread: e.target.checked})} className="rounded" />
-                                                    {t('ioThread')}
-                                                </label>
-                                            )}
+                                            {renderIoThread(config.disk_type, config.disk_iothread, on => setConfig({...config, disk_iothread: on}))}
                                             {/* LW Nov 2026 - VirtIO Block has no SSD emulation, PVE refuses the create with it */}
                                             {config.disk_type !== 'virtio' && (
                                                 <label className="flex items-center gap-2 text-xs text-gray-300">
@@ -955,7 +1001,7 @@
                                     {config.additional_disks.map((disk, idx) => (
                                         <div key={idx} className="p-4 bg-proxmox-dark/50 rounded-lg border border-proxmox-border">
                                             <div className="flex items-center justify-between mb-3">
-                                                <h4 className="text-sm font-medium text-white">{t('disk') || 'Disk'} {idx + 1} ({disk.type}{idx + 1})</h4>
+                                                <h4 className="text-sm font-medium text-white">{t('disk') || 'Disk'} {idx + 1} ({extraSlots[idx]})</h4>
                                                 <button onClick={() => setConfig({...config, additional_disks: config.additional_disks.filter((_, i) => i !== idx)})}
                                                     className="p-1 text-red-400 hover:bg-red-500/20 rounded">
                                                     <Icons.Trash2 className="w-4 h-4" />
@@ -994,7 +1040,8 @@
                                                         newDisks[idx] = {...disk, size: e.target.value};
                                                         setConfig({...config, additional_disks: newDisks});
                                                     }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`disk${idx}_size`)}`} />
+                                                    {errLine(`disk${idx}_size`)}
                                                 </div>
                                             </div>
                                             <div className="grid grid-cols-4 gap-3 mb-3">
@@ -1021,22 +1068,6 @@
                                                         <option value="none">{t('none') || 'None'}</option>
                                                     </select>
                                                 </div>
-                                                {disk.type === 'scsi' && (
-                                                    <div>
-                                                        <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
-                                                        <select value={disk.scsihw || config.scsihw} onChange={e => {
-                                                            const newDisks = [...config.additional_disks];
-                                                            newDisks[idx] = {...disk, scsihw: e.target.value};
-                                                            setConfig({...config, additional_disks: newDisks});
-                                                        }}
-                                                            className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
-                                                            <option value="virtio-scsi-pci">VirtIO SCSI</option>
-                                                            <option value="virtio-scsi-single">VirtIO Single</option>
-                                                            <option value="lsi">LSI 53C895A</option>
-                                                            <option value="megasas">MegaRAID SAS</option>
-                                                        </select>
-                                                    </div>
-                                                )}
                                             </div>
                                             <div className="flex flex-wrap gap-4">
                                                 <label className="flex items-center gap-2 text-xs text-gray-300">
@@ -1047,16 +1078,11 @@
                                                     }} className="rounded" />
                                                     {t('discard')} (TRIM)
                                                 </label>
-                                                {disk.type === 'scsi' && (
-                                                    <label className="flex items-center gap-2 text-xs text-gray-300">
-                                                        <input type="checkbox" checked={disk.iothread !== false} onChange={e => {
-                                                            const newDisks = [...config.additional_disks];
-                                                            newDisks[idx] = {...disk, iothread: e.target.checked};
-                                                            setConfig({...config, additional_disks: newDisks});
-                                                        }} className="rounded" />
-                                                        {t('ioThread')}
-                                                    </label>
-                                                )}
+                                                {renderIoThread(disk.type || 'scsi', disk.iothread !== false, on => {
+                                                    const newDisks = [...config.additional_disks];
+                                                    newDisks[idx] = {...disk, iothread: on};
+                                                    setConfig({...config, additional_disks: newDisks});
+                                                })}
                                                 {disk.type !== 'virtio' && (
                                                     <label className="flex items-center gap-2 text-xs text-gray-300">
                                                         <input type="checkbox" checked={disk.ssd || false} onChange={e => {
@@ -1448,7 +1474,7 @@
                                                 value={config.memoryUnit === 'GB' ? (config.memory / 1024) : config.memory} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, memory: config.memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, memory: Math.round(config.memoryUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.memoryUnit || 'MB'} onChange={e => setConfig({...config, memoryUnit: e.target.value})}
@@ -1527,7 +1553,8 @@
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
                                                 <input type="number" min="1" value={config.disk_size} onChange={e => setConfig({...config, disk_size: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('disk_size')}`} />
+                                                {errLine('disk_size')}
                                             </div>
                                         </div>
                                     </div>
@@ -1562,7 +1589,8 @@
                                                         newMps[idx] = {...mp, size: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`disk${idx}_size`)}`} />
+                                                    {errLine(`disk${idx}_size`)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('path') || 'Path'}</label>
