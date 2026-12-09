@@ -152,3 +152,21 @@ def test_runtime_the_warnings_of_a_create_are_shown(open_app):
     _create(page)
     page.get_by_text(warning).first.wait_for(timeout=3000)
     assert page.get_by_text('VM 105 created').count() == 1
+
+
+@pytest.mark.parametrize('kind', ['VM', 'Container'])
+def test_runtime_a_refusal_is_said_once(open_app, kind):
+    # inside the wizard and nowhere else: a toast at the bottom covered the wizard's own footer, and
+    # the root reason stood twice, after the server's sentence and next to the flags
+    answer = (400, {'error': REFUSED, 'code': 'INVALID_CREATE'}) if kind == 'VM' else (
+        403, {'error': ROOT, 'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
+    app = open_app('corporate-redesigned', created=answer)
+    page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, 'corporate-redesigned')
+    if kind == 'Container':
+        page.locator('label', has_text=re.compile(r'^\s*keyctl\b')).locator('input').check()
+    _create(page, kind)
+    page.wait_for_timeout(400)
+    text = page.evaluate('() => document.body.innerText')
+    said = REFUSED if kind == 'VM' else ROOT
+    assert text.count(said) == 1, text.count(said)
+    assert text.count('which Proxmox never accepts for this') == (0 if kind == 'VM' else 1)
