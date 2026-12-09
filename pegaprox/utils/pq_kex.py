@@ -502,3 +502,23 @@ def key_exchange_status(behind_proxy=False):
             'reason_args': ssh_args,
         },
     }
+
+
+def startup_lines(status):
+    """What app.py prints at startup for a key_exchange_status(): SSH, the HTTPS PegaProx serves
+    with this host's OpenSSL (behind a reverse proxy the browsers get what that one does), and
+    the outgoing HTTPS where it differs, as an ECDHParameters line narrows only the served one."""
+    ssh = status['ssh']
+    lines = [f"  ✓ SSH key exchange {ssh['method']} (post-quantum hybrid)" if ssh['post_quantum']
+             else f"  ⚠ SSH key exchange classical only - {ssh['reason']}"]
+    for which, label in (('https', 'HTTPS key exchange'), ('https_out', 'Outgoing HTTPS key exchange')):
+        kx = status[which]
+        if which == 'https_out' and kx == status['https']:
+            continue
+        if kx['post_quantum']:
+            lines.append(f"  ✓ {label} {kx['group']} (post-quantum hybrid, {kx['library']})")
+        elif kx['post_quantum'] is None:
+            lines.append(f"  ⚠ {label} cannot be told - {kx['reason']}")
+        else:
+            lines.append(f"  ⚠ {label} classical only - {kx['reason']}")
+    return lines

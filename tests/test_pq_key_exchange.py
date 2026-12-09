@@ -14,6 +14,7 @@ it since 5.1, which requirements.txt asks for.
     nothing in PegaProx narrows the TLS groups
   * a Groups, Curves or ECDHParameters line whose list OpenSSL refuses leaves the groups before
     it, the list read the way the OpenSSL that runs reads it
+  * the startup line names the HTTPS PegaProx serves, and the outgoing one as such
 
 MK Dec 2026
 """
@@ -356,6 +357,27 @@ def test_ecdhparameters_narrows_the_https_pegaprox_serves_not_the_one_it_calls(o
     assert status['https']['post_quantum'] is False and status['https']['reason'] == \
         f'{main} sets the TLS groups to secp384r1, without X25519MLKEM768'
     assert status['https_out']['post_quantum'] is True and status['https_out']['reason'] == ''
+
+
+def test_the_startup_line_names_the_https_pegaprox_serves_and_the_outgoing_one_as_such(openssl_3_5, monkeypatch,
+                                                                                        tmp_path):
+    main = tmp_path / 'openssl.cnf'
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\nECDHParameters = secp384r1\n')
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('PEGAPROX_BEHIND_PROXY', raising=False)
+    lines = pq_kex.startup_lines(pq_kex.key_exchange_status())
+    assert [ln for ln in lines if 'HTTPS' in ln] == [
+        f'  ⚠ HTTPS key exchange classical only - {main} sets the TLS groups to secp384r1, without X25519MLKEM768',
+        '  ✓ Outgoing HTTPS key exchange X25519MLKEM768 (post-quantum hybrid, OpenSSL 3.5.6 7 Apr 2026)']
+    # one line where the two are the same
+    main.write_text(CHAIN + '[sys]\nGroups = X25519MLKEM768:X25519\n')
+    lines = pq_kex.startup_lines(pq_kex.key_exchange_status())
+    assert [ln for ln in lines if 'HTTPS' in ln] == [
+        '  ✓ HTTPS key exchange X25519MLKEM768 (post-quantum hybrid, OpenSSL 3.5.6 7 Apr 2026)']
+    # and these are the lines app.py prints, nothing of its own
+    src = (ROOT / 'pegaprox' / 'app.py').read_text()
+    assert re.search(r'\n( +)for (\w+) in startup_lines\(_kx\):\n\1    print\(\2\)\n', src)
+    assert "_kx['" not in src and 'HTTPS key exchange' not in src
 
 
 def test_an_include_glued_to_its_path_reads_no_directory(monkeypatch, tmp_path):

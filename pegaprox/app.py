@@ -1784,25 +1784,15 @@ def main(debug_mode=False):
         print("  ✗ paramiko - SSH features disabled")
 
     # MK Dec 2026 - the post-quantum key exchanges, offered first where this host has them
-    from pegaprox.utils.pq_kex import key_exchange_status
+    from pegaprox.utils.pq_kex import key_exchange_status, startup_lines
     try:
         _kx = key_exchange_status()
     except Exception as e:  # a diagnostic, never a reason not to start
         _kx = None
         print(f"  ⚠ key exchange status could not be read: {e}")
     if _kx is not None:
-        if _kx['ssh']['post_quantum']:
-            print(f"  ✓ SSH key exchange {_kx['ssh']['method']} (post-quantum hybrid)")
-        else:
-            print(f"  ⚠ SSH key exchange classical only - {_kx['ssh']['reason']}")
-        # what this host's OpenSSL offers; behind a reverse proxy the browsers get what that one does
-        if _kx['https_out']['post_quantum']:
-            print(f"  ✓ HTTPS key exchange {_kx['https_out']['group']} (post-quantum hybrid, "
-                  f"{_kx['https_out']['library']})")
-        elif _kx['https_out']['post_quantum'] is None:
-            print(f"  ⚠ HTTPS key exchange cannot be told - {_kx['https_out']['reason']}")
-        else:
-            print(f"  ⚠ HTTPS key exchange classical only - {_kx['https_out']['reason']}")
+        for _line in startup_lines(_kx):
+            print(_line)
 
     GEVENT_AVAILABLE = False
     try:
