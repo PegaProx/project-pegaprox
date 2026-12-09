@@ -1187,8 +1187,17 @@ def ct_root_credentials(ct_config):
 # is checked against the format Proxmox VE has for it, before any string is built.
 
 class CreateRefused(ValueError):
-    """A create request refused before Proxmox VE sees it, with the reason for the caller"""
+    """A create request refused before Proxmox VE sees it, with the reason for the caller.
+    field: the body field it is about ('disk_size', 'additional_disks[1].size'), where known"""
     code = 'INVALID_CREATE'
+
+    def __init__(self, msg, field=None):
+        super().__init__(msg)
+        self.field = field
+
+    def body(self):
+        """The JSON of the 400 the routes answer with"""
+        return {'error': str(self), 'code': self.code, **({'field': self.field} if self.field else {})}
 
 
 _PVE_STORAGE_ID = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]', re.I)                  # pve-storage-id
@@ -1210,6 +1219,16 @@ QEMU_NIC_MODELS = ('e1000', 'e1000-82540em', 'e1000-82544gc', 'e1000-82545em', '
                    'i82559er', 'ne2k_isa', 'ne2k_pci', 'pcnet', 'rtl8139', 'virtio', 'vmxnet3')
 
 
+class CreateParams(dict):
+    """The parameters a create POSTs, with the prefix of the body fields each volume key came
+    from ({'scsi0': 'disk_', 'scsi1': 'additional_disks[0].'}), so a check that reads them
+    later can name the field (_param_field)"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.fields = {}
+
+
 def _given(cfg, key, default):
     """cfg[key], or default where it is missing or null"""
     value = cfg.get(key)
@@ -1223,7 +1242,7 @@ def _unset(value):
     return value is None or (value == 0 and not isinstance(value, bool))
 
 
-def new_volume_size(value, what):
+def new_volume_size(value, what, field=None):
     """The size of a new volume as STORAGE:SIZE takes it: GiB as a plain decimal, from a number
     or from '32', '32G' or '0.5'. The text goes into the drive string as it is and is what the
     tenant quota counts, so anything else is refused; the smallest size is the 0.001 GiB the
@@ -1235,11 +1254,11 @@ def new_volume_size(value, what):
         m = _NEW_VOLUME_SIZE.fullmatch(value.strip())
         num = float(m.group(1)) if m else None
     if num is None or num != num or num in (float('inf'), float('-inf')) or num < 0.001:
-        raise CreateRefused(f'{what} must be a size in GiB, at least 0.001')
+        raise CreateRefused(f'{what} must be a size in GiB, at least 0.001', field)
     return f'{num:.3f}'.rstrip('0').rstrip('.')
 
 
-def _whole(value, what, low=0, high=None):
+def _whole(value, what, low=0, high=None, field=None):
     if isinstance(value, bool):
         n = None
     elif isinstance(value, int):
@@ -1252,11 +1271,11 @@ def _whole(value, what, low=0, high=None):
         n = None
     if n is None or n < low or (high is not None and n > high):
         span = f'from {low} to {high}' if high is not None else f'of at least {low}'
-        raise CreateRefused(f'{what} must be a whole number {span}')
+        raise CreateRefused(f'{what} must be a whole number {span}', field)
     return n
 
 
-def _rate(value, what):
+def _rate(value, what, field=None):
     """A rate limit in MB/s, a number >= 0 as PVE's 'rate' takes it"""
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return str(value)
@@ -1264,43 +1283,43 @@ def _rate(value, what):
         return f'{value:f}'.rstrip('0').rstrip('.')
     if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value.strip()):
         return value.strip()
-    raise CreateRefused(f'{what} must be a number of MB/s')
+    raise CreateRefused(f'{what} must be a number of MB/s', field)
 
 
-def _one_of(value, choices, what):
+def _one_of(value, choices, what, field=None):
     if value not in choices:
-        raise CreateRefused(f"{what} must be one of: {', '.join(choices)}")
+        raise CreateRefused(f"{what} must be one of: {', '.join(choices)}", field)
     return value
 
 
-def _storage_id(value, what):
+def _storage_id(value, what, field=None):
     if not isinstance(value, str) or not _PVE_STORAGE_ID.fullmatch(value):
-        raise CreateRefused(f'{what} must be the name of a storage')
+        raise CreateRefused(f'{what} must be the name of a storage', field)
     return value
 
 
-def _bridge_id(value, what='Bridge'):
+def _bridge_id(value, what='Bridge', field='net_bridge'):
     if not isinstance(value, str) or not _PVE_BRIDGE_ID.fullmatch(value):
-        raise CreateRefused(f'{what} must be the name of a bridge or VNet')
+        raise CreateRefused(f'{what} must be the name of a bridge or VNet', field)
     return value
 
 
-def _mac(value, what='MAC address'):
+def _mac(value, what='MAC address', field='net_macaddr'):
     # the all-zero one passes the pattern and PVE takes it, but QEMU reads it as unset and gives
     # the NIC a default of its own (52:54:00:12:34:56 on the first), not the address asked for
     if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()) \
             or value.strip() == '00:00:00:00:00:00':
-        raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01')
+        raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01', field)
     return value.strip()
 
 
-def _iso_volume(value, what):
+def _iso_volume(value, what, field=None):
     if not isinstance(value, str) or not _PVE_ISO_VOLUME.fullmatch(value):
-        raise CreateRefused(f'{what} must be an ISO image of a storage (storage:iso/name.iso)')
+        raise CreateRefused(f'{what} must be an ISO image of a storage (storage:iso/name.iso)', field)
     return value
 
 
-def _cidr(value, version, what):
+def _cidr(value, version, what, field=None):
     """An address with prefix length, as PVE's ip=/ip6= take it"""
     cls = ipaddress.IPv4Interface if version == 4 else ipaddress.IPv6Interface
     try:
@@ -1309,15 +1328,15 @@ def _cidr(value, version, what):
         return str(cls(value.strip()))
     except ValueError:
         raise CreateRefused(f'{what} must be an IPv{version} address with prefix length, like '
-                            + ('192.0.2.10/24' if version == 4 else '2001:db8::10/64'))
+                            + ('192.0.2.10/24' if version == 4 else '2001:db8::10/64'), field)
 
 
-def _ip(value, version, what):
+def _ip(value, version, what, field=None):
     cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
     try:
         return str(cls(str(value).strip()))
     except ValueError:
-        raise CreateRefused(f'{what} must be an IPv{version} address')
+        raise CreateRefused(f'{what} must be an IPv{version} address', field)
 
 
 def _guest_disks_list(cfg):
@@ -1325,7 +1344,7 @@ def _guest_disks_list(cfg):
     if extra is None:
         return []
     if not isinstance(extra, list) or not all(isinstance(d, dict) for d in extra):
-        raise CreateRefused('additional_disks must be a list of disks')
+        raise CreateRefused('additional_disks must be a list of disks', 'additional_disks')
     return extra
 
 
@@ -1334,14 +1353,14 @@ def vm_create_params(vm_config, vmid):
     value checked. Raises CreateRefused. No request: what the node and cluster add (the HA
     resource, aio on OCFS2) is up to create_vm."""
     cfg = vm_config if isinstance(vm_config, dict) else {}
-    vmid = _whole(vmid, 'VM ID', 100, 999999999)
-    data = {
+    vmid = _whole(vmid, 'VM ID', 100, 999999999, 'vmid')
+    data = CreateParams({
         'vmid': vmid,
         'name': cfg.get('name', f'vm-{vmid}'),
-        'memory': _whole(_given(cfg, 'memory', 2048), 'Memory (MiB)', 16),
-        'cores': _whole(_given(cfg, 'cores', 2), 'Cores', 1),
-        'sockets': _whole(_given(cfg, 'sockets', 1), 'Sockets', 1),
-    }
+        'memory': _whole(_given(cfg, 'memory', 2048), 'Memory (MiB)', 16, field='memory'),
+        'cores': _whole(_given(cfg, 'cores', 2), 'Cores', 1, field='cores'),
+        'sockets': _whole(_given(cfg, 'sockets', 1), 'Sockets', 1, field='sockets'),
+    })
     if cfg.get('cpu'):
         data['cpu'] = cfg['cpu']
     if cfg.get('cpu_affinity'):
@@ -1355,13 +1374,13 @@ def vm_create_params(vm_config, vmid):
     if cfg.get('ballooning', True) in (False, 0, '0'):
         data['balloon'] = 0
     elif cfg.get('min_memory') not in (None, ''):
-        balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0)
+        balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0, field='min_memory')
         if balloon > data['memory']:
-            raise CreateRefused('Minimum memory cannot be more than the memory')
+            raise CreateRefused('Minimum memory cannot be more than the memory', 'min_memory')
         if balloon < data['memory']:
             data['balloon'] = balloon
             if balloon and cfg.get('shares') not in (None, ''):
-                shares = _whole(cfg['shares'], 'Memory shares', 0, 50000)
+                shares = _whole(cfg['shares'], 'Memory shares', 0, 50000, 'shares')
                 if shares != 1000:
                     data['shares'] = shares
 
@@ -1375,19 +1394,20 @@ def vm_create_params(vm_config, vmid):
         data['machine'] = 'pc' if machine in ('i440fx', 'pc') else machine
 
     # the first disk, then the others; STORAGE:SIZE with the options of each
-    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
-    bus = _one_of(cfg.get('disk_type') or 'scsi', tuple(QEMU_BUS_SLOTS), 'Disk bus')
-    scsi_hw = _one_of(cfg.get('scsihw') or 'virtio-scsi-pci', QEMU_SCSI_HW, 'SCSI controller')
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage', 'storage')
+    bus = _one_of(cfg.get('disk_type') or 'scsi', tuple(QEMU_BUS_SLOTS), 'Disk bus', 'disk_type')
+    scsi_hw = _one_of(cfg.get('scsihw') or 'virtio-scsi-pci', QEMU_SCSI_HW, 'SCSI controller', 'scsihw')
     # MK Dec 2026 - an IO thread as PVE's dialog offers it: on VirtIO Block, and on SCSI behind
     # VirtIO SCSI single. qemu-server ignores it on any other controller and says so at each start
     threads = ('virtio', 'scsi') if scsi_hw == 'virtio-scsi-single' else ('virtio',)
 
-    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what):
+    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what, fld):
+        # fld('size') is the body field of this disk: disk_size, additional_disks[0].size
         opts = []
         if fmt:
-            opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format')}")
+            opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format', fld('format'))}")
         if cache:
-            opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache')}")
+            opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache', fld('cache'))}")
         if discard:
             opts.append('discard=on')
         if iothread and on_bus in threads:
@@ -1395,28 +1415,34 @@ def vm_create_params(vm_config, vmid):
         # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
         if ssd and on_bus in ('scsi', 'sata', 'ide'):
             opts.append('ssd=1')
-        head = f"{_storage_id(store, f'{what} storage')}:{new_volume_size(size, f'{what} size')}"
+        head = (f"{_storage_id(store, f'{what} storage', fld('storage'))}:"
+                f"{new_volume_size(size, f'{what} size', fld('size'))}")
         return ','.join([head] + opts)
 
+    first = lambda name: 'storage' if name == 'storage' else f'disk_{name}'
     data[f'{bus}0'] = drive(storage, _given(cfg, 'disk_size', '32'), cfg.get('disk_format'),
                             cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
-                            cfg.get('disk_ssd'), bus, 'Disk')
+                            cfg.get('disk_ssd'), bus, 'Disk', first)
+    data.fields[f'{bus}0'] = 'disk_'
 
     # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's). ide2 is the CD drive
     # and ide3 the VirtIO driver CD, an IDE disk takes the next slot after them
     cds = {'ide2'} | ({'ide3'} if cfg.get('virtio_iso') else set())
     counters = {}
     for n, add in enumerate(_guest_disks_list(cfg), start=2):
-        add_type = _one_of(add.get('type') or 'scsi', tuple(QEMU_BUS_SLOTS), f'Disk {n} bus')
+        fld = lambda name, i=n - 2: f'additional_disks[{i}].{name}'
+        add_type = _one_of(add.get('type') or 'scsi', tuple(QEMU_BUS_SLOTS), f'Disk {n} bus', fld('type'))
         idx = counters.get(add_type, 1)
         while f'{add_type}{idx}' in cds:
             idx += 1
         if idx >= QEMU_BUS_SLOTS[add_type]:
             raise CreateRefused(f'Disk {n}: no {add_type.upper()} slot is left, a VM has '
-                                f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''))
+                                f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''),
+                                fld('type'))
         data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, _given(add, 'size', '32'),
                                          add.get('format'), add.get('cache'), add.get('discard', True),
-                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}')
+                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}', fld)
+        data.fields[f'{add_type}{idx}'] = f'additional_disks[{n - 2}].'
         counters[add_type] = idx + 1
     # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
     # the first disk (PVE took its default LSI for a SCSI disk next to a VirtIO first disk)
@@ -1426,36 +1452,38 @@ def vm_create_params(vm_config, vmid):
     if cfg.get('bios') == 'ovmf':
         # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
         # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
-        efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage')}:1,efitype=4m"
+        efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage', 'efi_storage')}:1,efitype=4m"
         if cfg.get('efi_pre_enroll'):
             efi += ',pre-enrolled-keys=1'
         # #678 - the disk format (raw/qcow2) like Proxmox does; omitted, the storage's default
         if cfg.get('efi_format'):
-            efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format')}"
+            efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format', 'efi_format')}"
         data['efidisk0'] = efi
+        data.fields['efidisk0'] = 'efi_'
         # q35 where no machine was chosen; OVMF runs on i440fx too, a choice of it stays
         if not machine:
             data['machine'] = 'q35'
 
     if cfg.get('tpm_storage'):
-        version = _one_of(cfg.get('tpm_version') or 'v2.0', ('v1.2', 'v2.0'), 'TPM version')
-        tpm = f"{_storage_id(cfg['tpm_storage'], 'TPM storage')}:1,version={version}"
+        version = _one_of(cfg.get('tpm_version') or 'v2.0', ('v1.2', 'v2.0'), 'TPM version', 'tpm_version')
+        tpm = f"{_storage_id(cfg['tpm_storage'], 'TPM storage', 'tpm_storage')}:1,version={version}"
         if cfg.get('tpm_format'):   # #678 - same optional format= as efidisk0
-            tpm += f",format={_one_of(cfg['tpm_format'], QEMU_DISK_FORMATS, 'TPM format')}"
+            tpm += f",format={_one_of(cfg['tpm_format'], QEMU_DISK_FORMATS, 'TPM format', 'tpm_format')}"
         data['tpmstate0'] = tpm
+        data.fields['tpmstate0'] = 'tpm_'
 
-    net = [_one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model'),
+    net = [_one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model', 'net_model'),
            f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
     if cfg.get('net_firewall'):
         net.append('firewall=1')
     if not _unset(cfg.get('net_tag')):
-        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094)}")
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
     if cfg.get('net_macaddr'):
         net.append(f"macaddr={_mac(cfg['net_macaddr'])}")
     if not _unset(cfg.get('net_mtu')):
-        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 1, 65520)}")
+        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 1, 65520, 'net_mtu')}")
     if not _unset(cfg.get('net_rate')):
-        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit')}")
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
     if cfg.get('net_disconnect'):
         net.append('link_down=1')
     data['net0'] = ','.join(net)
@@ -1466,10 +1494,10 @@ def vm_create_params(vm_config, vmid):
     if not cfg.get('iso') or cfg.get('iso') == 'none':
         data['ide2'] = 'none,media=cdrom'
     else:
-        data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image')},media=cdrom"
+        data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image', 'iso')},media=cdrom"
     # VirtIO drivers ISO for Windows (secondary CD-ROM)
     if cfg.get('virtio_iso'):
-        data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO')},media=cdrom"
+        data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO', 'virtio_iso')},media=cdrom"
     boot_order.append('net0')
     data['boot'] = 'order=' + ';'.join(boot_order)
 
@@ -1489,11 +1517,11 @@ def vm_create_params(vm_config, vmid):
     return data
 
 
-def _ct_mount_path(value, what):
+def _ct_mount_path(value, what, field=None):
     """A path inside the container, as pve-lxc-mp-string takes it (no /./ or /../ in it)"""
     if (not isinstance(value, str) or not value.startswith('/') or ',' in value or '\x00' in value
             or re.search(r'/\.\.?(?:/|$)', value)):
-        raise CreateRefused(f'{what} must be an absolute path inside the container')
+        raise CreateRefused(f'{what} must be an absolute path inside the container', field)
     return value
 
 
@@ -1502,32 +1530,33 @@ def ct_create_params(ct_config, vmid):
     or the portal, every value checked. Raises CreateRefused. Whether the node takes the
     mount point options is ct_mount_options_refused's question."""
     cfg = ct_config if isinstance(ct_config, dict) else {}
-    vmid = _whole(vmid, 'CT ID', 100, 999999999)
+    vmid = _whole(vmid, 'CT ID', 100, 999999999, 'vmid')
     template = cfg.get('template')
     if not template:
-        raise CreateRefused('Template is required for container creation')
+        raise CreateRefused('Template is required for container creation', 'template')
     if not isinstance(template, str) or not _PVE_CT_TEMPLATE.fullmatch(template):
-        raise CreateRefused('Template must be a template of a storage (storage:vztmpl/name)')
+        raise CreateRefused('Template must be a template of a storage (storage:vztmpl/name)', 'template')
     # sent as given or not at all, see ct_root_credentials
     password, ssh_keys, cred_err = ct_root_credentials(cfg)
     if cred_err:
-        raise CreateRefused(cred_err)
+        raise CreateRefused(cred_err, 'password' if cred_err.startswith('Password') else 'ssh_public_keys')
 
     # MK: defaults are conservative, users can change later
-    data = {
+    data = CreateParams({
         'vmid': vmid,
         'hostname': cfg.get('hostname', cfg.get('name', f'ct-{vmid}')),
         'ostemplate': template,
-        'memory': _whole(_given(cfg, 'memory', 512), 'Memory (MiB)', 16),
-        'swap': _whole(_given(cfg, 'swap', 512), 'Swap (MiB)', 0),
-        'cores': _whole(_given(cfg, 'cores', 1), 'Cores', 1),
-    }
+        'memory': _whole(_given(cfg, 'memory', 512), 'Memory (MiB)', 16, field='memory'),
+        'swap': _whole(_given(cfg, 'swap', 512), 'Swap (MiB)', 0, field='swap'),
+        'cores': _whole(_given(cfg, 'cores', 1), 'Cores', 1, field='cores'),
+    })
     # only a password the caller chose, a key-only container gets none from us
     if password:
         data['password'] = password
 
-    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
-    data['rootfs'] = f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size')}"
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage', 'storage')
+    data['rootfs'] = f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size', 'disk_size')}"
+    data.fields['rootfs'] = 'rootfs_'
 
     # MK: Additional Mount Points. NS May 2026 - idmap=<map> and keepattrs=1 only when the
     # caller set them, so older clusters that don't know the keys aren't surprised.
@@ -1535,19 +1564,21 @@ def ct_create_params(ct_config, vmid):
     # vzdump without backup=1, and its own dialog ticks the box for a new one
     for idx, mp in enumerate(_guest_disks_list(cfg)):
         what = f'Mount point {idx}'
-        parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage')}:"
-                 f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size')}",
-                 f"mp={_ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path')}"]
+        fld = lambda name, i=idx: f'additional_disks[{i}].{name}'
+        parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage', fld('storage'))}:"
+                 f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size', fld('size'))}",
+                 f"mp={_ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path', fld('path'))}"]
         if mp.get('backup', True) not in (False, 0, '0'):
             parts.append('backup=1')
         if mp.get('idmap'):
             if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
                 raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
-                                    "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)")
+                                    "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)", fld('idmap'))
             parts.append(f"idmap={mp['idmap']}")
         if mp.get('keepattrs'):
             parts.append('keepattrs=1')
         data[f'mp{idx}'] = ','.join(parts)
+        data.fields[f'mp{idx}'] = f'additional_disks[{idx}].'
 
     # NS: this networking stuff is confusing, proxmox docs are not great
     net = ['name=eth0', f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
@@ -1555,9 +1586,9 @@ def ct_create_params(ct_config, vmid):
     if ip_type == 'dhcp':
         net.append('ip=dhcp')
     elif ip_type == 'static' and cfg.get('net_ip'):
-        net.append(f"ip={_cidr(cfg['net_ip'], 4, 'IPv4 address')}")
+        net.append(f"ip={_cidr(cfg['net_ip'], 4, 'IPv4 address', 'net_ip')}")
         if cfg.get('net_gw'):
-            net.append(f"gw={_ip(cfg['net_gw'], 4, 'IPv4 gateway')}")
+            net.append(f"gw={_ip(cfg['net_gw'], 4, 'IPv4 gateway', 'net_gw')}")
     # 'manual' and a static one left empty: no ip config
     ip6_type = cfg.get('net_ip6_type', 'dhcp')
     if ip6_type == 'dhcp':
@@ -1565,11 +1596,11 @@ def ct_create_params(ct_config, vmid):
     elif ip6_type == 'slaac':
         net.append('ip6=auto')
     elif ip6_type == 'static' and cfg.get('net_ip6'):
-        net.append(f"ip6={_cidr(cfg['net_ip6'], 6, 'IPv6 address')}")
+        net.append(f"ip6={_cidr(cfg['net_ip6'], 6, 'IPv6 address', 'net_ip6')}")
         if cfg.get('net_gw6'):
-            net.append(f"gw6={_ip(cfg['net_gw6'], 6, 'IPv6 gateway')}")
+            net.append(f"gw6={_ip(cfg['net_gw6'], 6, 'IPv6 gateway', 'net_gw6')}")
     if not _unset(cfg.get('net_tag')):
-        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094)}")
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094, 'net_tag')}")
     if cfg.get('net_firewall'):
         net.append('firewall=1')
     if cfg.get('net_disconnected'):
@@ -1577,9 +1608,9 @@ def ct_create_params(ct_config, vmid):
     if cfg.get('net_macaddr'):
         net.append(f"hwaddr={_mac(cfg['net_macaddr'])}")
     if not _unset(cfg.get('net_mtu')):
-        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 64, 65535)}")
+        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 64, 65535, 'net_mtu')}")
     if not _unset(cfg.get('net_rate')):
-        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit')}")
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit', 'net_rate')}")
     data['net0'] = ','.join(net)
 
     if cfg.get('dns_domain'):
@@ -1600,7 +1631,7 @@ def ct_create_params(ct_config, vmid):
     mount = cfg.get('mount', '')
     if mount:
         if not isinstance(mount, str) or not re.fullmatch(r'[a-zA-Z0-9_]+(?:;[a-zA-Z0-9_]+)*', mount):
-            raise CreateRefused('mount must name file systems like nfs;cifs')
+            raise CreateRefused('mount must name file systems like nfs;cifs', 'mount')
         features.append(f'mount={mount}')
     if features:
         data['features'] = ','.join(features)
@@ -1644,8 +1675,10 @@ def ct_mount_options_refused(mgr, node, params):
     for opt in wanted:
         since = CT_MOUNT_OPTIONS_SINCE[opt]
         if tuple(have) < since:
+            key = next(k for k, v in params.items() if re.fullmatch(r'mp\d+', k) and f',{opt}=' in f',{v}')
             raise CreateRefused(f"Mount point option {opt} needs pve-container {'.'.join(map(str, since))} "
-                                f"or newer on {node}, which has {'.'.join(map(str, have))}")
+                                f"or newer on {node}, which has {'.'.join(map(str, have))}",
+                                _param_field(params, key, opt))
 
 
 # MK Dec 2026 - a guest the create puts into HA. The HA resource went in right after the create
@@ -1661,7 +1694,7 @@ _PVE_CONFIG_ID = re.compile(r'[a-z][a-z0-9_\-]+', re.I)     # pve-configid, what
 
 def _ha_group_check(mgr, group):
     if not _PVE_CONFIG_ID.fullmatch(group):
-        raise CreateRefused('HA group must be the name of an HA group')
+        raise CreateRefused('HA group must be the name of an HA group', 'ha_group')
     try:
         r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/groups")
     except Exception:
@@ -1672,10 +1705,10 @@ def _ha_group_check(mgr, group):
         except Exception:
             return
         if isinstance(rows, list) and group not in {g.get('group') for g in rows if isinstance(g, dict)}:
-            raise CreateRefused(f"HA group '{group}' does not exist on this cluster")
+            raise CreateRefused(f"HA group '{group}' does not exist on this cluster", 'ha_group')
     elif 'migrated to rules' in str(getattr(r, 'text', '') or ''):
         raise CreateRefused('This cluster keeps HA placement in rules, not groups: create the guest without '
-                            'an HA group and add it to a node-affinity rule')
+                            'an HA group and add it to a node-affinity rule', 'ha_group')
 
 
 def ha_create_plan(mgr, node, kind, cfg, params):
@@ -1687,7 +1720,7 @@ def ha_create_plan(mgr, node, kind, cfg, params):
         return None
     group = cfg.get('ha_group') or ''
     if not isinstance(group, str):
-        raise CreateRefused('HA group must be the name of an HA group')
+        raise CreateRefused('HA group must be the name of an HA group', 'ha_group')
     group = group.strip()
     if group:
         _ha_group_check(mgr, group)
@@ -1752,6 +1785,17 @@ def storage_formats(row):
 _NEW_VOLUME_HEAD = re.compile(r'([^:\s,]+):[0-9]+(?:\.[0-9]+)?')
 
 
+def _param_field(params, key, name):
+    """The body field of option `name` of volume `key`, where the params know it. The first
+    disk and the rootfs keep their storage and size in 'storage' and 'disk_size'"""
+    prefix = (getattr(params, 'fields', None) or {}).get(key)
+    if prefix is None:
+        return None
+    if prefix in ('disk_', 'rootfs_') and name in ('storage', 'size'):
+        return 'storage' if name == 'storage' else 'disk_size'
+    return prefix + name
+
+
 def create_storage_refused(mgr, node, params, kind):
     """Raises CreateRefused for a new volume of the create parameters that the node's storage
     list says cannot go where it is asked for: a disabled or inactive storage, one without VM
@@ -1779,14 +1823,17 @@ def create_storage_refused(mgr, node, params, kind):
         if row is None:
             continue
         if not storage_usable(row):
-            raise CreateRefused(f"Storage '{sid}' ({key}) is disabled or not active on {node}")
+            raise CreateRefused(f"Storage '{sid}' ({key}) is disabled or not active on {node}",
+                                _param_field(params, key, 'storage'))
         if not storage_takes(row, content):
             what = 'VM disks' if kind == 'qemu' else 'container volumes'
-            raise CreateRefused(f"Storage '{sid}' ({key}) holds no {what}: its content has no '{content}'")
+            raise CreateRefused(f"Storage '{sid}' ({key}) holds no {what}: its content has no '{content}'",
+                                _param_field(params, key, 'storage'))
         supported = (storage_formats(row) or {}).get('supported')
         if fmt and isinstance(supported, list) and supported and fmt not in supported:
             takes = ', '.join(f for f in supported if f != 'subvol')
-            raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}")
+            raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}",
+                                _param_field(params, key, 'format'))
 
 
 def create_disk_gb(params):
@@ -17361,7 +17408,7 @@ echo "AGENT_INSTALLED_OK"
                 create_storage_refused(self, node, data, 'qemu')
                 ha = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
-                return {'success': False, 'error': str(e), 'code': e.code}
+                return {'success': False, **e.body()}
             
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
@@ -17426,7 +17473,7 @@ echo "AGENT_INSTALLED_OK"
                 ct_mount_options_refused(self, node, data)
                 ha = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
-                return {'success': False, 'error': str(e), 'code': e.code}
+                return {'success': False, **e.body()}
             
             # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill

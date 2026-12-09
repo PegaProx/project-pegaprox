@@ -14683,7 +14683,7 @@ def create_vm_api(cluster_id, node):
         try:
             _p = vm_create_params(vm_config, 100)      # the VMID is the range check's below
         except CreateRefused as e:
-            return jsonify({'error': str(e), 'code': e.code}), 400
+            return jsonify(e.body()), 400
         _size = (_p['cores'] * _p['sockets'], _p['memory'] / 1024.0, create_disk_gb(_p))
 
     # NS #502 — tenant quota pre-flight (fail-open: a quota bug must never block a create)
@@ -14797,10 +14797,11 @@ def create_container_api(cluster_id, node):
     from pegaprox.core.manager import ct_root_credentials, CreateRefused
     _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
     if _ct_err:
-        return jsonify({'error': _ct_err, 'code': CreateRefused.code}), 400
+        return jsonify({'error': _ct_err, 'code': CreateRefused.code,
+                        'field': 'password' if _ct_err.startswith('Password') else 'ssh_public_keys'}), 400
     if not _ct_pw and not _ct_keys:
         return jsonify({'error': 'Set a root password or an SSH public key for the container',
-                        'code': CreateRefused.code}), 400
+                        'code': CreateRefused.code, 'field': 'password'}), 400
 
     # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
     # rootfs and every mount point
@@ -14808,7 +14809,7 @@ def create_container_api(cluster_id, node):
     try:
         _p = ct_create_params(ct_config, 100)
     except CreateRefused as e:
-        return jsonify({'error': str(e), 'code': e.code}), 400
+        return jsonify(e.body()), 400
     # feature flags other than nesting, and any on a privileged container, are root@pam's on PVE
     # (check_ct_modify_config_perm). On a token or another user the create failed with PVE's raw
     # permission error: it goes through a root@pam login where the cluster has one, as the
