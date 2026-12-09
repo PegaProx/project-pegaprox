@@ -83,7 +83,7 @@ def test_runtime_a_count_of_unread_stores_without_names_is_said_without_a_list(a
     note = page.locator('[data-cr-sla-unread-stores]')
     text = note.inner_text()
     assert note.get_attribute('data-cr-sla-unread-stores') == '2'
-    assert 'The server could not read 2 storage(s). Guests whose backups lie there may show no backup' in text, text
+    assert 'The server could not read 2 storage(s) or node(s). A guest without a backup within the target that may have one there is listed as unknown' in text, text
     assert '-, -' not in text and ': -' not in text, text
     assert app.errors == []
 
