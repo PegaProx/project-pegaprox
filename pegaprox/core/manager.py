@@ -1166,6 +1166,9 @@ def ct_root_credentials(ct_config):
         return None, None, 'Password must be a string'
     if password and '\x00' in password:
         return None, None, 'Password must not contain a NUL character'
+    # MK Dec 2026 - PVE's create takes no shorter one (minLength 5) and said so only as a raw 400
+    if password and len(password) < 5:
+        return None, None, 'Password must be at least 5 characters'
     keys = None
     for field in ('ssh_public_keys', 'ssh_key'):
         val = ct_config.get(field)
@@ -1491,10 +1494,10 @@ def _ct_mount_path(value, what):
     return value
 
 
-def ct_create_params(ct_config, vmid, mp_extras=True):
+def ct_create_params(ct_config, vmid):
     """The parameters of POST /nodes/{node}/lxc for a request of the container create dialog
-    or the portal, every value checked. Raises CreateRefused. mp_extras: whether the mount
-    points take idmap and keepattrs."""
+    or the portal, every value checked. Raises CreateRefused. Whether the node takes the
+    mount point options is ct_mount_options_refused's question."""
     cfg = ct_config if isinstance(ct_config, dict) else {}
     vmid = _whole(vmid, 'CT ID', 100, 999999999)
     template = cfg.get('template')
@@ -1523,21 +1526,24 @@ def ct_create_params(ct_config, vmid, mp_extras=True):
     storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
     data['rootfs'] = f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size')}"
 
-    # MK: Additional Mount Points. NS May 2026 (PVE 9.2) - idmap=<map> and keepattrs=1 only when
-    # the caller set them, so older clusters that don't know the keys aren't surprised.
+    # MK: Additional Mount Points. NS May 2026 - idmap=<map> and keepattrs=1 only when the
+    # caller set them, so older clusters that don't know the keys aren't surprised.
+    # MK Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of every
+    # vzdump without backup=1, and its own dialog ticks the box for a new one
     for idx, mp in enumerate(_guest_disks_list(cfg)):
         what = f'Mount point {idx}'
         parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage')}:"
                  f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size')}",
                  f"mp={_ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path')}"]
-        if mp_extras:
-            if mp.get('idmap'):
-                if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
-                    raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
-                                        "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)")
-                parts.append(f"idmap={mp['idmap']}")
-            if mp.get('keepattrs'):
-                parts.append('keepattrs=1')
+        if mp.get('backup', True) not in (False, 0, '0'):
+            parts.append('backup=1')
+        if mp.get('idmap'):
+            if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
+                raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
+                                    "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)")
+            parts.append(f"idmap={mp['idmap']}")
+        if mp.get('keepattrs'):
+            parts.append('keepattrs=1')
         data[f'mp{idx}'] = ','.join(parts)
 
     # NS: this networking stuff is confusing, proxmox docs are not great
@@ -1577,8 +1583,9 @@ def ct_create_params(ct_config, vmid, mp_extras=True):
         data['searchdomain'] = cfg['dns_domain']
     if cfg.get('dns_servers'):
         data['nameserver'] = cfg['dns_servers']
-    if cfg.get('unprivileged', True):
-        data['unprivileged'] = '1'
+    # MK Dec 2026 - always said: pve-container 6.0.6 and newer take a missing one for 1, so an
+    # unticked box made a privileged container on PVE 8 and an unprivileged one on PVE 9
+    data['unprivileged'] = '0' if cfg.get('unprivileged', True) in (False, 0, '0') else '1'
     if cfg.get('onboot'):
         data['onboot'] = '1'
     if ssh_keys:
@@ -1597,6 +1604,31 @@ def ct_create_params(ct_config, vmid, mp_extras=True):
     if cfg.get('start'):
         data['start'] = '1'
     return data
+
+
+# the pve-container releases that took these mount point options (pve-manager 9.1.6 and 9.1.12
+# show them in the dialog)
+CT_MOUNT_OPTIONS_SINCE = {'keepattrs': (6, 1, 2), 'idmap': (6, 1, 6)}
+
+
+def ct_mount_options_refused(mgr, node, params):
+    """Raises CreateRefused when a mount point of the create parameters has an option the
+    node's pve-container does not know. A version that cannot be read refuses nothing, PVE
+    answers for itself then. MK Dec 2026 - they were dropped without a word below PVE 9.2,
+    which also dropped them on the 9.1 releases that have them."""
+    wanted = sorted({opt for key, value in params.items() if re.fullmatch(r'mp\d+', key)
+                     for opt in CT_MOUNT_OPTIONS_SINCE if f',{opt}=' in f',{value}'})
+    if not wanted:
+        return
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get('pve-container')
+    if have is None:
+        return
+    for opt in wanted:
+        since = CT_MOUNT_OPTIONS_SINCE[opt]
+        if tuple(have) < since:
+            raise CreateRefused(f"Mount point option {opt} needs pve-container {'.'.join(map(str, since))} "
+                                f"or newer on {node}, which has {'.'.join(map(str, have))}")
 
 
 def create_disk_gb(params):
@@ -17243,10 +17275,9 @@ echo "AGENT_INSTALLED_OK"
                     return next_id
                 vmid = next_id['vmid']
 
-            # NS May 2026 (PVE 9.2) - mount points gained idmap=<map> and keepattrs=1
-            pve_ver = self.get_pve_version_tuple()
             try:
-                data = ct_create_params(ct_config, vmid, mp_extras=(pve_ver is None or pve_ver >= (9, 2)))
+                data = ct_create_params(ct_config, vmid)
+                ct_mount_options_refused(self, node, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
             
