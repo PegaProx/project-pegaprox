@@ -7024,6 +7024,10 @@ class PegaProxManager:
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
         with self.maintenance_lock:
             if node_name not in self.nodes_in_maintenance:
+                # MK Dec 2026 - it left some other way (PVE's own HA maintenance ended): an exit
+                # the OCFS2 side held for it holds nothing any more
+                if isinstance(getattr(self, '_maint_exit_held', None), dict):
+                    self._maint_exit_held.pop(node_name, None)
                 return False
             native = self.nodes_in_maintenance[node_name].native_ha
 
