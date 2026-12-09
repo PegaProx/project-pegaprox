@@ -14643,7 +14643,9 @@ def create_vm_api(cluster_id, node):
     storage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)
     is a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the
     EFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create
-    comes back in 'warnings'.
+    comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed gets
+    ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection (its
+    user or API token), as on its HA routes.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -14764,6 +14766,8 @@ def create_container_api(cluster_id, node):
     the rootfs and every mount point. Feature flags other than nesting, and any flag of a
     privileged container, go through a root@pam login of the cluster or are a 403
     PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
+    Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
+    PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
