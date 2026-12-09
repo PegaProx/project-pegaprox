@@ -736,11 +736,15 @@ def test_runtime_the_domain_shows_its_dead_time_and_sets_guest_timeouts(open_app
     assert 'no SCSI timeout' in sec.locator('[data-cr-oc-timeout="101"]').inner_text()
     assert sec.locator('[data-cr-oc-timeout-unchecked="105"]').inner_text().endswith(
         'Guest agent off: the QEMU guest agent is not enabled in its options')
-    go = sec.locator('[data-cr-oc-timeouts-go]')
+    # the fix asks for the password in its dialog, which closes once the result is in
+    sec.locator('[data-cr-oc-timeouts-open]').click()
+    td = page.locator('[data-cr-upd-dialog="oc-timeouts-set"]')
+    go = td.locator('[data-cr-oc-timeouts-go]')
     assert go.is_disabled()
-    sec.locator('[data-cr-oc-timeouts-password]').fill('secret')
+    td.locator('[data-cr-oc-timeouts-password]').fill('secret')
     go.click()
     sec.locator('[data-cr-oc-timeouts-result]').wait_for(timeout=8000)
+    td.wait_for(state='detached', timeout=5000)
     assert app.server.bodies[f'{OC}/guest-timeouts'][-1] == {'domain': 'ppexample012', 'guests': [101, 102], 'password': 'secret'}
     assert sec.locator('[data-cr-oc-timeout-failed="102"]').inner_text().endswith('No answer in time: no answer in time')
     # another dead time goes through its plan

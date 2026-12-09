@@ -365,10 +365,12 @@ def test_the_sections_and_dialogs_of_the_other_file_are_reached_only_through_cro
     # a section gets the props every section of the other file takes
     dom = _fn(mod, 'CrOcDomain')
     assert 'const part = { clusterId, d, gate, full, onChanged };' in dom
-    for name in ('Regions', 'Heartbeat', 'Kernels', 'Hints', 'Network', 'Nodes', 'Timeouts'):
+    for name in ('Regions', 'Heartbeat', 'Kernels', 'Hints', 'Network', 'Timeouts'):
         assert f'{{{name} && <{name} {{...part}} />}}' in dom, name
-    # the nodes table replaces the chips only where it is there, and brings its own Rejoin
-    assert '!Nodes && { k: \'nodes\'' in dom
+    # the members table takes Add node into its header
+    assert '{Nodes && <Nodes {...part} actions={addNode} />}' in dom
+    # where the members table is not there a read table lists the nodes; it brings its own Rejoin
+    assert '{!Nodes && (' in dom and '<CrTable id="oc-nodes-read" columns={readCols} rows={nodes}' in dom
     assert '{mine && !Nodes && stale.map(n => (' in dom
     assert "onClick={() => onOpen({ kind: 'simple', op: 'maint-rejoin', form: { node: n }, label: n })}" in dom
     panel = _fn(mod, 'CrOcfs2')
@@ -712,9 +714,14 @@ def test_runtime_vms_with_internal_snapshots_get_their_headline_and_the_hints_sa
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
     dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').wait_for(timeout=5000)
-    meta = dlg.locator('[data-cr-oc-ds-prealloc="metadata"]').inner_text()
+    # the card says it in one line; the measured numbers are its title and in the fold under the choices
+    card = dlg.locator('[data-cr-oc-ds-prealloc="metadata"]')
+    meta = card.get_attribute('title')
     assert '17.8 to 19.0 s instead of 13.6 to 14.8 s thin' in meta and 'Subclusters do not make it faster' in meta
     assert '126.5' not in meta
+    fold = dlg.locator('[data-cr-oc-field="preallocation"] details.cr-nc-fold')
+    fold.locator('summary').click()
+    assert '17.8 to 19.0 s instead of 13.6 to 14.8 s thin' in fold.inner_text()
     sub = dlg.locator('[data-cr-oc-field="subclusters"]').inner_text()
     assert 'speeds up first writes of thin disks' in sub and 'were no faster with them' in sub
     assert not app.errors, app.errors

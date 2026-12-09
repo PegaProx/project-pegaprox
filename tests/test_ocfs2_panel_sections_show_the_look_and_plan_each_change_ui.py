@@ -495,7 +495,8 @@ def test_a_node_dialog_opens_only_for_an_op_the_panel_plans(mod):
         assert f"simple('{op}') && (" in nodes, op
     assert 'form={{ node: dlg.node }}' in nodes
     # Remove stays off below 3 nodes and for a node the look could not read, and says why
-    assert 'disabled={!a.removeOk}' in nodes and "onClick={() => a.removeOk && setDlg(" in nodes
+    # both sit in the menu of the row; the item stays off with the reason in its title
+    assert 'disabled: !a.removeOk,' in nodes and "onClick: () => a.removeOk && setDlg(" in nodes
     assert "t(m.readable ? 'ocfs2NodeRemoveNeedsThree' : 'ocfs2NodeNotRead')" in nodes
 
 
@@ -508,8 +509,10 @@ def test_the_dialogs_the_panel_opens_by_kind(mod):
     # a datastore the domain does not have opens nothing, nor a node name that is none
     assert 'if (!ds) return null;' in ops and "CR_OC_NODE_RE.test(String(o.node || ''))" in ops
     # the sections all take the panel's props
-    for name in ('CrOcRegions', 'CrOcNodes', 'CrOcKernels', 'CrOcHints'):
+    for name in ('CrOcRegions', 'CrOcKernels', 'CrOcHints'):
         assert f'function {name}({{ clusterId, d, gate, full, onChanged }})' in mod, name
+    # the members section takes the header actions of the tab on top
+    assert 'function CrOcNodes({ clusterId, d, gate, full, onChanged, actions })' in mod
 
 
 # --- wiring, words, style -------------------------------------------------------------------------------
@@ -830,6 +833,8 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
     placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
     assert 'array-a 2, array-b 2' in placement
     assert 'half on array-a and half on array-b: the outage of either one fences every node' in placement
+    # how the regions work is one click away
+    sec.locator('details.cr-nc-fold > summary', has_text='How the regions work').click()
     assert 'On two arrays it keeps the count odd' in sec.inner_text()
     # releasing a heartbeat LUN asks for the same word
     sec.locator('[data-cr-oc-hb-release]').click()
@@ -937,8 +942,10 @@ def test_runtime_a_node_that_counts_a_removed_region_as_failed_offers_add_heartb
         'is its number; the plan says whether it does. A reboot of the node clears it too.')
     # Repair regions shows for it, and the health list gives it a headline
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"] [data-cr-oc-item-head]')
-    assert heads.all_inner_texts() == ['A node counts a removed region as failed'] * 2
+    # one line for both nodes, which it names
+    row = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"]')
+    assert row.locator('[data-cr-oc-item-head]').all_inner_texts() == ['A node counts a removed region as failed']
+    assert 'node1, node2' in row.inner_text()
     # the line opens Add heartbeat LUN, which reads the LUNs only then
     add = line.locator('[data-cr-oc-failed-bit-add="node2"]')
     assert add.is_enabled() and add.inner_text().strip() == 'Add heartbeat LUN'
@@ -1281,8 +1288,9 @@ def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repai
     assert box.locator(f'[data-cr-oc-region-numbers-of="{9:032x}"] .cr-strong').inner_text() == f'{9:032x}'[:8]
     assert box.locator('[data-cr-oc-region-numbers-repair]').inner_text().strip() == 'Repair regions'
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    # each node's chip in the region table names the number in its title
-    chip = sec.locator(f'[data-cr-oc-region="{wwid(2)}"] [data-cr-oc-region-node="node3"]')
+    # each node of a region opened in the table names the number in its title
+    sec.locator(f'[data-cr-oc-region="{wwid(2)}"] td').first.click()
+    chip = sec.locator(f'[data-cr-row-detail="{wwid(2)}"] [data-cr-oc-region-node="node3"]')
     assert 'o2hb number 3' in chip.get_attribute('title')
     head = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_region_numbers_differ"] '
                         '[data-cr-oc-item-head]')
@@ -1312,8 +1320,10 @@ def test_runtime_a_node_a_failed_region_keeps_live_offers_repair(open_app):
     page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"] [data-cr-oc-item-head]')
-    assert heads.all_inner_texts() == ['A failed region keeps a node that is gone counted as live'] * 2
+    # one line for both nodes, which it names
+    row = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"]')
+    assert row.locator('[data-cr-oc-item-head]').all_inner_texts() == ['A failed region keeps a node that is gone counted as live']
+    assert 'node1, node2' in row.inner_text()
     assert not app.errors, app.errors
 
 

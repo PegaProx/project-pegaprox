@@ -196,7 +196,10 @@ def test_checks_of_another_cluster_are_left_out_and_a_failed_one_here_is_cleared
             "{ password });") in kernels
     # only a failed check is cleared, with the password like every change of the list
     assert "{k.source === 'cluster' && k.bad && (" in kernels
-    assert 'onClick={() => clear(k.kernel)} disabled={busy || !password}' in kernels
+    # Clear opens a dialog; its button sends with the password only, and the dialog closes once it went through
+    assert "onClick={() => setListDlg({ mode: 'clear', kernel: k.kernel })}" in kernels
+    assert 'disabled={busy || !password} data-cr-oc-kernel-confirm={listDlg.kernel}' in kernels
+    assert "if (await (mode === 'clear' ? clear : remove)(listDlg.kernel)) setListDlg(null);" in kernels
     assert 'rows: crOcsKernelList(r.data, clusterId)' in kernels
 
 
@@ -648,18 +651,22 @@ def test_runtime_the_panel_checks_a_kernel_shows_the_run_and_switches_the_guard(
     # the failed check here is listed and cleared for this cluster; the one of another cluster is not
     sec.locator(f'[data-cr-oc-kernel-row="{NEW}"][data-cr-oc-kernel-source="cluster"]').wait_for(timeout=8000)
     assert sec.locator('[data-cr-oc-kernel-row="7.0.20-1-pve"]').count() == 0
-    clear = sec.locator(f'[data-cr-oc-kernel-clear="{NEW}"]')
+    # Clear opens its dialog: the button there waits for the password, and the dialog goes once it went through
+    sec.locator(f'[data-cr-oc-kernel-clear="{NEW}"]').click()
+    cd = page.locator('[data-cr-upd-dialog="oc-kernel-clear"]')
+    clear = cd.locator(f'[data-cr-oc-kernel-confirm="{NEW}"]')
     assert clear.is_disabled()
-    sec.locator('[data-cr-oc-kernel-password]').fill('secret')
+    cd.locator('[data-cr-oc-kernel-password]').fill('secret')
     clear.click()
-    page.wait_for_function('() => !document.querySelector("[data-cr-oc-kernel-password]").value', timeout=8000)
+    cd.wait_for(state='detached', timeout=8000)
     assert [u for u in app.server.urls if '/api/ocfs2/kernels/' in u][-1].endswith(f'/api/ocfs2/kernels/{NEW}?cluster=c1')
     assert app.server.bodies[f'/api/ocfs2/kernels/{NEW}'][-1] == {'password': 'secret'}
-    # the guard: unticked, it waits for the password, then goes out alone
-    sec.locator('[data-cr-oc-kq-guard] [data-cr-oc-field="kernel_pin_guard"] input').uncheck()
-    save = sec.locator('[data-cr-oc-kq-guard-save]')
+    # the guard: Turn off opens its dialog, which waits for the password, then it goes out alone
+    sec.locator('[data-cr-oc-kq-guard="on"] [data-cr-oc-field="kernel_pin_guard"]').click()
+    gd = page.locator('[data-cr-upd-dialog="oc-kq-guard"]')
+    save = gd.locator('[data-cr-oc-kq-guard-save]')
     assert save.is_disabled()
-    sec.locator('[data-cr-oc-kq-guard-password] input').fill('secret')
+    gd.locator('[data-cr-oc-kq-guard-password] input').fill('secret')
     save.click()
     page.wait_for_function('() => !document.querySelector("[data-cr-oc-kq-guard-save]")', timeout=8000)
     assert app.server.bodies[f'{OC}/domain/kernel-pin-guard'][-1] == {'enabled': False, 'password': 'secret'}

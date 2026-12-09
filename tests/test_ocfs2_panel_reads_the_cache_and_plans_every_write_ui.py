@@ -920,8 +920,9 @@ def _ds(page, dom, storeid):
     return panel
 
 
-# what only shows: the tabs, the tiles, sorting, the column menu and the attention line's way to Health
-SHOWS = ':not([role="tab"]):not(.cr-stat):not(.cr-th-btn):not([data-cr-colmenu]):not([data-cr-oc-attention-show])'
+# what only shows: the tabs, the tiles, sorting, the column menu, the attention line's way to Health and
+# the severity filter of the Health list
+SHOWS = ':not([role="tab"]):not(.cr-stat):not(.cr-th-btn):not([data-cr-colmenu]):not([data-cr-oc-attention-show]):not([data-cr-oc-health-chip])'
 
 
 def _gets(app, suffix):
