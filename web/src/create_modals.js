@@ -15,9 +15,13 @@
 
         function CreateVmModal({ vmType, clusterId, clusterType, nodes: initialNodes, onCreate, onClose }) {
             const { t } = useTranslation();
-            const { getAuthHeaders } = useAuth();
+            const { getAuthHeaders, user, isAdmin, haReadOnly } = useAuth();
             const { isCorporate } = useLayout();
             const [activeStep, setActiveStep] = useState(0);
+            // what the server answered a create it refused ({message, code}), shown in the wizard
+            const [createError, setCreateError] = useState(null);
+            // the reason of a PVE_ROOT_REQUIRED for keyctl/FUSE: the flags are greyed out after it
+            const [rootRefused, setRootRefused] = useState(null);
             const [loading, setLoading] = useState(false);
             const [stepErrors, setStepErrors] = useState({});
             // the root password typed again (container), never sent
@@ -70,6 +74,34 @@
                 })();
                 return () => { gone = true; };
             }, [clusterId]);
+
+            // LW Dec 2026 - the create puts a guest into HA only for who may configure HA: the server
+            // asks ha.config for it, as the HA routes do, so the switch is offered to them only.
+            // The group is picked from the cluster's groups (a typo or a group PVE 9 moved into rules
+            // failed only in the server log); with rules, or no groups, there is no group to pick.
+            const canHa = !isXcpng && !haReadOnly && (isAdmin || (Array.isArray(user?.permissions) && user.permissions.includes('ha.config')));
+            const [haGroups, setHaGroups] = useState(null);   // {mode: 'groups'|'rules'|'none', names}
+            useEffect(() => {
+                if (!canHa || haGroups) return;
+                let gone = false;
+                (async () => {
+                    let next = { mode: 'none', names: [] };
+                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/groups`);
+                    if (r && r.ok) {
+                        try {
+                            const rows = await r.json();
+                            if (Array.isArray(rows) && rows.some(g => g && g._pve_rule_id)) {
+                                next = { mode: 'rules', names: [] };
+                            } else if (Array.isArray(rows)) {
+                                const names = rows.map(g => g && g.group).filter(Boolean);
+                                if (names.length) next = { mode: 'groups', names };
+                            }
+                        } catch (e) { /* no group to pick */ }
+                    }
+                    if (!gone) setHaGroups(next);
+                })();
+                return () => { gone = true; };
+            }, [clusterId, canHa]);
 
             // Fetch nodes if not provided
             useEffect(() => {
@@ -333,10 +365,26 @@
                 } catch(e) { /* ignore */ }
             };
 
+            // LW Dec 2026 - a refused create says why inside the wizard, next to the step it is about,
+            // not only in a toast. keyctl and FUSE are root@pam's on PVE: when the cluster cannot
+            // log in as root@pam the server says so (PVE_ROOT_REQUIRED) and the two are greyed out
+            useEffect(() => { setCreateError(null); }, [activeStep]);
+            const createErrorRef = useRef(null);
+            useEffect(() => {
+                if (createError && createErrorRef.current && createErrorRef.current.scrollIntoView) createErrorRef.current.scrollIntoView({ block: 'nearest' });
+            }, [createError]);
             const handleCreate = async () => {
                 setLoading(true);
-                await onCreate(vmType, config.node, createPayload());
+                setCreateError(null);
+                const res = await onCreate(vmType, config.node, createPayload());
                 setLoading(false);
+                if (!res || res.ok !== false) return;
+                let message = res.error || t('creationFailed');
+                if (res.code === 'PVE_ROOT_REQUIRED') {
+                    if (!isQemu) setRootRefused(res.reason || 'not_root');
+                    message = `${message} ${pveRootReasonText(t, res.reason)}`;
+                }
+                setCreateError({ message, code: res.code || '' });
             };
 
             // LW Dec 2026 - the VirtIO driver ISO of the node, the first ISO with virtio in its name
@@ -610,10 +658,16 @@
             const createPayload = () => {
                 const body = { ...config };
                 delete body._isoFilter;
+                if (!canHa) body.ha_enabled = false;
+                if (!body.ha_enabled || haGroups?.mode !== 'groups' || !haGroups.names.includes(body.ha_group)) body.ha_group = '';
+                if (!isQemu && rootRefused) {
+                    body.keyctl = false;
+                    body.fuse = false;
+                }
                 if (!isQemu) {
                     // what the greyed out boxes show: no nesting or keyctl on a privileged container
                     body.nesting = !!(config.unprivileged && config.nesting);
-                    body.keyctl = !!(config.unprivileged && config.keyctl);
+                    body.keyctl = !!(config.unprivileged && config.keyctl) && !rootRefused;
                     return body;
                 }
                 if (isXcpng) return body;
@@ -625,6 +679,40 @@
                 }));
                 return body;
             };
+
+            // what the server answered a refused create, under the step that holds the Create button
+            const renderCreateError = () => createError && (
+                <div role="alert" ref={createErrorRef} data-create-error={createError.code || ''}
+                    className="mt-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-300 flex items-start gap-2">
+                    <Icons.AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span><span className="font-medium">{t('creationFailed')}:</span> {createError.message}</span>
+                </div>
+            );
+
+            const renderHaSection = () => canHa && (
+                <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3" data-create-ha="">
+                    <div className="flex items-center justify-between">
+                        <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
+                        <label className="flex items-center gap-2 text-sm text-gray-300">
+                            <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked, ha_group: ''})} className="rounded" />
+                            {t('enableHa') || 'Add to Proxmox Native HA'}
+                        </label>
+                    </div>
+                    {config.ha_enabled && haGroups?.mode === 'groups' && (
+                        <div>
+                            <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
+                            <select value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})} data-create-ha-group=""
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                <option value="">{t('noHaGroup')}</option>
+                                {haGroups.names.map(g => <option key={g} value={g}>{g}</option>)}
+                            </select>
+                        </div>
+                    )}
+                    {config.ha_enabled && haGroups?.mode === 'rules' && (
+                        <p className="text-xs text-gray-400" data-create-ha-rules="">{t('haGroupsAreRules')}</p>
+                    )}
+                </div>
+            );
 
             const renderStepContent = () => {
                 // the server filtered the list by content for Proxmox VE; an XCP-ng SR list keeps its own filter
@@ -1436,23 +1524,7 @@
                                         </div>
                                     </div>
                                     {/* MK: High Availability Section */}
-                                    <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
-                                            <label className="flex items-center gap-2 text-sm text-gray-300">
-                                                <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked})} className="rounded" />
-                                                {t('enableHa') || 'Add to Proxmox Native HA'}
-                                            </label>
-                                        </div>
-                                        {config.ha_enabled && (
-                                            <div>
-                                                <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
-                                                <input type="text" value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})}
-                                                    placeholder={t('defaultGroup') || 'Default group (leave empty)'}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                            </div>
-                                        )}
-                                    </div>
+                                    {renderHaSection()}
                                     
                                     <div className="space-y-2">
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1927,23 +1999,7 @@
                             return (
                                 <div className="space-y-4">
                                     {/* MK: High Availability Section for LXC */}
-                                    <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
-                                            <label className="flex items-center gap-2 text-sm text-gray-300">
-                                                <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked})} className="rounded" />
-                                                {t('enableHa') || 'Add to Proxmox Native HA'}
-                                            </label>
-                                        </div>
-                                        {config.ha_enabled && (
-                                            <div>
-                                                <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
-                                                <input type="text" value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})}
-                                                    placeholder={t('defaultGroup') || 'Default group (leave empty)'}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                            </div>
-                                        )}
-                                    </div>
+                                    {renderHaSection()}
                                     
                                     {/* Container Options */}
                                     <div className="space-y-2">
@@ -1962,19 +2018,26 @@
                                                 onChange={e => setConfig({...config, nesting: e.target.checked})} className="rounded" />
                                             Nesting ({config.unprivileged ? (t('dockerSupport') || 'Docker support') : t('ctFeatUnprivilegedOnly')})
                                         </label>
-                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged ? '' : 'opacity-60'}`} data-create-ct-flag="keyctl">
-                                            <input type="checkbox" checked={config.unprivileged && config.keyctl} disabled={!config.unprivileged}
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged && !rootRefused ? '' : 'opacity-60'}`} data-create-ct-flag="keyctl">
+                                            <input type="checkbox" checked={config.unprivileged && config.keyctl && !rootRefused} disabled={!config.unprivileged || !!rootRefused}
                                                 onChange={e => setConfig({...config, keyctl: e.target.checked})} className="rounded" />
                                             keyctl ({config.unprivileged ? (t('keyctlDesc') || 'required for Docker in unprivileged LXC') : t('ctFeatUnprivilegedOnly')})
                                             <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300" data-create-ct-flag="fuse">
-                                            <input type="checkbox" checked={config.fuse} onChange={e => setConfig({...config, fuse: e.target.checked})} className="rounded" />
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${rootRefused ? 'opacity-60' : ''}`} data-create-ct-flag="fuse">
+                                            <input type="checkbox" checked={config.fuse && !rootRefused} disabled={!!rootRefused}
+                                                onChange={e => setConfig({...config, fuse: e.target.checked})} className="rounded" />
                                             FUSE ({t('fuseDesc') || 'allow FUSE mounts inside container'})
                                             <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
-                                        {!config.unprivileged && config.fuse && (
+                                        {!config.unprivileged && config.fuse && !rootRefused && (
                                             <p className="text-xs text-gray-500" data-create-ct-privileged="">{t('ctFeaturesRootPrivileged')}</p>
+                                        )}
+                                        {rootRefused && (
+                                            <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-xs text-yellow-300 flex items-start gap-2" data-create-ct-root={rootRefused}>
+                                                <Icons.Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                                                <span>{t('ctFeaturesRootRule')} {pveRootReasonText(t, rootRefused)}</span>
+                                            </div>
                                         )}
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
                                             <input type="checkbox" checked={config.onboot} onChange={e => setConfig({...config, onboot: e.target.checked})} className="rounded" />
@@ -2085,6 +2148,7 @@
                                     </p>
                                 )}
                                 {renderStepContent()}
+                                {renderCreateError()}
                             </div>
 
                             {/* NS May 2026 — Cancel left, Back+Next right.
@@ -2192,6 +2256,7 @@
                         {/* Content */}
                         <div className="p-6 min-h-[300px]">
                             {renderStepContent()}
+                            {renderCreateError()}
                         </div>
 
                         {/* Footer */}

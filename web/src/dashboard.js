@@ -21702,8 +21702,11 @@
                 else fetchSidebarClusterData(cid);
             };
 
+            // LW Dec 2026 - the wizard gets the answer back ({ok, error, code, reason}) and shows a refusal
+            // inside itself; what did not go with a create that did (an HA add PVE refused) comes as
+            // a warning of its own
             const handleCreateVm = async (vmType, node, config) => {
-                if (!selectedCluster) return;
+                if (!selectedCluster) return { ok: false, error: t('connectionError') };
                 
                 try {
                     const endpoint = vmType === 'qemu' ? 'qemu' : 'lxc';
@@ -21719,16 +21722,21 @@
                     if (response && response.ok) {
                         const result = await response.json();
                         addToast(`${vmType === 'qemu' ? 'VM' : 'Container'} ${result.vmid} ${t('created') || 'created'}`);
+                        (Array.isArray(result.warnings) ? result.warnings : []).forEach(w => addToast(String(w), 'warning'));
                         setShowCreateVm(null);
                         setTimeout(() => fetchClusterResources(selectedCluster.id), 2000);
+                        return { ok: true };
                     } else if (response) {
-                        const err = await response.json();
-                        addToast(err.error || t('creationFailed'), 'error');
-                    } else {
-                        addToast(t('connectionError'), 'error');
+                        const err = await response.json().catch(() => ({}));
+                        const error = PegaProxApiErrors.said(err, t('creationFailed'));
+                        addToast(error, 'error');
+                        return { ok: false, error, code: err.code || '', reason: err.reason || '' };
                     }
+                    addToast(t('connectionError'), 'error');
+                    return { ok: false, error: t('connectionError') };
                 } catch (error) {
                     addToast(t('connectionError'), 'error');
+                    return { ok: false, error: t('connectionError') };
                 }
             };
 
