@@ -21708,8 +21708,10 @@
 
             // LW Dec 2026 - the wizard gets the answer back ({ok, error, code, reason}) and shows a refusal
             // inside itself, so no toast for it (one at the bottom covered the wizard's own footer);
-            // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own
-            const handleCreateVm = async (vmType, node, config) => {
+            // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own.
+            // coded: a refusal with a code of its own (a full OCFS2 datastore) leads with its headline, as
+            // the preview of the redesign's wizard has it; the classic wizard keeps the server's sentence
+            const handleCreateVm = async (vmType, node, config, { coded = false } = {}) => {
                 if (!selectedCluster) return { ok: false, error: t('connectionError') };
                 
                 try {
@@ -21734,7 +21736,8 @@
                     } else if (response) {
                         const err = await response.json().catch(() => ({}));
                         // field: the body field a refusal is about, so a wizard can lead back to it
-                        return { ok: false, error: PegaProxApiErrors.said(err, t('creationFailed')), code: err.code || '', reason: err.reason || '',
+                        const said = coded ? PegaProxApiErrors.coded(err, t, t('creationFailed')) : PegaProxApiErrors.said(err, t('creationFailed'));
+                        return { ok: false, error: said, code: err.code || '', reason: err.reason || '',
                                  field: typeof err.field === 'string' ? err.field : '', required: err.required || '',
                                  quota: err.quota && typeof err.quota === 'object' ? err.quota : null };
                     }
@@ -33094,7 +33097,7 @@
                             clusterName={selectedCluster.display_name || selectedCluster.name}
                             nodes={Object.keys(clusterMetrics)}
                             initialNode={createVmNode}
-                            onCreate={handleCreateVm}
+                            onCreate={(type, node, body) => handleCreateVm(type, node, body, { coded: true })}
                             onBlueprints={crTaskNav ? () => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openBlueprints(selectedCluster.id); } : undefined}
                             onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
                         />
