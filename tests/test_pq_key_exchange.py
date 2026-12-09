@@ -218,6 +218,21 @@ CONFIGS = {
     'a-continued-line': (CHAIN + '[sys]\nGroups = X25519:\\\nsecp384r1 # X25519 alone\n', {},
                          ('openssl.cnf', 'X25519:secp384r1')),
     'no-openssl-conf-line': ('[sys]\nGroups = secp384r1\n', {}, None),
+    # conf_def.c takes the value of .include and .pragma after the whole name: more name characters
+    # after the word are part of it, and a path glued to the word is the name, with no value
+    'an-include-with-more-name': (CHAIN + '[sys]\nGroups = X25519\n.includex = {d}/late.cnf\n',
+                                  {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    'an-include-glued-to-its-path': (CHAIN + '[sys]\nGroups = secp384r1\n.include{d}/late.cnf\n',
+                                     {'late.cnf': '[sys]\nGroups = X25519\n'}, ('openssl.cnf', 'secp384r1')),
+    'a-pragma-with-more-name': (CHAIN + '[sys]\nGroups = X25519\n.pragmax = includedir:{d}\n.include late.cnf\n',
+                                {'late.cnf': '[sys]\nGroups = secp384r1\n'}, ('late.cnf', 'secp384r1')),
+    # module_find() cuts a module key at its last dot and takes what is left as the start of a
+    # module's name
+    'a-module-key-cut-at-its-last-dot': ('openssl_conf = init\n[init]\nssl_conf.a.b = ssl_sect\n[ssl_sect]\n'
+                                         'system_default = sys\n[sys]\nGroups = secp384r1\n', {}, None),
+    'a-module-key-that-starts-the-name': ('openssl_conf = init\n[init]\nssl = ssl_sect\n[ssl_sect]\n'
+                                          'system_default = sys\n[sys]\nGroups = secp384r1\n', {},
+                                          ('openssl.cnf', 'secp384r1')),
 }
 
 
@@ -236,6 +251,19 @@ def test_the_groups_line_is_the_one_openssl_applies(monkeypatch, tmp_path, name)
     monkeypatch.setenv('OPENSSL_CONF', path)
     monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
     assert pq_kex._openssl_config_groups() == want
+
+
+def test_an_include_glued_to_its_path_reads_no_directory(monkeypatch, tmp_path):
+    # the name is all of it and the value empty: stat("") finds nothing, so nothing is read,
+    # least of all the working directory with its .cnf files
+    (tmp_path / 'etc').mkdir()
+    (tmp_path / 'late.cnf').write_text('[sys]\nGroups = X25519\n')
+    main = tmp_path / 'etc' / 'openssl.cnf'
+    main.write_text(CHAIN + f'[sys]\nGroups = secp384r1\n.include{tmp_path}/late.cnf\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('OPENSSL_CONF', str(main))
+    monkeypatch.delenv('OPENSSL_CONF_INCLUDE', raising=False)
+    assert pq_kex._openssl_config_groups() == (str(main), 'secp384r1')
 
 
 def test_a_groups_line_in_another_section_first_is_not_the_one_reported(openssl_3_5, monkeypatch, tmp_path):

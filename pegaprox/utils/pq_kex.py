@@ -82,6 +82,19 @@ _CONF_FILE_MAX = 1 << 20
 _CONF_DIR_FILE = re.compile(r'.+\.(?:conf|cnf)\Z', re.I)
 
 
+# OpenSSL's own configuration modules in the order module_find() in conf_mod.c tries them
+# (conf_mall.c)
+_CONF_MODULES = ('oid_section', 'stbl_section', 'engines', 'alg_section', 'ssl_conf', 'providers', 'random')
+
+
+def _conf_module(key):
+    """The module a key of the openssl_conf section runs, as module_find() picks it: the name
+    up to its last dot, taken as the start of a module's name (ssl, ss.x and ssl_conf.x all run
+    ssl_conf; ssl_conf.a.b runs none of them, nor does SSL_CONF). None for none."""
+    want = key[:key.rindex('.')] if '.' in key else key
+    return next((m for m in _CONF_MODULES if m.startswith(want)), None)
+
+
 class _Unsound(Exception):
     """openssl.cnf says something this reader cannot take the way OpenSSL would."""
 
@@ -233,8 +246,11 @@ class _ConfReader:
         p = _conf_ws(s, end)
         for word, then in (('.pragma', self.pragma), ('.include', self.include)):
             if name.startswith(word) and (p != pstart + len(word) or s[p:p + 1] == '='):
-                rest = s[pstart + len(word):].strip(_CONF_WS)
-                then(path, (rest[1:] if rest.startswith('=') else rest).strip(_CONF_WS), in_dir, depth)
+                # the value starts where conf_def.c takes it: after the whole name, its blanks and
+                # an = with the blanks after that, also where more name characters follow the word
+                # (.includex = /x includes /x, and .include/x includes nothing, the name being all)
+                rest = s[p + 1:] if s[p:p + 1] == '=' else s[p:]
+                then(path, rest.strip(_CONF_WS), in_dir, depth)
                 return
         if s[p:p + 1] != '=':
             raise _Unsound(path, f'OpenSSL refuses the line {s[:60]}')
@@ -267,6 +283,9 @@ class _ConfReader:
             target = os.path.join(prefix, target)
         if self.abspath and not os.path.isabs(target):
             raise _Unsound(path, f'the .include of {target[:60]} is relative where abspath is on')
+        if not target:
+            # stat("") finds nothing, and OpenSSL goes on without it
+            return
         target = os.path.join(os.getcwd(), target)
         if not os.path.isdir(target):
             self.read(target, in_dir, depth + 1)
@@ -289,7 +308,7 @@ class _ConfReader:
     def groups(self):
         got = self.sections['default'].get('openssl_conf')
         init = self.sections.get(self.plain(got)) if got else None
-        mods = [v for k, v in (init or {}).items() if k.partition('.')[0] == 'ssl_conf']
+        mods = [v for k, v in (init or {}).items() if _conf_module(k) == 'ssl_conf']
         if not mods:
             return None
         ssl_sect = self.sections.get(self.plain(mods[-1]))
