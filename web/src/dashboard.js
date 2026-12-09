@@ -33085,9 +33085,9 @@
                         />
                     )}
 
-                    {/* Create VM/CT Modal. LW Dec 2026 - Corporate Redesigned creates a VM of a Proxmox VE
-                        cluster in its own wizard (cr_create.js); XCP-ng and containers keep this one for now */}
-                    {showCreateVm && selectedCluster && (isCorpRedesigned && showCreateVm === 'qemu' && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
+                    {/* Create VM/CT Modal. LW Dec 2026 - Corporate Redesigned creates a VM or a container of a
+                        Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one */}
+                    {showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
                         <CrCreateGuest
                             vmType={showCreateVm}
                             clusterId={selectedCluster.id}
