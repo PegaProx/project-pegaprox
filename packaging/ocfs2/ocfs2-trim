@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 12
+# PegaProx OCFS2 node bundle 13
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -13,7 +13,8 @@
 # right now (busy), one did within 20 hours (done-elsewhere; a pass a slow part ended counts
 # for 6 hours, the rest of that night); then fstrim, in parts (slow when a part took too long
 # and ended the run). What came of it
-# goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx. A
+# goes to /var/lib/pegaprox/ocfs2-trim/<storeid>.state for the status look of PegaProx, while
+# root alone can change that directory and every one above it. A
 # .conf it cannot read whole is a failure of that datastore and the next one goes on.
 # Exits 1 only when every datastore failed.
 #
@@ -230,13 +231,35 @@ PARTS=
 FIRST=
 DONE=
 SIZE_TXT=
+# a file goes only into a directory that root alone can change, and so can every directory
+# above it: the service user of a PegaProx package on this node owns /var/lib/pegaprox, and
+# could put a link where the temporary file is and have root write through it. Under a test
+# root its owner stands for root, and the directories above that root are not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+# written and made 0644 through the one descriptor of the file mktemp made, then renamed
 put_state() {
     local id=$1 tmp err=${ERROR//[![:print:]]/?}
     mkdir -p -- "$STATE_DIR" 2>/dev/null || { log "${STATE_DIR#"$ROOT"} cannot be made"; return 0; }
+    if ! root_only "$STATE_DIR"; then
+        log "${STATE_DIR#"$ROOT"} or a directory above it can be changed by another user than root; the state of $id is not written there"
+        return 0
+    fi
     tmp=$(mktemp "$STATE_DIR/.$id.XXXXXX" 2>/dev/null) || { log "no temporary file in ${STATE_DIR#"$ROOT"}"; return 0; }
-    if printf 'FORMAT=1\nSTOREID=%s\nAT=%s\nRESULT=%s\nLAST_AT=%s\nLAST_BY=%s\nLAST_BYTES=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\nERROR=%s\n' \
-            "$id" "$NOW" "$RESULT" "$LAST_AT" "$LAST_BY" "$LAST_BYTES" "$PARTS" "$FIRST" "$DONE" "${err:0:200}" > "$tmp" &&
-        chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$STATE_DIR/$id.state"; then
+    if { printf 'FORMAT=1\nSTOREID=%s\nAT=%s\nRESULT=%s\nLAST_AT=%s\nLAST_BY=%s\nLAST_BYTES=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\nERROR=%s\n' \
+            "$id" "$NOW" "$RESULT" "$LAST_AT" "$LAST_BY" "$LAST_BYTES" "$PARTS" "$FIRST" "$DONE" "${err:0:200}" >&3 &&
+            chmod 0644 /proc/self/fd/3; } 3> "$tmp" && mv -f -T -- "$tmp" "$STATE_DIR/$id.state"; then
         return 0
     fi
     rm -f -- "$tmp"

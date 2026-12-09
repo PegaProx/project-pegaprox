@@ -23,7 +23,8 @@
 # back. /etc/fstab gets a fresh copy as /etc/fstab.pegaprox-orig whenever its first
 # PegaProx entry goes in; once the last one is out, the copy goes if it matches the file
 # line for line and stays if other lines changed meanwhile. What
-# PegaProx wrote is listed in /var/lib/pegaprox/ocfs2-installed. A removal stops at a file
+# PegaProx wrote is listed in /var/lib/pegaprox/ocfs2-installed, which is written only while
+# root alone can change that directory and every one above it. A removal stops at a file
 # nobody can tell PegaProx wrote; a release leaves it where it is ("foreign"), so tearing a
 # domain down a second time finds the originals the first one put back and goes on. A
 # symbolic link is never written through, nor a directory on the way. "mode check" only
@@ -148,26 +149,45 @@ managed() {
     [ -f "$ROOT$p" ] && grep -Eq "$MARK" < <(head -n 3 -- "$ROOT$p" 2>/dev/null)
 }
 
+# The list goes only into a directory that root alone can change, and so can every directory
+# above it: the service user of a PegaProx package on this node owns /var/lib/pegaprox, and
+# could put a link where the temporary file is and have root write through it. Under a test
+# root its owner stands for root, and the directories above that root are not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+
 # An empty list is removed, but only when it came out empty: a copy that could not be
-# written whole keeps the old list in place
+# written whole keeps the old list in place. The copy is written and made 0644 through the
+# one descriptor of the file mktemp made, then renamed
+LEDGER_WHY=
 ledger() {
     local op=$1 p=$2 f=$ROOT$LEDGER tmp rc=0
     ensure_dir "$LEDGER" || return 1
-    tmp=$(mktemp "$ROOT${LEDGER%/*}/.ocfs2-installed.XXXXXX") || return 1
-    if [ -f "$f" ]; then
-        # exit 1: no other line is left, which is no error
-        grep -vxF -- "$p" "$f" > "$tmp" || rc=$?
-        [ "$rc" -le 1 ] || { rm -f -- "$tmp"; return 1; }
-    fi
-    if [ "$op" = add ] && ! printf '%s\n' "$p" >> "$tmp"; then
-        rm -f -- "$tmp"
+    if ! root_only "$ROOT${LEDGER%/*}"; then
+        LEDGER_WHY=": ${LEDGER%/*} or a directory above it can be changed by another user than root"
         return 1
     fi
-    if [ -s "$tmp" ]; then
-        if ! { chmod 0644 "$tmp" && mv -f -T -- "$tmp" "$f"; }; then
-            rm -f -- "$tmp"
-            return 1
+    tmp=$(mktemp "$ROOT${LEDGER%/*}/.ocfs2-installed.XXXXXX") || return 1
+    {
+        if [ -f "$f" ]; then
+            # exit 1: no other line is left, which is no error
+            grep -vxF -- "$p" "$f" >&3 || rc=$?
         fi
+        [ "$rc" -le 1 ] && { [ "$op" != add ] || printf '%s\n' "$p" >&3; } && chmod 0644 /proc/self/fd/3
+    } 3> "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if [ -s "$tmp" ]; then
+        mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
     else
         rm -f -- "$tmp" "$f"
     fi
@@ -285,7 +305,7 @@ done
 fail() { printf 'failed %s\n' "$*"; _end failed 1; }
 
 do_file() {
-    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp got orig=
+    local p=$1 mode=$2 sha=$3 b=$4 t=$ROOT$1 tmp why orig=
     plain_dirs "$p" || fail "$p lies below a symbolic link"
     [ ! -L "$t" ] || fail "$p is a symbolic link"
     [ ! -e "$t" ] || [ -f "$t" ] || fail "$p is not a regular file"
@@ -301,12 +321,21 @@ do_file() {
         return 0
     fi
     ensure_dir "$p" || fail "the directory of $p is not there and not one it creates"
+    root_only "${t%/*}" || fail "${p%/*} or a directory above it can be changed by another user than root"
     tmp=$(mktemp "${t%/*}/.pegaprox-XXXXXX") || fail "no temporary file next to $p"
-    if ! printf '%s' "$b" | base64 -d > "$tmp" 2>/dev/null; then rm -f -- "$tmp"; fail "the content of $p does not decode"; fi
-    got=$(sha_of "$tmp") || got=
-    if [ "$got" != "$sha" ]; then rm -f -- "$tmp"; fail "the content of $p does not match its sha256"; fi
-    chmod "$mode" "$tmp"
-    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    # content, check, mode and owner through the one descriptor of the file mktemp made
+    why=
+    {
+        if ! printf '%s' "$b" | base64 -d >&3 2>/dev/null; then
+            why="the content of $p does not decode"
+        elif [ "$(sha_of /proc/self/fd/3)" != "$sha" ]; then
+            why="the content of $p does not match its sha256"
+        else
+            chmod "$mode" /proc/self/fd/3
+            [ -n "$ROOT" ] || chown 0:0 /proc/self/fd/3
+        fi
+    } 3> "$tmp"
+    if [ -n "$why" ]; then rm -f -- "$tmp"; fail "$why"; fi
     if [ -f "$t" ] && [ ! -e "$t.pegaprox-orig" ] && ! managed "$p"; then
         cp -p -- "$t" "$t.pegaprox-orig" || { rm -f -- "$tmp"; fail "$p could not be kept as $p.pegaprox-orig"; }
         orig=" original-kept"
@@ -314,7 +343,7 @@ do_file() {
     sync -- "$tmp" 2>/dev/null || true
     mv -f -T -- "$tmp" "$t" || { rm -f -- "$tmp"; fail "$p could not be put in place"; }
     [ "$(sha_of "$t")" = "$sha" ] || fail "$p reads back other than written"
-    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated"
+    ledger add "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
     CHANGED=$((CHANGED + 1))
     echo "written $p$orig"
 }
@@ -328,7 +357,7 @@ do_remove() {
         # off the list before the original goes back: a run that stops in between leaves
         # the original kept and is repeated, while a listed file with its original already
         # back would be taken for PegaProx's own and removed by the next run
-        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
         mv -f -T -- "$o" "$t" || fail "the original of $p could not be put back"
         echo "restored $p"
     elif [ ! -e "$t" ]; then
@@ -344,7 +373,7 @@ do_remove() {
         if [ "$CHECK" = 1 ]; then echo "present $p"; CHANGED=$((CHANGED + 1)); return 0; fi
         rm -f -- "$t" || fail "$p could not be removed"
         echo "removed $p"
-        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated"
+        ledger del "$p" || fail "the list of what PegaProx wrote could not be updated$LEDGER_WHY"
     fi
     CHANGED=$((CHANGED + 1))
     d=${p%/*}
@@ -422,6 +451,7 @@ do_fstab() {
         fi
         if [ "$CHECK" = 1 ]; then echo "present fstab $id"; CHANGED=$((CHANGED + 1)); return 0; fi
     fi
+    root_only "$ROOT/etc" || fail "/etc can be changed by another user than root"
     # the first PegaProx entry: a fresh copy of the file as it is now, over any older copy
     if [ "$op" = set ] && [ "$ours" = 0 ] && [ "$others" = 0 ]; then
         tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-orig-XXXXXX") || fail "no temporary file next to /etc/fstab"
@@ -431,9 +461,12 @@ do_fstab() {
         ORIG=' original-kept'
     fi
     tmp=$(mktemp "$ROOT/etc/.fstab.pegaprox-XXXXXX") || fail "no temporary file next to /etc/fstab"
-    if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" > "$tmp"; fi
-    chmod --reference="$f" -- "$tmp" 2>/dev/null || chmod 0644 -- "$tmp"
-    [ -n "$ROOT" ] || chown 0:0 -- "$tmp"
+    # its lines, mode and owner through the one descriptor of the file mktemp made
+    {
+        if [ "${#keep[@]}" -gt 0 ]; then printf '%s\n' "${keep[@]}" >&3; fi
+        chmod --reference="$f" /proc/self/fd/3 2>/dev/null || chmod 0644 /proc/self/fd/3
+        [ -n "$ROOT" ] || chown 0:0 /proc/self/fd/3
+    } 3> "$tmp"
     sync -- "$tmp" 2>/dev/null || true
     mv -f -T -- "$tmp" "$f" || { rm -f -- "$tmp"; fail "/etc/fstab could not be put in place"; }
     if [ "$op" = set ]; then
