@@ -6451,6 +6451,13 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-iso-err { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--cr-error); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-iso-results { grid-template-columns: minmax(0, 1fr); margin-top: 6px; }
 
+        /* -- 45. the create wizard of a VM in Corporate Redesigned (cr_create.js): the steps in a sticky bar with the Advanced switch, cards of the kit, a card per disk, the Confirm grid -- */
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-steps .cr-bp-step { white-space: nowrap; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-steps .cr-bp-step[data-state="reached"] { color: var(--cr-text-secondary); border-color: var(--cr-border-strong); }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-steps-btn { padding: 0; font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-steps-btn:hover { text-decoration: underline; text-underline-offset: 2px; }
+        body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-steps-btn:focus-visible { outline: 2px solid var(--cr-focus); outline-offset: 2px; border-radius: 8px; }
+
         /* -- 44. the images of the library and the recent deploys on the Blueprints & Images sub tab (#1220) -- */
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-img-page { display: flex; flex-direction: column; min-width: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-img-page > .cr-nc-sec + .cr-nc-sec { margin-top: 10px; }

@@ -602,6 +602,31 @@
             );
         }
 
+        // --- CrSteps -----------------------------------------------------------
+        // LW Dec 2026 - the numbered steps of a wizard as pills that wrap, none cut off. A step
+        // already reached that is not the current one is a button back to it; the ones ahead are
+        // plain text and take no focus. steps: [{id, label}], at: index of the current step,
+        // reached: the furthest index the user got to
+        function CrSteps({ id, steps, at, reached, onPick, label }) {
+            return (
+                <ol className="cr-bp-steps cr-steps" aria-label={label} data-cr-steps={id || ''}>
+                    {steps.map((s, n) => {
+                        // reached: a step ahead the user was on before going back
+                        const state = n === at ? 'current' : n <= reached ? (n < at ? 'done' : 'reached') : '';
+                        const text = `${n + 1} ${s.label}`;
+                        return (
+                            <li key={s.id} className="cr-bp-step" data-state={state} data-cr-step={s.id}
+                                aria-current={n === at ? 'step' : undefined}>
+                                {n !== at && n <= reached && onPick
+                                    ? <button type="button" className="cr-steps-btn" onClick={() => onPick(n)}>{text}</button>
+                                    : text}
+                            </li>
+                        );
+                    })}
+                </ol>
+            );
+        }
+
         // --- header -------------------------------------------------------------
 
         function CrBreadcrumbs({ crumbs }) {
