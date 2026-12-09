@@ -8692,6 +8692,7 @@
                                             const kxs = serverSettings.key_exchange;
                                             // the reason in the UI language: a code and its values from the server
                                             const WHY = { openssl_old: 'kexWhyOpensslOld', groups_config: 'kexWhyGroupsConfig',
+                                                groups_unknown: 'kexWhyGroupsUnknown',
                                                 no_mlkem: 'kexWhyNoMlkem', no_cryptography: 'kexWhyNoCryptography',
                                                 no_paramiko: 'kexWhyNoParamiko', paramiko_old: 'kexWhyParamikoOld' };
                                             const why = kx => WHY[kx.reason_code]
@@ -8700,7 +8701,9 @@
                                             if (kxs.error !== undefined) {
                                                 return <p data-kex="" className="text-xs text-gray-500">{t('kexUnavailable')}{kxs.error ? ` (${kxs.error})` : ''}</p>;
                                             }
-                                            const byProxy = kxs.https?.post_quantum === null;
+                                            // LW Dec 2026 - null is also an OpenSSL configuration the server cannot
+                                            // read as OpenSSL does (groups_unknown): that one says so, not "proxy"
+                                            const byProxy = kxs.https?.post_quantum === null && kxs.https?.reason_code === 'proxy';
                                             const httpsOut = kxs.https_out || kxs.https;
                                             const anyPq = ['https', 'https_out', 'ssh'].some(w => kxs[w]?.post_quantum);
                                             return (
@@ -8708,8 +8711,11 @@
                                                     {[['https', t('kexHttps')], ['https_out', t('kexHttpsOut')], ['ssh', t('kexSsh')]].map(([which, label]) => {
                                                         const kx = kxs[which];
                                                         if (!kx || (which === 'https_out' && !byProxy)) return null;
-                                                        if (kx.post_quantum === null) {
+                                                        if (kx.post_quantum === null && kx.reason_code === 'proxy') {
                                                             return <p key={which} className="text-gray-500">{label}: {t('kexByProxy')}</p>;
+                                                        }
+                                                        if (kx.post_quantum === null) {
+                                                            return <p key={which} className="text-yellow-400">{label}: {t('kexUnknown')} ({why(kx)})</p>;
                                                         }
                                                         return (
                                                             <p key={which} className={kx.post_quantum ? 'text-emerald-400' : 'text-yellow-400'}>
