@@ -38,7 +38,7 @@ import pegaprox.utils.ssh_security as sshsec
 import test_esxi_bulk as tb
 from pegaprox.core import esxi_bulk as ebulk
 from pegaprox.core import ha_transport
-from test_esxi_bulk import env  # noqa: F401  (the fixture of the bulk route)
+from test_esxi_bulk import core, env  # noqa: F401  (the worker's and the bulk route's fixtures)
 
 GOOD = 'Right-pw-1414'
 WRONG = 'Wrong-pw-1414'
@@ -547,3 +547,32 @@ def test_a_bulk_run_with_a_wrong_password_costs_one_login_and_starts_no_other_gu
     assert run.password() is None
     # the target node only got the package check of the submit, nothing of a run
     assert bulk.node and all(c.rstrip().endswith('V2P_PKG_PROBE_END') for c in bulk.node), bulk.node
+
+
+class _RefusedAtOnce(tb.Fleet):
+    """A guest whose migration already failed on the login when the worker asks how it is
+    getting on: ESXi refused the password faster than the worker came round"""
+
+    def start(self, run, item):
+        res = super().start(run, item)
+        t = self.tasks[res['migration_id']]
+        t.status, t.phase, t.login_refused = 'failed', 'failed', True
+        t.error = v2p.esxi_password_refused('root', 'esx1.lab')
+        return res
+
+
+def test_a_migration_refused_before_the_worker_looked_again_starts_no_other_guest(core):
+    """_settling holds the next start only while a migration is still running in its
+    planning. One that has already failed on the refused password does not hold it, and
+    _follow only sees it after the next poll: without a look of its own the worker would
+    fill the width with more starts, each one more failed login on ESXi."""
+    run, fleet = core.make(n=4, width=3, fleet=_RefusedAtOnce())
+    tb._wait(lambda: run.state != 'running', what='the run to end')
+    assert fleet.order == ['vm-0']
+    items = {it['vm_id']: it for it in run.items_copy()}
+    assert items['vm-0']['state'] == 'failed'
+    assert all(items[v]['state'] == 'cancelled' and
+               items[v]['note'] == 'Not started: ESXi refused the password of the run'
+               for v in ('vm-1', 'vm-2', 'vm-3')), items
+    assert run.state == 'stopped' and run.reason == v2p.esxi_password_refused('root', 'esx1.lab')
+    assert run.password() is None
