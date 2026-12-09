@@ -17905,7 +17905,7 @@ echo "AGENT_INSTALLED_OK"
                 create_storage_refused(self, node, data, 'qemu')
                 create_pool_refused(self, data)
                 qemu_options_refused(self, node, data)
-                ha = ha_create_plan(self, node, 'qemu', vm_config, data)
+                ha_plan = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, **e.body()}
             
@@ -17922,7 +17922,7 @@ echo "AGENT_INSTALLED_OK"
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             if dry_run:
-                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha)}
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan)}
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
             # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
@@ -17938,7 +17938,8 @@ echo "AGENT_INSTALLED_OK"
                 self.logger.info(f"[OK] VM {vmid} created, task: {task_data.get('data')}")
                 
                 # MK: Add to HA if enabled, where the create itself did not take it
-                warn = ha_add_new_guest(self, f'vm:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
+                warn = (ha_add_new_guest(self, f'vm:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
@@ -17977,7 +17978,7 @@ echo "AGENT_INSTALLED_OK"
                 create_storage_refused(self, node, data, 'lxc')
                 create_pool_refused(self, data)
                 ct_mount_options_refused(self, node, data)
-                ha = ha_create_plan(self, node, 'lxc', ct_config, data)
+                ha_plan = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
                 return {'success': False, **e.body()}
             
@@ -17987,7 +17988,7 @@ echo "AGENT_INSTALLED_OK"
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             if dry_run:
-                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha)}
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan)}
 
             self.logger.info(f"Creating container {vmid} on {node}")
             post = self._session_post(session) if session is not None else self._api_post
@@ -17998,7 +17999,8 @@ echo "AGENT_INSTALLED_OK"
                 self.logger.info(f"[OK] Container {vmid} created, task: {task_data.get('data')}")
                 
                 # MK: Add to HA if enabled, where the create itself did not take it
-                warn = ha_add_new_guest(self, f'ct:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
+                warn = (ha_add_new_guest(self, f'ct:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'lxc', vmid)    # a guest that had the id before
