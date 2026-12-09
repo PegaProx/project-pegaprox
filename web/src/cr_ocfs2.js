@@ -3348,10 +3348,10 @@
                           </span>
                       );
                   } },
-                { key: 'fill', label: t('ocfs2FillCol'), width: 120, sortValue: v => v.fill.pct,
+                { key: 'fill', label: t('ocfs2FillCol'), width: 110, sortValue: v => v.fill.pct,
                   render: v => (v.fill.pct != null ? <CrMeter value={v.fill.pct} tone={v.fill.locked ? 'error' : crStoreTone(v.fill.pct)} title={v.title} />
                       : Number.isFinite(v.ds.size_bytes) ? crBytes(v.ds.size_bytes) : <CrNcMissing />) },
-                { key: 'prov', label: t('ocfs2ColProvisioned'), width: 160, sortValue: v => v.prov.pct, render: v => <CrOcProvCell v={v} /> },
+                { key: 'prov', label: t('ocfs2ColProvisioned'), width: 170, sortValue: v => v.prov.pct, render: v => <CrOcProvCell v={v} /> },
                 { key: 'mounts', label: t('ocfs2MountedOn'), width: 110, sortValue: v => v.mounts.filter(m => m.on === true).length,
                   render: v => (
                       <span data-cr-oc-mounts={v.sid}>
@@ -3366,7 +3366,7 @@
                               onExplain={(node) => onOpen({ kind: 'ops', part: 'CrOcLocksDialog', d, ds: v.raw, node })} />
                       </span>
                   ) },
-                { key: 'snap', label: t('ocfs2Snapshots'), width: 100, hidden: narrow,
+                { key: 'snap', label: t('ocfs2Snapshots'), width: 120, hidden: narrow,
                   sortValue: v => v.ds.snapshot_mode || '',
                   render: v => {
                       const w = v.ds.snapshot_mode === 'volume-chain' ? t('ocfs2SnapChainShort') : v.ds.snapshot_mode === 'internal' ? t('ocfs2SnapInternalShort') : '';
