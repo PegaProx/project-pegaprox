@@ -3683,53 +3683,47 @@ def _sla_offline(mgr, listed):
 # (store, None) for a shared store
 _SLA_DOWN_SINCE = {}
 # a failing scan longer than this after the last one that found the same node or store failing
-# starts a new count, so two page opens far apart are never one: three times the longest the
-# alert loop keeps a scan (_SLA_SCAN_TTL in background/alerts.py)
+# starts a new count, the node or store may have been up in between: three times the longest
+# the alert loop keeps a scan (_SLA_SCAN_TTL in background/alerts.py). The loop looks at the
+# scan of a cluster an enabled SLA rule watches on every pass, also while the rule is held
+# back by the cooldown, so while it runs and keeps up its scans lie well within this. A
+# cluster only its page scans (no SLA rule, alerts off, or on an HA standby, which runs no
+# loop) counts over page opens no more than this apart, two far apart are never one count
 _SLA_DOWN_GAP = 30 * 60
-
-
-def _sla_down_gap(cluster_id):
-    """How far apart two failing scans of one count may lie on the cluster: _SLA_DOWN_GAP, or
-    twice the alert cooldown plus _SLA_SCAN_TTL when an enabled Backup SLA rule scans the
-    cluster and that is longer. The page and the alert loop both count by it."""
-    from pegaprox.background import alerts
-    try:
-        config = alerts.load_alerts_config()
-        if not (config.get('enabled') and any(
-                isinstance(r, dict) and r.get('enabled', True) and r.get('cluster_id', '') == cluster_id
-                and r.get('target_type', 'cluster') == 'cluster' and r.get('metric') in alerts.SLA_METRICS
-                for r in config.get('alerts') or [])):
-            return _SLA_DOWN_GAP
-        # the loop skips a rule in its cooldown, its scan with it, and the cooldown starts when
-        # the rule fires: with a cooldown of hours a lapsed outage counted anew after each alert,
-        # its guests read as unknown, its incident resolved, and it fired again a day later.
-        # Every rule is held for the one alert_cooldown, and twice that is how long an incident
-        # is kept without a new alert as well
-        cooldown = int(alerts.load_server_settings().get('alert_cooldown', 300))
-    except (TypeError, ValueError, AttributeError):
-        return _SLA_DOWN_GAP
-    return max(_SLA_DOWN_GAP, 2 * cooldown + alerts._SLA_SCAN_TTL)
 
 
 def _sla_since(mgr, read, unread):
     """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
     first found it not answering, of the scans since its last read that found it so with no
-    more than _sla_down_gap of the cluster between two of them."""
+    more than _SLA_DOWN_GAP between two of them."""
     import time
     now = int(time.time())
-    cid = getattr(mgr, 'id', None)
-    down = _SLA_DOWN_SINCE.setdefault(cid, {})
+    down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
     for key in read:
         down.pop(key, None)
-    gap = _sla_down_gap(cid) if unread else _SLA_DOWN_GAP
     for u in unread:
         key = (u.get('storage'), None if u.get('shared') else u.get('node'))
         first, last = down.get(key) or (now, now)
-        if now - last > gap:
+        if now - last > _SLA_DOWN_GAP:
             first = now
         down[key] = (first, now)
         u['since'] = first
     return unread
+
+
+def _sla_nothing_read(mgr):
+    """A scan that read nothing of the cluster, not even its node list. Every node and store
+    found failing went on failing as far as anyone can tell, so each count that still runs
+    (last found failing no more than _SLA_DOWN_GAP ago) runs on as if this scan had found it
+    so too. None is dropped, nothing was read, and none starts, nothing was found failing
+    either. A count that already ended stays ended: the next scan that finds it failing starts
+    it anew, as it would have without this one."""
+    import time
+    now = int(time.time())
+    down = _SLA_DOWN_SINCE.get(getattr(mgr, 'id', None)) or {}
+    for key, (first, last) in list(down.items()):
+        if now - last <= _SLA_DOWN_GAP:
+            down[key] = (first, now)
 
 
 def _sla_lapsed(unread, max_age, now):

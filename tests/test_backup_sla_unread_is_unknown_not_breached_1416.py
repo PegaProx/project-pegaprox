@@ -23,15 +23,17 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      that found it down with at most 30 minutes between two of them make one count: the alert
      loop scans every ten minutes, while a cluster whose SLA page is opened now and then is not
      seen in between, and a node found down on two page opens a day apart may have been up.
-     The loop skips a rule in its cooldown, scan and all, so on a cluster an enabled SLA rule
-     scans the gap is twice the cooldown plus ten minutes when that is longer: a lapsed outage
-     fires again after each cooldown and is never counted anew by it.
+     The loop scans the cluster of an SLA rule also while the rule is held back by its cooldown,
+     only the alert waits, so a lapsed outage fires again after each cooldown and is never
+     counted anew by it, also when the cooldown is lowered meanwhile. A scan that could not
+     even read the node list keeps each count that runs going, and starts or ends none.
      The strict rule, on purpose: one node or store still within the target keeps every guest
      without a recent backup unknown, also while another has lapsed (_sla_judge says why)
 
 MK Dec 2026
 """
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -428,12 +430,11 @@ def test_a_gap_of_more_than_30_minutes_between_two_scans_that_found_a_store_down
     assert 'backups on pbs not readable for 24 h' in sent[0]['message'], sent[0]['message']
 
 
-def test_a_scan_30_minutes_after_the_last_that_found_a_store_down_keeps_its_count(db, clock):
-    # the alert loop keeps a scan ten minutes at most and ticks every minute: outside a
-    # cooldown its scans of a store that stays down are never further apart than the gap that
-    # starts a new count. No rule here, so no cooldown either
+def test_a_scan_30_minutes_after_the_last_that_found_a_store_down_keeps_its_count(clock):
+    # the alert loop keeps a scan ten minutes at most and ticks every minute, also while the
+    # rule is in its cooldown: its scans of a store that stays down are never further apart
+    # than the gap that starts a new count
     assert cl._SLA_DOWN_GAP == 3 * al._SLA_SCAN_TTL == 30 * 60
-    assert cl._sla_down_gap(CID) == cl._SLA_DOWN_GAP
     mgr = SimpleNamespace(id=CID)
 
     def since(seconds):
@@ -464,56 +465,106 @@ def _store(cooldown, *rules):
     assert save_server_settings({'alert_cooldown': cooldown})
 
 
-def test_a_cooldown_of_hours_never_counts_a_lapsed_outage_anew_it_fires_after_each(db, clock, monkeypatch):
-    # the alert loop as it runs: a tick every minute, and a rule that fired is skipped for the
-    # alert cooldown of 2 h, its scan with it. pbs answers at first and is down from 1 h on
-    _store(7200, _sla_rule())
+class _Loop:
+    """The alert loop of the active instance under the fake clock: a pass every minute, the real
+    check_and_send_alerts and then the real process_alert_lifecycle, the cooldown kept from pass
+    to pass, the rules, the settings and the incidents in their real stores. It keeps the alerts
+    sent and the resolved notes (seconds, message), the last evaluation of each pass and the
+    passes that asked the cluster for its node list, which each scan does first."""
+
+    def __init__(self, monkeypatch, clock, mgr, pve):
+        self.clock, self.pve = clock, pve
+
+        class _Now(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(clock.at[0], timezone.utc).replace(tzinfo=None)
+        # when an incident fired last and when it is resolved go by this clock too
+        monkeypatch.setattr(al, 'datetime', _Now)
+        monkeypatch.setattr(al, 'cluster_managers', {CID: mgr})
+        monkeypatch.setattr(al, '_alert_last_sent', {})
+        self.sent, self.resolved, self.reasons, self.scans = [], [], {}, []
+        monkeypatch.setattr(al, 'dispatch_alert', self._dispatch)
+        monkeypatch.setattr(al, '_record_eval', lambda alert_id, **f: self.reasons.__setitem__(self._at(), f.get('reason') or ''))
+
+    def _at(self):
+        return self.clock.at[0] - NOW
+
+    def _dispatch(self, rule, data, *a):
+        (self.resolved if data.get('event') == 'resolved' else self.sent).append((self._at(), data['message']))
+        return ['email'], True, 'ok', ''
+
+    def run(self, start, end, each=None):
+        """A pass every minute from `start` to `end` hours, both in; each(seconds) before it."""
+        for s in range(round(start * 3600), round(end * 3600) + 1, 60):
+            self.clock(seconds=s)
+            if each:
+                each(s)
+            before = len(self.pve.calls)
+            al.check_and_send_alerts()
+            al.process_alert_lifecycle()
+            if '/nodes' in self.pve.calls[before:]:
+                self.scans.append(s)
+
+    def fired(self):
+        return [s for s, _ in self.sent]
+
+
+def _incidents():
+    """(triggered, resolved) of each incident in the store."""
+    from pegaprox.core.db import get_db
+    return [tuple(r) for r in get_db().conn.cursor().execute(
+        'SELECT triggered_at, resolved_at FROM active_alerts ORDER BY triggered_at').fetchall()]
+
+
+def _pbs_down_from_1_h(monkeypatch, clock, cooldown):
+    """The reported setup under the loop: every guest backs up to pbs, which answers at first.
+    One rule 'backup_sla_compliance_pct < 90' with a note once it is resolved, and the alert
+    cooldown. The caller makes pbs fail from 1 h on."""
+    _store(cooldown, _sla_rule(notify_resolved=True))
     pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)])
     mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
-    monkeypatch.setattr(al, 'cluster_managers', {CID: mgr})
-    monkeypatch.setattr(al, '_alert_last_sent', {})
-    monkeypatch.setattr(al, 'active_mutes', lambda: [])
-    monkeypatch.setattr(al, '_upsert_active_alert', lambda *a, **k: None)
-    sent, reasons, scanned = [], {}, []
-    monkeypatch.setattr(al, 'dispatch_alert', lambda rule, data, *a: sent.append(
-        (clock.at[0] - NOW, data['message'])) or (['email'], True, 'ok', ''))
-    monkeypatch.setattr(al, '_record_eval', lambda alert_id, **f: reasons.__setitem__(clock.at[0] - NOW, f.get('reason') or ''))
-    for s in range(0, 31 * 3600 + 1, 60):
-        clock(seconds=s)
-        pve.pbs_fails = s >= 3600
-        calls = len(pve.calls)
-        al.check_and_send_alerts()
-        if len(pve.calls) > calls:
-            scanned.append(s)
-    assert all('backup SLA unknown' in reasons[s] for s in range(3600, 25 * 3600, 60)), reasons
-    # 24 h after the first scan that found pbs down, and again after each cooldown: the hours
-    # no scan ran while the rule was held back do not start a new count
-    assert [s / 3600 for s, _ in sent] == [25, 27, 29, 31], sent
-    for (_, message), hours in zip(sent, (24, 26, 28, 30)):
-        assert f'(backups on pbs not readable for {hours} h, longer than the target)' in message, message
-    for fired in (25, 27, 29):
-        held = range(fired * 3600 + 60, (fired + 2) * 3600, 60)
-        assert all(reasons[s].startswith('cooldown') for s in held), fired
-        assert not [s for s in scanned if s in held], fired
-    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + 31 * 3600)
+    return _Loop(monkeypatch, clock, mgr, pve), pve
 
 
-@pytest.mark.parametrize('cooldown,gap', [(60, 30 * 60), (300, 30 * 60), (600, 30 * 60), (900, 40 * 60),
-                                          (7200, 4 * 3600 + 600), (86400, 48 * 3600 + 600)])
-def test_the_gap_on_a_cluster_an_sla_rule_scans_is_twice_the_cooldown_and_the_time_a_scan_is_kept(db, clock, cooldown, gap):
+def _one_open_incident(loop):
+    return loop.resolved == [] and len(_incidents()) == 1 and _incidents()[0][1] is None
+
+
+@pytest.mark.parametrize('cooldown', [7200, 86400])
+def test_a_lapsed_outage_fires_again_after_each_cooldown_and_is_never_counted_anew(db, clock, monkeypatch, cooldown):
+    # a rule that fired is held back for the alert cooldown of 2 h or a day; pbs is down from 1 h
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, cooldown)
+    hours = cooldown // 3600
+    end = 25 + 2 * hours
+    loop.run(0, end, lambda s: setattr(pve, 'pbs_fails', s >= 3600))
+    assert all('backup SLA unknown' in loop.reasons[s] for s in range(3600, 25 * 3600, 60)), loop.reasons
+    # 24 h after the first scan that found pbs down, and again after each cooldown
+    assert loop.fired() == [h * 3600 for h in (25, 25 + hours, end)], loop.sent
+    for (_, message), down in zip(loop.sent, (24, 24 + hours, end - 1)):
+        assert f'(backups on pbs not readable for {down} h, longer than the target)' in message, message
+    # only the alert waits out the cooldown: the cluster is scanned on, never ten minutes without
+    for fired in (25, 25 + hours):
+        assert all(loop.reasons[s].startswith('cooldown') for s in range(fired * 3600 + 60, (fired + hours) * 3600, 60)), fired
+    assert max(b - a for a, b in zip(loop.scans, loop.scans[1:])) <= 600, loop.scans
+    # one incident, open all along: no resolved note while pbs is down
+    assert _one_open_incident(loop), (loop.resolved, _incidents())
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + end * 3600)
+
+
+@pytest.mark.parametrize('cooldown', [300, 7200, 86400])
+def test_the_gap_is_30_minutes_whatever_the_cooldown_of_the_sla_rule_that_watches_the_cluster(db, clock, cooldown):
     _store(cooldown, _sla_rule())
-    assert cl._sla_down_gap(CID) == gap == max(cl._SLA_DOWN_GAP, 2 * cooldown + al._SLA_SCAN_TTL)
     mgr = SimpleNamespace(id=CID)
 
     def since(seconds):
         clock(seconds=seconds)
         return cl._sla_since(mgr, (), [{'storage': 'pbs', 'node': 'pve2', 'error': 'HTTP 500', 'shared': True}])[0]['since']
     assert since(0) == NOW
-    assert since(gap) == NOW
-    assert since(2 * gap) == NOW
+    assert since(30 * 60) == NOW
     # a second more is a new count, and that one goes on as well
-    assert since(3 * gap + 1) == NOW + 3 * gap + 1
-    assert since(4 * gap + 1) == NOW + 3 * gap + 1
+    assert since(60 * 60 + 1) == NOW + 60 * 60 + 1
+    assert since(90 * 60 + 1) == NOW + 60 * 60 + 1
 
 
 def _outage(pve, state, what, down):
@@ -748,11 +799,15 @@ def test_the_page_counts_a_node_down_from_the_first_scan_that_found_it_down_not_
     assert body['summary']['compliance_pct'] == 50.0
 
 
-def test_a_page_opened_a_day_after_the_last_scan_that_found_a_node_down_counts_it_anew(api, seed, clock):
-    # the reported setup (pbs runs on pve2) on a cluster without an SLA alert rule, which is
-    # scanned only when its SLA page is opened: the page is opened while pve2 reboots, pve2
-    # comes back, and the page is next opened 30 h later while pve2 reboots again. No scan saw
-    # pve2 or pbs in between, they were not down for 30 h
+@pytest.mark.parametrize('cooldown', [None, 300, 7200, 86400])
+def test_a_page_opened_a_day_after_the_last_scan_that_found_a_node_down_counts_it_anew(api, seed, clock, cooldown):
+    # the reported setup (pbs runs on pve2) on a cluster only its SLA page scans: one without an
+    # SLA alert rule, or one with a rule on an HA standby, which runs no alert loop, whatever the
+    # alert cooldown is. The page is opened while pve2 reboots, pve2 comes back, and the page is
+    # next opened 30 h later while pve2 reboots again. No scan saw pve2 or pbs in between, they
+    # were not down for 30 h
+    if cooldown:
+        _store(cooldown, _sla_rule())
     user = seed.user('root_admin', role='admin')
 
     def page():
@@ -770,12 +825,17 @@ def test_a_page_opened_a_day_after_the_last_scan_that_found_a_node_down_counts_i
     assert cl._SLA_DOWN_SINCE[CID] == {(None, 'pve2'): (at, at), ('pbs', None): (at, at)}
 
 
-def test_a_page_opened_more_than_30_minutes_after_the_last_counts_anew_where_no_sla_rule_scans(api, seed, clock):
-    # the alert cooldown is 2 h, but no enabled SLA rule scans this cluster: one is of another
-    # cluster, one is switched off, one is on a node, one on the CPU. Only its page scans it
-    _store(7200, _sla_rule('other', cluster='c-other'), _sla_rule('off', enabled=False),
-           _sla_rule('node', target_type='node', target_id='pve1'), _sla_rule('cpu', metric='cpu'))
-    assert cl._sla_down_gap(CID) == cl._SLA_DOWN_GAP
+@pytest.mark.parametrize('rules', [
+    # none of them scans this cluster: one is of another cluster, one is switched off, one is on
+    # a node, one on the CPU
+    (_sla_rule('other', cluster='c-other'), _sla_rule('off', enabled=False),
+     _sla_rule('node', target_type='node', target_id='pve1'), _sla_rule('cpu', metric='cpu')),
+    # one that does, on an HA standby, which runs no alert loop
+    (_sla_rule(metric='backup_sla_breached_pct', operator='>', threshold=0),),
+], ids=['no SLA rule of the cluster', 'an SLA rule of the cluster'])
+def test_a_page_opened_more_than_30_minutes_after_the_last_counts_anew_whatever_rules_there_are(api, seed, clock, rules):
+    # the alert cooldown is 2 h, and only the page scans this cluster
+    _store(7200, *rules)
     user = seed.user('root_admin', role='admin')
     # the reported setup, pbs runs on pve2, which reboots each time the page is opened
     pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 2)], pbs_fails=True)
@@ -790,23 +850,5 @@ def test_a_page_opened_more_than_30_minutes_after_the_last_counts_anew_where_no_
     assert page(30 * 60) == (unknown, (NOW, NOW + 30 * 60))
     # 31 minutes after: pve2 may have been up in between, it is not an hour down, the target
     assert page(61 * 60) == (unknown, (NOW + 61 * 60, NOW + 61 * 60))
-
-
-def test_a_page_opened_long_after_the_last_counts_anew_also_where_an_sla_rule_with_a_long_cooldown_scans(api, seed, clock):
-    # a rule scans this cluster, the alert cooldown is 2 h: two scans of one count may lie
-    # 4 h 10 min apart, the gap the alert loop leaves while the rule is held back
-    _store(7200, _sla_rule(metric='backup_sla_breached_pct', operator='>', threshold=0))
-    assert cl._sla_down_gap(CID) == 2 * 7200 + al._SLA_SCAN_TTL
-    user = seed.user('root_admin', role='admin')
-    pve = _Pve(offline=('pve2',), pbs=[_pbs(100, 2), _pbs(101, 2)], pbs_fails=True)
-    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve2')], target=4)
-
-    def page(hours):
-        clock(hours)
-        body = api.as_user(user).get(f'/api/clusters/{CID}/backup-sla').get_json()
-        return _states(body), cl._SLA_DOWN_SINCE[CID][(None, 'pve2')]
-    assert page(0) == ({'100': 'unknown', '101': 'unknown'}, (NOW, NOW))
-    # 5 h later, longer than that gap: a new count, not 5 h down against a target of 4 h
-    assert page(5) == ({'100': 'unknown', '101': 'unknown'}, (NOW + 5 * 3600, NOW + 5 * 3600))
-    # 4 h after that, within the gap: one count of 4 h, the target
-    assert page(9) == ({'100': 'no-backup', '101': 'no-backup'}, (NOW + 5 * 3600, NOW + 9 * 3600))
+    # and 5 h after that a new count again, not 5 h down against the target of 1 h
+    assert page(361 * 60) == (unknown, (NOW + 361 * 60, NOW + 361 * 60))
