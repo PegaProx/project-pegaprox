@@ -133,7 +133,7 @@ def test_a_password_that_is_no_string_is_refused(api, seed, password):
     _m, transport = _pve(api)
     r = _callers(api, seed)['admin'].post(URL, json=_body(password=password, ssh_public_keys=KEY))
     assert r.status_code == 400, r.get_data(as_text=True)
-    assert 'string' in r.get_json()['error']
+    assert 'string' in r.get_json()['error'] and r.get_json()['code'] == 'INVALID_CREATE'
     assert transport.sent == []
 
 

@@ -9,7 +9,8 @@
 - keepattrs and idmap were dropped without a word below PVE 9.2, although pve-container
   6.1.2 and 6.1.6 (PVE 9.1.6 and 9.1.12) take them. The node's pve-container decides now,
   and a node without them refuses the create with the reason instead of losing the values.
-- A root password shorter than PVE's minimum of 5 was a raw 400 at the very end.
+- A root password shorter than PVE's minimum of 5 was a raw 400 at the very end. The route
+  refuses it first, with code INVALID_CREATE like the other create refusals.
 """
 import types
 
@@ -142,4 +143,6 @@ def test_the_route_says_so_before_anything_else(api, seed):
     r = api.as_user(seed.user('root', role='admin')).post(f'/api/clusters/{CID}/nodes/n1/lxc',
                                                          json=dict(CT, password='abc'))
     assert r.status_code == 400 and '5 characters' in r.get_json()['error']
+    # with the code of every other create refusal, the wizard and API callers go by it
+    assert r.get_json()['code'] == 'INVALID_CREATE', r.get_json()
     m.create_container.assert_not_called()

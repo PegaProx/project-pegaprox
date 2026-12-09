@@ -14787,11 +14787,12 @@ def create_container_api(cluster_id, node):
         return _serr
 
     # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
-    # An empty password counts as none, one PVE would not set as given is refused.
-    from pegaprox.core.manager import ct_root_credentials
+    # An empty password counts as none, one PVE would not set as given is refused, with the
+    # code of the other create refusals (ct_create_params raises the same one as CreateRefused)
+    from pegaprox.core.manager import ct_root_credentials, CreateRefused
     _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
     if _ct_err:
-        return jsonify({'error': _ct_err}), 400
+        return jsonify({'error': _ct_err, 'code': CreateRefused.code}), 400
     if not _ct_pw and not _ct_keys:
         return jsonify({'error': 'Set a root password or an SSH public key for the container'}), 400
 
