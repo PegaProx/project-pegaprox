@@ -17,8 +17,10 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      a scan that missed a store is read again after 90 s (or ten times what it took), a
      complete one is kept ten minutes
   e) route: the same guests are "unknown", left out of compliance_pct, the node is in unread
-  f) unknown lasts at most the target: a backup server or node not read for longer than that
-     holds no guest back, and the alert says what has not been read for how long
+  f) unknown lasts at most the target: a backup server or node that has not answered for longer
+     than that holds no guest back, and the alert says what has not been read for how long. The
+     count starts at the first scan that found it down, never at its last read: the hours no
+     scan ran (a cluster whose SLA page is opened now and then) are no hours it was down
 
 MK Dec 2026
 """
@@ -35,9 +37,9 @@ NOW = int(time.time())
 
 
 @pytest.fixture(autouse=True)
-def _nothing_read_before(monkeypatch):
-    # when each store and node was last read is kept while the process runs
-    monkeypatch.setattr(cl, '_SLA_SEEN', {}, raising=False)
+def _nothing_down_before(monkeypatch):
+    # since when each store and node has not answered is kept while the process runs
+    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {})
 
 
 @pytest.fixture
@@ -333,14 +335,16 @@ def test_a_backup_server_down_for_longer_than_the_target_fires_again(tick, clock
     mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
     sent, seen = tick(mgr)
     assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
-    # then it goes down: within the target its guests are unknown, it may only be rebooting
+    # then it goes down, and the scan an hour later finds it so: within the target its guests
+    # are unknown, it may only be rebooting
     pve.pbs_fails = True
-    clock(23)
-    sent, seen = tick(mgr)
-    assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (sent, seen)
-    # 25 h after it was last read it still does not answer: no backup of any guest was seen for
-    # longer than the target, which is the outage the alert is there for
-    clock(25)
+    for hours in (1, 24):
+        clock(hours)
+        sent, seen = tick(mgr)
+        assert sent == [] and 'backup SLA unknown' in seen.get('reason', ''), (hours, sent, seen)
+    # 25 h after a scan first found it down it still does not answer: no backup of any guest was
+    # seen for longer than the target, which is the outage the alert is there for
+    clock(26)
     sent, seen = tick(mgr)
     assert [a['current_value'] for a in sent] == [0.0], seen
     assert '(backups on pbs not readable for 25 h, longer than the target)' in sent[0]['message'], sent[0]['message']
@@ -451,15 +455,41 @@ def test_the_route_still_says_breached_and_no_backup_when_everything_was_read(ap
     assert body['summary']['compliance_pct'] == round(100 / 3, 1)
 
 
-
 @pytest.mark.parametrize('hours,states', [(2, {'100': 'unknown', '101': 'unknown'}),
                                           (25, {'100': 'no-backup', '101': 'breached'})])
 def test_the_route_holds_guests_back_for_a_store_not_read_for_at_most_the_target(api, admin, monkeypatch, hours, states):
-    # pbs was last read `hours` ago and does not answer now; 101 has an older backup on pve1
-    monkeypatch.setattr(cl, '_SLA_SEEN', {CID: {('pbs', None): int(time.time()) - hours * 3600}}, raising=False)
+    # a scan first found pbs not answering `hours` ago, and it does not now; 101 has an older
+    # backup on pve1
+    monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {CID: {('pbs', None): int(time.time()) - hours * 3600}})
     pve = _Pve(pbs_fails=True, local={'pve1': [_local(101, 30)]})
     _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve1')])
     body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
     assert _states(body) == states
     # pbs is still listed as not read, in the same shape
     assert body['unread'] == [{'storage': 'pbs', 'node': 'pve2', 'error': 'HTTP 500'}], body['unread']
+
+
+def test_the_page_counts_a_node_down_from_the_first_scan_that_found_it_down_not_from_its_last_read(api, seed, clock):
+    # a cluster without an SLA alert rule is scanned only when its SLA page is opened
+    user = seed.user('root_admin', role='admin')
+
+    def page():
+        # a session of its own at the hour the clock is set to
+        return api.as_user(user).get(f'/api/clusters/{CID}/backup-sla').get_json()
+    pve = _Pve(pbs=[_pbs(100, 2)], local={'pve2': [_local(101, 1)]})
+    _route_cluster(api, pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    assert _states(page()) == {'100': 'ok', '101': 'ok'}
+    # two days later the page is opened while pve2 reboots: the hours no scan ran are no hours
+    # pve2 was down, 101 may well have a backup of an hour on it
+    pve.offline.add('pve2')
+    pve.pbs = [_pbs(100, 2, at=48)]
+    clock(48)
+    body = page()
+    assert _states(body) == {'100': 'ok', '101': 'unknown'}, body
+    assert body['summary']['compliance_pct'] == 100.0
+    # opened again 25 h later, pve2 is still down: a scan found it so 25 h ago, longer than the target
+    pve.pbs = [_pbs(100, 2, at=73)]
+    clock(73)
+    body = page()
+    assert _states(body) == {'100': 'ok', '101': 'no-backup'}, body
+    assert body['summary']['compliance_pct'] == 50.0

@@ -3674,27 +3674,33 @@ def _sla_offline(mgr, listed):
 
 # MK Dec 2026 (#1416) - a backup server that stays down kept every guest unknown, and so the
 # alert quiet, for as long as it was down: the very outage the alert is there for. So this
-# process keeps, per cluster, when each node and store was last read or first found not
-# answering, keyed (store, node): (None, node) for a node, (store, None) for a shared store
-_SLA_SEEN = {}
+# process keeps, per cluster, since when each node and store has not answered: the first
+# scan that found it failing stamps it, the next scan that reads it drops the stamp.
+# Counting from the last read instead made the hours no scan ran count as down: a cluster
+# without an SLA alert rule is only scanned when its SLA page is opened, and a node that
+# reboots now, two days after the page was last open, read as lapsed at once.
+# Keyed (store, node): (None, node) for a node, (store, node) for the own store of a node,
+# (store, None) for a shared store
+_SLA_DOWN_SINCE = {}
 
 
 def _sla_since(mgr, read, unread):
-    """Notes the keys in `read` as read now and gives each `unread` entry since: when it was
-    last read, or first found not answering."""
+    """Drops the stamp of each key in `read` and gives each `unread` entry since: when a scan
+    first found it not answering after it was last read."""
     import time
     now = int(time.time())
-    seen = _SLA_SEEN.setdefault(getattr(mgr, 'id', None), {})
+    down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
     for key in read:
-        seen[key] = now
+        down.pop(key, None)
     for u in unread:
-        u['since'] = seen.setdefault((u.get('storage'), None if u.get('shared') else u.get('node')), now)
+        u['since'] = down.setdefault((u.get('storage'), None if u.get('shared') else u.get('node')), now)
     return unread
 
 
 def _sla_lapsed(unread, max_age, now):
-    """The entries of `unread` not read for longer than the target: they hold no guest back,
-    whose backups went unseen as long as the target allows."""
+    """The entries of `unread` that have not answered for the target or longer: they hold no
+    guest back, whose backups went unseen as long as the target allows (the same bound as a
+    guest's own backup, which is breached at an age of the target)."""
     return [u for u in unread if now - u.get('since', now) >= max_age * 3600]
 
 
