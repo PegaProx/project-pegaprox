@@ -1810,10 +1810,23 @@ def _good(results):
     return sorted(n for n, r in results.items() if r.get('ok'))
 
 
+def _install_said(run, name, results):
+    """Logs what the installer said beside its answer (what node bundles before 13 left in
+    /var/lib/pegaprox: moved over, or left where another user than root can change it), each
+    note once with the nodes that said it. Other results carry no notes."""
+    by = {}
+    for n, r in sorted(results.items()):
+        for said in (r or {}).get('notes') or ():
+            by.setdefault(said, []).append(n)
+    for said, ns in by.items():
+        run.log(name, 'ok', f"{', '.join(ns)}: {said}")
+
+
 def _require(run, name, results, what):
     bad = [f"{n}: {r.get('error') or 'failed'}" for n, r in sorted(results.items()) if not r.get('ok')]
     if not results:
         raise nodejobs.StepFailed(name, f'{what}: no node to run it on')
+    _install_said(run, name, results)
     if bad:
         raise nodejobs.StepFailed(name, f'{what} failed on ' + '; '.join(bad))
     run.log(name, 'ok', f"{what}: {', '.join(sorted(results))}")
@@ -3401,6 +3414,7 @@ def run_scripts_update(run, plan):
         # installer answers unchanged
         fstab = {s['storeid']: ocfs2_files.datastore_files(d['name'], s)[1] for s in d['datastores']}
         res = _install(shells, sorted(shells), files=files, fstab_set=fstab)
+        _install_said(run, 'files', res)
         done = []
         for n, r in sorted(res.items()):
             if r.get('ok'):
