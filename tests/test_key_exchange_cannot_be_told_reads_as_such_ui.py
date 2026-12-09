@@ -5,6 +5,11 @@ reverse proxy" for every null. The server now also answers null where it cannot 
 OpenSSL configuration the way OpenSSL does (reason_code groups_unknown): that one reads as
 "cannot be told" with its reason, and the proxy one stays as it was.
 
+Since an ECDHParameters line narrows only the HTTPS PegaProx serves, the served and the
+outgoing one can differ, and without a proxy only the served one has a row. The notes below
+the rows go by the rows shown: "offered first" only beside a post-quantum row, and the hint
+for OpenSSL 3.5 only where an older OpenSSL is the reason.
+
 The block of the built bundle runs in node with React.createElement and t() stood in for.
 MK Dec 2026
 """
@@ -27,6 +32,14 @@ PROXY = {'post_quantum': None, 'group': None, 'library': None, 'reason': 'a reve
 PQ = {'post_quantum': True, 'group': 'X25519MLKEM768', 'library': 'OpenSSL 3.5.6 7 Apr 2026', 'reason': '',
       'reason_code': '', 'reason_args': {}}
 SSH = {'post_quantum': True, 'method': 'mlkem768x25519-sha256', 'reason': '', 'reason_code': '', 'reason_args': {}}
+NARROWED = {'post_quantum': False, 'group': None, 'library': 'OpenSSL 3.5.6 7 Apr 2026',
+            'reason': '/etc/ssl/openssl.cnf sets the TLS groups to secp384r1, without X25519MLKEM768',
+            'reason_code': 'groups_config', 'reason_args': {'file': '/etc/ssl/openssl.cnf', 'groups': 'secp384r1'}}
+OLD = {'post_quantum': False, 'group': None, 'library': 'OpenSSL 3.0.13 30 Jan 2024',
+       'reason': 'OpenSSL 3.0.13 30 Jan 2024 has no ML-KEM; it takes OpenSSL 3.5 or newer',
+       'reason_code': 'openssl_old', 'reason_args': {'library': 'OpenSSL 3.0.13 30 Jan 2024'}}
+SSH_OLD = {'post_quantum': False, 'method': None, 'reason': 'paramiko 4.0.0 has no mlkem768x25519-sha256',
+           'reason_code': 'paramiko_old', 'reason_args': {'version': '4.0.0'}}
 
 
 def _lines(status):
@@ -66,3 +79,24 @@ def test_the_reverse_proxy_in_front_still_reads_as_the_proxy():
 def test_behind_a_proxy_a_configuration_that_cannot_be_read_says_so_for_the_https_to_the_nodes():
     lines = _lines({'https': PROXY, 'https_out': UNKNOWN, 'ssh': SSH})
     assert 'kexHttps: kexByProxy' in lines and 'kexHttpsOut: kexUnknown (kexWhyGroupsUnknown)' in lines, lines
+
+
+def test_a_served_https_that_is_post_quantum_gets_no_hint_for_the_hidden_outgoing_one():
+    # Groups without the hybrid, an ECDHParameters line with it: the row says post-quantum
+    lines = _lines({'https': PQ, 'https_out': NARROWED, 'ssh': SSH})
+    assert 'kexHttps: kexPostQuantum (X25519MLKEM768)' in lines and 'kexPeerFallback' in lines, lines
+    assert 'kexHttpsHint' not in lines and not any('kexHttpsOut' in ln for ln in lines), lines
+
+
+def test_offered_first_is_said_only_beside_a_row_that_is_post_quantum():
+    # ECDHParameters narrows the served HTTPS, the outgoing one keeps the hybrid but has no row
+    lines = _lines({'https': NARROWED, 'https_out': PQ, 'ssh': SSH_OLD})
+    assert 'kexHttps: kexClassicalOnly (kexWhyGroupsConfig)' in lines and 'kexSshHint' in lines, lines
+    assert 'kexPeerFallback' not in lines and 'kexHttpsHint' not in lines, lines
+
+
+def test_the_hint_for_openssl_3_5_stays_where_an_older_openssl_is_the_reason():
+    lines = _lines({'https': OLD, 'https_out': OLD, 'ssh': SSH})
+    assert 'kexHttps: kexClassicalOnly (kexWhyOpensslOld)' in lines and 'kexHttpsHint' in lines, lines
+    lines = _lines({'https': PROXY, 'https_out': OLD, 'ssh': SSH})
+    assert 'kexHttpsOut: kexClassicalOnly (kexWhyOpensslOld)' in lines and 'kexHttpsHint' in lines, lines
