@@ -1492,8 +1492,9 @@ def vm_create_params(vm_config, vmid):
     # VirtIO SCSI single. qemu-server ignores it on any other controller and says so at each start
     threads = ('virtio', 'scsi') if scsi_hw == 'virtio-scsi-single' else ('virtio',)
 
-    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what, fld):
-        # fld('size') is the body field of this disk: disk_size, additional_disks[0].size
+    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what, fld, get):
+        # fld('size') is the body field of this disk: disk_size, additional_disks[0].size;
+        # get('ro') the value of one of its advanced options
         opts = []
         if fmt:
             opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format', fld('format'))}")
@@ -1506,6 +1507,7 @@ def vm_create_params(vm_config, vmid):
         # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
         if ssd and on_bus in ('scsi', 'sata', 'ide'):
             opts.append('ssd=1')
+        opts += _drive_advanced(get, on_bus, what, fld)
         head = (f"{_storage_id(store, f'{what} storage', fld('storage'))}:"
                 f"{new_volume_size(size, f'{what} size', fld('size'))}")
         return ','.join([head] + opts)
@@ -1513,7 +1515,7 @@ def vm_create_params(vm_config, vmid):
     first = lambda name: 'storage' if name == 'storage' else f'disk_{name}'
     data[f'{bus}0'] = drive(storage, _given(cfg, 'disk_size', '32'), cfg.get('disk_format'),
                             cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
-                            cfg.get('disk_ssd'), bus, 'Disk', first)
+                            cfg.get('disk_ssd'), bus, 'Disk', first, lambda name: cfg.get(f'disk_{name}'))
     data.fields[f'{bus}0'] = 'disk_'
 
     # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's). ide2 is the CD drive
@@ -1532,7 +1534,8 @@ def vm_create_params(vm_config, vmid):
                                 fld('type'))
         data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, _given(add, 'size', '32'),
                                          add.get('format'), add.get('cache'), add.get('discard', True),
-                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}', fld)
+                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}', fld,
+                                         add.get)
         data.fields[f'{add_type}{idx}'] = f'additional_disks[{n - 2}].'
         counters[add_type] = idx + 1
     # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
@@ -1617,6 +1620,60 @@ def vm_create_params(vm_config, vmid):
     if cfg.get('start'):
         data['start'] = '1'
     return data
+
+
+QEMU_AIO = ('io_uring', 'native', 'threads')
+# a limit as PVE's disk dialog takes it: MB/s from 1 with up to three decimals, operations
+# per second from 10. QEMU refuses a burst without its limit or below it
+_DISK_LIMITS = (('mbps_rd', 'Read limit'), ('mbps_wr', 'Write limit'),
+                ('iops_rd', 'Read operations limit'), ('iops_wr', 'Write operations limit'))
+_MBPS = re.compile(r'[0-9]+(?:\.[0-9]{1,3})?')
+
+
+def _disk_limit(value, key, what, field):
+    """(number, text) of a bandwidth or IOPS limit"""
+    if key.startswith('iops'):
+        n = _whole(value, f'{what} (operations/s)', 10, 10 ** 9 - 1, field)
+        return n, str(n)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        num = None
+    elif isinstance(value, str):
+        num = float(value.strip()) if _MBPS.fullmatch(value.strip()) else None
+    else:
+        num = float(value) if round(value, 3) == value else None
+    if num is None or not 1 <= num < 10 ** 7:
+        raise CreateRefused(f'{what} (MB/s) must be a number from 1, with up to three decimals', field)
+    return num, f'{num:.3f}'.rstrip('0').rstrip('.')
+
+
+def _drive_advanced(get, on_bus, what, fld):
+    """The options of a new disk from the Advanced part of PVE's disk dialog: read-only (SCSI and
+    VirtIO Block only), out of backups or replication, async IO, bandwidth and IOPS limits with
+    their bursts"""
+    opts = []
+    if get('ro'):
+        if on_bus not in ('scsi', 'virtio'):
+            raise CreateRefused(f'{what}: read-only takes a SCSI or VirtIO Block disk', fld('ro'))
+        opts.append('ro=1')
+    for key in ('backup', 'replicate'):
+        if get(key) in (False, 0, '0'):
+            opts.append(f'{key}=0')
+    if get('aio'):
+        opts.append(f"aio={_one_of(get('aio'), QEMU_AIO, f'{what} async IO', fld('aio'))}")
+    for key, label in _DISK_LIMITS:
+        limit, burst = get(key), get(f'{key}_max')
+        if limit not in (None, ''):
+            num, text = _disk_limit(limit, key, f'{what} {label.lower()}', fld(key))
+            opts.append(f'{key}={text}')
+        if burst in (None, ''):
+            continue
+        if limit in (None, ''):
+            raise CreateRefused(f'{what}: a burst needs its limit ({key})', fld(f'{key}_max'))
+        top, text = _disk_limit(burst, key, f'{what} {label.lower()} burst', fld(f'{key}_max'))
+        if top < num:
+            raise CreateRefused(f'{what}: a burst is at least its limit ({key})', fld(f'{key}_max'))
+        opts.append(f'{key}_max={text}')
+    return opts
 
 
 def _cpu_flags(value):

@@ -14912,6 +14912,11 @@ def create_vm_api(cluster_id, node):
     pattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the
     VM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out
     as cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).
+
+    Disk options, on the first disk as disk_<name> and on each of 'additional_disks' as
+    <name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'
+    (io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),
+    'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).
     """
     return _create_guest(cluster_id, node, 'qemu')
 
