@@ -26,7 +26,8 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      The loop scans the cluster of an SLA rule also while the rule is held back by its cooldown,
      only the alert waits, so a lapsed outage fires again after each cooldown and is never
      counted anew by it, also when the cooldown is lowered meanwhile. A scan that could not
-     even read the node list keeps each count that runs going, and starts or ends none.
+     even read the node list (or one of a paused cluster) keeps each count that runs going,
+     and starts or ends none, for 2 h at most: a day without a view joins no two outages.
      The strict rule, on purpose: one node or store still within the target keeps every guest
      without a recent backup unknown, also while another has lapsed (_sla_judge says why)
 
@@ -47,8 +48,10 @@ NOW = int(time.time())
 
 @pytest.fixture(autouse=True)
 def _nothing_down_before(monkeypatch):
-    # since when each store and node has not answered is kept while the process runs
+    # since when each store and node has not answered is kept while the process runs, and so is
+    # since when nothing of a cluster was read
     monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {})
+    monkeypatch.setattr(cl, '_SLA_NOTHING_READ_SINCE', {})
 
 
 @pytest.fixture
@@ -679,6 +682,95 @@ def test_a_scan_that_read_nothing_keeps_each_count_that_runs_going_and_starts_or
                                        ('local', 'pve1'): (NOW - 5 * 3600, NOW - 31 * 60)}
     cl._sla_nothing_read(SimpleNamespace(id='c-other'))
     assert 'c-other' not in cl._SLA_DOWN_SINCE
+
+
+def test_a_scan_that_read_nothing_keeps_the_counts_going_for_2_hours_at_most(clock):
+    mgr = SimpleNamespace(id=CID)
+
+    def since(seconds):
+        clock(seconds=seconds)
+        return cl._sla_since(mgr, (), [{'storage': 'pbs', 'node': 'pve2', 'error': 'HTTP 500', 'shared': True}])[0]['since']
+    assert since(0) == NOW
+    # the node list is not read from the next minute on, a scan every minute up to 3 h
+    for s in range(60, 3 * 3600 + 1, 60):
+        clock(seconds=s)
+        cl._sla_nothing_read(mgr)
+    # the first of them ran at 0:01 h, the count ran on for 2 h after it and no longer
+    assert cl._SLA_DOWN_SINCE[CID] == {('pbs', None): (NOW, NOW + 2 * 3600 + 60)}
+    # so it ended by the gap: pbs found down at 3 h is a new count
+    assert since(3 * 3600) == NOW + 3 * 3600
+    # that scan read the node list, and a new stretch with nothing read keeps the counts going again
+    clock(seconds=3 * 3600 + 60)
+    cl._sla_nothing_read(mgr)
+    assert cl._SLA_DOWN_SINCE[CID] == {('pbs', None): (NOW + 3 * 3600, NOW + 3 * 3600 + 60)}
+
+
+def _blind(mgr, pve, how):
+    """A switch for nothing of the cluster being read: its node list does not answer, or it is
+    paused in PegaProx, which takes its manager off the cluster (no node status) and refuses
+    each of its API calls. The alert loop scans a paused cluster all the same."""
+    if how == 'node list not read':
+        return lambda on: setattr(pve, 'nodes_fail', on)
+    from pegaprox.core.manager import ClusterPaused
+    status, mgr.config.paused = mgr.get_node_status, False
+
+    def session():
+        if mgr.config.paused is True:
+            raise ClusterPaused(f'cluster {CID} is paused in PegaProx')
+        return SimpleNamespace(get=pve.get)
+    mgr._create_session = session
+    mgr.get_node_status = lambda: {} if mgr.config.paused is True else status()
+    return lambda on: setattr(mgr.config, 'paused', on)
+
+
+@pytest.mark.parametrize('how', ['node list not read', 'cluster paused'])
+def test_a_day_with_nothing_read_joins_no_two_reboots_into_one_count(db, clock, monkeypatch, how):
+    # the reported setup, cooldown 5 minutes: pve2 runs pbs and reboots from 0:00 to 0:10 h and
+    # again from 30:00 to 30:10 h, backups are written all along. Nothing of the cluster is read
+    # from 0:05 to 30:05 h: pve2 was up in between, it was not down for 30 h
+    _store(300, _sla_rule(notify_resolved=True))
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)])
+    mgr, state = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    blind = _blind(mgr, pve, how)
+    loop = _Loop(monkeypatch, clock, mgr, pve)
+    kept, counted = {}, {}
+
+    def each(s):
+        pve.pbs = [_pbs(100, 2, at=s / 3600), _pbs(101, 2, at=s / 3600)]
+        rebooting = s < 600 or 30 * 3600 <= s < 30 * 3600 + 600
+        pve.offline = {'pve2'} if rebooting else set()
+        state['online'] = {'pve1'} if rebooting else {'pve1', 'pve2'}
+        pve.pbs_fails = rebooting
+        blind(300 <= s < 30 * 3600 + 300)
+        if s == 30 * 3600 + 300:
+            kept.update(cl._SLA_DOWN_SINCE[CID])
+        if s == 30 * 3600 + 360:
+            counted.update(cl._SLA_DOWN_SINCE[CID])
+    loop.run(0, 30.5, each)
+    assert loop.sent == [] and loop.resolved == [] and _incidents() == [], (loop.sent, loop.resolved)
+    assert 'backup SLA unknown' in loop.reasons[30 * 3600 + 300], loop.reasons[30 * 3600 + 300]
+    # the scan of 0:04 h is kept 90 s, the first that read nothing ran at 0:06 h: both counts ran
+    # on for 2 h after it, then ended by the gap
+    assert kept == {(None, 'pve2'): (NOW, NOW + 2 * 3600 + 360), ('pbs', None): (NOW, NOW + 2 * 3600 + 360)}, kept
+    # the first scan that read the cluster again counts from itself
+    at = NOW + 30 * 3600 + 300
+    assert counted == {(None, 'pve2'): (at, at), ('pbs', None): (at, at)}, counted
+    assert cl._SLA_DOWN_SINCE[CID] == {}
+
+
+def test_a_cluster_paused_for_40_minutes_keeps_the_count_of_a_lapsed_outage(db, clock, monkeypatch):
+    # as a node list not read for 40 minutes: within the cooldown of 2 h after the alert of 29 h
+    loop, pve = _pbs_down_from_1_h(monkeypatch, clock, 7200)
+    blind = _blind(al.cluster_managers[CID], pve, 'cluster paused')
+
+    def each(s):
+        pve.pbs_fails = s >= 3600
+        blind(30 * 3600 <= s < 30 * 3600 + 40 * 60)
+    loop.run(0, 31, each)
+    assert loop.fired() == [h * 3600 for h in (25, 27, 29, 31)], loop.sent
+    assert '(backups on pbs not readable for 30 h, longer than the target)' in loop.sent[-1][1], loop.sent[-1]
+    assert _one_open_incident(loop), (loop.resolved, _incidents())
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + 31 * 3600)
 
 
 def _outage(pve, state, what, down):

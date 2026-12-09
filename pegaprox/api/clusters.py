@@ -3690,14 +3690,21 @@ _SLA_DOWN_SINCE = {}
 # cluster only its page scans (no SLA rule, alerts off, or on an HA standby, which runs no
 # loop) counts over page opens no more than this apart, two far apart are never one count
 _SLA_DOWN_GAP = 30 * 60
+# how long a cluster none of whose scans reads even its node list keeps its counts running
+# (_sla_nothing_read): long enough for a restart of the PVE API or a short network cut, short
+# enough that a day without a view never joins two outages into one
+_SLA_NOTHING_READ_MAX = 2 * 3600
+# cluster id -> since when no scan has read its node list
+_SLA_NOTHING_READ_SINCE = {}
 
 
 def _sla_since(mgr, read, unread):
     """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
     first found it not answering, of the scans since its last read that found it so with no
-    more than _SLA_DOWN_GAP between two of them."""
+    more than _SLA_DOWN_GAP between two of them. Only a scan that read the node list gets here."""
     import time
     now = int(time.time())
+    _SLA_NOTHING_READ_SINCE.pop(getattr(mgr, 'id', None), None)
     down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
     for key in read:
         down.pop(key, None)
@@ -3715,12 +3722,17 @@ def _sla_nothing_read(mgr):
     """A scan that read nothing of the cluster, not even its node list. Every node and store
     found failing went on failing as far as anyone can tell, so each count that still runs
     (last found failing no more than _SLA_DOWN_GAP ago) runs on as if this scan had found it
-    so too. None is dropped, nothing was read, and none starts, nothing was found failing
-    either. A count that already ended stays ended: the next scan that finds it failing starts
-    it anew, as it would have without this one."""
+    so too, up to _SLA_NOTHING_READ_MAX after the first scan that read nothing. None is dropped,
+    nothing was read, and none starts, nothing was found failing either. A count that already
+    ended stays ended: the next scan that finds it failing starts it anew, as it would have
+    without this one. Past that time none is kept running, each ends by the gap: a node found
+    rebooting before and again after a day without a view was not down all day."""
     import time
     now = int(time.time())
-    down = _SLA_DOWN_SINCE.get(getattr(mgr, 'id', None)) or {}
+    cid = getattr(mgr, 'id', None)
+    if now - _SLA_NOTHING_READ_SINCE.setdefault(cid, now) > _SLA_NOTHING_READ_MAX:
+        return
+    down = _SLA_DOWN_SINCE.get(cid) or {}
     for key, (first, last) in list(down.items()):
         if now - last <= _SLA_DOWN_GAP:
             down[key] = (first, now)
