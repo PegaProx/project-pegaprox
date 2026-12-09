@@ -1734,6 +1734,12 @@ def ha_create_plan(mgr, node, kind, cfg, params):
     return ('post', None)
 
 
+def create_ha_answer(plan):
+    """What a create preview says of the HA plan: {'how': 'param'|'post'|None, 'group': ''}"""
+    how, group = plan if plan else (None, None)
+    return {'how': how, 'group': group or ''}
+
+
 def ha_add_new_guest(mgr, sid, group, start):
     """Adds a guest the create just made to HA, in the state PVE's own create gives it: started
     only when the create starts it. Returns the warning for the caller, None when it went in."""
@@ -17386,8 +17392,18 @@ echo "AGENT_INSTALLED_OK"
         
         return templates
     
-    def create_vm(self, node: str, vm_config: Dict) -> Dict[str, Any]:
-        
+    def _session_post(self, session):
+        """A POST through `session` that reads like _api_post, for a create on a root@pam login"""
+        def post(url, data=None):
+            response = session.post(url, data=data, timeout=self.api_timeout)
+            self._auto_capture_upid(response)
+            return response
+        return post
+
+    def create_vm(self, node: str, vm_config: Dict, session=None, dry_run=False) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for what only root@pam may set.
+        dry_run: every check, and the parameters that would go to PVE ('params') with the HA
+        plan ('ha'), without anything written on the node or in PVE"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -17421,12 +17437,16 @@ echo "AGENT_INSTALLED_OK"
             fill = ocfs2_fill.config_refusal(self, self.id, data)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            if dry_run:
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha)}
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
             # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
             # on the node first; anything that does not work out goes to PVE's own allocation
             from pegaprox.core import ocfs2_subclusters
-            response, subdisks = ocfs2_subclusters.create(self, self.id, node, vmid, url, data)
+            response, subdisks = ocfs2_subclusters.create(
+                self, self.id, node, vmid, url, data,
+                post=self._session_post(session) if session is not None else None)
             sub = {'ocfs2_subclusters': subdisks} if subdisks else {}
             
             if response.status_code == 200:
@@ -17450,8 +17470,9 @@ echo "AGENT_INSTALLED_OK"
             return {'success': False, 'error': str(e)}
     
     
-    def create_container(self, node: str, ct_config: Dict, session=None) -> Dict[str, Any]:
-        """session: posts the create through it, a root@pam one for flags only root@pam may set"""
+    def create_container(self, node: str, ct_config: Dict, session=None, dry_run=False) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for flags only root@pam may set.
+        dry_run: as create_vm's, the root password stays in 'params' for the caller to hide"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -17480,13 +17501,12 @@ echo "AGENT_INSTALLED_OK"
             fill = ocfs2_fill.config_refusal(self, self.id, data)
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
+            if dry_run:
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha)}
 
             self.logger.info(f"Creating container {vmid} on {node}")
-            if session is not None:
-                response = session.post(url, data=data, timeout=self.api_timeout)
-                self._auto_capture_upid(response)
-            else:
-                response = self._api_post(url, data=data)
+            post = self._session_post(session) if session is not None else self._api_post
+            response = post(url, data=data)
             
             if response.status_code == 200:
                 task_data = response.json()
