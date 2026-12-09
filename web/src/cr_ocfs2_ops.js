@@ -1970,14 +1970,14 @@
                     {s.state === 'none' && <span className="cr-muted">{t('ocfs2LocksNone')}</span>}
                     {s.state === 'nostats' && <span className="cr-muted">{t('ocfs2LocksNoStats')}</span>}
                     {s.state === 'waiting' && (
-                        <CrBadge tone={crOcsLockTone(s.oldest)}>
-                            {crFill(t('ocfs2LocksWaiting'), { n: s.waiting || 1, s: crOcAge(s.oldest) !== null ? crOcAge(s.oldest) : '?', node: s.node || '?' })}
+                        <CrBadge tone={crOcsLockTone(s.oldest)}
+                            title={crFill(t('ocfs2LocksWaiting'), { n: s.waiting || 1, s: crOcAge(s.oldest) !== null ? crOcAge(s.oldest) : '?', node: s.node || '?' })}>
+                            {crFill(t('ocfs2LocksWaitingShort'), { n: s.waiting || 1 })}
                         </CrBadge>
                     )}
                     {s.state === 'waiting' && live && s.node && (
-                        <CrButton className="cr-btn-xs" icon={<Icons.Search />} onClick={() => setOpen(true)} data-cr-oc-locks-explain={ds.storeid}>
-                            {t('ocfs2LocksExplain')}
-                        </CrButton>
+                        <CrButton className="cr-btn-xs" icon={<Icons.Search />} onClick={() => setOpen(true)} data-cr-oc-locks-explain={ds.storeid}
+                            title={t('ocfs2LocksExplain')} aria-label={t('ocfs2LocksExplain')} />
                     )}
                     {open && <CrOcLocksDialog clusterId={clusterId} storeid={ds.storeid} node={s.node} onClose={() => setOpen(false)} />}
                 </span>

@@ -896,6 +896,160 @@
             return h ? `${h}:${two(m)}:${two(n % 60)}` : `${m}:${two(n % 60)}`;
         }
 
+        // the heartbeat from the look: the worst heartbeat item; not known while a node or the look
+        // could not be read, which never reads as fine
+        function crOcHeartbeat(d) {
+            const hb = crOcList(d.items).filter(i => /^(heartbeat_|o2cb_not_running$)/.test(String(i.code || '')));
+            if (hb.some(i => i.severity === 'critical')) return 'critical';
+            if (hb.some(i => i.severity === 'warning')) return 'warning';
+            const nodes = d.nodes && typeof d.nodes === 'object' ? Object.values(d.nodes) : [];
+            if (d.state === 'unknown' || d.state === 'pending' || d.stale || !nodes.length || nodes.some(n => !n || !n.readable)) return 'unknown';
+            return 'ok';
+        }
+
+        // where a datastore is mounted, per node of its domain: true, false, or null where the
+        // status does not say (no look yet). mounted_on names the nodes read with it mounted; a
+        // node the look could not read, or whose mounts it did not read (mounts_unread), is
+        // missing from it as well, which is no "not mounted"
+        function crOcMounts(d, ds) {
+            const on = Array.isArray(ds.mounted_on) ? ds.mounted_on : null;
+            const unread = Array.isArray(ds.mounts_unread) ? ds.mounts_unread : [];
+            const nodes = d.nodes && typeof d.nodes === 'object' ? d.nodes : {};
+            return Object.keys(nodes).sort(crCompare).map(n => {
+                const read = !!nodes[n] && nodes[n].readable === true && !unread.includes(n);
+                return { node: n, on: !on ? null : on.includes(n) ? true : read ? false : null };
+            });
+        }
+
+        // --- the view: what the tiles, the tabs and the attention line say ---------------------------
+
+        // the kind of a running job as a phrase for "A job runs on this cluster: {kind}."; a kind
+        // without a word reads as the server names it
+        const CR_OC_JOB_KIND = {
+            'domain-create': 'ocfs2KindDomainCreate', 'domain-delete': 'ocfs2KindDomainDelete',
+            'datastore-create': 'ocfs2KindDatastoreCreate', 'datastore-import': 'ocfs2KindDatastoreImport',
+            'datastore-delete': 'ocfs2KindDatastoreDelete', 'datastore-mount': 'ocfs2KindDatastoreMount',
+            'datastore-rescan': 'ocfs2KindDatastoreRescan', 'datastore-grow': 'ocfs2KindDatastoreGrow',
+            'datastore-evacuate': 'ocfs2KindDatastoreEvacuate', 'datastore-fsck': 'ocfs2KindDatastoreFsck',
+            'datastore-slots': 'ocfs2KindDatastoreSlots', 'datastore-options': 'ocfs2KindDatastoreOptions',
+            'domain-options': 'ocfs2KindDomainOptions', 'scripts-update': 'ocfs2KindScriptsUpdate',
+            'heartbeat-add': 'ocfs2KindHeartbeatAdd', 'heartbeat-release': 'ocfs2KindHeartbeatRelease',
+            'regions-apply': 'ocfs2KindRegionsApply', 'node-add': 'ocfs2KindNodeAdd', 'node-remove': 'ocfs2KindNodeRemove',
+            'node-dead': 'ocfs2KindNodeDead', 'maint-leave': 'ocfs2KindMaintLeave', 'maint-rejoin': 'ocfs2KindMaintRejoin',
+            'maint-packages': 'ocfs2KindMaintPackages', 'dead-time': 'ocfs2KindDeadTime', 'guests-recover': 'ocfs2KindGuestsRecover',
+            'kernel-qualify': 'ocfs2KindKernelQualify', 'kernel-guard': 'ocfs2KindKernelGuard', 'aio-fix': 'ocfs2KindAioFix',
+            'guest-timeouts': 'ocfs2KindGuestTimeouts',
+        };
+        const crOcKindWord = (t, kind) => (Object.prototype.hasOwnProperty.call(CR_OC_JOB_KIND, kind) ? t(CR_OC_JOB_KIND[kind]) : String(kind || ''));
+
+        // the topic of a finding, by how its code starts
+        const CR_OC_TOPIC = [
+            [/^(heartbeat_|hb_|region|o2cb|failed_bit)/, 'ocfs2TopicHeartbeat'],
+            [/^(kernel|kq_|guard)/, 'ocfs2TopicKernel'],
+            [/^(paths_|san_|multipath|mtu|o2net|iscsi|net)/, 'ocfs2TopicNetwork'],
+            [/^(datastore_|preallocation|images_|snapshot|space_reclaim|fill|slots|fsck|lun_|journal|localalloc)/, 'ocfs2TopicDatastores'],
+            [/^(guest|aio|ha_)/, 'ocfs2TopicGuests'],
+            [/^(node_|pve|cluster_|domain_|maint|scripts|packages)/, 'ocfs2TopicNodes'],
+        ];
+        function crOcTopic(code) {
+            const c = typeof code === 'string' ? code : '';
+            const hit = CR_OC_TOPIC.find(x => x[0].test(c));
+            return hit ? hit[1] : 'ocfs2TopicOther';
+        }
+
+        // the findings of a look, one row per severity, code and datastore with the nodes that
+        // reported it; an item without a code stays alone. What the look could not read comes last
+        const CR_OC_ATTENTION = ['refusal', 'critical', 'warning'];
+        function crOcHealthRows(d) {
+            const rows = [];
+            const by = {};
+            crOcList(d && d.items).forEach((i, n) => {
+                const code = typeof i.code === 'string' ? i.code : '';
+                const sev = Object.prototype.hasOwnProperty.call(CR_OC_SEV_RANK, i.severity) ? i.severity : 'info';
+                const storage = typeof i.storage === 'string' ? i.storage : '';
+                const key = code ? `${sev}|${code}|${storage}` : `item-${n}`;
+                let r = by[key];
+                if (!r) {
+                    r = by[key] = { key, code, sev, storage, nodes: [], msgs: [], head: crOcCodeKey(code), topic: crOcTopic(code) };
+                    rows.push(r);
+                }
+                const node = typeof i.node === 'string' ? i.node : '';
+                if (node && !r.nodes.includes(node)) r.nodes.push(node);
+                r.msgs.push({ node, text: String(i.message || code || '') });
+            });
+            crOcList(d && d.unknown).forEach((u, n) => {
+                const node = typeof u.node === 'string' ? u.node : '';
+                rows.push({ key: `unread-${n}`, code: 'unread', sev: 'unread', storage: '', nodes: node ? [node] : [],
+                            msgs: [{ node: '', text: [u.what, u.node, u.why].filter(Boolean).join(' · ') }], head: '', topic: 'ocfs2TopicOther' });
+            });
+            const rank = (r) => (r.sev === 'unread' ? 4 : CR_OC_SEV_RANK[r.sev]);
+            rows.forEach(r => r.nodes.sort());
+            return rows.sort((a, b) => rank(a) - rank(b) || (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0)
+                                       || (a.head || a.code).localeCompare(b.head || b.code));
+        }
+
+        // the figures of the six tiles. A figure the status does not carry stays null, never 0;
+        // the parts of cr_ocfs2_ops.js add theirs where that file is in the bundle
+        function crOcSummary(d, rows) {
+            const num = (v) => (Number.isFinite(v) ? v : null);
+            const items = crOcList(d && d.items);
+            const stores = crOcList(d && d.datastores).filter(s => s.storeid).map(s => crOcStore(d, s));
+            const sized = stores.filter(s => num(s.size_bytes) !== null && s.size_bytes > 0 && num(s.used_bytes) !== null);
+            const size = sized.length && sized.length === stores.length ? sized.reduce((x, s) => x + s.size_bytes, 0) : null;
+            const used = size !== null ? sized.reduce((x, s) => x + s.used_bytes, 0) : null;
+            const look = [];
+            let bad = false;
+            let warn = false;
+            stores.forEach(s => {
+                const off = !!s.offline && typeof s.offline === 'object';
+                const missing = crOcMounts(d, s).some(m => m.on === false);
+                if (s.locked === true || off) bad = true;
+                if (missing || crOcProvisionedOf(s).high || items.some(i => i.storage === s.storeid
+                    && (i.code === 'preallocation_exposes_writes' || i.code === 'images_growing'))) warn = true;
+                if (s.locked === true || off || missing) look.push(s.storeid);
+            });
+            const members = typeof crOcsMembers === 'function' ? crOcsMembers(d)
+                : Object.keys((d && d.nodes) || {}).map(n => ({ node: n, readable: !!d.nodes[n] && d.nodes[n].readable === true }));
+            const hb = typeof crOcsHeartbeat === 'function' ? crOcsHeartbeat(d) : null;
+            const worst = hb ? hb.reduce((w, n) => (n.worst !== null && (w === null || n.worst > w) ? n.worst : w), null) : null;
+            const dead = crOcDeadTimeOf(d);
+            const deadMs = hb ? hb.map(n => n.deadMs).find(x => x !== null) : null;
+            const regions = typeof crOcsRegions === 'function' ? crOcsRegions(d) : null;
+            const kn = typeof crOcsKernelNodes === 'function' ? crOcsKernelNodes(d) : null;
+            const attention = (rows || []).filter(r => CR_OC_ATTENTION.includes(r.sev));
+            return {
+                stores: { n: stores.length, size, used, pct: size ? (used * 100) / size : null, look, tone: bad ? 'error' : warn ? 'warning' : '' },
+                nodes: { read: members.filter(m => m.readable).length, all: members.length,
+                         unread: members.filter(m => !m.readable).map(m => m.node).sort(), out: crOcNamed(d, 'maint_node_out') },
+                heartbeat: { state: crOcHeartbeat(d), worst,
+                             seconds: dead && dead.seconds != null ? dead.seconds : deadMs ? Math.round(deadMs / 1000) : null },
+                regions: regions ? { count: regions.count, max: regions.max, arrays: regions.arrays.length, tolerance: regions.tolerance,
+                                     verdict: regions.verdict } : null,
+                kernels: kn ? { tested: kn.nodes.filter(r => r.state === 'tested').length, all: kn.nodes.length, unchecked: crOcUnchecked(kn.nodes) } : null,
+                health: { attention: attention.length, notes: (rows || []).filter(r => r.sev === 'info').length,
+                          worst: attention.some(r => r.sev !== 'warning') ? 'error' : attention.length ? 'warning' : '' },
+            };
+        }
+
+        // the tabs a domain shows: Datastores, Nodes, Heartbeat and Health always, the others when
+        // their section has something to show or to offer. o: { full, mine, gate, can }
+        function crOcTabList(d, o) {
+            const can = (o && o.can) || {};
+            const gate = (o && o.gate) || {};
+            const full = !!(o && o.full);
+            const mine = !!(o && o.mine);
+            const aio = d && d.aio && typeof d.aio === 'object' ? d.aio : null;
+            const hints = typeof crOcsHints === 'function' ? crOcsHints(d) : [];
+            const kernels = (typeof crOcsKernelNodes === 'function' && !!crOcsKernelNodes(d)) || (can.kernels === true && full && d.managed === true)
+                || typeof (d && d.kernel_pin_guard) === 'boolean';
+            const guests = (aio && (crOcList(aio.pending).length > 0 || crOcFixedByGuest(aio.fixed_recently).length > 0)) || hints.length > 0
+                || (mine && can.timeouts === true);
+            const settings = mine && ((!!d.options && typeof d.options === 'object')
+                || (gate.domain === true && !crOcList(d.datastores).filter(s => s.storeid).length));
+            return ['oc-datastores', 'oc-nodes', 'oc-heartbeat', kernels && 'oc-kernels', guests && 'oc-guests', 'oc-health',
+                    settings && 'oc-settings'].filter(Boolean);
+        }
+
         // --- the parts ----------------------------------------------------------------------------
 
         // the sections and dialogs of cr_ocfs2_ops.js, looked up where they render: a bundle built
@@ -2633,37 +2787,18 @@
             );
         }
 
-        // --- the status of one domain ---------------------------------------------------------------
+        // --- one domain -------------------------------------------------------------------------------
 
-        // the heartbeat from the look: the worst heartbeat item; not known while a node or the look
-        // could not be read, which never reads as fine
-        function crOcHeartbeat(d) {
-            const hb = crOcList(d.items).filter(i => /^(heartbeat_|o2cb_not_running$)/.test(String(i.code || '')));
-            if (hb.some(i => i.severity === 'critical')) return 'critical';
-            if (hb.some(i => i.severity === 'warning')) return 'warning';
-            const nodes = d.nodes && typeof d.nodes === 'object' ? Object.values(d.nodes) : [];
-            if (d.state === 'unknown' || d.state === 'pending' || d.stale || !nodes.length || nodes.some(n => !n || !n.readable)) return 'unknown';
-            return 'ok';
-        }
+        // controls inside a row that opens on a click keep their clicks and keys. React carries the
+        // events of a portal (a menu, a dialog) up its own tree, so this covers those as well
+        const crOcCellStop = { onClick: e => e.stopPropagation(), onKeyDown: e => e.stopPropagation() };
 
-        // where a datastore is mounted, per node of its domain: true, false, or null where the
-        // status does not say (no look yet). mounted_on names the nodes read with it mounted; a
-        // node the look could not read, or whose mounts it did not read (mounts_unread), is
-        // missing from it as well, which is no "not mounted"
-        function crOcMounts(d, ds) {
-            const on = Array.isArray(ds.mounted_on) ? ds.mounted_on : null;
-            const unread = Array.isArray(ds.mounts_unread) ? ds.mounts_unread : [];
-            const nodes = d.nodes && typeof d.nodes === 'object' ? d.nodes : {};
-            return Object.keys(nodes).sort(crCompare).map(n => {
-                const read = !!nodes[n] && nodes[n].readable === true && !unread.includes(n);
-                return { node: n, on: !on ? null : on.includes(n) ? true : read ? false : null };
-            });
-        }
-
-        // the actions of a datastore behind one button. The list goes on the page body: the
-        // scrolling table would cut it off. A scroll or a resize closes it, as a click beside it does.
-        // Where it would run past the bottom of the window it opens above the button, before it shows
-        function CrOcMenu({ id, items }) {
+        // the actions of a datastore behind one button: a kebab in its row, "Actions" in its panel.
+        // The list goes on the page body: the scrolling table would cut it off. A scroll or a resize
+        // closes it, as a click beside it does. Where it would run past the bottom of the window it
+        // opens above the button, before it shows. An item may be disabled, with a title, and carry
+        // data-* attributes (hook) for its button
+        function CrOcMenu({ id, items, button = 'kebab' }) {
             const { t } = useTranslation();
             const [at, setAt] = useState(null);
             const btn = useRef(null);
@@ -2689,12 +2824,20 @@
                 const r = btn.current ? btn.current.getBoundingClientRect() : null;
                 setAt(r ? { top: Math.round(r.bottom + 4), right: Math.max(8, Math.round(window.innerWidth - r.right)) } : { top: 8, right: 8 });
             };
+            const toggle = () => (at ? setAt(null) : open());
             return (
-                <span className="cr-menu-anchor" data-cr-oc-menu={id}>
-                    <button type="button" ref={btn} className="cr-icon-btn" aria-haspopup="true" aria-expanded={!!at} title={t('moreActions')}
-                        aria-label={t('moreActions')} onClick={() => (at ? setAt(null) : open())} data-cr-oc-menu-open={id}>
-                        <span className="cr-ico" aria-hidden="true"><Icons.MoreVertical /></span>
-                    </button>
+                <span className="cr-menu-anchor" data-cr-oc-menu={id} {...crOcCellStop}>
+                    {button === 'label' ? (
+                        <button type="button" ref={btn} className="cr-btn cr-btn-default cr-btn-xs" aria-haspopup="true" aria-expanded={!!at}
+                            onClick={toggle} data-cr-oc-menu-open={id}>
+                            {t('actions')}<span className="cr-ico" aria-hidden="true"><Icons.ChevronDown /></span>
+                        </button>
+                    ) : (
+                        <button type="button" ref={btn} className="cr-icon-btn" aria-haspopup="true" aria-expanded={!!at} title={t('moreActions')}
+                            aria-label={t('moreActions')} onClick={toggle} data-cr-oc-menu-open={id}>
+                            <span className="cr-ico" aria-hidden="true"><Icons.MoreVertical /></span>
+                        </button>
+                    )}
                     {at && ReactDOM.createPortal(
                         <>
                             <div className="cr-click-away" onClick={() => setAt(null)} />
@@ -2703,6 +2846,7 @@
                                 onKeyDown={e => { if (e.key === 'Escape') setAt(null); }}>
                                 {list.map(it => (
                                     <button key={it.k} type="button" role="menuitem" className={`cr-menu-item${it.danger ? ' cr-oc-menu-danger' : ''}`}
+                                        disabled={!!it.disabled} title={it.title} {...(it.hook || {})}
                                         data-cr-oc-action={it.k} onClick={() => { setAt(null); it.onClick(); }}>
                                         {it.icon}<span>{it.label}</span>
                                     </button>
@@ -2715,12 +2859,11 @@
             );
         }
 
-        // one datastore of a domain: what it is set to, how full it is counting the local alloc
-        // windows of its nodes (the lock goes by that), what its disks are promised, where it is
-        // mounted, and its actions. The disks behind the promise are read from the status cache
-        // when their dialog opens, for whoever sees the panel
-        function CrOcStoreRow({ clusterId, d, ds: raw, gate, mine, full, LockCell, onOpen, onChanged }) {
-            const { t } = useTranslation();
+        // what one datastore shows, in its row and in its panel: how full it is counting the local
+        // alloc windows of its nodes (the lock goes by that), what its disks are promised, where it
+        // is mounted, and its actions. The disks behind the promise are read from the status cache
+        // when their dialog opens, for whoever sees the view
+        function crOcStoreView(t, d, raw, gate, mine, onOpen) {
             const ds = crOcStore(d, raw);
             const sid = ds.storeid;
             const mounts = crOcMounts(d, ds);
@@ -2741,6 +2884,8 @@
                 ? crFill(t('ocfs2FillTitle'), { used: crBytes(ds.used_bytes), reserve: fill.reserve != null ? crBytes(fill.reserve) : '?',
                                                  limit: fill.limit != null ? fill.limit : '?' })
                 : Number.isFinite(ds.used_bytes) && Number.isFinite(ds.size_bytes) ? `${crBytes(ds.used_bytes)} / ${crBytes(ds.size_bytes)}` : undefined;
+            // the items CrOcGrowing shows for this storage: thin disks, and images that still grow
+            const risk = crOcList(d.items).filter(i => i.storage === sid && (i.code === 'preallocation_exposes_writes' || i.code === 'images_growing'));
             const ops = (part) => (crOcPart(part) ? () => onOpen({ kind: 'ops', part, d, ds: raw }) : null);
             const act = (k, when, Icon, label, onClick, danger) => (when && onClick ? { k, icon: <Icon className="w-3.5 h-3.5" />, label, onClick, danger } : null);
             const menu = mine ? [
@@ -2757,112 +2902,232 @@
             // was not clean only as a release, with storage.config and the password
             const release = !!off && off.clean === false;
             const again = !!off && !off.running && gate.write && (!release || gate.config);
+            return { raw, ds, sid, mounts, missing, fill, opts, prov, provAt, disks, off, region, others, grown, trim, title, risk, menu, release, again };
+        }
+
+        // the state of a datastore as badges, in this order: locked, thin disks, offline,
+        // overcommitted, heartbeat region. hooks: the row marks each one, its panel shows the same
+        // without them
+        function crOcStateBadges(t, v, hooks) {
+            const { fill, prov, off, region, risk, title } = v;
+            const growing = risk.find(i => i.code === 'images_growing');
+            const one = (k, word, el) => ({ k, word, el: hooks ? <span key={k} data-cr-oc-badge={k}>{el}</span> : <React.Fragment key={k}>{el}</React.Fragment> });
+            const offWord = off ? t(off.running ? 'ocfs2FsckRunsShort' : off.reason === 'slots' ? 'ocfs2DatastoreOfflineSlots' : 'ocfs2DatastoreOffline') : '';
+            return [
+                fill.locked && one('locked', t('ocfs2Locked'), <CrBadge tone="error" title={title}><Icons.Lock className="w-3 h-3" /> {t('ocfs2Locked')}</CrBadge>),
+                risk.length > 0 && one('thin', t(growing ? 'ocfs2GrowingBadge' : 'ocfs2ThinBadge'), (
+                    <CrBadge tone={growing && growing.severity === 'critical' ? 'error' : 'warning'}
+                        title={risk.map(i => (crOcCodeKey(i.code) ? t(crOcCodeKey(i.code)) : String(i.message || i.code))).join('; ')}>
+                        {t(growing ? 'ocfs2GrowingBadge' : 'ocfs2ThinBadge')}
+                    </CrBadge>
+                )),
+                off && one('offline', offWord, <CrBadge tone={off.running ? 'info' : 'warning'}>{offWord}</CrBadge>),
+                prov.over && one('overcommit', t('ocfs2Overcommitted'), (
+                    <CrBadge tone={prov.high ? 'warning' : 'info'}
+                        title={prov.high ? crFill(t('ocfs2OvercommitHigh'), { warn: prov.warn }) : crFill(t('ocfs2OvercommitTitle'), { pct: prov.pct })}>
+                        {t('ocfs2Overcommitted')}
+                    </CrBadge>
+                )),
+                region && one('region', t('ocfs2RegionBadge'), <CrBadge tone="info" dot={false} title={t('ocfs2RegionBadgeTitle')}>{t('ocfs2RegionBadge')}</CrBadge>),
+            ].filter(Boolean);
+        }
+
+        // per-node values in one cell: how many of the nodes, the exceptions by name (two at most),
+        // every node with its word in the title. rows: [{ node, on: true | false | null, word }]
+        function CrOcNodeSum({ rows }) {
+            const { t } = useTranslation();
+            const all = rows.length;
+            if (!all || rows.every(r => r.on !== true && r.on !== false)) return <CrNcMissing />;
+            const on = rows.filter(r => r.on === true).length;
+            const off = rows.filter(r => r.on === false);
+            const odd = off.length ? off : rows.filter(r => r.on !== true);
+            const tone = off.length ? 'warning' : on === all ? 'success' : 'neutral';
             return (
-                <tr data-cr-oc-ds={sid} data-cr-oc-locked={fill.locked ? '1' : '0'}>
-                    <td>
+                <span className="cr-oc-sum" title={rows.map(r => `${r.node}: ${r.word}`).join('\n')}>
+                    <CrBadge tone={tone}>{crFill(t('ocfs2MountedSum'), { on, n: all })}</CrBadge>
+                    {odd.slice(0, 2).map(r => <span key={r.node} className="cr-mono cr-muted">{r.node}</span>)}
+                    {odd.length > 2 && <span className="cr-muted">{`+${odd.length - 2}`}</span>}
+                </span>
+            );
+        }
+
+        // the promise of the disks in one line; the read time or why it is not known in the title
+        function CrOcProvCell({ v }) {
+            const { t } = useTranslation();
+            const { sid, prov, provAt, disks } = v;
+            const unknown = prov.prov == null && prov.count == null;
+            return (
+                <span className="cr-oc-prov" data-cr-oc-provisioned={sid} data-cr-oc-prov-state={unknown ? 'unknown' : prov.stale ? 'stale' : 'ok'}
+                    data-cr-oc-prov-high={prov.high ? '1' : '0'}>
+                    <span className={prov.high ? 'cr-nc-hint cr-nc-hint-warning' : 'cr-muted'}
+                        title={prov.at == null ? prov.why || undefined : crFill(t(prov.stale ? 'ocfs2ProvisionedOld' : 'ocfs2ProvisionedRead'), { at: provAt })}>
+                        {unknown ? t('ocfs2ProvUnknownShort')
+                            : crFill(t('ocfs2ProvShort'), { prov: prov.prov != null ? crBytes(prov.prov) : '?', pct: prov.pct != null ? prov.pct : '?' })}
+                        {prov.stale && <span className="cr-oc-stale" aria-label={crFill(t('ocfs2ProvisionedOld'), { at: provAt })}><Icons.Clock /></span>}
+                    </span>
+                    {disks && (
+                        <span {...crOcCellStop}>
+                            <CrButton variant="ghost" className="cr-btn-xs" icon={<Icons.HardDrive />} onClick={disks} data-cr-oc-disks={sid}
+                                title={`${t('ocfs2Disks')}: ${crFill(t(prov.count === 1 ? 'ocfs2DisksOne' : 'ocfs2DisksN'), { n: prov.count })}`}
+                                aria-label={crFill(t(prov.count === 1 ? 'ocfs2DisksOne' : 'ocfs2DisksN'), { n: prov.count })}>
+                                {prov.count}
+                            </CrButton>
+                        </span>
+                    )}
+                </span>
+            );
+        }
+
+        // the actions in the row: a missing mount or a mount again stays one click away, the rest
+        // is in the menu. Their clicks stay in the cell, a click on the row opens its panel
+        function CrOcStoreActs({ v, gate, mine, onOpen }) {
+            const { t } = useTranslation();
+            const { sid, missing, off, again, release, menu } = v;
+            if (!mine) return null;
+            return (
+                <span className="cr-oc-acts" {...crOcCellStop}>
+                    {gate.write && missing && !off && (
+                        <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-missing={sid} title={t('ocfs2MountMissing')}
+                            onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', form: { storeid: sid }, label: sid })}>
+                            {t('ocfs2MountShort')}
+                        </CrButton>
+                    )}
+                    {again && (
+                        <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-again={sid} data-cr-oc-release={release ? '1' : '0'}
+                            title={t('ocfs2MountAgain')}
+                            onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', label: sid,
+                                                    form: release ? { storeid: sid, release: true } : { storeid: sid },
+                                                    texts: { title: 'ocfs2MountAgainTitle', intro: 'ocfs2MountAgainIntro',
+                                                             warn: release ? 'ocfs2MountReleaseWarn' : '' } })}>
+                            {t('ocfs2MountShort')}
+                        </CrButton>
+                    )}
+                    <CrOcMenu id={sid} items={menu} />
+                </span>
+            );
+        }
+
+        // the panel of one datastore, beside the list: its state and actions, space, mounts, upkeep,
+        // the options its new disks get, and its LUN
+        function CrOcDsPanel({ clusterId, d, v, gate, mine, hints, onOpen, onChanged, onHints }) {
+            const { t } = useTranslation();
+            const { ds, sid, mounts, missing, fill, opts, prov, provAt, off, region, others, grown, trim, title, menu, risk } = v;
+            const bytes = (x) => (Number.isFinite(x) ? crBytes(x) : null);
+            const unknown = prov.prov == null && prov.count == null;
+            const provFull = unknown ? t('ocfs2ProvisionedUnknown')
+                : crFill(t('ocfs2Provisioned'), { prov: prov.prov != null ? crBytes(prov.prov) : '?', size: bytes(ds.size_bytes) || '?',
+                                                  pct: prov.pct != null ? prov.pct : '?', alloc: prov.alloc != null ? crBytes(prov.alloc) : '?',
+                                                  n: prov.count != null ? prov.count : '?' });
+            const provNote = [unknown ? prov.why : crFill(t('ocfs2DsAllocatedNote'), { alloc: prov.alloc != null ? crBytes(prov.alloc) : '?',
+                                                                                        n: prov.count != null ? prov.count : '?' }),
+                              prov.at != null ? crFill(t(prov.stale ? 'ocfs2ProvisionedOld' : 'ocfs2ProvisionedRead'), { at: provAt }) : '']
+                .filter(Boolean).join(' · ');
+            const badges = crOcStateBadges(t, v, false);
+            const upkeep = risk.length > 0 || (!!off && !!off.node && (off.running || off.rc != null)) || grown > 0 || !!trim;
+            const pref = typeof ds.region_pref === 'string' && CR_OC_PREF_WORD[ds.region_pref] ? t(CR_OC_PREF_WORD[ds.region_pref]) : null;
+            const word = (m) => t(m.on === true ? 'ocfs2Mounted' : m.on === false ? 'ocfs2NotMounted' : 'ocfs2MountUnknown');
+            return (
+                <div className="cr-oc-ds-panel" data-cr-oc-ds-panel={sid}>
+                    <div className="cr-oc-ds-top">
+                        <span className="cr-oc-badges">{badges.map(b => b.el)}</span>
+                        <CrOcMenu id={`${sid}:panel`} items={menu} button="label" />
+                    </div>
+                    <CrNcGroup id="oc-ds-space" title={t('ocfs2DsSpace')}>
+                        <CrNcKv id={`oc-ds-space-${sid}`} rows={[
+                            { k: 'size', label: t('size'), value: bytes(ds.size_bytes) },
+                            { k: 'used', label: t('ocfs2DsUsed'), note: fill.effective ? title : '',
+                              value: fill.pct != null ? <CrMeter value={fill.pct} tone={fill.locked ? 'error' : crStoreTone(fill.pct)} title={title} /> : bytes(ds.used_bytes) },
+                            { k: 'limit', label: t('ocfs2DsFillLimit'), value: fill.limit != null ? `${fill.limit} %` : null },
+                            { k: 'prov', label: t('ocfs2ColProvisioned'), note: provNote,
+                              value: unknown ? <span title={provFull}>{t('ocfs2ProvUnknownShort')}</span> : (
+                                  <span title={provFull}>{crFill(t('ocfs2DsProvisionedOf'), { prov: prov.prov != null ? crBytes(prov.prov) : '?',
+                                                                                             size: bytes(ds.size_bytes) || '?', pct: prov.pct != null ? prov.pct : '?' })}</span>
+                              ) },
+                            { k: 'warn', label: t('ocfs2DsWarnAbove'), value: prov.warn != null ? `${prov.warn} %` : null },
+                        ]} />
+                    </CrNcGroup>
+                    <CrNcGroup id="oc-ds-mounts" title={t('ocfs2MountedOn')}>
+                        <table className="corp-datagrid cr-table cr-nn-table" aria-label={t('ocfs2MountedOn')}>
+                            <thead><tr><th>{t('node')}</th><th>{t('status')}</th></tr></thead>
+                            <tbody>
+                                {mounts.map(m => (
+                                    <tr key={m.node} data-cr-oc-mount={m.node} data-on={m.on === true ? '1' : m.on === false ? '0' : ''}>
+                                        <td className="cr-mono">{m.node}</td>
+                                        <td><CrBadge tone={m.on === true ? 'success' : m.on === false ? 'error' : 'neutral'}>{word(m)}</CrBadge></td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                        {missing && mine && gate.write && !off && (
+                            <div className="cr-oc-row">
+                                <CrButton icon={<Icons.Play />} data-cr-oc-ds-mount={sid}
+                                    onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', form: { storeid: sid }, label: sid })}>
+                                    {t('ocfs2DsMountMissing')}
+                                </CrButton>
+                            </div>
+                        )}
+                    </CrNcGroup>
+                    {upkeep && (
+                        <CrNcGroup id="oc-ds-upkeep" title={t('ocfs2DsUpkeep')}>
+                            <div className="cr-oc-stack">
+                                <CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />
+                                {off && off.running && off.node && (
+                                    <CrNcState id={`oc-fsck-${sid}`} kind="info" data-cr-oc-fsck-runs="">
+                                        {crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}
+                                    </CrNcState>
+                                )}
+                                {off && !off.running && off.rc != null && off.node && (
+                                    <CrNcState id={`oc-fsck-${sid}`} kind="warning" data-cr-oc-fsck-ended="">
+                                        {crFill(t('ocfs2FsckEnded'), { node: off.node, rc: off.rc })}
+                                    </CrNcState>
+                                )}
+                                {grown > 0 && (
+                                    <div className="cr-oc-row">
+                                        <span data-cr-oc-grown={sid}><CrBadge tone="info" dot={false}>{crFill(t('ocfs2LunGrown'), { size: crBytes(grown) })}</CrBadge></span>
+                                        {mine && gate.write && !gate.grow && <span className="cr-nc-hint" data-cr-oc-grow-off="">{crFill(t('ocfs2GrowOff'), { size: crBytes(grown) })}</span>}
+                                    </div>
+                                )}
+                                {trim && (
+                                    <span className="cr-muted" data-cr-oc-reclaim={sid}>
+                                        {trim.result === 'unsupported' ? t('ocfs2ReclaimUnsupported') : opts.space_reclaim === 'off' ? t('ocfs2ReclaimOff')
+                                            : trim.last_at ? crFill(t('ocfs2ReclaimLast'), { at: crFmtDate(trim.last_at) || '?', node: trim.last_by || '?',
+                                                                                             bytes: Number.isFinite(trim.last_bytes) ? crBytes(trim.last_bytes) : '?' })
+                                                : t('ocfs2ReclaimNever')}
+                                    </span>
+                                )}
+                            </div>
+                        </CrNcGroup>
+                    )}
+                    <CrNcGroup id="oc-ds-options" title={t('ocfs2DsOptionsGroup')}>
+                        <CrNcKv id={`oc-ds-opts-${sid}`} rows={[
+                            { k: 'snap', label: t('ocfs2Snapshots'),
+                              value: ds.snapshot_mode === 'volume-chain' ? t('ocfs2SnapChainShort') : ds.snapshot_mode === 'internal' ? t('ocfs2SnapInternalShort') : null },
+                            { k: 'prealloc', label: t('ocfs2Prealloc'),
+                              value: opts.preallocation && CR_OC_PREALLOC_WORD[opts.preallocation] ? t(CR_OC_PREALLOC_WORD[opts.preallocation][0]) : null },
+                            { k: 'trim', label: t('ocfs2DsTrim'), value: t(opts.guest_trim ? 'yes' : 'no') },
+                            { k: 'reclaim', label: t('ocfs2ReclaimShort'), value: t(opts.space_reclaim === 'off' ? 'no' : 'yes') },
+                            { k: 'sub', label: t('ocfs2SubclustersShort'), value: t(opts.subclusters ? 'yes' : 'no') },
+                            { k: 'pref', label: t('ocfs2RegionPref'), value: pref },
+                        ]} />
+                        {mine && gate.fill && (
+                            <div className="cr-oc-row">
+                                <CrButton icon={<Icons.Settings />} data-cr-oc-ds-edit={sid} onClick={() => onOpen({ kind: 'options', d, ds: v.raw })}>{t('ocfs2DsEdit')}</CrButton>
+                            </div>
+                        )}
+                    </CrNcGroup>
+                    <CrNcGroup id="oc-ds-lun" title={t('ocfs2DsLun')}>
+                        <CrNcKv id={`oc-ds-lun-${sid}`} rows={[
+                            { k: 'wwid', label: t('ocfs2Wwid'), mono: true, value: typeof ds.wwid === 'string' && ds.wwid ? ds.wwid : null },
+                            { k: 'region', label: t('ocfs2Heartbeat'), value: t(region ? 'ocfs2DsRegionYes' : 'ocfs2DsRegionNo') },
+                            others.length > 0 && { k: 'also', label: t('ocfs2DsAlso'), mono: true, value: others.join(', ') },
+                        ]} />
+                    </CrNcGroup>
+                    {hints > 0 && onHints && (
                         <div className="cr-oc-row">
-                            <span className="cr-mono">{sid}</span>
-                            {others.length > 0 && <span className="cr-muted">{crFill(t('ocfs2AlsoStorages'), { list: others.join(', ') })}</span>}
+                            <CrButton variant="ghost" className="cr-btn-xs" icon={<Icons.Monitor />} onClick={onHints}>{crFill(t('ocfs2DsHintsLink'), { n: hints })}</CrButton>
                         </div>
-                        <span className="cr-oc-badges" data-cr-oc-badges={sid}>
-                            {fill.locked && <span data-cr-oc-badge="locked"><CrBadge tone="error" title={title}><Icons.Lock className="w-3 h-3" /> {t('ocfs2Locked')}</CrBadge></span>}
-                            {prov.over && (
-                                <span data-cr-oc-badge="overcommit">
-                                    <CrBadge tone={prov.high ? 'warning' : 'info'}
-                                        title={prov.high ? crFill(t('ocfs2OvercommitHigh'), { warn: prov.warn }) : crFill(t('ocfs2OvercommitTitle'), { pct: prov.pct })}>
-                                        {t('ocfs2Overcommitted')}
-                                    </CrBadge>
-                                </span>
-                            )}
-                            {off && (
-                                <span data-cr-oc-badge="offline">
-                                    <CrBadge tone={off.running ? 'info' : 'warning'}>
-                                        {t(off.running ? 'ocfs2FsckRunsShort' : off.reason === 'slots' ? 'ocfs2DatastoreOfflineSlots' : 'ocfs2DatastoreOffline')}
-                                    </CrBadge>
-                                </span>
-                            )}
-                            {region && <span data-cr-oc-badge="region"><CrBadge tone="info" dot={false} title={t('ocfs2RegionBadgeTitle')}>{t('ocfs2RegionBadge')}</CrBadge></span>}
-                            {opts.preallocation && CR_OC_PREALLOC_WORD[opts.preallocation] && (
-                                <span data-cr-oc-badge="prealloc"><CrBadge tone="neutral" dot={false}>{t(CR_OC_PREALLOC_WORD[opts.preallocation][0])}</CrBadge></span>
-                            )}
-                            {opts.guest_trim && <span data-cr-oc-badge="trim"><CrBadge tone="neutral" dot={false}>{t('ocfs2GuestTrimShort')}</CrBadge></span>}
-                            {opts.subclusters && (
-                                <span data-cr-oc-badge="subclusters"><CrBadge tone="neutral" dot={false} title={t('ocfs2SubclustersHint')}>{t('ocfs2SubclustersShort')}</CrBadge></span>
-                            )}
-                        </span>
-                        <div className="cr-oc-row" data-cr-oc-provisioned={sid} data-cr-oc-prov-state={prov.prov == null && prov.count == null ? 'unknown' : prov.stale ? 'stale' : 'ok'}
-                            data-cr-oc-prov-high={prov.high ? '1' : '0'}>
-                            <span className={prov.high ? 'cr-nc-hint cr-nc-hint-warning' : 'cr-muted'}
-                                title={prov.at == null ? prov.why || undefined : crFill(t(prov.stale ? 'ocfs2ProvisionedOld' : 'ocfs2ProvisionedRead'), { at: provAt })}>
-                                {prov.prov == null && prov.count == null ? t('ocfs2ProvisionedUnknown')
-                                    : crFill(t('ocfs2Provisioned'), { prov: prov.prov != null ? crBytes(prov.prov) : '?',
-                                                                      size: Number.isFinite(ds.size_bytes) ? crBytes(ds.size_bytes) : '?',
-                                                                      pct: prov.pct != null ? prov.pct : '?', alloc: prov.alloc != null ? crBytes(prov.alloc) : '?',
-                                                                      n: prov.count != null ? prov.count : '?' })}
-                                {prov.stale && ` ${crFill(t('ocfs2ProvisionedOld'), { at: provAt })}`}
-                            </span>
-                            {disks && <CrButton className="cr-btn-xs" icon={<Icons.List />} onClick={disks} data-cr-oc-disks={sid}>{t('ocfs2Disks')}</CrButton>}
-                        </div>
-                        <CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />
-                        {off && off.running && off.node && (
-                            <p className="cr-muted" data-cr-oc-fsck-runs="">{crFill(t('ocfs2FsckRunning'), { node: off.node, at: crFmtDate(off.since) || '?' })}</p>
-                        )}
-                        {off && !off.running && off.rc != null && off.node && (
-                            <p className="cr-muted" data-cr-oc-fsck-ended="">{crFill(t('ocfs2FsckEnded'), { node: off.node, rc: off.rc })}</p>
-                        )}
-                        {grown > 0 && <span className="cr-oc-chip" data-cr-oc-grown={sid}>{crFill(t('ocfs2LunGrown'), { size: crBytes(grown) })}</span>}
-                        {grown > 0 && mine && gate.write && !gate.grow && (
-                            <p className="cr-muted" data-cr-oc-grow-off="">{crFill(t('ocfs2GrowOff'), { size: crBytes(grown) })}</p>
-                        )}
-                        {trim && (
-                            <p className="cr-muted" data-cr-oc-reclaim={sid}>
-                                {trim.result === 'unsupported' ? t('ocfs2ReclaimUnsupported') : opts.space_reclaim === 'off' ? t('ocfs2ReclaimOff')
-                                    : trim.last_at ? crFill(t('ocfs2ReclaimLast'), { at: crFmtDate(trim.last_at) || '?', node: trim.last_by || '?',
-                                                                                     bytes: Number.isFinite(trim.last_bytes) ? crBytes(trim.last_bytes) : '?' })
-                                        : t('ocfs2ReclaimNever')}
-                            </p>
-                        )}
-                    </td>
-                    <td>{ds.snapshot_mode === 'volume-chain' ? t('ocfs2SnapChainShort') : ds.snapshot_mode === 'internal' ? t('ocfs2SnapInternalShort') : <CrNcMissing />}</td>
-                    <td>
-                        {fill.pct != null ? <CrMeter value={fill.pct} tone={fill.locked ? 'error' : crStoreTone(fill.pct)} title={title} />
-                            : Number.isFinite(ds.size_bytes) ? crBytes(ds.size_bytes) : <CrNcMissing />}
-                    </td>
-                    <td>
-                        <span className="cr-oc-chips">
-                            {mounts.map(m => (
-                                <span key={m.node} className="cr-oc-chip" data-on={m.on === true ? '1' : m.on === false ? '0' : ''} data-cr-oc-mount={m.node}
-                                    title={t(m.on === true ? 'ocfs2Mounted' : m.on === false ? 'ocfs2NotMounted' : 'ocfs2MountUnknown')}>{m.node}</span>
-                            ))}
-                        </span>
-                    </td>
-                    {LockCell && (
-                        <td><LockCell clusterId={clusterId} d={d} ds={raw} gate={gate} full={full} onChanged={onChanged}
-                            onExplain={(node) => onOpen({ kind: 'ops', part: 'CrOcLocksDialog', d, ds: raw, node })} /></td>
                     )}
-                    {mine && (
-                        <td>
-                            <span className="cr-oc-row">
-                                {gate.write && missing && !off && (
-                                    <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-missing={sid}
-                                        onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', form: { storeid: sid }, label: sid })}>
-                                        {t('ocfs2MountMissing')}
-                                    </CrButton>
-                                )}
-                                {again && (
-                                    <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-mount-again={sid} data-cr-oc-release={release ? '1' : '0'}
-                                        onClick={() => onOpen({ kind: 'simple', op: 'datastore-mount', label: sid,
-                                                                form: release ? { storeid: sid, release: true } : { storeid: sid },
-                                                                texts: { title: 'ocfs2MountAgainTitle', intro: 'ocfs2MountAgainIntro',
-                                                                         warn: release ? 'ocfs2MountReleaseWarn' : '' } })}>
-                                        {t('ocfs2MountAgain')}
-                                    </CrButton>
-                                )}
-                                <CrOcMenu id={sid} items={menu} />
-                            </span>
-                        </td>
-                    )}
-                </tr>
+                </div>
             );
         }
 
@@ -2955,13 +3220,15 @@
             );
         }
 
-        function CrOcDomain({ clusterId, d, gate, full, onOpen, onJob, onChanged }) {
+        // one domain: its notes, six tiles, what needs attention and its tabs. Every tab stays
+        // mounted while the domain is, a switch only hides the others, so what a section read or
+        // was given stays. The domain's width decides which columns a list starts with
+        function CrOcDomain({ clusterId, d, gate, full, hidden, onOpen, onJob, onChanged }) {
             const { t } = useTranslation();
+            const { user } = useAuth();
             const nodes = Object.keys(d.nodes || {}).sort(crCompare);
             const managed = d.managed === true;
             const mine = managed && full;
-            const st = CR_OC_STATE[d.state] || CR_OC_STATE.unknown;
-            const hb = crOcHeartbeat(d);
             const stores = crOcList(d.datastores).filter(s => s.storeid);
             const aio = d.aio && typeof d.aio === 'object' ? d.aio : null;
             const pending = aio ? crOcList(aio.pending).filter(g => Number.isInteger(Number(g.vmid))) : [];
@@ -2974,7 +3241,6 @@
             // nodes that left the domain for their maintenance, and those whose mark outlived it
             const out = crOcNamed(d, 'maint_node_out');
             const stale = crOcNamed(d, 'maint_marker_stale');
-            const age = Number.isFinite(d.age_s) ? crFill(t('ocfs2CheckedAgo'), { n: Math.max(0, Math.floor(d.age_s / 60)) }) : t('ocfs2NotCheckedYet');
             const name = d.display_name || d.domain;
             const part = { clusterId, d, gate, full, onChanged };
             const Regions = crOcPart('CrOcRegions');
@@ -2986,177 +3252,351 @@
             const LockCell = full ? crOcPart('CrOcLockCell') : null;
             const Timeouts = mine ? crOcPart('CrOcGuestTimeouts') : null;
             const dead = crOcDeadTimeOf(d);
-            const actions = mine ? (
+            const hb = crOcHeartbeat(d);
+
+            const [tab, setTab] = useState('oc-datastores');
+            const [dsOpen, setDsOpen] = useState(null);
+            const [width, setWidth] = useState(0);
+            const box = useRef(null);
+            const lastDs = useRef(null);
+            if (dsOpen) lastDs.current = dsOpen;
+            useEffect(() => {
+                const el = box.current;
+                if (!el || typeof ResizeObserver === 'undefined') return undefined;
+                // a hidden domain measures 0: it keeps the width it had
+                const fit = () => { if (el.clientWidth) setWidth(el.clientWidth); };
+                const ro = new ResizeObserver(fit);
+                ro.observe(el);
+                fit();
+                return () => ro.disconnect();
+            }, []);
+            useEffect(() => { if (hidden) setDsOpen(null); }, [hidden]);
+            const narrow = !width || width < 980;
+
+            const can = typeof crOcsCan === 'function' ? crOcsCan(gate, user) : {};
+            const tabs = crOcTabList(d, { full, mine, gate, can });
+            const current = tabs.includes(tab) ? tab : 'oc-datastores';
+            const go = (id) => { setTab(id); if (id !== 'oc-datastores') setDsOpen(null); };
+            const rows = useMemo(() => crOcHealthRows(d), [d]);
+            const sum = crOcSummary(d, rows);
+            const attention = rows.filter(r => CR_OC_ATTENTION.includes(r.sev));
+            const headOf = (r) => (r.head ? t(r.head) : (r.msgs[0] && r.msgs[0].text) || r.code);
+            const views = stores.map(raw => crOcStoreView(t, d, raw, gate, mine, onOpen));
+            const shown = !hidden && current === 'oc-datastores' && dsOpen ? views.find(v => v.sid === dsOpen) || null : null;
+            const hintsOf = (sid) => (typeof crOcsHints === 'function' ? crOcsHints(d).filter(g => g.storage === sid).reduce((n, g) => n + g.rows.length, 0) : 0);
+
+            // --- tiles: each opens the tab that has the detail
+            const missingText = t('crNsNotReported');
+            const ss = sum.stores;
+            const sn = sum.nodes;
+            const sh = sum.heartbeat;
+            const sr = sum.regions;
+            const sk = sum.kernels;
+            const sa = sum.health;
+            const hbTone = typeof crOcsHbTone === 'function' && sh.worst !== null ? crOcsHbTone(sh.worst) : undefined;
+            const tiles = (
+                <section className="cr-stat-row cr-oc-tiles" data-cr-oc-tiles={d.domain} aria-label={t('crSummary')}>
+                    <CrStat id="oc-stores" label={t('ocfs2Datastores')} value={ss.n}
+                        sub={ss.size !== null ? crFill(t('ocfs2TileStoresSub'), { size: crBytes(ss.size), pct: Math.round(ss.pct) }) : ss.n ? missingText : null}
+                        note={ss.look.length ? crFill(t('ocfs2TileStoresNote'), { list: ss.look.join(', ') }) : null}
+                        title={ss.look.length ? crFill(t('ocfs2TileStoresNote'), { list: ss.look.join(', ') }) : undefined} tone={ss.tone || undefined} meter={ss.pct} meterTone={ss.pct !== null ? crStoreTone(ss.pct) : undefined}
+                        onClick={() => go('oc-datastores')} />
+                    <CrStat id="oc-nodes" label={t('ocfs2TileNodes')} value={sn.all ? `${sn.read} / ${sn.all}` : '-'}
+                        sub={!sn.all ? missingText : sn.unread.length ? crFill(t('ocfs2TileNodesUnread'), { nodes: sn.unread.join(', ') }) : t('ocfs2TileNodesAll')}
+                        title={sn.unread.length ? crFill(t('ocfs2TileNodesUnread'), { nodes: sn.unread.join(', ') }) : undefined}
+                        note={sn.out.length ? crFill(t('ocfs2TileNodesOut'), { nodes: sn.out.join(', ') }) : null}
+                        tone={sn.read < sn.all ? 'warning' : undefined} onClick={() => go('oc-nodes')} />
+                    <CrStat id="oc-heartbeat" label={t('ocfs2Heartbeat')} title={t(CR_OC_STATE[hb][1])}
+                        value={<span data-cr-oc-heartbeat={hb}>{t(CR_OC_STATE[hb][1])}</span>}
+                        sub={sh.worst !== null ? crFill(t('ocfs2TileHbWorst'), { pct: sh.worst, s: sh.seconds !== null ? sh.seconds : '?' }) : t('ocfs2TileHbNone')}
+                        tone={hb === 'critical' ? 'error' : hb === 'warning' ? 'warning' : undefined}
+                        meter={sh.worst} meterTone={hbTone} onClick={() => go('oc-heartbeat')} />
+                    <CrStat id="oc-regions" label={t('ocfs2TileRegions')} value={sr ? sr.count : '-'}
+                        unit={sr ? crFill(t('ocfs2TileRegionsOf'), { max: sr.max }) : null}
+                        sub={sr ? crFill(t('ocfs2TileRegionsSub'), { arrays: sr.arrays, n: sr.tolerance !== null ? sr.tolerance : '?' }) : missingText}
+                        tone={sr && (sr.count === 1 || (!!sr.verdict && sr.verdict !== 'spread')) ? 'warning' : undefined} onClick={() => go('oc-heartbeat')} />
+                    <CrStat id="oc-kernels" label={t('ocfs2Kernels')} value={sk ? `${sk.tested} / ${sk.all}` : '-'}
+                        sub={sk ? t('ocfs2TileKernelsSub') : missingText} tone={sk && sk.unchecked ? 'warning' : undefined}
+                        onClick={() => go(tabs.includes('oc-kernels') ? 'oc-kernels' : 'oc-nodes')} />
+                    <CrStat id="oc-health" label={t('ocfs2TileHealth')} value={sa.attention} title={t('ocfs2Health')}
+                        sub={sa.notes ? crFill(t('ocfs2TileHealthSub'), { n: sa.notes }) : sa.attention ? null : t('ocfs2NothingToReport')}
+                        tone={sa.worst || undefined} onClick={() => go('oc-health')} />
+                </section>
+            );
+
+            const icon = { 'oc-datastores': Icons.HardDrive, 'oc-nodes': Icons.Server, 'oc-heartbeat': Icons.Heart, 'oc-kernels': Icons.Cpu,
+                           'oc-guests': Icons.Monitor, 'oc-health': Icons.AlertTriangle, 'oc-settings': Icons.Settings };
+            const label = {
+                'oc-datastores': crFill(t('ocfs2TabStores'), { n: stores.length }), 'oc-nodes': crFill(t('ocfs2TabNodes'), { n: sn.all || nodes.length }),
+                'oc-heartbeat': t('ocfs2Heartbeat'), 'oc-kernels': t('ocfs2TabKernels'), 'oc-guests': t('ocfs2TabGuests'),
+                'oc-health': attention.length ? crFill(t('ocfs2TabHealthN'), { n: attention.length }) : t('health'), 'oc-settings': t('settings'),
+            };
+            const panel = (id, children) => tabs.includes(id) && (
+                <div key={id} role="tabpanel" className="cr-oc-tabpanel" data-cr-oc-tab={id} aria-label={label[id]} hidden={id !== current}>{children}</div>
+            );
+
+            // --- the datastores: one line each, a click opens its panel
+            const columns = [
+                { key: 'name', label: t('ocfs2Datastore'), flex: true, min: 190, sortValue: v => v.sid, text: v => v.sid,
+                  render: v => {
+                      const badges = crOcStateBadges(t, v, true);
+                      const also = v.others.length ? crFill(t('ocfs2AlsoStorages'), { list: v.others.join(', ') }) : '';
+                      return (
+                          <span className="cr-oc-name" title={[v.sid, ...badges.map(b => b.word), also].filter(Boolean).join(' · ')}>
+                              <span className="cr-mono cr-strong">{v.sid}</span>
+                              <span className="cr-oc-badges" data-cr-oc-badges={v.sid}>{badges.map(b => b.el)}</span>
+                          </span>
+                      );
+                  } },
+                { key: 'fill', label: t('ocfs2FillCol'), width: 120, sortValue: v => v.fill.pct,
+                  render: v => (v.fill.pct != null ? <CrMeter value={v.fill.pct} tone={v.fill.locked ? 'error' : crStoreTone(v.fill.pct)} title={v.title} />
+                      : Number.isFinite(v.ds.size_bytes) ? crBytes(v.ds.size_bytes) : <CrNcMissing />) },
+                { key: 'prov', label: t('ocfs2ColProvisioned'), width: 160, sortValue: v => v.prov.pct, render: v => <CrOcProvCell v={v} /> },
+                { key: 'mounts', label: t('ocfs2MountedOn'), width: 110, sortValue: v => v.mounts.filter(m => m.on === true).length,
+                  render: v => (
+                      <span data-cr-oc-mounts={v.sid}>
+                          <CrOcNodeSum rows={v.mounts.map(m => ({ node: m.node, on: m.on,
+                                                                  word: t(m.on === true ? 'ocfs2Mounted' : m.on === false ? 'ocfs2NotMounted' : 'ocfs2MountUnknown') }))} />
+                      </span>
+                  ) },
+                LockCell && { key: 'locks', label: t('ocfs2Locks'), width: 110, sortable: false,
+                  render: v => (
+                      <span className="cr-oc-cell" {...crOcCellStop}>
+                          <LockCell clusterId={clusterId} d={d} ds={v.raw} gate={gate} full={full} onChanged={onChanged}
+                              onExplain={(node) => onOpen({ kind: 'ops', part: 'CrOcLocksDialog', d, ds: v.raw, node })} />
+                      </span>
+                  ) },
+                { key: 'snap', label: t('ocfs2Snapshots'), width: 100, hidden: narrow,
+                  sortValue: v => v.ds.snapshot_mode || '',
+                  render: v => {
+                      const w = v.ds.snapshot_mode === 'volume-chain' ? t('ocfs2SnapChainShort') : v.ds.snapshot_mode === 'internal' ? t('ocfs2SnapInternalShort') : '';
+                      return w ? <span title={w}>{w}</span> : <CrNcMissing />;
+                  } },
+                { key: 'alloc', label: t('ocfs2ColAllocation'), width: 150, hidden: narrow, sortable: false,
+                  render: v => (
+                      <span className="cr-oc-badges">
+                          {v.opts.preallocation && CR_OC_PREALLOC_WORD[v.opts.preallocation] && (
+                              <span data-cr-oc-badge="prealloc"><CrBadge tone="neutral" dot={false}>{t(CR_OC_PREALLOC_WORD[v.opts.preallocation][0])}</CrBadge></span>
+                          )}
+                          {v.opts.guest_trim && <span data-cr-oc-badge="trim"><CrBadge tone="neutral" dot={false}>{t('ocfs2GuestTrimShort')}</CrBadge></span>}
+                          {v.opts.subclusters && (
+                              <span data-cr-oc-badge="subclusters"><CrBadge tone="neutral" dot={false} title={t('ocfs2SubclustersHint')}>{t('ocfs2SubclustersShort')}</CrBadge></span>
+                          )}
+                      </span>
+                  ) },
+                mine && { key: 'act', label: '', menuLabel: t('actions'), width: 110, sortable: false, resizable: false,
+                  render: v => <CrOcStoreActs v={v} gate={gate} mine={mine} onOpen={onOpen} /> },
+            ].filter(Boolean);
+            const storeActs = mine && gate.create ? (
                 <>
-                    {gate.create && <CrButton icon={<Icons.Plus />} onClick={() => onOpen({ kind: 'store', mode: 'create', d })} data-cr-oc-add={d.domain}>{t('ocfs2AddDatastore')}</CrButton>}
-                    {gate.create && <CrButton icon={<Icons.Download />} onClick={() => onOpen({ kind: 'store', mode: 'import', d })} data-cr-oc-import={d.domain}>{t('ocfs2ImportDatastore')}</CrButton>}
-                    {gate.domain && !d.pending && nodes.length < CR_OC_NODES[1] && crOcPart('CrOcNodeAddDialog') && (
-                        <CrButton icon={<Icons.Server />} onClick={() => onOpen({ kind: 'ops', part: 'CrOcNodeAddDialog', d })} data-cr-oc-add-node={d.domain}>
-                            {t('ocfs2AddNode')}
-                        </CrButton>
-                    )}
-                    {gate.bundle && crOcPart('CrOcBundleDialog') && (
-                        <CrButton icon={<Icons.LifeBuoy />} onClick={() => onOpen({ kind: 'ops', part: 'CrOcBundleDialog', d })} data-cr-oc-bundle={d.domain}>
-                            {t('ocfs2Bundle')}
-                        </CrButton>
-                    )}
-                    {gate.domain && !stores.length && (
-                        <CrButton variant="danger" icon={<Icons.Trash />} onClick={() => onOpen({ kind: 'simple', op: 'domain-delete', form: {}, label: name })}
-                            data-cr-oc-remove-domain={d.domain}>{t('ocfs2RemoveDomain')}</CrButton>
-                    )}
+                    <CrButton icon={<Icons.Download />} onClick={() => onOpen({ kind: 'store', mode: 'import', d })} data-cr-oc-import={d.domain}>{t('ocfs2ImportDatastore')}</CrButton>
+                    <CrButton variant="primary" icon={<Icons.Plus />} onClick={() => onOpen({ kind: 'store', mode: 'create', d })} data-cr-oc-add={d.domain}>{t('ocfs2AddDatastore')}</CrButton>
                 </>
             ) : null;
+            const addNode = mine && gate.domain && !d.pending && nodes.length < CR_OC_NODES[1] && crOcPart('CrOcNodeAddDialog') ? (
+                <CrButton icon={<Icons.Server />} onClick={() => onOpen({ kind: 'ops', part: 'CrOcNodeAddDialog', d })} data-cr-oc-add-node={d.domain}>
+                    {t('ocfs2AddNode')}
+                </CrButton>
+            ) : null;
+
             return (
-                <CrNcSection id={`oc-${d.domain}`} title={name} desc={`${d.domain} · ${age}`} actions={actions}
-                    data-cr-oc-domain={d.domain} data-cr-oc-managed={managed ? '1' : '0'} data-cr-oc-state={d.state || ''}
-                    badge={(
-                        <span className="cr-oc-row">
-                            <CrBadge tone={managed ? 'info' : 'neutral'}>{t(managed ? 'ocfs2Managed' : 'ocfs2NotManaged')}</CrBadge>
-                            <CrBadge tone={st[0]}>{t(st[1])}</CrBadge>
-                        </span>
-                    )}>
-                    <div className="cr-oc-stack">
-                        {!managed && <p className="cr-muted" data-cr-oc-unmanaged="">{t('ocfs2NotManagedNote')}</p>}
-                        {mine && <CrOcPendingNote d={d} gate={gate} onOpen={onOpen} />}
-                        <CrNcKv id={`oc-${d.domain}`} rows={[
-                            !Nodes && { k: 'nodes', label: t('nodes'), wide: true, value: nodes.length ? (
-                                <span className="cr-oc-chips">
-                                    {nodes.map(n => {
-                                        const read = !!d.nodes[n] && !!d.nodes[n].readable;
-                                        return (
-                                            <span key={n} className="cr-oc-chip" data-on={out.includes(n) ? 'left' : read ? '1' : '0'} data-cr-oc-node-read={n}
-                                                title={out.includes(n) ? t('ocfs2NodeLeft') : read ? t('ocfs2NodeRead') : (d.nodes[n] && d.nodes[n].error) || t('ocfs2NodeNotRead')}>{n}</span>
-                                        );
-                                    })}
+                <section className="cr-oc-domain" data-cr-oc-domain={d.domain} data-cr-oc-managed={managed ? '1' : '0'} data-cr-oc-state={d.state || ''}
+                    hidden={hidden} ref={box} aria-label={name}>
+                    {!managed && <CrNcState id={`oc-unmanaged-${d.domain}`} kind="info" data-cr-oc-unmanaged="">{t('ocfs2NotManagedNote')}</CrNcState>}
+                    {mine && <CrOcPendingNote d={d} gate={gate} onOpen={onOpen} />}
+                    {/* the nodes table of the other file has its own Rejoin per node */}
+                    {mine && !Nodes && stale.map(n => (
+                        <CrNcState key={n} id={`oc-rejoin-${n}`} kind="warning" data-cr-oc-rejoin={n}>
+                            <span>{crFill(t('ocfs2NodeLeftStale'), { node: n })}</span>
+                            {gate.write && (
+                                <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-rejoin-open={n}
+                                    onClick={() => onOpen({ kind: 'simple', op: 'maint-rejoin', form: { node: n }, label: n })}>{t('ocfs2Rejoin')}</CrButton>
+                            )}
+                        </CrNcState>
+                    ))}
+                    {tiles}
+                    {attention.length > 0 && current !== 'oc-health' && (
+                        <div className="cr-oc-attn">
+                            <CrNcState id={`oc-attn-${d.domain}`} kind={sa.worst === 'warning' ? 'warning' : 'error'} data-cr-oc-attention={d.domain}>
+                                <span title={attention.map(headOf).join('\n')}>
+                                    {crFill(t('ocfs2Attention'), { n: attention.length, list: attention.slice(0, 2).map(headOf).join('; ') })}
                                 </span>
-                            ) : null },
-                            { k: 'heartbeat', label: t('ocfs2Heartbeat'), value: (
-                                <span data-cr-oc-heartbeat={hb}><CrBadge tone={CR_OC_STATE[hb][0]}>{t(CR_OC_STATE[hb][1])}</CrBadge></span>
-                            ) },
-                            dead && { k: 'deadtime', label: t('ocfs2DeadTimeMode'), wide: true, value: (
-                                <span className="cr-oc-row" data-cr-oc-dead-time={dead.mode}>
-                                    <CrBadge tone="neutral" dot={false}>{t(CR_OC_DEAD_WORD[dead.mode][0])}</CrBadge>
-                                    <span>{crFill(t('ocfs2DeadTimeValue'), { seconds: dead.seconds != null ? dead.seconds : '?',
-                                                                           threshold: dead.threshold != null ? dead.threshold : '?' })}</span>
-                                    {dead.budget != null && <span className="cr-muted">{crFill(t('ocfs2DeadTimeBudget'), { seconds: dead.budget })}</span>}
-                                    {mine && gate.domain && (
-                                        <CrButton className="cr-btn-xs" icon={<Icons.Clock />} onClick={() => onOpen({ kind: 'dead-time', d })}
-                                            data-cr-oc-dead-change={d.domain}>{t('ocfs2DeadTimeChange')}</CrButton>
-                                    )}
-                                </span>
-                            ) },
-                            dead && dead.fast !== null && { k: 'fast', label: t('ocfs2DeadFastShort'), wide: true, value: (
-                                <span data-cr-oc-dead-fast={dead.fast ? '1' : '0'}>{crOcFastLine(t, dead)}</span>
-                            ) },
-                        ]} />
-                        {Nodes && <Nodes {...part} />}
-                        {Heartbeat && <Heartbeat {...part} />}
-                        {/* the nodes table of the other file has its own Rejoin per node */}
-                        {mine && !Nodes && stale.map(n => (
-                            <div key={n} className="cr-oc-row" data-cr-oc-rejoin={n}>
-                                <span className="cr-nc-hint cr-nc-hint-warning">{crFill(t('ocfs2NodeLeftStale'), { node: n })}</span>
-                                {gate.write && (
-                                    <CrButton className="cr-btn-xs" icon={<Icons.Play />} data-cr-oc-rejoin-open={n}
-                                        onClick={() => onOpen({ kind: 'simple', op: 'maint-rejoin', form: { node: n }, label: n })}>{t('ocfs2Rejoin')}</CrButton>
-                                )}
-                            </div>
-                        ))}
+                                <CrButton className="cr-btn-xs" onClick={() => go('oc-health')}>{t('ocfs2AttentionShow')}</CrButton>
+                            </CrNcState>
+                        </div>
+                    )}
+                    <CrTabs id={`oc-${d.domain}`} label={t('ocfs2Title')} active={current} onChange={go}
+                        tabs={tabs.map(id => { const I = icon[id]; return { id, icon: <I />, label: label[id] }; })} />
 
-                        <h4 className="cr-nn-sub">{t('ocfs2Datastores')}</h4>
-                        {stores.length ? (
-                            <div className="cr-table-scroll">
-                                <table className="corp-datagrid cr-table cr-nn-table cr-oc-stores" aria-label={t('ocfs2Datastores')} data-cr-oc-stores={d.domain}>
-                                    <thead>
-                                        <tr>
-                                            <th>{t('ocfs2Datastore')}</th>
-                                            <th style={{ width: 130 }}>{t('ocfs2Snapshots')}</th>
-                                            <th style={{ width: 170 }}>{t('ocfs2FillCol')}</th>
-                                            <th>{t('ocfs2MountedOn')}</th>
-                                            {LockCell && <th style={{ width: 150 }}>{t('ocfs2Locks')}</th>}
-                                            {mine && <th style={{ width: 200 }} />}
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {stores.map(ds => (
-                                            <CrOcStoreRow key={ds.storeid} clusterId={clusterId} d={d} ds={ds} gate={gate} mine={mine} full={full}
-                                                LockCell={LockCell} onOpen={onOpen} onChanged={onChanged} />
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        ) : <p className="cr-muted" data-cr-oc-no-stores="">{t('ocfs2NoDatastores')}</p>}
-                        {Regions && <Regions {...part} />}
-
-                        {pending.length > 0 && (
-                            <div className="cr-oc-stack" data-cr-oc-aio={d.domain}>
-                                <CrNcState id={`oc-aio-${d.domain}`} kind="error">{crFill(t('ocfs2AioPending'), { n: pending.length })}</CrNcState>
-                                <ul className="cr-oc-items">
-                                    {pending.map(g => <li key={g.vmid} data-cr-oc-aio-pending={g.vmid}><CrOcAioGuest g={g} /></li>)}
-                                </ul>
-                                {mine && gate.write && fixable.length > 0 && (
-                                    <div className="cr-oc-row">
-                                        <CrButton variant="primary" icon={<Icons.Wrench />} onClick={() => onOpen({ kind: 'aio', pending })} data-cr-oc-aio-fix={d.domain}>
-                                            {t('ocfs2AioFix')}
-                                        </CrButton>
+                    {panel('oc-datastores', (
+                        <div className="cr-oc-stack" data-cr-oc-stores={d.domain}>
+                            {!stores.length ? (
+                                <div className="cr-sb-empty" data-cr-oc-no-stores="">
+                                    <span className="cr-sb-empty-ico" aria-hidden="true"><Icons.HardDrive /></span>
+                                    <div className="cr-sb-empty-body">
+                                        <h3 className="cr-sb-empty-title">{t('ocfs2NoDatastores')}</h3>
+                                        <p className="cr-sb-empty-text">{t('ocfs2NoStoresText')}</p>
+                                        {storeActs && <div className="cr-sb-empty-act">{storeActs}</div>}
                                     </div>
-                                )}
-                            </div>
-                        )}
-                        {fixed.length > 0 && (
-                            <p className="cr-muted" data-cr-oc-aio-fixed="">
-                                {crFill(t('ocfs2AioFixed'), { list: fixed.slice(0, 8).map(g => `${g.vmid}${g.drives.length
-                                    ? ` (${g.drives.map(x => (x.mode ? `${x.drive} aio=${x.mode}` : x.drive)).join(', ')})` : ''}`).join(', ') })}
-                            </p>
-                        )}
-                        {Hints && <Hints {...part} />}
-                        {Timeouts && <Timeouts {...part} />}
-
-                        {mine && scripts && (
-                            <div className="cr-oc-stack" data-cr-oc-scripts={drift.length ? 'drift' : 'same'}>
-                                <h4 className="cr-nn-sub">{t('ocfs2Scripts')}</h4>
-                                <div className="cr-oc-row">
-                                    <span className="cr-muted">{crFill(t('ocfs2ScriptsShipped'), { v: String(scripts.shipped || '?') })}</span>
-                                    <span className="cr-oc-chips">
-                                        {Object.keys(versions).sort(crCompare).map(n => (
-                                            <span key={n} className="cr-oc-chip" data-on={crOcScriptState(d, n, drift)} data-cr-oc-script={n}>
-                                                {crOcScriptLabel(t, d, n, drift)}
-                                            </span>
-                                        ))}
-                                    </span>
                                 </div>
-                                {drift.length > 0 && gate.scripts && (
+                            ) : (
+                                <>
+                                    <CrTable id="oc-stores" columns={columns} rows={views} rowKey={v => v.sid} rowHeight={32}
+                                        initialSort={{ key: 'name', dir: 'asc' }} searchable={stores.length > 12} ariaLabel={t('ocfs2Datastores')}
+                                        onRowClick={v => setDsOpen(o => (o === v.sid ? null : v.sid))} selectedKey={shown ? shown.sid : null}
+                                        rowAttrs={v => ({ 'data-cr-oc-ds': v.sid, 'data-cr-oc-locked': v.fill.locked ? '1' : '0' })}
+                                        toolbar={<span className="cr-table-title">{t('ocfs2Datastores')}</span>} actions={storeActs} />
+                                    <p className="cr-sb-fine">{t('ocfs2StoresFoot')}</p>
+                                </>
+                            )}
+                        </div>
+                    ))}
+                    {panel('oc-nodes', (
+                        <div className="cr-oc-stack">
+                            {addNode && <div className="cr-oc-tabbar">{addNode}</div>}
+                            {!Nodes && (
+                                <CrNcKv id={`oc-${d.domain}`} rows={[
+                                    !Nodes && { k: 'nodes', label: t('nodes'), wide: true, value: nodes.length ? (
+                                        <span className="cr-oc-chips">
+                                            {nodes.map(n => {
+                                                const read = !!d.nodes[n] && !!d.nodes[n].readable;
+                                                return (
+                                                    <span key={n} className="cr-oc-chip" data-on={out.includes(n) ? 'left' : read ? '1' : '0'} data-cr-oc-node-read={n}
+                                                        title={out.includes(n) ? t('ocfs2NodeLeft') : read ? t('ocfs2NodeRead') : (d.nodes[n] && d.nodes[n].error) || t('ocfs2NodeNotRead')}>{n}</span>
+                                                );
+                                            })}
+                                        </span>
+                                    ) : null },
+                                ]} />
+                            )}
+                            {Nodes && <Nodes {...part} />}
+                            {mine && scripts && (
+                                <div className="cr-oc-stack" data-cr-oc-scripts={drift.length ? 'drift' : 'same'}>
+                                    <h4 className="cr-nn-sub">{t('ocfs2Scripts')}</h4>
                                     <div className="cr-oc-row">
-                                        <CrButton icon={<Icons.Upload />} data-cr-oc-scripts-update={d.domain}
-                                            onClick={() => onOpen({ kind: 'simple', op: 'scripts-update', form: {}, label: name })}>{t('ocfs2ScriptsUpdate')}</CrButton>
+                                        <span className="cr-muted">{crFill(t('ocfs2ScriptsShipped'), { v: String(scripts.shipped || '?') })}</span>
+                                        <span className="cr-oc-chips">
+                                            {Object.keys(versions).sort(crCompare).map(n => (
+                                                <span key={n} className="cr-oc-chip" data-on={crOcScriptState(d, n, drift)} data-cr-oc-script={n}>
+                                                    {crOcScriptLabel(t, d, n, drift)}
+                                                </span>
+                                            ))}
+                                        </span>
                                     </div>
-                                )}
-                            </div>
-                        )}
-                        {Kernels && <Kernels {...part} />}
-                        {Network && <Network {...part} />}
+                                    {drift.length > 0 && gate.scripts && (
+                                        <div className="cr-oc-row">
+                                            <CrButton icon={<Icons.Upload />} data-cr-oc-scripts-update={d.domain}
+                                                onClick={() => onOpen({ kind: 'simple', op: 'scripts-update', form: {}, label: name })}>{t('ocfs2ScriptsUpdate')}</CrButton>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                            {Network && <Network {...part} />}
+                        </div>
+                    ))}
+                    {panel('oc-heartbeat', (
+                        <div className="cr-oc-stack">
+                            {dead && (
+                                <CrNcKv id={`oc-dead-${d.domain}`} rows={[
+                                    dead && { k: 'deadtime', label: t('ocfs2DeadTimeMode'), wide: true, value: (
+                                        <span className="cr-oc-row" data-cr-oc-dead-time={dead.mode}>
+                                            <CrBadge tone="neutral" dot={false}>{t(CR_OC_DEAD_WORD[dead.mode][0])}</CrBadge>
+                                            <span>{crFill(t('ocfs2DeadTimeValue'), { seconds: dead.seconds != null ? dead.seconds : '?',
+                                                                                   threshold: dead.threshold != null ? dead.threshold : '?' })}</span>
+                                            {dead.budget != null && <span className="cr-muted">{crFill(t('ocfs2DeadTimeBudget'), { seconds: dead.budget })}</span>}
+                                            {mine && gate.domain && (
+                                                <CrButton className="cr-btn-xs" icon={<Icons.Clock />} onClick={() => onOpen({ kind: 'dead-time', d })}
+                                                    data-cr-oc-dead-change={d.domain}>{t('ocfs2DeadTimeChange')}</CrButton>
+                                            )}
+                                        </span>
+                                    ) },
+                                    dead && dead.fast !== null && { k: 'fast', label: t('ocfs2DeadFastShort'), wide: true, value: (
+                                        <span data-cr-oc-dead-fast={dead.fast ? '1' : '0'}>{crOcFastLine(t, dead)}</span>
+                                    ) },
+                                ]} />
+                            )}
+                            {Heartbeat && <Heartbeat {...part} />}
+                            {Regions && <Regions {...part} />}
+                        </div>
+                    ))}
+                    {panel('oc-kernels', (
+                        <div className="cr-oc-stack">
+                            {Kernels && <Kernels {...part} />}
+                        </div>
+                    ))}
+                    {panel('oc-guests', (
+                        <div className="cr-oc-stack">
+                            {pending.length > 0 && (
+                                <div className="cr-oc-stack" data-cr-oc-aio={d.domain}>
+                                    <CrNcState id={`oc-aio-${d.domain}`} kind="error">{crFill(t('ocfs2AioPending'), { n: pending.length })}</CrNcState>
+                                    <ul className="cr-oc-items">
+                                        {pending.map(g => <li key={g.vmid} data-cr-oc-aio-pending={g.vmid}><CrOcAioGuest g={g} /></li>)}
+                                    </ul>
+                                    {mine && gate.write && fixable.length > 0 && (
+                                        <div className="cr-oc-row">
+                                            <CrButton variant="primary" icon={<Icons.Wrench />} onClick={() => onOpen({ kind: 'aio', pending })} data-cr-oc-aio-fix={d.domain}>
+                                                {t('ocfs2AioFix')}
+                                            </CrButton>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+                            {fixed.length > 0 && (
+                                <p className="cr-muted" data-cr-oc-aio-fixed="">
+                                    {crFill(t('ocfs2AioFixed'), { list: fixed.slice(0, 8).map(g => `${g.vmid}${g.drives.length
+                                        ? ` (${g.drives.map(x => (x.mode ? `${x.drive} aio=${x.mode}` : x.drive)).join(', ')})` : ''}`).join(', ') })}
+                                </p>
+                            )}
+                            {Hints && <Hints {...part} />}
+                            {Timeouts && <Timeouts {...part} />}
+                        </div>
+                    ))}
+                    {panel('oc-health', (
+                        <div className="cr-oc-stack">
+                            <CrOcItems id={`domain-${d.domain}`} items={d.items} empty={d.state === 'ok' && !d.stale ? t('ocfs2NothingToReport') : ''} />
+                            {unknown.length > 0 && (
+                                <ul className="cr-oc-items" data-cr-oc-unknown={d.domain}>
+                                    {unknown.map((u, i) => (
+                                        <li key={i}>
+                                            <CrBadge tone="neutral">{t('ocfs2NotRead')}</CrBadge>
+                                            <span>{[u.what, u.node, u.why].filter(Boolean).join(' · ')}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                        </div>
+                    ))}
+                    {panel('oc-settings', (
+                        <div className="cr-oc-stack">
+                            {mine && d.options && typeof d.options === 'object' && (
+                                <CrOcOptions clusterId={clusterId} d={d} canWrite={gate.write} onJob={onJob} onChanged={onChanged} />
+                            )}
+                            {gate.domain && (
+                                <CrNcDanger id={`oc-remove-domain-${d.domain}`} title={t('ocfs2RemoveDomain')}
+                                    desc={t(stores.length ? 'ocfs2RemoveDomainNeedsEmpty' : 'ocfs2RemoveDomainDesc')}>
+                                    {!stores.length && (
+                                        <CrButton variant="danger" icon={<Icons.Trash />} onClick={() => onOpen({ kind: 'simple', op: 'domain-delete', form: {}, label: name })}
+                                            data-cr-oc-remove-domain={d.domain}>{t('ocfs2RemoveDomain')}</CrButton>
+                                    )}
+                                </CrNcDanger>
+                            )}
+                        </div>
+                    ))}
 
-                        {mine && d.options && typeof d.options === 'object' && (
-                            <CrOcOptions clusterId={clusterId} d={d} canWrite={gate.write} onJob={onJob} onChanged={onChanged} />
+                    <CrSidePanel open={!!shown} id="oc-ds" title={shown ? shown.sid : ''} sub={crFill(t('ocfs2DsPanelSub'), { domain: name })}
+                        focusKey={dsOpen} onClose={() => setDsOpen(null)}
+                        returnFocus={() => (box.current && lastDs.current
+                            ? box.current.querySelector(`[data-cr-oc-ds="${CSS.escape(lastDs.current)}"]`) : null)}>
+                        {shown && (
+                            <CrOcDsPanel clusterId={clusterId} d={d} v={shown} gate={gate} mine={mine} hints={tabs.includes('oc-guests') ? hintsOf(shown.sid) : 0}
+                                onOpen={onOpen} onChanged={onChanged} onHints={() => go('oc-guests')} />
                         )}
-
-                        <h4 className="cr-nn-sub">{t('ocfs2Health')}</h4>
-                        <CrOcItems id={`domain-${d.domain}`} items={d.items} empty={d.state === 'ok' && !d.stale ? t('ocfs2NothingToReport') : ''} />
-                        {unknown.length > 0 && (
-                            <ul className="cr-oc-items" data-cr-oc-unknown={d.domain}>
-                                {unknown.map((u, i) => (
-                                    <li key={i}>
-                                        <CrBadge tone="neutral">{t('ocfs2NotRead')}</CrBadge>
-                                        <span>{[u.what, u.node, u.why].filter(Boolean).join(' · ')}</span>
-                                    </li>
-                                ))}
-                            </ul>
-                        )}
-                    </div>
-                </CrNcSection>
+                    </CrSidePanel>
+                </section>
             );
         }
 
-        // --- the panel ------------------------------------------------------------------------------
+        // --- the view -------------------------------------------------------------------------------
 
         function CrOcfs2({ clusterId, onJobEnd }) {
             const { t } = useTranslation();
@@ -3166,6 +3606,8 @@
             const [disc, setDisc] = useState({ state: 'idle', body: null, why: '' });
             const [running, setRunning] = useState(null);
             const [dlg, setDlg] = useState(null);
+            // the domain picked in the switch; '' is the first PegaProx manages
+            const [pick, setPick] = useState('');
             const alive = useRef(true);
             const statusSeq = useRef(0);
             const jobsSeq = useRef(0);
@@ -3288,67 +3730,125 @@
             // a dialog of cr_ocfs2_ops.js, by the name it was opened with
             const Ops = dlg && dlg.kind === 'ops' ? crOcPart(dlg.part) : null;
 
+            // the domain shown: the one picked, else the first PegaProx manages, else the first found
+            const picked = domains.find(x => x.domain === pick) || domains.find(x => x.managed === true) || domains[0] || null;
+            const pst = picked ? CR_OC_STATE[picked.state] || CR_OC_STATE.unknown : null;
+            const pdead = picked ? crOcDeadTimeOf(picked) : null;
+            const pheads = picked ? crOcHealthRows(picked).filter(r => CR_OC_ATTENTION.includes(r.sev))
+                .map(r => (r.head ? t(r.head) : (r.msgs[0] && r.msgs[0].text) || r.code)).join('\n') : '';
+            const searchBtn = gate.admin && full ? (
+                <CrButton icon={<Icons.Search />} onClick={discover} disabled={disc.state === 'running'} data-cr-oc-discover="">
+                    {t('ocfs2SearchAgain')}
+                </CrButton>
+            ) : null;
+            const refreshBtn = <CrButton icon={<Icons.RefreshCw />} onClick={changed} data-cr-oc-refresh="" aria-label={t('refresh')} title={t('refresh')} />;
+            // the wizard opens from the empty view, or from the line over the domains PegaProx only found
+            const setUp = body && full && !managed.length && gate.domain && !job ? (
+                <CrButton variant="primary" icon={<Icons.Plus />} onClick={() => setDlg({ kind: 'wizard' })} data-cr-oc-wizard-open="">
+                    {t('ocfs2SetUp')}
+                </CrButton>
+            ) : null;
+
             return (
-                <CrPanel className="cr-oc" data-cr-oc="" data-cr-oc-switch={body ? (sw ? 'on' : 'off') : ''}
-                    title={<span className="cr-oc-row"><Icons.Database className="w-4 h-4" />{t('ocfs2Title')}</span>}
-                    actions={(
-                        <>
-                            {gate.admin && full && (
-                                <CrButton icon={<Icons.Search />} onClick={discover} disabled={disc.state === 'running'} data-cr-oc-discover="">
-                                    {t('ocfs2SearchAgain')}
-                                </CrButton>
-                            )}
-                            <CrButton icon={<Icons.RefreshCw />} onClick={changed} data-cr-oc-refresh="">{t('refresh')}</CrButton>
-                        </>
-                    )}>
-                    <div className="cr-oc-stack">
-                        {st.state === 'loading' && <CrNcState id="oc-status" kind="loading" />}
-                        {st.state === 'error' && <CrNcState id="oc-status" kind="error" onRetry={readStatus}>{st.why}</CrNcState>}
-                        {st.state === 'stale' && <CrNcState id="oc-status" kind="warning" onRetry={readStatus}>{crFill(t('ocfs2StatusOld'), { why: st.why })}</CrNcState>}
-                        {body && !sw && (
-                            <CrNcState id="oc-switch" kind="info" data-cr-oc-switch-note="">
-                                <p>{t('ocfs2SwitchOff')}</p>
-                                <p className="cr-muted">{t('ocfs2SwitchWhere')}</p>
-                            </CrNcState>
-                        )}
-                        {body && sw && gate.admin && !gate.live && <CrNcState id="oc-standby" kind="info">{t('ocfs2Standby')}</CrNcState>}
-                        {disc.state === 'running' && <CrNcState id="oc-discover" kind="loading">{t('ocfs2Searching')}</CrNcState>}
-                        {disc.state === 'error' && <CrNcState id="oc-discover" kind="warning">{crFill(t('ocfs2SearchFailed'), { why: disc.why })}</CrNcState>}
-                        {unread.length > 0 && <CrNcState id="oc-discover-unread" kind="warning">{crFill(t('ocfs2SearchUnread'), { nodes: unread.join(', ') })}</CrNcState>}
-                        {job && full && (
-                            <div className="cr-oc-row" data-cr-oc-running={job.id}>
-                                <Icons.RotateCw className="w-4 h-4 animate-spin" />
-                                <span>{job.kind ? crFill(t('ocfs2JobRunsKind'), { kind: job.kind }) : t('ocfs2JobRuns')}</span>
-                                <CrButton className="cr-btn-xs" onClick={() => setDlg({ kind: 'job', id: job.id })} data-cr-oc-show-job={job.id}>{t('ocfs2ShowLog')}</CrButton>
-                            </div>
-                        )}
+                <div className="cr-oc" data-cr-oc="" data-cr-oc-switch={body ? (sw ? 'on' : 'off') : ''}>
+                    {st.state === 'loading' && <CrNcState id="oc-status" kind="loading" />}
+                    {st.state === 'error' && <CrNcState id="oc-status" kind="error" onRetry={readStatus}>{st.why}</CrNcState>}
+                    {st.state === 'stale' && <CrNcState id="oc-status" kind="warning" onRetry={readStatus}>{crFill(t('ocfs2StatusOld'), { why: st.why })}</CrNcState>}
+                    {body && !sw && (
+                        <CrNcState id="oc-switch" kind="info" data-cr-oc-switch-note="">
+                            <p>{t('ocfs2SwitchOff')}</p>
+                            <p className="cr-muted">{t('ocfs2SwitchWhere')}</p>
+                        </CrNcState>
+                    )}
+                    {body && sw && gate.admin && !gate.live && <CrNcState id="oc-standby" kind="info">{t('ocfs2Standby')}</CrNcState>}
+                    {disc.state === 'running' && <CrNcState id="oc-discover" kind="loading">{t('ocfs2Searching')}</CrNcState>}
+                    {disc.state === 'error' && <CrNcState id="oc-discover" kind="warning">{crFill(t('ocfs2SearchFailed'), { why: disc.why })}</CrNcState>}
+                    {unread.length > 0 && <CrNcState id="oc-discover-unread" kind="warning">{crFill(t('ocfs2SearchUnread'), { nodes: unread.join(', ') })}</CrNcState>}
+                    {job && full && (
+                        <CrNcState id="oc-job" kind="loading" data-cr-oc-running={job.id}>
+                            <span>{job.kind ? crFill(t('ocfs2JobRunsKind'), { kind: crOcKindWord(t, job.kind) }) : t('ocfs2JobRuns')}</span>
+                            <CrButton className="cr-btn-xs" onClick={() => setDlg({ kind: 'job', id: job.id })} data-cr-oc-show-job={job.id}>{t('ocfs2ShowLog')}</CrButton>
+                        </CrNcState>
+                    )}
+                    {setUp && domains.length > 0 && (
+                        <CrNcState id="oc-setup" kind="info" data-cr-oc-setup="">
+                            <span>{t('ocfs2NoneManaged')}</span>
+                            {setUp}
+                        </CrNcState>
+                    )}
+                    {body && full && !managed.length && domains.length > 0 && gate.write && !gate.domain && (
+                        <p className="cr-sb-fine" data-cr-oc-setup-admin="">{t('ocfs2SetUpAdminOnly')}</p>
+                    )}
 
-                        {domains.map(d => (
-                            <CrOcDomain key={`${d.managed ? 'm' : 'f'}-${d.domain}`} clusterId={clusterId} d={d} gate={gate} full={full}
-                                onOpen={setDlg} onJob={id => setDlg({ kind: 'job', id })} onChanged={changed} />
-                        ))}
-                        {body && !domains.length && (
-                            <p className="cr-muted" data-cr-oc-empty={disc.state}>
-                                {!full ? t('ocfs2NoneManaged') : disc.state === 'done' ? t('ocfs2NoneFound')
-                                    : disc.state === 'error' ? t('ocfs2NoneManagedUnknown') : t('ocfs2NoneManaged')}
-                            </p>
-                        )}
-
-                        {body && full && !managed.length && gate.domain && !job && (
-                            <div className="cr-oc-row" data-cr-oc-setup="">
-                                <CrButton variant="primary" icon={<Icons.Plus />} onClick={() => setDlg({ kind: 'wizard' })} data-cr-oc-wizard-open="">
-                                    {t('ocfs2SetUp')}
-                                </CrButton>
-                                <span className="cr-muted">{t('ocfs2SetUpHint')}</span>
+                    {domains.length > 1 && (
+                        <div className="cr-oc-domains">
+                            <span className="cr-oc-domains-label">{t('ocfs2DomainPick')}</span>
+                            <div className="cr-seg" role="group" aria-label={t('ocfs2DomainPick')}>
+                                {managed.concat(domains.filter(x => x.managed !== true)).map(x => {
+                                    const on = !!picked && x.domain === picked.domain;
+                                    const xs = CR_OC_STATE[x.state] || CR_OC_STATE.unknown;
+                                    return (
+                                        <button key={`${x.managed ? 'm' : 'f'}-${x.domain}`} type="button" className={on ? 'active' : ''} aria-pressed={on}
+                                            title={Number.isFinite(x.age_s) ? crFill(t('ocfs2CheckedAgo'), { n: Math.max(0, Math.floor(x.age_s / 60)) }) : t('ocfs2NotCheckedYet')}
+                                            onClick={() => setPick(x.domain)} data-cr-oc-domain-pick={x.domain}>
+                                            <span>{x.display_name || x.domain}</span>
+                                            <span className="cr-oc-dot" title={t(xs[1])}><CrBadge tone={xs[0]} /></span>
+                                            {x.managed !== true && <span className="cr-muted">{t('ocfs2NotManaged')}</span>}
+                                        </button>
+                                    );
+                                })}
                             </div>
-                        )}
-                        {body && full && !managed.length && gate.write && !gate.domain && (
-                            <p className="cr-muted" data-cr-oc-setup-admin="">{t('ocfs2SetUpAdminOnly')}</p>
-                        )}
-                        {body && full && (
-                            <p className="cr-muted" data-cr-oc-guide="">{t('ocfs2GuideHint')} <a href={CR_OC_GUIDE} target="_blank" rel="noopener noreferrer">docs/ocfs2.md</a></p>
-                        )}
-                    </div>
+                        </div>
+                    )}
+                    {picked && (
+                        <CrObjectHeader kind="ocfs2" icon={<Icons.Database />} name={picked.display_name || picked.domain}
+                            id={picked.display_name && picked.display_name !== picked.domain ? picked.domain : null}
+                            status={<CrBadge tone={pst[0]} title={pheads || undefined}>{t(pst[1])}</CrBadge>}
+                            badges={<CrBadge tone={picked.managed === true ? 'info' : 'neutral'}>{t(picked.managed === true ? 'ocfs2Managed' : 'ocfs2NotManaged')}</CrBadge>}
+                            meta={[
+                                pdead && { key: 'deadtime', label: t('ocfs2MetaDeadTime'),
+                                           value: crFill(t('ocfs2MetaDeadValue'), { seconds: pdead.seconds != null ? pdead.seconds : '?', mode: t(CR_OC_DEAD_WORD[pdead.mode][0]) }) },
+                                { key: 'checked', label: t('ocfs2MetaChecked'),
+                                  value: Number.isFinite(picked.age_s) ? crFill(t('ocfs2MetaAgo'), { n: Math.max(0, Math.floor(picked.age_s / 60)) }) : t('ocfs2MetaNever') },
+                            ]}
+                            actions={(
+                                <>
+                                    {searchBtn}
+                                    {picked.managed === true && full && gate.bundle && crOcPart('CrOcBundleDialog') && (
+                                        <CrButton icon={<Icons.LifeBuoy />} onClick={() => setDlg({ kind: 'ops', part: 'CrOcBundleDialog', d: picked })} data-cr-oc-bundle={picked.domain}>
+                                            {t('ocfs2Bundle')}
+                                        </CrButton>
+                                    )}
+                                    {refreshBtn}
+                                </>
+                            )} />
+                    )}
+
+                    {domains.map(d => (
+                        <CrOcDomain key={`${d.managed ? 'm' : 'f'}-${d.domain}`} clusterId={clusterId} d={d} gate={gate} full={full}
+                            hidden={!picked || d !== picked} onOpen={setDlg} onJob={id => setDlg({ kind: 'job', id })} onChanged={changed} />
+                    ))}
+                    {body && !domains.length && (
+                        <section className="cr-sb-empty" aria-labelledby="cr-oc-empty-title">
+                            <span className="cr-sb-empty-ico" aria-hidden="true"><Icons.Layers /></span>
+                            <div className="cr-sb-empty-body">
+                                <h3 className="cr-sb-empty-title" id="cr-oc-empty-title" data-cr-oc-empty={disc.state}>
+                                    {!full ? t('ocfs2NoneManaged') : disc.state === 'done' ? t('ocfs2NoneFound')
+                                        : disc.state === 'error' ? t('ocfs2NoneManagedUnknown') : t('ocfs2NoneManaged')}
+                                </h3>
+                                <p className="cr-sb-empty-text">{t('ocfs2SetUpHint')}</p>
+                                <div className="cr-sb-empty-act" data-cr-oc-setup="">
+                                    {setUp}
+                                    {searchBtn}
+                                    {refreshBtn}
+                                </div>
+                                {full && gate.write && !gate.domain && <p className="cr-sb-fine" data-cr-oc-setup-admin="">{t('ocfs2SetUpAdminOnly')}</p>}
+                            </div>
+                        </section>
+                    )}
+                    {body && full && (
+                        <p className="cr-muted cr-oc-guide" data-cr-oc-guide="">{t('ocfs2GuideHint')} <a href={CR_OC_GUIDE} target="_blank" rel="noopener noreferrer">{t('ocfs2GuideLink')}</a></p>
+                    )}
 
                     {dlg && dlg.kind === 'wizard' && <CrOcWizard clusterId={clusterId} defaults={defaults} onClose={close} onChanged={ended} />}
                     {dlg && dlg.kind === 'store' && <CrOcStoreDialog clusterId={clusterId} d={dlg.d} mode={dlg.mode} defaults={defaults} onClose={close} onChanged={ended} />}
@@ -3366,6 +3866,6 @@
                     {dlg && dlg.kind === 'aio' && <CrOcAioDialog clusterId={clusterId} pending={dlg.pending} onClose={close} onChanged={changed} />}
                     {dlg && dlg.kind === 'dead-time' && <CrOcDeadTimeDialog clusterId={clusterId} d={dlg.d} onClose={close} onChanged={ended} />}
                     {dlg && dlg.kind === 'job' && <CrOcJobDialog clusterId={clusterId} jobId={dlg.id} onClose={close} onChanged={ended} />}
-                </CrPanel>
+                </div>
             );
         }
