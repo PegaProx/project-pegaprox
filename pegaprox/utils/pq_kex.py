@@ -65,15 +65,16 @@ SSHD_CRYPTO_CHECK = (
 
 # MK Dec 2026 - openssl.cnf as OpenSSL's NCONF reads it. Only the section chain counts:
 # openssl_conf (default section) -> its ssl_conf module -> that section's system_default ->
-# the commands there, where the last Groups or Curves wins (names without regard to case, as
-# SSL_CONF reads a file). For a server, ECDHParameters sets the groups the same way at its
-# place among them: one group, as 'automatic' and '+automatic' set nothing and a list with ':'
-# fails the command (cmd_ECDHParameters in ssl_conf.c); a client context never runs it. A key
-# set twice in a section keeps the later value, and a .include is read where it stands, the
-# current section carried across it. Where OpenSSL would drop the whole file (a line it
-# refuses, a $variable with no value) or a value is quoted, escaped or expanded, the answer is
-# unknown rather than a value OpenSSL may not apply. Assumed: the other modules of the
-# openssl_conf section load.
+# the commands there, where the last Groups or Curves that OpenSSL takes wins (names without
+# regard to case, as SSL_CONF reads a file); one with a list it refuses fails, and the groups
+# before it stay. For a server, ECDHParameters sets the groups the same way at its place among
+# them: one group, as 'automatic' and '+automatic' set nothing and a list with ':' fails the
+# command (cmd_ECDHParameters in ssl_conf.c); a client context never runs it. A key set twice
+# in a section keeps the later value, and a .include is read where it stands, the current
+# section carried across it. Where OpenSSL would drop the whole file (a line it refuses, a
+# $variable with no value) or a value is quoted, escaped or expanded, the answer is unknown
+# rather than a value OpenSSL may not apply. Assumed: the other modules of the openssl_conf
+# section load.
 _CONF_ALNUM = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_')
 _CONF_NAME = _CONF_ALNUM | frozenset('!.%&*+,/;?@^~|-')
 _CONF_QUOTES = '\'"`'
@@ -88,6 +89,52 @@ _CONF_DIR_FILE = re.compile(r'.+\.(?:conf|cnf)\Z', re.I)
 # OpenSSL's own configuration modules in the order module_find() in conf_mod.c tries them
 # (conf_mall.c)
 _CONF_MODULES = ('oid_section', 'stbl_section', 'engines', 'alg_section', 'ssl_conf', 'providers', 'random')
+
+
+# the TLS groups of OpenSSL's own providers (openssl list -all-tls-groups, with -tls1_2 and
+# -tls1_3), and the curve names it takes for them as well (prime192v1, prime256v1, X25519, X448)
+_TLS_GROUPS = frozenset((
+    'sect163k1 K-163 sect163r1 sect163r2 B-163 sect193r1 sect193r2 sect233k1 K-233 sect233r1 B-233 '
+    'sect239k1 sect283k1 K-283 sect283r1 B-283 sect409k1 K-409 sect409r1 B-409 sect571k1 K-571 sect571r1 '
+    'B-571 secp160k1 secp160r1 secp160r2 secp192k1 secp192r1 P-192 prime192v1 secp224k1 secp224r1 P-224 '
+    'secp256k1 secp256r1 P-256 prime256v1 secp384r1 P-384 secp521r1 P-521 brainpoolP256r1 brainpoolP384r1 '
+    'brainpoolP512r1 x25519 X25519 x448 X448 ffdhe2048 ffdhe3072 ffdhe4096 ffdhe6144 ffdhe8192').split())
+# 3.5 has these too, and reads every name without regard to case
+_TLS_GROUPS_3_5 = frozenset(g.lower() for g in _TLS_GROUPS | {
+    'brainpoolP256r1tls13', 'brainpoolP384r1tls13', 'brainpoolP512r1tls13', 'MLKEM512', 'MLKEM768', 'MLKEM1024',
+    'SecP256r1MLKEM768', TLS_GROUP, 'SecP384r1MLKEM1024'})
+_TLS_BLANKS = ' \t\n\v\f\r'
+# provider names OpenSSL has built in; another one, or one from a module file, may bring groups
+_OWN_PROVIDERS = ('default', 'base', 'legacy', 'fips', 'null')
+
+
+def _groups_refused(value):
+    """Why the OpenSSL of the ssl module refuses `value` as its list of TLS groups (the
+    SSL_CTX_set1_groups_list() of Groups, Curves and ECDHParameters): 'form' for the way it is
+    written, 'name' for a group none of OpenSSL's own providers has; '' where it takes it.
+    Read as 3.0.13 and 3.5.9 do. The status reads the configuration from 3.5 on; the rules of
+    the older ones are here for the tests, which hold the reader to the OpenSSL they run on."""
+    if tuple(ssl.OPENSSL_VERSION_INFO[:2]) < (3, 5):
+        # name:name, each spelled as OpenSSL spells it (a group named twice, which 3.0 refuses
+        # too, is not looked at)
+        names = [n.strip(_TLS_BLANKS) for n in value.split(':')]
+        if not all(names):
+            return 'form'
+        return '' if all(n in _TLS_GROUPS for n in names) else 'name'
+    # 3.5: tuples a/b:c. Before a name ? (left out where unknown), * (a key share) and - (taken
+    # out), each once at most; DEFAULT alone for the default list. An empty value is taken and
+    # leaves no group at all
+    if not value:
+        return ''
+    unknown = False
+    for name in (n.strip(_TLS_BLANKS) for t in value.split(':') for n in t.split('/')):
+        bare = name.lstrip('?*-')
+        marks = name[:len(name) - len(bare)]
+        if not bare or len(set(marks)) < len(marks) or (marks and bare.lower() == 'default'):
+            return 'form'
+        if '?' not in marks and bare.lower() not in _TLS_GROUPS_3_5 and bare.lower() != 'default':
+            unknown = True
+    return 'name' if unknown else ''
 
 
 def _conf_module(key):
@@ -308,10 +355,23 @@ class _ConfReader:
             raise _Unsound(entry[0], f'{entry[1][:60]} has quotes, escapes or variables')
         return entry[1]
 
-    def groups(self, server=True):
+    def init_section(self):
         got = self.sections['default'].get('openssl_conf')
-        init = self.sections.get(self.plain(got)) if got else None
-        mods = [v for k, v in (init or {}).items() if _conf_module(k) == 'ssl_conf']
+        return (self.sections.get(self.plain(got)) if got else None) or {}
+
+    def more_providers(self):
+        """Whether the providers module loads a provider besides OpenSSL's own, whose groups
+        this reader cannot know."""
+        for k, v in self.init_section().items():
+            if _conf_module(k) != 'providers':
+                continue
+            for name, sect in self.sections.get(self.plain(v), {}).items():
+                if name not in _OWN_PROVIDERS or 'module' in self.sections.get(self.plain(sect), {}):
+                    return True
+        return False
+
+    def groups(self, server=True):
+        mods = [v for k, v in self.init_section().items() if _conf_module(k) == 'ssl_conf']
         if not mods:
             return None
         ssl_sect = self.sections.get(self.plain(mods[-1]))
@@ -322,21 +382,26 @@ class _ConfReader:
         sysd = ssl_sect.get('system_default')
         if sysd is None:
             return None
-        last = None
-        for k, v in self.sections[self.plain(sysd)].items():
-            if k.lower() in ('groups', 'curves'):
-                last = v
-            elif server and k.lower() == 'ecdhparameters':
-                one = self.plain(v)
-                if one.lower() not in ('automatic', '+automatic') and ':' not in one:
-                    last = v
-        return (last[0], self.plain(last)) if last else None
+        # the last command OpenSSL takes; one it refuses leaves the groups before it
+        for k, v in reversed(list(self.sections[self.plain(sysd)].items())):
+            cmd = k.lower()
+            if cmd not in ('groups', 'curves', 'ecdhparameters') or (cmd == 'ecdhparameters' and not server):
+                continue
+            value = self.plain(v)
+            if cmd == 'ecdhparameters' and (value.lower() in ('automatic', '+automatic') or ':' in value):
+                continue
+            why = _groups_refused(value)
+            if why == 'name' and self.more_providers():
+                raise _Unsound(v[0], f'{value[:60]} names a group OpenSSL has not, and a provider it loads may have it')
+            if not why:
+                return v[0], value
+        return None
 
 
 def _openssl_config_groups(server=True):
     """(file, value) of the Groups or Curves line that applies to the TLS of the ssl module:
-    the last one in the system_default section openssl_conf -> ssl_conf names, in the
-    OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
+    the last one OpenSSL takes in the system_default section openssl_conf -> ssl_conf names, in
+    the OpenSSL configuration the module reads (OPENSSL_CONF, else openssl.cnf next to its CA
     file, and what that includes); for a server context (`server`) an ECDHParameters line of
     one group as well. None when none applies, and when the file is not there. Such a line
     replaces the default groups, X25519MLKEM768 with them. Raises _Unsound where the answer
