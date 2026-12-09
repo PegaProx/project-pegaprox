@@ -2266,7 +2266,8 @@ _fs_state() {
     rec=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Recovery => Pid: -\{0,1\}[0-9]\{1,10\}[[:space:]]*Nodes: \(.*\)$/\1/p' | head -n 1)
     [ -n "$u" ] && FSUUID=$u
     rec=${rec//,/ }
-    if [ "$rec" = None ] || [ -z "$rec" ]; then
+    # only the kernel's own None is none: a Recovery line not there or not read stays unknown
+    if [ "$rec" = None ]; then
       RECOVERY=none
     elif [[ $rec =~ ^[0-9]{1,3}( [0-9]{1,3}){0,63}$ ]]; then
       RECOVERY=$rec
