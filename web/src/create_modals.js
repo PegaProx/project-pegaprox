@@ -5,12 +5,13 @@
         // Create VM/CT Modal Component
         // LW: This handles both QEMU VMs and LXC containers
         // The wizard steps are a bit complex but users seem to like it
+        // LW Dec 2026 - the presets start on x86-64-v2-AES like a new VM (host had no reason of its own)
         const VM_PRESETS = [
-            { label: 'Ubuntu 24.04 LTS', icon: '🐧', config: { ostype: 'l26', cores: 2, sockets: 1, memory: 2048, disk_size: '32', cpu: 'host', agent: true, bios: 'seabios', machine: 'i440fx', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true, disk_iothread: true } },
-            { label: 'Windows Server 2022', icon: '🖥️', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 4096, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true } },
+            { label: 'Ubuntu 24.04 LTS', icon: '🐧', config: { ostype: 'l26', cores: 2, sockets: 1, memory: 2048, disk_size: '32', cpu: 'x86-64-v2-AES', agent: true, bios: 'seabios', machine: 'i440fx', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true, disk_iothread: true } },
+            { label: 'Windows Server 2022', icon: '🖥️', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 4096, disk_size: '64', cpu: 'x86-64-v2-AES', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true } },
             // tpm: the preset turns on a TPM state on the disk storage (Windows 11 setup refuses a VM without one)
-            { label: 'Windows 11', icon: '💻', tpm: true, config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
-            { label: 'Minimal Linux', icon: '⚡', config: { ostype: 'l26', cores: 1, sockets: 1, memory: 512, disk_size: '8', cpu: 'host', agent: false, bios: 'seabios', net_model: 'virtio', disk_type: 'virtio', disk_ssd: false } },
+            { label: 'Windows 11', icon: '💻', tpm: true, config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'x86-64-v2-AES', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
+            { label: 'Minimal Linux', icon: '⚡', config: { ostype: 'l26', cores: 1, sockets: 1, memory: 512, disk_size: '8', cpu: 'x86-64-v2-AES', agent: false, bios: 'seabios', net_model: 'virtio', disk_type: 'virtio', disk_ssd: false } },
         ];
 
         function CreateVmModal({ vmType, clusterId, clusterType, nodes: initialNodes, onCreate, onClose }) {
@@ -181,8 +182,9 @@
                 net_mtu: '',           // MTU (1-65520)
                 net_rate: '',          // Rate limit in MB/s
                 
-                // Advanced (QEMU)
-                cpu: 'host',
+                // Advanced (QEMU). LW Dec 2026 - x86-64-v2-AES as PVE's wizard starts a VM: host gives
+                // the guest every flag of the node's CPU and so pins live migration to nodes with the same one
+                cpu: 'x86-64-v2-AES',
                 bios: 'seabios',
                 machine: 'i440fx',
                 // NS May 2026 — virtio-scsi-single is the modern PVE default
@@ -1410,8 +1412,10 @@
                                             <label className="block text-sm text-gray-400 mb-1">{t('cpuType')}</label>
                                             <select value={config.cpu} onChange={e => setConfig({...config, cpu: e.target.value})}
                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                {cpuTypes.map(cpu => <option key={cpu} value={cpu}>{cpu}</option>)}
+                                                {/* the start value stays offered when the cluster's list lacks it */}
+                                                {(cpuTypes.includes(config.cpu) ? cpuTypes : [config.cpu, ...cpuTypes]).map(cpu => <option key={cpu} value={cpu}>{cpu}</option>)}
                                             </select>
+                                            <p className="text-xs text-gray-500 mt-1">{t('cpuHostHint')}</p>
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">BIOS</label>

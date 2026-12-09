@@ -1702,6 +1702,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Keine Gruppe',
                 haGroupsAreRules: 'Dieser Cluster platziert HA-Gäste über Regeln, nicht über Gruppen. Den Gast nach dem Anlegen in den HA-Einstellungen einer Node-Affinity-Regel zuordnen.',
+                cpuHostHint: 'host gibt der VM jede Funktion der CPU des Knotens, verhindert aber die Live-Migration auf Knoten mit einer anderen CPU',
                 // SSH Shell Login
                 dropKeyFileHere: 'Key-Datei hier ablegen oder klicken',
                 keyLoaded: 'Key geladen',
@@ -15075,6 +15076,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'No group',
                 haGroupsAreRules: 'This cluster places HA guests with rules, not groups. Add the guest to a node-affinity rule in the HA settings once it is created.',
+                cpuHostHint: 'host gives the VM every feature of the node\'s CPU, but blocks live migration to nodes with a different CPU',
                 // SSH Shell Login
                 dropKeyFileHere: 'Drop key file here or click',
                 keyLoaded: 'Key loaded',
@@ -27685,6 +27687,7 @@
                 macAuto: '自动',
                 noHaGroup: '无组',
                 haGroupsAreRules: '此集群使用规则而非组来放置 HA 客户机。创建后请在 HA 设置中将其加入节点亲和性规则。',
+                cpuHostHint: 'host 为虚拟机提供节点 CPU 的全部功能，但无法实时迁移到 CPU 不同的节点',
                 dropKeyFileHere: '将密钥文件拖放到此处或单击',
                 keyLoaded: '密钥已加载',
                 lines: '行',
@@ -40142,6 +40145,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Bez grupy',
                 haGroupsAreRules: 'Ten klaster rozmieszcza gości HA regułami, nie grupami. Po utworzeniu dodaj gościa do reguły node-affinity w ustawieniach HA.',
+                cpuHostHint: 'host daje maszynie wirtualnej każdą funkcję procesora węzła, ale blokuje migrację na żywo na węzły z innym procesorem',
                 dropKeyFileHere: 'Upuść tutaj plik klucza lub kliknij',
                 keyLoaded: 'Klucz wczytany',
                 lines: 'wierszy',
@@ -51974,6 +51978,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Aucun groupe',
                 haGroupsAreRules: 'Ce cluster place les invités HA par règles, pas par groupes. Ajoutez l\'invité à une règle d\'affinité de nœud dans les réglages HA une fois créé.',
+                cpuHostHint: 'host donne à la VM toutes les fonctions du processeur du nœud, mais bloque la migration en direct vers des nœuds avec un autre processeur',
                 // SSH Shell Login
                 dropKeyFileHere: 'Déposez le fichier de clé ici ou cliquez',
                 keyLoaded: 'Clé chargée',
@@ -64625,6 +64630,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Sin grupo',
                 haGroupsAreRules: 'Este clúster ubica los invitados HA con reglas, no con grupos. Añada el invitado a una regla de afinidad de nodo en los ajustes de HA una vez creado.',
+                cpuHostHint: 'host da a la VM todas las funciones de la CPU del nodo, pero impide la migración en vivo a nodos con otra CPU',
                 // SSH Shell Login
                 dropKeyFileHere: 'Arrastre aquí el archivo llave',
                 keyLoaded: 'Llave cargada',
@@ -77393,6 +77399,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Sem grupo',
                 haGroupsAreRules: 'Este cluster posiciona os convidados HA por regras, não por grupos. Adicione o convidado a uma regra de afinidade de nó nas configurações de HA depois de criado.',
+                cpuHostHint: 'host dá à VM todos os recursos da CPU do nó, mas impede a migração ao vivo para nós com outra CPU',
                 // SSH Shell Login
                 dropKeyFileHere: 'Arraste o arquivo de chave aqui ou clique',
                 keyLoaded: 'Chave carregada',
@@ -89845,6 +89852,7 @@
                 macAuto: '자동',
                 noHaGroup: '그룹 없음',
                 haGroupsAreRules: '이 클러스터는 HA 게스트를 그룹이 아닌 규칙으로 배치합니다. 생성한 뒤 HA 설정에서 게스트를 노드 선호도 규칙에 추가하세요.',
+                cpuHostHint: 'host는 VM에 노드 CPU의 모든 기능을 제공하지만, CPU가 다른 노드로의 라이브 마이그레이션을 막습니다',
                 // SSH Shell Login
                 dropKeyFileHere: '키 파일을 여기에 놓거나 클릭하세요',
                 keyLoaded: '키가 로드되었습니다',
@@ -102543,6 +102551,7 @@
                 macAuto: 'auto',
                 noHaGroup: 'Nessun gruppo',
                 haGroupsAreRules: 'Questo cluster colloca i guest HA tramite regole, non gruppi. Una volta creato, aggiungi il guest a una regola di affinità dei nodi nelle impostazioni HA.',
+                cpuHostHint: 'host dà alla VM ogni funzione della CPU del nodo, ma blocca la migrazione a caldo verso nodi con una CPU diversa',
                 // Login shell SSH
                 dropKeyFileHere: 'Trascina qui il file della chiave o clicca',
                 keyLoaded: 'Chiave caricata',
@@ -115788,6 +115797,7 @@
                 macAuto: 'авто',
                 noHaGroup: 'Без группы',
                 haGroupsAreRules: 'Этот кластер размещает HA-гостей по правилам, а не по группам. После создания добавьте гостя в правило node-affinity в настройках HA.',
+                cpuHostHint: 'host даёт ВМ все возможности CPU узла, но блокирует живую миграцию на узлы с другим CPU',
                 dropKeyFileHere: 'Перетащите файл ключа сюда или нажмите',
                 keyLoaded: 'Ключ загружен',
                 lines: 'строк',
