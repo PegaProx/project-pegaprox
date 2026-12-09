@@ -8,6 +8,10 @@ gives its service user (pegaprox:pegaprox 0750).
     package (the racer in its /var/lib/pegaprox) it works and nothing lands there; where its
     own directory is open to others it refuses. The file behind the link keeps its content
     and mode either way
+  * no writer makes a directory before root alone can change the nearest one that is there:
+    with the directory above its state directory swapped for a link to one outside the node
+    (by a user who can change the one above that), nothing lands outside, not even an empty
+    directory
   * on such a node a whole round works: install, the nightly trim, the gate and the lift of
     its maintenance, fsck and its status, and a teardown
   * an install refuses a manifest with one directory another user can change before it
@@ -25,12 +29,13 @@ gives its service user (pegaprox:pegaprox 0750).
 MK Dec 2026
 """
 import os
+import shutil
 import subprocess
 
 import pytest
 
 from pegaprox.core import nodejobs, ocfs2_files as F, ocfs2_flows as FL, ocfs2_steps as T
-from _ocfs2_node import DATA, PACKAGE_UID, dirs, owned_by, package_layout, stub
+from _ocfs2_node import DATA, PACKAGE_UID, PORTALS, TARGET, dirs, owned_by, package_layout, stub
 from _ocfs2_racer import Racer, untouched, victim
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
@@ -132,6 +137,61 @@ def test_a_state_directory_another_user_can_change_gets_nothing_written(node, tm
     assert 'can be changed by another user than root' in out.stdout, out.stdout
     if writer == 'gate':
         # no maintenance without the marker that lifts it again
+        assert node.called('ha-manager') == [] and out.returncode == 1
+
+
+def _hbwatch(node):
+    out = subprocess.run([os.path.join(node.real, 'bash'), os.path.join(PKG, 'ocfs2-hbwatch'), '1'],
+                         capture_output=True, text=True, env=node.env(), timeout=60)
+    return out, 'run/pegaprox-ocfs2/hbwatch'
+
+
+def _san_note(node):
+    with open(os.path.join(node.state, 'sessions'), 'w') as fh:
+        fh.write(f'tcp: [1] {PORTALS[0]}:3260,1 {TARGET} (non-flash)\ntcp: [2] {PORTALS[1]}:3260,1 {TARGET} (non-flash)\n')
+    node.f('proc/uptime', '4711.25 9100.00\n')
+    return node.run_file('ocfs2-san', wait=6), 'run/pegaprox/ocfs2-san.pair'
+
+
+def _units_keep(node):
+    node.set_unit('o2cb.service', 'enabled', 'inactive')
+    node.set_unit('ocfs2.service', 'masked', 'inactive')
+    call = T.units(['units-keep'])
+    out = node.run_text(T.script('units'), data=call.data, timeout=120)
+    res = T.parse(call, out.returncode, out.stdout, out.stderr)
+    out.stdout += f"\n{res.get('error')}"
+    return out, f'{STATE}/ocfs2-units-before'
+
+
+# each writer, the directory above its state directory, and what the refusal says
+ABOVE = {'fsck': (_fsck, 'var/lib'), 'trim': (_trim, 'var/lib'), 'gate': (_gate, 'var/lib'),
+         'hbwatch': (_hbwatch, 'run'), 'san-note': (_san_note, 'run'), 'steps-note': (_units_keep, 'var/lib')}
+
+
+@pytest.mark.parametrize('writer', sorted(ABOVE))
+def test_no_writer_makes_a_directory_through_a_link_above_its_own(node, tmp_path, writer):
+    run, above = ABOVE[writer]
+    # what another user who can change the directory above `above` did: moved it away and put
+    # a link to it in its place. A writer that runs mkdir -p first makes its state directory
+    # out there, empty, before it finds the link
+    for rel in ('var/lib/pegaprox-ocfs2', 'run/pegaprox-ocfs2', 'run/pegaprox'):
+        if os.path.isdir(node.path(rel)):
+            shutil.rmtree(node.path(rel))
+    dirs(node.path(above))
+    elsewhere = str(tmp_path / 'elsewhere')
+    os.rename(node.path(above), elsewhere)
+    os.symlink(elsewhere, node.path(above))
+    if '/' in above:
+        os.chmod(os.path.dirname(node.path(above)), 0o777)
+    before = sorted(os.listdir(elsewhere))
+    out, written = run(node)
+    assert sorted(os.listdir(elsewhere)) == before, (writer, out.stdout[-600:])
+    assert not os.path.lexists(node.path(written))
+    if writer == 'san-note':
+        assert out.returncode == 1 and 'cannot be noted in /run/pegaprox/ocfs2-san.pair' in out.stdout, out.stdout
+    else:
+        assert 'can be changed by another user than root' in out.stdout, out.stdout
+    if writer == 'gate':
         assert node.called('ha-manager') == [] and out.returncode == 1
 
 

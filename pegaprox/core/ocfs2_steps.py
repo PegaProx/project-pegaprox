@@ -318,6 +318,15 @@ _root_only() {
     if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
   done
 }
+# the nearest directory of $1 that is there, or a link on the way, passes _root_only before
+# mkdir -p makes the rest below it, so no directory is made through a link another user put
+# there. A file in the way is left to mkdir -p, which makes nothing past it
+# shellcheck disable=SC2317,SC2329 # a step that writes no state leaves it be
+_root_only_up() {
+  local d=$1
+  while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+  [ "$d" = "$ROOT" ] || _root_only "$d"
+}
 # AT: where the node keeps $1, a path in the state directory: there, or else the same name in
 # /var/lib/pegaprox while root alone can change that; empty for none. UNSAFE: $1 is there, but
 # in a directory another user can change, which is no state either and wants a look
@@ -340,7 +349,7 @@ _at() {
 # shellcheck disable=SC2317,SC2329,SC2034 # WHY is the step's
 _put() {
   local d=${1%/*} tmp
-  mkdir -p -- "$d" 2>/dev/null || true
+  if _root_only_up "$d"; then mkdir -p -- "$d" 2>/dev/null || true; fi
   if ! _root_only "$d"; then
     WHY="${d#"$ROOT"} or a directory above it can be changed by another user than root; nothing is written there"
     return 1
