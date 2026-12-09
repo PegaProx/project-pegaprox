@@ -553,8 +553,9 @@
             const networkProblems = () => {
                 const errs = {};
                 if (!unsetNum(config.net_tag) && !wholeIn(config.net_tag, 1, 4094)) errs.net_tag = t('vlanTagInvalid');
-                // a unicast MAC, as PVE's mac-addr format wants it
-                if ((config.net_macaddr || '').trim() && !/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(config.net_macaddr.trim())) {
+                // a unicast MAC, as PVE's mac-addr format wants it; the all-zero one fits it, PVE refuses it by name
+                const mac = (config.net_macaddr || '').trim();
+                if (mac && (!/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(mac) || mac === '00:00:00:00:00:00')) {
                     errs.net_macaddr = t('macAddressInvalid');
                 }
                 const [mtuLo, mtuHi] = isQemu ? [1, 65520] : [64, 65535];
@@ -905,9 +906,12 @@
                                                 {isoList.filter(iso => iso.volid.toLowerCase().includes('virtio')).map(iso => (
                                                     <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>
                                                 ))}
-                                                <optgroup label={t('allIsos')}>
-                                                    {isoList.map(iso => <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>)}
-                                                </optgroup>
+                                                {/* the other ISOs, a driver ISO listed above is not offered twice */}
+                                                {isoList.some(iso => !iso.volid.toLowerCase().includes('virtio')) && (
+                                                    <optgroup label={t('allIsos')}>
+                                                        {isoList.filter(iso => !iso.volid.toLowerCase().includes('virtio')).map(iso => <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>)}
+                                                    </optgroup>
+                                                )}
                                             </select>
                                             <p className="text-xs text-gray-500 mt-1">{t('virtioDriversHint')}</p>
                                         </div>
@@ -1679,7 +1683,8 @@
                                         </p>
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-1">{t('swapMemory')}</label>
+                                        {/* no unit in the label, the select next to the field has it */}
+                                        <label className="block text-sm text-gray-400 mb-1">{t('swap')}</label>
                                         <div className="flex gap-2">
                                             <input type="number" min={config.swapUnit === 'GB' ? 0 : 0} step={config.swapUnit === 'GB' ? 0.25 : 64} 
                                                 value={config.swapUnit === 'GB' ? (config.swap / 1024) : config.swap} 
