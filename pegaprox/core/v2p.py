@@ -23,9 +23,9 @@ from pegaprox.utils.ssh import _pve_node_exec, forget_key_refusal
 from pegaprox.utils.realtime import broadcast_sse
 from pegaprox.utils.audit import log_audit
 
-# MK Dec 2026 (#1414) - every _ssh_exec of this module logs in to the ESXi host with the
-# password from the migration dialog, and ESXi locks the account after a few failed logins:
-# one login per call, and none after the host refused that password (utils/ssh.py)
+# every _ssh_exec of this module logs in to the ESXi host with the password from the
+# migration dialog, and ESXi locks the account after a few failed logins: one login per
+# call, and none after the host refused that password (utils/ssh.py)
 _ssh_exec = partial(_ssh._ssh_exec, one_login=True)
 
 
@@ -558,8 +558,8 @@ class V2PMigrationTask:
         self.esxi_host = self.config.get('esxi_host', '')
         self.esxi_user = self.config.get('esxi_user', 'root')
         self.esxi_password = self.config.pop('esxi_password', '')
-        # the run stopped because ESXi refused that password (#1414): a bulk run starts no
-        # further guest with it
+        # the run stopped because ESXi refused that password: a bulk run starts no further
+        # guest with it
         self.login_refused = False
         self.esxi_datastore = self.config.get('esxi_datastore', '')
         self.esxi_vm_dir = self.config.get('esxi_vm_dir', '')
@@ -4181,7 +4181,7 @@ def _ssh_esxi_exec(esxi_host, esxi_user, esxi_pass, cmd, timeout=30):
         login = ssh_login_args(esxi_user, esxi_host)
     except ValueError as e:
         return 1, '', str(e)
-    # MK Dec 2026 (#1414) - a password ESXi refused in this run is not sent again
+    # a password ESXi refused in this run is not sent again
     if _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
         return 255, '', f'{esxi_user}@{esxi_host} refused this password a moment ago (authentication failed)'
     _hkc, _kh = cli_hostkey_opts()
@@ -4250,7 +4250,7 @@ def _esxi_vmkfstools_clone(esxi_host, esxi_user, esxi_pass, datastore, vm_dir, d
             break
         if rc_p and _ssh.login_refused(esxi_host, esxi_user, esxi_pass):
             # polling on waits for nothing, and tries the password again each time the
-            # refusal runs out, for up to a day (#1414)
+            # refusal runs out, for up to a day
             _log(f"  vmkfstools clone: {esxi_password_refused(esxi_user, esxi_host)}")
             return None, None
         _t.sleep(10); waited += 10
