@@ -20,6 +20,8 @@
             const [activeStep, setActiveStep] = useState(0);
             const [loading, setLoading] = useState(false);
             const [stepErrors, setStepErrors] = useState({});
+            // the root password typed again (container), never sent
+            const [pwConfirm, setPwConfirm] = useState('');
             const [storageList, setStorageList] = useState([]);
             // the list of the node in config.node has come back (it can come back empty)
             const [storageLoaded, setStorageLoaded] = useState(false);
@@ -359,6 +361,19 @@
 
             // a container needs a root password or an SSH key, the server refuses it otherwise
             const ctNeedsCredential = !isQemu && !config.password && !(config.ssh_public_keys || '').trim();
+            // a password PVE refuses (shorter than 5) or one typed differently the second time
+            const ctPasswordProblem = () => {
+                if (isQemu || !config.password) return null;
+                if (config.password.length < 5) return { key: 'password', text: t('ctPasswordTooShort') };
+                if (pwConfirm !== config.password) return { key: 'password_confirm', text: t('passwordsDoNotMatch') };
+                return null;
+            };
+            // LW Dec 2026 - why Create is greyed out, shown next to it and as its title. Modern opens any
+            // step from its tabs, so a step's own check on Next is not enough; Create said nothing
+            // when the template was missing
+            const createWhy = isQemu ? '' : (!config.template ? t('ctTemplateRequired')
+                : ctNeedsCredential ? t('ctCredentialRequired')
+                : ((ctPasswordProblem() || {}).text || ''));
 
             // LW: XCP-ng VMs skip the advanced step (no BIOS/Machine/SCSI/EFI/TPM)
             const steps = isXcpng && isQemu
@@ -480,6 +495,12 @@
                 const errs = {};
                 if (step === 0) {
                     if (!config.name || !config.name.trim()) errs.name = t('required') || 'Required';
+                }
+                if (step === 1 && !isQemu) {
+                    // the template is the container's, asked here and not first at Create
+                    if (!config.template) errs.template = t('ctTemplateRequired');
+                    const pw = ctPasswordProblem();
+                    if (pw) errs[pw.key] = pw.text;
                 }
                 if (step === 2 && isQemu && !isXcpng) {
                     // PVE refuses a minimum above the memory; ballooning off sends none
@@ -1425,15 +1446,16 @@
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">CT ID</label>
                                             <input type="number" value={config.vmid} onChange={e => setConfig({...config, vmid: e.target.value})}
-                                                placeholder={nextVmid ? `Nächste: ${nextVmid}` : ''}
+                                                placeholder={nextVmid ? `${t('next')}: ${nextVmid}` : ''}
                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                         </div>
                                     </div>
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">Hostname</label>
-                                        <input type="text" value={config.name} onChange={e => setConfig({...config, name: e.target.value})}
+                                        <input type="text" value={config.name} onChange={e => { setConfig({...config, name: e.target.value}); if (stepErrors.name) setStepErrors({}); }}
                                             placeholder="my-container"
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                            className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('name')}`} />
+                                        {errLine('name')}
                                     </div>
                                 </div>
                             );
@@ -1443,16 +1465,29 @@
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">Template</label>
                                         <select value={config.template} onChange={e => setConfig({...config, template: e.target.value})}
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                            className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('template')}`}>
                                             <option value="">{t('selectTemplate')}</option>
                                             {templateList.filter(tpl => tpl.type === 'lxc').map(tpl => <option key={tpl.volid} value={tpl.volid}>{tpl.name}</option>)}
                                         </select>
+                                        {errLine('template')}
                                     </div>
-                                    <div>
-                                        <label className="block text-sm text-gray-400 mb-1">{t('rootPassword')}</label>
-                                        <input type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})}
-                                            placeholder="••••••••"
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                    {/* LW Dec 2026 - PVE takes a root password of 5 characters or more and asks for it
+                                        twice; a typo in a masked field locked root out of a container without a key */}
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('rootPassword')}</label>
+                                            <input type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})}
+                                                placeholder="••••••••"
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('password')}`} />
+                                            {errLine('password')}
+                                        </div>
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('confirmPassword')}</label>
+                                            <input type="password" value={pwConfirm} onChange={e => setPwConfirm(e.target.value)}
+                                                data-create-pw-confirm="" autoComplete="new-password"
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('password_confirm')}`} />
+                                            {errLine('password_confirm')}
+                                        </div>
                                     </div>
                                     
                                     {/* SSH Public Keys */}
@@ -2007,7 +2042,10 @@
                                 <button onClick={onClose} className="corp-vm-btn corp-vm-btn-ghost">
                                     {t('cancel') || 'Cancel'}
                                 </button>
-                                <div style={{ display: 'flex', gap: '8px' }}>
+                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                    {activeStep === steps.length - 1 && createWhy && (
+                                        <span data-create-why="" style={{ fontSize: '11.5px', color: 'var(--corp-text-muted, #728b9a)', maxWidth: '320px', textAlign: 'right' }}>{createWhy}</span>
+                                    )}
                                     <button
                                         onClick={() => setActiveStep(Math.max(0, activeStep - 1))}
                                         disabled={activeStep === 0}
@@ -2025,8 +2063,8 @@
                                     ) : (
                                         <button
                                             onClick={handleCreate}
-                                            disabled={loading || (!isQemu && !config.template) || ctNeedsCredential}
-                                            title={ctNeedsCredential ? t('ctCredentialRequired') : undefined}
+                                            disabled={loading || !!createWhy}
+                                            title={createWhy || undefined}
                                             className="corp-vm-btn corp-vm-btn-create"
                                         >
                                             {loading && <Icons.RotateCw className="w-3.5 h-3.5" />}
@@ -2111,7 +2149,10 @@
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">
                                 {t('cancel')}
                             </button>
-                            <div className="flex gap-3">
+                            <div className="flex items-center gap-3">
+                                {activeStep === steps.length - 1 && createWhy && (
+                                    <span data-create-why="" className="text-xs text-yellow-400 max-w-xs text-right">{createWhy}</span>
+                                )}
                                 <button
                                     onClick={() => setActiveStep(Math.max(0, activeStep - 1))}
                                     disabled={activeStep === 0}
@@ -2129,8 +2170,8 @@
                                 ) : (
                                     <button
                                         onClick={handleCreate}
-                                        disabled={loading || (!isQemu && !config.template) || ctNeedsCredential}
-                                        title={ctNeedsCredential ? t('ctCredentialRequired') : undefined}
+                                        disabled={loading || !!createWhy}
+                                        title={createWhy || undefined}
                                         className="flex items-center gap-2 px-4 py-2 bg-green-600 rounded-lg text-white hover:bg-green-700 disabled:opacity-50"
                                     >
                                         {loading && <Icons.RotateCw />}
