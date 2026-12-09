@@ -3686,9 +3686,10 @@ _SLA_DOWN_SINCE = {}
 # starts a new count, the node or store may have been up in between: three times the longest
 # the alert loop keeps a scan (_SLA_SCAN_TTL in background/alerts.py). The loop looks at the
 # scan of a cluster an enabled SLA rule watches on every pass, also while the rule is held
-# back by the cooldown, so while it runs and keeps up its scans lie well within this. A
-# cluster only its page scans (no SLA rule, alerts off, or on an HA standby, which runs no
-# loop) counts over page opens no more than this apart, two far apart are never one count
+# back by the cooldown, so while it runs and keeps up its scans lie well within this; a pass
+# that takes longer widens it (_sla_gap). A cluster only its page scans (no SLA rule, alerts
+# off, or on an HA standby, which runs no loop) counts over page opens no more than this
+# apart, two far apart are never one count
 _SLA_DOWN_GAP = 30 * 60
 # how long a cluster none of whose scans reads even its node list keeps its counts running
 # (_sla_nothing_read): long enough for a restart of the PVE API or a short network cut, short
@@ -3698,20 +3699,28 @@ _SLA_NOTHING_READ_MAX = 2 * 3600
 _SLA_NOTHING_READ_SINCE = {}
 
 
+def _sla_gap(now):
+    """_SLA_DOWN_GAP, or twice the longest of the last few passes of the alert loop when that is
+    longer: a cluster the loop scanned early in one pass and late in the next one."""
+    from pegaprox.background.alerts import longest_recent_pass
+    return max(_SLA_DOWN_GAP, 2 * longest_recent_pass(now))
+
+
 def _sla_since(mgr, read, unread):
     """Drops the entry of each key in `read` and gives each `unread` entry since: when a scan
     first found it not answering, of the scans since its last read that found it so with no
-    more than _SLA_DOWN_GAP between two of them. Only a scan that read the node list gets here."""
+    more than _sla_gap between two of them. Only a scan that read the node list gets here."""
     import time
     now = int(time.time())
     _SLA_NOTHING_READ_SINCE.pop(getattr(mgr, 'id', None), None)
+    gap = _sla_gap(now)
     down = _SLA_DOWN_SINCE.setdefault(getattr(mgr, 'id', None), {})
     for key in read:
         down.pop(key, None)
     for u in unread:
         key = (u.get('storage'), None if u.get('shared') else u.get('node'))
         first, last = down.get(key) or (now, now)
-        if now - last > _SLA_DOWN_GAP:
+        if now - last > gap:
             first = now
         down[key] = (first, now)
         u['since'] = first
@@ -3721,8 +3730,8 @@ def _sla_since(mgr, read, unread):
 def _sla_nothing_read(mgr):
     """A scan that read nothing of the cluster, not even its node list. Every node and store
     found failing went on failing as far as anyone can tell, so each count that still runs
-    (last found failing no more than _SLA_DOWN_GAP ago) runs on as if this scan had found it
-    so too, up to _SLA_NOTHING_READ_MAX after the first scan that read nothing. None is dropped,
+    (last found failing no more than _sla_gap ago) runs on as if this scan had found it so
+    too, up to _SLA_NOTHING_READ_MAX after the first scan that read nothing. None is dropped,
     nothing was read, and none starts, nothing was found failing either. A count that already
     ended stays ended: the next scan that finds it failing starts it anew, as it would have
     without this one. Past that time none is kept running, each ends by the gap: a node found
@@ -3732,9 +3741,10 @@ def _sla_nothing_read(mgr):
     cid = getattr(mgr, 'id', None)
     if now - _SLA_NOTHING_READ_SINCE.setdefault(cid, now) > _SLA_NOTHING_READ_MAX:
         return
+    gap = _sla_gap(now)
     down = _SLA_DOWN_SINCE.get(cid) or {}
     for key, (first, last) in list(down.items()):
-        if now - last <= _SLA_DOWN_GAP:
+        if now - last <= gap:
             down[key] = (first, now)
 
 

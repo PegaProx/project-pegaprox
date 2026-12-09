@@ -27,13 +27,15 @@ it were complete. The /backup-sla route said the same per guest ("no-backup").
      only the alert waits, so a lapsed outage fires again after each cooldown and is never
      counted anew by it, also when the cooldown is lowered meanwhile. A scan that could not
      even read the node list (or one of a paused cluster) keeps each count that runs going,
-     and starts or ends none, for 2 h at most: a day without a view joins no two outages.
+     and starts or ends none, for 2 h at most: a day without a view joins no two outages. A
+     pass of the loop longer than the gap widens it to twice that pass while the loop runs.
      The strict rule, on purpose: one node or store still within the target keeps every guest
      without a recent backup unknown, also while another has lapsed (_sla_judge says why)
 
 MK Dec 2026
 """
 import time
+from collections import deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -48,10 +50,12 @@ NOW = int(time.time())
 
 @pytest.fixture(autouse=True)
 def _nothing_down_before(monkeypatch):
-    # since when each store and node has not answered is kept while the process runs, and so is
-    # since when nothing of a cluster was read
+    # since when each store and node has not answered is kept while the process runs, and so
+    # are since when nothing of a cluster was read and how long the last passes of the loop took
     monkeypatch.setattr(cl, '_SLA_DOWN_SINCE', {})
     monkeypatch.setattr(cl, '_SLA_NOTHING_READ_SINCE', {})
+    monkeypatch.setattr(al, '_PASSES', deque(maxlen=5))
+    monkeypatch.setattr(al, '_PASSES_UNDER_WAY', [])
 
 
 @pytest.fixture
@@ -132,9 +136,9 @@ def _guest(vmid, node):
     return {'type': 'qemu', 'vmid': vmid, 'node': node, 'name': f'g{vmid}', 'status': 'running'}
 
 
-def _mgr(pve, guests, online=('pve1', 'pve2')):
+def _mgr(pve, guests, online=('pve1', 'pve2'), cid=CID):
     state = {'online': set(online)}
-    mgr = SimpleNamespace(config=SimpleNamespace(name=CID, backup_sla_max_age_hours=24), host='pve', api_port=8006, id=CID,
+    mgr = SimpleNamespace(config=SimpleNamespace(name=cid, backup_sla_max_age_hours=24), host='pve', api_port=8006, id=cid,
                           get_vm_resources=lambda: guests,
                           get_node_status=lambda: {n: {'status': 'online' if n in state['online'] else 'offline'}
                                                    for n in ('pve1', 'pve2')},
@@ -498,8 +502,10 @@ class _Loop:
         return ['email'], True, 'ok', ''
 
     def run(self, start, end, each=None):
-        """A pass every minute from `start` to `end` hours, both in; each(seconds) before it."""
-        for s in range(round(start * 3600), round(end * 3600) + 1, 60):
+        """A pass a minute after the last one ended (every minute, unless the clock is moved on
+        within one) from `start` to `end` hours, both in; each(seconds) before it."""
+        s, end = round(start * 3600), round(end * 3600)
+        while s <= end:
             self.clock(seconds=s)
             if each:
                 each(s)
@@ -508,6 +514,7 @@ class _Loop:
             al.process_alert_lifecycle()
             if '/nodes' in self.pve.calls[before:]:
                 self.scans.append(s)
+            s = self._at() + 60
 
     def fired(self):
         return [s for s, _ in self.sent]
@@ -771,6 +778,72 @@ def test_a_cluster_paused_for_40_minutes_keeps_the_count_of_a_lapsed_outage(db, 
     assert '(backups on pbs not readable for 30 h, longer than the target)' in loop.sent[-1][1], loop.sent[-1]
     assert _one_open_incident(loop), (loop.resolved, _incidents())
     assert cl._SLA_DOWN_SINCE[CID][('pbs', None)] == (NOW + 3600, NOW + 31 * 3600)
+
+
+def test_a_pass_of_the_loop_longer_than_the_gap_widens_it_while_the_loop_runs(clock):
+    assert cl._sla_gap(NOW) == 30 * 60
+
+    def a_pass(minutes):
+        def check():
+            clock(seconds=clock.at[0] - NOW + minutes * 60)
+            seen.append(cl._sla_gap(clock.at[0]))
+        return al._timed_pass(check)()
+    seen = []
+    # one of 10 minutes leaves the gap as it is, one of 45 minutes counts while it runs
+    a_pass(10)
+    a_pass(45)
+    assert seen == [30 * 60, 90 * 60]
+    ended = clock.at[0]
+    # and after it has ended, for twice its length: the scans of a cluster lie that far apart
+    assert cl._sla_gap(ended + 60) == cl._sla_gap(ended + 90 * 60) == 90 * 60
+    # then the loop has stopped (an HA standby runs none), the page alone keeps 30 minutes
+    assert cl._sla_gap(ended + 90 * 60 + 1) == 30 * 60
+    # it is one of the last five passes, no more
+    for _ in range(4):
+        a_pass(1)
+    assert cl._sla_gap(clock.at[0]) == 90 * 60
+    a_pass(1)
+    assert cl._sla_gap(clock.at[0]) == 30 * 60
+
+
+@pytest.mark.parametrize('first', ['this cluster', 'the slow one'])
+def test_a_pass_of_45_minutes_keeps_the_count_of_a_lapsed_outage(db, clock, monkeypatch, first):
+    # pbs of this cluster is down from 1 h. At 10 h one pass of the loop takes 45 minutes, the
+    # backup scan of another cluster runs that long (many clusters at their deadlines, in
+    # little): two scans of this one lie more than 30 minutes apart, and pbs was not seen back.
+    # This cluster is scanned before that one in each pass, or after it, late in the long pass
+    rules = [_sla_rule(notify_resolved=True), _sla_rule('slow', cluster='c-slow')]
+    _store(7200, *(rules if first == 'this cluster' else rules[::-1]))
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 2)])
+    mgr, _ = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+    loop = _Loop(monkeypatch, clock, mgr, pve)
+    slow_pve = _Pve()
+    slow, _ = _mgr(slow_pve, [_guest(200, 'pve1')], cid='c-slow')
+    al.cluster_managers['c-slow'] = slow
+    passes, after = [], {}
+
+    def each(s):
+        passes.append(s)
+        if s == 10 * 3600 + 46 * 60:
+            after.update(cl._SLA_DOWN_SINCE[CID])
+        pve.pbs_fails = s >= 3600
+        slow_pve.pbs = [_pbs(200, 2, at=s / 3600)]
+        if s == 10 * 3600:
+            slow._backup_sla_cache = None
+
+            def hangs():
+                slow_pve.on_store = None
+                clock(seconds=s + 45 * 60)
+            slow_pve.on_store = hangs
+    loop.run(0, 25, each)
+    assert 10 * 3600 + 60 not in passes and 10 * 3600 + 46 * 60 in passes
+    scanned = 10 * 3600 + (45 * 60 if first == 'the slow one' else 0)
+    assert after == {('pbs', None): (NOW + 3600, NOW + scanned)}, after
+    # 24 h after the first scan that found pbs down, not 24 h after that pass
+    assert loop.fired() == [25 * 3600], loop.sent
+    assert '(backups on pbs not readable for 24 h, longer than the target)' in loop.sent[0][1], loop.sent[0]
+    assert cl._SLA_DOWN_SINCE[CID][('pbs', None)][0] == NOW + 3600
+    assert _one_open_incident(loop), (loop.resolved, _incidents())
 
 
 def _outage(pve, state, what, down):

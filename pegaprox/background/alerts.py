@@ -9,9 +9,11 @@ import math
 import time
 import json
 import logging
+import functools
 import threading
 import uuid
 import html as html_lib  # MK May 2026 - aliased so we don't shadow local `html` vars
+from collections import deque
 from datetime import datetime
 
 from pegaprox.constants import (
@@ -206,6 +208,38 @@ _SLA_PARTIAL_TTL = 90
 SLA_METRICS = ('backup_sla_breached_pct', 'backup_sla_compliance_pct')
 
 
+# MK Dec 2026 (#1416) - (started, ended) of the last few passes of check_and_send_alerts, and the
+# starts of those under way. The clusters are scanned one after the other within a pass: one in
+# which many of them run their backup scans to the deadline can take longer than the gap of a
+# Backup SLA count, and the scans of one cluster then lie a pass or more apart (_sla_gap in
+# api/clusters.py)
+_PASSES = deque(maxlen=5)
+_PASSES_UNDER_WAY = []
+
+
+def _timed_pass(check):
+    @functools.wraps(check)
+    def run():
+        started = time.time()
+        _PASSES_UNDER_WAY.append(started)
+        try:
+            return check()
+        finally:
+            _PASSES_UNDER_WAY.remove(started)
+            _PASSES.append((started, time.time()))
+    return run
+
+
+def longest_recent_pass(now=None):
+    """Seconds the longest of the last few passes took, the ones under way so far included. A
+    pass that ended longer ago than twice its length no longer counts: by then the loop has
+    stopped, on an HA standby for one, and only the page scans the cluster."""
+    now = time.time() if now is None else now
+    took = [now - s for s in tuple(_PASSES_UNDER_WAY)]
+    took += [e - s for s, e in tuple(_PASSES) if now - e <= 2 * (e - s)]
+    return max(took + [0])
+
+
 def _sla_kept(ent):
     """How long a scan is kept. One that missed a node or store is kept _SLA_PARTIAL_TTL, or ten
     times what it took when that is longer: the scan runs on the alert loop, and a backup server
@@ -306,6 +340,7 @@ def _backup_sla_value(manager, metric, ent):
     return round(100 * (known - missed) / known, 1), note, None
 
 
+@_timed_pass
 def check_and_send_alerts():
     """Check all alert conditions and send notifications.
 
