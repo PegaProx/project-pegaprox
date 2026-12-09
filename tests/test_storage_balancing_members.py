@@ -579,6 +579,63 @@ def test_the_worker_audit_says_container_for_a_container(storage, pve, monkeypat
     assert ('storage_balancing.auto_migrate', 'Auto-migrated mp0 of container 301 from full to half') in said, said
 
 
+# --- a member over its OCFS2 fill limit -----------------------------------------------------------
+
+def _locked(storage, monkeypatch, name='full', limit=90):
+    """`name` as an OCFS2 member at its fill limit, locked, as ocfs2_fill.member_view gives it"""
+    def view(cluster_id, stats):
+        return [dict(m, ocfs2={'datastore': name, 'unknown': False, 'locked': True, 'blocked': None, 'limit': limit,
+                               'reserve': 0, 'size': m['total'], 'used': m['used'], 'effective_pct': m['usage_percent']})
+                if m.get('storage') == name and m.get('usable') else m for m in stats]
+    monkeypatch.setattr(storage, '_ocfs2_members', view)
+
+
+@pytest.mark.parametrize('target,size,moved', [
+    (_store('nfs', 97), '8G', False),                   # fuller than the locked member already
+    (_store('nfs', 85), '8G', False),                   # emptier now, 93 % against 83 % once it moved
+    (_store('nfs', 85), '2G', True),                    # 87 % against 89 %
+    (_store('nfs', 25, total=20 * GiB), '16G', False),  # 15 GiB free
+    (_store('nfs', 25, total=20 * GiB), '4G', True),
+], ids=['fuller', 'fuller-after', 'emptier-after', 'no-room', 'room'])
+def test_a_member_over_its_ocfs2_limit_sheds_only_what_leaves_the_target_emptier(storage, pve, monkeypatch,
+                                                                                 target, size, moved):
+    fake = pve(_Pve({'n1': [_store('full', 91), target]}, guests=[_guest(100)],
+                    configs={100: {'scsi0': f'full:vm-100-disk-0,size={size}'}}),
+               [_group(['full', 'nfs'], auto_balance=True)])
+    _locked(storage, monkeypatch)
+    _cycles(monkeypatch, storage)
+    assert fake.posts == ([('/nodes/n1/qemu/100/move_disk', {'disk': 'scsi0', 'storage': 'nfs', 'delete': 1})]
+                          if moved else [])
+
+
+def test_the_status_of_a_locked_member_with_no_emptier_one_recommends_nothing(admin, pve, storage, monkeypatch):
+    pve(_Pve({'n1': [_store('full', 91), _store('nfs', 97)]}, guests=[_guest(100)], configs=DISKS),
+        [_group(['full', 'nfs'])])
+    _locked(storage, monkeypatch)
+    assert _status(admin)['recommendations'] == []
+
+
+def test_the_status_of_a_locked_member_answers_while_the_guest_list_is_rate_limited(admin, pve, storage, monkeypatch):
+    pve(_Pve({'n1': [_store('full', 91), _store('nfs', 97)]}, guests=[_guest(100)], configs=DISKS),
+        [_group(['full', 'nfs'])])
+    _locked(storage, monkeypatch)
+
+    class _Limiter:
+        """the route's read and the member read go through, every call after them is refused"""
+        calls = 0
+
+        def acquire(self, cluster_id, timeout=None):
+            self.calls += 1
+            return self.calls <= 2
+
+        def get_stats(self, cluster_id):
+            return {}
+    monkeypatch.setattr(storage, '_api_rate_limiter', _Limiter())
+    r = admin.get(f'/api/clusters/{CLUSTER}/storage-clusters/sc1/status')
+    assert r.status_code == 200, r.get_data(as_text=True)
+    assert r.get_json()['recommendations'] == []
+
+
 def test_a_deleted_group_is_forgotten_by_the_say_once_list(admin, pve, storage):
     pve(_Pve({}), [_group(['full', 'half'])])
     storage._unbalanceable_groups.add(f'{CLUSTER}:sc1')

@@ -655,13 +655,45 @@ def _ocfs2_members(cluster_id, stats):
 
 
 def _over_limit(stats):
-    """The usable OCFS2 member at its fill limit, with somewhere to send disks to, or None."""
+    """(source, target): the fullest usable OCFS2 member at its fill limit and the emptiest
+    member that takes disks and is emptier than it, else (None, None). A member as full as the
+    locked one or fuller gets nothing from it: that only moves the shortage, past any threshold
+    of the group. Such a locked member stays as it is; the status item fill_locked names it."""
     from pegaprox.core import ocfs2_fill
-    full = [s for s in stats if s.get('usable') and (s.get('ocfs2') or {}).get('locked')]
-    others = [s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)]
-    if not full or not others:
-        return None, None
-    return full[0], sorted(others, key=lambda s: s['usage_percent'])[0]
+    full = sorted((s for s in stats if s.get('usable') and (s.get('ocfs2') or {}).get('locked')),
+                  key=lambda s: s['usage_percent'], reverse=True)
+    for src in full:
+        others = [s for s in stats if s.get('usable') and ocfs2_fill.target_ok(s)
+                  and s['usage_percent'] < src['usage_percent']]
+        if others:
+            return src, min(others, key=lambda s: s['usage_percent'])
+    return None, None
+
+
+def _level_after(member, adds):
+    """The level in percent `member` would have with `adds` bytes more (fewer when negative),
+    counted as its usage_percent is: on OCFS2 with what its nodes hold back. None without
+    figures."""
+    o = member.get('ocfs2') or {}
+    if isinstance(o.get('size'), int) and o['size'] > 0 and isinstance(o.get('used'), int):
+        return 100.0 * (o['used'] + (o.get('reserve') or 0) + adds) / o['size']
+    total, used = member.get('total'), member.get('used')
+    if isinstance(total, (int, float)) and total > 0 and isinstance(used, (int, float)):
+        return 100.0 * (used + adds) / total
+    return None
+
+
+def _sheds_to(source, target, disk_size):
+    """Whether a disk of disk_size bytes leaving `source`, a member over its OCFS2 fill limit,
+    may go to `target`: it fits in what is free there, and the target with it stays emptier
+    than the source without it. ocfs2_fill.balance_allows still holds an OCFS2 target to its
+    own limit."""
+    size = max(int(disk_size or 0), 0)
+    free = target.get('avail')
+    if not isinstance(free, (int, float)) or size >= free:
+        return False
+    to, left = _level_after(target, size), _level_after(source, -size)
+    return to is not None and left is not None and to < left
 
 
 def _shared_member(name, rows, online):
@@ -1096,7 +1128,7 @@ def get_storage_cluster_status(cluster_id, sc_id):
                         'name': sc_config['name'],
                         'enabled': sc_config.get('enabled', True),
                         'storages': storage_stats,
-                        'imbalance': round(imbalance, 1),
+                        'imbalance': round(imbalance, 1) if imbalance is not None else None,
                         'threshold': threshold,
                         'tolerance': sc_config.get('tolerance', 5),
                         'recommendations': [],
@@ -1191,6 +1223,10 @@ def get_storage_cluster_status(cluster_id, sc_id):
                         disk_size = ocfs2_fill.size_of(value) or 0
                         # a move that would take an OCFS2 target past its fill limit is no recommendation
                         if not ocfs2_fill.balance_allows(target_storage, disk_size):
+                            continue
+                        # nor one off a member over its limit that does not fit or leaves the target
+                        # the fuller of the two
+                        if over is not None and not _sheds_to(source_storage, target_storage, disk_size):
                             continue
                         
                         rec = {
@@ -1764,6 +1800,11 @@ def run_auto_storage_balance():
                                     # before the move; an unknown level skips this disk, not the loop
                                     from pegaprox.core import ocfs2_fill
                                     if not ocfs2_fill.balance_allows(target, ocfs2_fill.size_of(value) or 0):
+                                        continue
+                                    # off a member over its limit, only what fits and leaves the target
+                                    # the emptier of the two
+                                    if over is not None and not _sheds_to(source, target,
+                                                                          ocfs2_fill.size_of(value) or 0):
                                         continue
                                     fill = ocfs2_fill.drives_refusal(manager, cluster_id, vm_node, vmid, vm_type,
                                                                      {key: target_storage})
