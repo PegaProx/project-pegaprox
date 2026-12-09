@@ -273,6 +273,8 @@ def test_runtime_the_lun_picker_shows_a_lun_on_one_line_and_each_refusal_once(op
     assert len(heights) == 2 and max(heights) <= ONE_LINE
     row = dlg.locator(f'[data-cr-oc-lun="{lvm}"]')
     assert row.locator('[data-cr-oc-lun-why]').inner_text() == 'an LVM physical volume'
+    assert row.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
+    assert row.locator(f'[data-cr-oc-lun-more="{lvm}"]').inner_text().strip() == 'Details (1)'
     assert row.locator('[data-cr-oc-item]').count() == 1 and not row.locator('[data-cr-oc-item]').is_visible()
     row.locator(f'[data-cr-oc-lun-more="{lvm}"]').click()
     item = row.locator('[data-cr-oc-item="lun_is_lvm_pv"]')

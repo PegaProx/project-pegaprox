@@ -129,11 +129,18 @@ def test_runtime_the_entry_is_under_storage_and_tabs_read_nothing(open_app):
     assert dom.locator('[data-cr-tab="oc-datastores"]').get_attribute('aria-selected') == 'true'
     assert dom.locator('[data-cr-oc-tab="oc-guests"]').get_attribute('hidden') is not None
     page.wait_for_timeout(800)
+    # every tab is mounted at the open: the tested kernel list is read once, before its tab was ever shown
+    kernels = lambda: [p for m, p in app.server.calls if m == 'GET' and p.startswith('/api/ocfs2/kernels')]  # noqa: E731
+    assert kernels() == ['/api/ocfs2/kernels']
+    tabs = dom.locator('[role="tab"]').evaluate_all('xs => xs.map(x => x.dataset.crTab.slice(3))')
+    assert tabs == ['datastores', 'nodes', 'heartbeat', 'kernels', 'guests', 'health', 'settings']
     calls = len(app.server.calls)
-    for tab in ('nodes', 'heartbeat', 'guests', 'health', 'datastores'):
+    # a switch through every tab, the Kernels tab too, and back reads nothing
+    for tab in tabs[1:] + ['kernels', 'datastores']:
         _tab(dom, tab)
     page.wait_for_timeout(500)
     assert [c for c in app.server.calls[calls:] if c[1].startswith(OC) or c[1].startswith('/api/ocfs2')] == []
+    assert kernels() == ['/api/ocfs2/kernels']
     # the attention line opens Health
     dom.locator('[data-cr-oc-attention-show]').click()
     assert dom.locator('[data-cr-oc-tab="oc-health"]').is_visible()
@@ -161,13 +168,13 @@ def test_runtime_the_storage_page_reads_multipath_on_a_click_and_opens_a_node(op
     app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{C1}/datacenter/storage'): (200, stores),
                                                        ('GET', f'{C1}/datacenter/multipath/status'): (200, mp)}))
     page = _open_storage(app)
-    sec = page.locator('[data-cr-nc-sec="dc-mpath"]')
+    sec = page.locator('[data-cr-dc-mpath]')
     assert sec.locator('[data-cr-nc-state="info"]').count() == 1
     assert not _gets(app, '/multipath/status') and not [p for m, p in app.server.calls if p.endswith('/multipath/status')]
     sec.locator('[data-cr-dc-mp-refresh]').click()
     rows = sec.locator('[data-cr-table="dc-mpath-nodes"] tbody tr')
     rows.first.wait_for(timeout=8000)
-    assert 'degraded: 1' in sec.locator('.cr-nc-titleline').inner_text()
+    assert 'degraded: 1' in sec.locator('.cr-dc-mp-titleline').inner_text()
     assert sec.locator('[data-cr-stat="mp-failed"] .cr-stat-value').inner_text().strip() == '0'
     rows.filter(has_text='node1').click()
     detail = sec.locator('[data-cr-row-detail="node1"]')

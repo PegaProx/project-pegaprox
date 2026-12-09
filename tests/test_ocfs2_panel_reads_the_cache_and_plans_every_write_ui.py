@@ -410,7 +410,7 @@ def test_the_flow_sends_nothing_before_it_is_armed(mod):
                                      ('PUT', '${crOcBase(clusterId)}/datastores/${encodeURIComponent(ds.storeid)}/options'),
                                      ('PUT', '${crOcBase(clusterId)}/luns/${encodeURIComponent(wwid)}'),
                                      ('PUT', '${crOcBase(clusterId)}/datastores/${encodeURIComponent(sid)}/options')])
-    grow = _fn(mod, 'CrOcGrowing')
+    grow = _fn(mod, 'useCrOcThinFix')
     assert "/options`,\n                                         { preallocation: 'metadata' });" in grow
     assert mod.count('crOcCall(getAuthHeaders, req.method,') == 1
     assert "`${crOcBase(clusterId)}/domain/options`, crOcOptionsBody(edits, stored));" in _fn(mod, 'CrOcOptions')

@@ -636,38 +636,68 @@ def test_runtime_a_node_add_that_stopped_offers_finish_and_take_back(open_app):
 # --- disks that grow at their end ----------------------------------------------------------------
 
 def test_a_thin_datastore_gets_its_fix_in_its_panel_and_the_images_that_grow_are_named(mod):
-    logic = _logic(mod, 'CrOcGrowing', '\n            return (\n                <div', ['thin', 'grow', 'fix', 'shown', 'why'])
-    got = _run(HOOKS + _head(mod) + logic + """
+    logic = _logic(mod, 'CrOcGrowing', '\n            return (\n                <div', ['thin', 'grow', 'shown', 'busy', 'why'])
+    got = _run(HOOKS + _head(mod) + _fn(mod, 'useCrOcThinFix') + logic + """
 const items = [{ code: 'preallocation_exposes_writes', severity: 'critical', storage: 'san-ds1' },
                { code: 'images_growing', severity: 'critical', storage: 'san-ds1', count: 2,
                  guests: [{ vmid: 101, name: 'web1', running: true }],
                  volumes: ['san-ds1:101/vm-101-disk-0.qcow2', 'san-ds1:107/vm-107-disk-1.qcow2'] },
                { code: 'images_growing', severity: 'warning', storage: 'other', count: 1 }];
 let told = 0;
-const P = (its) => ({ clusterId: 'c1', d: { domain: 'pp1', items: its }, sid: 'san-ds1', may: true,
-                      onChanged: () => { told += 1; } });
+const P = (its, fixing) => ({ d: { domain: 'pp1', items: its }, sid: 'san-ds1', may: true, fixing, onFix: () => {} });
 const puts = () => asked.filter(a => a.method === 'PUT').map(a => [a.url, a.body]);
+// the fix lives with the domain: rendered here on its own, as the domain renders it again
+const Fix = () => useCrOcThinFix('c1', () => { told += 1; });
 async function scenario() {
     const none = render(CrOcGrowing, P([items[2]]));
     const v = render(CrOcGrowing, P(items));
     const seen = [!!v.thin, v.grow.count, v.shown];
-    const fixing = v.fix();
+    let f = render(Fix, {});
+    const fixing = f.fix('san-ds1');
     await settle();
+    f = render(Fix, {});
+    const running = f.of('san-ds1');
+    // a second click while it runs asks nothing more
+    f.fix('san-ds1');
+    await settle();
+    const once = puts().length;
+    // the panel that was clicked in plays no part in the answer: it counts and reads the status again
     await answer('/datastores/san-ds1/options', 200, { success: true, datastore: {} });
     await fixing;
+    f = render(Fix, {});
+    const done = [f.of('san-ds1'), told];
+    // a refusal waits with the domain for the panel to show it
+    const again = f.fix('san-ds1');
+    await settle();
+    await answer('/datastores/san-ds1/options', 500, { error: 'The storage could not be written.' });
+    await again;
+    f = render(Fix, {});
+    const refused = f.of('san-ds1');
+    const shown = render(CrOcGrowing, P(items, refused));
     // without the guests (images no guest uses) the volumes are named
     const vols = render(CrOcGrowing, P([{ ...items[1], guests: [] }])).shown;
-    return { none, seen, puts: puts(), told, vols };
+    return { none, seen, running, once, puts: puts(), done, refused, why: shown.why, busy: shown.busy, told, vols, other: f.of('other') };
 }""")
     assert got['none'] is None
     assert got['seen'] == [True, 2, ['101 web1']]
-    assert got['puts'] == [['/api/clusters/c1/ocfs2/datastores/san-ds1/options', {'preallocation': 'metadata'}]]
+    assert got['running'] == {'busy': True, 'why': ''} and got['once'] == 1
+    assert got['done'] == [{'busy': False, 'why': ''}, 1]
+    assert got['puts'] == [['/api/clusters/c1/ocfs2/datastores/san-ds1/options', {'preallocation': 'metadata'}]] * 2
+    assert got['refused'] == {'busy': False, 'why': 'The storage could not be written.'}
+    assert got['why'] == 'The storage could not be written.' and got['busy'] is False
+    # a refusal reads nothing again
     assert got['told'] == 1
+    assert got['other'] == {'busy': False, 'why': ''}
     assert got['vols'] == ['vm-101-disk-0.qcow2', 'vm-107-disk-1.qcow2']
-    # the button only for who may change the options of a datastore PegaProx manages, in its panel
+    # the button only for who may change the options of a datastore PegaProx manages, in its panel; the
+    # state of the fix comes from the domain, which stays mounted while the panel closes
     row = _fn(mod, 'CrOcDsPanel')
-    assert '<CrOcGrowing clusterId={clusterId} d={d} sid={sid} may={mine && gate.config} onChanged={onChanged} />' in row
+    assert '<CrOcGrowing d={d} sid={sid} may={mine && gate.config} fixing={thin.of(sid)} onFix={() => thin.fix(sid)} />' in row
     assert '{may && (' in _fn(mod, 'CrOcGrowing')
+    assert 'crOcCall(' not in _fn(mod, 'CrOcGrowing') and 'alive' not in _fn(mod, 'CrOcGrowing')
+    domain = _fn(mod, 'CrOcDomain')
+    assert 'const thinFix = useCrOcThinFix(clusterId, onChanged);' in domain and 'thin={thinFix}' in domain
+    assert mod.count('useCrOcThinFix(') == 2
 
 
 def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_panel(open_app):
@@ -696,6 +726,71 @@ def test_runtime_a_thin_datastore_is_set_to_metadata_from_its_panel(open_app):
     row.locator('[data-cr-oc-thin-fix="san-ds1"]').click()
     page.wait_for_timeout(500)
     assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'preallocation': 'metadata'}
+    assert not app.errors, app.errors
+
+
+def _until(page, cond, ms=8000):
+    for _ in range(ms // 100):
+        if cond():
+            return True
+        page.wait_for_timeout(100)
+    return cond()
+
+
+def test_runtime_the_thin_fix_ends_and_says_so_after_its_panel_closed(open_app):
+    thin = [{'code': 'preallocation_exposes_writes', 'severity': 'critical', 'storage': 'san-ds1',
+             'message': 'The storage san-ds1 makes new disks thin (preallocation off).'}]
+    put = ('PUT', f'{OC}/datastores/san-ds1/options')
+    app = open_app(hold=[put], extra=_reads(_status([_domain(datastores=[_store()], items=thin)]), {
+        put: (200, {'success': True, 'datastore': {}})}))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.locator('[data-cr-oc-ds="san-ds1"]').wait_for(timeout=8000)
+    reads = lambda: len([p for m, p in app.server.calls if m == 'GET' and p == f'{OC}/status'])  # noqa: E731
+    panel = _ds(page, dom, 'san-ds1')
+    panel.locator('[data-cr-oc-thin-fix="san-ds1"]').click()
+    assert _until(page, lambda: app.server.held)
+    assert panel.locator('[data-cr-oc-thin-fix="san-ds1"]').is_disabled()
+    # closed and opened again while it runs: still running, no second click to be had
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
+    panel = _ds(page, dom, 'san-ds1')
+    assert panel.locator('[data-cr-oc-thin-fix="san-ds1"]').is_disabled()
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
+    # the answer comes with the panel closed: the status is read again, and it has no thin disks left
+    before = reads()
+    app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain(datastores=[_store(options=dict(_store()['options'], preallocation='metadata'))],
+                                                                       items=[])]))
+    app.server.release()
+    assert _until(page, lambda: reads() > before), 'the status was not read again after the fix'
+    panel = _ds(page, dom, 'san-ds1')
+    assert panel.locator('[data-cr-oc-thin]').count() == 0
+    # held requests are counted in calls only: one PUT, the click on the reopened panel was not to be had
+    assert app.server.calls.count(put) == 1
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
+    # a refusal that comes with the panel closed waits for it to open again
+    app.server.extra[('GET', f'{OC}/status')] = (200, _status([_domain(datastores=[_store()], items=thin)]))
+    page.locator('[data-cr-oc-refresh]').click()
+    panel = _ds(page, dom, 'san-ds1')
+    panel.locator('[data-cr-oc-thin-fix="san-ds1"]').wait_for(timeout=8000)
+    app.server.hold = {put}
+    app.server.extra[put] = (500, {'error': 'The storage could not be written.'})
+    panel.locator('[data-cr-oc-thin-fix="san-ds1"]').click()
+    assert _until(page, lambda: app.server.held)
+    page.keyboard.press('Escape')
+    panel.wait_for(state='detached', timeout=5000)
+    before = reads()
+    app.server.release()
+    page.wait_for_timeout(600)
+    assert reads() == before
+    panel = _ds(page, dom, 'san-ds1')
+    err = panel.locator('[data-cr-nc-for="oc-thin-san-ds1"]')
+    err.wait_for(timeout=5000)
+    assert err.get_attribute('data-cr-nc-state') == 'error' and 'The storage could not be written.' in err.inner_text()
+    assert panel.locator('[data-cr-oc-thin-fix="san-ds1"]').is_enabled()
+    assert app.server.calls.count(put) == 2
     assert not app.errors, app.errors
 
 

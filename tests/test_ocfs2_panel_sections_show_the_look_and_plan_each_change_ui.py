@@ -1041,11 +1041,32 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
     assert dlg.locator(f'[data-cr-oc-former="{FORMER}"]').inner_text() == \
         'Takes back ppexample012-hb2, a heartbeat LUN this domain had before, without formatting'
     assert dlg.locator(f'[data-cr-oc-lun="{FORMER}"] [data-cr-oc-item]').count() == 0
+    # its line says so in a badge of its own: nothing red, no refusal, and no count of refusals it does not have
+    former = dlg.locator(f'[data-cr-oc-lun="{FORMER}"]')
+    assert former.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'tag'
+    assert former.locator('[data-cr-oc-lun-badge]').inner_text().strip() == 'former heartbeat LUN'
+    assert former.locator('.cr-badge-error').count() == 0 and 'refused' not in former.inner_text()
+    assert former.locator('[data-cr-oc-lun-why]').count() == 0
+    assert former.locator(f'[data-cr-oc-lun-more="{FORMER}"]').inner_text().strip() == 'Paths'
     # one of another domain is not offered, and its refusal stays said
     assert dlg.locator(f'[data-cr-oc-pick="{OTHER}"]').is_disabled()
     assert dlg.locator(f'[data-cr-oc-former="{OTHER}"]').count() == 0
     assert dlg.locator(f'[data-cr-oc-lun="{OTHER}"] [data-cr-oc-item="lun_has_ocfs2"]').count() == 1
+    other = dlg.locator(f'[data-cr-oc-lun="{OTHER}"]')
+    assert other.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
+    assert 'cr-badge-error' in other.locator('[data-cr-oc-lun-badge] .cr-badge').get_attribute('class')
+    assert other.locator(f'[data-cr-oc-lun-more="{OTHER}"]').inner_text().strip() == 'Details (1)'
     assert dlg.locator(f'[data-cr-oc-pick="{FREE}"]').is_enabled()
+    # a free LUN: free, and a click opens its paths per node, not "Details (0)"
+    free = dlg.locator(f'[data-cr-oc-lun="{FREE}"]')
+    assert free.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'free'
+    assert free.locator('[data-cr-oc-lun-badge]').inner_text().strip() == 'free'
+    more = free.locator(f'[data-cr-oc-lun-more="{FREE}"]')
+    assert more.inner_text().strip() == 'Paths' and 'Details' not in free.inner_text()
+    assert not free.locator('[data-cr-oc-paths="node1"]').is_visible()
+    more.click()
+    assert free.locator('[data-cr-oc-paths]').count() == 3 and free.locator('[data-cr-oc-paths="node1"]').is_visible()
+    assert free.locator('[data-cr-oc-paths="node1"]').inner_text().strip() == 'node1: 2 of 2 paths'
     dlg.locator(f'[data-cr-oc-pick="{FORMER}"]').check()
     dlg.locator('[data-cr-oc-field="array"]').wait_for(timeout=5000)
     dlg.locator('[data-cr-oc-next="heartbeat-add"]').click()
