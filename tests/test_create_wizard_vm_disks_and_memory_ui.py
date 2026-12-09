@@ -41,7 +41,7 @@ def _bus(scope):
 
 
 def _controllers(page):
-    # the controller select is the one with PVE's VMware PVSCSI choice
+    # the controller select is the one with PVE's PVSCSI choice
     return page.locator('select').filter(has=page.locator('option[value="pvscsi"]'))
 
 
