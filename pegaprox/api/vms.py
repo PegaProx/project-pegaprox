@@ -14607,6 +14607,18 @@ def _start_after_create_refused(config, manager):
                     'code': 'MISSING_PERMISSION', 'required': needed}), 403
 
 
+def _ha_after_create_refused(config):
+    """403 when the new guest is to go into HA for someone who may not configure HA: the HA
+    route asks for ha.config, a create was a way around it. MK Dec 2026"""
+    if not isinstance(config, dict) or not config.get('ha_enabled'):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'ha.config'):
+        return None
+    return jsonify({'error': 'Adding the new guest to HA needs the ha.config permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'ha.config'}), 403
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
 @require_auth(perms=["vm.create"])
 def create_vm_api(cluster_id, node):
@@ -14634,7 +14646,7 @@ def create_vm_api(cluster_id, node):
     vm_config = request.json or {}
     if not isinstance(vm_config, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(vm_config, manager)
+    _serr = _start_after_create_refused(vm_config, manager) or _ha_after_create_refused(vm_config)
     if _serr:
         return _serr
 
@@ -14744,7 +14756,7 @@ def create_container_api(cluster_id, node):
     ct_config = request.json or {}
     if not isinstance(ct_config, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(ct_config, manager)
+    _serr = _start_after_create_refused(ct_config, manager) or _ha_after_create_refused(ct_config)
     if _serr:
         return _serr
 

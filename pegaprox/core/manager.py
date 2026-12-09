@@ -1631,6 +1631,78 @@ def ct_mount_options_refused(mgr, node, params):
                                 f"or newer on {node}, which has {'.'.join(map(str, have))}")
 
 
+# MK Dec 2026 - a guest the create puts into HA. The HA resource went in right after the create
+# answered, with no state, so PVE's default 'started' had the HA stack start a guest whose
+# "start after creation" was off, and while the create task still held its lock. A group the
+# cluster did not have, or any group once PVE moved them to rules, failed only in the log: the
+# create said success and the guest was not in HA.
+# The releases whose create takes 'ha-managed' and adds the guest once it is made, as stopped
+# or started as 'start' says:
+HA_MANAGED_SINCE = {'qemu': ('qemu-server', (9, 0, 24)), 'lxc': ('pve-container', (6, 0, 14))}
+_PVE_CONFIG_ID = re.compile(r'[a-z][a-z0-9_\-]+', re.I)     # pve-configid, what a HA group is named
+
+
+def _ha_group_check(mgr, group):
+    if not _PVE_CONFIG_ID.fullmatch(group):
+        raise CreateRefused('HA group must be the name of an HA group')
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/groups")
+    except Exception:
+        return
+    if getattr(r, 'status_code', None) == 200:
+        try:
+            rows = r.json().get('data')
+        except Exception:
+            return
+        if isinstance(rows, list) and group not in {g.get('group') for g in rows if isinstance(g, dict)}:
+            raise CreateRefused(f"HA group '{group}' does not exist on this cluster")
+    elif 'migrated to rules' in str(getattr(r, 'text', '') or ''):
+        raise CreateRefused('This cluster keeps HA placement in rules, not groups: create the guest without '
+                            'an HA group and add it to a node-affinity rule')
+
+
+def ha_create_plan(mgr, node, kind, cfg, params):
+    """How a guest the create request puts into HA gets there. 'param': the node's create takes
+    ha-managed (set into params here). 'post': POSTed to /cluster/ha/resources after the create
+    (ha_add_new_guest), with the group, where one is asked for: ha-managed takes none. None
+    without HA. Raises CreateRefused for a group the cluster does not have."""
+    if not cfg.get('ha_enabled'):
+        return None
+    group = cfg.get('ha_group') or ''
+    if not isinstance(group, str):
+        raise CreateRefused('HA group must be the name of an HA group')
+    group = group.strip()
+    if group:
+        _ha_group_check(mgr, group)
+        return ('post', group)
+    pkg, since = HA_MANAGED_SINCE[kind]
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get(pkg)
+    if have is not None and tuple(have) >= since:
+        params['ha-managed'] = 1
+        return ('param', None)
+    return ('post', None)
+
+
+def ha_add_new_guest(mgr, sid, group, start):
+    """Adds a guest the create just made to HA, in the state PVE's own create gives it: started
+    only when the create starts it. Returns the warning for the caller, None when it went in."""
+    from pegaprox.api.helpers import parse_pve_error
+    body = {'sid': sid, 'state': 'started' if start else 'stopped'}
+    if group:
+        body['group'] = group
+    try:
+        r = mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/resources", data=body)
+        if r.status_code == 200:
+            mgr.logger.info(f"[OK] {sid} added to HA ({body['state']})")
+            return None
+        why = parse_pve_error(r.text, f'HTTP {r.status_code}')
+    except Exception as e:
+        why = str(e)
+    mgr.logger.warning(f"[WARN] {sid} created but not added to HA: {why}")
+    return f'Created, but not added to HA: {why}'
+
+
 def create_disk_gb(params):
     """GiB of new volumes the create parameters ask for, as the tenant quota counts them: every
     disk and mount point, an EFI vars disk and a TPM state a few MiB each"""
@@ -17200,12 +17272,9 @@ echo "AGENT_INSTALLED_OK"
 
             try:
                 data = vm_create_params(vm_config, vmid)
+                ha = ha_create_plan(self, node, 'qemu', vm_config, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
-            
-            # MK: HA config (will be applied after VM creation)
-            ha_enabled = vm_config.get('ha_enabled', False)
-            ha_group = vm_config.get('ha_group', '')
             
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
@@ -17230,24 +17299,13 @@ echo "AGENT_INSTALLED_OK"
                 task_data = response.json()
                 self.logger.info(f"[OK] VM {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"vm:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] VM {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add VM {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = ha_add_new_guest(self, f'vm:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub,
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] VM creation failed: {error_msg}")
@@ -17278,12 +17336,9 @@ echo "AGENT_INSTALLED_OK"
             try:
                 data = ct_create_params(ct_config, vmid)
                 ct_mount_options_refused(self, node, data)
+                ha = ha_create_plan(self, node, 'lxc', ct_config, data)
             except CreateRefused as e:
                 return {'success': False, 'error': str(e), 'code': e.code}
-            
-            # MK: HA config (will be applied after CT creation)
-            ha_enabled = ct_config.get('ha_enabled', False)
-            ha_group = ct_config.get('ha_group', '')
             
             # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill
@@ -17298,24 +17353,13 @@ echo "AGENT_INSTALLED_OK"
                 task_data = response.json()
                 self.logger.info(f"[OK] Container {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"ct:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] Container {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add CT {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = ha_add_new_guest(self, f'ct:{vmid}', ha[1], data.get('start')) if ha and ha[0] == 'post' else None
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'lxc', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'),
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Container creation failed: {error_msg}")
