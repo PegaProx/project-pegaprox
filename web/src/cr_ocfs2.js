@@ -3421,7 +3421,7 @@
                                 <span title={attention.map(headOf).join('\n')}>
                                     {crFill(t('ocfs2Attention'), { n: attention.length, list: attention.slice(0, 2).map(headOf).join('; ') })}
                                 </span>
-                                <CrButton className="cr-btn-xs" onClick={() => go('oc-health')}>{t('ocfs2AttentionShow')}</CrButton>
+                                <CrButton className="cr-btn-xs" onClick={() => go('oc-health')} data-cr-oc-attention-show="">{t('ocfs2AttentionShow')}</CrButton>
                             </CrNcState>
                         </div>
                     )}
