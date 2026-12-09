@@ -459,14 +459,17 @@ def test_the_job_log_shows_each_note_once_with_its_nodes():
     run = _Log()
     note = LEFT_NOTE + 'ocfs2-ha-maint'
     ok = {'ok': True, 'notes': [note]}
-    FL._require(run, 'files', {'node2': ok, 'node1': ok, 'node3': {'ok': True, 'notes': []}}, '2 node files written')
-    assert run.lines == [('files', 'ok', f'node1, node2: {note}'), ('files', 'ok', '2 node files written: node1, '
-                                                                                   'node2, node3')]
-    # also where the install failed on a node: the notes of the others are shown first
+    FL._install_said(run, 'files', {'node2': ok, 'node1': ok, 'node3': {'ok': True, 'notes': []}})
+    assert run.lines == [('files', 'ok', f'node1, node2: {note}')]
+    # also from a node where the install failed; _require, which reads the answer after the
+    # install logged it, says it no second time
     run = _Log()
+    res = {'node1': ok, 'node2': {'ok': False, 'error': 'refused: x', 'notes': [note]}}
+    FL._install_said(run, 'files', res)
     with pytest.raises(nodejobs.StepFailed):
-        FL._require(run, 'files', {'node1': ok, 'node2': {'ok': False, 'error': 'refused: x', 'notes': []}}, 'w')
-    assert run.lines == [('files', 'ok', f'node1: {note}')]
+        FL._require(run, 'files', res, 'w')
+    assert run.lines == [('files', 'ok', f'node1, node2: {note}')]
+    # every path that installs: tests/test_ocfs2_every_install_puts_the_installer_note_in_the_job_log.py
     # what parse_install takes from stderr: the installer's lines only, each once
     err = f'pegaprox-ocfs2-install: {note}\nsomething else\npegaprox-ocfs2-install: {note}\n'
     got = F.parse_install(0, '~~pp-ocfs2-install 1\n~~end pp-ocfs2-install ok 0\n', err, [])

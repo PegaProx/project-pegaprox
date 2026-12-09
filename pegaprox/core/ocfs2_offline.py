@@ -612,7 +612,7 @@ def _storages_back(mgr, sids):
     return fn
 
 
-def _undo_offline(shells, nodes, sid, back, done):
+def _undo_offline(run, shells, nodes, sid, back, done):
     """The datastore as it was before the job took it down, in the order that works: the conf
     first (a mount under a hold is refused), then the unit and the mount, each only where the
     job took it away."""
@@ -620,7 +620,7 @@ def _undo_offline(shells, nodes, sid, back, done):
 
     def fn():
         bad = []
-        res = FL._install(shells, nodes, files=back)
+        res = FL._install(run, 'rollback', shells, nodes, files=back)
         bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if done['units']:
             res = FL._on(shells, done['units'], ocfs2_steps.units(['daemon-reload', f'enable:{unit}']))
@@ -664,8 +664,8 @@ def _take_offline(run, trail, shells, plan, hold):
     run.check('offline')
     conf, _line = ocfs2_files.datastore_files(d['name'], ds, offline=hold)
     back, _line = ocfs2_files.datastore_files(d['name'], ds, offline=plan.ctx['hold_before'])
-    trail.add(f'{sid} back as it was', _undo_offline(shells, nodes, sid, back, done))
-    res = FL._install(shells, nodes, files=conf)
+    trail.add(f'{sid} back as it was', _undo_offline(run, shells, nodes, sid, back, done))
+    res = FL._install(run, 'offline', shells, nodes, files=conf)
     FL._require(run, 'offline', res, f"{ocfs2_files.datastore_conf_path(sid)} holds {sid} offline for "
                                      f"{hold['reason']} ({hold['id']})")
 

@@ -1813,7 +1813,7 @@ def _good(results):
 def _install_said(run, name, results):
     """Logs what the installer said beside its answer (what node bundles before 13 left in
     /var/lib/pegaprox: moved over, or left where another user than root can change it), each
-    note once with the nodes that said it. Other results carry no notes."""
+    note once with the nodes that said it. _install calls it for every install."""
     by = {}
     for n, r in sorted(results.items()):
         for said in (r or {}).get('notes') or ():
@@ -1826,7 +1826,6 @@ def _require(run, name, results, what):
     bad = [f"{n}: {r.get('error') or 'failed'}" for n, r in sorted(results.items()) if not r.get('ok')]
     if not results:
         raise nodejobs.StepFailed(name, f'{what}: no node to run it on')
-    _install_said(run, name, results)
     if bad:
         raise nodejobs.StepFailed(name, f'{what} failed on ' + '; '.join(bad))
     run.log(name, 'ok', f"{what}: {', '.join(sorted(results))}")
@@ -1857,15 +1856,20 @@ def _require_san(run, name, results, what):
     _san_said(run, name, results)
 
 
-def _install(shells, nodes, **kw):
+def _install(run, step, shells, nodes, **kw):
+    """The installer with the manifest of `kw` on `nodes`: {node: its answer}. What it said
+    beside the answer goes into the job log under `step`, on every path that installs (a
+    rollback's too), so the caller never has to."""
     text, keys = ocfs2_files.manifest(**kw)
     nodes = [n for n in nodes if n in shells]
     if not nodes:
         return {}
     got = nodejobs.per_node({n: shells[n] for n in nodes}, lambda s: ocfs2_files.run_install(s, text, keys),
                             ocfs2_files.INSTALL_TIMEOUT + 30)
-    return {n: got.get(n) if isinstance(got.get(n), dict) else
-            {'ok': False, 'status': None, 'changed': None, 'error': 'no answer in time', 'entries': []} for n in nodes}
+    res = {n: got.get(n) if isinstance(got.get(n), dict) else
+           {'ok': False, 'status': None, 'changed': None, 'error': 'no answer in time', 'entries': []} for n in nodes}
+    _install_said(run, step, res)
+    return res
 
 
 class _Trail:
@@ -1920,19 +1924,19 @@ def _undo_units(shells, nodes, actions, what, run=None):
     return fn
 
 
-def _undo_install(shells, nodes, what, **kw):
+def _undo_install(run, shells, nodes, what, **kw):
     def fn():
-        res = _install(shells, nodes, **kw)
+        res = _install(run, 'rollback', shells, nodes, **kw)
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
             raise nodejobs.StepFailed('rollback', f"{what}: {'; '.join(bad)}")
     return fn
 
 
-def _undo_removal(shells, nodes, paths):
+def _undo_removal(run, shells, nodes, paths):
     """The removal of `paths` as they are when the undo runs (the list may grow)."""
     def fn():
-        res = _install(shells, nodes, removals=sorted(set(paths)))
+        res = _install(run, 'rollback', shells, nodes, removals=sorted(set(paths)))
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         if bad:
             raise nodejobs.StepFailed('rollback', 'node files: ' + '; '.join(bad))
@@ -2297,8 +2301,8 @@ def run_domain_create(run, plan):
         # what the removal takes back grows with the second write below; a file the
         # installer never wrote is not its to remove (the package's /etc/default/o2cb)
         written = sorted(files)
-        res = _install(shells, nodes, files=files)
-        trail.add('node files removed, originals back', _undo_removal(shells, nodes, written))
+        res = _install(run, step, shells, nodes, files=files)
+        trail.add('node files removed, originals back', _undo_removal(run, shells, nodes, written))
         _require(run, step, res, f'{len(files)} node files written')
 
         step = 'units'
@@ -2390,9 +2394,9 @@ def run_domain_create(run, plan):
                 'regions': [dict(lun, position=i) for i, lun in enumerate(luns, 1)]}
         written.append(ocfs2_files.O2CB_DEFAULTS)
         # every node runs the shipped scripts since the files step: format 2
-        res = _install(shells, nodes, files=ocfs2_files.domain_files(drow, plan.facts['targets'],
-                                                                     ha_maintenance=p['ha_maintenance'], held=held,
-                                                                     fmt=2))
+        res = _install(run, step, shells, nodes,
+                       files=ocfs2_files.domain_files(drow, plan.facts['targets'], ha_maintenance=p['ha_maintenance'],
+                                                      held=held, fmt=2))
         _require(run, step, res, '/etc/default/o2cb and domain.conf written')
         # MK Dec 2026 - o2cb starts only on the pair the SAN unit checked last (node bundle 13),
         # and domain.conf has just been written anew with the regions: the unit runs again on it
@@ -2485,7 +2489,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
         files = ocfs2_files.bundle_files(b)
         files.update(ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                               held=d.get('held') or []))
-        res = _install(shells, nodes, files=files)
+        res = _install(run, 'rollback', shells, nodes, files=files)
         bad = [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
         # the files above bring the drop-in back; a copy an older stop held aside goes
         acts = ['o2cb-dropin-discard', 'daemon-reload', 'mask:ocfs2.service', 'sysctl'] + units_up(('enable',)) \
@@ -2594,7 +2598,7 @@ def run_domain_delete(run, plan):
         # released, not removed: a node an earlier teardown cleaned has the package's
         # /etc/default/o2cb back, which is no file of ours to stop at. With no datastore
         # left, a copy of /etc/fstab an older PegaProx never took away goes as well
-        res = _install(shells, nodes, releases=paths, fstab_orig=True)
+        res = _install(run, step, shells, nodes, releases=paths, fstab_orig=True)
         # the o2cb stop's undo starts o2cb with the drop-in in /etc; with the files gone, the
         # whole domain has to come back instead
         trail.undo = [u for u in trail.undo if u[0] != 'o2cb online again']
@@ -2750,9 +2754,9 @@ def _targets_step(run, trail, shells, nodes, d, targets):
     if sorted(targets) == sorted(d.get('targets') or []):
         return
     run.check('targets')
-    res = _install(shells, nodes, files=_domain_conf_files(d, targets))
+    res = _install(run, 'targets', shells, nodes, files=_domain_conf_files(d, targets))
     trail.add('domain.conf back to its targets', _undo_install(
-        shells, nodes, 'domain.conf', files=_domain_conf_files(d, d.get('targets') or [])))
+        run, shells, nodes, 'domain.conf', files=_domain_conf_files(d, d.get('targets') or [])))
     _require(run, 'targets', res, f"domain.conf logs in {len(targets)} iSCSI target portal(s)")
 
 
@@ -2815,8 +2819,8 @@ def _reclaim_step(run, trail, shells, nodes, d, row):
     if before == after:
         return
     run.check('reclaim')
-    res = _install(shells, nodes, files={ocfs2_files.RECLAIM_CONF: after})
-    trail.add('reclaim file back as it was', _undo_install(shells, nodes, 'reclaim file',
+    res = _install(run, 'reclaim', shells, nodes, files={ocfs2_files.RECLAIM_CONF: after})
+    trail.add('reclaim file back as it was', _undo_install(run, shells, nodes, 'reclaim file',
                                                           files={ocfs2_files.RECLAIM_CONF: before}))
     _require(run, 'reclaim', res, f"{ocfs2_files.RECLAIM_CONF} written: {row['storeid']} gets no daily trim")
 
@@ -2851,7 +2855,7 @@ def _mount_all(run, trail, shells, nodes, sid, row, cluster, live=()):
     trail.add(f'{sid} unmounted where this job mounted it', _undo_unmount(shells, made['mount'], sid))
     trail.add(f'{unit} disabled where this job set it up', _undo_units(
         shells, made['unit'], [f'disable:{unit}', 'daemon-reload'], 'unit'))
-    res = _install(shells, nodes, files=conf, fstab_set={sid: line})
+    res = _install(run, 'files', shells, nodes, files=conf, fstab_set={sid: line})
     for n, r in sorted(res.items()):
         if n in live:
             continue
@@ -2889,7 +2893,8 @@ def _undo_datastore_files(run, shells, made, sid, path):
             groups.setdefault((n in made['conf'], n in made['fstab']), []).append(n)
         every = {}
         for (conf, fstab), group in sorted(groups.items()):
-            res = _install(shells, group, removals=[path] if conf else (), fstab_remove=[sid] if fstab else ())
+            res = _install(run, 'rollback', shells, group, removals=[path] if conf else (),
+                           fstab_remove=[sid] if fstab else ())
             bad += [f"{n}: {r.get('error')}" for n, r in sorted(res.items()) if not r.get('ok')]
             every.update(res)
         _fstab_orig_left(run, 'rollback', every)
@@ -3133,9 +3138,9 @@ def run_datastore_delete(run, plan):
         step = 'files'
         run.check(step)
         conf, line = ocfs2_files.datastore_files(d['name'], ds)
-        res = _install(shells, nodes, removals=list(conf), fstab_remove=[sid])
+        res = _install(run, step, shells, nodes, removals=list(conf), fstab_remove=[sid])
         trail.add(f'{sid}.conf and fstab entry written again', _undo_install(
-            shells, nodes, 'datastore files', files=conf, fstab_set={sid: line}))
+            run, shells, nodes, 'datastore files', files=conf, fstab_set={sid: line}))
         _require(run, step, res, f'{ocfs2_files.datastore_conf_path(sid)} and fstab entry removed')
         # named once the job is through: a rollback writes the entry back, and with it a
         # fresh copy of /etc/fstab over the one that differed
@@ -3246,7 +3251,7 @@ def _bring_back(run, trail, shells, d, ds, reenable):
     unit = ocfs2_files.mount_unit(sid)
     run.check('online')
     conf, _line = ocfs2_files.datastore_files(d['name'], ds)
-    res = _install(shells, nodes, files=conf)
+    res = _install(run, 'online', shells, nodes, files=conf)
     _require(run, 'online', res, f'{ocfs2_files.datastore_conf_path(sid)} without the offline hold')
     if trail is not None:
         trail.settled = (f'the offline hold of {sid} is lifted; its storages stay off until a mount of it ends '
@@ -3337,8 +3342,8 @@ def run_datastore_mount(run, plan):
             run.check(step)
             files = ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                              held=d.get('held') or [], fmt=plan.ctx.get('rewrite_fmt') or 1)
-            res = _install(shells, stale, files={k: files[k] for k in (ocfs2_files.CLUSTER_CONF,
-                                                                        ocfs2_files.DOMAIN_CONF)})
+            res = _install(run, step, shells, stale, files={k: files[k] for k in (ocfs2_files.CLUSTER_CONF,
+                                                                                   ocfs2_files.DOMAIN_CONF)})
             for n, r in sorted(res.items()):
                 if not r.get('ok'):
                     run.log(step, 'failed', f"{n}: {r.get('error')}; left alone")
@@ -3413,8 +3418,7 @@ def run_scripts_update(run, plan):
         # the fstab lines as this version renders them; where a node has them already the
         # installer answers unchanged
         fstab = {s['storeid']: ocfs2_files.datastore_files(d['name'], s)[1] for s in d['datastores']}
-        res = _install(shells, sorted(shells), files=files, fstab_set=fstab)
-        _install_said(run, 'files', res)
+        res = _install(run, 'files', shells, sorted(shells), files=files, fstab_set=fstab)
         done = []
         for n, r in sorted(res.items()):
             if r.get('ok'):
@@ -3499,8 +3503,8 @@ def run_domain_options(run, d, ha_maintenance):
         run.log('verify', 'ok', f"Every node runs the domain as kept; domain.conf in format {fmt}")
         run.check('files')
         new = dict(d, ha_maintenance=ha_maintenance)
-        res = _install(shells, nodes, files=_domain_conf_files(new, d.get('targets') or [], fmt))
-        trail.add('domain.conf back as it was', _undo_install(shells, _good(res), 'domain.conf',
+        res = _install(run, 'files', shells, nodes, files=_domain_conf_files(new, d.get('targets') or [], fmt))
+        trail.add('domain.conf back as it was', _undo_install(run, shells, _good(res), 'domain.conf',
                                                               files=_domain_conf_files(d, d.get('targets') or [], fmt)))
         _require(run, 'files', res, 'domain.conf written')
         ocfs2_state.update_domain(d['name'], run.cluster_id, ha_maintenance=ha_maintenance)
