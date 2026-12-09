@@ -21191,8 +21191,9 @@ echo "AGENT_INSTALLED_OK"
         MK 2026-05-30 — output is sorted now: `host` first, then `max`, then
         alphabetical (case-insensitive). PVE returns the raw enum order which
         starts host/kvm64/kvm32/qemu64/… and feels arbitrary once vendor models
-        get mixed in. Keeping host pinned at the top because that's the default
-        we set on every new VM and operators expect to find it first.
+        get mixed in. Keeping host pinned at the top because operators expect to
+        find it first. It is no longer what a new VM gets: the create wizard starts
+        on x86-64-v2-AES since Dec 2026, as PVE's own wizard does.
         """
         live = self._fetch_pve_cpu_types()
         return self._sort_cpu_types(live if live else list(self._STATIC_CPU_TYPES))
