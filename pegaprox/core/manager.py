@@ -1286,7 +1286,9 @@ def _bridge_id(value, what='Bridge'):
 
 
 def _mac(value, what='MAC address'):
-    if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()):
+    # the all-zero one passes the pattern, PVE's verify_mac_addr refuses it on its own
+    if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()) \
+            or value.strip() == '00:00:00:00:00:00':
         raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01')
     return value.strip()
 

@@ -6,7 +6,8 @@ bridge, MAC or VLAN value added options of its own: '32,import-from=/dev/sda' co
 of the host into the guest, an ISO of '/dev/sda' passed the host's disk through as a CD, on
 a cluster connected as root@pam. Each value is now checked against the format PVE has for
 it (pve-storage-id, pve-bridge-id, mac-addr, the NIC models, the idmap pattern ...) and the
-create is refused with a 400 before anything is sent.
+create is refused with a 400 before anything is sent. The all-zero MAC 00:00:00:00:00:00 fits
+the mac-addr pattern, but PVE's check refuses it by name, and so does the create.
 """
 import pytest
 
@@ -42,6 +43,7 @@ def _refused(res, posted):
     {'tpm_storage': 'local-lvm,import-from=/x'}, {'tpm_storage': 'local-lvm', 'tpm_version': 'v3'},
     {'net_bridge': 'vmbr0,tag=5'}, {'net_bridge': ''}, {'net_model': 'virtio,bridge=vmbr9'},
     {'net_model': 'e1000x'}, {'net_macaddr': 'not-a-mac'}, {'net_macaddr': '01:00:5e:00:00:01'},
+    {'net_macaddr': '00:00:00:00:00:00'}, {'net_macaddr': ' 00:00:00:00:00:00 '},
     {'net_macaddr': 'BC:24:11:00:00:01,bridge=vmbr9'}, {'net_tag': '5,trunks=1-4094'}, {'net_tag': 4095},
     {'net_mtu': 70000}, {'net_mtu': '1500,queues=8'}, {'net_rate': 'fast'}, {'net_rate': -1},
     {'memory': '2048,x=1'}, {'cores': 'all'}, {'sockets': 0}, {'min_memory': 'half'}, {'min_memory': 256, 'shares': 60000},
@@ -70,7 +72,8 @@ def test_a_vm_value_pve_would_not_read_as_that_value_is_refused(config):
     {'net_ip_type': 'static', 'net_ip': '192.0.2.10/24', 'net_gw': '192.0.2.1,trunks=5'},
     {'net_ip6_type': 'static', 'net_ip6': '2001:db8::10'}, {'net_ip6_type': 'static', 'net_ip6': '192.0.2.1/24'},
     {'net_ip6_type': 'static', 'net_ip6': '2001:db8::10/64', 'net_gw6': 'gw'},
-    {'net_macaddr': 'ff:ff:ff:ff:ff:ff'}, {'net_tag': 'x'}, {'net_mtu': 63}, {'net_rate': '1,x=2'},
+    {'net_macaddr': 'ff:ff:ff:ff:ff:ff'}, {'net_macaddr': '00:00:00:00:00:00'},
+    {'net_tag': 'x'}, {'net_mtu': 63}, {'net_rate': '1,x=2'},
     {'mount': 'nfs,force_rw_sys=1'}, {'memory': '512M'}, {'swap': -1}, {'cores': 0},
 ], ids=lambda c: ','.join(f'{k}={v}' for k, v in c.items())[:60])
 def test_a_container_value_pve_would_not_read_as_that_value_is_refused(config):
