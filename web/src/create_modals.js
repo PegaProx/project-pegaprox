@@ -106,11 +106,12 @@
                 template: '',
                 password: '',
                 
-                // Hardware
-                cores: 2,
+                // Hardware. LW Dec 2026 - a container starts where PVE's wizard starts one: 512 MiB, 1 core
+                // (it took the VM's 2048 MiB and 2 cores)
+                cores: isQemu ? 2 : 1,
                 sockets: 1,
-                memory: 2048,
-                memoryUnit: 'GB',  // LW: easier to work with GB by default
+                memory: isQemu ? 2048 : 512,
+                memoryUnit: isQemu ? 'GB' : 'MB',  // LW: easier to work with GB by default
                 
                 // MK: Advanced CPU (QEMU)
                 cpu_affinity: '',      // CPU affinity string e.g. "0-3" or "0,2,4"
@@ -138,7 +139,7 @@
                 net_model: 'virtio',
                 net_firewall: true,
                 net_tag: '',
-                net_ip: 'dhcp',
+                net_ip: '',
                 net_gw: '',
                 // MK: Advanced Network
                 net_macaddr: '',       // Custom MAC address
@@ -164,18 +165,20 @@
                 ha_enabled: false,   // MK: Enable Proxmox native HA
                 ha_group: '',        // MK: HA group name
                 
-                // Advanced (LXC)
+                // Advanced (LXC). Nesting on for an unprivileged container, as PVE's wizard has it
+                // (systemd 257 in current templates wants it)
                 unprivileged: true,
-                nesting: false,
+                nesting: true,
                 keyctl: false,
                 fuse: false,
                 swap: 512,
                 swapUnit: 'MB',  // NS: unit selector for swap
                 ssh_public_keys: '',
                 
-                // Network (extended for LXC)
-                net_ip_type: 'dhcp',      // dhcp, static, manual
-                net_ip6_type: 'dhcp',     // dhcp, static, slaac, manual
+                // Network (extended for LXC). Static with no address configures nothing, PVE's own
+                // start: a DHCPv6 nobody answers held Debian containers at boot
+                net_ip_type: 'static',    // dhcp, static, manual
+                net_ip6_type: 'static',   // dhcp, static, slaac, manual
                 net_ip6: '',
                 net_gw6: '',
                 net_disconnected: false,
@@ -490,6 +493,11 @@
                     if (!goodSize(config.disk_size)) errs.disk_size = t('diskSizeInvalid');
                     config.additional_disks.forEach((d, i) => {
                         if (!goodSize(d.size)) errs[`disk${i}_size`] = t('diskSizeInvalid');
+                        if (isQemu) return;
+                        // a path inside the container as pve-container takes it, and its idmap pattern
+                        const path = d.path || '';
+                        if (!path.startsWith('/') || path.includes(',') || /\/\.\.?(\/|$)/.test(path)) errs[`mp${i}_path`] = t('mountPointPathInvalid');
+                        if (d.idmap && !/^(passthrough|[ug]:\d+:\d+:[1-9]\d*(;[ug]:\d+:\d+:[1-9]\d*)*)$/.test(d.idmap)) errs[`mp${i}_idmap`] = t('mountPointIdmapInvalid');
                     });
                 }
                 setStepErrors(errs);
@@ -544,7 +552,13 @@
             const createPayload = () => {
                 const body = { ...config };
                 delete body._isoFilter;
-                if (!isQemu || isXcpng) return body;
+                if (!isQemu) {
+                    // what the greyed out boxes show: no nesting or keyctl on a privileged container
+                    body.nesting = !!(config.unprivileged && config.nesting);
+                    body.keyctl = !!(config.unprivileged && config.keyctl);
+                    return body;
+                }
+                if (isXcpng) return body;
                 body.disk_format = diskFormat(config.storage, config.disk_format);
                 body.efi_format = config.bios === 'ovmf' ? diskFormat(config.efi_storage || config.storage, config.efi_format) : '';
                 body.tpm_format = config.tpm_storage ? diskFormat(config.tpm_storage, config.tpm_format) : '';
@@ -1520,7 +1534,7 @@
                                                 value={config.swapUnit === 'GB' ? (config.swap / 1024) : config.swap} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, swap: config.swapUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, swap: Math.round(config.swapUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.swapUnit || 'MB'} onChange={e => setConfig({...config, swapUnit: e.target.value})}
@@ -1626,29 +1640,43 @@
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
                                                         placeholder="/mnt/data"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`mp${idx}_path`)}`} />
+                                                    {errLine(`mp${idx}_path`)}
                                                 </div>
                                             </div>
-                                            {/* NS May 2026 — PVE 9.2 mountpoint extras. idmap = inline uid/gid
-                                                mapping, format like 'u 0 100000 65536' (uid, host_id, len);
-                                                keepattrs = preserve xattr/setuid bits on snapshot + backup.
-                                                Pre-9.2 clusters silently ignore both; backend gates the emit. */}
+                                            {/* LW Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of
+                                                every backup without backup=1, and its own dialog ticks the box for a new one */}
+                                            <label className="flex items-center gap-2 mt-3 text-xs text-gray-300 cursor-pointer" title={t('mountPointBackupHint')}>
+                                                <input type="checkbox" checked={mp.backup !== false} data-create-mp-backup={idx}
+                                                    onChange={e => {
+                                                        const newMps = [...config.additional_disks];
+                                                        newMps[idx] = {...mp, backup: e.target.checked};
+                                                        setConfig({...config, additional_disks: newMps});
+                                                    }} className="rounded" />
+                                                {t('backup')} <span className="text-gray-500">({t('mountPointBackupHint')})</span>
+                                            </label>
+                                            {/* NS May 2026 - mountpoint extras of pve-container.
+                                                LW Dec 2026 - idmap is PVE's per mount point map (type:container:disk:count, or
+                                                passthrough), not lxc.idmap's host ranges; keepattrs makes the volume take owner
+                                                and mode of the directory it is mounted on. keepattrs came with pve-container
+                                                6.1.2, idmap with 6.1.6; the server refuses them on an older node and says so. */}
                                             <div className="grid grid-cols-2 gap-3 mt-3 pt-3 border-t border-proxmox-border">
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">
-                                                        idmap <span className="text-[10px] text-gray-500">PVE 9.2+</span>
+                                                        idmap <span className="text-[10px] text-gray-500">pve-container 6.1.6+</span>
                                                     </label>
                                                     <input type="text" value={mp.idmap || ''} onChange={e => {
                                                         const newMps = [...config.additional_disks];
                                                         newMps[idx] = {...mp, idmap: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
-                                                        placeholder="u 0 100000 65536"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm font-mono" />
+                                                        placeholder="u:1000:1000:1;g:1000:1000:1"
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm font-mono ${errBorder(`mp${idx}_idmap`)}`} />
+                                                    {errLine(`mp${idx}_idmap`) || <p className="text-[10px] text-gray-500 mt-1">{t('mountPointIdmapHint')}</p>}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">
-                                                        keepattrs <span className="text-[10px] text-gray-500">PVE 9.2+</span>
+                                                        keepattrs <span className="text-[10px] text-gray-500">pve-container 6.1.2+</span>
                                                     </label>
                                                     <label className="flex items-center gap-2 cursor-pointer pt-1.5">
                                                         <input type="checkbox"
@@ -1659,7 +1687,7 @@
                                                                 setConfig({...config, additional_disks: newMps});
                                                             }}
                                                             className="rounded border-proxmox-border bg-proxmox-darker" />
-                                                        <span className="text-xs text-gray-300">preserve xattrs / suid on snapshot &amp; backup</span>
+                                                        <span className="text-xs text-gray-300">{t('mountPointKeepattrs')}</span>
                                                     </label>
                                                 </div>
                                             </div>
@@ -1667,7 +1695,7 @@
                                     ))}
 
                                     {/* MK: Add Mount Point Button */}
-                                    <button onClick={() => setConfig({...config, additional_disks: [...config.additional_disks, {storage: config.storage, size: '8', path: '/mnt/data' + config.additional_disks.length}]})}
+                                    <button onClick={() => setConfig({...config, additional_disks: [...config.additional_disks, {storage: config.storage, size: '8', path: '/mnt/data' + config.additional_disks.length, backup: true}]})}
                                         className="w-full px-4 py-2 border-2 border-dashed border-proxmox-border rounded-lg text-gray-400 hover:text-white hover:border-proxmox-orange transition-colors">
                                         + {t('addMountPoint') || 'Add Mount Point'}
                                     </button>
@@ -1833,22 +1861,35 @@
                                     
                                     {/* Container Options */}
                                     <div className="space-y-2">
+                                        {/* LW Dec 2026 - nesting and keyctl are for unprivileged containers: greyed out and
+                                            cleared for a privileged one, as in PVE's wizard (any flag there is root@pam's).
+                                            keyctl and FUSE are flags PVE lets only root@pam set */}
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.unprivileged} onChange={e => setConfig({...config, unprivileged: e.target.checked})} className="rounded" />
+                                            <input type="checkbox" checked={config.unprivileged} onChange={e => {
+                                                const on = e.target.checked;
+                                                setConfig({...config, unprivileged: on, nesting: on && config.nesting, keyctl: on && config.keyctl});
+                                            }} className="rounded" />
                                             Unprivileged Container ({t('recommended') || 'recommended'})
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.nesting} onChange={e => setConfig({...config, nesting: e.target.checked})} className="rounded" />
-                                            Nesting ({t('dockerSupport') || 'Docker support'})
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged ? '' : 'opacity-60'}`} data-create-ct-flag="nesting">
+                                            <input type="checkbox" checked={config.unprivileged && config.nesting} disabled={!config.unprivileged}
+                                                onChange={e => setConfig({...config, nesting: e.target.checked})} className="rounded" />
+                                            Nesting ({config.unprivileged ? (t('dockerSupport') || 'Docker support') : t('ctFeatUnprivilegedOnly')})
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.keyctl} onChange={e => setConfig({...config, keyctl: e.target.checked})} className="rounded" />
-                                            keyctl ({t('keyctlDesc') || 'required for Docker in unprivileged LXC'})
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged ? '' : 'opacity-60'}`} data-create-ct-flag="keyctl">
+                                            <input type="checkbox" checked={config.unprivileged && config.keyctl} disabled={!config.unprivileged}
+                                                onChange={e => setConfig({...config, keyctl: e.target.checked})} className="rounded" />
+                                            keyctl ({config.unprivileged ? (t('keyctlDesc') || 'required for Docker in unprivileged LXC') : t('ctFeatUnprivilegedOnly')})
+                                            <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
+                                        <label className="flex items-center gap-2 text-sm text-gray-300" data-create-ct-flag="fuse">
                                             <input type="checkbox" checked={config.fuse} onChange={e => setConfig({...config, fuse: e.target.checked})} className="rounded" />
                                             FUSE ({t('fuseDesc') || 'allow FUSE mounts inside container'})
+                                            <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
+                                        {!config.unprivileged && config.fuse && (
+                                            <p className="text-xs text-gray-500" data-create-ct-privileged="">{t('ctFeaturesRootPrivileged')}</p>
+                                        )}
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
                                             <input type="checkbox" checked={config.onboot} onChange={e => setConfig({...config, onboot: e.target.checked})} className="rounded" />
                                             {t('startOnBoot')}
