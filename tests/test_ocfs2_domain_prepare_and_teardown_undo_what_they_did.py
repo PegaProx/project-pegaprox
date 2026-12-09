@@ -110,7 +110,14 @@ def test_the_san_unit_starts_once_every_heartbeat_lun_carries_its_region(env):
     assert row['state'] == 'done', row
     order = [c[1] for c in env.c.calls]
     starts = [i for i, x in enumerate(order) if x == 'units:san-start']
-    assert len(starts) == 3 and max(i for i, x in enumerate(order) if x == 'mkfs') < min(starts)
+    # once per node on the regions, and once more on the domain.conf the o2cb step writes right
+    # before o2cb starts: o2cb starts only on the pair the unit checked last (node bundle 13)
+    assert len(starts) == 6 and max(i for i, x in enumerate(order) if x == 'mkfs') < min(starts)
+    for n in env.c.nodes:
+        mine = [(i, c[1]) for i, c in enumerate(env.c.calls) if c[0] == n]
+        o2cb = min(i for i, x in mine if x == 'units:enable-now:o2cb.service')
+        written = max(i for i, x in mine if x == 'install' and i < o2cb)
+        assert written < max(i for i, x in mine if x == 'units:san-start' and i < o2cb), n
     # the datastore mounts only once o2cb runs everywhere
     mounts = [i for i, x in enumerate(order) if x == 'mount:ocfsdata']
     enables = [i for i, x in enumerate(order) if x == 'units:enable-now:o2cb.service']

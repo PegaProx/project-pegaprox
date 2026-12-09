@@ -2381,11 +2381,13 @@ def run_domain_create(run, plan):
                                                                      ha_maintenance=p['ha_maintenance'], held=held,
                                                                      fmt=2))
         _require(run, step, res, '/etc/default/o2cb and domain.conf written')
-        res = _on(shells, nodes, ocfs2_steps.units(['enable-now:o2cb.service']))
+        # MK Dec 2026 - o2cb starts only on the pair the SAN unit checked last (node bundle 13),
+        # and domain.conf has just been written anew with the regions: the unit runs again on it
+        res = _on(shells, nodes, ocfs2_steps.units(['san-start', 'enable-now:o2cb.service']))
         # every node: one that did not answer may have come online all the same
         trail.add('o2cb stopped and disabled', _undo_units(
             shells, nodes, ['o2cb-stop', 'o2cb-dropin-discard', 'disable:o2cb.service'], 'o2cb'))
-        _require(run, step, res, 'o2cb enabled and online')
+        _require_san(run, step, res, 'o2cb enabled and online')
 
         step = 'verify'
         _verify_domain(run, shells, nodes, drow)
@@ -2569,7 +2571,7 @@ def run_domain_delete(run, plan):
         trail.add('o2cb online again', _undo_units(
             shells, _good(res) + [n for n, r in res.items() if not r.get('ok') and any(
                 a['action'] == 'o2cb-stop' and a['result'] == 'done' for a in r.get('actions') or [])],
-            ['o2cb-dropin-restore', 'enable-now:o2cb.service'], 'o2cb'))
+            ['o2cb-dropin-restore', 'san-start', 'enable-now:o2cb.service'], 'o2cb', run=run))
         _require(run, step, res, 'o2cb stopped and disabled, gate and SAN units stopped')
 
         step = 'files'
