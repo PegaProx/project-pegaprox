@@ -3,9 +3,9 @@
 The bodies the wizard posts, as the browser builds them, go through the functions the create
 routes build the Proxmox VE parameters with (vm_create_params, ct_create_params). Nothing the
 wizard offers by default, or picks for a preset, may be refused there, and the parameters must
-be the ones PVE's own wizard gives: qcow2 on a storage that has it, raw on LVM-thin, the SCSI
-controller with IO threads, the empty CD drive; for a container 512 MiB and 1 core,
-unprivileged with nesting, no address configured, a mount point in the backups.
+be the ones PVE's own wizard gives: the x86-64-v2-AES CPU type, qcow2 on a storage that has it,
+raw on LVM-thin, the SCSI controller with IO threads, the empty CD drive; for a container 512
+MiB and 1 core, unprivileged with nesting, no address configured, a mount point in the backups.
 
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
@@ -36,6 +36,7 @@ def test_runtime_a_default_vm_becomes_pves_wizard_result(open_app):
     assert params['scsihw'] == 'virtio-scsi-single' and params['memory'] == 2048, params
     assert params['ide2'] == 'none,media=cdrom' and params['boot'] == 'order=scsi0;ide2;net0', params
     assert 'balloon' not in params and 'shares' not in params, params
+    assert params['cpu'] == 'x86-64-v2-AES', params
     assert not app.errors, app.errors
 
 
@@ -53,6 +54,7 @@ def test_runtime_the_windows_11_preset_becomes_a_vm_windows_setup_takes(open_app
     assert params['efidisk0'].startswith('local-lvm:1,efitype=4m,pre-enrolled-keys=1,format=raw'), params
     assert params['ide3'] == f'{VIRTIO_ISO},media=cdrom' and params['machine'] == 'q35', params
     assert params['scsi0'] == 'local-lvm:64,format=raw,discard=on,iothread=1', params
+    assert params['cpu'] == 'x86-64-v2-AES', params
 
 
 def test_runtime_a_default_container_becomes_pves_wizard_result(open_app):
