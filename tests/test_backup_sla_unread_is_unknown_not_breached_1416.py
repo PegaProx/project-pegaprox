@@ -68,17 +68,18 @@ def _pbs(vmid, hours, at=0):
     return {'volid': f'pbs:backup/vm/{vmid}/2026-12-01T00:00:00Z', 'vmid': vmid, 'ctime': NOW + int((at - hours) * 3600)}
 
 
-def _local(vmid, hours):
+def _local(vmid, hours, at=0):
     return {'volid': f'local:backup/vzdump-qemu-{vmid}-2026_12_01-00_00_00.vma.zst', 'vmid': vmid,
-            'ctime': NOW - int(hours * 3600)}
+            'ctime': NOW + int((at - hours) * 3600)}
 
 
 class _Pve:
     """pve1 and pve2, each with the shared store pbs and its own store local."""
 
-    def __init__(self, offline=(), pbs=(), local=None, pbs_fails=False, list_fails=(), store='pbs'):
+    def __init__(self, offline=(), pbs=(), local=None, pbs_fails=False, list_fails=(), store='pbs', local_fails=()):
         self.offline, self.pbs, self.local = set(offline), list(pbs), dict(local or {})
         self.pbs_fails, self.list_fails, self.store = pbs_fails, set(list_fails), store
+        self.local_fails = set(local_fails)
         self.nodes_fail = False
         self.on_store = None
         self.calls = []
@@ -104,6 +105,8 @@ class _Pve:
                 self.on_store()
             return _Answer(500, "pbs: error fetching datastores - 500 Can't connect") if self.pbs_fails \
                 else _Answer(200, self.pbs)
+        if node in self.local_fails:
+            return _Answer(500, 'unable to activate storage local')
         return _Answer(200, self.local.get(node, []))
 
 
@@ -376,6 +379,43 @@ def test_a_real_missed_backup_fires_again_once_a_node_has_been_offline_for_longe
     sent, seen = tick(mgr)
     assert [a['current_value'] for a in sent] == [50.0], seen
     assert '(node pve2 not readable for 25 h, longer than the target)' in sent[0]['message'], sent[0]['message']
+
+
+def _outage(pve, state, what, down):
+    """pve2 reboots, the own store of pve2 does not answer, or pbs does not (down); or it is back."""
+    if what == 'node':
+        (pve.offline.add if down else pve.offline.discard)('pve2')
+        (state['online'].discard if down else state['online'].add)('pve2')
+    elif what == 'own store':
+        pve.local_fails = {'pve2'} if down else set()
+    else:
+        pve.pbs_fails = down
+
+
+@pytest.mark.parametrize('what', ['node', 'own store', 'shared store'])
+def test_a_node_or_store_read_between_two_outages_counts_the_second_from_its_start(tick, clock, what):
+    # 100 on pve1 backs up to pbs, 101 on pve2 to the own store of pve2, both daily
+    pve = _Pve(pbs=[_pbs(100, 1)], local={'pve2': [_local(101, 1)]})
+    mgr, state = _mgr(pve, [_guest(100, 'pve1'), _guest(101, 'pve2')])
+
+    def at(hours):
+        clock(hours)
+        pve.pbs, pve.local['pve2'] = [_pbs(100, 1, at=hours)], [_local(101, 1, at=hours)]
+        return tick(mgr)
+    # the first outage: the guest whose backups lie there is unknown
+    _outage(pve, state, what, True)
+    sent, seen = at(0)
+    assert sent == [] and seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), seen
+    # back an hour later, and read for two days
+    _outage(pve, state, what, False)
+    for hours in (1, 47):
+        sent, seen = at(hours)
+        assert sent == [] and seen.get('current_value') == 100.0 and 'not read' not in seen.get('reason', ''), seen
+    # the second outage starts now, not 48 h ago: the guest is unknown again, no 50 % alert
+    _outage(pve, state, what, True)
+    sent, seen = at(48)
+    assert sent == [], sent
+    assert seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), seen
 
 
 def test_the_alert_mail_escapes_the_store_the_note_names(tick, clock):
