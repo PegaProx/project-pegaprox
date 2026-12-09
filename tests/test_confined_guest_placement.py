@@ -249,7 +249,7 @@ def test_a_replica_takes_a_vmid_of_the_tenant_too(api, seed):
     c = api.as_user(seed.user('repl_op', role='user', tenant_id='ranged',
                               permissions=['cluster.config']))
     admin = api.as_user(seed.user('root', role='admin'))
-    _manager(api, CID)
+    local = _manager(api, CID)
     _manager(api, 'cluster_2')
     body = {'source_cluster': CID, 'target_cluster': 'cluster_2', 'vmid': 100}
     # unpinned, the replica keeps the source VMID, and 100 is outside the range
@@ -258,10 +258,14 @@ def test_a_replica_takes_a_vmid_of_the_tenant_too(api, seed):
         assert r.status_code == 403 and '1000-1999' in r.get_json()['error'], (extra, r.data)
     r = c.post('/api/cross-cluster-replications', json=dict(body, target_vmid=1500))
     assert r.status_code == 200 and r.get_json()['success'], r.data
-    # a job inside one cluster takes the next free VMID: nothing to judge there
+    # a job inside one cluster gets the lowest free VMID of the range, pinned to the job
+    local.get_vm_resources = lambda max_age=0: [{'vmid': 100, 'node': 'pve1', 'type': 'qemu'}]
     r = c.post('/api/cross-cluster-replications',
                json={'source_cluster': CID, 'target_cluster': CID, 'vmid': 100, 'target_node': 'pve2'})
     assert r.status_code == 200, r.data
+    row = seed.db.conn.execute('SELECT target_vmid FROM cross_cluster_replications WHERE id = ?',
+                               (r.get_json()['id'],)).fetchone()
+    assert row[0] == 1000
     assert admin.post('/api/cross-cluster-replications', json=body).status_code == 200
 
 

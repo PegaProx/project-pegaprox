@@ -5245,6 +5245,13 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, newid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
+        else:
+            # MK Dec 2026 - without newid the clone took Proxmox VE's next ID below, wherever the
+            # tenant's range was: one with a range gets the lowest free ID of it, as a create does
+            newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
+                                             'newid')
+            if _nopick:
+                return _nopick
         _nerr = _authz_restore_node(cluster_id, data.get('target_node') or node, user)
         if _nerr:
             return _nerr
@@ -9512,12 +9519,16 @@ def _resolve_vm_node(mgr, vmid, vm_type='qemu'):
     return (None, None)
 
 
-def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
+def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_id=None):
     """For a pinned local-replication target VMID: if a VM already sits on it,
     remove it ONLY when it is EXACTLY this job's prior replica — the name PegaProx
     writes is `repl-<src>-<target_node>` (clone_label), so match that exactly rather
     than a loose prefix. Refuse to touch anything else so we never clobber an
     unrelated VM. Returns (ok, error_message). #552 (exact-match hardening sec-review)
+
+    MK Dec 2026 - a replica carries the source's name since its identity is restored
+    (#646), and the job's tag: one with this job's tag (job_id) is the job's too, else
+    every second run of a pinned job refused its own replica.
     """
     try:
         node, existing = _resolve_vm_node(mgr, tgt_vmid, vm_type)
@@ -9525,7 +9536,8 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
             return (True, '')  # free, go ahead
 
         vname = existing.get('name', '') or ''
-        if vname != f'repl-{src_vmid}-{target_node}':
+        if vname != f'repl-{src_vmid}-{target_node}' and not (
+                job_id and _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id)):
             return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}" which is not a '
                             f'replica of VM {src_vmid}. Pick a free VMID or remove that VM first.'))
         # the clone that follows takes the VMID anew (PVE 9.3 next-id)
@@ -9629,7 +9641,7 @@ def _execute_local_replication(job):
         # but only if it's actually one of ours (name-matched, never a foreign VM).
         tgt_vmid = int(job.get('target_vmid') or 0)
         if tgt_vmid:
-            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node)
+            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node, job_id)
             if not freed:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', free_err)
@@ -11497,6 +11509,15 @@ def create_cross_cluster_replication():
     if not acts_as_admin(_xu):
         from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
         _land = target_vmid or (None if source_cluster == target_cluster else vmid)
+        if _land is None:
+            # MK Dec 2026 - a job inside one cluster took Proxmox VE's next ID at each run,
+            # wherever the tenant's range was: one with a range gets the lowest free ID of it,
+            # pinned to the job as a target_vmid given is
+            target_vmid, _nopick = _range_vmid_for(cluster_managers[target_cluster], target_cluster,
+                                                   _xu.get('tenant_id') or DEFAULT_TENANT_ID, 'target_vmid')
+            if _nopick:
+                return _nopick
+            _land = target_vmid
         _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
@@ -14647,6 +14668,26 @@ def _free_vmid_in_range(manager, cluster_id, start, end):
     return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
 
 
+def _range_vmid_for(manager, cluster_id, tenant, field):
+    """The VM ID of a new guest that names none, for a tenant: (vmid, None) with the lowest free
+    ID of its range, (None, None) without a range (Proxmox VE's next ID stands), (None, refusal)
+    when no pick is possible: 403 for a tenant table that cannot be read, as a given ID gets,
+    else nextid's 409 or 503. `field` is the body field the refusal names. A create, a clone and
+    a replication job inside one cluster take it. MK Dec 2026"""
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+    try:
+        start, end = tenant_vmid_range(tenant)
+    except TenantRangeUnknown:
+        return None, (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                               'code': 'TENANT_VMID_RANGE', 'field': field}), 403)
+    if not start:
+        return None, None
+    vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end)
+    if refused:
+        return None, (jsonify({**refused[0], 'code': 'TENANT_VMID_RANGE', 'field': field}), refused[1])
+    return vmid, None
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/templates', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_templates_api(cluster_id, node):
@@ -14791,16 +14832,10 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
     # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
     if ctype == 'proxmox' and config.get('vmid') in (None, ''):
-        from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
-        try:
-            _start, _end = tenant_vmid_range(flight.tenant)
-        except TenantRangeUnknown:
-            return (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
-                             'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 403), None
-        if _start:
-            _picked, _nopick = _free_vmid_in_range(manager, cluster_id, _start, _end)
-            if _nopick:
-                return (jsonify({**_nopick[0], 'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), _nopick[1]), None
+        _picked, _nopick = _range_vmid_for(manager, cluster_id, flight.tenant, 'vmid')
+        if _nopick:
+            return _nopick, None
+        if _picked:
             config['vmid'] = _picked
     try:
         _rok, _rmsg = check_tenant_vmid(flight.tenant, config.get('vmid'))
