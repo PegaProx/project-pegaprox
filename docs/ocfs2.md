@@ -524,9 +524,20 @@ node files, a teardown included) moves these files to the same name in
 `/var/lib/pegaprox/ocfs2-trim/<storeid>.state`. It moves a file only when it is a regular
 file of root's that nobody else can write and that has no other name, and looks at it again
 once it is in the new place, where nobody else can swap it any more; anything else stays
-where it is, and so does a file whose name is taken in the new place already. Where another
-user can change `/var/lib/pegaprox`, the trim states stay in it (that user could swap
-`ocfs2-trim` for a link to another directory), and the next nightly trim writes new ones.
+where it is, and so does a file whose name is taken in the new place already.
+
+All of this only while root alone can change `/var/lib/pegaprox`. Where another user can,
+as on a node that also runs the package, that user can rename any file of root's there to
+the name of another, and a name proves nothing: only `ocfs2-installed` moves over then, and
+only when each of its lines is a path the installer writes. The HA marker, the notes of the
+units and the panic settings, `ocfs2-san-added`, the fsck results and the trim states stay
+where they are and are not read, on the first install and on every later one. The install
+says so on stderr and in the job log (`/var/lib/pegaprox can be changed by another user than
+root, who can rename the files in it: ...`, with the names). An HA maintenance, unit states or
+panic settings noted there are not set back by PegaProx: look at the files, set back by hand
+what still applies, then remove them. The next nightly trim and the next filesystem check
+write new state in `/var/lib/pegaprox-ocfs2`.
+
 Until that first install, the jobs and the status read a file of the old place only while
 root alone can change `/var/lib/pegaprox`. A teardown removes the fsck results and trim
 states of both places, except trim states below a `/var/lib/pegaprox` another user can
