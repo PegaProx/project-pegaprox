@@ -43,7 +43,7 @@ from pegaprox.core import ocfs2_eval as E, ocfs2_flows as FL, ocfs2_jobs as J, o
 from pegaprox.core import ocfs2_state, ocfs2_steps as T
 
 DEV = f'/dev/disk/by-id/dm-uuid-mpath-{N.DATA}'
-RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
+RESULT = f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result'
 LOG = f'var/log/pegaprox/ocfs2-fsck-{STOREID}.log'
 OID = '0123456789abcdef'
 ICOUNT = 'o2fsck_icount_delta: Internal logic failure while droping icount from 0 bt -1 for inode 41287938'

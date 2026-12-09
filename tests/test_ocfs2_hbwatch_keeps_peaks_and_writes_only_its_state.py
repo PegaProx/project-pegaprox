@@ -23,6 +23,7 @@ import time
 import pytest
 
 from _ocfs2_node import CLUSTER, REGIONS, dirs, stub
+from _ocfs2_racer import Racer, untouched, victim
 from _ocfs2_scripts import PKG, ScriptNode
 
 T0 = 1764547200
@@ -251,3 +252,17 @@ def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is
     assert not os.path.exists(node.path(STATE))
     assert ('/run/pegaprox-ocfs2 or a directory above it can be changed by another user than root; the state is '
             'not written there') in out.stdout
+
+
+def test_a_racer_in_a_state_directory_another_user_can_change_gets_nowhere(node, tmp_path):
+    # the real mktemp this time, and a racer that swaps what turns up for a link the moment it is there
+    v = victim(tmp_path / 'racer-victim')
+    if os.path.exists(node.path(STATE)):
+        os.unlink(node.path(STATE))
+    d = os.path.dirname(node.path(STATE))
+    dirs(d)
+    os.chmod(d, 0o777)
+    with Racer(d, v):
+        out = _run(node, 3)
+    assert untouched(v) and not os.path.lexists(node.path(STATE))
+    assert 'can be changed by another user than root; the state is not written there' in out.stdout

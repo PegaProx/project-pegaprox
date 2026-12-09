@@ -24,6 +24,7 @@ import re
 import pytest
 
 from _ocfs2_node import HB, PORTALS, TARGET, dirs
+from _ocfs2_racer import Racer, untouched, victim
 from _ocfs2_scripts import DOMAIN_ROW, PKG, ScriptNode
 from pegaprox.core import ocfs2_files as F, ocfs2_state
 
@@ -196,3 +197,14 @@ def test_the_note_goes_only_where_root_alone_can_change_the_directory(san):
     assert out.returncode == 1, out.stdout
     assert 'cannot be noted in /run/pegaprox/ocfs2-san.pair' in out.stdout
     assert not os.path.exists(san.path(PAIR))
+
+
+def test_a_racer_where_the_note_would_go_gets_nowhere(san, tmp_path):
+    v = victim(tmp_path / 'racer-victim')
+    dirs(san.path('run/pegaprox'))
+    os.chmod(san.path('run/pegaprox'), 0o777)
+    with Racer(san.path('run/pegaprox'), v):
+        out = san.run_file('ocfs2-san', wait=6)
+    assert untouched(v)
+    assert out.returncode == 1 and 'cannot be noted in /run/pegaprox/ocfs2-san.pair' in out.stdout, out.stdout
+    assert not os.path.lexists(san.path(PAIR))

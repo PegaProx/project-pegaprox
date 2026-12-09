@@ -1,0 +1,338 @@
+"""Where the node scripts and the installer (packaging/ocfs2) keep their state since node bundle
+13: /var/lib/pegaprox-ocfs2, root:root 0755, never the /var/lib/pegaprox that the PegaProx package
+gives its service user (pegaprox:pegaprox 0750).
+
+  * each writer (the fsck result, the trim state, the gate's HA marker, the installer's list,
+    files and fstab) runs next to a racer that swaps every new entry of a directory another
+    user can change for a link to a 0600 file outside the node. On a node that runs the
+    package (the racer in its /var/lib/pegaprox) it works and nothing lands there; where its
+    own directory is open to others it refuses. The file behind the link keeps its content
+    and mode either way
+  * on such a node a whole round works: install, the nightly trim, the gate and the lift of
+    its maintenance, fsck and its status, and a teardown
+  * an install refuses a manifest with one directory another user can change before it
+    changes anything; it makes the state directory, sets one whose mode alone is off right,
+    and refuses one that is a link or that another user owns or can write to
+  * the first install moves what an older bundle kept in /var/lib/pegaprox, once: a regular
+    file of root's that nobody else can write and that has no other name; anything else
+    stays, and so do the trim states where another user can change /var/lib/pegaprox. Until
+    then "mode check" reads the old list while root alone can change its directory
+
+MK Dec 2026
+"""
+import os
+import subprocess
+
+import pytest
+
+from pegaprox.core import ocfs2_files as F, ocfs2_steps as T
+from _ocfs2_node import PACKAGE_UID, dirs, owned_by, package_layout, stub
+from _ocfs2_racer import Racer, untouched, victim
+from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
+
+INSTALLER = os.path.join(PKG, 'ocfs2-install')
+STATE = 'var/lib/pegaprox-ocfs2'
+OLD = 'var/lib/pegaprox'
+MP = f'/mnt/pve/{STOREID}'
+OID = '0123456789abcdef'
+
+
+@pytest.fixture
+def node(tmp_path):
+    n = ScriptNode(os.path.realpath(tmp_path / 'node'))
+    # the installer takes the test's own uid for root's, not the probe's 0
+    os.unlink(os.path.join(n.bin, 'id'))
+    n.rec('sleep')
+    for d in ('etc/default', 'etc/sysctl.d', 'etc/apt/apt.conf.d', 'etc/systemd/system', 'usr/lib'):
+        dirs(n.path(d))
+    return n
+
+
+def _install(node, **kw):
+    text, keys = F.manifest(**kw)
+    out = subprocess.run([os.path.join(node.real, 'bash'), INSTALLER], input=text, capture_output=True, text=True,
+                         env=node.env(), timeout=120)
+    return out, F.parse_install(out.returncode, out.stdout, out.stderr, keys)
+
+
+def _step(node, call):
+    out = node.run_text(T.script(call.step), data=call.data, timeout=120)
+    return T.parse(call, out.returncode, out.stdout, out.stderr)
+
+
+def _tree(root):
+    out = {}
+    for d, subdirs, files in os.walk(root):
+        for name in subdirs + files:
+            p = os.path.join(d, name)
+            st = os.lstat(p)
+            out[p] = (st.st_mode, st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _offline(node):
+    """offline everywhere, for fsck: unmounted here, in no DLM domain, the slot map empty"""
+    node.set_mounts([('/etc/pve', 'fuse')])
+    node.f('proc/self/mountinfo', '22 1 0:22 / /sys rw - sysfs sysfs rw\n'
+                                  '25 1 252:2 / / rw - ext4 /dev/mapper/pve-root rw\n')
+    node.f(f'etc/pegaprox/ocfs2/{STOREID}.conf', store_conf_v2(oid=OID))
+    with open(os.path.join(node.state, 'fnodes'), 'w') as fh:
+        fh.write('Not mounted')
+
+
+# --- each writer next to a racer ---------------------------------------------------------------
+
+def _fsck(node):
+    _offline(node)
+    return node.run_file('ocfs2-fsck', STOREID), f'{STATE}/ocfs2-fsck-{STOREID}.result'
+
+
+def _trim(node):
+    stub(node.bin, 'date', 'echo 1764547200\n')
+    return node.run_file('ocfs2-trim'), f'{STATE}/ocfs2-trim/{STOREID}.state'
+
+
+def _gate(node):
+    node.set_mounts([('/etc/pve', 'fuse')])
+    return node.run_file('ocfs2-gate', wait=2), f'{STATE}/ocfs2-ha-maint'
+
+
+WRITERS = {'fsck': _fsck, 'trim': _trim, 'gate': _gate}
+
+
+@pytest.mark.parametrize('writer', sorted(WRITERS))
+def test_on_a_node_with_the_package_a_racer_in_its_directory_gets_nowhere(node, tmp_path, writer):
+    old = package_layout(node)
+    # and the trim's directory in it, which the service user can make and own as well
+    trim = os.path.join(old, 'ocfs2-trim')
+    os.mkdir(trim)
+    v = victim(tmp_path / 'victim')
+    with Racer(old, v) as racer, Racer(trim, v) as racer_trim:
+        out, written = WRITERS[writer](node)
+    assert untouched(v), 'root wrote through the link the service user put in its directory'
+    assert racer.swapped == racer_trim.swapped == [] and os.listdir(old) == ['ocfs2-trim'] and os.listdir(trim) == []
+    assert os.path.isfile(node.path(written)) and not os.path.islink(node.path(written)), out.stdout
+    assert oct(os.stat(node.path(written)).st_mode & 0o777) == '0o644'
+
+
+@pytest.mark.parametrize('writer', sorted(WRITERS))
+def test_a_state_directory_another_user_can_change_gets_nothing_written(node, tmp_path, writer):
+    d = node.path(STATE)
+    dirs(os.path.join(d, 'ocfs2-trim'))
+    os.chmod(d, 0o777)
+    v = victim(tmp_path / 'victim')
+    with Racer(os.path.join(d, 'ocfs2-trim') if writer == 'trim' else d, v):
+        out, written = WRITERS[writer](node)
+    assert untouched(v), 'root wrote through a link in a directory another user can change'
+    assert not os.path.lexists(node.path(written))
+    assert 'can be changed by another user than root' in out.stdout, out.stdout
+    if writer == 'gate':
+        # no maintenance without the marker that lifts it again
+        assert node.called('ha-manager') == [] and out.returncode == 1
+
+
+def test_an_install_with_a_racer_in_a_directory_it_writes_in_changes_nothing(node, tmp_path):
+    d = node.path('etc/default')
+    dirs(d)
+    os.chmod(d, 0o777)
+    node.f('etc/default/o2cb', 'O2CB_ENABLED=false\n')
+    files = dict(F.bundle_files())
+    files[F.O2CB_DEFAULTS] = 'O2CB_ENABLED=true\n'
+    v = victim(tmp_path / 'victim')
+    before = _tree(node.root)
+    with Racer(d, v) as racer:
+        out, res = _install(node, files=files)
+    assert untouched(v) and racer.swapped == []
+    assert out.returncode == 3 and res['status'] == 'refused', out.stdout
+    assert res['error'] == 'refused: /etc/default or a directory above it can be changed by another user than root'
+    # nothing at all: no script, no state directory, no original kept
+    assert _tree(node.root) == before and not os.path.exists(node.path(STATE))
+    # fstab and a removal the same
+    os.chmod(d, 0o755)
+    os.chmod(node.path('etc'), 0o777)
+    before = _tree(node.root)
+    for kw, where in (({'fstab_remove': [STOREID]}, '/etc'),
+                      ({'removals': ['/etc/pegaprox/ocfs2/domain.conf']}, '/etc/pegaprox/ocfs2')):
+        out, res = _install(node, **kw)
+        assert out.returncode == 3 and res['error'] == f'refused: {where} or a directory above it can be changed ' \
+                                                       f'by another user than root', out.stdout
+    assert _tree(node.root) == before
+
+
+def test_a_marker_in_a_state_directory_another_user_can_change_lifts_nothing(node):
+    # every datastore is mounted, and an admin set the maintenance; that user's marker would
+    # have the gate lift it
+    node.f('etc/pve/ha/manager_status', node.read('etc/pve/ha/manager_status').replace(
+        '"node1":"online"', '"node1":"maintenance"'))
+    node.f(f'{STATE}/ocfs2-ha-maint', '1764547200\n')
+    os.chmod(node.path(STATE), 0o777)
+    out = node.run_file('ocfs2-gate', wait=2)
+    assert out.returncode == 0 and node.called('ha-manager') == [], out.stdout
+    assert '"node1":"maintenance"' in node.read('etc/pve/ha/manager_status')
+
+
+# --- a whole round on a node that runs the package --------------------------------------------
+
+def test_on_a_node_with_the_package_install_trim_gate_fsck_and_teardown_all_work(node, tmp_path):
+    old = package_layout(node)
+    v = victim(tmp_path / 'victim')
+    stub(node.bin, 'date', 'echo 1764547200\n')
+    with Racer(old, v) as racer:
+        files = F.bundle_files()
+        out, res = _install(node, files=files)
+        assert res['ok'], out.stdout + out.stderr
+        assert sorted(node.read(f'{STATE}/ocfs2-installed').split()) == sorted(files)
+        assert oct(os.stat(node.path(STATE)).st_mode & 0o777) == '0o755'
+
+        out = node.run_file('ocfs2-trim')
+        assert out.returncode == 0 and node.read(f'{STATE}/ocfs2-trim/{STOREID}.state').startswith('FORMAT=1\n')
+        # the next night reads the state it left
+        node.rec('hostname', 'echo node2\n')
+        out = node.run_file('ocfs2-trim')
+        assert f'{STOREID}: done-elsewhere' in out.stdout and 'LAST_BY=node1' in node.read(
+            f'{STATE}/ocfs2-trim/{STOREID}.state'), out.stdout
+        node.rec('hostname', 'echo node1\n')
+
+        node.set_mounts([('/etc/pve', 'fuse')])
+        out = node.run_file('ocfs2-gate', wait=2)
+        assert out.returncode == 1 and os.path.isfile(node.path(f'{STATE}/ocfs2-ha-maint')), out.stdout
+        res = _step(node, T.units(['ha-maint-release']))
+        assert res['ok'] and res['actions'][0]['detail'] == 'lifted', res
+        assert node.called('ha-manager')[-1] == 'crm-command node-maintenance disable node1'
+
+        _offline(node)
+        out = node.run_file('ocfs2-fsck', STOREID)
+        assert out.returncode == 0, out.stdout
+        res = _step(node, T.fsck('status', STOREID, offline_id=OID))
+        assert res['ok'] and res['ours'] and res['result']['STATE'] == 'done', res
+
+        res = _step(node, T.units(['state-discard']))
+        assert res['ok'] and res['actions'][0]['detail'] == '2 removed', res
+        # the drop-ins the node had before are put back, the rest goes
+        out, res = _install(node, removals=sorted(files))
+        assert res['ok'] and {e['result'] for e in res['entries']} == {'removed', 'restored'}, out.stdout
+    assert untouched(v) and racer.swapped == [] and os.listdir(old) == []
+    assert os.listdir(node.path(STATE)) == []
+
+
+# --- the state directory ------------------------------------------------------------------------
+
+def _domain_conf(node):
+    return _install(node, files={F.DOMAIN_CONF: F.HEADER + '\nFORMAT=1\n'})
+
+
+def test_the_state_directory_is_made_0755_and_one_whose_mode_alone_is_off_set_right(node):
+    out, res = _domain_conf(node)
+    assert res['ok'] and oct(os.stat(node.path(STATE)).st_mode & 0o7777) == '0o755', out.stdout
+    os.chmod(node.path(STATE), 0o700)
+    out, res = _install(node, files={F.DOMAIN_CONF: F.HEADER + '\nFORMAT=2\n'})
+    assert res['ok'] and oct(os.stat(node.path(STATE)).st_mode & 0o7777) == '0o755', out.stdout
+    assert node.read(f'{STATE}/ocfs2-installed') == F.DOMAIN_CONF + '\n'
+
+
+@pytest.mark.parametrize('how', ['link', 'file', 'other-owner', 'group-write'])
+def test_a_state_directory_it_cannot_take_stops_the_run_before_anything(node, tmp_path, how):
+    d = node.path(STATE)
+    if how == 'link':
+        (tmp_path / 'elsewhere').mkdir()
+        os.symlink(str(tmp_path / 'elsewhere'), d)
+        why = '/var/lib/pegaprox-ocfs2 is a symbolic link'
+    elif how == 'file':
+        node.f(STATE, 'x\n')
+        why = '/var/lib/pegaprox-ocfs2 is not a directory'
+    elif how == 'other-owner':
+        dirs(d)
+        os.chmod(d, 0o755)
+        owned_by(node, STATE, PACKAGE_UID)
+        why = f'/var/lib/pegaprox-ocfs2 belongs to user {PACKAGE_UID} with mode 755'
+    else:
+        dirs(d)
+        os.chmod(d, 0o775)
+        why = f'/var/lib/pegaprox-ocfs2 belongs to user {os.getuid()} with mode 775'
+    before = _tree(node.root)
+    out, res = _domain_conf(node)
+    assert out.returncode == 3 and res['status'] == 'refused' and res['error'].startswith(f'refused: {why}'), out.stdout
+    assert _tree(node.root) == before
+    if how == 'link':
+        assert os.listdir(tmp_path / 'elsewhere') == []
+
+
+# --- what an older bundle left in /var/lib/pegaprox -------------------------------------------
+
+OLD_FILES = {'ocfs2-installed': '/etc/pegaprox/ocfs2/domain.conf\n', 'ocfs2-units-before':
+             'o2cb.service=enabled\nocfs2.service=unmasked\n', 'ocfs2-sysctl-before': 'panic_on_oops=0\npanic=0\n',
+             'ocfs2-ha-maint': '1764547200\n', 'ocfs2-san-added': 'wwid 36001405aa\n',
+             f'ocfs2-fsck-{STOREID}.result': 'FORMAT=1\nSTATE=done\n', f'ocfs2-trim/{STOREID}.state': 'FORMAT=1\n'}
+
+
+def _older_bundle(node):
+    for rel, text in OLD_FILES.items():
+        node.f(f'{OLD}/{rel}', text)
+        os.chmod(node.path(f'{OLD}/{rel}'), 0o600)
+    # a domain.conf only the old list says PegaProx wrote: no header
+    node.f('etc/pegaprox/ocfs2/domain.conf', 'FORMAT=1\n')
+
+
+def test_the_first_install_moves_what_an_older_bundle_kept_once(node):
+    _older_bundle(node)
+    out, res = _install(node, files={'/etc/pegaprox/ocfs2/reclaim': F.HEADER + '\n'})
+    assert res['ok'], out.stdout + out.stderr
+    for rel, text in OLD_FILES.items():
+        want = text + '/etc/pegaprox/ocfs2/reclaim\n' if rel == 'ocfs2-installed' else text
+        assert node.read(f'{STATE}/{rel}') == want, rel
+        assert f'moved /{OLD}/{rel} to /{STATE}/{rel}' in out.stderr
+    assert os.listdir(node.path(OLD)) == []
+    # the list came along: the file only it names is PegaProx's to take back
+    out, res = _install(node, removals=['/etc/pegaprox/ocfs2/domain.conf'])
+    assert res['ok'] and res['entries'][0]['result'] == 'removed', out.stdout
+    # once: a second run finds nothing to move
+    out, res = _install(node, files={'/etc/pegaprox/ocfs2/reclaim': F.HEADER + '\n'})
+    assert res['ok'] and 'moved' not in out.stderr
+
+
+def test_on_a_node_with_the_package_the_trim_states_stay_where_they_are(node):
+    _older_bundle(node)
+    package_layout(node)
+    out, res = _install(node, files={'/etc/pegaprox/ocfs2/reclaim': F.HEADER + '\n'})
+    assert res['ok'], out.stdout + out.stderr
+    assert os.listdir(node.path(OLD)) == ['ocfs2-trim']
+    assert node.read(f'{OLD}/ocfs2-trim/{STOREID}.state') == 'FORMAT=1\n'
+    assert not os.path.exists(node.path(f'{STATE}/ocfs2-trim'))
+    for rel in OLD_FILES:
+        if not rel.startswith('ocfs2-trim/'):
+            assert os.path.isfile(node.path(f'{STATE}/{rel}')), rel
+
+
+def test_what_is_no_regular_file_of_root_alone_stays_where_it_is(node, tmp_path):
+    v = victim(tmp_path / 'victim')
+    dirs(node.path(OLD))
+    os.symlink(v, node.path(f'{OLD}/ocfs2-units-before'))
+    node.f(f'{OLD}/ocfs2-sysctl-before', 'panic_on_oops=0\npanic=0\n')
+    os.chmod(node.path(f'{OLD}/ocfs2-sysctl-before'), 0o666)
+    node.f(f'{OLD}/ocfs2-ha-maint', '1764547200\n')
+    os.link(node.path(f'{OLD}/ocfs2-ha-maint'), node.path('etc/ha-maint-elsewhere'))
+    node.f(f'{OLD}/ocfs2-san-added', 'wwid old\n')
+    node.f(f'{STATE}/ocfs2-san-added', 'wwid new\n')
+    out, res = _install(node, files={'/etc/pegaprox/ocfs2/reclaim': F.HEADER + '\n'})
+    assert res['ok'], out.stdout + out.stderr
+    assert sorted(os.listdir(node.path(OLD))) == ['ocfs2-ha-maint', 'ocfs2-san-added', 'ocfs2-sysctl-before',
+                                                  'ocfs2-units-before']
+    assert os.path.islink(node.path(f'{OLD}/ocfs2-units-before')) and untouched(v)
+    assert node.read(f'{STATE}/ocfs2-san-added') == 'wwid new\n'
+    assert sorted(os.listdir(node.path(STATE))) == ['ocfs2-installed', 'ocfs2-san-added']
+    assert f'/{OLD}/ocfs2-san-added stays, /{STATE}/ocfs2-san-added is there already' in out.stderr
+    for name in ('ocfs2-units-before', 'ocfs2-sysctl-before', 'ocfs2-ha-maint'):
+        assert f"/{OLD}/{name} stays where it is: it is no regular file of root's alone" in out.stderr, name
+
+
+@pytest.mark.parametrize('layout', ['root', 'package'])
+def test_mode_check_reads_the_old_list_only_while_root_alone_can_change_its_directory(node, layout):
+    node.f(f'{OLD}/ocfs2-installed', '/etc/pegaprox/ocfs2/domain.conf\n')
+    node.f('etc/pegaprox/ocfs2/domain.conf', 'FORMAT=1\n')
+    if layout == 'package':
+        package_layout(node)
+    before = _tree(node.root)
+    out, res = _install(node, releases=['/etc/pegaprox/ocfs2/domain.conf'], check=True)
+    assert res['ok'], out.stdout
+    assert res['entries'][0]['result'] == ('present' if layout == 'root' else 'foreign')
+    assert _tree(node.root) == before

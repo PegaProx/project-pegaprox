@@ -649,29 +649,36 @@ def stub(bindir, name, body):
 PACKAGE_UID = 999
 
 
-def package_layout(node):
-    """/var/lib/pegaprox of `node` as the PegaProx package leaves it on a node that runs it too:
-    0750 and its service user's. The test owns every file, so stand-ins of stat and find (what
-    the scripts, the steps and the probe ask about an owner) give that one directory the
-    service user's uid. Returns its path."""
-    d = os.path.join(node.root, 'var/lib/pegaprox')
-    dirs(d)
-    os.chmod(d, 0o750)
+def owned_by(node, rel, uid):
+    """The directory `rel` of `node` reads as uid's to stat and find (what the scripts, the steps
+    and the probe ask about an owner), over the stand-ins the node has already: the test owns
+    every file it makes."""
     for tool, which in (('stat', '"$last"'), ('find', '"$1"')):
-        # over a stand-in the node has already (block devices for stat), not instead of it
         own = os.path.join(node.bin, tool)
         if os.path.exists(own):
-            os.rename(own, own + '-before')
-            own += '-before'
+            n = 0
+            while os.path.exists(f'{own}-{n}'):
+                n += 1
+            os.rename(own, f'{own}-{n}')
+            own = f'{own}-{n}'
         else:
             own = os.path.join(node.real, tool)
         stub(node.bin, tool, f'''\
             for last; do :; done
             case {which} in
-              */var/lib/pegaprox) "{own}" "$@" | sed 's/^[0-9][0-9]*/{PACKAGE_UID}/' ;;
+              */{rel}) "{own}" "$@" | sed 's/^[0-9][0-9]*/{uid}/' ;;
               *) exec "{own}" "$@" ;;
             esac
         ''')
+
+
+def package_layout(node):
+    """/var/lib/pegaprox of `node` as the PegaProx package leaves it on a node that runs it too:
+    0750 and its service user's. Returns its path."""
+    d = os.path.join(node.root, 'var/lib/pegaprox')
+    dirs(d)
+    os.chmod(d, 0o750)
+    owned_by(node, 'var/lib/pegaprox', PACKAGE_UID)
     return d
 
 

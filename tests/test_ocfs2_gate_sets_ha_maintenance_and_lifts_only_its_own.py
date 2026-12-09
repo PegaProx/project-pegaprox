@@ -2,7 +2,7 @@
 made-up node, through a real bash:
 
   * a datastore that is not mounted puts the node into HA maintenance and leaves the marker
-    /var/lib/pegaprox/ocfs2-ha-maint, once the request went through and not before; a marker
+    /var/lib/pegaprox-ocfs2/ocfs2-ha-maint, once the request went through and not before; a marker
     that cannot be written asks for nothing, one that cannot be put in place takes the
     request back, and a marker whose maintenance the manager does not show asks again
   * once every datastore is mounted and the O_DIRECT probe passes, the maintenance with the
@@ -26,7 +26,7 @@ from _ocfs2_node import DATA
 from _ocfs2_scripts import STOREID, ScriptNode
 
 MP = f'/mnt/pve/{STOREID}'
-MARK = 'var/lib/pegaprox/ocfs2-ha-maint'
+MARK = 'var/lib/pegaprox-ocfs2/ocfs2-ha-maint'
 
 
 @pytest.fixture
@@ -222,7 +222,7 @@ def test_a_marker_whose_maintenance_the_manager_does_not_show_asks_again(node):
 def test_a_marker_that_cannot_be_written_asks_for_no_maintenance(node):
     node.set_mounts([('/etc/pve', 'fuse')])
     # a file where the marker's directory belongs
-    node.f('var/lib/pegaprox', 'x\n')
+    node.f('var/lib/pegaprox-ocfs2', 'x\n')
     out = _gate(node)
     assert out.returncode == 1 and 'cannot be written, HA maintenance is not requested' in out.stdout, out.stdout
     assert node.called('ha-manager') == [] and '"node1":"online"' in _status(node)
@@ -236,7 +236,7 @@ def test_a_marker_that_cannot_be_put_in_place_takes_the_request_back(node):
     assert node.called('ha-manager') == ['crm-command node-maintenance enable node1',
                                          'crm-command node-maintenance disable node1']
     assert '"node1":"online"' in _status(node) and not os.path.exists(node.path(MARK))
-    assert os.listdir(node.path('var/lib/pegaprox')) == []
+    assert os.listdir(node.path('var/lib/pegaprox-ocfs2')) == []
 
 
 def test_the_retry_starts_every_missing_datastore_in_one_call(node):
