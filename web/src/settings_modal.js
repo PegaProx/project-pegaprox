@@ -8705,12 +8705,14 @@
                                             // read as OpenSSL does (groups_unknown): that one says so, not "proxy"
                                             const byProxy = kxs.https?.post_quantum === null && kxs.https?.reason_code === 'proxy';
                                             const httpsOut = kxs.https_out || kxs.https;
-                                            const anyPq = ['https', 'https_out', 'ssh'].some(w => kxs[w]?.post_quantum);
+                                            // the rows shown: the outgoing HTTPS only behind a proxy
+                                            const shown = byProxy ? ['https', 'https_out', 'ssh'] : ['https', 'ssh'];
+                                            const anyPq = shown.some(w => kxs[w]?.post_quantum);
                                             return (
                                                 <div data-kex="" className="text-xs space-y-1">
                                                     {[['https', t('kexHttps')], ['https_out', t('kexHttpsOut')], ['ssh', t('kexSsh')]].map(([which, label]) => {
                                                         const kx = kxs[which];
-                                                        if (!kx || (which === 'https_out' && !byProxy)) return null;
+                                                        if (!kx || !shown.includes(which)) return null;
                                                         if (kx.post_quantum === null && kx.reason_code === 'proxy') {
                                                             return <p key={which} className="text-gray-500">{label}: {t('kexByProxy')}</p>;
                                                         }
@@ -8726,7 +8728,10 @@
                                                         );
                                                     })}
                                                     {anyPq && <p className="text-gray-500">{t('kexPeerFallback')}</p>}
-                                                    {httpsOut && httpsOut.post_quantum === false && <p className="text-gray-500">{t('kexHttpsHint')}</p>}
+                                                    {/* LW Dec 2026 - the notes go by the rows shown; the hint asks for OpenSSL 3.5,
+                                                        so only where that is the reason: not for a groups line, nor beside a
+                                                        served HTTPS that is post-quantum while the hidden outgoing one is not */}
+                                                    {httpsOut && httpsOut.reason_code === 'openssl_old' && <p className="text-gray-500">{t('kexHttpsHint')}</p>}
                                                     {kxs.ssh && !kxs.ssh.post_quantum && <p className="text-gray-500">{t('kexSshHint')}</p>}
                                                 </div>
                                             );
