@@ -14761,7 +14761,8 @@ def create_container_api(cluster_id, node):
     """Create a new container on a node
 
     The body needs a root password ('password', 5 characters or more) or an SSH public key
-    ('ssh_public_keys', or 'ssh_key'), else 400. With only a key no root password is set.
+    ('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root
+    password is set.
     Values are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts
     the rootfs and every mount point. Feature flags other than nesting, and any flag of a
     privileged container, go through a root@pam login of the cluster or are a 403
@@ -14791,14 +14792,15 @@ def create_container_api(cluster_id, node):
         return _serr
 
     # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
-    # An empty password counts as none, one PVE would not set as given is refused, with the
-    # code of the other create refusals (ct_create_params raises the same one as CreateRefused)
+    # An empty password counts as none. Neither, or one PVE would not set as given, is refused
+    # with the code of the other create refusals (ct_create_params raises the same one as CreateRefused)
     from pegaprox.core.manager import ct_root_credentials, CreateRefused
     _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
     if _ct_err:
         return jsonify({'error': _ct_err, 'code': CreateRefused.code}), 400
     if not _ct_pw and not _ct_keys:
-        return jsonify({'error': 'Set a root password or an SSH public key for the container'}), 400
+        return jsonify({'error': 'Set a root password or an SSH public key for the container',
+                        'code': CreateRefused.code}), 400
 
     # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
     # rootfs and every mount point
