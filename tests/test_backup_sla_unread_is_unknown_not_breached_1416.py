@@ -153,6 +153,23 @@ def test_a_storage_list_that_failed_leaves_its_node_unknown(tick):
     assert sent == [] and seen.get('current_value') == 100.0, (sent, seen)
 
 
+def _older_backup_read_elsewhere(how):
+    """101 lives on pve2, which reboots (or whose storage list fails): its weekly backup on pbs,
+    which was read, is 30 h old, its daily ones lie on pve2's own store, which was not."""
+    blind = {'offline': ('pve2',)} if how == 'offline' else {'list_fails': ('pve2',)}
+    pve = _Pve(pbs=[_pbs(100, 2), _pbs(101, 30)], local={'pve2': [_local(101, 1)]}, **blind)
+    return pve, [_guest(100, 'pve1'), _guest(101, 'pve2')]
+
+
+@pytest.mark.parametrize('how', ['offline', 'list failed'])
+def test_a_guest_of_a_node_not_read_with_an_older_backup_read_elsewhere_is_unknown(tick, how):
+    pve, guests = _older_backup_read_elsewhere(how)
+    mgr, _ = _mgr(pve, guests, online=('pve1',) if how == 'offline' else ('pve1', 'pve2'))
+    sent, seen = tick(mgr)
+    assert sent == [], sent
+    assert seen.get('current_value') == 100.0 and '1 guest(s) not read' in seen.get('reason', ''), seen
+
+
 # --- b) a storage that cannot be read ---------------------------------------------------------------
 
 @pytest.mark.parametrize('metric,operator,threshold', [('backup_sla_compliance_pct', '<', 90),
@@ -269,6 +286,16 @@ def test_the_route_lists_the_guests_of_an_offline_node_as_unknown(api, admin):
     # of the two guests that were read one is compliant
     assert body['summary']['compliance_pct'] == 50.0
     assert body['unread'] == [{'storage': None, 'node': 'pve2', 'error': 'the node is offline'}]
+
+
+@pytest.mark.parametrize('how', ['offline', 'list failed'])
+def test_the_route_lists_a_guest_of_a_node_not_read_with_an_older_backup_read_elsewhere_as_unknown(api, admin, how):
+    pve, guests = _older_backup_read_elsewhere(how)
+    _route_cluster(api, pve, guests)
+    body = admin.get(f'/api/clusters/{CID}/backup-sla').get_json()
+    assert _states(body) == {'100': 'ok', '101': 'unknown'}
+    assert body['summary']['compliance_pct'] == 100.0
+    assert [u['node'] for u in body['unread']] == ['pve2'], body['unread']
 
 
 def test_the_route_lists_guests_of_a_store_that_did_not_answer_as_unknown(api, admin):
