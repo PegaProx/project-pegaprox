@@ -1290,6 +1290,9 @@ def _update_in(conn, name, cluster_id, fields):
     row.update(fields, updated_at=_now())
     packed = _domain_row(_check_domain(row))
     sets = {k: packed[k] for k in list(fields) + ['updated_at']}
+    for k in sets:
+        if k not in _DOMAIN_COLS and k != 'updated_at':
+            raise ValueError("Invalid input")
     cols = ', '.join(f'{k} = ?' for k in sets)
     return conn.execute(f'UPDATE ocfs2_domains SET {cols} WHERE name = ? AND cluster_id = ?',
                         tuple(sets.values()) + (name, cluster_id)).rowcount == 1
