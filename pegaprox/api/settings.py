@@ -5902,8 +5902,12 @@ def get_updates_overview():
             if pid not in pbs_managers or not check_pbs_access(pid)[0]:
                 continue
             row = _overview_host(res, 'pbs')
+            # #1420 - cluster_id is the cluster whose check read it last, which for a PBS linked to
+            # no cluster is any of them; linked_clusters says what it belongs to ([] none)
+            linked = [c for c in (getattr(pbs_managers[pid], 'linked_clusters', None) or []) if c in cluster_managers]
             row.update(cluster_id=entry['cluster_id'], cluster_name=entry['cluster_name'], kind='pbs',
-                       name=pname, pbs_id=pid, checked_at=int(at), stale=now - at >= _UPDATE_CHECK_TTL)
+                       name=pname, pbs_id=pid, checked_at=int(at), stale=now - at >= _UPDATE_CHECK_TTL,
+                       linked_clusters=linked)
             hosts.append(row)
     return jsonify({'hosts': hosts, 'clusters': clusters})
 
