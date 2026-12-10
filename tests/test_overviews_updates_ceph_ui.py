@@ -312,6 +312,25 @@ def test_runtime_the_pending_updates_of_every_host(open_app, layout):
 
 
 @pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_a_backup_server_names_the_clusters_it_belongs_to(open_app, layout):
+    # #1420 - one linked to no cluster is checked with each and belongs to none: no cluster name,
+    # and not the rolling update of the cluster that read it last
+    hosts = [dict(h) for h in UPDATES['hosts']]
+    hosts[4]['linked_clusters'] = ['c1']
+    hosts.append(dict(_h('c1', 'Testi', 'pbs', 'backup-shared', 0, pbs_id='p2'), linked_clusters=[]))
+    app = open_app(layout=layout, updates=(200, dict(UPDATES, hosts=hosts)))
+    page = app.page
+    _on(app, 'updates')
+    assert _cells(page, 'c1:pbs:p2')[0] == '-'
+    assert _cells(page, 'c1:pbs:p1')[0] == 'Testi (Vienna) rolling update running'
+    # the filter goes by what the cell says
+    page.locator('[data-updates-overview-search]').fill('vienna')
+    page.wait_for_timeout(200)
+    assert 'c1:pbs:p2' not in _rows(page) and 'c1:pbs:p1' in _rows(page)
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_sort_and_filter_the_updates(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

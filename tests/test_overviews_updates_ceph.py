@@ -203,6 +203,21 @@ def test_the_admin_sees_every_host_of_every_cluster(estate):
     assert estate.p1.asked == estate.p2.asked == []
 
 
+def test_a_backup_server_names_the_clusters_it_belongs_to(estate):
+    # #1420 - cluster_id is the cluster whose check read it last: for a PBS linked to no cluster
+    # that is any of them, and linked_clusters says it belongs to none
+    import pegaprox.globals as g
+    code, body = _updates(_admin(estate))
+    assert code == 200, body
+    pbs = {h['name']: h for h in body['hosts'] if h['kind'] == 'pbs'}
+    assert pbs['backup-a']['linked_clusters'] == ['c1']
+    assert pbs['backup-shared']['linked_clusters'] == []
+    # a cluster that is gone is not named
+    g.pbs_managers['p1'].linked_clusters = ['c1', 'gone']
+    pbs = {h['name']: h for h in _updates(_admin(estate))[1]['hosts'] if h['kind'] == 'pbs'}
+    assert pbs['backup-a']['linked_clusters'] == ['c1']
+
+
 def test_without_node_view_nothing_is_listed(estate):
     c = estate.api.as_user(estate.seed.user('plain', role='user', denied=['node.view']))
     r = c.get('/api/updates-overview')
