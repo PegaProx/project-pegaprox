@@ -257,7 +257,8 @@ class _Cluster:
 def test_a_pinned_run_replaces_only_its_own_replica(monkeypatch, name, tags, freed):
     monkeypatch.setattr(vms, '_wait_for_task', lambda *a, **k: (True, 'OK'))
     mgr = _Cluster(name, tags)
-    ok, why = vms._free_local_target_vmid(mgr, 1002, 100, 'qemu', 'n2', 'j1')
+    # the job cloned its last replica to 1002 (test_a_pinned_local_replica_is_the_one_the_job_cloned)
+    ok, why = vms._free_local_target_vmid(mgr, 1002, 100, 'qemu', 'n2', 'j1', 1002)
     assert ok is freed, why
     assert mgr.deletes == (['/nodes/n2/qemu/1002'] if freed else [])
     if not freed:
