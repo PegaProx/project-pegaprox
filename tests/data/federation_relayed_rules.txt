@@ -242,6 +242,7 @@ POST /nodes/<node>/iscsi/discover
 POST /nodes/<node>/iscsi/login
 GET /nodes/<node>/isos
 POST /nodes/<node>/lxc
+POST /nodes/<node>/lxc/preview
 GET /nodes/<node>/metrics-history
 GET /nodes/<node>/multipath
 POST /nodes/<node>/multipath/reconfigure
@@ -259,6 +260,7 @@ GET /nodes/<node>/options
 PUT /nodes/<node>/options
 GET /nodes/<node>/pifs
 POST /nodes/<node>/qemu
+POST /nodes/<node>/qemu/preview
 GET /nodes/<node>/replication
 GET /nodes/<node>/repos
 PUT /nodes/<node>/repos/<repo_id>
