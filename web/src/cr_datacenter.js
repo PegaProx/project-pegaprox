@@ -845,7 +845,7 @@
         }
         const crDcMpTone = (status) => (status === 'healthy' ? 'success' : status === 'degraded' ? 'warning' : 'error');
 
-        function CrDcMultipath({ status, loading, onRefresh, onSetup }) {
+        function CrDcMultipath({ status, loading, stale, onRefresh, onSetup }) {
             const { t } = useTranslation();
             const [open, setOpen] = useState({});
             const st = status && typeof status === 'object' ? status : null;
@@ -864,7 +864,9 @@
                 return { ...n, name, devices };
             }) : [];
             // no device counted says nothing either while a node was not read
+            // a refresh that failed leaves the read before on screen: no all-clear from it
             const badge = !st ? null
+                : stale ? <CrBadge tone="warning">{t('crDcMpStale')}</CrBadge>
                 : failed ? <CrBadge tone="error">{crFill(t('crDcMpSomeFailed'), { n: failed })}</CrBadge>
                     : degraded ? <CrBadge tone="warning">{crFill(t('crDcMpSomeDegraded'), { n: degraded })}</CrBadge>
                         : gaps > 0 ? <CrBadge tone="warning">{t('crDcMpNotAllRead')}</CrBadge>
@@ -934,6 +936,7 @@
                     <div className="cr-dc-mp-body">
                         {!st ? (loading ? <CrNcState id="dc-mpath" kind="loading" /> : <CrNcState id="dc-mpath" kind="info">{t('crDcMpNotRead')}</CrNcState>) : (
                             <div className="cr-dc-mp">
+                                {stale && <CrNcState id="dc-mp-stale" kind="warning">{t('crDcMpStaleLine')}</CrNcState>}
                                 <div className="cr-stat-row cr-dc-mp-stats">
                                     <CrStat id="mp-nodes" label={t('nodes')} value={fig(sum.nodes_with_multipath)} sub={t('crDcMpNodesWith')}
                                         unit={num(sum.total_nodes) !== null ? `/ ${sum.total_nodes}` : null} />

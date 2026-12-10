@@ -455,6 +455,8 @@
             
             // Multipath Easy Setup - NS Feb 2026
             const [multipathStatus, setMultipathStatus] = useState(null);
+            // the last refresh did not answer: what is shown is the read before it
+            const [multipathFailed, setMultipathFailed] = useState(false);
             const [multipathLoading, setMultipathLoading] = useState(false);
             const [showMultipathSetup, setShowMultipathSetup] = useState(false);
             // LW Nov 2026 - allow_package_install is asked every time the dialog opens, never remembered
@@ -1035,9 +1037,11 @@
                     if (res.ok) {
                         const data = await res.json();
                         setMultipathStatus(data);
-                    }
+                        setMultipathFailed(false);
+                    } else setMultipathFailed(true);
                 } catch (e) {
                     console.error('Failed to get multipath status:', e);
+                    setMultipathFailed(true);
                 }
                 setMultipathLoading(false);
             };
@@ -2660,7 +2664,7 @@
                                             onRefresh={refreshStorage} onAdd={() => setShowAddStorage(true)}
                                             onEdit={s => { setNewStorage({ ...s, enabled: !s.disable }); setShowAddStorage(true); }}
                                             onDelete={deleteStorage} onOpenOcfs2={ocView ? () => setActiveSection('ocfs2') : null} />
-                                        <CrDcMultipath status={multipathStatus} loading={multipathLoading} onRefresh={readMultipath} onSetup={openMultipathSetup} />
+                                        <CrDcMultipath status={multipathStatus} loading={multipathLoading} stale={multipathFailed} onRefresh={readMultipath} onSetup={openMultipathSetup} />
                                     </CrBoundary>
                                 )}
                                 {/* NS: corporate storage cards variant */}
