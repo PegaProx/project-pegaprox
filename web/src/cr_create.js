@@ -1667,7 +1667,8 @@
                 const files = Array.from((e.target && e.target.files) || []);
                 e.target.value = '';
                 if (!files.length) return;
-                if (files.some(fl => fl.size > CR_CW_KEYS_MAX)) { setFileErr(t('crCwKeyFileTooBig')); return; }
+                // the files together: many small ones are read and joined as well
+                if (files.reduce((n, fl) => n + fl.size, 0) > CR_CW_KEYS_MAX) { setFileErr(t('crCwKeyFileTooBig')); return; }
                 setFileErr('');
                 Promise.all(files.map(fl => fl.text())).then(texts => {
                     const add = texts.map(x => x.trim()).filter(Boolean).join('\n');
@@ -2426,14 +2427,22 @@
                 if (!rd.isos || rd.isos.state !== 'ok') return;
                 const vols = isoRows.map(r => r.volid);
                 const virtio = vols.find(v => /virtio/i.test(v)) || '';
+                // Windows picked before the list came: it got the defaults without drivers, the
+                // driver CD and its defaults come now as they would have with the list there
+                const lateDrivers = (p) => !!virtio && CR_CW_WIN_DRIVERS.includes(p.ostype) && !p.virtio_cd
+                    && !touched.current.has('virtio_cd');
                 setF(p => {
                     const next = { ...p };
                     if (p.iso && !vols.includes(p.iso)) next.iso = '';
                     if (p.virtio_iso && !vols.includes(p.virtio_iso)) next.virtio_iso = '';
                     if (!next.virtio_iso) next.virtio_iso = virtio;
                     if (!touched.current.has('cd_mode')) next.cd_mode = vols.length ? 'iso' : 'none';
-                    return next;
+                    return lateDrivers(p) ? applyOs({ ...next, virtio_cd: true }, p.ostype, true).next : next;
                 });
+                if (lateDrivers(f)) {
+                    const { said } = applyOs({ ...f, virtio_cd: true, virtio_iso: virtio }, f.ostype, true);
+                    if (said.length) setOsNote(crCwT(t, 'crCwOsDefaultsApplied', { os: osLabel(f.ostype), list: said.join(', ') }));
+                }
             }, [rd.isos]);
             useEffect(() => {
                 // an unread list leaves the old form's default, the field takes another one typed in
@@ -2736,7 +2745,7 @@
                 canHa, canPool, canStart, canImport, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
-                onRootAccept: onConfirm && rootRefused && !rootAck ? () => { setRootAck(true); setSrvErr(null); } : null,
+                onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
                 id: (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`,
                 err: (field) => errMap[field] || '',
                 ctl: (field, base) => ({ 'data-cr-cw-field': field, className: `${base}${errMap[field] ? ' cr-vc-invalid' : ''}`,
