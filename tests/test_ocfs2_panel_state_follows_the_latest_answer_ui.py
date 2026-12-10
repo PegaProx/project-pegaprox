@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 import pytest
 
@@ -121,10 +122,17 @@ const urls = (part) => asked.filter(x => x.url.includes(part)).length;
 def _run(code):
     if not shutil.which('node'):
         pytest.skip('needs node')
-    run = subprocess.run(['node', '-e', code + """
+    # a file rather than node -e: the module parts of a scenario come close to the 128 KiB one
+    # argument may hold on Linux
+    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as f:
+        f.write(code + """
 (async () => { const out = await scenario(); process.stdout.write(JSON.stringify(out)); process.exit(0); })()
     .catch(e => { console.error(e && e.stack || e); process.exit(1); });
-"""], capture_output=True, text=True, timeout=60)
+""")
+    try:
+        run = subprocess.run(['node', f.name], capture_output=True, text=True, timeout=60)
+    finally:
+        os.unlink(f.name)
     assert run.returncode == 0, run.stderr[-3000:]
     return json.loads(run.stdout)
 

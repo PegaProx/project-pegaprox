@@ -22,7 +22,7 @@ import pytest
 from test_corp_redesigned_guard_ui import FIXED
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
     DATA, DIGEST, DOM_TYPED, DOMAIN_FORM, DOMAIN_PLAN, HB, JOB_ID, LUNS, OC, PREFLIGHT, TAIL, _between, _blocks, _domain, _fn, _job, _js,
-    _open_storage, _plan, _read, _reads, _status, _value, browser, open_app)
+    _open_ocfs2, _plan, _read, _reads, _status, _tab, _value, browser, open_app)
 from test_ocfs2_panel_sections_show_the_look_and_plan_each_change_ui import _js as _ops_js
 from test_ocfs2_panel_state_follows_the_latest_answer_ui import HOOKS, _big, _head, _logic, _lun, _run, _store_ok
 
@@ -196,7 +196,10 @@ def test_checks_of_another_cluster_are_left_out_and_a_failed_one_here_is_cleared
             "{ password });") in kernels
     # only a failed check is cleared, with the password like every change of the list
     assert "{k.source === 'cluster' && k.bad && (" in kernels
-    assert 'onClick={() => clear(k.kernel)} disabled={busy || !password}' in kernels
+    # Clear opens a dialog; its button sends with the password only, and the dialog closes once it went through
+    assert "onClick={() => setListDlg({ mode: 'clear', kernel: k.kernel })}" in kernels
+    assert 'disabled={busy || !password} data-cr-oc-kernel-confirm={listDlg.kernel}' in kernels
+    assert "if (await (mode === 'clear' ? clear : remove)(listDlg.kernel)) setListDlg(null);" in kernels
     assert 'rows: crOcsKernelList(r.data, clusterId)' in kernels
 
 
@@ -557,7 +560,7 @@ def test_runtime_the_kernel_step_takes_a_check_or_the_word_and_sends_both_choice
         ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS), ('GET', f'{OC}/plan'): (200, plan),
         ('POST', f'{OC}/domain'): (202, {'success': True, 'job_id': JOB_ID, 'job': _job('running', 0)}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     for n in ('node1', 'node2', 'node3'):
@@ -584,7 +587,9 @@ def test_runtime_the_kernel_step_takes_a_check_or_the_word_and_sends_both_choice
     assert ' '.join(step.locator('[data-cr-oc-kq-notice]').inner_text().split()) == NOTICE
     assert step.locator('[data-cr-oc-kq-how] li').count() == 3 and 'Advanced options' in step.locator('[data-cr-oc-kq-way-out]').inner_text()
     assert REL in step.locator('[data-cr-oc-kernel-node="node3"]').inner_text()
-    assert f'because {NEW} failed' in step.locator('[data-cr-oc-kernel-node="node3"]').inner_text()
+    # the pin shows the kernel it holds, and why in its title
+    pin = step.locator('[data-cr-oc-kernel-node="node3"] [data-cr-oc-kernel-pin]')
+    assert pin.inner_text().strip() == REL and f'because {NEW} failed' in pin.get_attribute('title')
     assert 'node2' in step.locator('[data-cr-oc-kq-when="after"]').inner_text()
     nxt = wiz.locator('[data-cr-oc-next="kernel"]')
     assert step.locator('[data-cr-oc-kq-when="after"] input').is_checked() and not nxt.is_disabled()
@@ -633,30 +638,61 @@ def test_runtime_the_panel_checks_a_kernel_shows_the_run_and_switches_the_guard(
         ('POST', f'{OC}/kernel-qualify'): (202, {'success': True, 'job_id': JOB_ID, 'job': _kq_job('running')}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _kq_job('running')),
         ('POST', f'{OC}/domain/kernel-pin-guard'): (200, {'success': True, 'kernel_pin_guard': False})}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'kernels')
     sec = page.locator('[data-cr-oc-kernels="ppexample012"]')
     sec.wait_for(timeout=8000)
     assert sec.locator('[data-cr-oc-kernel-node]').count() == 3
-    pin = sec.locator('[data-cr-oc-kernel-node="node3"] [data-cr-oc-kernel-pin]').inner_text()
-    assert pin.startswith(f'Pinned to {REL} by PegaProx: ') and f'because {NEW} failed' in pin
+    # the pin cell shows the pinned kernel in full; who pinned it and why is its title
+    pin = sec.locator('[data-cr-oc-kernel-node="node3"] [data-cr-oc-kernel-pin]')
+    assert pin.inner_text().strip() == REL and pin.locator('.cr-mono').inner_text() == REL
+    assert pin.get_attribute('title').startswith(f'Pinned to {REL} by PegaProx: ') and f'because {NEW} failed' in pin.get_attribute('title')
+    assert pin.evaluate('e => { const td = e.closest("td"); return td.scrollWidth <= td.clientWidth; }')
     assert 'does not test a node crash' in sec.locator('[data-cr-oc-kq-covers]').inner_text()
     # a check beside each kernel nobody checked here: both kernels of node2, none of the tested ones
     assert sec.locator('[data-cr-oc-kq-open]').evaluate_all('xs => xs.map(x => x.dataset.crOcKqOpen)') == [f'node2:{REL}', f'node2:{NEW}']
     # the failed check here is listed and cleared for this cluster; the one of another cluster is not
     sec.locator(f'[data-cr-oc-kernel-row="{NEW}"][data-cr-oc-kernel-source="cluster"]').wait_for(timeout=8000)
     assert sec.locator('[data-cr-oc-kernel-row="7.0.20-1-pve"]').count() == 0
-    clear = sec.locator(f'[data-cr-oc-kernel-clear="{NEW}"]')
+    # its source is a tag like the others of the column, and Clear is a bin that says its words in title and label
+    row = sec.locator(f'[data-cr-oc-kernel-row="{NEW}"]')
+    assert 'cr-badge-plain' in row.locator('.cr-badge').first.get_attribute('class')
+    opener = row.locator(f'[data-cr-oc-kernel-clear="{NEW}"]')
+    assert opener.inner_text().strip() == '' and 'cr-icon-btn' in opener.get_attribute('class')
+    assert opener.get_attribute('title') == 'Clear...' and opener.get_attribute('aria-label') == f'Clear {NEW}'
+    # Clear opens its dialog: the button there waits for the password, and the dialog goes once it went through
+    opener.click()
+    cd = page.locator('[data-cr-upd-dialog="oc-kernel-clear"]')
+    clear = cd.locator(f'[data-cr-oc-kernel-confirm="{NEW}"]')
     assert clear.is_disabled()
-    sec.locator('[data-cr-oc-kernel-password]').fill('secret')
+    cd.locator('[data-cr-oc-kernel-password]').fill('secret')
     clear.click()
-    page.wait_for_function('() => !document.querySelector("[data-cr-oc-kernel-password]").value', timeout=8000)
+    cd.wait_for(state='detached', timeout=8000)
     assert [u for u in app.server.urls if '/api/ocfs2/kernels/' in u][-1].endswith(f'/api/ocfs2/kernels/{NEW}?cluster=c1')
     assert app.server.bodies[f'/api/ocfs2/kernels/{NEW}'][-1] == {'password': 'secret'}
-    # the guard: unticked, it waits for the password, then goes out alone
-    sec.locator('[data-cr-oc-kq-guard] [data-cr-oc-field="kernel_pin_guard"] input').uncheck()
-    save = sec.locator('[data-cr-oc-kq-guard-save]')
+    # the password went with the request: the next dialog of the list opens with the field empty again
+    sec.locator('[data-cr-oc-kernel-mark]').click()
+    md = page.locator('[data-cr-upd-dialog="oc-kernel-mark"]')
+    md.locator('[data-cr-oc-kernel-password]').wait_for(timeout=8000)
+    page.wait_for_function('() => document.querySelector(\'[data-cr-upd-dialog="oc-kernel-mark"] [data-cr-oc-kernel-password]\').value === ""',
+                           timeout=8000)
+    assert md.locator('[data-cr-oc-kernel-password]').input_value() == ''
+    # its labels take one line each, so the kernel and the note start on one line
+    kernel, note = md.locator('[data-cr-oc-field="kernel"]'), md.locator('[data-cr-oc-field="note"]')
+    assert md.locator('label[for="cr-nc-oc-kernel"]').inner_text().strip() == 'Kernel release or series'
+    assert kernel.bounding_box()['y'] == note.bounding_box()['y']
+    md.locator('[data-cr-oc-dialog-close="kernel-mark"]').click()
+    md.wait_for(state='detached', timeout=8000)
+    # the guard is a switch: Turn off opens its dialog, which waits for the password, then it goes out alone
+    switch = sec.locator('[data-cr-oc-kq-guard="on"] [data-cr-oc-field="kernel_pin_guard"]')
+    assert switch.locator('input[role="switch"]').is_checked()
+    switch.click()
+    gd = page.locator('[data-cr-upd-dialog="oc-kq-guard"]')
+    save = gd.locator('[data-cr-oc-kq-guard-save]')
     assert save.is_disabled()
-    sec.locator('[data-cr-oc-kq-guard-password] input').fill('secret')
+    gd.locator('[data-cr-oc-kq-guard-password] input').fill('secret')
     save.click()
     page.wait_for_function('() => !document.querySelector("[data-cr-oc-kq-guard-save]")', timeout=8000)
     assert app.server.bodies[f'{OC}/domain/kernel-pin-guard'][-1] == {'enabled': False, 'password': 'secret'}

@@ -262,7 +262,8 @@
         // A dense table for every list of the redesign. Columns:
         //   { key, label, menuLabel, width, min, flex, align, mono, sortable, resizable,
         //     hidden, sortValue(row), text(row), render(row), title }
-        // Widths and hidden columns are kept per id in localStorage. Above 200 rows only the
+        // rowAttrs(row) gives data-* and aria-* attributes for a row's <tr> (hooks for tests and
+        // styles); anything else it returns is dropped. Widths and hidden columns are kept per id in localStorage. Above 200 rows only the
         // rows in view (plus a margin) are in the DOM; they stay real <tr> of a fixed height.
         // renderExpanded(row) draws a detail row under each row whose key is set in expanded
         // ({key: true}); while one is open the table is not virtualized.
@@ -274,11 +275,18 @@
             return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
         }
         const crEmpty = (v) => v == null || v === '' || (typeof v === 'number' && !Number.isFinite(v));
+        function crRowAttrs(fn, row) {
+            const a = fn ? fn(row) : null;
+            if (!a || typeof a !== 'object') return null;
+            const out = {};
+            Object.keys(a).forEach(k => { if (/^(data|aria)-/.test(k)) out[k] = a[k]; });
+            return out;
+        }
 
         function CrTable({ id, columns, rows, rowKey, onRowClick, onRowContextMenu, rowClassName, selectedKey,
                            filter, searchable = false, searchPlaceholder, toolbar, actions, loading = false, error = null,
                            emptyText, rowHeight = 26, maxHeight, virtualize, initialSort = null, ariaLabel,
-                           columnMenu = true, showCount = true, expanded, renderExpanded }) {
+                           columnMenu = true, showCount = true, expanded, renderExpanded, rowAttrs }) {
             const { t } = useTranslation();
             const storeKey = id ? `cr-table:${id}` : null;
             const [prefs, setPrefs] = useState(() => (storeKey && crReadJson(storeKey)) || {});
@@ -569,7 +577,7 @@
                                     const k = keyOf(r, idx);
                                     const sel = selectedKey != null && k === selectedKey;
                                     const row = (
-                                        <tr key={k} data-row-index={idx} aria-rowindex={idx + 2} aria-selected={sel}
+                                        <tr key={k} {...crRowAttrs(rowAttrs, r)} data-row-index={idx} aria-rowindex={idx + 2} aria-selected={sel}
                                             tabIndex={idx === fi ? 0 : -1} style={{ height: rowHeight }}
                                             className={`cr-row${onRowClick ? ' cr-row-click' : ''}${sel ? ' corp-row-selected' : ''}${rowClassName ? ' ' + (rowClassName(r) || '') : ''}`}
                                             onClick={() => { setFocusIdx(idx); if (onRowClick) onRowClick(r); }}

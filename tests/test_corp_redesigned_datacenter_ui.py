@@ -322,8 +322,8 @@ def test_the_summary_is_gated_and_classic_keeps_its_markup():
     assert "{activeSection === 'summary' && !crSummary && dcStatus && (" in dc
     assert "{dcStatus.cluster?.standalone ? '●' : dcStatus.cluster?.quorate ? '✓' : '✗'}" in dc
     assert "const crSummary = isCorpRedesigned && !!crDc;" in dc
-    # the spinner waits as before everywhere but on the variant's summary
-    assert "if (loading && !(crSummary && activeSection === 'summary')) {" in dc
+    # the spinner waits as before everywhere but on the variant's summary and its OCFS2 view
+    assert "if (loading && !(crSummary && (activeSection === 'summary' || activeSection === 'ocfs2'))) {" in dc
     dash = _read('web', 'src', 'dashboard.js')
     mount = dash[dash.index('<DatacenterTab clusterId={selectedCluster.id}'):]
     mount = mount[:mount.index('/>')]

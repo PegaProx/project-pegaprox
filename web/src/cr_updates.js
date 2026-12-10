@@ -390,9 +390,18 @@
 
         // --- the dialog shell: the pattern of CrSbMoveDialog (portal, focus in and back, Tab kept, Escape) ---
 
+        // a part deep in the body puts its action buttons into the footer through CrUpdFoot, so the
+        // state of a flow stays where it is and its Start still sits bottom right
+        const CrUpdFootCtx = createContext(null);
+        function CrUpdFoot({ children }) {
+            const slot = useContext(CrUpdFootCtx);
+            return slot ? ReactDOM.createPortal(children, slot) : children;
+        }
+
         function CrUpdDialog({ id, title, sub, busy, onCancel, footer, children, wide, sticky }) {
             const { t } = useTranslation();
             const ref = useRef(null);
+            const [slot, setSlot] = useState(null);
             const back = useRef(typeof document !== 'undefined' ? document.activeElement : null);
             const [titleId] = useState(() => `cr-upd-dlg-${++crPanelSeq}`);
             useEffect(() => {
@@ -427,8 +436,8 @@
                                 <span className="cr-ico" aria-hidden="true"><Icons.X /></span>
                             </button>
                         </header>
-                        <div className="cr-sb-dbody">{children}</div>
-                        <footer className="cr-sp-foot cr-sb-dfoot">{footer}</footer>
+                        <div className="cr-sb-dbody"><CrUpdFootCtx.Provider value={slot}>{children}</CrUpdFootCtx.Provider></div>
+                        <footer className="cr-sp-foot cr-sb-dfoot">{footer}<span className="cr-upd-foot-slot" ref={setSlot} /></footer>
                     </div>
                 </div>,
                 document.body

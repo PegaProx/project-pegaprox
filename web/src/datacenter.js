@@ -405,9 +405,12 @@
         // Datacenter Tab Component
         function DatacenterTab({ clusterId, addToast, initialSection, onSectionShown, crDc }) {
             const { t } = useTranslation();
-            const { getAuthHeaders } = useAuth();
+            const { getAuthHeaders, user, haReadOnly } = useAuth();
             const { isCorporate, isCorpRedesigned } = useLayout();
             const [activeSection, setActiveSection] = useState(initialSection || 'summary');
+            // LW Dec 2026 - OCFS2 has its own entry in Corporate Redesigned, for whoever may see storage
+            const ocView = isCorpRedesigned && crOcGate(user, haReadOnly, null).view;
+            useEffect(() => { if (activeSection === 'ocfs2' && !ocView) setActiveSection('storage'); }, [ocView, activeSection]);
             // LW Oct 2026 - opened from an overview on one section (the Ceph one): that once,
             // the next visit starts where the user left it
             useEffect(() => {
@@ -452,6 +455,8 @@
             
             // Multipath Easy Setup - NS Feb 2026
             const [multipathStatus, setMultipathStatus] = useState(null);
+            // the last refresh did not answer: what is shown is the read before it
+            const [multipathFailed, setMultipathFailed] = useState(false);
             const [multipathLoading, setMultipathLoading] = useState(false);
             const [showMultipathSetup, setShowMultipathSetup] = useState(false);
             // LW Nov 2026 - allow_package_install is asked every time the dialog opens, never remembered
@@ -747,6 +752,7 @@
                 { id: 'cluster', labelKey: 'cluster', icon: Icons.Server, descKey: 'cluster' },
                 { id: 'options', labelKey: 'options', icon: Icons.Settings, descKey: 'options' },
                 { id: 'storage', labelKey: 'storage', icon: Icons.HardDrive, descKey: 'storage' },
+                ocView && { id: 'ocfs2', labelKey: 'ocfs2Nav', icon: Icons.Layers, descKey: 'ocfs2' },
                 { id: 'mappings', labelKey: 'rmTitle', icon: Icons.Link, descKey: 'mappings' },
                 { id: 'sdn', labelKey: 'sdn', icon: Icons.Network, descKey: 'sdn' },
                 { id: 'backup', labelKey: 'backup', icon: Icons.Clock, descKey: 'backup' },
@@ -757,7 +763,7 @@
                 { id: 'subscriptions', labelKey: 'subscriptions', icon: Icons.FileKey, descKey: 'subscriptions' },
                 { id: 'ceph', labelKey: 'ceph', icon: Icons.Database, descKey: 'ceph' },
                 { id: 'metricserver', labelKey: 'metricServer', icon: Icons.BarChart, descKey: 'metricserver' },
-            ];
+            ].filter(Boolean);
 
             const storageTypes = [
                 { id: 'dir', label: 'Directory', icon: '📁' },
@@ -1022,6 +1028,35 @@
                 } catch (e) {
                     console.error('Error refreshing storage:', e);
                 }
+            };
+
+            const readMultipath = async () => {
+                setMultipathLoading(true);
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
+                    if (res.ok) {
+                        const data = await res.json();
+                        setMultipathStatus(data);
+                        setMultipathFailed(false);
+                    } else setMultipathFailed(true);
+                } catch (e) {
+                    console.error('Failed to get multipath status:', e);
+                    setMultipathFailed(true);
+                }
+                setMultipathLoading(false);
+            };
+            const openMultipathSetup = async () => {
+                // Load current status first
+                setMultipathLoading(true);
+                try {
+                    const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
+                    if (res.ok) {
+                        setMultipathStatus(await res.json());
+                    }
+                } catch (e) {}
+                setMultipathLoading(false);
+                setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
+                setShowMultipathSetup(true);
             };
 
             const loadSubscriptions = async () => {
@@ -2016,12 +2051,12 @@
             // LW Nov 2026 - the redesigned summary draws from what the dashboard holds: it does not wait for the reads below.
             // Another section still waits for them, with the section list kept so the summary stays one click away
             const crSummary = isCorpRedesigned && !!crDc;
-            if (loading && crSummary && activeSection !== 'summary') {
+            if (loading && crSummary && activeSection !== 'summary' && activeSection !== 'ocfs2') {
                 return (
                     <div className="flex gap-0" data-cr-dc-wait="">
                         <div className="corp-subnav" style={{position: 'sticky', top: 0, alignSelf: 'flex-start'}}>
                             {sections.map(section => (
-                                <button key={section.id} type="button" onClick={() => setActiveSection(section.id)}
+                                <button key={section.id} type="button" onClick={() => setActiveSection(section.id)} title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`} style={{display: 'flex', alignItems: 'center', gap: 6}}>
                                     <section.icon style={{width: 14, height: 14, flexShrink: 0}} />
                                     <span>{t(section.labelKey)}</span>
@@ -2035,7 +2070,7 @@
                     </div>
                 );
             }
-            if (loading && !(crSummary && activeSection === 'summary')) {
+            if (loading && !(crSummary && (activeSection === 'summary' || activeSection === 'ocfs2'))) {
                 return (
                     <div className="flex items-center justify-center h-64">
                         <Icons.RotateCw />
@@ -2129,6 +2164,7 @@
                                 <button
                                     key={section.id}
                                     onClick={() => setActiveSection(section.id)}
+                                    title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                     className={`corp-subnav-item ${activeSection === section.id ? 'active' : ''}`}
                                     style={{display: 'flex', alignItems: 'center', gap: 6}}
                                 >
@@ -2145,6 +2181,7 @@
                                     <button
                                         key={section.id}
                                         onClick={() => setActiveSection(section.id)}
+                                        title={section.id === 'ocfs2' ? t('ocfs2Title') : undefined}
                                         className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-all ${
                                             activeSection === section.id
                                                 ? 'bg-proxmox-orange text-white'
@@ -2161,7 +2198,7 @@
                     )}
 
                     {/* Content */}
-                    <div className={`flex-1 ${isCorporate ? 'space-y-3 p-3' : 'space-y-6'}`}>
+                    <div className={`flex-1 ${isCorporate ? 'space-y-3 p-3' : 'space-y-6'}${isCorpRedesigned ? ' min-w-0' : ''}`}>
                         {/* LW: Mar 2026 - corporate section header for active section */}
                         {isCorporate && (() => {
                             const sec = sections.find(s => s.id === activeSection);
@@ -2620,8 +2657,18 @@
                         {/* Storage */}
                         {activeSection === 'storage' && (
                             <div className={isCorporate ? 'space-y-2' : 'space-y-4'}>
+                                {/* LW Dec 2026 - the redesign lists storage.cfg in a kit table */}
+                                {isCorpRedesigned && (
+                                    <CrBoundary key={clusterId} id="dc-storage">
+                                        <CrDcStorage rows={storage} managed={ocfs2Managed} unread={ocfs2Unread}
+                                            onRefresh={refreshStorage} onAdd={() => setShowAddStorage(true)}
+                                            onEdit={s => { setNewStorage({ ...s, enabled: !s.disable }); setShowAddStorage(true); }}
+                                            onDelete={deleteStorage} onOpenOcfs2={ocView ? () => setActiveSection('ocfs2') : null} />
+                                        <CrDcMultipath status={multipathStatus} loading={multipathLoading} stale={multipathFailed} onRefresh={readMultipath} onSetup={openMultipathSetup} />
+                                    </CrBoundary>
+                                )}
                                 {/* NS: corporate storage cards variant */}
-                                {isCorporate && (
+                                {isCorporate && !isCorpRedesigned && (
                                     <div style={{background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)'}}>
                                         <div className="flex justify-between items-center" style={{padding: '6px 12px', borderBottom: '1px solid var(--corp-divider)'}}>
                                             <span className="text-[12px] font-medium" style={{color: 'var(--corp-text-secondary)'}}>Storage Configuration</span>
@@ -2781,6 +2828,7 @@
                                 )}
 
                                 {/* Multipath Easy Setup */}
+                                {!isCorpRedesigned && (
                                 <div className={isCorporate ? '' : 'bg-proxmox-card border border-proxmox-border rounded-xl overflow-hidden'} style={isCorporate ? {background: 'var(--corp-header-bg)', border: '1px solid var(--corp-border-medium)'} : undefined}>
                                     <div className={isCorporate ? 'flex justify-between items-center' : 'p-4 border-b border-proxmox-border flex justify-between items-center'} style={isCorporate ? {padding: '6px 12px', borderBottom: '1px solid var(--corp-divider)'} : undefined}>
                                         <h3 className={isCorporate ? 'text-[12px] font-medium flex items-center gap-2' : 'font-semibold flex items-center gap-2'} style={isCorporate ? {color: 'var(--corp-text-secondary)'} : undefined}>
@@ -2789,38 +2837,14 @@
                                         </h3>
                                         <div className="flex gap-2">
                                             <button
-                                                onClick={async () => {
-                                                    setMultipathLoading(true);
-                                                    try {
-                                                        const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
-                                                        if (res.ok) {
-                                                            const data = await res.json();
-                                                            setMultipathStatus(data);
-                                                        }
-                                                    } catch (e) {
-                                                        console.error('Failed to get multipath status:', e);
-                                                    }
-                                                    setMultipathLoading(false);
-                                                }}
+                                                onClick={readMultipath}
                                                 className="flex items-center gap-2 px-3 py-1.5 bg-proxmox-dark hover:bg-proxmox-hover border border-proxmox-border rounded-lg text-sm"
                                             >
                                                 <Icons.RefreshCw className={multipathLoading ? 'animate-spin' : ''} />
                                                 {t('refresh')}
                                             </button>
                                             <button
-                                                onClick={async () => {
-                                                    // Load current status first
-                                                    setMultipathLoading(true);
-                                                    try {
-                                                        const res = await authFetch(`${API_URL}/clusters/${clusterId}/datacenter/multipath/status`);
-                                                        if (res.ok) {
-                                                            setMultipathStatus(await res.json());
-                                                        }
-                                                    } catch (e) {}
-                                                    setMultipathLoading(false);
-                                                    setMultipathSetupData(d => ({ ...d, allow_package_install: false }));
-                                                    setShowMultipathSetup(true);
-                                                }}
+                                                onClick={openMultipathSetup}
                                                 className="flex items-center gap-2 px-3 py-1.5 bg-purple-600 hover:bg-purple-700 rounded-lg text-sm"
                                             >
                                                 <Icons.Zap /> Easy Setup
@@ -2922,9 +2946,10 @@
                                         )}
                                     </div>
                                 </div>
+                                )}
 
-                                {/* LW Nov 2026 - OCFS2 shared datastores live in Corporate Redesigned; the other layouts say where */}
-                                {isCorpRedesigned ? <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} /> : (
+                                {/* LW Nov 2026 - OCFS2 shared datastores live in Corporate Redesigned (its own entry); the other layouts say where */}
+                                {!isCorpRedesigned && (
                                     <p className="text-xs text-gray-400" data-ocfs2-hint="">{t('ocfs2OnlyInRedesign')}</p>
                                 )}
 
@@ -4000,6 +4025,13 @@
                                     </div>
                                 )}
                             </div>
+                        )}
+
+                        {/* LW Dec 2026 - OCFS2 shared datastores, a view of its own in Corporate Redesigned */}
+                        {activeSection === 'ocfs2' && isCorpRedesigned && (
+                            <CrBoundary key={clusterId} id="dc-ocfs2">
+                                <CrOcfs2 key={clusterId} clusterId={clusterId} onJobEnd={refreshStorage} />
+                            </CrBoundary>
                         )}
 
                         {/* SDN - Software Defined Networking - NS Feb 2026 */}

@@ -495,7 +495,8 @@ def test_a_node_dialog_opens_only_for_an_op_the_panel_plans(mod):
         assert f"simple('{op}') && (" in nodes, op
     assert 'form={{ node: dlg.node }}' in nodes
     # Remove stays off below 3 nodes and for a node the look could not read, and says why
-    assert 'disabled={!a.removeOk}' in nodes and "onClick={() => a.removeOk && setDlg(" in nodes
+    # both sit in the menu of the row; the item stays off with the reason in its title
+    assert 'disabled: !a.removeOk,' in nodes and "onClick: () => a.removeOk && setDlg(" in nodes
     assert "t(m.readable ? 'ocfs2NodeRemoveNeedsThree' : 'ocfs2NodeNotRead')" in nodes
 
 
@@ -508,8 +509,10 @@ def test_the_dialogs_the_panel_opens_by_kind(mod):
     # a datastore the domain does not have opens nothing, nor a node name that is none
     assert 'if (!ds) return null;' in ops and "CR_OC_NODE_RE.test(String(o.node || ''))" in ops
     # the sections all take the panel's props
-    for name in ('CrOcRegions', 'CrOcNodes', 'CrOcKernels', 'CrOcHints'):
+    for name in ('CrOcRegions', 'CrOcKernels', 'CrOcHints'):
         assert f'function {name}({{ clusterId, d, gate, full, onChanged }})' in mod, name
+    # the members section takes the header actions of the tab on top
+    assert 'function CrOcNodes({ clusterId, d, gate, full, onChanged, actions })' in mod
 
 
 # --- wiring, words, style -------------------------------------------------------------------------------
@@ -682,10 +685,12 @@ def test_a_node_that_counts_a_removed_region_as_failed_gets_a_line_and_repair(mo
     # Repair regions shows for it as well
     assert got[3] == {'repair': True, 'differs': False}
     sec = _fn(mod, 'CrOcRegions')
-    # the line offers Add heartbeat LUN where the main button would, and not while a change runs
-    assert "{mine && can.regions && s.severity !== 'info' && (" in sec
+    # one callout in the worst tone of its nodes offers Add heartbeat LUN where the main button would,
+    # and not while a change runs
+    assert "const staleAdd = stale.some(x => x.severity !== 'info');" in sec
+    assert "{mine && can.regions && staleAdd && (" in sec
     assert "onClick={() => setDlg({ kind: 'hb-add' })} disabled={r.count >= r.max}\n" in sec
-    assert 'kind={CR_OC_SEV[s.severity][0]}' in sec
+    assert 'kind={CR_OC_SEV[staleSev][0]}' in sec
 
 
 def test_a_former_heartbeat_lun_of_the_domain_is_offered_without_what_only_says_it_carries_the_region(mod, core):
@@ -710,8 +715,11 @@ def test_a_former_heartbeat_lun_of_the_domain_is_offered_without_what_only_says_
     # only what says it carries that region goes; another signature, or one not named, stays
     assert got == [['deep_signature', ['ocfs2', 'LVM2_member']], ['deep_signature', None], ['lun_is_lvm_pv', None]]
     dlg = _fn(mod, 'CrOcHbAddDialog')
-    # the dialog lets it be picked; the form is the one of any other LUN
-    assert 'const pickable = (l) => l.eligible === true || !!crOcsFormer(l, d.domain);' in dlg
+    # the dialog lets it be picked while no refusal is left, and says it takes it back only then;
+    # the form is the one of any other LUN
+    assert 'const back = (l) => (crOcList(l.refusals).length ? null : crOcsFormer(l, d.domain));' in dlg
+    assert 'const pickable = (l) => l.eligible === true || !!back(l);' in dlg
+    assert 'const f = back(l);' in dlg
     assert 'const lun = shown.find(l => l.wwid === wwid && pickable(l)) || null;' in dlg
     assert 'disabled={!pickable(l)}' in dlg and 'l.eligible !== true' not in dlg
     assert "refusals: crOcsFormerRefusals(l.refusals)" in dlg
@@ -771,7 +779,7 @@ def test_the_region_moves_name_the_failed_bits_each_node_counts(core):
 # --- runtime -------------------------------------------------------------------------------------
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: E402,F401
-    DIGEST, JOB_ID, OC, _domain, _job, _lun_entry, _open_storage, _plan, _reads, _status, browser, open_app)
+    DIGEST, JOB_ID, OC, _domain, _job, _lun_entry, _open_ocfs2, _plan, _reads, _status, _tab, browser, open_app)
 
 LABELS = {'array-a': {'label': 'SAN A', 'source': 'admin', 'evidence': []},
           'array-b': {'label': 'SAN B', 'source': 'admin', 'evidence': []}}
@@ -802,9 +810,21 @@ def _moves(per, halves, **kw):
 
 
 def _regions_of(page):
+    """The regions of the domain, on its Heartbeat tab."""
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    _tab(dom, 'heartbeat')
     sec = page.locator('[data-cr-oc-regions="ppexample012"]')
     sec.wait_for(timeout=8000)
     return sec
+
+
+def _region_action(page, sec, hook):
+    """Release, move and apply sit in the Actions menu of the regions header."""
+    sec.locator('[data-cr-oc-menu-open="regions:ppexample012"]').click()
+    menu = page.locator('[data-cr-oc-menu-of="regions:ppexample012"]')
+    menu.wait_for(timeout=5000)
+    return menu.locator(f'[{hook}]')
 
 
 def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgement_and_the_plan(open_app):
@@ -819,22 +839,24 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
         ('GET', f'{OC}/plan'): (200, even),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': done}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, done)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.get_attribute('data-cr-oc-regions-state') == 'half_on'
     # the section says the share of each array and that the outage of either one fences
     placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
     assert 'array-a 2, array-b 2' in placement
     assert 'half on array-a and half on array-b: the outage of either one fences every node' in placement
+    # how the regions work is one click away
+    sec.locator('details.cr-nc-fold > summary', has_text='How the regions work').click()
     assert 'On two arrays it keeps the count odd' in sec.inner_text()
     # releasing a heartbeat LUN asks for the same word
-    sec.locator('[data-cr-oc-hb-release]').click()
+    _region_action(page, sec, 'data-cr-oc-hb-release').click()
     rel = page.locator('[data-cr-upd-dialog="oc-heartbeat-release"]')
     assert rel.locator('[data-cr-oc-check="placement_ack"]').inner_text().strip() == \
         'I understand: an outage of either array-a or array-b fences every node of the domain'
     rel.locator('[data-cr-oc-dialog-close="heartbeat-release"]').click()
     rel.wait_for(state='detached', timeout=5000)
-    sec.locator('[data-cr-oc-regions-apply]').click()
+    _region_action(page, sec, 'data-cr-oc-regions-apply').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     dlg.wait_for(timeout=8000)
     # the default target turns into 5 or 3 on two arrays; the primary array is the one with the larger share
@@ -871,11 +893,11 @@ def test_runtime_an_even_split_names_both_arrays_in_the_section_the_acknowledgem
 
 def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
     app = open_app(extra=_reads(_status([_domain(views={'ocfs2_regions': _look({'array-a': 3, 'array-b': 2}, ['array-a'])})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     placement = sec.locator('[data-cr-nc-kv="oc-regions-placement-ppexample012"]').inner_text()
     assert 'array-a 3, array-b 2' in placement and 'half or more on array-a: its outage fences every node' in placement
-    sec.locator('[data-cr-oc-regions-apply]').click()
+    _region_action(page, sec, 'data-cr-oc-regions-apply').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     dlg.wait_for(timeout=8000)
     assert dlg.locator('[data-cr-nc-field="oc-primary-array"] .cr-nc-label').inner_text() == 'Array whose outage the domain does not survive'
@@ -890,7 +912,7 @@ def test_runtime_one_array_at_half_or_more_is_named_alone(open_app):
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import _gets  # noqa: E402
 
 SPREAD = {'array-a': 1, 'array-b': 1, 'array-c': 1}
-FORMER, OTHER, FREE = wwid(0xa2), wwid(0xa3), wwid(0xa9)
+FORMER, OTHER, LEFT, FREE = wwid(0xa2), wwid(0xa3), wwid(0xa4), wwid(0xa9)
 FORMER_UUID = 'A2' * 16
 NO_LUNS = {'luns': [], 'nodes': {}, 'unread_clusters': [], 'unread_other_clusters': 0}
 
@@ -922,21 +944,28 @@ def test_runtime_a_node_that_counts_a_removed_region_as_failed_offers_add_heartb
     items = [_stale('node2', numbers=[1], tolerance=0), _stale('node1', numbers=[1], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})]),
                                 {('GET', f'{OC}/luns'): (200, NO_LUNS)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
+    # one callout names both nodes, a line each with its bits, and the way out once
+    box = sec.locator('[data-cr-oc-failed-bits]')
+    assert box.count() == 1 and box.get_attribute('data-cr-nc-state') == 'error' and box.get_attribute('data-cr-oc-failed-bits') == 'critical'
     assert sec.locator('[data-cr-oc-failed-bit]').evaluate_all('xs => xs.map(x => x.dataset.crOcFailedBit)') == ['node1', 'node2']
+    assert box.inner_text().strip().startswith(
+        'node1, node2 still count a removed region as failed: the bit counts like a failed region.')
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert line.get_attribute('data-cr-nc-state') == 'error'
-    assert line.inner_text().strip().startswith(
-        'node2 still counts a removed region as failed (failed bit 1): the bit counts like a failed region. node2 may lose 0 more '
-        'region(s) before it fences. A new heartbeat LUN takes the lowest free region number and clears the failed bit when that '
-        'is its number; the plan says whether it does. A reboot of the node clears it too.')
+    assert line.get_attribute('data-cr-oc-sev') == 'critical'
+    assert ' '.join(line.inner_text().split()) == 'node2 failed bit 1 may lose 0 more region(s) before it fences'
+    assert box.inner_text().count('A new heartbeat LUN takes the lowest free region number and clears the failed bit when that '
+                                  'is its number; the plan says whether it does. A reboot of the node clears it too.') == 1
     # Repair regions shows for it, and the health list gives it a headline
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"] [data-cr-oc-item-head]')
-    assert heads.all_inner_texts() == ['A node counts a removed region as failed'] * 2
-    # the line opens Add heartbeat LUN, which reads the LUNs only then
-    add = line.locator('[data-cr-oc-failed-bit-add="node2"]')
+    # one line for both nodes, which it names
+    row = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_failed_bit_stale"]')
+    assert row.locator('[data-cr-oc-item-head]').all_inner_texts() == ['A node counts a removed region as failed']
+    assert 'node1, node2' in row.inner_text()
+    # the callout opens Add heartbeat LUN once for both, which reads the LUNs only then
+    assert box.locator('[data-cr-oc-failed-bit-add]').count() == 1
+    add = box.locator('[data-cr-oc-failed-bit-add="node1 node2"]')
     assert add.is_enabled() and add.inner_text().strip() == 'Add heartbeat LUN'
     assert not _gets(app, '/luns')
     add.click()
@@ -950,23 +979,24 @@ def test_runtime_while_a_region_change_runs_the_line_is_info_and_offers_nothing(
     items = [_stale('node2', 'info', numbers=[1], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()},
                                                  pending={'kind': 'regions', 'job_running': True})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
-    line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert line.get_attribute('data-cr-nc-state') == 'info'
-    assert 'node2 still counts a removed region as failed (failed bit 1)' in line.inner_text()
-    assert line.locator('[data-cr-oc-failed-bit-add]').count() == 0
+    box = sec.locator('[data-cr-oc-failed-bits]')
+    assert box.get_attribute('data-cr-nc-state') == 'info' and box.get_attribute('data-cr-oc-failed-bits') == 'info'
+    assert 'node2 still counts a removed region as failed' in box.inner_text()
+    assert 'failed bit 1' in sec.locator('[data-cr-oc-failed-bit="node2"]').inner_text()
+    assert box.locator('[data-cr-oc-failed-bit-add]').count() == 0
     assert not app.errors, app.errors
 
 
 def test_runtime_at_the_most_regions_the_line_offers_add_heartbeat_lun_switched_off(open_app):
     items = [_stale('node2', numbers=[1, 3], tolerance=0)]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread(max=3)})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     line = sec.locator('[data-cr-oc-failed-bit="node2"]')
-    assert '(failed bit 1, 3)' in line.inner_text()
-    assert line.locator('[data-cr-oc-failed-bit-add="node2"]').is_disabled()
+    assert 'failed bit 1, 3' in line.inner_text()
+    assert sec.locator('[data-cr-oc-failed-bits] [data-cr-oc-failed-bit-add="node2"]').is_disabled()
     assert sec.locator('[data-cr-oc-hb-add]').is_disabled()
     assert not app.errors, app.errors
 
@@ -979,7 +1009,10 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
         dict(_lun_entry(FORMER, 1024 ** 3, 's2', eligible=False, refusals=has_ocfs2(FORMER, 'ppexample012-hb2')),
              former_region={'uuid': FORMER_UUID, 'label': 'ppexample012-hb2', 'domain': 'ppexample012'}),
         dict(_lun_entry(OTHER, 1024 ** 3, 's3', eligible=False, refusals=has_ocfs2(OTHER, 'ppother000001-hb1')),
-             former_region={'uuid': 'B3' * 16, 'label': 'ppother000001-hb1', 'domain': 'ppother000001'})])
+             former_region={'uuid': 'B3' * 16, 'label': 'ppother000001-hb1', 'domain': 'ppother000001'}),
+        dict(_lun_entry(LEFT, 1024 ** 3, 's4', eligible=False, refusals=has_ocfs2(LEFT, 'ppexample012-hb4') + [
+            {'code': 'lun_is_lvm_pv', 'severity': 'refusal', 'node': 'node1', 'message': f'{LEFT} is an LVM PV on node1.'}]),
+             former_region={'uuid': 'A4' * 16, 'label': 'ppexample012-hb4', 'domain': 'ppexample012'})])
     three = [wwid(1), wwid(2), wwid(3)]
     take = _plan('heartbeat-add',
                  facts={'wwid': FORMER, 'label': 'ppexample012-hb2', 'size_bytes': 1024 ** 3, 'former_region': FORMER_UUID,
@@ -1003,7 +1036,7 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
         ('GET', f'{OC}/luns'): (200, luns), ('GET', f'{OC}/plan'): (200, take),
         ('POST', f'{OC}/heartbeat-luns'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page).locator('[data-cr-oc-hb-add]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-heartbeat-add"]')
     dlg.locator('[data-cr-oc-luns="hb-add"]').wait_for(timeout=8000)
@@ -1014,11 +1047,46 @@ def test_runtime_add_heartbeat_lun_takes_back_a_former_heartbeat_lun_of_the_doma
     assert dlg.locator(f'[data-cr-oc-former="{FORMER}"]').inner_text() == \
         'Takes back ppexample012-hb2, a heartbeat LUN this domain had before, without formatting'
     assert dlg.locator(f'[data-cr-oc-lun="{FORMER}"] [data-cr-oc-item]').count() == 0
+    # its line says so in a badge of its own: nothing red, no refusal, and no count of refusals it does not have
+    former = dlg.locator(f'[data-cr-oc-lun="{FORMER}"]')
+    assert former.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'tag'
+    assert former.locator('[data-cr-oc-lun-badge]').inner_text().strip() == 'former heartbeat LUN'
+    assert former.locator('.cr-badge-error').count() == 0 and 'refused' not in former.inner_text()
+    assert former.locator('[data-cr-oc-lun-why]').count() == 0
+    assert former.locator(f'[data-cr-oc-lun-more="{FORMER}"]').inner_text().strip() == 'Paths'
     # one of another domain is not offered, and its refusal stays said
     assert dlg.locator(f'[data-cr-oc-pick="{OTHER}"]').is_disabled()
     assert dlg.locator(f'[data-cr-oc-former="{OTHER}"]').count() == 0
     assert dlg.locator(f'[data-cr-oc-lun="{OTHER}"] [data-cr-oc-item="lun_has_ocfs2"]').count() == 1
+    other = dlg.locator(f'[data-cr-oc-lun="{OTHER}"]')
+    assert other.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
+    assert 'cr-badge-error' in other.locator('[data-cr-oc-lun-badge] .cr-badge').get_attribute('class')
+    assert other.locator(f'[data-cr-oc-lun-more="{OTHER}"]').inner_text().strip() == 'Details (1)'
+    # one of this domain with a refusal left (an LVM PV as well) is refused like any other LUN: no
+    # badge of its own, not offered, and nothing says it is taken back
+    left = dlg.locator(f'[data-cr-oc-lun="{LEFT}"]')
+    assert dlg.locator(f'[data-cr-oc-pick="{LEFT}"]').is_disabled()
+    assert dlg.locator(f'[data-cr-oc-former="{LEFT}"]').count() == 0
+    assert left.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'refused'
+    assert left.locator('[data-cr-oc-lun-badge] .cr-badge-error').inner_text().strip() == 'refused'
+    assert 'former heartbeat LUN' not in left.inner_text()
+    assert left.locator('[data-cr-oc-lun-why]').inner_text().strip() == 'an LVM physical volume'
+    assert left.locator(f'[data-cr-oc-lun-more="{LEFT}"]').inner_text().strip() == 'Details (1)'
+    assert left.locator('[data-cr-oc-item]').evaluate_all('xs => xs.map(x => x.dataset.crOcItem)') == ['lun_is_lvm_pv']
     assert dlg.locator(f'[data-cr-oc-pick="{FREE}"]').is_enabled()
+    # a free LUN: free, and a click opens its paths per node, not "Details (0)"
+    free = dlg.locator(f'[data-cr-oc-lun="{FREE}"]')
+    assert free.locator('[data-cr-oc-lun-badge]').get_attribute('data-cr-oc-lun-badge') == 'free'
+    assert free.locator('[data-cr-oc-lun-badge]').inner_text().strip() == 'free'
+    more = free.locator(f'[data-cr-oc-lun-more="{FREE}"]')
+    assert more.inner_text().strip() == 'Paths' and 'Details' not in free.inner_text()
+    # its title lists the paths per node, one line each
+    title = more.get_attribute('title').split('\n')
+    assert len(title) == 3 and title[0] == 'node1: 2 of 2 paths'
+    assert not free.locator('[data-cr-oc-paths="node1"]').is_visible()
+    more.click()
+    assert free.locator('[data-cr-oc-paths]').count() == 3 and free.locator('[data-cr-oc-paths="node1"]').is_visible()
+    assert free.locator('[data-cr-oc-paths="node1"]').inner_text().strip() == 'node1: 2 of 2 paths'
     dlg.locator(f'[data-cr-oc-pick="{FORMER}"]').check()
     dlg.locator('[data-cr-oc-field="array"]').wait_for(timeout=5000)
     dlg.locator('[data-cr-oc-next="heartbeat-add"]').click()
@@ -1075,7 +1143,7 @@ def test_runtime_a_repair_names_the_failed_bits_that_stay_and_its_job_shows_the_
         ('GET', f'{OC}/plan'): (200, plan),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-failed-bit]').count() == 0
     sec.locator('[data-cr-oc-regions-repair]').click()
@@ -1136,7 +1204,7 @@ def test_runtime_a_repair_with_the_domain_down_takes_back_and_formats_with_the_w
         ('GET', f'{OC}/plan'): (200, two),
         ('POST', f'{OC}/regions'): (202, {'success': True, 'job_id': JOB_ID, 'job': job}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, job)}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page).locator('[data-cr-oc-regions-repair]').click()
     dlg = page.locator('[data-cr-upd-dialog="oc-regions-apply"]')
     box = dlg.locator('[data-cr-oc-check="offline"]')
@@ -1175,7 +1243,7 @@ def test_runtime_a_heartbeat_write_that_is_in_time_again_reads_as_a_warning(open
               'message': f'region AAAAAAAA ({wwid(1)}): heartbeat writes were pending up to 31 s (52 % of the dead time of 60 s) '
                          f'only on node2: look at its paths. It writes in time again (1.2 s now).'}]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
     dom.wait_for(timeout=8000)
     assert dom.locator('[data-cr-oc-heartbeat]').get_attribute('data-cr-oc-heartbeat') == 'warning'
@@ -1261,7 +1329,7 @@ def _numbered(look, nums):
 def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repair(open_app):
     look = _numbered(_spread(), {f'{2:032x}': {'node1': 1, 'node2': 1, 'node3': 3}})
     app = open_app(extra=_reads(_status([_domain(items=[_numbers()], views={'ocfs2_regions': look})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     box = sec.locator('[data-cr-oc-region-numbers]')
     assert box.get_attribute('data-cr-oc-region-numbers') == 'critical' and box.get_attribute('data-cr-nc-state') == 'error'
@@ -1277,8 +1345,9 @@ def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repai
     assert box.locator(f'[data-cr-oc-region-numbers-of="{9:032x}"] .cr-strong').inner_text() == f'{9:032x}'[:8]
     assert box.locator('[data-cr-oc-region-numbers-repair]').inner_text().strip() == 'Repair regions'
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    # each node's chip in the region table names the number in its title
-    chip = sec.locator(f'[data-cr-oc-region="{wwid(2)}"] [data-cr-oc-region-node="node3"]')
+    # each node of a region opened in the table names the number in its title
+    sec.locator(f'[data-cr-oc-region="{wwid(2)}"] td').first.click()
+    chip = sec.locator(f'[data-cr-row-detail="{wwid(2)}"] [data-cr-oc-region-node="node3"]')
     assert 'o2hb number 3' in chip.get_attribute('title')
     head = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_region_numbers_differ"] '
                         '[data-cr-oc-item-head]')
@@ -1290,7 +1359,7 @@ def test_runtime_region_numbers_that_differ_get_a_box_with_the_numbers_and_repai
 
 def test_runtime_numbers_without_another_order_say_reboot_and_offer_no_repair(open_app):
     app = open_app(extra=_reads(_status([_domain(items=[_numbers('warning', repair=False)], views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     box = sec.locator('[data-cr-oc-region-numbers]')
     assert box.get_attribute('data-cr-nc-state') == 'warning'
@@ -1305,18 +1374,20 @@ def test_runtime_numbers_without_another_order_say_reboot_and_offer_no_repair(op
 def test_runtime_a_node_a_failed_region_keeps_live_offers_repair(open_app):
     items = [_held('node1'), _held('node2')]
     app = open_app(extra=_reads(_status([_domain(items=items, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     sec = _regions_of(page)
     assert sec.locator('[data-cr-oc-regions-repair]').count() == 1
-    heads = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"] [data-cr-oc-item-head]')
-    assert heads.all_inner_texts() == ['A failed region keeps a node that is gone counted as live'] * 2
+    # one line for both nodes, which it names
+    row = page.locator('[data-cr-oc-items="domain-ppexample012"] [data-cr-oc-item="heartbeat_node_held"]')
+    assert row.locator('[data-cr-oc-item-head]').all_inner_texts() == ['A failed region keeps a node that is gone counted as live']
+    assert 'node1, node2' in row.inner_text()
     assert not app.errors, app.errors
 
 
 def test_runtime_the_status_is_read_again_while_a_look_after_a_job_is_due(open_app):
     import time
     app = open_app(extra=_reads(_status([_domain(refreshing=True, views={'ocfs2_regions': _spread()})])))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     _regions_of(page)
     first = len(_gets(app, '/status'))
     page.wait_for_timeout(5800)

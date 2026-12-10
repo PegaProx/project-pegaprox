@@ -22,7 +22,7 @@ import pytest
 
 from test_ocfs2_panel_reads_the_cache_and_plans_every_write_ui import (  # noqa: F401
     DATA, DIGEST, DOM_TYPED, DOMAIN_FORM, HB, JOB_ID, LUNS, OC, PREFLIGHT, STORE_FORM, _blocks, _domain, _fn, _job, _js, _menu,
-    _open_storage, _plan, _read, _reads, _status, _value, browser, open_app, wwid)
+    _open_ocfs2, _plan, _read, _reads, _status, _tab, _value, browser, open_app, wwid)
 from test_ocfs2_panel_state_follows_the_latest_answer_ui import HOOKS, _big, _head, _logic, _lun, _run, _store_ok
 from test_ocfs2_panel_gives_each_datastore_its_options_and_finishes_what_stopped_ui import _options
 
@@ -635,7 +635,7 @@ def test_runtime_the_wizard_plans_the_growth_and_the_fast_dead_time(open_app):
         ('GET', f'{OC}/preflight'): (200, PREFLIGHT), ('GET', f'{OC}/luns'): (200, LUNS), ('GET', f'{OC}/plan'): (200, plan),
         ('POST', f'{OC}/domain'): (202, {'success': True, 'job_id': JOB_ID, 'job': _job('running', 0)}),
         ('GET', f'{OC}/jobs/{JOB_ID}'): (200, _job('running', 1))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     page.locator('[data-cr-oc-wizard-open]').click()
     wiz = page.locator('[data-cr-upd-dialog="oc-wizard"]')
     for n in ('node1', 'node2', 'node3'):
@@ -708,16 +708,18 @@ def test_runtime_the_domain_shows_its_dead_time_and_sets_guest_timeouts(open_app
             'message': "Guest(s) 101 with a disk on the domain's datastores do not stand stopped: shut them down first."}],
             facts={'mode_before': 'standard', 'dead_time_s_before': 60, 'threshold_before': 31, 'threshold': 13,
                    'dead_time': dict(dead, mode='fast', threshold=13, seconds=24, fast_allowed=True, fast_why='spread')}))}))
-    page = _open_storage(app)
+    page = _open_ocfs2(app)
     dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.locator('[data-cr-oc-ds="san-ds2"]').wait_for(timeout=8000)
     row = dom.locator('[data-cr-oc-dead-time="standard"]')
-    row.wait_for(timeout=8000)
     # a datastore whose new disks get subclusters says so in its row
     assert dom.locator('[data-cr-oc-ds="san-ds2"] [data-cr-oc-badge="subclusters"]').count() == 1
     assert dom.locator('[data-cr-oc-ds="san-ds1"] [data-cr-oc-badge="subclusters"]').count() == 0
+    _tab(dom, 'heartbeat')
     assert '60 s' in row.inner_text() and '31' in row.inner_text() and '40 s' in row.inner_text()
     assert dom.locator('[data-cr-oc-dead-fast="0"]').inner_text().startswith('not possible: an array carries half or more')
     # the guests are asked on a click only
+    _tab(dom, 'guests')
     sec = dom.locator('[data-cr-oc-timeouts="ppexample012"]')
     sec.wait_for(timeout=5000)
     page.wait_for_timeout(800)
@@ -734,14 +736,19 @@ def test_runtime_the_domain_shows_its_dead_time_and_sets_guest_timeouts(open_app
     assert 'no SCSI timeout' in sec.locator('[data-cr-oc-timeout="101"]').inner_text()
     assert sec.locator('[data-cr-oc-timeout-unchecked="105"]').inner_text().endswith(
         'Guest agent off: the QEMU guest agent is not enabled in its options')
-    go = sec.locator('[data-cr-oc-timeouts-go]')
+    # the fix asks for the password in its dialog, which closes once the result is in
+    sec.locator('[data-cr-oc-timeouts-open]').click()
+    td = page.locator('[data-cr-upd-dialog="oc-timeouts-set"]')
+    go = td.locator('[data-cr-oc-timeouts-go]')
     assert go.is_disabled()
-    sec.locator('[data-cr-oc-timeouts-password]').fill('secret')
+    td.locator('[data-cr-oc-timeouts-password]').fill('secret')
     go.click()
     sec.locator('[data-cr-oc-timeouts-result]').wait_for(timeout=8000)
+    td.wait_for(state='detached', timeout=5000)
     assert app.server.bodies[f'{OC}/guest-timeouts'][-1] == {'domain': 'ppexample012', 'guests': [101, 102], 'password': 'secret'}
     assert sec.locator('[data-cr-oc-timeout-failed="102"]').inner_text().endswith('No answer in time: no answer in time')
     # another dead time goes through its plan
+    _tab(dom, 'heartbeat')
     dom.locator('[data-cr-oc-dead-change="ppexample012"]').click()
     dd = page.locator('[data-cr-upd-dialog="oc-dead-time"]')
     dd.locator('[data-cr-oc-plan="dead-time"]').wait_for(timeout=8000)
@@ -756,6 +763,7 @@ def test_runtime_the_domain_shows_its_dead_time_and_sets_guest_timeouts(open_app
     # the options of a datastore give new disks subclusters. The menu closes on a scroll, so the
     # page is made tall enough that its entries need none
     page.set_viewport_size({'width': 1400, 'height': 3000})
+    _tab(dom, 'datastores')
     dom.locator('[data-cr-oc-ds="san-ds1"]').scroll_into_view_if_needed()
     _menu(page, dom, 'san-ds1', 'options')
     dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
