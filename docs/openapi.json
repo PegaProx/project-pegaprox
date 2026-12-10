@@ -17279,8 +17279,17 @@
                   "net_mtu": {
                     "type": "integer",
                     "description": "1 (the bridge's) or 576 to 65520",
-                    "minimum": 1,
-                    "maximum": 65520
+                    "anyOf": [
+                      {
+                        "enum": [
+                          1
+                        ]
+                      },
+                      {
+                        "minimum": 576,
+                        "maximum": 65520
+                      }
+                    ]
                   },
                   "net_rate": {
                     "type": "number",
@@ -17718,7 +17727,27 @@
                     "type": "string",
                     "description": "IP addresses, separated by spaces"
                   }
-                }
+                },
+                "required": [
+                  "template"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "password"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_public_keys"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_key"
+                    ]
+                  }
+                ]
               }
             }
           }
@@ -18355,8 +18384,17 @@
                   "net_mtu": {
                     "type": "integer",
                     "description": "1 (the bridge's) or 576 to 65520",
-                    "minimum": 1,
-                    "maximum": 65520
+                    "anyOf": [
+                      {
+                        "enum": [
+                          1
+                        ]
+                      },
+                      {
+                        "minimum": 576,
+                        "maximum": 65520
+                      }
+                    ]
                   },
                   "net_rate": {
                     "type": "number",
@@ -18791,7 +18829,27 @@
                     "type": "string",
                     "description": "IP addresses, separated by spaces"
                   }
-                }
+                },
+                "required": [
+                  "template"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "password"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_public_keys"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_key"
+                    ]
+                  }
+                ]
               }
             }
           }
