@@ -1408,15 +1408,18 @@ def guest_tags(value):
         items = value
     else:
         raise CreateRefused('Tags must be a list of tags', 'tags')
-    tags = []
+    tags, seen = [], set()
     for tag in items:
         if not _PVE_TAG.fullmatch(tag):
             raise CreateRefused(f"Tag '{tag[:40]}' may hold letters, digits and _ + - . only, "
                                 "and starts with a letter, digit or _", 'tags')
-        if tag not in tags:
-            tags.append(tag)
-    if len(tags) > GUEST_TAGS_MAX:
-        raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
+        if tag in seen:
+            continue
+        seen.add(tag)
+        tags.append(tag)
+        # refused at the first one too many, not after reading thousands of them
+        if len(tags) > GUEST_TAGS_MAX:
+            raise CreateRefused(f'A guest takes at most {GUEST_TAGS_MAX} tags', 'tags')
     return tags
 
 

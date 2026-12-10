@@ -14928,7 +14928,13 @@ def _create_call(flight, cluster_id, node, kind, dry_run=False):
         return None, create(node, flight.config, dry_run=True), False
     if not flight.root:
         return None, create(node, flight.config), False
-    session, owned, refused = _session_as_root(flight.manager, cluster_id, flight.access, _ROOT_WHAT[kind])
+    try:
+        session, owned, refused = _session_as_root(flight.manager, cluster_id, flight.access, _ROOT_WHAT[kind])
+    except requests.exceptions.RequestException as e:
+        # a paused or unreachable cluster: no create went out, so the caller gives the hold back
+        logging.warning(f"[CREATE] no root@pam session on {cluster_id}: {e}")
+        return (jsonify({'error': 'Could not open a root@pam session on the cluster, nothing was created',
+                         'code': 'PVE_ROOT_LOGIN_FAILED'}), 503), None, False
     if refused:
         return refused, None, False
     try:
