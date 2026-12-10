@@ -237,7 +237,7 @@ def test_runtime_a_full_ocfs2_datastore_gets_its_headline_on_create(cr_app):
 
 def test_runtime_a_root_refusal_stays_on_confirm_until_it_is_taken(cr_app):
     """The body without the affinity passes its preview: the refusal stays, and Create with it,
-    until Continue without it says the smaller VM is wanted."""
+    until Continue without the root@pam options says the smaller VM is wanted."""
     answer = (403, {'error': 'Proxmox VE accepts the CPU affinity only from root@pam, and this cluster connects with an API token',
                     'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
     app = cr_app(created=answer)

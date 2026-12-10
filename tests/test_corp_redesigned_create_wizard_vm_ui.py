@@ -146,6 +146,23 @@ def test_runtime_windows_picked_before_the_iso_list_gets_the_driver_drive_when_i
     assert not app.errors, app.errors
 
 
+def test_runtime_a_field_with_an_error_points_at_it(cr_app):
+    # a screen reader reads the error again when the field gets the focus back
+    app = cr_app()
+    page = open_cr(app)
+    field(page, 'name').fill('no spaces here')
+    next_step(page)
+    error_of(page, 'name').wait_for(timeout=5000)
+    got = page.evaluate("""() => { const c = document.querySelector('[data-cr-upd-dialog="create-qemu"] [data-cr-cw-field="name"]');
+        const e = document.getElementById(c.getAttribute('aria-describedby') || '');
+        return [c.getAttribute('aria-invalid'), e && e.dataset.crCwError]; }""")
+    assert got == ['true', 'name'], got
+    field(page, 'name').fill('app-01')
+    page.wait_for_function("""() => !document.querySelector('[data-cr-upd-dialog="create-qemu"] [data-cr-cw-field="name"]')
+        .hasAttribute('aria-describedby')""", timeout=5000)
+    assert not app.errors, app.errors
+
+
 def test_runtime_extra_disks_show_the_slot_the_server_gives_them(cr_app):
     app = cr_app()
     page = open_cr(app)

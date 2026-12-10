@@ -7,7 +7,7 @@
 - A preview refused because only root@pam may set an option (CPU affinity, container
   features) dropped the option from the body, the next preview of the smaller body passed and
   cleared the note, and Create came back as if nothing had been dropped. The refusal now stays
-  on Confirm, and Create waits, until it is edited or taken with Continue without it.
+  on Confirm, and Create waits, until it is edited or taken with Continue without the root@pam options.
 
 MK Dec 2026
 """
@@ -62,8 +62,29 @@ def test_the_root_refusal_stays_until_it_is_taken():
 
 def test_the_button_says_it_goes_on_and_creates_nothing_yet():
     blocks = _blocks()
-    assert 'crCwRootAccept: "Continue without it"' in blocks['en']
-    assert 'crCwRootAccept: "Ohne diese Option weiter"' in blocks['de']
+    assert 'crCwRootAccept: "Continue without the root@pam options"' in blocks['en']
+    assert 'crCwRootAccept: "Ohne die root@pam-Optionen weiter"' in blocks['de']
+
+
+def test_the_texts_say_what_the_checks_take():
+    blocks = _blocks()
+    # a tag of ASCII letters only, a hostname label that starts and ends with a letter or digit,
+    # and the driver drive leaves a bus or NIC set by hand alone
+    for lang in LANGS:
+        assert 'ASCII' in re.search(r'crCwTagBad: "(.*)",', blocks[lang]).group(1), lang
+        host = re.search(r'crCwHostnameBad: "(.*)",', blocks[lang]).group(1)
+        assert 'ASCII' in host and '63' in host and '255' in host, lang
+    assert 'not set by hand' in re.search(r'crCwTipVirtioCd: "(.*)",', blocks['en']).group(1)
+
+
+def test_a_field_points_at_its_error():
+    src = _src()
+    assert "'aria-describedby': errMap[field] ? `${crCwFieldId(field)}-err` : undefined" in src
+    assert '<p id={`${w.id(field)}-err`} className="cr-vc-error" role="alert" data-cr-cw-error={field}>' in src
+    # every error of a field has the id the field points at; the key file and the feature flags are no field
+    ids = re.findall(r'<p (?:key=\{k\} )?id=\{`\$\{[^}]+\}-err`\} className="cr-vc-error"', src)
+    assert len(ids) == 8, ids
+    assert len(re.findall(r'<p (?:key=\{k\} )?className="cr-vc-error" role="alert" data-cr-cw-error=', src)) == 2
 
 
 def test_every_language_has_the_new_words():
