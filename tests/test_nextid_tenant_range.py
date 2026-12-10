@@ -87,7 +87,10 @@ def test_a_full_range_is_a_409(rig):
 
 def test_a_range_pve_refuses_is_said(rig):
     m, tenant, _plain = rig
-    m.pve[5000] = _answer(400, {'vmid': 'vmid 5000 is outside the lower boundary 6000'})
+    # a lower boundary of 6000 refuses every ID of the range 5000-5004, and an ID refused for it
+    # is passed over (test_create_ids_previews_and_drives_hold_to_what_pve_takes)
+    for v in range(5000, 5005):
+        m.pve[v] = _answer(400, {'vmid': f'vmid {v} is outside the lower boundary 6000'})
     r = tenant.get(URL)
     assert r.status_code == 409 and 'boundary' in r.get_json()['error']
 

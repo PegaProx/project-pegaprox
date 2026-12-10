@@ -152,7 +152,9 @@ def test_a_given_id_in_the_range_is_kept(rig, kind, base, preview):
     r = post(kind, dict(base, vmid=5500), preview=preview)
     assert r.status_code == 200, r.get_data(as_text=True)
     assert _vmid_of(m, r, preview) == 5500
-    assert m.asked == []
+    # nothing is picked; the preview asks Proxmox VE about the ID it was given, as the create
+    # will (test_create_ids_previews_and_drives_hold_to_what_pve_takes)
+    assert m.asked == ([5500] if preview else [])
 
 
 @pytest.mark.parametrize('kind, base', KINDS, ids=['vm', 'ct'])
