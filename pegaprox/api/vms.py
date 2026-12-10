@@ -14843,10 +14843,20 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # with no range configured is unaffected. Before the values: a VMID the range cannot read
     # (a list) is the range's refusal, not a format error
     from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.api.helpers import acting_user
+    # MK Dec 2026 - the tenant came from a second read of the whole users table, and a read that
+    # failed made the caller a default-tenant user with no range. It is the record require_auth
+    # signed the request in with now, and a caller whose record cannot be read creates nothing
+    _unread = (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                        'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 503)
     try:
-        flight.tenant = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
-    except Exception:
-        flight.tenant = DEFAULT_TENANT_ID
+        _me = acting_user()
+    except Exception as _ue:
+        logging.error(f"[vmid-range] {kind} create: the caller's record could not be read: {_ue}")
+        _me = None
+    if not _me:
+        return _unread, None
+    flight.tenant = _me.get('tenant_id') or DEFAULT_TENANT_ID
     # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
     # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
     if ctype == 'proxmox' and config.get('vmid') in (None, ''):
@@ -14858,8 +14868,8 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     try:
         _rok, _rmsg = check_tenant_vmid(flight.tenant, config.get('vmid'))
     except Exception as _re:
-        logging.debug(f"[vmid-range] {kind} pre-flight skipped: {_re}")
-        _rok, _rmsg = True, ''
+        logging.error(f"[vmid-range] {kind} create refused, the range check failed: {_re}")
+        return _unread, None
     if not _rok:
         return (jsonify({'error': _rmsg, 'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 403), None
 
