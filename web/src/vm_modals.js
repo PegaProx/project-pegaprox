@@ -6861,14 +6861,24 @@
                 const c = clusters.find(x => x.id === r.cluster_id);
                 return (c && (c.display_name || c.name)) || r.cluster_name;
             };
+            // LW Dec 2026 (#1420) - a PBS row carries the cluster whose check read it last, and one
+            // linked to no cluster is checked with each: it belongs to none of them and says so, a
+            // linked one names its clusters
+            const linkedTo = (h) => (h.kind === 'pbs' && Array.isArray(h.linked_clusters) ? h.linked_clusters : null);
+            const where = (h) => {
+                const ids = linkedTo(h);
+                if (!ids) return label(h);
+                return ids.map(id => clusters.find(x => x.id === id)).filter(Boolean).map(c => c.display_name || c.name).join(', ') || '-';
+            };
+            const anyCluster = (h) => { const ids = linkedTo(h); return !!ids && ids.length === 0; };
             const all = (data && data.hosts) || [];
             const listed = (data && data.clusters) || [];
             const needsLook = (h) => !h.ok || h.count > 0;
             const q = query.trim().toLowerCase();
             const rows = all.filter(h => !pendingOnly || needsLook(h))
-                .filter(h => !q || `${label(h)} ${h.name}`.toLowerCase().includes(q));
+                .filter(h => !q || `${where(h)} ${h.name}`.toLowerCase().includes(q));
             const keyOf = {
-                cluster: h => label(h).toLowerCase(), host: h => (h.name || '').toLowerCase(),
+                cluster: h => where(h).toLowerCase(), host: h => (h.name || '').toLowerCase(),
                 // a check that failed comes before any count: it is the one to look at
                 count: h => h.ok ? h.count : Number.MAX_SAFE_INTEGER, security: h => h.security ?? -1,
                 channel: h => h.channel || '', subscription: h => h.subscription || '', checked: h => h.checked_at || 0,
@@ -6877,7 +6887,7 @@
             const sorted = [...rows].sort((a, b) => {
                 const x = pick(a), y = pick(b);
                 const c = typeof x === 'string' ? x.localeCompare(y) : x - y;
-                return (sort.dir === 'asc' ? c : -c) || label(a).localeCompare(label(b)) || (a.name || '').localeCompare(b.name || '');
+                return (sort.dir === 'asc' ? c : -c) || where(a).localeCompare(where(b)) || (a.name || '').localeCompare(b.name || '');
             });
             const shown = showAll ? sorted : sorted.slice(0, ROWS);
             const pending = all.reduce((sum, h) => sum + (h.ok ? h.count : 0), 0);
@@ -7023,8 +7033,8 @@
                                                     <tr key={rowKey(h)} data-updates-overview-row={rowKey(h)} className={onOpen ? 'table-row-hover cursor-pointer' : ''}
                                                         title={onOpen ? t('allUpdatesOpen') : undefined} onClick={() => go(h.cluster_id)}>
                                                         <td style={{fontWeight: 500}}>
-                                                            {label(h)}
-                                                            {rolling[h.cluster_id] && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
+                                                            {where(h)}
+                                                            {rolling[h.cluster_id] && !anyCluster(h) && <>{' '}<span data-updates-overview-rolling className="ml-1 text-[11px]" style={{color: '#49afd9'}}>{rollingText(h.cluster_id)}</span></>}
                                                         </td>
                                                         <td style={{color: '#adbbc4'}}>
                                                             {h.name}
@@ -7106,8 +7116,8 @@
                                                         title={onOpen ? t('allUpdatesOpen') : undefined}
                                                         className={`hover:bg-proxmox-hover/50 transition-colors ${onOpen ? 'cursor-pointer' : ''}`}>
                                                         <td className="px-4 py-2 text-sm text-gray-300">
-                                                            {label(h)}
-                                                            {rolling[h.cluster_id] && <div data-updates-overview-rolling className="text-[11px] text-blue-400">{rollingText(h.cluster_id)}</div>}
+                                                            {where(h)}
+                                                            {rolling[h.cluster_id] && !anyCluster(h) && <div data-updates-overview-rolling className="text-[11px] text-blue-400">{rollingText(h.cluster_id)}</div>}
                                                         </td>
                                                         <td className="px-4 py-2 text-sm font-medium text-white">
                                                             {h.name}
