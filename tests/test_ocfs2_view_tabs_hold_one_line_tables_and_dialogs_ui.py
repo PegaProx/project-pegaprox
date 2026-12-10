@@ -279,6 +279,9 @@ def test_runtime_the_lun_picker_shows_a_lun_on_one_line_and_each_refusal_once(op
     row.locator(f'[data-cr-oc-lun-more="{lvm}"]').click()
     item = row.locator('[data-cr-oc-item="lun_is_lvm_pv"]')
     assert item.is_visible() and 'node1, node2, node3' in item.inner_text()
+    # each node said it in its own words: all of them show, not the first alone
+    assert item.locator('[data-cr-oc-item-msg]').all_inner_texts() == [
+        f'{lvm} is an LVM physical volume on {n}.' for n in ('node1', 'node2', 'node3')]
     assert row.locator('[data-cr-oc-paths]').count() == 3
     assert not app.errors, app.errors
 

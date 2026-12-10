@@ -60,6 +60,24 @@ def test_a_figure_the_status_does_not_carry_is_never_a_zero(mod):
     assert (half['nodes']['read'], half['nodes']['all'], half['nodes']['unread']) == (1, 2, ['node2'])
 
 
+def test_the_kernels_own_heartbeat_lines_count_on_the_heartbeat_tile(mod):
+    # every node answers and the only fault is the kernel's heartbeat timeout: no OK on the tile
+    d = {'state': 'critical', 'nodes': {'node1': {'readable': True}, 'node2': {'readable': True}},
+         'items': [{'code': 'kmsg_hb_write_timeout', 'severity': 'critical', 'node': 'node1', 'message': 'timeout'}]}
+    assert _js(mod, 'crOcHeartbeat(%s)' % json.dumps(d)) == 'critical'
+    d['items'][0].update(code='kmsg_hb_io_error', severity='warning')
+    assert _js(mod, 'crOcHeartbeat(%s)' % json.dumps(d)) == 'warning'
+    d['items'] = []
+    assert _js(mod, 'crOcHeartbeat(%s)' % json.dumps(d)) == 'ok'
+
+
+def test_the_health_figures_count_what_was_not_read(mod):
+    d = {'items': [], 'unknown': [{'node': 'node3', 'what': 'multipath', 'why': 'timed out'}]}
+    got = _js(mod, '''(() => { globalThis.crCompare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+        const d = %s; return crOcSummary(d, crOcHealthRows(d)).health; })()''' % json.dumps(d))
+    assert got == {'attention': 0, 'notes': 0, 'unread': 1, 'worst': ''}
+
+
 def test_the_tabs_a_domain_shows(mod):
     got = _js(mod, '''[
         crOcTabList({ managed: true, datastores: [{ storeid: 'a' }] }, { full: true, mine: true, gate: { domain: true }, can: {} }),
@@ -158,6 +176,37 @@ def test_runtime_without_storage_view_there_is_no_entry(open_app):
     page = _open_dc(app)
     page.locator('.corp-subnav-item').first.wait_for(timeout=8000)
     assert 'OCFS2' not in [n.strip() for n in page.locator('.corp-subnav-item').all_inner_texts()]
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_health_tile_says_what_was_not_read_rather_than_nothing_to_report(open_app):
+    d = _domain(state='ok', items=[], unknown=[{'node': 'node3', 'what': 'multipath', 'why': 'timed out'}])
+    app = open_app(extra=_reads(_status([d])))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    dom.wait_for(timeout=8000)
+    tile = dom.locator('[data-cr-stat="oc-health"]').inner_text()
+    assert 'not read: 1' in tile and 'Nothing to report' not in tile, tile
+    assert not app.errors, app.errors
+
+
+def test_runtime_multipath_gives_no_all_clear_while_a_node_was_not_read(open_app):
+    stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1}]
+    mp = {'summary': {'total_nodes': 2, 'nodes_with_multipath': 1, 'nodes_unknown': 1, 'nodes_error': 0, 'total_devices': 1,
+                      'healthy_devices': 1, 'degraded_devices': 0, 'failed_devices': 0},
+          'nodes': {'node1': {'state': 'ok', 'running': True, 'installed': True, 'managed_by_pve': False,
+                              'devices': [{'name': 'mpatha', 'wwid': '3600a', 'size_gb': 100, 'status': 'healthy',
+                                           'active_paths': 2, 'total_paths': 2}]},
+                    'node2': {'state': 'unknown', 'devices': [], 'error': 'node2 was not read within 20 s'}},
+          'luns': [], 'name_conflicts': []}
+    app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{C1}/datacenter/storage'): (200, stores),
+                                                       ('GET', f'{C1}/datacenter/multipath/status'): (200, mp)}))
+    page = _open_storage(app)
+    sec = page.locator('[data-cr-dc-mpath]')
+    sec.locator('[data-cr-dc-mp-refresh]').click()
+    sec.locator('[data-cr-table="dc-mpath-nodes"] tbody tr').first.wait_for(timeout=8000)
+    line = sec.locator('.cr-dc-mp-titleline').inner_text()
+    assert 'not all read' in line and 'all healthy' not in line, line
     assert not app.errors, app.errors
 
 
