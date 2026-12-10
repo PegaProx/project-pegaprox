@@ -9520,7 +9520,7 @@ def _resolve_vm_node(mgr, vmid, vm_type='qemu'):
     return (None, None)
 
 
-def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_id=None):
+def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_id=None, made=None):
     """For a pinned local-replication target VMID: if a VM already sits on it,
     remove it ONLY when it is EXACTLY this job's prior replica — the name PegaProx
     writes is `repl-<src>-<target_node>` (clone_label), so match that exactly rather
@@ -9530,6 +9530,11 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_i
     MK Dec 2026 - a replica carries the source's name since its identity is restored
     (#646), and the job's tag: one with this job's tag (job_id) is the job's too, else
     every second run of a pinned job refused its own replica.
+
+    Name and tag are written with vm.config, so neither proves the job made the guest:
+    one who may only configure the guest on the ID could tag it and have the run delete
+    it. made is the VM ID the job cloned its replica to (replica_vmid); a guest on any
+    other ID than that is left alone, whatever it is called or tagged.
     """
     try:
         node, existing = _resolve_vm_node(mgr, tgt_vmid, vm_type)
@@ -9537,6 +9542,13 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_i
             return (True, '')  # free, go ahead
 
         vname = existing.get('name', '') or ''
+        try:
+            made = int(made) if made not in (None, '') else None
+        except (TypeError, ValueError):
+            made = None
+        if made != tgt_vmid:
+            return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}", which this job did not '
+                            f'create. Pick a free VMID or remove that VM first.'))
         if vname != f'repl-{src_vmid}-{target_node}' and not (
                 job_id and _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id)):
             return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}" which is not a '
@@ -9642,7 +9654,8 @@ def _execute_local_replication(job):
         # but only if it's actually one of ours (name-matched, never a foreign VM).
         tgt_vmid = int(job.get('target_vmid') or 0)
         if tgt_vmid:
-            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node, job_id)
+            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node, job_id,
+                                                      job.get('replica_vmid'))
             if not freed:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', free_err)
@@ -9709,6 +9722,12 @@ def _execute_local_replication(job):
             return
 
         logging.info(f"[REPL] Job {job_id}: clone {clone_vmid} created")
+        # the guest on the pinned ID is the job's own now, and the next run may replace it
+        if tgt_vmid:
+            try:
+                db.execute('UPDATE cross_cluster_replications SET replica_vmid = ? WHERE id = ?', (clone_vmid, job_id))
+            except Exception as _re:
+                logging.error(f"[REPL] Job {job_id}: could not note replica {clone_vmid}, the next run will refuse it: {_re}")
 
         # 5. migrate clone to target node (if on different node)
         if source_node != target_node:
@@ -11620,7 +11639,16 @@ def _delete_replica_target(job):
         # ownership check — never delete a VM that isn't provably ours.
         # local: EXACT replica name repl-<src>-<target_node> (not a loose prefix);
         # xcrepl: the job-specific replica tag.
-        if is_local:
+        if is_local and job.get('target_vmid'):
+            # a pinned job's own replica: the guest on the ID it cloned to, named or tagged so
+            try:
+                made = int(job.get('replica_vmid') or 0)
+            except (TypeError, ValueError):
+                made = 0
+            vname = found.get('name', '') or ''
+            owned = made == tgt_vmid and (vname == f"repl-{src_vmid}-{job.get('target_node', '')}"
+                                          or _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id))
+        elif is_local:
             vname = found.get('name', '') or ''
             owned = (vname == f"repl-{src_vmid}-{job.get('target_node', '')}")
         else:
