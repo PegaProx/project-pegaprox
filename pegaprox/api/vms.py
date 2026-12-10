@@ -5250,7 +5250,7 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             # tenant's range was: one with a range gets the lowest free ID of it, as a create does.
             # XCP-ng picks its own ID whatever we pass, so the quota hold keeps its next ID there
             newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
-                                             'newid')
+                                             'newid', hold=True)
             if _nopick:
                 return _nopick
         _nerr = _authz_restore_node(cluster_id, data.get('target_node') or node, user)
@@ -9558,13 +9558,11 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_i
         if refused:
             return (False, refused)
 
-        # it's our old replica — stop (if running) and delete
+        # MK Dec 2026 - a replica that runs is in use: brought up after its source failed, it is
+        # the guest now. The run leaves it, as the cross-cluster runs do, and says how to go on
         if existing.get('status') == 'running':
-            try:
-                mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}/status/stop", data={})
-                time.sleep(5)
-            except Exception:
-                pass
+            return (False, (f'The replica on target VMID {tgt_vmid} is running, so it may be in use. Stop it '
+                            f'to have the next run replace it, or give the job another target VMID.'))
         del_resp = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}",
                                    params={'purge': 1, 'destroy-unreferenced-disks': 1})
         if del_resp.status_code != 200:
@@ -14681,13 +14679,50 @@ def get_next_vmid_for_node_api(cluster_id, node):
     return jsonify(result), 400
 
 
-def _free_vmid_in_range(manager, cluster_id, start, end):
+def _next_id_bounds(mgr):
+    """(lower, upper) of the IDs Proxmox VE gives a new guest where its datacenter option next-id
+    enforces a range (upper exclusive), else None; None as well where the options cannot be
+    read, and each candidate is asked as before"""
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/options")
+        opts = (r.json().get('data') or {}) if r.status_code == 200 else None
+    except Exception:
+        return None
+    nid = opts.get('next-id') if isinstance(opts, dict) else None
+    if isinstance(nid, str):
+        nid = dict(p.strip().split('=', 1) for p in nid.split(',') if '=' in p)
+    if not isinstance(nid, dict) or str(nid.get('enforce', '')).strip().lower() not in ('1', 'true', 'yes', 'on'):
+        return None
+    try:
+        return int(nid.get('lower') or 100), int(nid.get('upper') or 1000000)
+    except (TypeError, ValueError):
+        return 100, 1000000
+
+
+# a create or clone without a VM ID holds the one it picked this long: Proxmox VE writes the
+# guest's config at the start of the task, after that the guest list has it
+CREATE_HOLD_S = 120
+
+
+def _free_vmid_in_range(manager, cluster_id, start, end, hold=False):
     """(vmid, None): the lowest ID from start to end that no guest of the cluster has, none an
     ESXi migration or portal create here holds, and Proxmox VE takes. (None, (body, status))
     when there is none (409) or the guests cannot be read (503). The create dialog's nextid
-    offers it, and a create without a VM ID takes it. MK Dec 2026"""
+    offers it, and a create without a VM ID takes it. MK Dec 2026
+
+    The part of the range that the cluster's next-id range leaves is searched, and an ID
+    Proxmox VE refuses for that range is passed over rather than taken as an answer for the
+    whole range. hold: the ID is held for CREATE_HOLD_S seconds, so a second create or clone
+    without an ID that picks at the same moment takes the next one."""
     from pegaprox.core import target_vmid
     rng = [start, end]
+    lo, hi = start, end
+    bounds = _next_id_bounds(manager)
+    if bounds:
+        lo, hi = max(start, bounds[0]), min(end, bounds[1] - 1)
+        if lo > hi:
+            return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: its next-id '
+                                    f'range is {bounds[0]}-{bounds[1] - 1}', 'range': rng}, 409)
     try:
         rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
     except Exception:
@@ -14695,23 +14730,34 @@ def _free_vmid_in_range(manager, cluster_id, start, end):
     if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
         return None, ({'error': 'The guests of the cluster could not be read, so no free VM ID in '
                                 f'your range {start}-{end} could be picked', 'range': rng}, 503)
-    for tries, vmid in enumerate(target_vmid.free_ids(rows, start, end, skip=target_vmid.claimed(cluster_id))):
+    owner = f'{target_vmid.CREATE_OWNER}{uuid.uuid4().hex[:12]}'
+    until = time.monotonic() + CREATE_HOLD_S
+    refused = ''
+    tries = 0
+    for vmid in target_vmid.free_ids(rows, lo, hi, skip=target_vmid.claimed(cluster_id)):
         if tries >= target_vmid.PICK_TRIES:
             return None, ({'error': f'No free VM ID found in your range {start}-{end}: the first '
-                                    f'{target_vmid.PICK_TRIES} the guest list shows as free are taken',
-                           'range': rng}, 409)
+                                    f'{target_vmid.PICK_TRIES} the guest list shows as free are taken'
+                                    + (f' or refused ({refused})' if refused else ''), 'range': rng}, 409)
+        if hold and target_vmid.claim(cluster_id, vmid, owner, lambda: time.monotonic() < until) is not None:
+            continue
         state, why = target_vmid.ask(manager, vmid)
         # the guest list names candidates, Proxmox VE confirms them; without its answer the
         # candidate stands, the create asks again
         if state in ('free', 'unknown'):
             return vmid, None
+        if hold:
+            target_vmid.let_go(cluster_id, vmid, owner)
         if state == 'range':
-            return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {why}',
-                           'range': rng}, 409)
+            refused = why
+        tries += 1
+    if refused:
+        return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {refused}',
+                       'range': rng}, 409)
     return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
 
 
-def _range_vmid_for(manager, cluster_id, tenant, field):
+def _range_vmid_for(manager, cluster_id, tenant, field, hold=False):
     """The VM ID of a new guest that names none, for a tenant: (vmid, None) with the lowest free
     ID of its range, (None, None) without a range (Proxmox VE's next ID stands), (None, refusal)
     when no pick is possible: 403 for a tenant table that cannot be read, as a given ID gets,
@@ -14725,7 +14771,7 @@ def _range_vmid_for(manager, cluster_id, tenant, field):
                                'code': 'TENANT_VMID_RANGE', 'field': field}), 403)
     if not start:
         return None, None
-    vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end)
+    vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end, hold=hold)
     if refused:
         return None, (jsonify({**refused[0], 'code': 'TENANT_VMID_RANGE', 'field': field}), refused[1])
     return vmid, None
@@ -14888,7 +14934,7 @@ def _create_preflight(cluster_id, node, kind, preview=False):
     # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
     # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
     if ctype == 'proxmox' and config.get('vmid') in (None, ''):
-        _picked, _nopick = _range_vmid_for(manager, cluster_id, flight.tenant, 'vmid')
+        _picked, _nopick = _range_vmid_for(manager, cluster_id, flight.tenant, 'vmid', hold=not preview)
         if _nopick:
             return _nopick, None
         if _picked:
@@ -14912,6 +14958,11 @@ def _create_preflight(cluster_id, node, kind, preview=False):
             params = build(config, config.get('vmid') or 100)
         except CreateRefused as e:
             return (jsonify(e.body()), 400), None
+        except (ValueError, OverflowError) as e:
+            # a value the builder could not read at all is the caller's, not a server error
+            logging.info(f"[CREATE] {kind} body not readable: {type(e).__name__}: {str(e)[:120]}")
+            return (jsonify({'error': 'A value of the create could not be read as Proxmox VE takes it',
+                             'code': CreateRefused.code}), 400), None
         flight.params = params
         # a whole number of some hundred digits passes the builder and is no float: a 400, not
         # the OverflowError of the division
@@ -15066,6 +15117,16 @@ def _create_preview(cluster_id, node, kind):
     # the create leaves a taken ID to PVE; the preview says it before the user presses Create
     if _vmid_in_use(flight.manager, params.get('vmid')):
         return jsonify(CreateRefused(f"VM ID {params.get('vmid')} is in use on this cluster", 'vmid').body()), 400
+    # one the guest list does not have may still be one Proxmox VE refuses: outside its next-id
+    # range, or used before where it keeps IDs unique. Without its answer the create asks again
+    from pegaprox.core import target_vmid
+    try:
+        _state, _why = target_vmid.ask(flight.manager, int(params.get('vmid')))
+    except (TypeError, ValueError):
+        _state, _why = 'unknown', ''
+    if _state in ('taken', 'range'):
+        return jsonify(CreateRefused(f"Proxmox VE takes no new guest with VM ID {params.get('vmid')}: {_why}",
+                                     'vmid').body()), 400
     hidden = []
     if 'password' in params:
         params['password'] = '***'
