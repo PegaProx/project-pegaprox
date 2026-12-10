@@ -811,10 +811,23 @@ _FSTAB_ORIG = {'set': ('kept',), 'removed': ('dropped', 'differs'), 'absent': ('
 _ANSWER_ORIG = re.compile(r'^checked fstab-orig( original-(dropped|differs))?$')
 _PROBLEM = re.compile(r'^(refused|failed) ([\x20-\x7e]{1,600})$')
 CHANGES = ('written', 'restored', 'removed', 'set')
+# MK Dec 2026 - what the installer says on stderr beside its answer: what node bundles before 13
+# left in /var/lib/pegaprox, moved over or left there. For the job log, a few and short
+_NOTE = re.compile(r'^pegaprox-ocfs2-install: ([\x20-\x7e]{1,1000})$')
+NOTES_MAX = 16
+
+
+def _install_notes(err):
+    notes = []
+    for line in str(err or '').split('\n'):
+        m = _NOTE.match(line.rstrip('\r'))
+        if m and m.group(1) not in notes and len(notes) < NOTES_MAX:
+            notes.append(m.group(1))
+    return notes
 
 
 def _install_unreadable(error):
-    return {'ok': False, 'status': None, 'changed': None, 'error': error, 'entries': []}
+    return {'ok': False, 'status': None, 'changed': None, 'error': error, 'entries': [], 'notes': []}
 
 
 def parse_install(rc, out, err='', keys=None):
@@ -825,6 +838,7 @@ def parse_install(rc, out, err='', keys=None):
     (a fresh copy with the first entry, original_kept too), 'dropped' (no entry left and
     the copy matched the file, so it went) or 'differs' (no entry left, the copy stays).
     The fstab-orig record answers with the key 'fstab-orig' and the result 'checked'.
+    'notes' [str]: what it said on stderr beside the answer, each once.
 
     ok only for an exit 0 with the whole frame, status ok, nothing refused or failed, and,
     with `keys` from manifest(), exactly one answer line for each record in their order.
@@ -868,7 +882,8 @@ def parse_install(rc, out, err='', keys=None):
             problem = f'{p.group(1)}: {p.group(2)}'
         else:
             return _install_unreadable('a line of the installer\'s answer is none it prints')
-    out_ = {'ok': False, 'status': status, 'changed': changed, 'error': problem, 'entries': entries}
+    out_ = {'ok': False, 'status': status, 'changed': changed, 'error': problem, 'entries': entries,
+            'notes': _install_notes(err)}
     if status != 'ok' or rc != 0:
         out_['error'] = problem or f'the installer ended {status} (exit code {rc})'
         return out_

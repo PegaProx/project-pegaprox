@@ -22,7 +22,8 @@ import time
 
 import pytest
 
-from _ocfs2_node import CLUSTER, REGIONS, stub
+from _ocfs2_node import CLUSTER, REGIONS, dirs, stub
+from _ocfs2_racer import Racer, untouched, victim
 from _ocfs2_scripts import PKG, ScriptNode
 
 T0 = 1764547200
@@ -230,3 +231,38 @@ def test_it_reads_and_never_writes_debugfs_or_configfs():
         code = '\n'.join(ln for ln in fh.read().splitlines() if not ln.lstrip().startswith('#'))
     for rx in (r'>\s*"?\$(O2HB|CFG)', r'>\s*"?\$ROOT/sys', r'\becho\b[^\n]*>\s*/sys'):
         assert not re.search(rx, code), rx
+
+
+def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is_followed(node, tmp_path):
+    victim = tmp_path / 'victim'
+    victim.write_text('secret\n')
+    victim.chmod(0o600)
+    stub(node.bin, 'mktemp', f'''\
+        t=$("{node.real}/mktemp" "$@") || exit 1
+        rm -f -- "$t"
+        ln -s "{victim}" "$t"
+        echo "$t"
+    ''')
+    if os.path.exists(node.path(STATE)):
+        os.unlink(node.path(STATE))
+    dirs(os.path.dirname(node.path(STATE)))
+    os.chmod(os.path.dirname(node.path(STATE)), 0o777)
+    out = _run(node, 1)
+    assert victim.read_text() == 'secret\n' and victim.stat().st_mode & 0o777 == 0o600
+    assert not os.path.exists(node.path(STATE))
+    assert ('/run/pegaprox-ocfs2 or a directory above it can be changed by another user than root; the state is '
+            'not written there') in out.stdout
+
+
+def test_a_racer_in_a_state_directory_another_user_can_change_gets_nowhere(node, tmp_path):
+    # the real mktemp this time, and a racer that swaps what turns up for a link the moment it is there
+    v = victim(tmp_path / 'racer-victim')
+    if os.path.exists(node.path(STATE)):
+        os.unlink(node.path(STATE))
+    d = os.path.dirname(node.path(STATE))
+    dirs(d)
+    os.chmod(d, 0o777)
+    with Racer(d, v):
+        out = _run(node, 3)
+    assert untouched(v) and not os.path.lexists(node.path(STATE))
+    assert 'can be changed by another user than root; the state is not written there' in out.stdout

@@ -54,7 +54,7 @@ def test_the_gate_does_not_count_it_as_missing(node, unit):
     out = node.run_file('ocfs2-gate', wait=2)
     assert out.returncode == 0, out.stdout
     assert node.called('ha-manager') == []
-    assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-ha-maint'))
+    assert not os.path.exists(node.path('var/lib/pegaprox-ocfs2/ocfs2-ha-maint'))
     if unit[0] == 'enabled':
         assert f'{STOREID} is offline for fsck on purpose, not missing' in out.stdout
     assert f'all 0 datastores are mounted; held offline on purpose and not counted: {STOREID} (fsck)' in out.stdout
@@ -68,7 +68,7 @@ def test_the_gate_lifts_its_own_maintenance_with_an_offline_datastore_left_out(n
     os.makedirs(node.path('mnt/pve/other'))
     node.set_unit('pegaprox-ocfs2@other.service', 'enabled', 'active')
     node.set_mounts([('/etc/pve', 'fuse'), ('/mnt/pve/other', 'ocfs2', node.devnum(DATA))])
-    node.f('var/lib/pegaprox/ocfs2-ha-maint', '1764547200\n')
+    node.f('var/lib/pegaprox-ocfs2/ocfs2-ha-maint', '1764547200\n')
     node.f('etc/pve/ha/manager_status', '{"node_status":{"node1":"maintenance"}}\n')
     out = node.run_file('ocfs2-gate', wait=2)
     assert out.returncode == 0 and 'HA maintenance lifted' in out.stdout, out.stdout

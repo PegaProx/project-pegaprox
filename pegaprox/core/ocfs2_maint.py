@@ -779,7 +779,10 @@ def reboot_refusal(mgr, node, accepted=()):
 def _held_exits(mgr, d, node):
     held = getattr(mgr, '_maint_exit_held', None) or {}
     members_ = {n['node'] for n in d['nodes']}
-    return sorted((n, why) for n, why in held.items() if n != node and n in members_)
+    # only a node still in maintenance: one that left it some other way holds nothing, and the
+    # member look below still refuses a member that is really out of the domain
+    inm = _in_maintenance(mgr)
+    return sorted((n, why) for n, why in held.items() if n != node and n in members_ and n in inm)
 
 
 def _rolling_look(mgr, node, phase, accepted, include_reboot, try_leave=True):

@@ -233,13 +233,146 @@ def _feed_stdin(stdin, data):
         pass
 
 
+# MK Dec 2026 (#1414) - ESXi locks an account after a few failed logins (AccountLockFailures,
+# 5 by default, for 15 minutes), and a lock shuts out the right password as well. A wrong
+# password in the ESXi import cost six per SSH call: keyboard-interactive on two sockets,
+# paramiko's password login (which falls back to keyboard-interactive) twice, and sshpass,
+# whose ssh opened a second prompt. A one_login call logs in once at most and remembers a
+# refusal, so the calls after it in the same run do not go out with that password again.
+LOGIN_REFUSED_TTL = 900
+_LOGINS_REFUSED_MAX = 1024
+_logins_refused = {}            # (host, port, user, digest of the password) -> monotonic
+_logins_lock = threading.Lock()
+_login_salt = os.urandom(32)    # the digests mean nothing outside this process
+
+
+def _login_slot(host, user, password, port=22):
+    import hmac
+    digest = hmac.new(_login_salt, str(password or '').encode('utf-8', 'replace'), 'sha256').hexdigest()
+    return bare_host(host), _port_or_22(port), str(user or ''), digest
+
+
+def login_refused(host, user, password, port=22):
+    """Whether `host` refused this password for `user` within the last LOGIN_REFUSED_TTL
+    seconds, as seen by a one_login call of _ssh_exec (or a caller that noted it)."""
+    slot = _login_slot(host, user, password, port)
+    with _logins_lock:
+        seen = _logins_refused.get(slot)
+    return seen is not None and time.monotonic() - seen < LOGIN_REFUSED_TTL
+
+
+def note_login_refused(host, user, password, port=22):
+    slot, now = _login_slot(host, user, password, port), time.monotonic()
+    with _logins_lock:
+        if len(_logins_refused) >= _LOGINS_REFUSED_MAX:
+            for old, seen in list(_logins_refused.items()):
+                if now - seen >= LOGIN_REFUSED_TTL:
+                    del _logins_refused[old]
+            while len(_logins_refused) >= _LOGINS_REFUSED_MAX:
+                del _logins_refused[next(iter(_logins_refused))]
+        _logins_refused[slot] = now
+
+
+def forget_login_refusal(host, user, password, port=22):
+    """The next one_login call with this password goes out again: for a run an operator
+    just started, who may have fixed what refused it."""
+    slot = _login_slot(host, user, password, port)
+    with _logins_lock:
+        _logins_refused.pop(slot, None)
+
+
+# ssh's own line when it gives up on the login: '[user@host: ]Permission denied (methods).'
+_SSH_DENIED = re.compile(r'(?:\S+: )?Permission denied \([^()]*\)\.?')
+# what else ssh writes to stderr before a login is through: a password it retries, and
+# without LogLevel=ERROR a host key it took on first use (the host's banner too, which is
+# why the sshpass legs run with that level)
+_SSH_PRE_LOGIN = re.compile(r'Permission denied, please try again\.|Warning: Permanently added .*')
+
+
+def sshpass_refused(rc, out, err):
+    """Whether `sshpass -e ssh -o NumberOfPasswordPrompts=1 ...` ended on a refused login:
+    ssh gave up (255 and its 'Permission denied (methods).'), or sshpass met the prompt of
+    the next method and stopped without answering it (5, the command never ran: no output,
+    and nothing on stderr that ssh does not write itself).
+
+    A remote command can exit 5 or 255 too. One that wrote anything of its own is not taken
+    for a refusal; one that exits 5 without a word still is (none of the commands the import
+    sends to ESXi do)."""
+    lines = [ln.strip() for ln in str(err or '').splitlines() if ln.strip()]
+    if rc == 255:
+        return any(_SSH_DENIED.fullmatch(ln) for ln in lines)
+    return rc == 5 and not str(out or '').strip() and \
+        all(_SSH_PRE_LOGIN.fullmatch(ln) or _SSH_DENIED.fullmatch(ln) for ln in lines)
+
+
+def _password_refused(e, transport, paramiko):
+    """Whether the login that raised `e` ended on the host saying no to the password.
+
+    paramiko raises AuthenticationException for three things: the host's refusal
+    ('Authentication failed.', with the connection still up), no answer within auth_timeout
+    ('Authentication timeout.') and a connection that ended during the login. The last two
+    say nothing about the password: a slow PAM or a dropped link would otherwise be told to
+    check a password that may be right, and be shut out of the host for LOGIN_REFUSED_TTL."""
+    if not isinstance(e, paramiko.AuthenticationException) or isinstance(e, paramiko.BadAuthenticationType):
+        return False
+    try:
+        up = transport is not None and transport.is_active()
+    except Exception:
+        up = False
+    return up and str(e) == 'Authentication failed.'
+
+
+def _one_password_login(transport, user, password, stage):
+    """Log in on a connected transport with the password, once, the way the server takes it:
+    the password method where it offers that, else one keyboard-interactive conversation
+    (ESXi offers only that and publickey). No key, no agent, no second method.
+
+    stage[0] becomes 'asked' once the server said which methods it takes, and 'spent' right
+    before the password goes out: from there on no other login with it may follow, whatever
+    this raises."""
+    import paramiko
+    try:
+        allowed = transport.auth_none(user)
+    except paramiko.BadAuthenticationType as e:
+        allowed = list(e.allowed_types or [])
+    stage[0] = 'asked'
+    if transport.is_authenticated():
+        return
+    if 'password' in allowed:
+        stage[0] = 'spent'
+        transport.auth_password(user, password, fallback=False)
+        return
+    if 'keyboard-interactive' not in allowed:
+        raise paramiko.SSHException(
+            f"the host takes no password login (it offers {', '.join(allowed) or 'no method'})")
+    answered = []
+
+    def _answer(title, instructions, prompts):
+        # one conversation is one login; a second round of prompts in it gets no password
+        if not prompts:
+            return []
+        if answered:
+            return [''] * len(prompts)
+        answered.append(True)
+        return [password] * len(prompts)
+    stage[0] = 'spent'
+    transport.auth_interactive(user, _answer)
+
+
 def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
-              connect_timeout=8, stdin_data=None, port=22, cluster_id=None):
+              connect_timeout=8, stdin_data=None, port=22, cluster_id=None, one_login=False):
     """Execute command on remote host via SSH.
     Handles ESXi which only allows 'keyboard-interactive' and 'publickey'.
 
     stdin_data: text for the command's stdin, for a secret that must not be part of
     `cmd` (a command line is readable by every local account while it runs).
+
+    one_login: for a host that locks an account after a few failed logins (ESXi). One
+    login with the password at most (_one_password_login), no second method, socket or
+    client after it; the sshpass leg only where paramiko never got as far as the login,
+    with one prompt. A refusal answers rc 255 and is noted (login_refused), and a call
+    with the same password while it stands does not go out. A login that timed out or lost
+    its connection after the password went out answers rc 1 and is not noted.
 
     port: where sshd listens. MK Nov 2026 - all four ways in below dialled 22, so a PVE
     cluster whose nodes listen elsewhere got no node command from this path. For any
@@ -282,6 +415,11 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         login_args = ssh_login_args(user, host)
     except ValueError as e:
         return 1, '', str(e)
+    if one_login and not password:
+        return 1, '', 'no password to log in with'
+    if one_login and login_refused(host, user, password, port):
+        return 255, '', (f'{user}@{host} refused this password a moment ago (authentication failed); '
+                         f'it is not tried again')
     # one exit, both ways out below (#625): asked before anything connects, and again
     # right before the command goes out either way
     from pegaprox.core import ha_transport
@@ -355,7 +493,10 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
 
         connected = False
         transport = None
-        
+        # one_login: how far the login got ('connect', 'asked', 'spent'), and whether the
+        # host said no to the password
+        stage, refused = ['connect'], False
+
         # Method 1: keyboard-interactive via Transport (what ESXi wants)
         try:
             _sock = _make_sock()
@@ -371,21 +512,34 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
             def _ki_handler(title, instructions, prompt_list):
                 return [password] * len(prompt_list)
 
-            transport.auth_interactive(user, _ki_handler)
-            
+            if one_login:
+                _one_password_login(transport, user, password, stage)
+            else:
+                transport.auth_interactive(user, _ki_handler)
+
             if transport.is_authenticated():
                 client._transport = transport
                 connected = True
         except Exception as e:
             errors.append(f'M1(ki-transport): {e}')
             last_err = str(e)
+            # asked before the close below: a refusal leaves the connection up
+            refused = stage[0] == 'spent' and _password_refused(e, transport, paramiko)
             if transport:
                 try: transport.close()
                 except: pass
             transport = None
-        
+
+        if one_login and not connected and stage[0] != 'connect':
+            # the login got as far as the host: no other way in is tried with this password,
+            # whether the host refused it or the login timed out or lost its connection
+            if refused:
+                note_login_refused(host, user, password, port)
+                return 255, '', f'{user}@{host}: authentication failed'
+            return 1, '', f'SSH login to {user}@{host} failed: {last_err}'
+
         # Method 2: keyboard-interactive via second Transport
-        if not connected:
+        if not connected and not one_login:
             try:
                 client2 = paramiko.SSHClient()
                 apply_host_key_policy(client2, paramiko)
@@ -420,7 +574,7 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
                 except: pass
         
         # Method 3: Standard password auth (for non-ESXi hosts)
-        if not connected:
+        if not connected and not one_login:
             try:
                 client3 = paramiko.SSHClient()
                 apply_host_key_policy(client3, paramiko)
@@ -489,6 +643,10 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
              '-o', 'HostKeyAlgorithms=+ssh-rsa,ssh-ed25519,ecdsa-sha2-nistp256',
              '-o', 'PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-ed25519',
              '-o', 'KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group14-sha256']
+        if one_login:
+            # ssh asks up to three times per method and sshpass answers the first prompt only,
+            # but the second conversation it opens is one more login on the host already
+            ssh_args.extend(['-o', 'NumberOfPasswordPrompts=1'])
         if port != 22:
             ssh_args.extend(['-p', str(port)])
         # NS Apr 2026 — ControlMaster opt-in. Adds connection-sharing args.
@@ -511,6 +669,8 @@ def _ssh_exec(host, user, password, cmd, timeout=30, use_controlmaster=False,
         )
         if result.returncode == 0:
             return result.returncode, result.stdout, result.stderr
+        if one_login and sshpass_refused(result.returncode, result.stdout, result.stderr):
+            note_login_refused(host, user, password, port)
         # sshpass also failed
         return result.returncode, result.stdout, result.stderr or last_err
     except refused_here:

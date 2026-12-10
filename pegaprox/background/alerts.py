@@ -9,9 +9,11 @@ import math
 import time
 import json
 import logging
+import functools
 import threading
 import uuid
 import html as html_lib  # MK May 2026 - aliased so we don't shadow local `html` vars
+from collections import deque
 from datetime import datetime
 
 from pegaprox.constants import (
@@ -26,7 +28,6 @@ from pegaprox.core.db import get_db
 from pegaprox.core import ha
 from pegaprox.api.helpers import load_server_settings, save_server_settings
 from pegaprox.utils.email import send_email
-from pegaprox.utils.concurrent import run_concurrent  # H5: parallel backup-store scan
 from pegaprox.background.alert_events import EVENT_METRICS, active_mutes, mute_for
 
 def load_alerts_config():
@@ -197,6 +198,149 @@ def dispatch_alert(rule, alert_data, subject, body, html_body, recipients):
     return selected, sent_anywhere, email_status, webhook_status
 
 
+# H5 (scale audit): the backup-store walk runs on the alert tick, so its result is kept this long
+# whether an alert fired or not. Backups change slowly
+_SLA_SCAN_TTL = 600
+# MK Dec 2026 (#1416) - a scan that missed a node or store is read again sooner: a backup server
+# that answers a minute after its node is back kept its guests unknown for ten more minutes
+_SLA_PARTIAL_TTL = 90
+# the rules that scan the backups of their cluster
+SLA_METRICS = ('backup_sla_breached_pct', 'backup_sla_compliance_pct')
+
+
+# MK Dec 2026 (#1416) - (started, ended) of the last few passes of check_and_send_alerts, and the
+# starts of those under way. The clusters are scanned one after the other within a pass: one in
+# which many of them run their backup scans to the deadline can take longer than the gap of a
+# Backup SLA count, and the scans of one cluster then lie a pass or more apart (_sla_gap in
+# api/clusters.py)
+_PASSES = deque(maxlen=5)
+_PASSES_UNDER_WAY = []
+
+
+def _timed_pass(check):
+    @functools.wraps(check)
+    def run():
+        started = time.time()
+        _PASSES_UNDER_WAY.append(started)
+        try:
+            return check()
+        finally:
+            _PASSES_UNDER_WAY.remove(started)
+            _PASSES.append((started, time.time()))
+    return run
+
+
+def longest_recent_pass(now=None):
+    """Seconds the longest of the last few passes took, the ones under way so far included. A
+    pass that ended longer ago than twice its length no longer counts: by then the loop has
+    stopped, on an HA standby for one, and only the page scans the cluster."""
+    now = time.time() if now is None else now
+    took = [now - s for s in tuple(_PASSES_UNDER_WAY)]
+    took += [e - s for s, e in tuple(_PASSES) if now - e <= 2 * (e - s)]
+    return max(took + [0])
+
+
+def _sla_kept(ent):
+    """How long a scan is kept. One that missed a node or store is kept _SLA_PARTIAL_TTL, or ten
+    times what it took when that is longer: the scan runs on the alert loop, and a backup server
+    that hangs until the deadline at every read would hold the loop up most of the time."""
+    if not ent['unread']:
+        return _SLA_SCAN_TTL
+    return min(_SLA_SCAN_TTL, max(_SLA_PARTIAL_TTL, 10 * ent.get('took', 0)))
+
+
+def _backup_sla_scan(manager, seen):
+    """The backups of a cluster as the /backup-sla route reads them (one shared scan, bounded
+    by its deadlines), or None when its node list was not read."""
+    from pegaprox.api.clusters import _sla_newest, _sla_nothing_read, _sla_offline, _sla_scan
+    base = f"https://{manager.host}:{manager.api_port}/api2/json"
+    started = time.time()
+    try:
+        nr = manager._create_session().get(f"{base}/nodes", timeout=10)
+        if nr.status_code != 200:
+            _sla_nothing_read(manager)
+            return None
+        listed = nr.json().get('data') or []
+        online = [n['node'] for n in listed if isinstance(n, dict) and n.get('status') == 'online']
+        found, unread = _sla_scan(manager, base, online)
+    except Exception as e:
+        logging.debug(f"[AlertCheck] backup_sla scan failed: {e}")
+        _sla_nothing_read(manager)
+        return None
+    return {'at': time.time(), 'took': max(time.time() - started, 0), 'seen': seen,
+            'unread': _sla_offline(manager, listed) + unread, 'newest': _sla_newest(found)}
+
+
+def _backup_sla_current(manager, per_node):
+    """The scan of a cluster the alert loop goes by, or a str with why there is none: the one
+    it keeps, read anew once that is due (_sla_kept) or as soon as the nodes that are online
+    differ from the ones it saw."""
+    if int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0) <= 0:
+        return 'no backup SLA target is set on this cluster'
+    seen = frozenset(n for n, st in (per_node or {}).items()
+                     if isinstance(st, dict) and (st.get('status') or '').lower() == 'online')
+    ent = getattr(manager, '_backup_sla_cache', None)
+    if isinstance(ent, dict) and time.time() - ent['at'] < _sla_kept(ent) and (not seen or seen == ent['seen']):
+        return ent
+    ent = _backup_sla_scan(manager, seen)
+    if ent is None:
+        # never the scan of before: its ages are older than the backups are now
+        return 'backup SLA not evaluated: the backups of this cluster could not be read'
+    manager._backup_sla_cache = ent
+    return ent
+
+
+def _sla_lapsed_note(lapsed, now):
+    """Why guests count as missed although not everything was read: what has not been read
+    for longer than the target, for the alert text."""
+    said = []
+    for u in lapsed[:3]:
+        what = f"node {u.get('node')}" if not u.get('storage') else \
+            f"backups on {u['storage']}" + (f" ({u['node']})" if u.get('node') and not u.get('shared') else '')
+        said.append(f"{what} not readable for {(now - u['since']) // 3600} h")
+    more = f' and {len(lapsed) - 3} more' if len(lapsed) > 3 else ''
+    return f"{', '.join(said)}{more}, longer than the target"
+
+
+def _backup_sla_value(manager, metric, ent):
+    """(value, what the alert text adds to it, why there is no value) of a backup SLA metric
+    of a cluster, from its scan `ent` (_backup_sla_current).
+
+    MK Dec 2026 (#1416) - a node that reboots is no missed backup. The scan used to count a
+    store or node it could not read as "no backups there": while one node of two rebooted,
+    every guest without a backup found read as breached, the empty result was kept for ten
+    minutes as if it were complete, and compliance went to 0 %. Now a guest whose backups
+    were not read is unknown (_sla_judge), the value is the share of the guests that were
+    read, and no guest read at all is no value (no alert). A scan is read anew as soon as
+    the nodes that are online differ from the ones it saw, so a node that is back counts
+    again on the next tick. What has not been read for longer than the target holds no
+    guest back (_sla_lapsed), the text then says what."""
+    from pegaprox.api.clusters import _sla_judge, _sla_lapsed
+    if isinstance(ent, str):
+        return None, None, ent
+    max_age = int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0)
+    now = int(time.time())
+    judged = _sla_judge(manager.get_vm_resources() or [], ent['newest'], ent['unread'], max_age, now)
+    states = [state for _, state, _ in judged]
+    unknown = states.count('unknown')
+    known = len(states) - unknown
+    if not known:
+        if unknown:
+            return None, None, (f'backup SLA unknown: the backups of all {unknown} guest(s) may lie on '
+                                f'nodes or storages that were not read')
+        return None, None, None
+    missed = states.count('breached') + states.count('no-backup')
+    # the share is of the guests that were read; a guest missed while not everything was read
+    # is one whose backups went unseen for longer than the target
+    lapsed = _sla_lapsed(ent['unread'], max_age, now)
+    note = f'{unknown} guest(s) not read, left out' if unknown else \
+        _sla_lapsed_note(lapsed, now) if lapsed and missed else None
+    if metric == 'backup_sla_breached_pct':
+        return round(100 * missed / known, 1), note, None
+    return round(100 * (known - missed) / known, 1), note, None
+
+
+@_timed_pass
 def check_and_send_alerts():
     """Check all alert conditions and send notifications.
 
@@ -218,6 +362,9 @@ def check_and_send_alerts():
     current_time = time.time()
     alerts_list = config.get('alerts', [])
     mutes = active_mutes()
+    # the backup scan of each cluster a Backup SLA rule watches, looked at once a pass however
+    # many rules watch it (_backup_sla_current)
+    sla_scans = {}
     logging.info(f"[AlertCheck] tick: {len(alerts_list)} alert(s), {len(cluster_managers)} cluster(s) loaded, recipients={len(recipients)}")
 
     for alert in alerts_list:
@@ -263,11 +410,25 @@ def check_and_send_alerts():
             if current_time - _alert_last_sent[alert_key] < cooldown:
                 _record_eval(alert_id, reason=f'cooldown ({int(current_time - _alert_last_sent[alert_key])}s of {cooldown}s)',
                              cluster_id=cluster_id, metric=metric)
+                # MK Dec 2026 (#1416) - the cooldown holds back the alert, not the scan. A node or
+                # store that does not answer counts as down only over scans at most 30 minutes
+                # apart, and with a cooldown of hours a backup server down for days was counted
+                # anew after each alert: its guests unknown again, its incident resolved, the next
+                # alert a day later. The scan is kept as long as ever, so this reads no more than
+                # a rule outside its cooldown would
+                if metric in SLA_METRICS and target_type == 'cluster' and cluster_id in cluster_managers \
+                        and cluster_id not in sla_scans:
+                    manager = cluster_managers[cluster_id]
+                    try:
+                        sla_scans[cluster_id] = _backup_sla_current(manager, manager.get_node_status() or {})
+                    except Exception as e:
+                        logging.debug(f"[AlertCheck]   alert {alert_id} backup_sla scan in cooldown raised: {e}")
                 continue
 
         # Get current value
         current_value = None
         target_name = target_id
+        sla_note, no_value = None, None
 
         if cluster_id not in cluster_managers:
             _record_eval(alert_id, reason=f"cluster '{cluster_id}' not loaded (have: {sorted(cluster_managers.keys())})",
@@ -325,109 +486,15 @@ def check_and_send_alerts():
                             worst = code if worst is None else max(worst, code)
                         if worst is not None:
                             current_value = worst
-                    elif metric in ('backup_sla_breached_pct', 'backup_sla_compliance_pct'):
+                    elif metric in SLA_METRICS:
                         # MK May 2026 — Backup SLA-aware alerts. Run the same
                         # eval as the /backup-sla endpoint and feed the % into
                         # the alerting pipeline. Threshold direction depends on
                         # which metric: breached_pct >= X (warn when too many
                         # behind), compliance_pct <= Y (warn when below floor).
-                        try:
-                            from pegaprox.api.clusters import get_backup_sla as _ignored  # ensure import resolves
-                            # We can't call the Flask endpoint directly from a thread.
-                            # Inline the same evaluation: threshold + storage scan.
-                            import time as _t
-                            max_age = int(getattr(manager.config, 'backup_sla_max_age_hours', 0) or 0)
-                            if max_age > 0:
-                                _now = int(_t.time())
-                                _max_s = max_age * 3600
-                                vms = manager.get_vm_resources() or []
-                                # H5 (scale audit): the backup-store walk (per node →
-                                # per backup storage → /content) is serial and can take
-                                # minutes on big PBS/NFS stores; backups change slowly, so
-                                # re-running it on every 60s alert tick stalled the whole
-                                # alert loop. Cache the last-backup map (10-min TTL,
-                                # regardless of whether an alert fired) + fan the per-node
-                                # walk out over the pool.
-                                _bk_ent = getattr(manager, '_backup_sla_cache', None)
-                                last_bk = None
-                                if _bk_ent and (_t.time() - _bk_ent[0]) < 600:
-                                    last_bk = _bk_ent[1]
-                                else:
-                                    _fresh = {}
-                                    _scan_ok = False
-                                    try:
-                                        sess = manager._create_session()
-                                        nr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes", timeout=10)
-                                        nodes = [n['node'] for n in (nr.json().get('data') or [])
-                                                 if n.get('status') == 'online'] if nr.status_code == 200 else []
-
-                                        def _scan_node(nd):
-                                            out = {}
-                                            try:
-                                                sr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{nd}/storage", timeout=10)
-                                                if sr.status_code != 200:
-                                                    return out
-                                                for st in sr.json().get('data') or []:
-                                                    if 'backup' not in (st.get('content') or ''): continue
-                                                    sname = st.get('storage')
-                                                    if not sname: continue
-                                                    try:
-                                                        cr = sess.get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{nd}/storage/{sname}/content",
-                                                                      params={'content': 'backup'}, timeout=(5, 30))
-                                                    except Exception:
-                                                        continue
-                                                    if cr.status_code != 200: continue
-                                                    for it in cr.json().get('data') or []:
-                                                        ts = int(it.get('ctime') or 0)
-                                                        vmid = str(it.get('vmid') or '')
-                                                        if not ts or not vmid: continue
-                                                        volid = (it.get('volid') or '').split(':', 1)[-1]
-                                                        vt = 'qemu' if 'qemu' in volid or '/vm/' in volid else \
-                                                             'lxc' if 'lxc' in volid or '/ct/' in volid else ''
-                                                        if not vt: continue
-                                                        k = (vt, vmid)
-                                                        if k not in out or ts > out[k]:
-                                                            out[k] = ts
-                                            except Exception:
-                                                pass
-                                            return out
-
-                                        for _res in run_concurrent([lambda n=nd: _scan_node(n) for nd in nodes], timeout=120):
-                                            if not _res: continue
-                                            for k, ts in _res.items():
-                                                if k not in _fresh or ts > _fresh[k]:
-                                                    _fresh[k] = ts
-                                        # R1 (regression fix): only authoritative if we actually reached
-                                        # the cluster. Caching an empty map from a failed/zero-node walk
-                                        # fired a false "100% breached" SLA alert for the full 10-min TTL.
-                                        _scan_ok = (nr.status_code == 200 and bool(nodes))
-                                    except Exception:
-                                        _scan_ok = False
-                                    if _scan_ok:
-                                        last_bk = _fresh
-                                        manager._backup_sla_cache = (_t.time(), _fresh)
-                                    elif _bk_ent:
-                                        last_bk = _bk_ent[1]  # fall back to last good result, never alert on bad data
-                                    # else: scan failed + no prior result → last_bk stays None → skip eval this tick
-                                if last_bk is not None:
-                                    breached = 0
-                                    ok_cnt = 0
-                                    total = 0
-                                    for r in vms:
-                                        if r.get('type') not in ('qemu', 'lxc'): continue
-                                        total += 1
-                                        ts = last_bk.get((r.get('type'), str(r.get('vmid', ''))), 0)
-                                        if not ts or (_now - ts) >= _max_s:
-                                            breached += 1
-                                        else:
-                                            ok_cnt += 1
-                                    if total > 0:
-                                        if metric == 'backup_sla_breached_pct':
-                                            current_value = round(100 * breached / total, 1)
-                                        else:
-                                            current_value = round(100 * ok_cnt / total, 1)
-                        except Exception as _e:
-                            logging.debug(f"[AlertCheck] backup_sla eval failed: {_e}")
+                        if cluster_id not in sla_scans:
+                            sla_scans[cluster_id] = _backup_sla_current(manager, per_node)
+                        current_value, sla_note, no_value = _backup_sla_value(manager, metric, sla_scans[cluster_id])
                     try:
                         target_name = manager.config.name
                     except Exception:
@@ -478,7 +545,7 @@ def check_and_send_alerts():
                 continue
         
         if current_value is None:
-            _record_eval(alert_id, reason=f"metric '{metric}' returned no value for {target_type} '{target_id}'",
+            _record_eval(alert_id, reason=no_value or f"metric '{metric}' returned no value for {target_type} '{target_id}'",
                          cluster_id=cluster_id, metric=metric, target_type=target_type, target_id=target_id)
             logging.info(f"[AlertCheck]   skip {alert_id}: {target_type} '{target_id}' / {metric} → no value")
             continue
@@ -504,6 +571,9 @@ def check_and_send_alerts():
             _val_display = {0: 'OK', 1: 'WARNING', 2: 'CRITICAL'}.get(int(current_value), str(current_value))
         else:
             _val_display = f"{current_value:.1f}{unit}"
+        if sla_note:
+            # the guests left out, or what has not been read for longer than the target (#1416)
+            _val_display += f" ({sla_note})"
 
         if not triggered:
             _record_eval(alert_id, reason=f'below threshold ({metric}={_val_display} {operator} {threshold}{unit} → false)',
@@ -537,6 +607,7 @@ This is an automated alert from PegaProx.
             # (alert_name + target_name come from user-defined alert rules, target_type
             # from manager state, metric/operator from rule config). current_value +
             # threshold are floats so format-spec coercion already kills any payload.
+            # The backup SLA note in the value names stores and nodes, so it is escaped too.
             _e = html_lib.escape
             html_body = f"""
 <h2 style="color: #e74c3c;">⚠️ PegaProx Alert: {_e(str(alert_name))}</h2>
@@ -544,7 +615,7 @@ This is an automated alert from PegaProx.
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Target</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(target_type).capitalize())} - {_e(str(target_name))}</td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Metric</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(metric).upper())}</td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Condition</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{_e(str(metric))} {_e(str(operator))} {threshold}{unit}</td></tr>
-<tr style="background-color: #fee2e2;"><td style="padding: 8px; border: 1px solid #ddd;"><strong>Current Value</strong></td><td style="padding: 8px; border: 1px solid #ddd;"><strong>{_val_display}</strong></td></tr>
+<tr style="background-color: #fee2e2;"><td style="padding: 8px; border: 1px solid #ddd;"><strong>Current Value</strong></td><td style="padding: 8px; border: 1px solid #ddd;"><strong>{_e(_val_display)}</strong></td></tr>
 <tr><td style="padding: 8px; border: 1px solid #ddd;"><strong>Time</strong></td><td style="padding: 8px; border: 1px solid #ddd;">{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</td></tr>
 </table>
 <p style="color: #666; font-size: 12px; margin-top: 20px;">This is an automated alert from PegaProx.</p>

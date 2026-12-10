@@ -8175,7 +8175,12 @@ def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/storage', methods=['GET'])
 @require_auth(perms=['storage.view'])
 def get_storage_list_api(cluster_id, node):
-    """Get available storage on a node"""
+    """Get available storage on a node
+
+    Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,
+    rootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that
+    content can go to are listed: enabled, active and holding it. Another content is a 400.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -8188,7 +8193,17 @@ def get_storage_list_api(cluster_id, node):
         return _nerr
     
     manager = cluster_managers[cluster_id]
-    storage = manager.get_storage_list(node)
+    # MK Dec 2026 - ?content=images|rootdir|...: only the storages a new volume of that content
+    # can go to (enabled, active, holding it), each with the formats it takes, as PVE's create
+    # dialogs pick them
+    content = request.args.get('content') or None
+    from pegaprox.core.manager import STORAGE_CONTENT_TYPES
+    if content and content not in STORAGE_CONTENT_TYPES:
+        return jsonify({'error': f"content must be one of: {', '.join(STORAGE_CONTENT_TYPES)}"}), 400
+    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+        storage = manager.get_storage_list(node, content=content, formats=True)
+    else:
+        storage = manager.get_storage_list(node)
     return jsonify(storage)
 
 
@@ -14607,10 +14622,31 @@ def _start_after_create_refused(config, manager):
                     'code': 'MISSING_PERMISSION', 'required': needed}), 403
 
 
+def _ha_after_create_refused(config):
+    """403 when the new guest is to go into HA for someone who may not configure HA: the HA
+    route asks for ha.config, a create was a way around it. MK Dec 2026"""
+    if not isinstance(config, dict) or not config.get('ha_enabled'):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'ha.config'):
+        return None
+    return jsonify({'error': 'Adding the new guest to HA needs the ha.config permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'ha.config'}), 403
+
+
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
 @require_auth(perms=["vm.create"])
 def create_vm_api(cluster_id, node):
-    """Create a new VM on a node"""
+    """Create a new VM on a node
+
+    A value that Proxmox VE would not read as that value (a size that is no number of GiB, a
+    storage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)
+    is a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the
+    EFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create
+    comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed gets
+    ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection (its
+    user or API token), as on its HA routes.
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
     # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
@@ -14634,9 +14670,21 @@ def create_vm_api(cluster_id, node):
     vm_config = request.json or {}
     if not isinstance(vm_config, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(vm_config, manager)
+    _serr = _start_after_create_refused(vm_config, manager) or _ha_after_create_refused(vm_config)
     if _serr:
         return _serr
+
+    # MK Dec 2026 - the request checked as Proxmox VE will get it, before the quota counts it:
+    # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
+    # quota below used to skip itself on it while the create went on
+    _size = None
+    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+        from pegaprox.core.manager import vm_create_params, create_disk_gb, CreateRefused
+        try:
+            _p = vm_create_params(vm_config, 100)      # the VMID is the range check's below
+        except CreateRefused as e:
+            return jsonify({'error': str(e), 'code': e.code}), 400
+        _size = (_p['cores'] * _p['sockets'], _p['memory'] / 1024.0, create_disk_gb(_p))
 
     # NS #502 — tenant quota pre-flight (fail-open: a quota bug must never block a create)
     # MK Oct 2026 - under the tenant's lock, with a hold on the new guest until it shows, so
@@ -14647,9 +14695,12 @@ def create_vm_api(cluster_id, node):
         from pegaprox.utils import rbac as _rbac
         _qu = load_users().get(request.session.get('user', ''), {})
         _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
-        _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
-        _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
+        if _size:
+            _qcores, _qmem, _qdisk = _size
+        else:
+            _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
+            _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
+            _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
         with _rbac.quota_tenant_lock(_tid):
             _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
                                        add_disk_gb=_qdisk)
@@ -14709,8 +14760,15 @@ def create_vm_api(cluster_id, node):
 def create_container_api(cluster_id, node):
     """Create a new container on a node
 
-    The body needs a root password ('password', a non-empty string) or an SSH public key
-    ('ssh_public_keys', or 'ssh_key'), else 400. With only a key no root password is set.
+    The body needs a root password ('password', 5 characters or more) or an SSH public key
+    ('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root
+    password is set.
+    Values are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts
+    the rootfs and every mount point. Feature flags other than nesting, and any flag of a
+    privileged container, go through a root@pam login of the cluster or are a 403
+    PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
+    Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
+    PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
     """
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -14729,18 +14787,37 @@ def create_container_api(cluster_id, node):
     ct_config = request.json or {}
     if not isinstance(ct_config, dict):
         return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(ct_config, manager)
+    _serr = _start_after_create_refused(ct_config, manager) or _ha_after_create_refused(ct_config)
     if _serr:
         return _serr
 
     # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
-    # An empty password counts as none, one PVE would not set as given is refused.
-    from pegaprox.core.manager import ct_root_credentials
+    # An empty password counts as none. Neither, or one PVE would not set as given, is refused
+    # with the code of the other create refusals (ct_create_params raises the same one as CreateRefused)
+    from pegaprox.core.manager import ct_root_credentials, CreateRefused
     _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
     if _ct_err:
-        return jsonify({'error': _ct_err}), 400
+        return jsonify({'error': _ct_err, 'code': CreateRefused.code}), 400
     if not _ct_pw and not _ct_keys:
-        return jsonify({'error': 'Set a root password or an SSH public key for the container'}), 400
+        return jsonify({'error': 'Set a root password or an SSH public key for the container',
+                        'code': CreateRefused.code}), 400
+
+    # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
+    # rootfs and every mount point
+    from pegaprox.core.manager import ct_create_params, create_disk_gb, CreateRefused, ct_features_need_root
+    try:
+        _p = ct_create_params(ct_config, 100)
+    except CreateRefused as e:
+        return jsonify({'error': str(e), 'code': e.code}), 400
+    # feature flags other than nesting, and any on a privileged container, are root@pam's on PVE
+    # (check_ct_modify_config_perm). On a token or another user the create failed with PVE's raw
+    # permission error: it goes through a root@pam login where the cluster has one, as the
+    # features route does, and is refused with the reason where it has none
+    _root_what = ct_features_need_root(_p)
+    if _root_what:
+        _access = manager.pve_root_access()
+        if not _access.get('root'):
+            return _root_refusal(_access, _root_what)
 
     # NS #502 — tenant quota pre-flight (fail-open)
     # MK Oct 2026 - under the tenant's lock with a hold, as the VM twin above
@@ -14750,10 +14827,9 @@ def create_container_api(cluster_id, node):
         from pegaprox.utils import rbac as _rbac
         _qu = load_users().get(request.session.get('user', ''), {})
         _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = int(ct_config.get('cores') or 1)
-        _qmem = float(ct_config.get('memory') or 0) / 1024.0  # MB → GB
-        # CT root disk is 'disk_size' like the VM path; 'rootfs'/'disk' are the PVE-side spellings
-        _qdisk = float(ct_config.get('disk_size') or ct_config.get('disk') or 0)
+        _qcores = _p['cores']
+        _qmem = _p['memory'] / 1024.0  # MB → GB
+        _qdisk = create_disk_gb(_p)
         with _rbac.quota_tenant_lock(_tid):
             _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
                                        add_disk_gb=_qdisk)
@@ -14780,7 +14856,20 @@ def create_container_api(cluster_id, node):
         quota_release(_held)
         return jsonify({'error': _rmsg}), 403
 
-    result = manager.create_container(node, ct_config)
+    _priv = None
+    if _root_what:
+        _session, _priv, _refused = _session_as_root(manager, cluster_id, _access, 'LXC feature flags')
+        if _refused:
+            quota_release(_held)
+            return _refused
+        try:
+            result = manager.create_container(node, ct_config, session=_session)
+        finally:
+            if _priv is not None:
+                try: _priv.close()
+                except Exception: pass
+    else:
+        result = manager.create_container(node, ct_config)
 
     if result.get('success'):
         # Audit log
@@ -14793,7 +14882,9 @@ def create_container_api(cluster_id, node):
             quota_release(_held)        # one it cannot tell apart would count twice for hours
         # the name the container got: the create form sends it as `name` (manager.create_container)
         ct_name = ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}'))
-        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}", cluster=manager.config.name)
+        _via = ' (through a root@pam login)' if _priv is not None else ''
+        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}{_via}",
+                  cluster=manager.config.name)
         
         # Broadcast to all clients
         broadcast_action('create', 'lxc', str(vmid), {'node': node, 'name': ct_name}, cluster_id, user)

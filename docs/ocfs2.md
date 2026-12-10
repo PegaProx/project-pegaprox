@@ -339,8 +339,10 @@ At boot, in this order:
    and cluster.conf again: where Repair regions rewrote them meanwhile (a node that is down
    during the change gets the new files while o2cb is stopped), it waits for the LUNs they
    name now, once both read whole and cluster.conf is the one domain.conf names by its hash.
-   A pair that changed and does not agree keeps the list it had, and the unit does not end
-   on it. Where that wait had already failed, the region job starts the node's retry run
+   The pair is hashed before the unit first reads it, so a rewrite that lands while it
+   reads them counts as a change in the first round. A pair that changed and does not
+   agree keeps the list it had, and the unit does not end on it. Where that wait had
+   already failed, the region job starts the node's retry run
    (`pegaprox-ocfs2-retry.service`) once the database keeps the change, if its timer runs
    and the node did not leave its domain for maintenance: the node joins then, not at the
    next run of the timer (2:06 after the job in the lab before). The job does not wait for
@@ -366,7 +368,13 @@ At boot, in this order:
    node whose heartbeat started earlier was never evicted
    ([Heartbeat, dead time and fencing](#heartbeat-dead-time-and-fencing)). The wait logs
    one line, `up <n>s, the dead time is <n>s: the heartbeat starts in <n>s ...`; a clean
-   reboot waits the same.
+   reboot waits the same. After the wait o2cb starts only on the domain.conf and
+   cluster.conf the SAN unit checked last, whose hashes its run notes in
+   `/run/pegaprox/ocfs2-san.pair` (node bundle 13). A node without a running o2cb counts as
+   stopped for a region change, so PegaProx may write both files during that wait; o2cb
+   then fails instead of starting on regions the SAN unit never looked at, and the retry
+   timer runs the SAN unit on the new files before it starts o2cb. The jobs that start o2cb
+   run the SAN unit right before it.
 3. `pegaprox-ocfs2@<storeid>.service` mounts each datastore after checking the map, the
    superblock, cluster.conf and the running o2cb configuration against domain.conf.
 4. `pegaprox-ocfs2-gate.service` runs before `pve-ha-lrm` and `pve-guests`, whatever
@@ -415,7 +423,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 12`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 13`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -468,18 +476,73 @@ along, except for the records of what stays on the node:
 
 | Path | What it is | After a teardown |
 |---|---|---|
-| `/var/lib/pegaprox/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
-| `/var/lib/pegaprox/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
+| `/var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
+| `/var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
 | `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
 | `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
 | `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
+| `/run/pegaprox/ocfs2-san.pair` | the hashes of domain.conf and cluster.conf the SAN unit checked last, which o2cb starts on | stays until the next boot |
 | `/run/pegaprox-ocfs2-apt.rc`, `/run/pegaprox-ocfs2-apt.pid` | a package install a job started | removed once that install ended |
 | `/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf` | the drop-in of o2cb as an older PegaProx set it aside for a stop | removed |
-| `/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
-| `/var/lib/pegaprox/ocfs2-ha-maint` | the gate asked HA for maintenance of the node | removed once that maintenance is lifted |
-| `/var/lib/pegaprox/ocfs2-installed` | the files the installer wrote | removed with the last of them |
-| `/var/lib/pegaprox/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
+| `/var/lib/pegaprox-ocfs2/ocfs2-units-before`, `/var/lib/pegaprox-ocfs2/ocfs2-sysctl-before` | o2cb.service, ocfs2.service, `kernel.panic_on_oops` and `kernel.panic` as they were before the first domain | removed once set back |
+| `/var/lib/pegaprox-ocfs2/ocfs2-ha-maint` | the gate asked HA for maintenance of the node | removed once that maintenance is lifted |
+| `/var/lib/pegaprox-ocfs2/ocfs2-installed` | the files the installer wrote | removed with the last of them |
+| `/var/lib/pegaprox-ocfs2/ocfs2-san-added` | the iSCSI records and multipath WWIDs a node add made | stays, as the sessions do |
 | `/var/log/pegaprox/ocfs2-fsck-<storeid>.log`, `/var/log/pegaprox-ocfs2-apt.log` | the output of a filesystem check and of a package install | stays, a log |
+
+`/var/lib/pegaprox-ocfs2` is a directory of PegaProx's node state alone, root:root 0755
+(node bundle 13); the installer makes it at its first run that applies a manifest. The node
+scripts and the jobs write the files of the table above that lie in it, the heartbeat watch
+figures and the SAN unit's note, and the installer its list, its files and `/etc/fstab`, only
+where root alone can change the directory and every directory above it: owned by root, not
+writable by group or others, no symbolic link. Each file is written whole and gets its mode through the
+descriptor of the temporary file mktemp made, then it is renamed into place. Another user
+who could change such a directory could put a link where the temporary file is and have root
+write through it. Node state is read only from such a directory as well: a fsck result, a
+trim state, a note of the units or the HA marker in a directory another user can change
+counts as none (the fsck status reads `noresult`, a job step that would act on a note stops
+with `<path> is in a directory another user than root can change; it is not read`).
+
+An install that applies a manifest checks every directory it would write in, and the state
+directory, once before it changes anything, and refuses the whole manifest where one fails
+(`<directory> or a directory above it can be changed by another user than root`). It sets
+the state directory to root:root 0755 where only its group or a mode that keeps everyone
+else out is off; one that another user owns or can write to is refused, as nobody can tell
+what that user put there (`/var/lib/pegaprox-ocfs2 belongs to user <uid> with mode <mode>:
+...`). Look at what it holds, then remove it or make it root:root 0755, and run the job
+again.
+
+Up to node bundle 12 this state lay in `/var/lib/pegaprox`. The PegaProx package gives that
+directory to its service user (pegaprox:pegaprox 0750), so on a node that also runs the
+package that user could have had root write through a link or read a file of its own. The
+first install of node bundle 13 on a node (**Update node scripts**, or any job that writes
+node files, a teardown included) moves these files to the same name in
+`/var/lib/pegaprox-ocfs2`, once: `/var/lib/pegaprox/ocfs2-installed`,
+`/var/lib/pegaprox/ocfs2-units-before`, `/var/lib/pegaprox/ocfs2-sysctl-before`,
+`/var/lib/pegaprox/ocfs2-ha-maint`, `/var/lib/pegaprox/ocfs2-san-added`,
+`/var/lib/pegaprox/ocfs2-fsck-<storeid>.result` and
+`/var/lib/pegaprox/ocfs2-trim/<storeid>.state`. It moves a file only when it is a regular
+file of root's that nobody else can write and that has no other name, and looks at it again
+once it is in the new place, where nobody else can swap it any more; anything else stays
+where it is, and so does a file whose name is taken in the new place already.
+
+All of this only while root alone can change `/var/lib/pegaprox`. Where another user can,
+as on a node that also runs the package, that user can rename any file of root's there to
+the name of another, and a name proves nothing: only `ocfs2-installed` moves over then, and
+only when each of its lines is a path the installer writes. The HA marker, the notes of the
+units and the panic settings, `ocfs2-san-added`, the fsck results and the trim states stay
+where they are and are not read, on the first install and on every later one. The install
+says so on stderr and in the job log (`/var/lib/pegaprox can be changed by another user than
+root, who can rename the files in it: ...`, with the names). An HA maintenance, unit states or
+panic settings noted there are not set back by PegaProx: look at the files, set back by hand
+what still applies, then remove them. The next nightly trim and the next filesystem check
+write new state in `/var/lib/pegaprox-ocfs2`.
+
+Until that first install, the jobs and the status read a file of the old place only while
+root alone can change `/var/lib/pegaprox`. A teardown removes the fsck results and trim
+states of both places, except trim states below a `/var/lib/pegaprox` another user can
+change, which it leaves and counts in its line. `/var/lib/pegaprox-ocfs2` itself stays,
+empty.
 
 A kernel check and the kernel pin guard change the boot configuration through
 `proxmox-boot-tool kernel pin` and `unpin`, which write `/etc/kernel/proxmox-boot-pin`,
@@ -1239,7 +1302,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 12`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 13`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -2181,6 +2244,9 @@ journalctl -b -u pegaprox-ocfs2-san -u o2cb -u 'pegaprox-ocfs2@*' -u pegaprox-oc
 | `<file> is not in a format this version reads` | either unit | As above. |
 | `<target> at <portal> has no session: the LUNs run on fewer paths here until pegaprox-ocfs2-retry logs it in` | SAN unit (not a stop) | A portal of the domain's targets did not take a login at boot, three times after the region LUNs were there either. The node runs on the other paths; the retry timer logs in to it while o2cb runs. Check the portal and the network to it. |
 | `up <seconds>s, the dead time is <seconds>s: the heartbeat starts in <seconds>s, so that the other nodes evict this node first if it went down without stopping it` | SAN unit (`deadtime`, before o2cb; not a stop) | The node booted less than the dead time and 15 s ago: o2cb waits the rest before its heartbeat starts ([Boot and shutdown](#boot-and-shutdown)). Nothing to do. With `(/etc/default/o2cb gives no threshold PegaProx sets, 61 counts)` the file lacks the threshold PegaProx writes; Update node scripts or Repair regions writes it again. |
+| `domain.conf or cluster.conf changed since the SAN unit checked them; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again` | SAN unit (`deadtime`, before o2cb) | PegaProx wrote the files again (a region change on a node it found without a running o2cb) after the SAN unit checked them, for instance while o2cb waited out the dead time. o2cb fails rather than start on regions nobody looked at. Nothing to do: the retry timer runs the SAN unit on the new files and then o2cb. |
+| `the SAN unit noted no domain.conf and cluster.conf it checked; o2cb does not start on files it did not check, pegaprox-ocfs2-retry runs the SAN unit again` | SAN unit (`deadtime`, before o2cb) | o2cb was started while no run of the SAN unit since the boot left its note in `/run/pegaprox/ocfs2-san.pair`, such as a start by hand right after Update node scripts brought node bundle 13. Nothing to do: the retry timer runs the SAN unit and then o2cb. |
+| `the domain.conf and cluster.conf this run checked cannot be noted in /run/pegaprox/ocfs2-san.pair (a directory there or above it that another user than root can change, or no room); o2cb does not start on files it did not check` | SAN unit | The note goes only into a directory that root alone can change. Give `/run/pegaprox` back to root (`chown root:root /run/pegaprox; chmod 0755 /run/pegaprox`) or free `/run`; the retry timer starts the node then. |
 | `multipathd holds no map over <devices> yet` | SAN unit (not a stop) | A late login brought paths that multipathd had not added to their maps when the wait ended. Check `multipath -ll`. |
 <!-- /unit-messages -->
 

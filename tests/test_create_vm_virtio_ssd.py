@@ -42,7 +42,7 @@ def test_an_additional_disk_takes_ssd_where_pve_has_it(bus):
 def test_an_additional_virtio_disk_is_created_without_ssd():
     data = _created(disk_type='scsi', disk_ssd=True, additional_disks=[
         {'type': 'virtio', 'size': '4', 'discard': True, 'ssd': True}])
-    assert _opts(data['virtio1']) == ['discard=on']
+    assert _opts(data['virtio1']) == ['discard=on', 'iothread=1']
     # the SCSI main disk of the same VM keeps it
     assert 'ssd=1' in _opts(data['scsi0'])
 

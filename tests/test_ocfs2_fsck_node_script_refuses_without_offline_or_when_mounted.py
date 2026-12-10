@@ -25,13 +25,13 @@ import shutil
 
 import pytest
 
-from _ocfs2_node import CLUSTER, DATA, DATA_UUID, HB, NODES, REGIONS, THICK, dm_of
+from _ocfs2_node import CLUSTER, DATA, DATA_UUID, HB, NODES, REGIONS, THICK, dirs, dm_of, stub
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, domain_conf_v2, store_conf_v2
 from pegaprox.core import ocfs2_eval as E, ocfs2_files as F, ocfs2_probe as P, ocfs2_steps as T
 
 MP = f'/mnt/pve/{STOREID}'
 DEV = f'/dev/disk/by-id/dm-uuid-mpath-{DATA}'
-RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
+RESULT = f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result'
 LOG = f'var/log/pegaprox/ocfs2-fsck-{STOREID}.log'
 KEYS = ['FORMAT', 'STATE', 'OFFLINE_ID', 'MODE', 'NODE', 'START', 'END', 'RC', 'PROBLEMS', 'FIXED', 'COSMETIC',
         'REASON']
@@ -73,7 +73,7 @@ def test_a_check_runs_fsck_without_changes_and_says_how_it_ended(node):
     assert f'Checking OCFS2 filesystem in {DEV}' in log and 'fsck.ocfs2 ended with exit 0' in log
     assert oct(os.stat(node.path(LOG)).st_mode & 0o777) == oct(0o640)
     # nothing but the result is left next to it
-    assert os.listdir(node.path('var/lib/pegaprox')) == [os.path.basename(RESULT)]
+    assert os.listdir(node.path('var/lib/pegaprox-ocfs2')) == [os.path.basename(RESULT)]
     # the run before stays as .1
     out = _fsck(node)
     assert out.returncode == 0 and os.path.exists(node.path(LOG + '.1'))
@@ -196,7 +196,7 @@ def test_another_map_carrying_the_lun_does_not_count_as_this_one(node):
 def test_an_id_that_is_no_datastores_is_refused_before_anything_is_read(node, sid):
     out = _fsck(node, sid)
     assert out.returncode == 2 and node.called('fsck.ocfs2') == [] and node.called('mounted.ocfs2') == []
-    assert not os.path.exists(node.path('var/lib/pegaprox'))
+    assert not os.path.exists(node.path('var/lib/pegaprox-ocfs2'))
 
 
 def test_never_force_never_preen():
@@ -280,3 +280,47 @@ def test_the_whole_reason_reaches_the_status_step_and_the_status(node):
         assert _step(node, T.fsck('status', STOREID, offline_id='0123456789abcdef'))['ok'] is ok
     with open(os.path.join(PKG, 'ocfs2-fsck')) as fh:
         assert '"${why:0:%d}"' % P.FSCK_REASON_MAX in fh.read()
+
+
+# --- the result is written only where root alone can change the directory ------------------
+# Another user who can change the state directory (0777, or a directory above it) could swap
+# the temporary file of the result for a link: root wrote through it and set the file it led
+# to 0644. The stand-in mktemp below does that swap the moment the file is made.
+
+def _swapping_mktemp(node, victim):
+    stub(node.bin, 'mktemp', f'''\
+        t=$("{node.real}/mktemp" "$@") || exit 1
+        rm -f -- "$t"
+        ln -s "{victim}" "$t"
+        echo "$t"
+    ''')
+
+
+@pytest.mark.parametrize('writable', ['var/lib/pegaprox-ocfs2', 'var/lib'])
+def test_a_result_directory_another_user_can_change_takes_no_result_and_no_link_is_followed(node, tmp_path,
+                                                                                             writable):
+    victim = tmp_path / 'victim'
+    victim.write_text('secret\n')
+    victim.chmod(0o600)
+    _swapping_mktemp(node, victim)
+    dirs(node.path('var/lib/pegaprox-ocfs2'))
+    os.chmod(node.path(writable), 0o777)
+    out = _fsck(node)
+    assert victim.read_text() == 'secret\n' and victim.stat().st_mode & 0o777 == 0o600
+    assert out.returncode == 2, out.stdout
+    assert not os.path.exists(node.path(RESULT))
+    assert '/var/lib/pegaprox-ocfs2 or a directory above it can be changed by another user than root' in out.stdout
+    assert f'the result could not be written to /{RESULT}' in out.stdout
+    # and fsck did not run without a result to say how it went
+    assert node.called('fsck.ocfs2') == []
+
+
+def test_the_result_is_made_0644_on_its_descriptor_not_by_its_name(node):
+    node.rec('chmod', f'exec "{node.real}/chmod" "$@"\n')
+    out = _fsck(node)
+    assert out.returncode == 0, out.stdout
+    assert oct(os.stat(node.path(RESULT)).st_mode & 0o777) == oct(0o644)
+    # the running and the done result, each through the descriptor its file was written on
+    chmods = node.called('chmod')
+    assert [c for c in chmods if '.ocfs2-fsck-' in c] == [], chmods
+    assert chmods.count('0644 /proc/self/fd/3') == 2, chmods

@@ -10,6 +10,9 @@ that joins a domain, within narrow lines.
     it logs in, runs multipath -a only for the domain's WWIDs and only where Proxmox VE does
     not manage multipath, rescans FC hosts on request, and notes what it added on the node
   * never a discovery, never an interface record, never a write of multipath.conf
+  * the note of what it added goes to /var/lib/pegaprox-ocfs2 (node bundle 13), whole and 0644,
+    with what an older bundle noted in /var/lib/pegaprox taken along; on a node that runs the
+    PegaProx package too, whose service user owns /var/lib/pegaprox, a racer there gets nowhere
 
 MK Dec 2026
 """
@@ -18,7 +21,8 @@ import os
 import pytest
 
 from pegaprox.core import ocfs2_steps as T
-from _ocfs2_node import DATA, HB, PORTALS, SIZES, TARGET
+from _ocfs2_node import DATA, HB, PORTALS, SIZES, TARGET, package_layout
+from _ocfs2_racer import Racer, untouched, victim
 from _ocfs2_scripts import ScriptNode
 
 T0, T1 = f'{TARGET}@{PORTALS[0]}:3260', f'{TARGET}@{PORTALS[1]}:3260'
@@ -113,8 +117,31 @@ def test_apply_makes_the_missing_records_logs_in_and_adds_the_wwids(node):
     assert not [c for c in calls if 'discovery' in c or '-m iface' in c]
     assert node.called('multipath') == [f'-a {DATA}']
     assert node.read('sys/class/scsi_host/host7/scan') == '- - -\n'
-    assert node.read('var/lib/pegaprox/ocfs2-san-added') == f'record {T1}\nwwid {DATA}\n'
+    assert node.read('var/lib/pegaprox-ocfs2/ocfs2-san-added') == f'record {T1}\nwwid {DATA}\n'
     assert node.read('etc/multipath.conf') == 'defaults {\n    find_multipaths strict\n}\n'
+
+
+def test_the_note_takes_what_an_older_bundle_noted_along(node):
+    node.f('var/lib/pegaprox/ocfs2-san-added', f'record {T0}\n')
+    _record(node, T0)
+    res, _out = _run(node, T.san_setup('apply', targets=[T0, T1], rt={T0: 5, T1: 15}, wwids=WWIDS, paths=PATHS))
+    assert res['ok'], res
+    note = 'var/lib/pegaprox-ocfs2/ocfs2-san-added'
+    assert node.read(note) == f'record {T0}\nrecord {T1}\nwwid {DATA}\n'
+    assert oct(os.stat(node.path(note)).st_mode & 0o777) == '0o644'
+    assert not os.path.exists(node.path('var/lib/pegaprox/ocfs2-san-added'))
+
+
+def test_on_a_node_with_the_package_a_racer_gets_nowhere_with_the_note(node, tmp_path):
+    old = package_layout(node)
+    v = victim(tmp_path / 'victim')
+    _record(node, T0)
+    with Racer(old, v) as racer:
+        res, _out = _run(node, T.san_setup('apply', targets=[T0, T1], rt={T0: 5, T1: 15}, wwids=WWIDS,
+                                           paths=PATHS))
+    assert untouched(v), 'root wrote through the link the service user put in its directory'
+    assert racer.swapped == [] and os.listdir(old) == []
+    assert res['ok'] and node.read('var/lib/pegaprox-ocfs2/ocfs2-san-added') == f'record {T1}\nwwid {DATA}\n', res
 
 
 def test_where_proxmox_ve_manages_multipath_it_adds_no_wwid(node):

@@ -473,8 +473,11 @@ are broken, so the hybrid is never weaker than X25519 alone.
 | HTTPS served by PegaProx, and HTTPS from it to Proxmox VE, PBS and the other PegaProx instances | TLS group `X25519MLKEM768` | the OpenSSL behind Python's `ssl` module, 3.5 or newer | X25519 |
 
 Settings → Server → SSL/TLS shows both for the running host, and the startup log says it
-in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`, the latter for this host's
-OpenSSL). Behind a reverse proxy (`reverse_proxy_enabled` or `PEGAPROX_BEHIND_PROXY`) the
+in two lines (`SSH key exchange ...`, `HTTPS key exchange ...`, the latter for the HTTPS this
+host's OpenSSL serves). A third line, `Outgoing HTTPS key exchange ...`, follows where
+PegaProx's own HTTPS to Proxmox VE, PBS and the other instances gets other groups than the
+HTTPS it serves, which only an `ECDHParameters` line does (below). Behind a reverse proxy
+(`reverse_proxy_enabled` or `PEGAPROX_BEHIND_PROXY`) the
 proxy serves HTTPS to the browsers, so the settings say it is up to that one and add a line
 for PegaProx's own HTTPS to Proxmox VE, PBS and the other instances.
 Both say what this host offers first, read from its libraries and their configuration;
@@ -500,7 +503,19 @@ neither is a handshake. A browser or node without the hybrid gets X25519 or curv
   - A `Groups` (or `Curves`) line in the host's OpenSSL configuration replaces the default
     list. PegaProx reads `OPENSSL_CONF`, else the `openssl.cnf` of the ssl module, and the
     files they `.include` (a relative one as OpenSSL does), and reports HTTPS as classical
-    where such a line leaves `X25519MLKEM768` out or takes it out of `DEFAULT`.
+    where such a line leaves `X25519MLKEM768` out or takes it out of `DEFAULT` without
+    naming it again later in the list. An `ECDHParameters` line sets one group the same way,
+    but only for the HTTPS PegaProx serves: OpenSSL runs it for a server alone, so the
+    outgoing HTTPS keeps the groups before it. A line OpenSSL refuses changes nothing, and the
+    groups before it stay: a group name it does not have, a list written in a way it does not
+    take, more than four key shares (`*`) on OpenSSL 3.5, or a `:` list behind
+    `ECDHParameters`. PegaProx skips such a line as OpenSSL does.
+- **Cannot be told:** where PegaProx cannot read the configuration the way OpenSSL reads it,
+  the settings and the startup line say so (`HTTPS key exchange cannot be told - ...`, with
+  the file) instead of guessing. That is a line that makes OpenSSL drop the whole file, a
+  value with quotes, escapes or a `$variable`, and a group name OpenSSL 3.5 does not have
+  where a provider beyond OpenSSL's own is loaded (the oqsprovider, say) or the OpenSSL is
+  newer than 3.5: either may have that group and take the line.
 - **Node hardening** (Compliance, control `ssh_crypto`) writes
   `KexAlgorithms` with the hybrids the node's OpenSSH lists in `ssh -Q kex` in front:
   `mlkem768x25519-sha256` from OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` from 8.5.

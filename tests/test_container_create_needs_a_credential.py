@@ -102,6 +102,8 @@ def test_a_container_with_neither_password_nor_key_is_refused(api, seed, who, ca
     r = _callers(api, seed)[who].post(URL, json=_body(**NO_CREDENTIAL[case]))
     assert r.status_code == 400, r.get_data(as_text=True)
     assert 'root password or an SSH public key' in r.get_json()['error']
+    # the code of the other create refusals, which the wizard and API callers go by
+    assert r.get_json().get('code') == 'INVALID_CREATE', r.get_json()
     assert transport.sent == []
 
 
@@ -133,7 +135,7 @@ def test_a_password_that_is_no_string_is_refused(api, seed, password):
     _m, transport = _pve(api)
     r = _callers(api, seed)['admin'].post(URL, json=_body(password=password, ssh_public_keys=KEY))
     assert r.status_code == 400, r.get_data(as_text=True)
-    assert 'string' in r.get_json()['error']
+    assert 'string' in r.get_json()['error'] and r.get_json()['code'] == 'INVALID_CREATE'
     assert transport.sent == []
 
 

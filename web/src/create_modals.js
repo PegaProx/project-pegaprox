@@ -5,21 +5,32 @@
         // Create VM/CT Modal Component
         // LW: This handles both QEMU VMs and LXC containers
         // The wizard steps are a bit complex but users seem to like it
+        // LW Dec 2026 - the presets start on x86-64-v2-AES like a new VM (host had no reason of its own)
         const VM_PRESETS = [
-            { label: 'Ubuntu 24.04 LTS', icon: '🐧', config: { ostype: 'l26', cores: 2, sockets: 1, memory: 2048, disk_size: '32', cpu: 'host', agent: true, bios: 'seabios', machine: 'i440fx', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true, disk_iothread: true } },
-            { label: 'Windows Server 2022', icon: '🖥️', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 4096, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true } },
-            { label: 'Windows 11', icon: '💻', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'host', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
-            { label: 'Minimal Linux', icon: '⚡', config: { ostype: 'l26', cores: 1, sockets: 1, memory: 512, disk_size: '8', cpu: 'host', agent: false, bios: 'seabios', net_model: 'virtio', disk_type: 'virtio', disk_ssd: false } },
+            { label: 'Ubuntu 24.04 LTS', icon: '🐧', config: { ostype: 'l26', cores: 2, sockets: 1, memory: 2048, disk_size: '32', cpu: 'x86-64-v2-AES', agent: true, bios: 'seabios', machine: 'i440fx', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true, disk_iothread: true } },
+            { label: 'Windows Server 2022', icon: '🖥️', config: { ostype: 'win11', cores: 4, sockets: 1, memory: 4096, disk_size: '64', cpu: 'x86-64-v2-AES', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', disk_discard: true } },
+            // tpm: the preset turns on a TPM state on the disk storage (Windows 11 setup refuses a VM without one)
+            { label: 'Windows 11', icon: '💻', tpm: true, config: { ostype: 'win11', cores: 4, sockets: 1, memory: 8192, disk_size: '64', cpu: 'x86-64-v2-AES', agent: true, bios: 'ovmf', machine: 'q35', scsihw: 'virtio-scsi-single', net_model: 'virtio', disk_type: 'scsi', tpm_version: 'v2.0' } },
+            { label: 'Minimal Linux', icon: '⚡', config: { ostype: 'l26', cores: 1, sockets: 1, memory: 512, disk_size: '8', cpu: 'x86-64-v2-AES', agent: false, bios: 'seabios', net_model: 'virtio', disk_type: 'virtio', disk_ssd: false } },
         ];
 
         function CreateVmModal({ vmType, clusterId, clusterType, nodes: initialNodes, onCreate, onClose }) {
             const { t } = useTranslation();
-            const { getAuthHeaders } = useAuth();
+            const { getAuthHeaders, user, isAdmin, haReadOnly } = useAuth();
             const { isCorporate } = useLayout();
             const [activeStep, setActiveStep] = useState(0);
+            // what the server answered a create it refused ({message, code}), shown in the wizard
+            const [createError, setCreateError] = useState(null);
+            // the reason of a PVE_ROOT_REQUIRED for keyctl/FUSE: the flags are greyed out after it
+            const [rootRefused, setRootRefused] = useState(null);
             const [loading, setLoading] = useState(false);
             const [stepErrors, setStepErrors] = useState({});
+            // the root password typed again (container), never sent
+            const [pwConfirm, setPwConfirm] = useState('');
             const [storageList, setStorageList] = useState([]);
+            // the list of the node in config.node has come back (it can come back empty)
+            const [storageLoaded, setStorageLoaded] = useState(false);
+            const [isoStorageCount, setIsoStorageCount] = useState(null);
             const [bridgeList, setBridgeList] = useState([]);
             const [isoList, setIsoList] = useState([]);
             const [templateList, setTemplateList] = useState([]);
@@ -65,6 +76,34 @@
                 return () => { gone = true; };
             }, [clusterId]);
 
+            // LW Dec 2026 - the create puts a guest into HA only for who may configure HA: the server
+            // asks ha.config for it, as the HA routes do, so the switch is offered to them only.
+            // The group is picked from the cluster's groups (a typo or a group PVE 9 moved into rules
+            // failed only in the server log); with rules, or no groups, there is no group to pick.
+            const canHa = !isXcpng && !haReadOnly && (isAdmin || (Array.isArray(user?.permissions) && user.permissions.includes('ha.config')));
+            const [haGroups, setHaGroups] = useState(null);   // {mode: 'groups'|'rules'|'none', names}
+            useEffect(() => {
+                if (!canHa || haGroups) return;
+                let gone = false;
+                (async () => {
+                    let next = { mode: 'none', names: [] };
+                    const r = await authFetch(`${API_URL}/clusters/${clusterId}/proxmox-ha/groups`);
+                    if (r && r.ok) {
+                        try {
+                            const rows = await r.json();
+                            if (Array.isArray(rows) && rows.some(g => g && g._pve_rule_id)) {
+                                next = { mode: 'rules', names: [] };
+                            } else if (Array.isArray(rows)) {
+                                const names = rows.map(g => g && g.group).filter(Boolean);
+                                if (names.length) next = { mode: 'groups', names };
+                            }
+                        } catch (e) { /* no group to pick */ }
+                    }
+                    if (!gone) setHaGroups(next);
+                })();
+                return () => { gone = true; };
+            }, [clusterId, canHa]);
+
             // Fetch nodes if not provided
             useEffect(() => {
                 const fetchNodes = async () => {
@@ -102,11 +141,12 @@
                 template: '',
                 password: '',
                 
-                // Hardware
-                cores: 2,
+                // Hardware. LW Dec 2026 - a container starts where PVE's wizard starts one: 512 MiB, 1 core
+                // (it took the VM's 2048 MiB and 2 cores)
+                cores: isQemu ? 2 : 1,
                 sockets: 1,
-                memory: 2048,
-                memoryUnit: 'GB',  // LW: easier to work with GB by default
+                memory: isQemu ? 2048 : 512,
+                memoryUnit: isQemu ? 'GB' : 'MB',  // LW: easier to work with GB by default
                 
                 // MK: Advanced CPU (QEMU)
                 cpu_affinity: '',      // CPU affinity string e.g. "0-3" or "0,2,4"
@@ -122,7 +162,7 @@
                 storage: 'local-lvm',
                 disk_size: isQemu ? '32' : '8',
                 disk_type: 'scsi',  // scsi, virtio, ide, sata
-                disk_format: '',    // raw, qcow2, vmdk (empty = storage default)
+                disk_format: '',    // raw, qcow2, vmdk ('' = what the storage gets preselected, see diskFormat)
                 disk_cache: '',     // none, directsync, writethrough, writeback, unsafe
                 disk_discard: true,
                 disk_iothread: true,
@@ -134,7 +174,7 @@
                 net_model: 'virtio',
                 net_firewall: true,
                 net_tag: '',
-                net_ip: 'dhcp',
+                net_ip: '',
                 net_gw: '',
                 // MK: Advanced Network
                 net_macaddr: '',       // Custom MAC address
@@ -142,8 +182,9 @@
                 net_mtu: '',           // MTU (1-65520)
                 net_rate: '',          // Rate limit in MB/s
                 
-                // Advanced (QEMU)
-                cpu: 'host',
+                // Advanced (QEMU). LW Dec 2026 - x86-64-v2-AES as PVE's wizard starts a VM: host gives
+                // the guest every flag of the node's CPU and so pins live migration to nodes with the same one
+                cpu: 'x86-64-v2-AES',
                 bios: 'seabios',
                 machine: 'i440fx',
                 // NS May 2026 — virtio-scsi-single is the modern PVE default
@@ -153,25 +194,28 @@
                 agent: true,
                 efi_storage: '',     // Storage for EFI disk
                 efi_pre_enroll: true, // Pre-enroll Microsoft keys
-                efi_format: '',      // #678 — EFI disk format ('' = storage default)
+                efi_format: '',      // #678 - EFI disk format ('' = the storage's preselect)
                 tpm_storage: '',     // Storage for TPM state
                 tpm_version: 'v2.0', // TPM version
-                tpm_format: '',      // #678 — TPM state format ('' = storage default)
+                tpm_format: '',      // #678 - TPM state format ('' = the storage's preselect)
                 ha_enabled: false,   // MK: Enable Proxmox native HA
                 ha_group: '',        // MK: HA group name
                 
-                // Advanced (LXC)
+                // Advanced (LXC). Nesting on for an unprivileged container, as PVE's wizard has it
+                // (systemd 257 in current templates wants it)
                 unprivileged: true,
-                nesting: false,
+                nesting: true,
                 keyctl: false,
                 fuse: false,
                 swap: 512,
                 swapUnit: 'MB',  // NS: unit selector for swap
                 ssh_public_keys: '',
                 
-                // Network (extended for LXC)
+                // Network (extended for LXC). IPv4 on DHCP, so a container clicked through gets a network;
+                // IPv6 static with no address configures nothing: a DHCPv6 nobody answers held Debian
+                // containers at boot
                 net_ip_type: 'dhcp',      // dhcp, static, manual
-                net_ip6_type: 'dhcp',     // dhcp, static, slaac, manual
+                net_ip6_type: 'static',   // dhcp, static, slaac, manual
                 net_ip6: '',
                 net_gw6: '',
                 net_disconnected: false,
@@ -204,6 +248,7 @@
                     fetchBridgeList();
                     if(isQemu) {
                         fetchIsoList();
+                        if(!isXcpng) fetchIsoStorages();
                         if(isXcpng) fetchTemplateList();  // XCP-ng needs templates for 'from template' method
                     } else {
                         fetchTemplateList();
@@ -214,17 +259,54 @@
                 }
             }, [config.node]);
 
+            // LW Dec 2026 - only the storages a new disk can go to, as PVE's own wizard asks for them
+            // (storageContent images / rootdir): enabled, active, holding VM disks or container
+            // volumes, each row with the formats it takes. The whole list offered dir storages
+            // without 'images', PBS and iSCSI for a container, and its first row as the default.
+            // An iSCSI LUN is picked, not made (select_existing), so it is left out too.
             const fetchStorageList = async () => {
+                setStorageLoaded(false);
                 try {
-                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage`);
+                    const content = isXcpng ? '' : `?content=${isQemu ? 'images' : 'rootdir'}`;
+                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage${content}`);
                     if(response && response.ok) {
                         const data = await response.json();
-                        setStorageList(data);
-                        // Set default storage if current is not in list
-                        if(data.length > 0 && !data.find(s => s.storage === config.storage)) {
-                            const defaultStorage = data.find(s => s.storage === 'local-lvm') || data[0];
-                            setConfig(prev => ({...prev, storage: defaultStorage.storage}));
+                        const list = Array.isArray(data) ? data.filter(s => s && !(s.select_existing && !isXcpng)) : [];
+                        setStorageList(list);
+                        const names = new Set(list.map(s => s.storage));
+                        if(list.length > 0) {
+                            const fallback = (list.find(s => s.storage === 'local-lvm') || list[0]).storage;
+                            // a storage this node does not have is replaced, its format goes back to the preselect
+                            setConfig(prev => {
+                                const main = names.has(prev.storage) ? prev.storage : fallback;
+                                const keep = (name) => !name || names.has(name);
+                                return {
+                                    ...prev,
+                                    storage: main,
+                                    disk_format: main === prev.storage ? prev.disk_format : '',
+                                    efi_storage: keep(prev.efi_storage) ? prev.efi_storage : main,
+                                    efi_format: keep(prev.efi_storage) ? prev.efi_format : '',
+                                    tpm_storage: keep(prev.tpm_storage) ? prev.tpm_storage : main,
+                                    tpm_format: keep(prev.tpm_storage) ? prev.tpm_format : '',
+                                    additional_disks: prev.additional_disks.map(d => keep(d.storage) ? d : {...d, storage: main, format: ''}),
+                                };
+                            });
                         }
+                    } else {
+                        setStorageList([]);
+                    }
+                } catch (e) { console.error(e); }
+                setStorageLoaded(true);
+            };
+
+            // the "no ISO storage" hint asks for its own list, the one above holds disk storages only
+            const fetchIsoStorages = async () => {
+                setIsoStorageCount(null);
+                try {
+                    const response = await authFetch(`${API_URL}/clusters/${clusterId}/nodes/${config.node}/storage?content=iso`);
+                    if(response && response.ok) {
+                        const data = await response.json();
+                        setIsoStorageCount(Array.isArray(data) ? data.length : null);
                     }
                 } catch (e) { console.error(e); }
             };
@@ -286,14 +368,60 @@
                 } catch(e) { /* ignore */ }
             };
 
+            // LW Dec 2026 - a refused create says why inside the wizard, next to the step it is about,
+            // not only in a toast. keyctl and FUSE are root@pam's on PVE: when the cluster cannot
+            // log in as root@pam the server says so (PVE_ROOT_REQUIRED) and the two are greyed out
+            useEffect(() => { setCreateError(null); }, [activeStep]);
+            const createErrorRef = useRef(null);
+            useEffect(() => {
+                if (createError && createErrorRef.current && createErrorRef.current.scrollIntoView) createErrorRef.current.scrollIntoView({ block: 'nearest' });
+            }, [createError]);
             const handleCreate = async () => {
                 setLoading(true);
-                await onCreate(vmType, config.node, config);
+                setCreateError(null);
+                const res = await onCreate(vmType, config.node, createPayload());
                 setLoading(false);
+                if (!res || res.ok !== false) return;
+                // the flags say in the UI's language what to do about a root refusal, next to them
+                if (res.code === 'PVE_ROOT_REQUIRED' && !isQemu) setRootRefused(res.reason || 'not_root');
+                setCreateError({ message: res.error || t('creationFailed'), code: res.code || '' });
             };
+
+            // LW Dec 2026 - the VirtIO driver ISO of the node, the first ISO with virtio in its name
+            const virtioIso = () => (isoList.find(iso => (iso.volid || '').toLowerCase().includes('virtio')) || {}).volid || '';
+            // A Windows preset put the disk on SCSI and the NIC on VirtIO with no driver CD, so setup
+            // found no disk; and Windows 11 got its TPM version without a TPM storage, so no TPM at all
+            // and setup refused the VM. Now a Windows preset takes the node's driver ISO, and without
+            // one it falls back to SATA and an Intel E1000 that Windows drives itself (PVE's own
+            // Windows defaults are IDE and E1000). Windows 11 gets its TPM on the disk storage.
+            const applyPreset = (p) => setConfig(prev => {
+                const next = { ...prev, ...p.config };
+                if (String(next.ostype || '').startsWith('win')) {
+                    const drivers = prev.virtio_iso || virtioIso();
+                    if (drivers) next.virtio_iso = drivers;
+                    else Object.assign(next, { disk_type: 'sata', net_model: 'e1000' });
+                } else {
+                    next.virtio_iso = '';
+                }
+                next.tpm_storage = p.tpm ? (prev.tpm_storage || prev.storage) : prev.tpm_storage;
+                return next;
+            });
 
             // a container needs a root password or an SSH key, the server refuses it otherwise
             const ctNeedsCredential = !isQemu && !config.password && !(config.ssh_public_keys || '').trim();
+            // a password PVE refuses (shorter than 5) or one typed differently the second time
+            const ctPasswordProblem = () => {
+                if (isQemu || !config.password) return null;
+                if (config.password.length < 5) return { key: 'password', text: t('ctPasswordTooShort') };
+                if (pwConfirm !== config.password) return { key: 'password_confirm', text: t('passwordsDoNotMatch') };
+                return null;
+            };
+            // LW Dec 2026 - why Create is greyed out, shown next to it and as its title. Modern opens any
+            // step from its tabs, so a step's own check on Next is not enough; Create said nothing
+            // when the template was missing
+            const createWhy = isQemu ? '' : (!config.template ? t('ctTemplateRequired')
+                : ctNeedsCredential ? t('ctCredentialRequired')
+                : ((ctPasswordProblem() || {}).text || ''));
 
             // LW: XCP-ng VMs skip the advanced step (no BIOS/Machine/SCSI/EFI/TPM)
             const steps = isXcpng && isQemu
@@ -408,52 +536,197 @@
             ];
 
             // validate current step before advancing
+            // LW Dec 2026 - the NIC values the server refuses (it checks them against PVE's formats before
+            // it builds net0), held at the network step instead of a 400 after the last one
+            const isIPv4 = (a) => /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(a);
+            const isIPv6 = (a) => {
+                if (!a.includes(':') || /[^0-9a-fA-F:.]/.test(a)) return false;
+                try { new URL(`http://[${a}]/`); return true; } catch (e) { return false; }
+            };
+            const cidrOk = (v, version) => {
+                const m = String(v).trim().match(/^([^/]+)\/(\d{1,3})$/);
+                if (!m) return false;
+                return version === 4 ? isIPv4(m[1]) && Number(m[2]) <= 32 : isIPv6(m[1]) && Number(m[2]) <= 128;
+            };
+            const unsetNum = (v) => v === undefined || v === null || ['', '0'].includes(String(v).trim());
+            const wholeIn = (v, lo, hi) => /^\d+$/.test(String(v).trim()) && Number(v) >= lo && Number(v) <= hi;
+            const networkProblems = () => {
+                const errs = {};
+                if (!unsetNum(config.net_tag) && !wholeIn(config.net_tag, 1, 4094)) errs.net_tag = t('vlanTagInvalid');
+                // a unicast MAC, as PVE's mac-addr format wants it; the all-zero one fits it and PVE takes it,
+                // but QEMU reads it as unset and gives the NIC an address of its own
+                const mac = (config.net_macaddr || '').trim();
+                if (mac && (!/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(mac) || mac === '00:00:00:00:00:00')) {
+                    errs.net_macaddr = t('macAddressInvalid');
+                }
+                const [mtuLo, mtuHi] = isQemu ? [1, 65520] : [64, 65535];
+                if (!unsetNum(config.net_mtu) && !wholeIn(config.net_mtu, mtuLo, mtuHi)) {
+                    errs.net_mtu = t('mtuInvalid').replace('{min}', mtuLo).replace('{max}', mtuHi);
+                }
+                if (!unsetNum(config.net_rate) && !/^\d+(\.\d+)?$/.test(String(config.net_rate).trim())) errs.net_rate = t('rateInvalid');
+                if (!isQemu && config.net_ip_type === 'static') {
+                    if ((config.net_ip || '').trim() && !cidrOk(config.net_ip, 4)) errs.net_ip = t('ipv4CidrInvalid');
+                    if ((config.net_gw || '').trim() && !isIPv4(config.net_gw.trim())) errs.net_gw = t('ipv4GwInvalid');
+                }
+                if (!isQemu && config.net_ip6_type === 'static') {
+                    if ((config.net_ip6 || '').trim() && !cidrOk(config.net_ip6, 6)) errs.net_ip6 = t('ipv6CidrInvalid');
+                    if ((config.net_gw6 || '').trim() && !isIPv6(config.net_gw6.trim())) errs.net_gw6 = t('ipv6GwInvalid');
+                }
+                return errs;
+            };
+            // LW Dec 2026 - a size as the server takes it for a new volume (GiB, 0.001 or more, up to three
+            // decimals, as PVE's dialog). An emptied field or 1e3 was sent as it was and refused at the end
+            const goodSize = (v) => /^\d+(\.\d{1,3})?$/.test(String(v ?? '').trim()) && Number(v) >= 0.001;
             const validateStep = (step) => {
                 const errs = {};
                 if (step === 0) {
                     if (!config.name || !config.name.trim()) errs.name = t('required') || 'Required';
                 }
-                if (step === 3 && isQemu && !isXcpng) {
-                    if (!config.storage) errs.storage = t('required') || 'Required';
+                if (step === 1 && !isQemu) {
+                    // the template is the container's, asked here and not first at Create
+                    if (!config.template) errs.template = t('ctTemplateRequired');
+                    const pw = ctPasswordProblem();
+                    if (pw) errs[pw.key] = pw.text;
                 }
+                if (step === 2 && isQemu && !isXcpng) {
+                    // PVE refuses a minimum above the memory; ballooning off sends none
+                    if (config.ballooning && config.min_memory !== '' && Number(config.min_memory) > Number(config.memory)) {
+                        errs.min_memory = t('minMemoryAboveMemory');
+                    }
+                }
+                if (step === 3 && !isXcpng) {
+                    // a storage the node's list offers for this disk, not the 'local-lvm' it started with
+                    if (!config.storage || !storageList.some(s => s.storage === config.storage)) errs.storage = t('required') || 'Required';
+                    if (!goodSize(config.disk_size)) errs.disk_size = t('diskSizeInvalid');
+                    config.additional_disks.forEach((d, i) => {
+                        if (!goodSize(d.size)) errs[`disk${i}_size`] = t('diskSizeInvalid');
+                        if (isQemu) return;
+                        // a path inside the container as pve-container takes it, and its idmap pattern
+                        const path = d.path || '';
+                        if (!path.startsWith('/') || path.includes(',') || /\/\.\.?(\/|$)/.test(path)) errs[`mp${i}_path`] = t('mountPointPathInvalid');
+                        if (d.idmap && !/^(passthrough|[ug]:\d+:\d+:[1-9]\d*(;[ug]:\d+:\d+:[1-9]\d*)*)$/.test(d.idmap)) errs[`mp${i}_idmap`] = t('mountPointIdmapInvalid');
+                    });
+                }
+                if (step === 4 && !isXcpng) Object.assign(errs, networkProblems());
                 setStepErrors(errs);
                 return Object.keys(errs).length === 0;
             };
+            const errLine = (key) => stepErrors[key] ? <p className="text-xs text-red-400 mt-1" data-step-error={key}>{stepErrors[key]}</p> : null;
+            const errBorder = (key) => stepErrors[key] ? 'border-red-500' : 'border-proxmox-border';
 
-            // MK: storage type -> supported disk formats
-            // ZFS/LVM/RBD only do raw, file-based storages support all
-            const STORAGE_FORMATS = {
-                zfspool: ['raw'], zfs: ['raw'],
-                // NS Sep 2026 (#785) — PVE 9 does qcow2 on LVM and LVM-thin (volume-chain
-                // snapshots). This table still had them raw-only, and with a single entry the
-                // select renders disabled and hard-coded to RAW, so the format could not be
-                // picked at all in the create wizard. vm_config.js already knew this; the two
-                // tables had drifted. Same order as there.
-                lvm: ['qcow2', 'raw'], lvmthin: ['qcow2', 'raw'],
-                rbd: ['raw'],
-                iscsi: ['raw'], iscsidirect: ['raw'],
-                dir: ['raw', 'qcow2', 'vmdk'],
-                nfs: ['raw', 'qcow2', 'vmdk'],
-                cifs: ['raw', 'qcow2', 'vmdk'],
-                glusterfs: ['raw', 'qcow2', 'vmdk'],
-                cephfs: ['raw', 'qcow2', 'vmdk'],
-                btrfs: ['raw', 'qcow2', 'vmdk'],
+            // LW Dec 2026 - the formats of a storage come from the storage itself (formats.supported
+            // of the node's list), as PVE's DiskStorageSelector reads them, no longer from a table by
+            // type: that one offered QCOW2 on LVM-thin, where PVE refuses it at the end of the
+            // create, and VMDK on every dir. subvol is the container one. The preselect is PVE's
+            // too: qcow2 where the storage takes it (snapshots on dir/NFS/CIFS), else raw.
+            // null: the row says nothing about formats (XCP-ng), the storage decides.
+            const FORMAT_ORDER = ['raw', 'qcow2', 'vmdk'];
+            const FORMAT_LABELS = { raw: 'Raw', qcow2: 'QCOW2', vmdk: 'VMDK' };
+            const storageFormatInfo = (storageName) => {
+                const row = storageList.find(s => s.storage === storageName);
+                const fm = row && row.formats;
+                if (!fm || !Array.isArray(fm.supported)) return null;
+                const rank = (f) => FORMAT_ORDER.includes(f) ? FORMAT_ORDER.indexOf(f) : FORMAT_ORDER.length;
+                const list = fm.supported.filter(f => f !== 'subvol').sort((a, b) => rank(a) - rank(b));
+                if (!list.length) return null;
+                const pick = list.includes('qcow2') ? 'qcow2' : list.includes('raw') ? 'raw'
+                    : (list.includes(fm.default) ? fm.default : list[0]);
+                return { list, pick };
             };
-            const getAllowedFormats = (storageName) => {
-                const st = storageList.find(s => s.storage === storageName);
-                if (!st) return ['raw', 'qcow2', 'vmdk'];
-                return STORAGE_FORMATS[st.type] || ['raw', 'qcow2', 'vmdk'];
+            // what goes out for a disk: the format picked if the storage takes it, else its preselect
+            const diskFormat = (storageName, chosen) => {
+                const info = storageFormatInfo(storageName);
+                if (!info) return '';
+                return info.list.includes(chosen) ? chosen : info.pick;
             };
+            const renderFormatSelect = (storageName, chosen, onPick, className) => {
+                const info = storageFormatInfo(storageName);
+                if (!info) {
+                    return (
+                        <select value="" disabled className={className} data-disk-format="">
+                            <option value="">{t('storageDefault') || 'Storage Default'}</option>
+                        </select>
+                    );
+                }
+                return (
+                    <select value={diskFormat(storageName, chosen)} onChange={e => onPick(e.target.value)}
+                        disabled={info.list.length <= 1} className={className} data-disk-format={storageName}>
+                        {info.list.map(f => <option key={f} value={f}>{FORMAT_LABELS[f] || f}</option>)}
+                    </select>
+                );
+            };
+
+            // the body of the create: what the selects show, not what is left of an earlier storage
+            const createPayload = () => {
+                const body = { ...config };
+                delete body._isoFilter;
+                if (!canHa) body.ha_enabled = false;
+                if (!body.ha_enabled || haGroups?.mode !== 'groups' || !haGroups.names.includes(body.ha_group)) body.ha_group = '';
+                if (!isQemu && rootRefused) {
+                    body.keyctl = false;
+                    body.fuse = false;
+                }
+                if (!isQemu) {
+                    // what the greyed out boxes show: no nesting or keyctl on a privileged container
+                    body.nesting = !!(config.unprivileged && config.nesting);
+                    body.keyctl = !!(config.unprivileged && config.keyctl) && !rootRefused;
+                    return body;
+                }
+                if (isXcpng) return body;
+                body.disk_format = diskFormat(config.storage, config.disk_format);
+                body.efi_format = config.bios === 'ovmf' ? diskFormat(config.efi_storage || config.storage, config.efi_format) : '';
+                body.tpm_format = config.tpm_storage ? diskFormat(config.tpm_storage, config.tpm_format) : '';
+                body.additional_disks = config.additional_disks.map(d => ({
+                    ...d, format: diskFormat(d.storage || config.storage, d.format),
+                }));
+                return body;
+            };
+
+            // what the server answered a refused create, under the step that holds the Create button
+            const renderCreateError = () => createError && (
+                <div role="alert" ref={createErrorRef} data-create-error={createError.code || ''}
+                    className="mt-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-300 flex items-start gap-2">
+                    <Icons.AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span><span className="font-medium">{t('creationFailed')}:</span> {createError.message}</span>
+                </div>
+            );
+
+            const renderHaSection = () => canHa && (
+                <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3" data-create-ha="">
+                    <div className="flex items-center justify-between">
+                        <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
+                        <label className="flex items-center gap-2 text-sm text-gray-300">
+                            <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked, ha_group: ''})} className="rounded" />
+                            {t('enableHa') || 'Add to Proxmox Native HA'}
+                        </label>
+                    </div>
+                    {config.ha_enabled && haGroups?.mode === 'groups' && (
+                        <div>
+                            <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
+                            <select value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})} data-create-ha-group=""
+                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                <option value="">{t('noHaGroup')}</option>
+                                {haGroups.names.map(g => <option key={g} value={g}>{g}</option>)}
+                            </select>
+                        </div>
+                    )}
+                    {config.ha_enabled && haGroups?.mode === 'rules' && (
+                        <p className="text-xs text-gray-400" data-create-ha-rules="">{t('haGroupsAreRules')}</p>
+                    )}
+                </div>
+            );
 
             const renderStepContent = () => {
-                // Filter storages by content type
-                const diskStorages = storageList.filter(s => {
+                // the server filtered the list by content for Proxmox VE; an XCP-ng SR list keeps its own filter
+                const diskStorages = !isXcpng ? storageList : storageList.filter(s => {
                     const content = s.content || '';
                     return content.includes('images') || content.includes('rootdir') || s.type === 'lvmthin' || s.type === 'lvm' || s.type === 'zfspool' || s.type === 'rbd' || s.type === 'dir';
                 });
-                const isoStorages = storageList.filter(s => (s.content || '').includes('iso'));
-                const templateStorages = storageList.filter(s => (s.content || '').includes('vztmpl'));
-                
+                const storageMissing = storageLoaded && storageList.length === 0 && !isXcpng;
+                const storageErr = stepErrors.storage && (
+                    <p className="text-xs text-red-400 mt-1" data-step-error="storage">{storageMissing ? (t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node) : stepErrors.storage}</p>
+                );
+
                 if(isQemu) {
                     switch(activeStep) {
                         case 0: // General
@@ -487,7 +760,7 @@
                                             <div className="grid grid-cols-2 gap-2">
                                                 {VM_PRESETS.map(p => (
                                                     <button key={p.label} type="button"
-                                                        onClick={() => setConfig(prev => ({...prev, ...p.config}))}
+                                                        onClick={() => applyPreset(p)}
                                                         className="text-left p-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-xs hover:border-proxmox-orange/50 transition-colors flex items-center gap-2">
                                                         <span>{p.icon}</span>
                                                         <span className="text-gray-300">{p.label}</span>
@@ -574,7 +847,12 @@
                                 <div className="space-y-4">
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">{t('guestOs')}</label>
-                                        <select value={config.ostype} onChange={e => setConfig({...config, ostype: e.target.value})}
+                                        <select value={config.ostype} onChange={e => {
+                                            // the driver CD goes with a Windows guest: picked when there is one, dropped for any other
+                                            const os = e.target.value;
+                                            const win = os.startsWith('win');
+                                            setConfig({...config, ostype: os, virtio_iso: win ? (config.virtio_iso || virtioIso()) : ''});
+                                        }}
                                             className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                             {osTypes.map(os => <option key={os.value} value={os.value}>{os.label}</option>)}
                                         </select>
@@ -616,7 +894,7 @@
                                                 </select>
                                             );
                                         })()}
-                                        {isoStorages.length === 0 && (
+                                        {isoStorageCount === 0 && (
                                             <p className="text-xs text-yellow-500 mt-1">⚠️ {t('noIsoStorage')}</p>
                                         )}
                                     </div>
@@ -629,9 +907,12 @@
                                                 {isoList.filter(iso => iso.volid.toLowerCase().includes('virtio')).map(iso => (
                                                     <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>
                                                 ))}
-                                                <optgroup label={t('allIsos')}>
-                                                    {isoList.map(iso => <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>)}
-                                                </optgroup>
+                                                {/* the other ISOs, a driver ISO listed above is not offered twice */}
+                                                {isoList.some(iso => !iso.volid.toLowerCase().includes('virtio')) && (
+                                                    <optgroup label={t('allIsos')}>
+                                                        {isoList.filter(iso => !iso.volid.toLowerCase().includes('virtio')).map(iso => <option key={iso.volid} value={iso.volid}>{iso.volid.split('/').pop()}</option>)}
+                                                    </optgroup>
+                                                )}
                                             </select>
                                             <p className="text-xs text-gray-500 mt-1">{t('virtioDriversHint')}</p>
                                         </div>
@@ -662,7 +943,7 @@
                                                 value={config.memoryUnit === 'GB' ? (config.memory / 1024) : config.memory} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, memory: config.memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, memory: Math.round(config.memoryUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.memoryUnit || 'MB'} onChange={e => setConfig({...config, memoryUnit: e.target.value})}
@@ -697,8 +978,10 @@
                                         </div>
                                     </details>
                                     
-                                    {/* MK: Advanced Memory Section */}
-                                    <details className="group">
+                                    {/* MK: Advanced Memory Section. LW Dec 2026 - the minimum and the shares only count with
+                                        the ballooning device on (PVE's MemoryEdit greys them out the same way), the shares
+                                        only below the memory */}
+                                    <details className="group" data-create-balloon="">
                                         <summary className="flex items-center justify-between cursor-pointer p-3 bg-purple-500/10 border border-purple-500/30 rounded-lg hover:bg-purple-500/20">
                                             <span className="text-sm font-medium text-purple-400">{t('advancedMemory') || 'Advanced Memory'}</span>
                                             <Icons.ChevronDown className="w-4 h-4 text-purple-400 group-open:rotate-180 transition-transform" />
@@ -707,20 +990,20 @@
                                             <div>
                                                 <label className="block text-sm text-gray-400 mb-1">{t('minimumMemory') || 'Minimum Memory'}</label>
                                                 <div className="flex gap-2">
-                                                    <input type="number" min="0" 
+                                                    <input type="number" min="0" disabled={!config.ballooning} data-create-min-memory=""
                                                         value={config.min_memoryUnit === 'GB' ? (config.min_memory ? config.min_memory / 1024 : '') : (config.min_memory || '')}
                                                         onChange={e => {
                                                             const val = parseFloat(e.target.value) || '';
                                                             if (val === '') {
                                                                 setConfig({...config, min_memory: ''});
                                                             } else {
-                                                                setConfig({...config, min_memory: config.min_memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                                setConfig({...config, min_memory: Math.round(config.min_memoryUnit === 'GB' ? val * 1024 : val)});
                                                             }
                                                         }}
                                                         placeholder={t('sameAsMemory') || 'Same as Memory'}
-                                                        className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                                    <select value={config.min_memoryUnit || 'MB'} onChange={e => setConfig({...config, min_memoryUnit: e.target.value})}
-                                                        className="w-20 px-2 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                                        className={`flex-1 px-3 py-2 bg-proxmox-dark border rounded-lg text-white disabled:opacity-50 ${stepErrors.min_memory ? 'border-red-500' : 'border-proxmox-border'}`} />
+                                                    <select value={config.min_memoryUnit || 'MB'} onChange={e => setConfig({...config, min_memoryUnit: e.target.value})} disabled={!config.ballooning}
+                                                        className="w-20 px-2 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white disabled:opacity-50">
                                                         <option value="MB">MB</option>
                                                         <option value="GB">GB</option>
                                                     </select>
@@ -736,11 +1019,14 @@
                                             <div>
                                                 <label className="block text-sm text-gray-400 mb-1">{t('memoryShares') || 'Memory Shares'}</label>
                                                 <input type="number" min="0" max="50000" value={config.shares} onChange={e => setConfig({...config, shares: parseInt(e.target.value) || 0})}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                    disabled={!config.ballooning || config.min_memory === '' || Number(config.min_memory) >= Number(config.memory)} data-create-shares=""
+                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white disabled:opacity-50" />
                                                 <p className="text-xs text-gray-500 mt-1">{t('memorySharesHint') || 'Weight for memory auto-ballooning (0-50000, default: 1000)'}</p>
                                             </div>
                                         </div>
                                     </details>
+                                    {/* outside the fold, which may be closed */}
+                                    {stepErrors.min_memory && <p className="text-xs text-red-400" data-step-error="min_memory">{stepErrors.min_memory}</p>}
                                 </div>
                             );
                         case 3: // Disk
@@ -767,8 +1053,48 @@
                                 );
                             };
                             
+                            // LW Dec 2026 - one SCSI controller for the whole VM (scsihw), as PVE has it, offered while
+                            // any disk is on SCSI and not only the first one. The select each extra disk had went
+                            // nowhere: the server reads one scsihw per VM.
+                            const anyScsi = config.disk_type === 'scsi' || config.additional_disks.some(d => (d.type || 'scsi') === 'scsi');
+                            // an IO thread where qemu-server uses it: VirtIO Block, and SCSI behind VirtIO SCSI single
+                            const threadOk = (bus) => bus === 'virtio' || (bus === 'scsi' && config.scsihw === 'virtio-scsi-single');
+                            const renderIoThread = (bus, on, setOn) => (bus === 'scsi' || bus === 'virtio') && (
+                                <label className={`flex items-center gap-2 text-xs ${threadOk(bus) ? 'text-gray-300' : 'text-gray-500 opacity-60'}`}
+                                    title={threadOk(bus) ? undefined : t('ioThreadNeedsSingle')} data-create-iothread={bus}>
+                                    <input type="checkbox" checked={!!on && threadOk(bus)} disabled={!threadOk(bus)} onChange={e => setOn(e.target.checked)} className="rounded" />
+                                    {t('ioThread')}
+                                </label>
+                            );
+                            // the slot each extra disk gets, counted as the server counts: per bus from 1 in list
+                            // order, around ide2 (the CD drive) and ide3 (the VirtIO driver CD)
+                            const extraSlots = (() => {
+                                const taken = new Set(['ide2'].concat(config.virtio_iso ? ['ide3'] : []));
+                                const next = {};
+                                return config.additional_disks.map(d => {
+                                    const bus = d.type || 'scsi';
+                                    let n = next[bus] || 1;
+                                    while (taken.has(`${bus}${n}`)) n++;
+                                    next[bus] = n + 1;
+                                    return `${bus}${n}`;
+                                });
+                            })();
+
                             return (
                                 <div className="space-y-4">
+                                    {!isXcpng && anyScsi && (
+                                        <div className="grid grid-cols-2 gap-4" data-create-scsihw="">
+                                            <div>
+                                                <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
+                                                <select value={config.scsihw} onChange={e => setConfig({...config, scsihw: e.target.value})}
+                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                    {scsiControllers.map(sc => <option key={sc.value} value={sc.value}>{sc.label}</option>)}
+                                                </select>
+                                            </div>
+                                            {/* padded like the select beside it, so the line sits level with its text; a bottom padding of that size has no rule in the shell */}
+                                            <p className="text-xs text-gray-500 self-end py-1.5">{t('scsiControllerAllDisks')}</p>
+                                        </div>
+                                    )}
                                     {/* MK: Primary Disk with ALL options */}
                                     <div className="p-4 bg-proxmox-dark/50 rounded-lg border border-proxmox-border">
                                         <h4 className="text-sm font-medium text-white mb-3">{isXcpng ? (t('virtualDisk') || 'Virtual Disk') : `${t('primaryDisk') || 'Disk'} 0 (${config.disk_type}0)`}</h4>
@@ -809,8 +1135,8 @@
                                             </div>
                                             <div className="col-span-2">
                                                 <label className="block text-xs text-gray-400 mb-1">{t('storage')}</label>
-                                                <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value, disk_format: ''})}
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${stepErrors.storage ? 'border-red-500' : 'border-proxmox-border'}`}>
                                                     {diskStorages.map(s => (
                                                         <option key={s.storage} value={s.storage}>
                                                             {s.storage} ({s.type})
@@ -818,23 +1144,20 @@
                                                     ))}
                                                 </select>
                                                 {renderStorageBar(config.storage)}
+                                                {storageErr}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
                                                 <input type="number" min="1" value={config.disk_size} onChange={e => setConfig({...config, disk_size: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('disk_size')}`} />
+                                                {errLine('disk_size')}
                                             </div>
                                         </div>
                                         <div className="grid grid-cols-4 gap-3 mb-3">
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('format')}</label>
-                                                {(() => { const fmts = getAllowedFormats(config.storage); return (
-                                                <select value={fmts.length === 1 ? '' : config.disk_format} onChange={e => setConfig({...config, disk_format: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm"
-                                                    disabled={fmts.length === 1}>
-                                                    <option value="">{fmts.length === 1 ? fmts[0].toUpperCase() : (t('storageDefault') || 'Default')}</option>
-                                                    {fmts.length > 1 && fmts.map(f => <option key={f} value={f}>{f === 'raw' ? 'Raw' : f === 'qcow2' ? 'QCOW2' : 'VMDK'}</option>)}
-                                                </select>); })()}
+                                                {renderFormatSelect(config.storage, config.disk_format, v => setConfig({...config, disk_format: v}),
+                                                    'w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm')}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('cache')}</label>
@@ -847,27 +1170,13 @@
                                                     <option value="none">{t('none') || 'None'}</option>
                                                 </select>
                                             </div>
-                                            {config.disk_type === 'scsi' && (
-                                                <div>
-                                                    <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
-                                                    <select value={config.scsihw} onChange={e => setConfig({...config, scsihw: e.target.value})}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
-                                                        {scsiControllers.map(sc => <option key={sc.value} value={sc.value}>{sc.label}</option>)}
-                                                    </select>
-                                                </div>
-                                            )}
                                         </div>
                                         <div className="flex flex-wrap gap-4">
                                             <label className="flex items-center gap-2 text-xs text-gray-300">
                                                 <input type="checkbox" checked={config.disk_discard} onChange={e => setConfig({...config, disk_discard: e.target.checked})} className="rounded" />
                                                 {t('discard')} (TRIM)
                                             </label>
-                                            {config.disk_type === 'scsi' && (
-                                                <label className="flex items-center gap-2 text-xs text-gray-300">
-                                                    <input type="checkbox" checked={config.disk_iothread} onChange={e => setConfig({...config, disk_iothread: e.target.checked})} className="rounded" />
-                                                    {t('ioThread')}
-                                                </label>
-                                            )}
+                                            {renderIoThread(config.disk_type, config.disk_iothread, on => setConfig({...config, disk_iothread: on}))}
                                             {/* LW Nov 2026 - VirtIO Block has no SSD emulation, PVE refuses the create with it */}
                                             {config.disk_type !== 'virtio' && (
                                                 <label className="flex items-center gap-2 text-xs text-gray-300">
@@ -884,7 +1193,7 @@
                                     {config.additional_disks.map((disk, idx) => (
                                         <div key={idx} className="p-4 bg-proxmox-dark/50 rounded-lg border border-proxmox-border">
                                             <div className="flex items-center justify-between mb-3">
-                                                <h4 className="text-sm font-medium text-white">{t('disk') || 'Disk'} {idx + 1} ({disk.type}{idx + 1})</h4>
+                                                <h4 className="text-sm font-medium text-white">{t('disk') || 'Disk'} {idx + 1} ({extraSlots[idx]})</h4>
                                                 <button onClick={() => setConfig({...config, additional_disks: config.additional_disks.filter((_, i) => i !== idx)})}
                                                     className="p-1 text-red-400 hover:bg-red-500/20 rounded">
                                                     <Icons.Trash2 className="w-4 h-4" />
@@ -906,15 +1215,15 @@
                                                 </div>
                                                 <div className="col-span-2">
                                                     <label className="block text-xs text-gray-400 mb-1">{t('storage')}</label>
-                                                    <select value={disk.storage} onChange={e => {
+                                                    <select value={disk.storage || config.storage} onChange={e => {
                                                         const newDisks = [...config.additional_disks];
-                                                        newDisks[idx] = {...disk, storage: e.target.value};
+                                                        newDisks[idx] = {...disk, storage: e.target.value, format: ''};
                                                         setConfig({...config, additional_disks: newDisks});
                                                     }}
                                                         className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage} ({s.type})</option>)}
                                                     </select>
-                                                    {renderStorageBar(disk.storage)}
+                                                    {renderStorageBar(disk.storage || config.storage)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -923,23 +1232,18 @@
                                                         newDisks[idx] = {...disk, size: e.target.value};
                                                         setConfig({...config, additional_disks: newDisks});
                                                     }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`disk${idx}_size`)}`} />
+                                                    {errLine(`disk${idx}_size`)}
                                                 </div>
                                             </div>
                                             <div className="grid grid-cols-4 gap-3 mb-3">
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('format')}</label>
-                                                    {(() => { const fmts = getAllowedFormats(disk.storage); return (
-                                                    <select value={fmts.length === 1 ? '' : (disk.format || '')} onChange={e => {
+                                                    {renderFormatSelect(disk.storage || config.storage, disk.format, v => {
                                                         const newDisks = [...config.additional_disks];
-                                                        newDisks[idx] = {...disk, format: e.target.value};
+                                                        newDisks[idx] = {...disk, format: v};
                                                         setConfig({...config, additional_disks: newDisks});
-                                                    }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm"
-                                                        disabled={fmts.length === 1}>
-                                                        <option value="">{fmts.length === 1 ? fmts[0].toUpperCase() : (t('storageDefault') || 'Default')}</option>
-                                                        {fmts.length > 1 && fmts.map(f => <option key={f} value={f}>{f === 'raw' ? 'Raw' : f === 'qcow2' ? 'QCOW2' : 'VMDK'}</option>)}
-                                                    </select>); })()}
+                                                    }, 'w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('cache')}</label>
@@ -956,22 +1260,6 @@
                                                         <option value="none">{t('none') || 'None'}</option>
                                                     </select>
                                                 </div>
-                                                {disk.type === 'scsi' && (
-                                                    <div>
-                                                        <label className="block text-xs text-gray-400 mb-1">{t('scsiController')}</label>
-                                                        <select value={disk.scsihw || config.scsihw} onChange={e => {
-                                                            const newDisks = [...config.additional_disks];
-                                                            newDisks[idx] = {...disk, scsihw: e.target.value};
-                                                            setConfig({...config, additional_disks: newDisks});
-                                                        }}
-                                                            className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
-                                                            <option value="virtio-scsi-pci">VirtIO SCSI</option>
-                                                            <option value="virtio-scsi-single">VirtIO Single</option>
-                                                            <option value="lsi">LSI 53C895A</option>
-                                                            <option value="megasas">MegaRAID SAS</option>
-                                                        </select>
-                                                    </div>
-                                                )}
                                             </div>
                                             <div className="flex flex-wrap gap-4">
                                                 <label className="flex items-center gap-2 text-xs text-gray-300">
@@ -982,16 +1270,11 @@
                                                     }} className="rounded" />
                                                     {t('discard')} (TRIM)
                                                 </label>
-                                                {disk.type === 'scsi' && (
-                                                    <label className="flex items-center gap-2 text-xs text-gray-300">
-                                                        <input type="checkbox" checked={disk.iothread !== false} onChange={e => {
-                                                            const newDisks = [...config.additional_disks];
-                                                            newDisks[idx] = {...disk, iothread: e.target.checked};
-                                                            setConfig({...config, additional_disks: newDisks});
-                                                        }} className="rounded" />
-                                                        {t('ioThread')}
-                                                    </label>
-                                                )}
+                                                {renderIoThread(disk.type || 'scsi', disk.iothread !== false, on => {
+                                                    const newDisks = [...config.additional_disks];
+                                                    newDisks[idx] = {...disk, iothread: on};
+                                                    setConfig({...config, additional_disks: newDisks});
+                                                })}
                                                 {disk.type !== 'virtio' && (
                                                     <label className="flex items-center gap-2 text-xs text-gray-300">
                                                         <input type="checkbox" checked={disk.ssd || false} onChange={e => {
@@ -1056,18 +1339,20 @@
                                             <label className="block text-sm text-gray-400 mb-1">{t('vlanTag')}</label>
                                             <input type="text" value={config.net_tag} onChange={e => setConfig({...config, net_tag: e.target.value})}
                                                 placeholder={t('vlanExample')}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_tag')}`} />
+                                            {errLine('net_tag')}
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">{t('macAddress') || 'MAC Address'}</label>
                                             <input type="text" value={config.net_macaddr} onChange={e => setConfig({...config, net_macaddr: e.target.value})}
                                                 placeholder={t('autoGenerate') || 'Auto-generate (leave empty)'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_macaddr')}`} />
+                                            {errLine('net_macaddr')}
                                         </div>
                                     </div>
                                     
-                                    {/* MK: Advanced Network Options */}
-                                    <details className="group">
+                                    {/* MK: Advanced Network Options (open while one of them is refused) */}
+                                    <details className="group" open={stepErrors.net_mtu || stepErrors.net_rate ? true : undefined}>
                                         <summary className="flex items-center justify-between cursor-pointer p-3 bg-green-500/10 border border-green-500/30 rounded-lg hover:bg-green-500/20">
                                             <span className="text-sm font-medium text-green-400">{t('advancedNetwork') || 'Advanced Network'}</span>
                                             <Icons.ChevronDown className="w-4 h-4 text-green-400 group-open:rotate-180 transition-transform" />
@@ -1078,13 +1363,16 @@
                                                     <label className="block text-sm text-gray-400 mb-1">MTU</label>
                                                     <input type="number" min="1" max="65520" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
                                                         placeholder={t('inheritBridge') || 'Inherit from bridge'}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                        className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_mtu')}`} />
+                                                    {errLine('net_mtu')}
                                                 </div>
                                                 <div>
-                                                    <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit'} (MB/s)</label>
+                                                    {/* rateLimit carries its unit already */}
+                                                    <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit (MB/s)'}</label>
                                                     <input type="number" min="0" step="0.1" value={config.net_rate} onChange={e => setConfig({...config, net_rate: e.target.value})}
                                                         placeholder={t('unlimited') || 'Unlimited'}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                        className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_rate')}`} />
+                                                    {errLine('net_rate')}
                                                 </div>
                                             </div>
                                             <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1131,8 +1419,10 @@
                                             <label className="block text-sm text-gray-400 mb-1">{t('cpuType')}</label>
                                             <select value={config.cpu} onChange={e => setConfig({...config, cpu: e.target.value})}
                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                {cpuTypes.map(cpu => <option key={cpu} value={cpu}>{cpu}</option>)}
+                                                {/* the start value stays offered when the cluster's list lacks it */}
+                                                {(cpuTypes.includes(config.cpu) ? cpuTypes : [config.cpu, ...cpuTypes]).map(cpu => <option key={cpu} value={cpu}>{cpu}</option>)}
                                             </select>
+                                            <p className="text-xs text-gray-500 mt-1">{t('cpuHostHint')}</p>
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">BIOS</label>
@@ -1159,19 +1449,16 @@
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div>
                                                     <label className="block text-sm text-gray-400 mb-1">{t('efiDiskStorage')}</label>
-                                                    <select value={config.efi_storage || config.storage} onChange={e => setConfig({...config, efi_storage: e.target.value})}
+                                                    <select value={config.efi_storage || config.storage} onChange={e => setConfig({...config, efi_storage: e.target.value, efi_format: ''})}
                                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage}</option>)}
                                                     </select>
                                                 </div>
                                                 <div>
-                                                    {/* #678 — EFI disk format (raw/qcow2), like Proxmox; '' keeps the storage default */}
+                                                    {/* #678 - EFI disk format, like Proxmox: what the storage takes, qcow2 preselected where it does */}
                                                     <label className="block text-sm text-gray-400 mb-1">{t('format') || 'Format'}</label>
-                                                    <select value={config.efi_format || ''} onChange={e => setConfig({...config, efi_format: e.target.value})}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                        <option value="">{t('storageDefault') || 'Storage default'}</option>
-                                                        {getAllowedFormats(config.efi_storage || config.storage).map(f => <option key={f} value={f}>{f}</option>)}
-                                                    </select>
+                                                    {renderFormatSelect(config.efi_storage || config.storage, config.efi_format, v => setConfig({...config, efi_format: v}),
+                                                        'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white')}
                                                 </div>
                                             </div>
                                             <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1194,7 +1481,7 @@
                                             <div className="grid grid-cols-2 gap-4">
                                                 <div>
                                                     <label className="block text-sm text-gray-400 mb-1">{t('tpmStorage')}</label>
-                                                    <select value={config.tpm_storage} onChange={e => setConfig({...config, tpm_storage: e.target.value})}
+                                                    <select value={config.tpm_storage} onChange={e => setConfig({...config, tpm_storage: e.target.value, tpm_format: ''})}
                                                         className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
                                                         {diskStorages.map(s => <option key={s.storage} value={s.storage}>{s.storage}</option>)}
                                                     </select>
@@ -1208,13 +1495,10 @@
                                                     </select>
                                                 </div>
                                                 <div>
-                                                    {/* #678 — TPM state format, same optional format= as the EFI disk */}
+                                                    {/* #678 - TPM state format, picked the same way as the EFI disk's */}
                                                     <label className="block text-sm text-gray-400 mb-1">{t('format') || 'Format'}</label>
-                                                    <select value={config.tpm_format || ''} onChange={e => setConfig({...config, tpm_format: e.target.value})}
-                                                        className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
-                                                        <option value="">{t('storageDefault') || 'Storage default'}</option>
-                                                        {getAllowedFormats(config.tpm_storage).map(f => <option key={f} value={f}>{f}</option>)}
-                                                    </select>
+                                                    {renderFormatSelect(config.tpm_storage, config.tpm_format, v => setConfig({...config, tpm_format: v}),
+                                                        'w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white')}
                                                 </div>
                                             </div>
                                         )}
@@ -1248,23 +1532,7 @@
                                         </div>
                                     </div>
                                     {/* MK: High Availability Section */}
-                                    <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
-                                            <label className="flex items-center gap-2 text-sm text-gray-300">
-                                                <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked})} className="rounded" />
-                                                {t('enableHa') || 'Add to Proxmox Native HA'}
-                                            </label>
-                                        </div>
-                                        {config.ha_enabled && (
-                                            <div>
-                                                <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
-                                                <input type="text" value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})}
-                                                    placeholder={t('defaultGroup') || 'Default group (leave empty)'}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                            </div>
-                                        )}
-                                    </div>
+                                    {renderHaSection()}
                                     
                                     <div className="space-y-2">
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
@@ -1300,15 +1568,16 @@
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">CT ID</label>
                                             <input type="number" value={config.vmid} onChange={e => setConfig({...config, vmid: e.target.value})}
-                                                placeholder={nextVmid ? `Nächste: ${nextVmid}` : ''}
+                                                placeholder={nextVmid ? `${t('next')}: ${nextVmid}` : ''}
                                                 className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                         </div>
                                     </div>
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">Hostname</label>
-                                        <input type="text" value={config.name} onChange={e => setConfig({...config, name: e.target.value})}
+                                        <input type="text" value={config.name} onChange={e => { setConfig({...config, name: e.target.value}); if (stepErrors.name) setStepErrors({}); }}
                                             placeholder="my-container"
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                            className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('name')}`} />
+                                        {errLine('name')}
                                     </div>
                                 </div>
                             );
@@ -1318,16 +1587,29 @@
                                     <div>
                                         <label className="block text-sm text-gray-400 mb-1">Template</label>
                                         <select value={config.template} onChange={e => setConfig({...config, template: e.target.value})}
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white">
+                                            className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('template')}`}>
                                             <option value="">{t('selectTemplate')}</option>
                                             {templateList.filter(tpl => tpl.type === 'lxc').map(tpl => <option key={tpl.volid} value={tpl.volid}>{tpl.name}</option>)}
                                         </select>
+                                        {errLine('template')}
                                     </div>
-                                    <div>
-                                        <label className="block text-sm text-gray-400 mb-1">{t('rootPassword')}</label>
-                                        <input type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})}
-                                            placeholder="••••••••"
-                                            className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                    {/* LW Dec 2026 - PVE takes a root password of 5 characters or more and asks for it
+                                        twice; a typo in a masked field locked root out of a container without a key */}
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('rootPassword')}</label>
+                                            <input type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})}
+                                                placeholder="••••••••"
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('password')}`} />
+                                            {errLine('password')}
+                                        </div>
+                                        <div>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('confirmPassword')}</label>
+                                            <input type="password" value={pwConfirm} onChange={e => setPwConfirm(e.target.value)}
+                                                data-create-pw-confirm="" autoComplete="new-password"
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('password_confirm')}`} />
+                                            {errLine('password_confirm')}
+                                        </div>
                                     </div>
                                     
                                     {/* SSH Public Keys */}
@@ -1389,7 +1671,7 @@
                                                 value={config.memoryUnit === 'GB' ? (config.memory / 1024) : config.memory} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, memory: config.memoryUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, memory: Math.round(config.memoryUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.memoryUnit || 'MB'} onChange={e => setConfig({...config, memoryUnit: e.target.value})}
@@ -1403,13 +1685,14 @@
                                         </p>
                                     </div>
                                     <div>
-                                        <label className="block text-sm text-gray-400 mb-1">{t('swapMemory')}</label>
+                                        {/* no unit in the label, the select next to the field has it */}
+                                        <label className="block text-sm text-gray-400 mb-1">{t('swap')}</label>
                                         <div className="flex gap-2">
                                             <input type="number" min={config.swapUnit === 'GB' ? 0 : 0} step={config.swapUnit === 'GB' ? 0.25 : 64} 
                                                 value={config.swapUnit === 'GB' ? (config.swap / 1024) : config.swap} 
                                                 onChange={e => {
                                                     const val = parseFloat(e.target.value) || 0;
-                                                    setConfig({...config, swap: config.swapUnit === 'GB' ? Math.round(val * 1024) : val});
+                                                    setConfig({...config, swap: Math.round(config.swapUnit === 'GB' ? val * 1024 : val)});
                                                 }}
                                                 className="flex-1 px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
                                             <select value={config.swapUnit || 'MB'} onChange={e => setConfig({...config, swapUnit: e.target.value})}
@@ -1455,7 +1738,7 @@
                                             <div className="col-span-2">
                                                 <label className="block text-xs text-gray-400 mb-1">Storage</label>
                                                 <select value={config.storage} onChange={e => setConfig({...config, storage: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${stepErrors.storage ? 'border-red-500' : 'border-proxmox-border'}`}>
                                                     {storageList.map(s => (
                                                         <option key={s.storage} value={s.storage}>
                                                             {s.storage} ({s.type || 'storage'})
@@ -1463,11 +1746,13 @@
                                                     ))}
                                                 </select>
                                                 {renderLxcStorageBar(config.storage)}
+                                                {storageErr}
                                             </div>
                                             <div>
                                                 <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
                                                 <input type="number" min="1" value={config.disk_size} onChange={e => setConfig({...config, disk_size: e.target.value})}
-                                                    className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                    className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('disk_size')}`} />
+                                                {errLine('disk_size')}
                                             </div>
                                         </div>
                                     </div>
@@ -1485,7 +1770,7 @@
                                             <div className="grid grid-cols-4 gap-3">
                                                 <div className="col-span-2">
                                                     <label className="block text-xs text-gray-400 mb-1">Storage</label>
-                                                    <select value={mp.storage} onChange={e => {
+                                                    <select value={mp.storage || config.storage} onChange={e => {
                                                         const newMps = [...config.additional_disks];
                                                         newMps[idx] = {...mp, storage: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
@@ -1493,7 +1778,7 @@
                                                         className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm">
                                                         {storageList.map(s => <option key={s.storage} value={s.storage}>{s.storage} ({s.type || 'storage'})</option>)}
                                                     </select>
-                                                    {renderLxcStorageBar(mp.storage)}
+                                                    {renderLxcStorageBar(mp.storage || config.storage)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('size')} (GB)</label>
@@ -1502,7 +1787,8 @@
                                                         newMps[idx] = {...mp, size: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`disk${idx}_size`)}`} />
+                                                    {errLine(`disk${idx}_size`)}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">{t('path') || 'Path'}</label>
@@ -1512,29 +1798,43 @@
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
                                                         placeholder="/mnt/data"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder(`mp${idx}_path`)}`} />
+                                                    {errLine(`mp${idx}_path`)}
                                                 </div>
                                             </div>
-                                            {/* NS May 2026 — PVE 9.2 mountpoint extras. idmap = inline uid/gid
-                                                mapping, format like 'u 0 100000 65536' (uid, host_id, len);
-                                                keepattrs = preserve xattr/setuid bits on snapshot + backup.
-                                                Pre-9.2 clusters silently ignore both; backend gates the emit. */}
+                                            {/* LW Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of
+                                                every backup without backup=1, and its own dialog ticks the box for a new one */}
+                                            <label className="flex items-center gap-2 mt-3 text-xs text-gray-300 cursor-pointer" title={t('mountPointBackupHint')}>
+                                                <input type="checkbox" checked={mp.backup !== false} data-create-mp-backup={idx}
+                                                    onChange={e => {
+                                                        const newMps = [...config.additional_disks];
+                                                        newMps[idx] = {...mp, backup: e.target.checked};
+                                                        setConfig({...config, additional_disks: newMps});
+                                                    }} className="rounded" />
+                                                {t('backup')} <span className="text-gray-500">({t('mountPointBackupHint')})</span>
+                                            </label>
+                                            {/* NS May 2026 - mountpoint extras of pve-container.
+                                                LW Dec 2026 - idmap is PVE's per mount point map (type:container:disk:count, or
+                                                passthrough), not lxc.idmap's host ranges; keepattrs makes the volume take owner
+                                                and mode of the directory it is mounted on. keepattrs came with pve-container
+                                                6.1.2, idmap with 6.1.6; the server refuses them on an older node and says so. */}
                                             <div className="grid grid-cols-2 gap-3 mt-3 pt-3 border-t border-proxmox-border">
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">
-                                                        idmap <span className="text-[10px] text-gray-500">PVE 9.2+</span>
+                                                        idmap <span className="text-[10px] text-gray-500">pve-container 6.1.6+</span>
                                                     </label>
                                                     <input type="text" value={mp.idmap || ''} onChange={e => {
                                                         const newMps = [...config.additional_disks];
                                                         newMps[idx] = {...mp, idmap: e.target.value};
                                                         setConfig({...config, additional_disks: newMps});
                                                     }}
-                                                        placeholder="u 0 100000 65536"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm font-mono" />
+                                                        placeholder="u:1000:1000:1;g:1000:1000:1"
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm font-mono ${errBorder(`mp${idx}_idmap`)}`} />
+                                                    {errLine(`mp${idx}_idmap`) || <p className="text-[10px] text-gray-500 mt-1">{t('mountPointIdmapHint')}</p>}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">
-                                                        keepattrs <span className="text-[10px] text-gray-500">PVE 9.2+</span>
+                                                        keepattrs <span className="text-[10px] text-gray-500">pve-container 6.1.2+</span>
                                                     </label>
                                                     <label className="flex items-center gap-2 cursor-pointer pt-1.5">
                                                         <input type="checkbox"
@@ -1545,7 +1845,7 @@
                                                                 setConfig({...config, additional_disks: newMps});
                                                             }}
                                                             className="rounded border-proxmox-border bg-proxmox-darker" />
-                                                        <span className="text-xs text-gray-300">preserve xattrs / suid on snapshot &amp; backup</span>
+                                                        <span className="text-xs text-gray-300">{t('mountPointKeepattrs')}</span>
                                                     </label>
                                                 </div>
                                             </div>
@@ -1553,7 +1853,7 @@
                                     ))}
 
                                     {/* MK: Add Mount Point Button */}
-                                    <button onClick={() => setConfig({...config, additional_disks: [...config.additional_disks, {storage: config.storage, size: '8', path: '/mnt/data' + config.additional_disks.length}]})}
+                                    <button onClick={() => setConfig({...config, additional_disks: [...config.additional_disks, {storage: config.storage, size: '8', path: '/mnt/data' + config.additional_disks.length, backup: true}]})}
                                         className="w-full px-4 py-2 border-2 border-dashed border-proxmox-border rounded-lg text-gray-400 hover:text-white hover:border-proxmox-orange transition-colors">
                                         + {t('addMountPoint') || 'Add Mount Point'}
                                     </button>
@@ -1591,29 +1891,34 @@
                                             <label className="block text-sm text-gray-400 mb-1">VLAN Tag</label>
                                             <input type="text" value={config.net_tag} onChange={e => setConfig({...config, net_tag: e.target.value})}
                                                 placeholder={t('optional') || 'optional'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_tag')}`} />
+                                            {errLine('net_tag')}
                                         </div>
                                     </div>
                                     
                                     {/* MK: Advanced Network for LXC */}
                                     <div className="grid grid-cols-3 gap-4">
                                         <div>
+                                            {/* 'auto' as PVE writes it: the long text was cut off in a third of the row */}
                                             <label className="block text-sm text-gray-400 mb-1">{t('macAddress') || 'MAC Address'}</label>
                                             <input type="text" value={config.net_macaddr} onChange={e => setConfig({...config, net_macaddr: e.target.value})}
-                                                placeholder={t('autoGenerate') || 'Auto-generate'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                placeholder={t('macAuto')} title={t('autoGenerate')}
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_macaddr')}`} />
+                                            {errLine('net_macaddr')}
                                         </div>
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">MTU</label>
-                                            <input type="number" min="1" max="65520" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
+                                            <input type="number" min="64" max="65535" value={config.net_mtu} onChange={e => setConfig({...config, net_mtu: e.target.value})}
                                                 placeholder={t('inheritBridge') || 'Inherit'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_mtu')}`} />
+                                            {errLine('net_mtu')}
                                         </div>
                                         <div>
-                                            <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit'} (MB/s)</label>
+                                            <label className="block text-sm text-gray-400 mb-1">{t('rateLimit') || 'Rate Limit (MB/s)'}</label>
                                             <input type="number" min="0" step="0.1" value={config.net_rate} onChange={e => setConfig({...config, net_rate: e.target.value})}
                                                 placeholder={t('unlimited') || 'Unlimited'}
-                                                className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
+                                                className={`w-full px-3 py-2 bg-proxmox-dark border rounded-lg text-white ${errBorder('net_rate')}`} />
+                                            {errLine('net_rate')}
                                         </div>
                                     </div>
                                     
@@ -1637,13 +1942,15 @@
                                                     <label className="block text-xs text-gray-400 mb-1">{t('ipAddress') || 'IP Address'}</label>
                                                     <input type="text" value={config.net_ip} onChange={e => setConfig({...config, net_ip: e.target.value})}
                                                         placeholder="192.168.1.100/24"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_ip')}`} />
+                                                    {errLine('net_ip')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">Gateway</label>
                                                     <input type="text" value={config.net_gw} onChange={e => setConfig({...config, net_gw: e.target.value})}
                                                         placeholder="192.168.1.1"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_gw')}`} />
+                                                    {errLine('net_gw')}
                                                 </div>
                                             </div>
                                         )}
@@ -1670,13 +1977,15 @@
                                                     <label className="block text-xs text-gray-400 mb-1">{t('ipAddress') || 'IP Address'}</label>
                                                     <input type="text" value={config.net_ip6} onChange={e => setConfig({...config, net_ip6: e.target.value})}
                                                         placeholder="2001:db8::100/64"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_ip6')}`} />
+                                                    {errLine('net_ip6')}
                                                 </div>
                                                 <div>
                                                     <label className="block text-xs text-gray-400 mb-1">Gateway</label>
                                                     <input type="text" value={config.net_gw6} onChange={e => setConfig({...config, net_gw6: e.target.value})}
                                                         placeholder="2001:db8::1"
-                                                        className="w-full px-2 py-1.5 bg-proxmox-dark border border-proxmox-border rounded text-white text-sm" />
+                                                        className={`w-full px-2 py-1.5 bg-proxmox-dark border rounded text-white text-sm ${errBorder('net_gw6')}`} />
+                                                    {errLine('net_gw6')}
                                                 </div>
                                             </div>
                                         )}
@@ -1699,42 +2008,46 @@
                             return (
                                 <div className="space-y-4">
                                     {/* MK: High Availability Section for LXC */}
-                                    <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <h4 className="text-sm font-medium text-red-400">{t('highAvailability') || 'High Availability'}</h4>
-                                            <label className="flex items-center gap-2 text-sm text-gray-300">
-                                                <input type="checkbox" checked={config.ha_enabled} onChange={e => setConfig({...config, ha_enabled: e.target.checked})} className="rounded" />
-                                                {t('enableHa') || 'Add to Proxmox Native HA'}
-                                            </label>
-                                        </div>
-                                        {config.ha_enabled && (
-                                            <div>
-                                                <label className="block text-sm text-gray-400 mb-1">{t('haGroup') || 'HA Group'}</label>
-                                                <input type="text" value={config.ha_group} onChange={e => setConfig({...config, ha_group: e.target.value})}
-                                                    placeholder={t('defaultGroup') || 'Default group (leave empty)'}
-                                                    className="w-full px-3 py-2 bg-proxmox-dark border border-proxmox-border rounded-lg text-white" />
-                                            </div>
-                                        )}
-                                    </div>
+                                    {renderHaSection()}
                                     
                                     {/* Container Options */}
                                     <div className="space-y-2">
+                                        {/* LW Dec 2026 - nesting and keyctl are for unprivileged containers: greyed out and
+                                            cleared for a privileged one, as in PVE's wizard (any flag there is root@pam's).
+                                            keyctl and FUSE are flags PVE lets only root@pam set */}
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.unprivileged} onChange={e => setConfig({...config, unprivileged: e.target.checked})} className="rounded" />
+                                            <input type="checkbox" checked={config.unprivileged} onChange={e => {
+                                                const on = e.target.checked;
+                                                setConfig({...config, unprivileged: on, nesting: on && config.nesting, keyctl: on && config.keyctl});
+                                            }} className="rounded" />
                                             Unprivileged Container ({t('recommended') || 'recommended'})
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.nesting} onChange={e => setConfig({...config, nesting: e.target.checked})} className="rounded" />
-                                            Nesting ({t('dockerSupport') || 'Docker support'})
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged ? '' : 'opacity-60'}`} data-create-ct-flag="nesting">
+                                            <input type="checkbox" checked={config.unprivileged && config.nesting} disabled={!config.unprivileged}
+                                                onChange={e => setConfig({...config, nesting: e.target.checked})} className="rounded" />
+                                            Nesting ({config.unprivileged ? (t('dockerSupport') || 'Docker support') : t('ctFeatUnprivilegedOnly')})
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.keyctl} onChange={e => setConfig({...config, keyctl: e.target.checked})} className="rounded" />
-                                            keyctl ({t('keyctlDesc') || 'required for Docker in unprivileged LXC'})
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${config.unprivileged && !rootRefused ? '' : 'opacity-60'}`} data-create-ct-flag="keyctl">
+                                            <input type="checkbox" checked={config.unprivileged && config.keyctl && !rootRefused} disabled={!config.unprivileged || !!rootRefused}
+                                                onChange={e => setConfig({...config, keyctl: e.target.checked})} className="rounded" />
+                                            keyctl ({config.unprivileged ? (t('keyctlDesc') || 'required for Docker in unprivileged LXC') : t('ctFeatUnprivilegedOnly')})
+                                            <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
-                                        <label className="flex items-center gap-2 text-sm text-gray-300">
-                                            <input type="checkbox" checked={config.fuse} onChange={e => setConfig({...config, fuse: e.target.checked})} className="rounded" />
+                                        <label className={`flex items-center gap-2 text-sm text-gray-300 ${rootRefused ? 'opacity-60' : ''}`} data-create-ct-flag="fuse">
+                                            <input type="checkbox" checked={config.fuse && !rootRefused} disabled={!!rootRefused}
+                                                onChange={e => setConfig({...config, fuse: e.target.checked})} className="rounded" />
                                             FUSE ({t('fuseDesc') || 'allow FUSE mounts inside container'})
+                                            <span className="text-[10px] px-1.5 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium" title={t('ctFeaturesRootOnly')}>root@pam</span>
                                         </label>
+                                        {!config.unprivileged && config.fuse && !rootRefused && (
+                                            <p className="text-xs text-gray-500" data-create-ct-privileged="">{t('ctFeaturesRootPrivileged')}</p>
+                                        )}
+                                        {rootRefused && (
+                                            <div className="p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-xs text-yellow-300 flex items-start gap-2" data-create-ct-root={rootRefused}>
+                                                <Icons.Lock className="w-4 h-4 shrink-0 mt-0.5" />
+                                                <span>{t('ctFeaturesRootRule')} {pveRootReasonText(t, rootRefused)}</span>
+                                            </div>
+                                        )}
                                         <label className="flex items-center gap-2 text-sm text-gray-300">
                                             <input type="checkbox" checked={config.onboot} onChange={e => setConfig({...config, onboot: e.target.checked})} className="rounded" />
                                             {t('startOnBoot')}
@@ -1813,8 +2126,10 @@
                                 </div>
                             )}
 
-                            {/* Steps as a numbered stepper, corporate flat style */}
-                            <div className="corp-vm-stepper">
+                            {/* Steps as a numbered stepper, corporate flat style. LW Dec 2026 - it wraps: six
+                                steps are wider than the dialog (857 of 758 px in English), and the scroll bar is
+                                hidden, so the last one read '6' even while it was the step open */}
+                            <div className="corp-vm-stepper" style={{ flexWrap: 'wrap', rowGap: '6px' }} data-create-stepper="">
                                 {steps.map((step, idx) => {
                                     const cls = idx === activeStep ? 'active' : (idx < activeStep ? 'done' : 'todo');
                                     return (
@@ -1833,12 +2148,18 @@
                             </div>
 
                             <div className="corp-vm-modal-body" style={{ minHeight: '320px' }}>
-                                {storageList.length === 0 && config.node && (
+                                {!storageLoaded && config.node && (
                                     <p style={{ fontSize: '11.5px', color: 'var(--corp-text-muted)', margin: '0 0 12px' }}>
                                         {t('loadingStorage') || 'Loading storage list...'} ({t('node') || 'Node'}: {config.node})
                                     </p>
                                 )}
+                                {storageLoaded && storageList.length === 0 && !isXcpng && (
+                                    <p data-create-no-storage="" style={{ fontSize: '11.5px', color: 'var(--corp-warning, #efc006)', margin: '0 0 12px' }}>
+                                        {(t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node)}
+                                    </p>
+                                )}
                                 {renderStepContent()}
+                                {renderCreateError()}
                             </div>
 
                             {/* NS May 2026 — Cancel left, Back+Next right.
@@ -1847,11 +2168,14 @@
                                 <button onClick={onClose} className="corp-vm-btn corp-vm-btn-ghost">
                                     {t('cancel') || 'Cancel'}
                                 </button>
-                                <div style={{ display: 'flex', gap: '8px' }}>
+                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                    {activeStep === steps.length - 1 && createWhy && (
+                                        <span data-create-why="" style={{ fontSize: '11.5px', color: 'var(--corp-text-muted, #728b9a)', maxWidth: '320px', textAlign: 'right' }}>{createWhy}</span>
+                                    )}
                                     <button
                                         onClick={() => setActiveStep(Math.max(0, activeStep - 1))}
                                         disabled={activeStep === 0}
-                                        className="corp-vm-btn corp-vm-btn-ghost"
+                                        className="corp-vm-btn corp-vm-btn-ghost disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                         {t('back') || 'Back'}
                                     </button>
@@ -1865,8 +2189,8 @@
                                     ) : (
                                         <button
                                             onClick={handleCreate}
-                                            disabled={loading || (!isQemu && !config.template) || ctNeedsCredential}
-                                            title={ctNeedsCredential ? t('ctCredentialRequired') : undefined}
+                                            disabled={loading || !!createWhy}
+                                            title={createWhy || undefined}
                                             className="corp-vm-btn corp-vm-btn-create"
                                         >
                                             {loading && <Icons.RotateCw className="w-3.5 h-3.5" />}
@@ -1882,9 +2206,11 @@
 
             return (
                 <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
-                    <div className="w-full max-w-2xl bg-proxmox-card border border-proxmox-border shadow-2xl overflow-hidden rounded-xl animate-scale-in">
+                    {/* LW Dec 2026 - no taller than the window: the step scrolls between header and footer.
+                        OVMF with TPM and HA made step 6 taller than 1000 px and Create unreachable */}
+                    <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-proxmox-card border border-proxmox-border shadow-2xl overflow-hidden rounded-xl animate-scale-in">
                         {/* Header */}
-                        <div className="flex items-center justify-between border-b border-proxmox-border bg-proxmox-dark px-6 py-4">
+                        <div className="flex-shrink-0 flex items-center justify-between border-b border-proxmox-border bg-proxmox-dark px-6 py-4">
                             <div className="flex items-center gap-3">
                                 <div className={`p-2 rounded-lg ${isQemu ? 'bg-blue-500/10' : 'bg-purple-500/10'}`}>
                                     {isQemu ? <Icons.VM /> : <Icons.Container />}
@@ -1908,16 +2234,23 @@
                         )}
 
                         {/* Debug info */}
-                        {storageList.length === 0 && config.node && (
+                        {!storageLoaded && config.node && (
                             <div className="px-6 pt-2">
                                 <p className="text-xs text-gray-500">
                                     {t('loadingStorage') || 'Lade Storage-Liste...'} (Node: {config.node})
                                 </p>
                             </div>
                         )}
+                        {storageLoaded && storageList.length === 0 && !isXcpng && (
+                            <div className="px-6 pt-2">
+                                <p className="text-xs text-yellow-400" data-create-no-storage="">
+                                    {(t(isQemu ? 'createNoDiskStorage' : 'createNoCtStorage') || '').replace('{node}', config.node)}
+                                </p>
+                            </div>
+                        )}
 
                         {/* Steps Navigation */}
-                        <div className="flex border-b border-proxmox-border bg-proxmox-dark/50">
+                        <div className="flex-shrink-0 flex border-b border-proxmox-border bg-proxmox-dark/50">
                             {steps.map((step, idx) => (
                                 <button
                                     key={step}
@@ -1934,17 +2267,21 @@
                         </div>
 
                         {/* Content */}
-                        <div className="p-6 min-h-[300px]">
+                        <div className="p-6 min-h-[300px] flex-1 overflow-y-auto" data-create-body="">
                             {renderStepContent()}
+                            {renderCreateError()}
                         </div>
 
                         {/* Footer */}
                         {/* NS May 2026 — Cancel left, Back+Next right (misclick safety) */}
-                        <div className="flex items-center justify-between px-6 py-4 border-t border-proxmox-border bg-proxmox-dark">
+                        <div className="flex-shrink-0 flex items-center justify-between px-6 py-4 border-t border-proxmox-border bg-proxmox-dark">
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">
                                 {t('cancel')}
                             </button>
-                            <div className="flex gap-3">
+                            <div className="flex items-center gap-3">
+                                {activeStep === steps.length - 1 && createWhy && (
+                                    <span data-create-why="" className="text-xs text-yellow-400 max-w-xs text-right">{createWhy}</span>
+                                )}
                                 <button
                                     onClick={() => setActiveStep(Math.max(0, activeStep - 1))}
                                     disabled={activeStep === 0}
@@ -1962,8 +2299,8 @@
                                 ) : (
                                     <button
                                         onClick={handleCreate}
-                                        disabled={loading || (!isQemu && !config.template) || ctNeedsCredential}
-                                        title={ctNeedsCredential ? t('ctCredentialRequired') : undefined}
+                                        disabled={loading || !!createWhy}
+                                        title={createWhy || undefined}
                                         className="flex items-center gap-2 px-4 py-2 bg-green-600 rounded-lg text-white hover:bg-green-700 disabled:opacity-50"
                                     >
                                         {loading && <Icons.RotateCw />}

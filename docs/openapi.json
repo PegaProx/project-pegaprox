@@ -13349,6 +13349,7 @@
           }
         },
         "summary": "Get available storage on a node",
+        "description": "Each Proxmox VE storage carries 'formats' ({supported, default}). With ?content=images,\nrootdir, iso, vztmpl, backup, snippets or import only the storages a new volume of that\ncontent can go to are listed: enabled, active and holding it. Another content is a 400.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16642,6 +16643,7 @@
           }
         },
         "summary": "Create a new VM on a node",
+        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the\nEFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create\ncomes back in 'warnings'. Without an HA group, a node whose create takes ha-managed gets\nha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection (its\nuser or API token), as on its HA routes.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16705,7 +16707,7 @@
           }
         },
         "summary": "Create a new container on a node",
-        "description": "The body needs a root password ('password', a non-empty string) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400. With only a key no root password is set.",
+        "description": "The body needs a root password ('password', 5 characters or more) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root\npassword is set.\nValues are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts\nthe rootfs and every mount point. Feature flags other than nesting, and any flag of a\nprivileged container, go through a root@pam login of the cluster or are a 403\nPVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.\nWithout an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that\nPVE checks Sys.Console on / for the cluster's connection, as on the VM create.",
         "parameters": [
           {
             "name": "cluster_id",

@@ -28,7 +28,7 @@ from _ocfs2_scripts import STOREID, ScriptNode, store_conf_v2
 from pegaprox.core import ocfs2_eval as E, ocfs2_flows as FL, ocfs2_offline
 
 DEV = f'/dev/disk/by-id/dm-uuid-mpath-{N.DATA}'
-RESULT = f'var/lib/pegaprox/ocfs2-fsck-{STOREID}.result'
+RESULT = f'var/lib/pegaprox-ocfs2/ocfs2-fsck-{STOREID}.result'
 
 # what fsck.ocfs2 1.8.8 printed on a lab node, the device and label put in for the fake's
 CHECK_OUT = f'''fsck.ocfs2 1.8.8

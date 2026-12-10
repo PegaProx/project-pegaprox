@@ -146,13 +146,13 @@ def _runs_new(r, gen, cfs_new):
     return bool(r.get('ok') and r.get('online') and r.get('configfs') == cfs_new and r.get('cluster_conf') == gen)
 
 
-def _undo_came(shells, d, came, fmt):
+def _undo_came(run, shells, d, came, fmt):
     """A node that came up meanwhile with the new threshold, taken back for a rollback: down
     again, the old files, up again. Left running, it would keep the new threshold while the
     others start with the old one, and o2net drops a node whose timeout differs."""
     def fn():
         bad = W.take_down(shells, d, came)
-        res = FL._install(shells, [n for n in came if n not in bad], files=_files(d, fmt))
+        res = FL._install(run, 'rollback', shells, [n for n in came if n not in bad], files=_files(d, fmt))
         bad.update({n: r.get('error') for n, r in res.items() if not r.get('ok')})
         res = W._start(shells, [n for n in came if n not in bad], d['name'])
         bad.update({n: r.get('error') for n, r in res.items() if not r.get('ok')})
@@ -212,8 +212,8 @@ def run_dead_time(run, plan):
         # every node: one whose answer got lost may hold the new files, and o2net drops a node
         # whose threshold differs
         trail.add('/etc/default/o2cb and domain.conf back as they were',
-                  FL._undo_install(shells, nodes, 'o2cb defaults', files=_files(d, fmt)))
-        res = FL._install(shells, nodes, files=_files(new, fmt))
+                  FL._undo_install(run, shells, nodes, 'o2cb defaults', files=_files(d, fmt)))
+        res = FL._install(run, step, shells, nodes, files=_files(new, fmt))
         FL._require(run, step, res, f'/etc/default/o2cb and domain.conf with threshold {threshold} written')
 
         step = 'check'
@@ -222,7 +222,8 @@ def run_dead_time(run, plan):
         came = sorted(n for n, r in res.items() if _runs_new(r, gen, cfs_new))
         if came:
             # taken back first: down again before the old files go back
-            trail.add(f"{', '.join(came)} down again and up with the old threshold", _undo_came(shells, d, came, fmt))
+            trail.add(f"{', '.join(came)} down again and up with the old threshold",
+                      _undo_came(run, shells, d, came, fmt))
         bad = _check(res, gen, want, cfs_old, cfs_new)
         if bad:
             raise nodejobs.StepFailed(step, '; '.join(f'{n}: {w}' for n, w in sorted(bad.items())))

@@ -13,7 +13,7 @@ through a real bash with stub commands:
   * a datastore switched off in /etc/pegaprox/ocfs2/reclaim, one not mounted or not on its
     map, one mounted read-only, one whose map takes no discard and one that hangs are left
     alone, each with its reason; without the reclaim file every datastore is on
-  * /var/lib/pegaprox/ocfs2-trim/<storeid>.state says what came of it, in keys of its own;
+  * /var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state says what came of it, in keys of its own;
     a .conf it cannot read fails that datastore only, a reclaim file it cannot read stops
     the run before anything is trimmed
 
@@ -26,7 +26,7 @@ import time
 
 import pytest
 
-from _ocfs2_node import DATA, dm_of, stub
+from _ocfs2_node import DATA, dirs, dm_of, stub
 from _ocfs2_scripts import PKG, STOREID, ScriptNode, store_conf_v2
 
 MP = f'/mnt/pve/{STOREID}'
@@ -57,7 +57,7 @@ def _trim(node, host='node1'):
 
 
 def _state(node, sid=STOREID):
-    with open(node.path(f'var/lib/pegaprox/ocfs2-trim/{sid}.state')) as fh:
+    with open(node.path(f'var/lib/pegaprox-ocfs2/ocfs2-trim/{sid}.state')) as fh:
         lines = fh.read().splitlines()
     assert [ln.split('=', 1)[0] for ln in lines] == STATE_KEYS, lines
     return dict(ln.split('=', 1) for ln in lines)
@@ -150,7 +150,7 @@ def test_a_reclaim_list_it_cannot_read_stops_the_run(node, text):
     node.f('etc/pegaprox/ocfs2/reclaim', text)
     out = _trim(node)
     assert out.returncode == 1 and 'nothing is trimmed' in out.stdout
-    assert node.called('fstrim') == [] and not os.path.exists(node.path('var/lib/pegaprox/ocfs2-trim'))
+    assert node.called('fstrim') == [] and not os.path.exists(node.path('var/lib/pegaprox-ocfs2/ocfs2-trim'))
 
 
 def test_a_mount_that_hangs_is_given_up_on(node, tmp_path):
@@ -324,3 +324,27 @@ def test_a_note_of_another_pass_counts_for_nothing(node):
     node.f(OPEN, f'FORMAT=1\nAT={NOW - 86400}\nNODE=node2\nPARTS=2\nFIRST=1\nDONE=1\n')
     assert _trim(node).returncode == 0 and _state(node)['RESULT'] == 'done-elsewhere'
     assert node.called('fstrim') == [] and _state(node)['DONE'] == ''
+
+
+def test_a_state_directory_another_user_can_change_takes_no_state_and_no_link_is_followed(node, tmp_path):
+    # another user who can change the state directory could swap the temporary file of the
+    # state for a link: the stand-in mktemp does that the moment the file is made
+    victim = tmp_path / 'victim'
+    victim.write_text('secret\n')
+    victim.chmod(0o600)
+    stub(node.bin, 'mktemp', f'''\
+        t=$("{node.real}/mktemp" "$@") || exit 1
+        rm -f -- "$t"
+        ln -s "{victim}" "$t"
+        echo "$t"
+    ''')
+    state = node.path(f'var/lib/pegaprox-ocfs2/ocfs2-trim/{STOREID}.state')
+    if os.path.exists(state):
+        os.unlink(state)
+    dirs(os.path.dirname(state))
+    os.chmod(node.path('var/lib/pegaprox-ocfs2'), 0o777)
+    out = _trim(node)
+    assert victim.read_text() == 'secret\n' and victim.stat().st_mode & 0o777 == 0o600
+    assert not os.path.exists(state)
+    assert ('/var/lib/pegaprox-ocfs2/ocfs2-trim or a directory above it can be changed by another user than root; '
+            f'the state of {STOREID} is not written there') in out.stdout

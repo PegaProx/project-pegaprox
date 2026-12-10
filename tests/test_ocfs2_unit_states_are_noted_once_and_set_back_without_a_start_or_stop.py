@@ -2,7 +2,7 @@
 on a made-up node, through a real bash and a stand-in systemctl.
 
 units-keep notes, the first time only, the unit file state of o2cb.service and whether
-ocfs2.service is masked in /var/lib/pegaprox/ocfs2-units-before. A unit systemd has no file
+ocfs2.service is masked in /var/lib/pegaprox-ocfs2/ocfs2-units-before. A unit systemd has no file
 of is noted as not installed, whether is-enabled says "not-found" or, as older systemd
 does, nothing at all. A state that cannot be told, a note that is a link or not as the step
 writes it, stops the action and writes nothing.
@@ -22,10 +22,10 @@ import os
 import pytest
 
 from pegaprox.core import ocfs2_steps as T
-from _ocfs2_node import stub
+from _ocfs2_node import dirs, stub
 from _ocfs2_scripts import ScriptNode
 
-NOTE = 'var/lib/pegaprox/ocfs2-units-before'
+NOTE = 'var/lib/pegaprox-ocfs2/ocfs2-units-before'
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_the_note_is_taken_once_and_a_later_keep_leaves_the_first_one(node):
     res = _run(node, T.units(['units-keep']))
     assert res['ok'] and res['actions'][0]['detail'] == 'kept before: o2cb.service enabled, ocfs2.service masked'
     assert node.read(NOTE) == 'o2cb.service=enabled\nocfs2.service=masked\n'
-    assert not [f for f in os.listdir(node.path('var/lib/pegaprox')) if f.startswith('.ocfs2-units-')]
+    assert not [f for f in os.listdir(node.path('var/lib/pegaprox-ocfs2')) if f.startswith('.ocfs2-units-')]
     _no_start_or_stop(node)
 
 
@@ -114,7 +114,7 @@ def test_a_state_systemd_does_not_tell_writes_no_note(node):
 def test_a_note_that_is_a_link_or_not_as_written_stops_the_keep(node, tmp_path):
     elsewhere = tmp_path / 'elsewhere'
     elsewhere.write_text('o2cb.service=enabled\nocfs2.service=masked\n')
-    os.makedirs(node.path('var/lib/pegaprox'), exist_ok=True)
+    dirs(node.path('var/lib/pegaprox-ocfs2'))
     os.symlink(str(elsewhere), node.path(NOTE))
     res = _run(node, T.units(['units-keep']))
     assert not res['ok'] and 'symbolic link' in res['error'], res
@@ -239,7 +239,7 @@ def test_a_note_not_as_written_changes_nothing(node, text):
 def test_a_note_that_is_a_link_changes_nothing(node, tmp_path):
     elsewhere = tmp_path / 'elsewhere'
     elsewhere.write_text('o2cb.service=enabled\nocfs2.service=masked\n')
-    os.makedirs(node.path('var/lib/pegaprox'), exist_ok=True)
+    dirs(node.path('var/lib/pegaprox-ocfs2'))
     os.symlink(str(elsewhere), node.path(NOTE))
     res = _run(node, T.units(['units-restore']))
     assert not res['ok'] and 'not a plain file' in res['error'], res

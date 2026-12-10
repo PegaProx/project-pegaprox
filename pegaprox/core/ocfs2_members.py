@@ -1173,10 +1173,11 @@ def _switch_member(run, trail, shells, node, d_from, d_to, gone, back_gone, brok
     state, why = _member_state(res, d_from, d_to)
     if state == 'other':
         raise nodejobs.StepFailed(step, f'{node}: {why}')
-    got = ocfs2_flows._install(shells, [node], files=_files_for(d_from, d_to))[node]
+    got = ocfs2_flows._install(run, step, shells, [node], files=_files_for(d_from, d_to))[node]
     if state == 'old':
         # pushed before the register: one that fails after it still gets the old set back
-        trail.add(f'{node} back on the node set before', _undo_member(shells, node, d_from, d_to, back_gone, broken))
+        trail.add(f'{node} back on the node set before',
+                  _undo_member(run, shells, node, d_from, d_to, back_gone, broken))
     if not got.get('ok'):
         raise nodejobs.StepFailed(step, f"{node}: the node files could not be written: {got.get('error')}")
     if state == 'new':
@@ -1192,10 +1193,10 @@ def _switch_member(run, trail, shells, node, d_from, d_to, gone, back_gone, brok
     run.log(step, 'ok', f"{node} runs the new node set ({res['post']['regions']} regions running)")
 
 
-def _undo_member(shells, node, d_from, d_to, gone, broken):
+def _undo_member(run, shells, node, d_from, d_to, gone, broken):
     def fn():
         try:
-            got = ocfs2_flows._install(shells, [node], files=_files_for(d_to, d_from))[node]
+            got = ocfs2_flows._install(run, 'rollback', shells, [node], files=_files_for(d_to, d_from))[node]
             if not got.get('ok'):
                 raise nodejobs.StepFailed('rollback', f"{node}: node files: {got.get('error')}")
             res = ocfs2_flows._on(shells, [node], _member_call(d_to, d_from, gone))[node]
@@ -1374,7 +1375,7 @@ def _settle(run, shells, nodes, d):
         left = f"domain.conf keeps the hashes of both node sets on every node ({getattr(e, 'message', str(e))})"
         run.log('settle', 'failed', left)
         return left
-    res = ocfs2_flows._install(shells, nodes, files=files)
+    res = ocfs2_flows._install(run, 'settle', shells, nodes, files=files)
     bad = sorted(n for n, r in res.items() if not r.get('ok'))
     if bad:
         left = (f"domain.conf keeps the hashes of both node sets on {', '.join(bad)}: they mount with either, and the "
@@ -1409,7 +1410,7 @@ def _strip_node(run, shells, node, d, b):
     sids = sorted(s['storeid'] for s in d['datastores'])
     paths = sorted(set(ocfs2_files.bundle_files(b)) | set(ocfs2_files.NODE_FILES)
                    | {ocfs2_files.datastore_conf_path(s) for s in sids})
-    res = ocfs2_flows._install(shells, [node], releases=paths, fstab_remove=sids, fstab_orig=True)[node]
+    res = ocfs2_flows._install(run, step, shells, [node], releases=paths, fstab_remove=sids, fstab_orig=True)[node]
     if res.get('ok'):
         run.log(step, 'ok', f'PegaProx files removed from {node}, kept originals back')
         foreign = sorted({e['key'] for e in res.get('entries') or () if e['result'] == 'foreign'})
@@ -1529,8 +1530,8 @@ def run_node_add(run, plan):
                                               held=d.get('held') or [], fmt=plan.ctx['fmt']))
         files[ocfs2_files.RECLAIM_CONF] = ocfs2_files.reclaim_conf(d['datastores'])
         written = sorted(files)
-        res = ocfs2_flows._install(shells, [node], files=files)
-        trail.add(f'node files removed from {node}, originals back', _undo_release(shells, node, written))
+        res = ocfs2_flows._install(run, step, shells, [node], files=files)
+        trail.add(f'node files removed from {node}, originals back', _undo_release(run, shells, node, written))
         ocfs2_flows._require(run, step, res, f'{len(files)} node files written')
 
         step = 'units'
@@ -1806,12 +1807,12 @@ def run_node_remove(run, plan):
         nodejobs.close_all(shells)
 
 
-def _undo_release(shells, node, paths):
+def _undo_release(run, shells, node, paths):
     """The files a job wrote on `node` released: the originals it kept come back, the rest
     goes, and a file it never got to write (the package's /etc/default/o2cb on a write that
     failed) stays as it is."""
     def fn():
-        res = ocfs2_flows._install(shells, [node], releases=sorted(paths))[node]
+        res = ocfs2_flows._install(run, 'rollback', shells, [node], releases=sorted(paths))[node]
         if not res.get('ok'):
             raise nodejobs.StepFailed('rollback', f"node files on {node}: {res.get('error')}")
     return fn

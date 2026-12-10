@@ -104,20 +104,28 @@ SLOW_ACTIONS = ('start', 'restart', 'enable-now', 'o2cb-stop')
 O2CB_STOP_BUDGET = 60 + 300 + 60 + 10
 # units-restore: a mask or unmask, then perhaps an enable or a disable, 60 s each
 UNITS_RESTORE_BUDGET = 60 + 60 + 20
+# MK Dec 2026 - the node state PegaProx keeps on a node, in a directory of its own that root
+# alone can change (root:root 0755, the installer makes it). Up to node bundle 12 it lay in
+# /var/lib/pegaprox, which the PegaProx package gives its service user: on a node that runs the
+# package too, that user could put a link where root writes a file, or a file where root reads
+# one. The installer moves what is there once; a step reads the old place only while root
+# alone can change it
+STATE_DIR = '/var/lib/pegaprox-ocfs2'
+OLD_STATE_DIR = '/var/lib/pegaprox'
 # where units-keep notes o2cb.service and ocfs2.service as they were before the first domain
-UNITS_KEPT = '/var/lib/pegaprox/ocfs2-units-before'
+UNITS_KEPT = f'{STATE_DIR}/ocfs2-units-before'
 # leave-hold writes it and the node scripts start and mount nothing while it is there; in
 # /run, so a reboot clears it
 MAINT_MARKER = '/run/pegaprox/ocfs2-maint'
 # the gate's note that it asked HA for maintenance; ha-maint-release lifts that maintenance
-HA_MARKER = '/var/lib/pegaprox/ocfs2-ha-maint'
+HA_MARKER = f'{STATE_DIR}/ocfs2-ha-maint'
 # what the node scripts and steps keep for the status and their own next run; state-discard
 # takes it off a node the domain leaves. The logs and the SAN note stay, as the packages and
 # the iSCSI records they tell of do
-STATE_FILES = ('/var/lib/pegaprox/ocfs2-trim/<storeid>.state', '/var/lib/pegaprox/ocfs2-fsck-<storeid>.result',
+STATE_FILES = (f'{STATE_DIR}/ocfs2-trim/<storeid>.state', f'{STATE_DIR}/ocfs2-fsck-<storeid>.result',
                '/run/pegaprox-ocfs2/hbwatch', '/run/pegaprox-ocfs2-retry.stamp', MAINT_MARKER,
                '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid')
-KEPT_RECORDS = ('/var/lib/pegaprox/ocfs2-san-added', '/var/log/pegaprox/ocfs2-fsck-<storeid>.log',
+KEPT_RECORDS = (f'{STATE_DIR}/ocfs2-san-added', '/var/log/pegaprox/ocfs2-fsck-<storeid>.log',
                 '/var/log/pegaprox-ocfs2-apt.log')
 # ha-manager gets 30 s, the marker and the answer the rest
 HA_RELEASE_BUDGET = 50
@@ -285,6 +293,75 @@ _sb() {
     return 1
   fi
   SB=$(_safe "$SB")
+}
+'''),
+    ('state', r'''# the node state of PegaProx (STATE_DIR, node bundle 13): a file is written only into a
+# directory that root alone can change, and so can every directory above it, and read only
+# from one. On a node whose installer has not moved it yet, the same name in /var/lib/pegaprox
+# counts while root alone can change that
+STATE=$ROOT/var/lib/pegaprox-ocfs2
+OLD_STATE=$ROOT/var/lib/pegaprox
+# each directory from the root down to $1 one and no link, root's, not writable by group or
+# others. Under a test root its owner stands for root, and the directories above that root
+# are not looked at
+# shellcheck disable=SC2317,SC2329 # a step that reads no state leaves it be
+_root_only() {
+  local cur=$ROOT owner=0 part how
+  local -a parts
+  if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+  IFS=/ read -r -a parts <<< "${1#"$ROOT"}"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    cur=$cur/$part
+    if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+    how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+    if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+  done
+}
+# the nearest directory of $1 that is there, or a link on the way, passes _root_only before
+# mkdir -p makes the rest below it, so no directory is made through a link another user put
+# there. A file in the way is left to mkdir -p, which makes nothing past it
+# shellcheck disable=SC2317,SC2329 # a step that writes no state leaves it be
+_root_only_up() {
+  local d=$1
+  while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+  [ "$d" = "$ROOT" ] || _root_only "$d"
+}
+# AT: where the node keeps $1, a path in the state directory: there, or else the same name in
+# /var/lib/pegaprox while root alone can change that; empty for none. UNSAFE: $1 is there, but
+# in a directory another user can change, which is no state either and wants a look
+AT=
+UNSAFE=
+# shellcheck disable=SC2317,SC2329,SC2034 # a step that only reads leaves UNSAFE be
+_at() {
+  local o=$OLD_STATE${1#"$STATE"}
+  AT=; UNSAFE=
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    if _root_only "${1%/*}"; then AT=$1; else UNSAFE=$1; fi
+  elif { [ -e "$o" ] || [ -L "$o" ]; } && _root_only "${o%/*}"; then
+    AT=$o
+  fi
+  return 0
+}
+# $2 into the state file $1, whole: written and made 0644 through the one descriptor of the
+# file mktemp made, then renamed into place. Where root alone can change the directory, the
+# name mktemp gave stays its file until root renames it; WHY says why it was not written
+# shellcheck disable=SC2317,SC2329,SC2034 # WHY is the step's
+_put() {
+  local d=${1%/*} tmp
+  if _root_only_up "$d"; then mkdir -p -- "$d" 2>/dev/null || true; fi
+  if ! _root_only "$d"; then
+    WHY="${d#"$ROOT"} or a directory above it can be changed by another user than root; nothing is written there"
+    return 1
+  fi
+  tmp=$(mktemp "$d/.${1##*/}.XXXXXX" 2>/dev/null) || { WHY="no temporary file in ${d#"$ROOT"}"; return 1; }
+  if { printf '%s' "$2" >&3 && chmod 0644 /proc/self/fd/3; } 3> "$tmp"; then
+    sync -- "$tmp" 2>/dev/null || true
+    mv -f -T -- "$tmp" "$1" && return 0
+  fi
+  rm -f -- "$tmp"
+  WHY="${1#"$ROOT"} could not be written"
+  return 1
 }
 '''),
     ('mounted', r'''_mounted() {
@@ -814,15 +891,15 @@ HELD=$ROOT/run/pegaprox-ocfs2/o2cb-50-pegaprox.conf
 STOPPABLE=$ROOT/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf
 # what panic_on_oops and panic were before the first apply; on disk, so a teardown after a
 # reboot still knows them
-KEPT=$ROOT/var/lib/pegaprox/ocfs2-sysctl-before
+KEPT=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-sysctl-before
 # the same for o2cb.service's unit file state and whether ocfs2.service was masked
-UNITS_KEPT=$ROOT/var/lib/pegaprox/ocfs2-units-before
+UNITS_KEPT=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-units-before
 # while it is there the node left its domain: retry, gate and the mount units hold back
 MAINT=$ROOT/run/pegaprox/ocfs2-maint
 # the gate notes here that it asked HA for maintenance of this node
-HA_MARK=$ROOT/var/lib/pegaprox/ocfs2-ha-maint
+HA_MARK=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-ha-maint
 # what the trim, fsck, watch, retry and apt runs keep; state-discard takes it along
-TRIM_DIR=$ROOT/var/lib/pegaprox/ocfs2-trim
+TRIM_DIR=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-trim
 WATCH_DIR=$ROOT/run/pegaprox-ocfs2
 APT_RC=$ROOT/run/pegaprox-ocfs2-apt.rc
 APT_PID=$ROOT/run/pegaprox-ocfs2-apt.pid
@@ -891,21 +968,21 @@ _no_file() {
 }
 WHY=
 _kernel() { local v=; IFS= read -r v 2>/dev/null < "$ROOT/proc/sys/kernel/$1" || true; printf '%s' "$v"; }
+# a note in a directory another user can change is none, and says so
+_unsafe() { WHY="${UNSAFE#"$ROOT"} is in a directory another user than root can change; it is not read"; }
 _keep_sysctl() {
-  local a b tmp
+  local a b
   # a later apply finds the first one's values in place: those are the node's own
-  [ ! -L "$KEPT" ] || { WHY="${KEPT#"$ROOT"} is a symbolic link"; return 1; }
-  [ ! -e "$KEPT" ] || return 0
+  _at "$KEPT"
+  [ -z "$UNSAFE" ] || { _unsafe; return 1; }
+  if [ -n "$AT" ]; then
+    [ ! -L "$AT" ] || { WHY="${AT#"$ROOT"} is a symbolic link"; return 1; }
+    return 0
+  fi
   a=$(_kernel panic_on_oops); b=$(_kernel panic)
   { [[ $a =~ ^-?[0-9]{1,10}$ ]] && [[ $b =~ ^-?[0-9]{1,10}$ ]]; } || { WHY="panic_on_oops and panic could not be read"; return 1; }
-  mkdir -p -- "${KEPT%/*}"
-  tmp=$(mktemp "${KEPT%/*}/.ocfs2-sysctl-XXXXXX") || { WHY="no temporary file next to ${KEPT#"$ROOT"}"; return 1; }
   # errexit does not hold inside _act: a short write would become the baseline for good
-  if ! printf 'panic_on_oops=%s\npanic=%s\n' "$a" "$b" > "$tmp" || ! mv -f -T -- "$tmp" "$KEPT"; then
-    rm -f -- "$tmp"
-    WHY="${KEPT#"$ROOT"} could not be written"
-    return 1
-  fi
+  _put "$KEPT" "panic_on_oops=$a"$'\n'"panic=$b"$'\n'
 }
 # the unit file state of $1 as is-enabled names it, not-installed where systemd has no file
 # of it; a failure where neither can be told
@@ -920,13 +997,14 @@ _file_state() {
   fi
   echo not-installed
 }
-# UNITS_KEPT read strictly into K_O2CB and K_OCFS2: its two lines in their order, nothing more
+# the note of the units ($1, where _at found it) read strictly into K_O2CB and K_OCFS2: its
+# two lines in their order, nothing more
 K_O2CB=
 K_OCFS2=
 _units_kept() {
-  local line k v n=0
+  local f=$1 line k v n=0
   K_O2CB=; K_OCFS2=
-  [[ -f $UNITS_KEPT && ! -L $UNITS_KEPT ]] || { WHY="${UNITS_KEPT#"$ROOT"} is not a plain file"; return 1; }
+  [[ -f $f && ! -L $f ]] || { WHY="${f#"$ROOT"} is not a plain file"; return 1; }
   while IFS= read -r line; do
     n=$((n + 1))
     k=${line%%=*}; v=${line#*=}
@@ -934,9 +1012,9 @@ _units_kept() {
       1:o2cb.service) [[ $v =~ ^[a-z][a-z-]{0,30}$ ]] && K_O2CB=$v ;;
       2:ocfs2.service) [[ $v =~ ^(masked|unmasked)$ ]] && K_OCFS2=$v ;;
       *) false ;;
-    esac || { WHY="${UNITS_KEPT#"$ROOT"} is not as this step writes it"; return 1; }
-  done < "$UNITS_KEPT"
-  [[ -n $K_O2CB && -n $K_OCFS2 ]] || { WHY="${UNITS_KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+    esac || { WHY="${f#"$ROOT"} is not as this step writes it"; return 1; }
+  done < "$f"
+  [[ -n $K_O2CB && -n $K_OCFS2 ]] || { WHY="${f#"$ROOT"} is not as this step writes it"; return 1; }
 }
 _act() {
   local v u s
@@ -954,47 +1032,43 @@ _act() {
     sysctl-restore)
       # removing the file changes nothing until the next boot: the node gets its own
       # values back now
-      if [ ! -e "$KEPT" ] && [ ! -L "$KEPT" ]; then _ok "nothing kept"; return 0; fi
-      [[ -f $KEPT && ! -L $KEPT ]] || { WHY="${KEPT#"$ROOT"} is not a plain file"; return 1; }
+      _at "$KEPT"
+      [ -z "$UNSAFE" ] || { _unsafe; return 1; }
+      if [ -z "$AT" ]; then _ok "nothing kept"; return 0; fi
+      [[ -f $AT && ! -L $AT ]] || { WHY="${AT#"$ROOT"} is not a plain file"; return 1; }
       local k line n=0 oops='' pan=''
       while IFS= read -r line; do
         n=$((n + 1))
         k=${line%%=*}; v=${line#*=}
-        { [ "$n" -le 2 ] && [[ $v =~ ^-?[0-9]{1,10}$ ]]; } || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+        { [ "$n" -le 2 ] && [[ $v =~ ^-?[0-9]{1,10}$ ]]; } || { WHY="${AT#"$ROOT"} is not as this step writes it"; return 1; }
         case $k in
           panic_on_oops) [ -z "$oops" ] && oops=$v ;;
           panic) [ -z "$pan" ] && pan=$v ;;
           *) false ;;
-        esac || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
-      done < "$KEPT"
-      [[ -n $oops && -n $pan ]] || { WHY="${KEPT#"$ROOT"} is not as this step writes it"; return 1; }
+        esac || { WHY="${AT#"$ROOT"} is not as this step writes it"; return 1; }
+      done < "$AT"
+      [[ -n $oops && -n $pan ]] || { WHY="${AT#"$ROOT"} is not as this step writes it"; return 1; }
       if ! { printf '%s\n' "$oops" > "$ROOT/proc/sys/kernel/panic_on_oops" && printf '%s\n' "$pan" > "$ROOT/proc/sys/kernel/panic"; }; then
         WHY="panic_on_oops and panic could not be set back"
         return 1
       fi
-      rm -f -- "$KEPT"
+      rm -f -- "$AT"
       _ok "panic_on_oops $oops, panic $pan" ;;
     units-keep)
       # the first record stays: a later one would only see what PegaProx set up itself
-      [ ! -L "$UNITS_KEPT" ] || { WHY="${UNITS_KEPT#"$ROOT"} is a symbolic link"; return 1; }
-      if [ -e "$UNITS_KEPT" ]; then
-        _units_kept || return 1
+      _at "$UNITS_KEPT"
+      [ -z "$UNSAFE" ] || { _unsafe; return 1; }
+      if [ -n "$AT" ]; then
+        [ ! -L "$AT" ] || { WHY="${AT#"$ROOT"} is a symbolic link"; return 1; }
+        _units_kept "$AT" || return 1
         _ok "kept before: o2cb.service $K_O2CB, ocfs2.service $K_OCFS2"
         return 0
       fi
-      local o m tmp
+      local o m
       o=$(_file_state o2cb.service) || { WHY="the unit file state of o2cb.service could not be read"; return 1; }
       m=$(_file_state ocfs2.service) || { WHY="whether ocfs2.service is masked could not be read"; return 1; }
       if [ "$m" = masked ]; then m=masked; else m=unmasked; fi
-      mkdir -p -- "${UNITS_KEPT%/*}"
-      tmp=$(mktemp "${UNITS_KEPT%/*}/.ocfs2-units-XXXXXX") || { WHY="no temporary file next to ${UNITS_KEPT#"$ROOT"}"; return 1; }
-      if ! printf 'o2cb.service=%s\nocfs2.service=%s\n' "$o" "$m" > "$tmp"; then
-        rm -f -- "$tmp"
-        WHY="${UNITS_KEPT#"$ROOT"} could not be written"
-        return 1
-      fi
-      sync -- "$tmp" 2>/dev/null || true
-      mv -f -T -- "$tmp" "$UNITS_KEPT" || { rm -f -- "$tmp"; WHY="${UNITS_KEPT#"$ROOT"} could not be written"; return 1; }
+      _put "$UNITS_KEPT" "o2cb.service=$o"$'\n'"ocfs2.service=$m"$'\n' || return 1
       _ok "o2cb.service $o, ocfs2.service $m" ;;
     units-restore)
       # never a start or a stop: o2cb is enabled where it was enabled and disabled where it
@@ -1002,8 +1076,10 @@ _act() {
       # again only where it was masked. With nothing kept (a domain from before the record,
       # a node cleaned already) ocfs2.service ends unmasked and o2cb stays as it is
       local was=kept
-      if [ -e "$UNITS_KEPT" ] || [ -L "$UNITS_KEPT" ]; then
-        _units_kept || return 1
+      _at "$UNITS_KEPT"
+      [ -z "$UNSAFE" ] || { _unsafe; return 1; }
+      if [ -n "$AT" ]; then
+        _units_kept "$AT" || return 1
       else
         was=nothing; K_O2CB=; K_OCFS2=unmasked
       fi
@@ -1032,7 +1108,7 @@ _act() {
           return 1
         fi
       fi
-      rm -f -- "$UNITS_KEPT" || { WHY="${UNITS_KEPT#"$ROOT"} could not be removed"; return 1; }
+      if [ -n "$AT" ]; then rm -f -- "$AT" || { WHY="${AT#"$ROOT"} could not be removed"; return 1; }; fi
       if [ "$was" = kept ]; then _ok "o2cb.service $K_O2CB, ocfs2.service $K_OCFS2"; else _ok "nothing kept"; fi ;;
     o2cb-stop)
       _o2cb_stop || return 1
@@ -1126,7 +1202,9 @@ _act() {
       _ok released ;;
     ha-maint-release)
       local node
-      if [ ! -e "$HA_MARK" ] && [ ! -L "$HA_MARK" ]; then _ok "no marker"; return 0; fi
+      _at "$HA_MARK"
+      [ -z "$UNSAFE" ] || { _unsafe; WHY="$WHY; the HA maintenance stays"; return 1; }
+      if [ -z "$AT" ]; then _ok "no marker"; return 0; fi
       node=$(hostname -s 2>/dev/null || true)
       [[ $node =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || { WHY="the short host name of this node is not one Proxmox VE takes"; return 1; }
       _bounded 30 ha-manager crm-command node-maintenance disable "$node"
@@ -1135,25 +1213,34 @@ _act() {
         WHY="ha-manager node-maintenance disable ended with exit $RC; the marker stays"
         return 1
       fi
-      rm -f -- "$HA_MARK" || { WHY="HA maintenance is lifted, but ${HA_MARK#"$ROOT"} could not be removed"; return 1; }
+      rm -f -- "$AT" || { WHY="HA maintenance is lifted, but ${AT#"$ROOT"} could not be removed"; return 1; }
       _ok lifted ;;
     state-discard)
       # the domain leaves this node for good: what the runs kept for the status goes with it,
-      # or a later domain here reads an old trim, fsck or watch as its own
-      local f n=0
-      local -a gone=("$TRIM_DIR"/*.state "$ROOT"/var/lib/pegaprox/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch"
-                     "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT")
+      # or a later domain here reads an old trim, fsck or watch as its own. Also what an older
+      # node bundle left in /var/lib/pegaprox
+      local f n=0 left=0
+      local -a gone=("$TRIM_DIR"/*.state "$OLD_STATE"/ocfs2-trim/*.state "$STATE"/ocfs2-fsck-*.result
+                     "$OLD_STATE"/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch" "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT")
       # an install that still runs keeps its two: the next one waits for it by them
       [ ! -s "$APT_RC" ] || gone+=("$APT_RC" "$APT_PID")
       for f in "${gone[@]}"; do
         [ -e "$f" ] || [ -L "$f" ] || continue
         [ ! -L "${f%/*}" ] || { WHY="${f%/*}"; WHY="${WHY#"$ROOT"} is a symbolic link"; return 1; }
+        # a file goes only where nobody but root can swap its directory for a link to another
+        # one: the old trim states stay where another user can change /var/lib/pegaprox
+        if ! _root_only "${f%/*/*}"; then left=$((left + 1)); continue; fi
         rm -f -- "$f" || { WHY="${f#"$ROOT"} could not be removed"; return 1; }
         n=$((n + 1))
       done
       rmdir -- "$TRIM_DIR" 2>/dev/null || true
+      rmdir -- "$OLD_STATE/ocfs2-trim" 2>/dev/null || true
       rmdir -- "$WATCH_DIR" 2>/dev/null || true
-      _ok "$n removed" ;;
+      if [ "$left" = 0 ]; then
+        _ok "$n removed"
+      else
+        _ok "$n removed, $left left below a directory another user than root can change"
+      fi ;;
     *:*)
       v=${A%%:*}; u=${A#*:}
       if [ "$u" = pegaprox-ocfs2-san.service ] && { [ "$v" = stop ] || [ "$v" = restart ]; }; then
@@ -2119,13 +2206,20 @@ while :; do
   sleep 3
 done
 if [ "${#added[@]}" -gt 0 ]; then
-  NOTE=$ROOT/var/lib/pegaprox/ocfs2-san-added
-  mkdir -p -- "${NOTE%/*}"
-  tmp=$(mktemp "${NOTE%/*}/.ocfs2-san-XXXXXX") || _fail "no temporary file next to ${NOTE#"$ROOT"}"
-  if ! { if [ -f "$NOTE" ]; then cat -- "$NOTE"; fi; printf '%s\n' "${added[@]}"; } > "$tmp" || ! mv -f -T -- "$tmp" "$NOTE"; then
-    rm -f -- "$tmp"
-    _fail "${NOTE#"$ROOT"} could not be written"
+  # what this node had added before, then what it added now; a note an older node bundle left
+  # in /var/lib/pegaprox comes along and goes from there
+  NOTE=$STATE/ocfs2-san-added
+  _at "$NOTE"
+  [ -z "$UNSAFE" ] || _fail "${UNSAFE#"$ROOT"} is in a directory another user than root can change"
+  text=
+  if [ -n "$AT" ]; then
+    [[ -f $AT && ! -L $AT ]] || _fail "${AT#"$ROOT"} is not a plain file"
+    text=$(cat -- "$AT") || _fail "${AT#"$ROOT"} cannot be read"
+    [ -z "$text" ] || text+=$'\n'
   fi
+  for a in "${added[@]}"; do text+=$a$'\n'; done
+  _put "$NOTE" "$text" || _fail "$WHY"
+  [ -z "$AT" ] || [ "$AT" = "$NOTE" ] || rm -f -- "$AT"
 fi
 for w in "${wwids[@]}"; do _map "$w"; done
 [ "$short" = 0 ] || _fail "not every LUN of the domain has its paths on this node"
@@ -2266,7 +2360,8 @@ _fs_state() {
     rec=$(printf '%s' "$OUT" | sed -n 's/^[[:space:]]*Recovery => Pid: -\{0,1\}[0-9]\{1,10\}[[:space:]]*Nodes: \(.*\)$/\1/p' | head -n 1)
     [ -n "$u" ] && FSUUID=$u
     rec=${rec//,/ }
-    if [ "$rec" = None ] || [ -z "$rec" ]; then
+    # only the kernel's own None is none: a Recovery line not there or not read stays unknown
+    if [ "$rec" = None ]; then
       RECOVERY=none
     elif [[ $rec =~ ^[0-9]{1,3}( [0-9]{1,3}){0,63}$ ]]; then
       RECOVERY=$rec
@@ -2636,7 +2731,7 @@ case $ID in domain|bundle) _refuse "$ID is no datastore id" ;; esac
 MP=/mnt/pve/$ID
 UNIT=pegaprox-ocfs2-fsck@$ID.service
 CONF=/etc/pegaprox/ocfs2/$ID.conf
-RESULT=/var/lib/pegaprox/ocfs2-fsck-$ID.result
+RESULT=$STATE/ocfs2-fsck-$ID.result
 FLOG=/var/log/pegaprox/ocfs2-fsck-$ID.log
 # the active state of the fsck unit in one word; unknown when systemctl gives none
 _state() {
@@ -2717,14 +2812,17 @@ case ${DOC[ACTION]} in
     _end ok 0 ;;
   status)
     printf 'unit %s\n' "$(_state)"
-    if [ -f "$ROOT$RESULT" ] && [ ! -L "$ROOT$RESULT" ]; then
+    # a result in a directory another user than root can change is none: that user could
+    # have put it there (STATE=done with the hold's id, which the hold tells anyone)
+    _at "$RESULT"
+    if [ -n "$AT" ] && [ -f "$AT" ] && [ ! -L "$AT" ]; then
       n=0
       while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
-        [ "$n" -le 16 ] || _fail "$RESULT is longer than the fsck unit writes it"
-        [[ $line =~ ^[A-Z][A-Z0-9_]{0,31}=[[:print:]]{0,__REASON_MAX__}$ ]] || _fail "line $n of $RESULT is none the fsck unit writes"
+        [ "$n" -le 16 ] || _fail "${AT#"$ROOT"} is longer than the fsck unit writes it"
+        [[ $line =~ ^[A-Z][A-Z0-9_]{0,31}=[[:print:]]{0,__REASON_MAX__}$ ]] || _fail "line $n of ${AT#"$ROOT"} is none the fsck unit writes"
         printf 'result %s\n' "$line"
-      done < <(head -c 4096 -- "$ROOT$RESULT")
+      done < <(head -c 4096 -- "$AT")
     else
       printf 'noresult\n'
     fi
@@ -3210,19 +3308,19 @@ _USES = {
     'mkfs': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
     'superblock': ('rx_wwid', 'dm', 'sb'),
     'region': ('rx_wwid', 'rx_cluster', 'dm', 'sb'),
-    'units': ('rx_storeid', 'sc'),
+    'units': ('rx_storeid', 'sc', 'state'),
     'mount': ('rx_wwid', 'rx_storeid', 'sc', 'dm', 'mounted'),
     'probe': ('rx_storeid', 'mounted'),
     'verify': ('rx_cluster',),
     'apt': ('rx_pkg',),
     'member': ('rx_cluster', 'dm', 'sb'),
     'slotwatch': ('rx_cluster', 'dm'),
-    'san-setup': ('rx_wwid', 'dm'),
+    'san-setup': ('rx_wwid', 'dm', 'state'),
     'reach': (),
     'grow': ('rx_wwid', 'rx_storeid', 'dm', 'dlmfs', 'orphan'),
     'clone': ('rx_storeid', 'mounted'),
     'locks': ('rx_wwid', 'rx_storeid', 'dm'),
-    'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm', 'dlmfs'),
+    'fsck': ('rx_wwid', 'rx_storeid', 'sc', 'dm', 'dlmfs', 'state'),
     'slots': ('rx_wwid', 'rx_cluster', 'rx_storeid', 'dm', 'sb', 'dlmfs'),
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),

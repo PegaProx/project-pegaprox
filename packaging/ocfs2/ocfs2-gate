@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 12
+# PegaProx OCFS2 node bundle 13
 #
 # pegaprox-ocfs2-gate.service: runs after the SAN unit, o2cb and every datastore unit,
 # whatever became of them, and before pve-ha-lrm and pve-guests. It requires nothing: when
@@ -7,7 +7,7 @@
 #
 #   a datastore not mounted   the node goes into HA maintenance, so HA does not start a
 #                             guest here that cannot run, and the marker
-#                             /var/lib/pegaprox/ocfs2-ha-maint says PegaProx set it
+#                             /var/lib/pegaprox-ocfs2/ocfs2-ha-maint says PegaProx set it
 #   all mounted               with the marker, and the O_DIRECT probe passing on every
 #                             mount, the maintenance is lifted and the marker goes
 #
@@ -31,7 +31,7 @@ QUORUM_WAIT=90
 CONFIRM_WAIT=60
 case ${PEGAPROX_OCFS2_WAIT:-} in ''|*[!0-9]*) ;; *) QUORUM_WAIT=$((10#$PEGAPROX_OCFS2_WAIT)); CONFIRM_WAIT=$QUORUM_WAIT ;; esac
 CONF_DIR=$ROOT/etc/pegaprox/ocfs2
-MARK=$ROOT/var/lib/pegaprox/ocfs2-ha-maint
+MARK=$ROOT/var/lib/pegaprox-ocfs2/ocfs2-ha-maint
 
 WWID_RX='^[0-9A-Za-z][0-9A-Za-z._:-]{1,127}$'
 STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
@@ -42,6 +42,36 @@ NODE_RX='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
 MAINT=$ROOT/run/pegaprox/ocfs2-maint
 
 log() { printf 'pegaprox-ocfs2-gate: %s\n' "$*"; }
+
+# The marker goes only into a directory that root alone can change, and so can every
+# directory above it, and counts only there: another user who could (the service user of a
+# PegaProx package on this node owns /var/lib/pegaprox, where it lay up to node bundle 12)
+# would put a link where root writes it, or a marker that has the gate lift a maintenance
+# someone else set. Under a test root its owner stands for root, and the directories above
+# that root are not looked at
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+# the nearest directory of $1 that is there, or a link on the way, passes root_only before
+# mkdir -p makes the rest below it: what it makes is then root's alone, and no directory is
+# made through a link another user put there. A file in the way is left to mkdir -p, which
+# makes nothing past it
+root_only_up() {
+    local d=$1
+    while [ "$d" != "$ROOT" ] && [ ! -L "$d" ] && [ ! -d "$d" ] && [ "${d%/*}" != "$d" ]; do d=${d%/*}; done
+    [ "$d" = "$ROOT" ] || root_only "$d"
+}
+marked() { [ -f "$MARK" ] && [ ! -L "$MARK" ] && root_only "${MARK%/*}"; }
 
 # shellcheck disable=SC2317,SC2329 # read_conf calls these two by name
 domain_key() {
@@ -287,10 +317,10 @@ if [ "${#missing[@]}" -eq 0 ]; then
     done
     if [ "${#bad[@]}" -gt 0 ]; then
         log "all datastores are mounted, but O_DIRECT IO fails or hangs on ${bad[*]}"
-        [ -e "$MARK" ] && log "the HA maintenance PegaProx set stays"
+        marked && log "the HA maintenance PegaProx set stays"
         exit 1
     fi
-    if [ ! -e "$MARK" ]; then
+    if ! marked; then
         log "all ${#mps[@]} datastores are mounted$aside"
         exit 0
     fi
@@ -310,11 +340,11 @@ if [ "$HA" = 0 ]; then
     exit 1
 fi
 if [ "$(findmnt -rn -o FSTYPE --mountpoint /etc/pve 2>/dev/null || true)" != fuse ]; then
-    [ ! -e "$MARK" ] || log "the HA maintenance PegaProx set stays"
+    ! marked || log "the HA maintenance PegaProx set stays"
     log "/etc/pve is not mounted, the HA state cannot be read; the retry timer tries again"
     exit 1
 fi
-if [ -e "$MARK" ] && ha_state; then
+if marked && ha_state; then
     log "the HA maintenance PegaProx set stays"
     exit 1
 fi
@@ -322,7 +352,7 @@ if [ ! -s "$ROOT/etc/pve/ha/resources.cfg" ]; then
     log "the cluster has no HA resources, there is nothing to hold back"
     exit 1
 fi
-if [ -e "$MARK" ]; then
+if marked; then
     # a request the manager took, or one it never acted on: asking again is harmless, and
     # without it this node would stay open to HA while a datastore is missing
     log "PegaProx asked for HA maintenance of $NODE before, the manager does not show it; asking again"
@@ -346,10 +376,20 @@ if [ "$quorate" != 1 ]; then
     exit 1
 fi
 # the marker is made ready before the request and put in place once the request went
-# through: a maintenance without it is one nothing here ever lifts
+# through: a maintenance without it is one nothing here ever lifts. It is written and made
+# 0644 through the one descriptor of the file mktemp made, never by its name
 tmp=
-if [ ! -e "$MARK" ]; then
-    if ! { mkdir -p -- "${MARK%/*}" && tmp=$(mktemp "${MARK%/*}/.ocfs2-ha-maint.XXXXXX") && date +%s > "$tmp"; }; then
+if ! marked; then
+    d=${MARK%/*}
+    if root_only_up "$d" && ! mkdir -p -- "$d" 2>/dev/null; then
+        log "the marker ${MARK#"$ROOT"} cannot be written, HA maintenance is not requested; the retry timer tries again"
+        exit 1
+    fi
+    if ! root_only "$d"; then
+        log "${d#"$ROOT"} or a directory above it can be changed by another user than root: the marker is not written there, HA maintenance is not requested"
+        exit 1
+    fi
+    if ! { tmp=$(mktemp "$d/.ocfs2-ha-maint.XXXXXX") && { date +%s >&3 && chmod 0644 /proc/self/fd/3; } 3> "$tmp"; }; then
         [ -z "$tmp" ] || rm -f -- "$tmp"
         log "the marker ${MARK#"$ROOT"} cannot be written, HA maintenance is not requested; the retry timer tries again"
         exit 1
@@ -361,7 +401,7 @@ if [ "$RC" != 0 ]; then
     log "requesting HA maintenance for $NODE failed (exit $RC); the retry timer tries again"
     exit 1
 fi
-if [ -n "$tmp" ] && ! mv -f -- "$tmp" "$MARK"; then
+if [ -n "$tmp" ] && ! mv -f -T -- "$tmp" "$MARK"; then
     rm -f -- "$tmp"
     _bounded 30 ha-manager crm-command node-maintenance disable "$NODE"
     log "the marker ${MARK#"$ROOT"} could not be put in place; taking the request back ended with exit $RC"

@@ -19,13 +19,15 @@ maintenance while it fails.
 MK Dec 2026
 """
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 import _ocfs2_node as N
 from _ocfs2_flows import CID, WITH_DATASTORE, Cluster, db_domain, make_env, plan, run_job
-from pegaprox.core import ocfs2_files as F, ocfs2_maint as M, ocfs2_state
+from pegaprox.core import nodejobs, ocfs2_files as F, ocfs2_maint as M, ocfs2_state
 from pegaprox.core.manager import PegaProxManager
 from pegaprox.models.tasks import MaintenanceTask
 
@@ -377,3 +379,72 @@ def test_a_confined_caller_does_not_see_who_held_a_mount():
     view = maintenance_without_guests({'status': 'completed', 'ocfs2': {'state': 'busy', 'message': 'kvm (4711)',
                                                                          'users': [{'pid': 4711}], 'job_id': 'x'}})
     assert view == {'status': 'completed'}
+
+
+# --- a held exit ends with the maintenance it held ---------------------------------------
+# The exit of an HA maintenance found by the poll is held for its rejoin job. When PVE ends
+# that maintenance itself meanwhile, the poll takes the node out: the held entry went with it
+# only on a successful exit, and it refused the rolling update of every other member of the
+# domain (ocfs2_rejoin_failed) until PegaProx restarted.
+
+@pytest.fixture
+def held_env(db, monkeypatch):
+    e = make_env(monkeypatch, Cluster(domain=True), storages=[dict(s) for s in WITH_DATASTORE])
+    db_domain()
+    e.pve.data['/cluster/resources?type=vm'] = []
+    t = MaintenanceTask('node2')
+    t.native_ha = True
+    t._discovered_by_refresh = True       # set outside PegaProx, found by the poll
+    t.status = 'completed'
+    e.mgr.nodes_in_maintenance = {'node2': t}
+    e.mgr.maintenance_lock = threading.Lock()
+    e.mgr._maint_exit_held = {}
+    e.mgr._maint_left_at = {}
+    e.mgr.exit_maintenance_mode.side_effect = lambda node, **kw: PegaProxManager.exit_maintenance_mode(e.mgr, node, **kw)
+    monkeypatch.setattr(M, 'REJOIN_POLL', 0.05)
+    return e
+
+
+def _settle():
+    end = time.time() + 30
+    while time.time() < end and any(j['state'] == 'running' for j in ocfs2_state.list_jobs(CID)):
+        time.sleep(0.05)
+
+
+def _pve_ends_the_maintenance(mgr):
+    """The real poll, with PVE naming nobody in HA maintenance any more"""
+    mgr._get_native_ha_maintenance_nodes = lambda: set()
+    mgr._ha_maint_poll_ok = True
+    mgr._api_get = lambda url, **kw: SimpleNamespace(status_code=200, json=lambda: {'data': [
+        {'node': n, 'status': 'online'} for n in ('node1', 'node2', 'node3')]})
+    PegaProxManager.refresh_maintenance_status(mgr)
+
+
+def test_a_held_exit_goes_when_pve_ends_the_maintenance_while_its_rejoin_runs(held_env, monkeypatch):
+    real = M.rejoin_steps
+
+    def steps(*a, **kw):
+        real(*a, **kw)
+        _pve_ends_the_maintenance(held_env.mgr)
+    monkeypatch.setattr(M, 'rejoin_steps', steps)
+    assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
+    assert M.rejoin_job_of(held_env.mgr, 'node2')
+    _settle()
+    assert 'node2' not in held_env.mgr.nodes_in_maintenance
+    assert 'node2' not in held_env.mgr._maint_exit_held
+    assert M._rolling_look(held_env.mgr, 'node1', 'maintenance', (), False).get('code') != 'ocfs2_rejoin_failed'
+
+
+def test_a_held_exit_whose_rejoin_failed_goes_when_pve_ends_the_maintenance(held_env, monkeypatch):
+    def fails(*a, **kw):
+        raise nodejobs.StepFailed('release', 'node2 cannot be reached')
+    monkeypatch.setattr(M, 'rejoin_steps', fails)
+    assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
+    _settle()
+    _pve_ends_the_maintenance(held_env.mgr)
+    assert 'node2' not in held_env.mgr.nodes_in_maintenance
+    # the rolling update of another member does not wait for the entry the poll left behind
+    assert M._rolling_look(held_env.mgr, 'node1', 'maintenance', (), False).get('code') != 'ocfs2_rejoin_failed'
+    # and the exit an admin tries finds no maintenance and takes the entry along
+    assert PegaProxManager.exit_maintenance_mode(held_env.mgr, 'node2') is False
+    assert 'node2' not in held_env.mgr._maint_exit_held

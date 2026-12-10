@@ -1166,6 +1166,9 @@ def ct_root_credentials(ct_config):
         return None, None, 'Password must be a string'
     if password and '\x00' in password:
         return None, None, 'Password must not contain a NUL character'
+    # MK Dec 2026 - PVE's create takes no shorter one (minLength 5) and said so only as a raw 400
+    if password and len(password) < 5:
+        return None, None, 'Password must be at least 5 characters'
     keys = None
     for field in ('ssh_public_keys', 'ssh_key'):
         val = ct_config.get(field)
@@ -1174,6 +1177,623 @@ def ct_root_credentials(ct_config):
         if keys is None and val and val.strip():
             keys = val
     return password or None, keys, None
+
+
+# MK Dec 2026 - what the create dialogs send ends up in Proxmox VE property strings
+# ('local-lvm:32,discard=on', 'virtio,bridge=vmbr0,tag=5', 'local:8,mp=/srv'). A comma in one of
+# those values added options of its own (import-from= a file of the host, on a root@pam
+# connection), a path where an ISO belongs gave the guest a device of the host, and a size that
+# was no number made the tenant quota skip its check while the string still went out. Each value
+# is checked against the format Proxmox VE has for it, before any string is built.
+
+class CreateRefused(ValueError):
+    """A create request refused before Proxmox VE sees it, with the reason for the caller"""
+    code = 'INVALID_CREATE'
+
+
+_PVE_STORAGE_ID = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]', re.I)                  # pve-storage-id
+_PVE_BRIDGE_ID = re.compile(r'[-_.A-Za-z0-9]+')                                     # pve-bridge-id
+_PVE_UNICAST_MAC = re.compile(r'[a-f0-9][02468ace](?::[a-f0-9]{2}){5}', re.I)       # mac-addr
+_PVE_ISO_VOLUME = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:iso/[^/,=\s][^/,=\x00-\x1f]*', re.I)
+_PVE_CT_TEMPLATE = re.compile(r'[a-z][a-z0-9\-_.]*[a-z0-9]:[^/\s][^\x00]{0,250}', re.I)
+# the pattern pve-container has for a mount point's idmap
+_PVE_MP_IDMAP = re.compile(r'passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*')
+_NEW_VOLUME_SIZE = re.compile(r'([0-9]+(?:\.[0-9]+)?)\s*[gG]?')
+_PLAIN_NUMBER = re.compile(r'[0-9]+(?:\.[0-9]+)?')
+
+# qemu-server's Drive.pm and Network.pm
+QEMU_BUS_SLOTS = {'scsi': 31, 'virtio': 16, 'sata': 6, 'ide': 4}
+QEMU_SCSI_HW = ('lsi', 'lsi53c810', 'virtio-scsi-pci', 'virtio-scsi-single', 'megasas', 'pvscsi')
+QEMU_DISK_FORMATS = ('raw', 'qcow2', 'vmdk')
+QEMU_DISK_CACHE = ('none', 'writethrough', 'writeback', 'unsafe', 'directsync')
+QEMU_NIC_MODELS = ('e1000', 'e1000-82540em', 'e1000-82544gc', 'e1000-82545em', 'e1000e', 'i82551', 'i82557b',
+                   'i82559er', 'ne2k_isa', 'ne2k_pci', 'pcnet', 'rtl8139', 'virtio', 'vmxnet3')
+
+
+def _given(cfg, key, default):
+    """cfg[key], or default where it is missing or null"""
+    value = cfg.get(key)
+    return default if value is None else value
+
+
+def _unset(value):
+    """A tag, MTU or rate left empty: the form sends '' or 0 for 'none'"""
+    if isinstance(value, str):
+        return value.strip() in ('', '0')
+    return value is None or (value == 0 and not isinstance(value, bool))
+
+
+def new_volume_size(value, what):
+    """The size of a new volume as STORAGE:SIZE takes it: GiB as a plain decimal, from a number
+    or from '32', '32G' or '0.5'. The text goes into the drive string as it is and is what the
+    tenant quota counts, so anything else is refused; the smallest size is the 0.001 GiB the
+    Proxmox VE dialogs allow."""
+    num = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+    elif isinstance(value, str):
+        m = _NEW_VOLUME_SIZE.fullmatch(value.strip())
+        num = float(m.group(1)) if m else None
+    if num is None or num != num or num in (float('inf'), float('-inf')) or num < 0.001:
+        raise CreateRefused(f'{what} must be a size in GiB, at least 0.001')
+    return f'{num:.3f}'.rstrip('0').rstrip('.')
+
+
+def _whole(value, what, low=0, high=None):
+    if isinstance(value, bool):
+        n = None
+    elif isinstance(value, int):
+        n = value
+    elif isinstance(value, float) and value.is_integer():
+        n = int(value)
+    elif isinstance(value, str) and value.strip().isdigit() and value.strip().isascii():
+        n = int(value.strip())
+    else:
+        n = None
+    if n is None or n < low or (high is not None and n > high):
+        span = f'from {low} to {high}' if high is not None else f'of at least {low}'
+        raise CreateRefused(f'{what} must be a whole number {span}')
+    return n
+
+
+def _rate(value, what):
+    """A rate limit in MB/s, a number >= 0 as PVE's 'rate' takes it"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    if isinstance(value, float) and 0 <= value < 10 ** 9:
+        return f'{value:f}'.rstrip('0').rstrip('.')
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value.strip()):
+        return value.strip()
+    raise CreateRefused(f'{what} must be a number of MB/s')
+
+
+def _one_of(value, choices, what):
+    if value not in choices:
+        raise CreateRefused(f"{what} must be one of: {', '.join(choices)}")
+    return value
+
+
+def _storage_id(value, what):
+    if not isinstance(value, str) or not _PVE_STORAGE_ID.fullmatch(value):
+        raise CreateRefused(f'{what} must be the name of a storage')
+    return value
+
+
+def _bridge_id(value, what='Bridge'):
+    if not isinstance(value, str) or not _PVE_BRIDGE_ID.fullmatch(value):
+        raise CreateRefused(f'{what} must be the name of a bridge or VNet')
+    return value
+
+
+def _mac(value, what='MAC address'):
+    # the all-zero one passes the pattern and PVE takes it, but QEMU reads it as unset and gives
+    # the NIC a default of its own (52:54:00:12:34:56 on the first), not the address asked for
+    if not isinstance(value, str) or not _PVE_UNICAST_MAC.fullmatch(value.strip()) \
+            or value.strip() == '00:00:00:00:00:00':
+        raise CreateRefused(f'{what} must be a unicast MAC address like BC:24:11:00:00:01')
+    return value.strip()
+
+
+def _iso_volume(value, what):
+    if not isinstance(value, str) or not _PVE_ISO_VOLUME.fullmatch(value):
+        raise CreateRefused(f'{what} must be an ISO image of a storage (storage:iso/name.iso)')
+    return value
+
+
+def _cidr(value, version, what):
+    """An address with prefix length, as PVE's ip=/ip6= take it"""
+    cls = ipaddress.IPv4Interface if version == 4 else ipaddress.IPv6Interface
+    try:
+        if not isinstance(value, str) or '/' not in value:
+            raise ValueError(value)
+        return str(cls(value.strip()))
+    except ValueError:
+        raise CreateRefused(f'{what} must be an IPv{version} address with prefix length, like '
+                            + ('192.0.2.10/24' if version == 4 else '2001:db8::10/64'))
+
+
+def _ip(value, version, what):
+    cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    try:
+        return str(cls(str(value).strip()))
+    except ValueError:
+        raise CreateRefused(f'{what} must be an IPv{version} address')
+
+
+def _guest_disks_list(cfg):
+    extra = cfg.get('additional_disks')
+    if extra is None:
+        return []
+    if not isinstance(extra, list) or not all(isinstance(d, dict) for d in extra):
+        raise CreateRefused('additional_disks must be a list of disks')
+    return extra
+
+
+def vm_create_params(vm_config, vmid):
+    """The parameters of POST /nodes/{node}/qemu for a request of the VM create dialog, every
+    value checked. Raises CreateRefused. No request: what the node and cluster add (the HA
+    resource, aio on OCFS2) is up to create_vm."""
+    cfg = vm_config if isinstance(vm_config, dict) else {}
+    vmid = _whole(vmid, 'VM ID', 100, 999999999)
+    data = {
+        'vmid': vmid,
+        'name': cfg.get('name', f'vm-{vmid}'),
+        'memory': _whole(_given(cfg, 'memory', 2048), 'Memory (MiB)', 16),
+        'cores': _whole(_given(cfg, 'cores', 2), 'Cores', 1),
+        'sockets': _whole(_given(cfg, 'sockets', 1), 'Sockets', 1),
+    }
+    if cfg.get('cpu'):
+        data['cpu'] = cfg['cpu']
+    if cfg.get('cpu_affinity'):
+        data['affinity'] = cfg['cpu_affinity']
+    if cfg.get('numa'):
+        data['numa'] = '1'
+
+    # MK Dec 2026 - ballooning as the PVE dialog sends it: off is balloon=0 whatever minimum was
+    # typed (that one came first and kept ballooning on), a minimum equal to the memory is none,
+    # and the shares only count below the memory. 1000 is PVE's default, no line for it.
+    if cfg.get('ballooning', True) in (False, 0, '0'):
+        data['balloon'] = 0
+    elif cfg.get('min_memory') not in (None, ''):
+        balloon = _whole(cfg['min_memory'], 'Minimum memory (MiB)', 0)
+        if balloon > data['memory']:
+            raise CreateRefused('Minimum memory cannot be more than the memory')
+        if balloon < data['memory']:
+            data['balloon'] = balloon
+            if balloon and cfg.get('shares') not in (None, ''):
+                shares = _whole(cfg['shares'], 'Memory shares', 0, 50000)
+                if shares != 1000:
+                    data['shares'] = shares
+
+    if cfg.get('bios'):
+        data['bios'] = cfg['bios']
+    if cfg.get('ostype'):
+        data['ostype'] = cfg['ostype']
+    machine = cfg.get('machine')
+    if machine:
+        # PVE takes pc, q35 or a pinned pc-i440fx-*/pc-q35-* version
+        data['machine'] = 'pc' if machine in ('i440fx', 'pc') else machine
+
+    # the first disk, then the others; STORAGE:SIZE with the options of each
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
+    bus = _one_of(cfg.get('disk_type') or 'scsi', tuple(QEMU_BUS_SLOTS), 'Disk bus')
+    scsi_hw = _one_of(cfg.get('scsihw') or 'virtio-scsi-pci', QEMU_SCSI_HW, 'SCSI controller')
+    # MK Dec 2026 - an IO thread as PVE's dialog offers it: on VirtIO Block, and on SCSI behind
+    # VirtIO SCSI single. qemu-server ignores it on any other controller and says so at each start
+    threads = ('virtio', 'scsi') if scsi_hw == 'virtio-scsi-single' else ('virtio',)
+
+    def drive(store, size, fmt, cache, discard, iothread, ssd, on_bus, what):
+        opts = []
+        if fmt:
+            opts.append(f"format={_one_of(fmt, QEMU_DISK_FORMATS, f'{what} format')}")
+        if cache:
+            opts.append(f"cache={_one_of(cache, QEMU_DISK_CACHE, f'{what} cache')}")
+        if discard:
+            opts.append('discard=on')
+        if iothread and on_bus in threads:
+            opts.append('iothread=1')
+        # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
+        if ssd and on_bus in ('scsi', 'sata', 'ide'):
+            opts.append('ssd=1')
+        head = f"{_storage_id(store, f'{what} storage')}:{new_volume_size(size, f'{what} size')}"
+        return ','.join([head] + opts)
+
+    data[f'{bus}0'] = drive(storage, _given(cfg, 'disk_size', '32'), cfg.get('disk_format'),
+                            cfg.get('disk_cache'), cfg.get('disk_discard'), cfg.get('disk_iothread'),
+                            cfg.get('disk_ssd'), bus, 'Disk')
+
+    # MK: Additional Disks, numbered per bus from 1 (0 is the first disk's). ide2 is the CD drive
+    # and ide3 the VirtIO driver CD, an IDE disk takes the next slot after them
+    cds = {'ide2'} | ({'ide3'} if cfg.get('virtio_iso') else set())
+    counters = {}
+    for n, add in enumerate(_guest_disks_list(cfg), start=2):
+        add_type = _one_of(add.get('type') or 'scsi', tuple(QEMU_BUS_SLOTS), f'Disk {n} bus')
+        idx = counters.get(add_type, 1)
+        while f'{add_type}{idx}' in cds:
+            idx += 1
+        if idx >= QEMU_BUS_SLOTS[add_type]:
+            raise CreateRefused(f'Disk {n}: no {add_type.upper()} slot is left, a VM has '
+                                f'{QEMU_BUS_SLOTS[add_type]}' + (' with the CD drives' if add_type == 'ide' else ''))
+        data[f'{add_type}{idx}'] = drive(add.get('storage') or storage, _given(add, 'size', '32'),
+                                         add.get('format'), add.get('cache'), add.get('discard', True),
+                                         add.get('iothread', True), add.get('ssd', False), add_type, f'Disk {n}')
+        counters[add_type] = idx + 1
+    # one controller for every SCSI disk of the VM: sent whenever one is there, not only when it is
+    # the first disk (PVE took its default LSI for a SCSI disk next to a VirtIO first disk)
+    if any(re.fullmatch(r'scsi\d+', k) for k in data):
+        data['scsihw'] = scsi_hw
+
+    if cfg.get('bios') == 'ovmf':
+        # MK Jul 2026 (#607) - an empty efi_storage (a quick template that sets bios=ovmf) falls
+        # back to the VM's main storage, as `efidisk0=:1` gets "unable to parse volume ID ':1'"
+        efi = f"{_storage_id(cfg.get('efi_storage') or storage, 'EFI disk storage')}:1,efitype=4m"
+        if cfg.get('efi_pre_enroll'):
+            efi += ',pre-enrolled-keys=1'
+        # #678 - the disk format (raw/qcow2) like Proxmox does; omitted, the storage's default
+        if cfg.get('efi_format'):
+            efi += f",format={_one_of(cfg['efi_format'], QEMU_DISK_FORMATS, 'EFI disk format')}"
+        data['efidisk0'] = efi
+        # q35 where no machine was chosen; OVMF runs on i440fx too, a choice of it stays
+        if not machine:
+            data['machine'] = 'q35'
+
+    if cfg.get('tpm_storage'):
+        version = _one_of(cfg.get('tpm_version') or 'v2.0', ('v1.2', 'v2.0'), 'TPM version')
+        tpm = f"{_storage_id(cfg['tpm_storage'], 'TPM storage')}:1,version={version}"
+        if cfg.get('tpm_format'):   # #678 - same optional format= as efidisk0
+            tpm += f",format={_one_of(cfg['tpm_format'], QEMU_DISK_FORMATS, 'TPM format')}"
+        data['tpmstate0'] = tpm
+
+    net = [_one_of(cfg.get('net_model') or 'virtio', QEMU_NIC_MODELS, 'Network model'),
+           f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    if cfg.get('net_firewall'):
+        net.append('firewall=1')
+    if not _unset(cfg.get('net_tag')):
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094)}")
+    if cfg.get('net_macaddr'):
+        net.append(f"macaddr={_mac(cfg['net_macaddr'])}")
+    if not _unset(cfg.get('net_mtu')):
+        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 1, 65520)}")
+    if not _unset(cfg.get('net_rate')):
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit')}")
+    if cfg.get('net_disconnect'):
+        net.append('link_down=1')
+    data['net0'] = ','.join(net)
+
+    # MK Dec 2026 - without an ISO the VM still gets its CD drive, empty, as PVE's "Do not use
+    # any media" gives it: an ISO can go in later without a new drive
+    boot_order = [f'{bus}0', 'ide2']
+    if not cfg.get('iso') or cfg.get('iso') == 'none':
+        data['ide2'] = 'none,media=cdrom'
+    else:
+        data['ide2'] = f"{_iso_volume(cfg['iso'], 'ISO image')},media=cdrom"
+    # VirtIO drivers ISO for Windows (secondary CD-ROM)
+    if cfg.get('virtio_iso'):
+        data['ide3'] = f"{_iso_volume(cfg['virtio_iso'], 'VirtIO driver ISO')},media=cdrom"
+    boot_order.append('net0')
+    data['boot'] = 'order=' + ';'.join(boot_order)
+
+    if cfg.get('vga'):
+        data['vga'] = cfg['vga']
+        # a serial terminal as display needs the port behind it, PVE's dialog adds it the same way
+        serial = re.fullmatch(r'serial([0-3])', str(cfg['vga']).split(',')[0])
+        if serial:
+            data[f'serial{serial.group(1)}'] = 'socket'
+    if cfg.get('agent'):
+        data['agent'] = '1'
+    if cfg.get('onboot'):
+        data['onboot'] = '1'
+    # JB Nov 2026 - the checkbox was read and then dropped; PVE starts it at the end of the create task
+    if cfg.get('start'):
+        data['start'] = '1'
+    return data
+
+
+def _ct_mount_path(value, what):
+    """A path inside the container, as pve-lxc-mp-string takes it (no /./ or /../ in it)"""
+    if (not isinstance(value, str) or not value.startswith('/') or ',' in value or '\x00' in value
+            or re.search(r'/\.\.?(?:/|$)', value)):
+        raise CreateRefused(f'{what} must be an absolute path inside the container')
+    return value
+
+
+def ct_create_params(ct_config, vmid):
+    """The parameters of POST /nodes/{node}/lxc for a request of the container create dialog
+    or the portal, every value checked. Raises CreateRefused. Whether the node takes the
+    mount point options is ct_mount_options_refused's question."""
+    cfg = ct_config if isinstance(ct_config, dict) else {}
+    vmid = _whole(vmid, 'CT ID', 100, 999999999)
+    template = cfg.get('template')
+    if not template:
+        raise CreateRefused('Template is required for container creation')
+    if not isinstance(template, str) or not _PVE_CT_TEMPLATE.fullmatch(template):
+        raise CreateRefused('Template must be a template of a storage (storage:vztmpl/name)')
+    # sent as given or not at all, see ct_root_credentials
+    password, ssh_keys, cred_err = ct_root_credentials(cfg)
+    if cred_err:
+        raise CreateRefused(cred_err)
+
+    # MK: defaults are conservative, users can change later
+    data = {
+        'vmid': vmid,
+        'hostname': cfg.get('hostname', cfg.get('name', f'ct-{vmid}')),
+        'ostemplate': template,
+        'memory': _whole(_given(cfg, 'memory', 512), 'Memory (MiB)', 16),
+        'swap': _whole(_given(cfg, 'swap', 512), 'Swap (MiB)', 0),
+        'cores': _whole(_given(cfg, 'cores', 1), 'Cores', 1),
+    }
+    # only a password the caller chose, a key-only container gets none from us
+    if password:
+        data['password'] = password
+
+    storage = _storage_id(_given(cfg, 'storage', 'local-lvm'), 'Storage')
+    data['rootfs'] = f"{storage}:{new_volume_size(_given(cfg, 'disk_size', '8'), 'Root disk size')}"
+
+    # MK: Additional Mount Points. NS May 2026 - idmap=<map> and keepattrs=1 only when the
+    # caller set them, so older clusters that don't know the keys aren't surprised.
+    # MK Dec 2026 - in backups unless unticked: PVE leaves a volume mount point out of every
+    # vzdump without backup=1, and its own dialog ticks the box for a new one
+    for idx, mp in enumerate(_guest_disks_list(cfg)):
+        what = f'Mount point {idx}'
+        parts = [f"{_storage_id(mp.get('storage') or storage, f'{what} storage')}:"
+                 f"{new_volume_size(_given(mp, 'size', '8'), f'{what} size')}",
+                 f"mp={_ct_mount_path(mp.get('path') or f'/mnt/data{idx}', f'{what} path')}"]
+        if mp.get('backup', True) not in (False, 0, '0'):
+            parts.append('backup=1')
+        if mp.get('idmap'):
+            if not isinstance(mp['idmap'], str) or not _PVE_MP_IDMAP.fullmatch(mp['idmap']):
+                raise CreateRefused(f"{what} idmap must be 'passthrough' or entries like "
+                                    "u:1000:1000:1;g:1000:1000:1 (type:container:disk:count)")
+            parts.append(f"idmap={mp['idmap']}")
+        if mp.get('keepattrs'):
+            parts.append('keepattrs=1')
+        data[f'mp{idx}'] = ','.join(parts)
+
+    # NS: this networking stuff is confusing, proxmox docs are not great
+    net = ['name=eth0', f"bridge={_bridge_id(_given(cfg, 'net_bridge', 'vmbr0'))}"]
+    ip_type = cfg.get('net_ip_type', 'dhcp')
+    if ip_type == 'dhcp':
+        net.append('ip=dhcp')
+    elif ip_type == 'static' and cfg.get('net_ip'):
+        net.append(f"ip={_cidr(cfg['net_ip'], 4, 'IPv4 address')}")
+        if cfg.get('net_gw'):
+            net.append(f"gw={_ip(cfg['net_gw'], 4, 'IPv4 gateway')}")
+    # 'manual' and a static one left empty: no ip config
+    ip6_type = cfg.get('net_ip6_type', 'dhcp')
+    if ip6_type == 'dhcp':
+        net.append('ip6=dhcp')
+    elif ip6_type == 'slaac':
+        net.append('ip6=auto')
+    elif ip6_type == 'static' and cfg.get('net_ip6'):
+        net.append(f"ip6={_cidr(cfg['net_ip6'], 6, 'IPv6 address')}")
+        if cfg.get('net_gw6'):
+            net.append(f"gw6={_ip(cfg['net_gw6'], 6, 'IPv6 gateway')}")
+    if not _unset(cfg.get('net_tag')):
+        net.append(f"tag={_whole(cfg['net_tag'], 'VLAN tag', 1, 4094)}")
+    if cfg.get('net_firewall'):
+        net.append('firewall=1')
+    if cfg.get('net_disconnected'):
+        net.append('link_down=1')
+    if cfg.get('net_macaddr'):
+        net.append(f"hwaddr={_mac(cfg['net_macaddr'])}")
+    if not _unset(cfg.get('net_mtu')):
+        net.append(f"mtu={_whole(cfg['net_mtu'], 'MTU', 64, 65535)}")
+    if not _unset(cfg.get('net_rate')):
+        net.append(f"rate={_rate(cfg['net_rate'], 'Rate limit')}")
+    data['net0'] = ','.join(net)
+
+    if cfg.get('dns_domain'):
+        data['searchdomain'] = cfg['dns_domain']
+    if cfg.get('dns_servers'):
+        data['nameserver'] = cfg['dns_servers']
+    # MK Dec 2026 - always said: pve-container 6.0.6 and newer take a missing one for 1, so an
+    # unticked box made a privileged container on PVE 8 and an unprivileged one on PVE 9
+    data['unprivileged'] = '0' if cfg.get('unprivileged', True) in (False, 0, '0') else '1'
+    if cfg.get('onboot'):
+        data['onboot'] = '1'
+    if ssh_keys:
+        data['ssh-public-keys'] = ssh_keys
+
+    # Features (nesting, keyctl, fuse, mount) - #278
+    features = [f for f in ('nesting', 'keyctl', 'fuse') if cfg.get(f)]
+    features = [f'{f}=1' for f in features]
+    mount = cfg.get('mount', '')
+    if mount:
+        if not isinstance(mount, str) or not re.fullmatch(r'[a-zA-Z0-9_]+(?:;[a-zA-Z0-9_]+)*', mount):
+            raise CreateRefused('mount must name file systems like nfs;cifs')
+        features.append(f'mount={mount}')
+    if features:
+        data['features'] = ','.join(features)
+    if cfg.get('start'):
+        data['start'] = '1'
+    return data
+
+
+def ct_features_need_root(params):
+    """What of the create parameters PVE lets only root@pam set, as the words of a refusal
+    ('Proxmox lets only root@pam ...'), None when anyone may: nesting alone on an unprivileged
+    container (VM.Allocate), every other flag and any flag on a privileged one root@pam only
+    (check_ct_modify_config_perm)."""
+    flags = [part.split('=', 1)[0] for part in str(params.get('features') or '').split(',') if part]
+    if not flags:
+        return None
+    if params.get('unprivileged') == '0':
+        return 'set feature flags on a privileged container'
+    others = [f for f in flags if f != 'nesting']
+    return f"set the container feature flags {', '.join(others)}" if others else None
+
+
+# the pve-container releases that took these mount point options (pve-manager 9.1.6 and 9.1.12
+# show them in the dialog)
+CT_MOUNT_OPTIONS_SINCE = {'keepattrs': (6, 1, 2), 'idmap': (6, 1, 6)}
+
+
+def ct_mount_options_refused(mgr, node, params):
+    """Raises CreateRefused when a mount point of the create parameters has an option the
+    node's pve-container does not know. A version that cannot be read refuses nothing, PVE
+    answers for itself then. MK Dec 2026 - they were dropped without a word below PVE 9.2,
+    which also dropped them on the 9.1 releases that have them."""
+    wanted = sorted({opt for key, value in params.items() if re.fullmatch(r'mp\d+', key)
+                     for opt in CT_MOUNT_OPTIONS_SINCE if f',{opt}=' in f',{value}'})
+    if not wanted:
+        return
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get('pve-container')
+    if have is None:
+        return
+    for opt in wanted:
+        since = CT_MOUNT_OPTIONS_SINCE[opt]
+        if tuple(have) < since:
+            raise CreateRefused(f"Mount point option {opt} needs pve-container {'.'.join(map(str, since))} "
+                                f"or newer on {node}, which has {'.'.join(map(str, have))}")
+
+
+# MK Dec 2026 - a guest the create puts into HA. The HA resource went in right after the create
+# answered, with no state, so PVE's default 'started' had the HA stack start a guest whose
+# "start after creation" was off, and while the create task still held its lock. A group the
+# cluster did not have, or any group once PVE moved them to rules, failed only in the log: the
+# create said success and the guest was not in HA.
+# The releases whose create takes 'ha-managed' and adds the guest once it is made, as stopped
+# or started as 'start' says:
+HA_MANAGED_SINCE = {'qemu': ('qemu-server', (9, 0, 24)), 'lxc': ('pve-container', (6, 0, 14))}
+_PVE_CONFIG_ID = re.compile(r'[a-z][a-z0-9_\-]+', re.I)     # pve-configid, what a HA group is named
+
+
+def _ha_group_check(mgr, group):
+    if not _PVE_CONFIG_ID.fullmatch(group):
+        raise CreateRefused('HA group must be the name of an HA group')
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/groups")
+    except Exception:
+        return
+    if getattr(r, 'status_code', None) == 200:
+        try:
+            rows = r.json().get('data')
+        except Exception:
+            return
+        if isinstance(rows, list) and group not in {g.get('group') for g in rows if isinstance(g, dict)}:
+            raise CreateRefused(f"HA group '{group}' does not exist on this cluster")
+    elif 'migrated to rules' in str(getattr(r, 'text', '') or ''):
+        raise CreateRefused('This cluster keeps HA placement in rules, not groups: create the guest without '
+                            'an HA group and add it to a node-affinity rule')
+
+
+def ha_create_plan(mgr, node, kind, cfg, params):
+    """How a guest the create request puts into HA gets there. 'param': the node's create takes
+    ha-managed (set into params here). 'post': POSTed to /cluster/ha/resources after the create
+    (ha_add_new_guest), with the group, where one is asked for: ha-managed takes none. None
+    without HA. Raises CreateRefused for a group the cluster does not have."""
+    if not cfg.get('ha_enabled'):
+        return None
+    group = cfg.get('ha_group') or ''
+    if not isinstance(group, str):
+        raise CreateRefused('HA group must be the name of an HA group')
+    group = group.strip()
+    if group:
+        _ha_group_check(mgr, group)
+        return ('post', group)
+    pkg, since = HA_MANAGED_SINCE[kind]
+    from pegaprox.core import migration_tunnel
+    have = (migration_tunnel.packages(mgr, node) or {}).get(pkg)
+    if have is not None and tuple(have) >= since:
+        params['ha-managed'] = 1
+        return ('param', None)
+    return ('post', None)
+
+
+def ha_add_new_guest(mgr, sid, group, start):
+    """Adds a guest the create just made to HA, in the state PVE's own create gives it: started
+    only when the create starts it. Returns the warning for the caller, None when it went in."""
+    from pegaprox.api.helpers import parse_pve_error
+    body = {'sid': sid, 'state': 'started' if start else 'stopped'}
+    if group:
+        body['group'] = group
+    try:
+        r = mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/ha/resources", data=body)
+        if r.status_code == 200:
+            mgr.logger.info(f"[OK] {sid} added to HA ({body['state']})")
+            return None
+        why = parse_pve_error(r.text, f'HTTP {r.status_code}')
+    except Exception as e:
+        why = str(e)
+    mgr.logger.warning(f"[WARN] {sid} created but not added to HA: {why}")
+    return f'Created, but not added to HA: {why}'
+
+
+# pve-storage's content_allows: a guest volume type is allowed by itself and by its generic type
+_CONTENT_OF = {'images': ('images', 'vm-vol'), 'rootdir': ('rootdir', 'ct-vol')}
+STORAGE_CONTENT_TYPES = ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import')
+
+
+def storage_takes(row, content):
+    """Whether a storage of PVE's storage list holds this content"""
+    have = {c.strip() for c in str(row.get('content') or '').split(',')}
+    return bool(have & set(_CONTENT_OF.get(content, (content,))))
+
+
+def storage_usable(row):
+    """Not disabled and not inactive on the node, as far as the row says"""
+    return row.get('enabled') not in (0, False, '0') and row.get('active') not in (0, False, '0')
+
+
+def storage_formats(row):
+    """Puts {'supported': [...], 'default': ...} into a storage row as 'formats', from an older
+    PVE's 'format' pair ([{fmt: 1}, default]) where it has no 'formats'. Returns it, or None."""
+    got = row.get('formats')
+    if isinstance(got, dict):
+        return got
+    legacy = row.get('format')
+    if isinstance(legacy, list) and len(legacy) == 2 and isinstance(legacy[0], dict):
+        row['formats'] = {'supported': sorted(k for k, v in legacy[0].items() if v), 'default': legacy[1]}
+        return row['formats']
+    return None
+
+
+_NEW_VOLUME_HEAD = re.compile(r'([^:\s,]+):[0-9]+(?:\.[0-9]+)?')
+
+
+def create_storage_refused(mgr, node, params, kind):
+    """Raises CreateRefused for a new volume of the create parameters that the node's storage
+    list says cannot go where it is asked for: a disabled or inactive storage, one without VM
+    disk ('images') or container ('rootdir') content, a format the storage does not take
+    (qcow2 on LVM-thin, ZFS or RBD). A storage the list does not show, or a list that cannot be
+    read, is left to PVE. MK Dec 2026 - PVE refused all of these, at the very end"""
+    from pegaprox.utils.rbac import QUOTA_DISK_KEY_RE, property_string
+    asked = []
+    for key, value in params.items():
+        if not QUOTA_DISK_KEY_RE.fullmatch(str(key)):
+            continue
+        vol, opts = property_string(value, 'volume' if key.startswith(('mp', 'rootfs')) else 'file')
+        m = _NEW_VOLUME_HEAD.fullmatch(vol or '')
+        if m and opts.get('media') != 'cdrom':
+            asked.append((key, m.group(1), opts.get('format')))
+    if not asked:
+        return
+    rows = mgr.get_storage_list(node, formats=True, strict=True)
+    if not isinstance(rows, list):
+        return
+    by_name = {r.get('storage'): r for r in rows if isinstance(r, dict)}
+    content = 'images' if kind == 'qemu' else 'rootdir'
+    for key, sid, fmt in asked:
+        row = by_name.get(sid)
+        if row is None:
+            continue
+        if not storage_usable(row):
+            raise CreateRefused(f"Storage '{sid}' ({key}) is disabled or not active on {node}")
+        if not storage_takes(row, content):
+            what = 'VM disks' if kind == 'qemu' else 'container volumes'
+            raise CreateRefused(f"Storage '{sid}' ({key}) holds no {what}: its content has no '{content}'")
+        supported = (storage_formats(row) or {}).get('supported')
+        if fmt and isinstance(supported, list) and supported and fmt not in supported:
+            takes = ', '.join(f for f in supported if f != 'subvol')
+            raise CreateRefused(f"Storage '{sid}' ({key}) takes {takes} and no {fmt}")
+
+
+def create_disk_gb(params):
+    """GiB of new volumes the create parameters ask for, as the tenant quota counts them: every
+    disk and mount point, an EFI vars disk and a TPM state a few MiB each"""
+    from pegaprox.utils.rbac import drive_new_gb
+    return sum(drive_new_gb(key, value) for key, value in params.items())
 
 
 # MK Nov 2026 - what a refused pool delete names stays short: the toast showing it has no width
@@ -6404,6 +7024,10 @@ class PegaProxManager:
         # ha-services), PVE stayed in maintenance with no PegaProx-side trace.
         with self.maintenance_lock:
             if node_name not in self.nodes_in_maintenance:
+                # MK Dec 2026 - it left some other way (PVE's own HA maintenance ended): an exit
+                # the OCFS2 side held for it holds nothing any more
+                if isinstance(getattr(self, '_maint_exit_held', None), dict):
+                    self._maint_exit_held.pop(node_name, None)
                 return False
             native = self.nodes_in_maintenance[node_name].native_ha
 
@@ -16735,244 +17359,13 @@ echo "AGENT_INSTALLED_OK"
                 if not next_id['success']:
                     return next_id
                 vmid = next_id['vmid']
-            
-            data = {
-                'vmid': vmid,
-                'name': vm_config.get('name', f'vm-{vmid}'),
-                'memory': vm_config.get('memory', 2048),
-                'cores': vm_config.get('cores', 2),
-                'sockets': vm_config.get('sockets', 1),
-            }
-            
-            # CPU
-            if vm_config.get('cpu'):
-                data['cpu'] = vm_config['cpu']
-            
-            # MK: CPU Affinity
-            if vm_config.get('cpu_affinity'):
-                data['affinity'] = vm_config['cpu_affinity']
-            
-            # MK: NUMA
-            if vm_config.get('numa'):
-                data['numa'] = '1'
-            
-            # MK: Advanced Memory - Ballooning
-            if vm_config.get('min_memory'):
-                data['balloon'] = vm_config['min_memory']
-            elif vm_config.get('ballooning') is False:
-                data['balloon'] = '0'  # Disable ballooning
-            
-            # MK: Memory Shares
-            if vm_config.get('shares'):
-                data['shares'] = vm_config['shares']
-            
-            # BIOS
-            if vm_config.get('bios'):
-                data['bios'] = vm_config['bios']
-            
-            # OS Type
-            if vm_config.get('ostype'):
-                data['ostype'] = vm_config['ostype']
-            
-            # Machine type - Proxmox expects format: type=<machine> or just pc/q35
-            if vm_config.get('machine'):
-                machine = vm_config['machine']
-                # Proxmox 8+ expects the machine type directly without 'type=' prefix
-                # Valid values: pc, q35, pc-i440fx-*, pc-q35-*, etc.
-                if machine in ['i440fx', 'pc']:
-                    data['machine'] = 'pc'
-                elif machine == 'q35':
-                    data['machine'] = 'q35'
-                else:
-                    data['machine'] = machine
-            
-            # Storage/Disk with enhanced options
-            storage = vm_config.get('storage', 'local-lvm')
-            disk_size = vm_config.get('disk_size', '32')
-            # Remove G suffix if present - Proxmox API expects just the number
-            disk_size = str(disk_size).replace('G', '').replace('g', '')
-            
-            disk_type = vm_config.get('disk_type', 'scsi')
-            disk_format = vm_config.get('disk_format', '')  # raw, qcow2, vmdk
-            scsi_hw = vm_config.get('scsihw', 'virtio-scsi-pci')
-            
-            # Build disk string - format depends on storage type
-            # For LVM/ZFS: storage:size (e.g., local-lvm:32)
-            # For directory: storage:size,format=X (e.g., local:32,format=qcow2)
-            disk_str = f"{storage}:{disk_size}"
-            
-            # Add disk options
-            disk_options = []
-            
-            # Add format if specified (needed for directory-based storage)
-            if disk_format:
-                disk_options.append(f"format={disk_format}")
-            
-            if vm_config.get('disk_cache'):
-                disk_options.append(f"cache={vm_config['disk_cache']}")
-            if vm_config.get('disk_discard'):
-                disk_options.append("discard=on")
-            if vm_config.get('disk_iothread') and disk_type == 'scsi':
-                disk_options.append("iothread=1")
-            # JB Nov 2026 - VirtIO Block has no ssd option, PVE refuses the whole create with it
-            if vm_config.get('disk_ssd') and disk_type in ('scsi', 'sata', 'ide'):
-                disk_options.append("ssd=1")
-            
-            if disk_options:
-                disk_str += "," + ",".join(disk_options)
-            
-            # Set disk based on type
-            if disk_type == 'scsi':
-                data['scsihw'] = scsi_hw
-                data['scsi0'] = disk_str
-            elif disk_type == 'virtio':
-                data['virtio0'] = disk_str
-            elif disk_type == 'ide':
-                data['ide0'] = disk_str
-            elif disk_type == 'sata':
-                data['sata0'] = disk_str
-            
-            # MK: Additional Disks
-            additional_disks = vm_config.get('additional_disks', [])
-            disk_counters = {'scsi': 1, 'virtio': 1, 'sata': 1}  # Start at 1, 0 is primary
-            for add_disk in additional_disks:
-                add_type = add_disk.get('type', 'scsi')
-                add_storage = add_disk.get('storage', storage)
-                add_size = str(add_disk.get('size', '32')).replace('G', '').replace('g', '')
-                add_disk_str = f"{add_storage}:{add_size}"
-                
-                # MK: Use per-disk options - each disk has its own format, cache, discard, iothread, ssd
-                add_opts = []
-                
-                # Format: per-disk only (no fallback to global)
-                add_format = add_disk.get('format', '')
-                if add_format:
-                    add_opts.append(f"format={add_format}")
-                
-                # Cache: per-disk only
-                add_cache = add_disk.get('cache', '')
-                if add_cache:
-                    add_opts.append(f"cache={add_cache}")
-                
-                # Discard: per-disk (defaults to true in UI)
-                if add_disk.get('discard', True):
-                    add_opts.append("discard=on")
-                
-                # IO Thread for SCSI: per-disk (defaults to true in UI)
-                if add_disk.get('iothread', True) and add_type == 'scsi':
-                    add_opts.append("iothread=1")
-                
-                # SSD emulation: per-disk, on the buses that have it
-                if add_disk.get('ssd', False) and add_type in ('scsi', 'sata', 'ide'):
-                    add_opts.append("ssd=1")
-                
-                if add_opts:
-                    add_disk_str += "," + ",".join(add_opts)
-                
-                disk_idx = disk_counters.get(add_type, 1)
-                data[f"{add_type}{disk_idx}"] = add_disk_str
-                disk_counters[add_type] = disk_idx + 1
-                
-                # MK: If this disk uses a different SCSI controller, note it (Proxmox only allows one scsihw though)
-                # The per-disk scsihw is mostly for UI consistency; Proxmox uses one controller for all SCSI disks
-            
-            # EFI disk for UEFI
-            if vm_config.get('bios') == 'ovmf':
-                # MK Jul 2026 (#607) — an empty efi_storage (e.g. a quick template
-                # that sets bios=ovmf but leaves the EFI-storage field untouched)
-                # must fall back to the VM's main storage. `.get(k, default)` keeps
-                # an empty string, which produced `efidisk0=:1` → PVE "unable to
-                # parse volume ID ':1'". `or storage` handles both missing + empty.
-                efi_storage = vm_config.get('efi_storage') or storage
-                efi_type = "4m"
-                _efi = f"{efi_storage}:1,efitype={efi_type}"
-                if vm_config.get('efi_pre_enroll'):
-                    _efi += ",pre-enrolled-keys=1"
-                # #678 — expose the disk format (raw/qcow2) like Proxmox does; omitting it keeps the
-                # storage's implicit default (previous behaviour). The UI only offers formats the
-                # target storage actually supports.
-                efi_fmt = vm_config.get('efi_format')
-                if efi_fmt:
-                    _efi += f",format={efi_fmt}"
-                data['efidisk0'] = _efi
-                # UEFI requires q35 machine type
-                if not vm_config.get('machine') or vm_config.get('machine') in ['i440fx', 'pc']:
-                    data['machine'] = 'q35'
-            
-            # TPM
-            if vm_config.get('tpm_storage'):
-                tpm_version = vm_config.get('tpm_version', 'v2.0')
-                _tpm = f"{vm_config['tpm_storage']}:1,version={tpm_version}"
-                tpm_fmt = vm_config.get('tpm_format')   # #678 — same optional format= as efidisk0
-                if tpm_fmt:
-                    _tpm += f",format={tpm_fmt}"
-                data['tpmstate0'] = _tpm
-            
-            # Network
-            net_model = vm_config.get('net_model', 'virtio')
-            net_bridge = vm_config.get('net_bridge', 'vmbr0')
-            net_str = f"{net_model},bridge={net_bridge}"
-            if vm_config.get('net_firewall'):
-                net_str += ",firewall=1"
-            if vm_config.get('net_tag'):
-                net_str += f",tag={vm_config['net_tag']}"
-            # MK: MAC Address
-            if vm_config.get('net_macaddr'):
-                net_str += f",macaddr={vm_config['net_macaddr']}"
-            # MK: MTU
-            if vm_config.get('net_mtu'):
-                net_str += f",mtu={vm_config['net_mtu']}"
-            # MK: Rate Limit (MB/s -> Proxmox uses MB/s directly)
-            if vm_config.get('net_rate'):
-                net_str += f",rate={vm_config['net_rate']}"
-            # MK: Disconnect (link_down)
-            if vm_config.get('net_disconnect'):
-                net_str += ",link_down=1"
-            data['net0'] = net_str
-            
-            # CD-ROM / ISO
-            boot_order = []
-            
-            # MK: Only add disk to boot order if it was actually created
-            if disk_type == 'scsi' and 'scsi0' in data:
-                boot_order.append('scsi0')
-            elif disk_type == 'virtio' and 'virtio0' in data:
-                boot_order.append('virtio0')
-            elif disk_type == 'ide' and 'ide0' in data:
-                boot_order.append('ide0')
-            elif disk_type == 'sata' and 'sata0' in data:
-                boot_order.append('sata0')
-            
-            if vm_config.get('iso'):
-                data['ide2'] = f"{vm_config['iso']},media=cdrom"
-                boot_order.append('ide2')
-            
-            # VirtIO drivers ISO for Windows (secondary CD-ROM)
-            if vm_config.get('virtio_iso'):
-                data['ide3'] = f"{vm_config['virtio_iso']},media=cdrom"
-            
-            boot_order.append('net0')
-            data['boot'] = 'order=' + ';'.join(boot_order)
-            
-            # VGA
-            if vm_config.get('vga'):
-                data['vga'] = vm_config['vga']
-            
-            # QEMU Agent
-            if vm_config.get('agent'):
-                data['agent'] = '1'
-            
-            # Start on boot
-            if vm_config.get('onboot'):
-                data['onboot'] = '1'
-            
-            # JB Nov 2026 - the checkbox was read and then dropped; PVE starts it at the end of the create task
-            if vm_config.get('start'):
-                data['start'] = '1'
-            
-            # MK: HA config (will be applied after VM creation)
-            ha_enabled = vm_config.get('ha_enabled', False)
-            ha_group = vm_config.get('ha_group', '')
+
+            try:
+                data = vm_create_params(vm_config, vmid)
+                create_storage_refused(self, node, data, 'qemu')
+                ha_plan = ha_create_plan(self, node, 'qemu', vm_config, data)
+            except CreateRefused as e:
+                return {'success': False, 'error': str(e), 'code': e.code}
             
             # MK Nov 2026 - on a dir storage on OCFS2 PVE would pick io_uring, which fails there
             # with EIO once the qcow2 grows
@@ -16997,24 +17390,14 @@ echo "AGENT_INSTALLED_OK"
                 task_data = response.json()
                 self.logger.info(f"[OK] VM {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"vm:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] VM {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add VM {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = (ha_add_new_guest(self, f'vm:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub,
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] VM creation failed: {error_msg}")
@@ -17025,8 +17408,8 @@ echo "AGENT_INSTALLED_OK"
             return {'success': False, 'error': str(e)}
     
     
-    def create_container(self, node: str, ct_config: Dict) -> Dict[str, Any]:
-        
+    def create_container(self, node: str, ct_config: Dict, session=None) -> Dict[str, Any]:
+        """session: posts the create through it, a root@pam one for flags only root@pam may set"""
         if not self.is_connected:
             if not self.connect_to_proxmox():
                 return {'success': False, 'error': 'Could not connect to Proxmox'}
@@ -17041,152 +17424,14 @@ echo "AGENT_INSTALLED_OK"
                 if not next_id['success']:
                     return next_id
                 vmid = next_id['vmid']
-            
-            # Template is required for CT creation
-            template = ct_config.get('template')
-            if not template:
-                return {'success': False, 'error': 'Template is required for container creation'}
 
-            # sent as given or not at all, see ct_root_credentials
-            password, ssh_keys, cred_err = ct_root_credentials(ct_config)
-            if cred_err:
-                return {'success': False, 'error': cred_err}
-
-            # Build data payload
-            # MK: defaults are conservative, users can change later
-            data = {
-                'vmid': vmid,
-                'hostname': ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}')),
-                'ostemplate': template,
-                'memory': ct_config.get('memory', 512),  # MB
-                'swap': ct_config.get('swap', 512),
-                'cores': ct_config.get('cores', 1),
-            }
-            # only a password the caller chose, a key-only container gets none from us
-            if password:
-                data['password'] = password
-
-            # Root disk
-            storage = ct_config.get('storage', 'local-lvm')
-            disk_size = ct_config.get('disk_size', '8')  # GB
-            data['rootfs'] = f"{storage}:{disk_size}"
-            
-            # MK: Additional Mount Points
-            # NS May 2026 (PVE 9.2) — mountpoints gained idmap=<map> and
-            # keepattrs=1 sub-options. Both are optional in our request
-            # dict; we only emit them when the caller set them, so older
-            # clusters that don't know the keys aren't surprised.
-            pve_ver = self.get_pve_version_tuple()
-            mp_supports_92 = (pve_ver is None or pve_ver >= (9, 2))
-            additional_disks = ct_config.get('additional_disks', [])
-            for idx, mp in enumerate(additional_disks):
-                mp_storage = mp.get('storage', storage)
-                mp_size = str(mp.get('size', '8')).replace('G', '').replace('g', '')
-                mp_path = mp.get('path', f'/mnt/data{idx}')
-                # Format: storage:size,mp=/path[,idmap=...][,keepattrs=1]
-                parts = [f"{mp_storage}:{mp_size}", f"mp={mp_path}"]
-                if mp_supports_92:
-                    if mp.get('idmap'):
-                        parts.append(f"idmap={mp['idmap']}")
-                    if mp.get('keepattrs'):
-                        parts.append('keepattrs=1')
-                data[f'mp{idx}'] = ','.join(parts)
-            
-            # Network configuration
-            # NS: this networking stuff is confusing, proxmox docs are not great
-            net_bridge = ct_config.get('net_bridge', 'vmbr0')
-            net_str = f"name=eth0,bridge={net_bridge}"
-            
-            # IPv4 configuration
-            net_ip_type = ct_config.get('net_ip_type', 'dhcp')
-            if net_ip_type == 'dhcp':
-                net_str += ",ip=dhcp"
-            elif net_ip_type == 'static':
-                net_ip = ct_config.get('net_ip', '')
-                if net_ip:
-                    net_str += f",ip={net_ip}"
-                    if ct_config.get('net_gw'):
-                        net_str += f",gw={ct_config['net_gw']}"
-            # 'manual' = no ip config
-            
-            # IPv6 configuration
-            net_ip6_type = ct_config.get('net_ip6_type', 'dhcp')
-            if net_ip6_type == 'dhcp':
-                net_str += ",ip6=dhcp"
-            elif net_ip6_type == 'slaac':
-                net_str += ",ip6=auto"
-            elif net_ip6_type == 'static':
-                net_ip6 = ct_config.get('net_ip6', '')
-                if net_ip6:
-                    net_str += f",ip6={net_ip6}"
-                    if ct_config.get('net_gw6'):
-                        net_str += f",gw6={ct_config['net_gw6']}"
-            # 'manual' = no ip6 config
-            
-            # VLAN tag
-            if ct_config.get('net_tag'):
-                net_str += f",tag={ct_config['net_tag']}"
-            
-            # Firewall
-            if ct_config.get('net_firewall'):
-                net_str += ",firewall=1"
-            
-            # Disconnected
-            if ct_config.get('net_disconnected'):
-                net_str += ",link_down=1"
-            
-            # MK: MAC Address
-            if ct_config.get('net_macaddr'):
-                net_str += f",hwaddr={ct_config['net_macaddr']}"
-            
-            # MK: MTU
-            if ct_config.get('net_mtu'):
-                net_str += f",mtu={ct_config['net_mtu']}"
-            
-            # MK: Rate Limit (MB/s)
-            if ct_config.get('net_rate'):
-                net_str += f",rate={ct_config['net_rate']}"
-            
-            data['net0'] = net_str
-            
-            # DNS settings
-            if ct_config.get('dns_domain'):
-                data['searchdomain'] = ct_config['dns_domain']
-            if ct_config.get('dns_servers'):
-                data['nameserver'] = ct_config['dns_servers']
-            
-            # Unprivileged
-            if ct_config.get('unprivileged', True):
-                data['unprivileged'] = '1'
-            
-            # Start on boot
-            if ct_config.get('onboot'):
-                data['onboot'] = '1'
-            
-            # SSH public keys
-            if ssh_keys:
-                data['ssh-public-keys'] = ssh_keys
-            
-            # Features (nesting, keyctl, fuse, mount) — #278
-            features = []
-            if ct_config.get('nesting'):
-                features.append('nesting=1')
-            if ct_config.get('keyctl'):
-                features.append('keyctl=1')
-            if ct_config.get('fuse'):
-                features.append('fuse=1')
-            mount = ct_config.get('mount', '')
-            if mount:
-                features.append(f"mount={mount}")
-            if features:
-                data['features'] = ','.join(features)
-            
-            if ct_config.get('start'):
-                data['start'] = '1'
-            
-            # MK: HA config (will be applied after CT creation)
-            ha_enabled = ct_config.get('ha_enabled', False)
-            ha_group = ct_config.get('ha_group', '')
+            try:
+                data = ct_create_params(ct_config, vmid)
+                create_storage_refused(self, node, data, 'lxc')
+                ct_mount_options_refused(self, node, data)
+                ha_plan = ha_create_plan(self, node, 'lxc', ct_config, data)
+            except CreateRefused as e:
+                return {'success': False, 'error': str(e), 'code': e.code}
             
             # MK Dec 2026 - rootfs and mount points are new disks: none on an OCFS2 datastore at its fill limit
             from pegaprox.core import ocfs2_fill
@@ -17195,30 +17440,24 @@ echo "AGENT_INSTALLED_OK"
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
 
             self.logger.info(f"Creating container {vmid} on {node}")
-            response = self._api_post(url, data=data)
+            if session is not None:
+                response = session.post(url, data=data, timeout=self.api_timeout)
+                self._auto_capture_upid(response)
+            else:
+                response = self._api_post(url, data=data)
             
             if response.status_code == 200:
                 task_data = response.json()
                 self.logger.info(f"[OK] Container {vmid} created, task: {task_data.get('data')}")
                 
-                # MK: Add to HA if enabled
-                if ha_enabled:
-                    try:
-                        ha_url = f"https://{self.host}:{self.api_port}/api2/json/cluster/ha/resources"
-                        ha_data = {'sid': f"ct:{vmid}"}
-                        if ha_group:
-                            ha_data['group'] = ha_group
-                        ha_response = self._api_post(ha_url, data=ha_data)
-                        if ha_response.status_code == 200:
-                            self.logger.info(f"[OK] Container {vmid} added to HA")
-                        else:
-                            self.logger.warning(f"[WARN] Failed to add CT {vmid} to HA: {ha_response.text}")
-                    except Exception as ha_err:
-                        self.logger.warning(f"[WARN] HA config failed: {ha_err}")
+                # MK: Add to HA if enabled, where the create itself did not take it
+                warn = (ha_add_new_guest(self, f'ct:{vmid}', ha_plan[1], data.get('start'))
+                        if ha_plan and ha_plan[0] == 'post' else None)
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'lxc', vmid)    # a guest that had the id before
-                return {'success': True, 'vmid': vmid, 'task': task_data.get('data')}
+                return {'success': True, 'vmid': vmid, 'task': task_data.get('data'),
+                        **({'warnings': [warn]} if warn else {})}
             else:
                 error_msg = response.text
                 self.logger.error(f"[ERROR] Container creation failed: {error_msg}")
@@ -19338,22 +19577,38 @@ echo "AGENT_INSTALLED_OK"
         except Exception as e:
             return {'success': False, 'error': str(e)}
     
-    def get_storage_list(self, node: str) -> List[Dict]:
-        
+    def get_storage_list(self, node: str, content=None, formats=False, strict=False) -> List[Dict]:
+        """The storages of a node as PVE lists them for the connection.
+
+        MK Dec 2026 - formats: each with 'formats' ({supported, default}), what PVE's disk
+        dialogs offer per storage (format=1; an older PVE's 'format' pair is read into it).
+        content: only those a new volume of that content can go to: enabled, active, holding
+        it ('images' and 'rootdir' read as pve-storage's content_allows reads them).
+        strict: None rather than [] when the list cannot be read."""
+        unread = None if strict else []
         if not self.is_connected:
             if not self.connect_to_proxmox():
-                return []
+                return unread
         
         try:
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes/{node}/storage"
-            response = self._api_get(url)
+            response = self._api_get(url, params={'format': 1}) if formats else self._api_get(url)
             
-            if response.status_code == 200:
-                return response.json()['data']
-            return []
-        except:
-            return []
+            if response.status_code != 200:
+                return unread
+            rows = response.json()['data']
+        except Exception:
+            return unread
+        if not isinstance(rows, list):
+            return unread
+        rows = [r for r in rows if isinstance(r, dict)]
+        if formats:
+            for row in rows:
+                storage_formats(row)
+        if content:
+            rows = [r for r in rows if storage_usable(r) and storage_takes(r, content)]
+        return rows
     
     def get_network_list(self, node: str) -> List[Dict]:
         """Get available networks/bridges for a node, including SDN VNets
@@ -20943,8 +21198,9 @@ echo "AGENT_INSTALLED_OK"
         MK 2026-05-30 — output is sorted now: `host` first, then `max`, then
         alphabetical (case-insensitive). PVE returns the raw enum order which
         starts host/kvm64/kvm32/qemu64/… and feels arbitrary once vendor models
-        get mixed in. Keeping host pinned at the top because that's the default
-        we set on every new VM and operators expect to find it first.
+        get mixed in. Keeping host pinned at the top because operators expect to
+        find it first. It is no longer what a new VM gets: the create wizard starts
+        on x86-64-v2-AES since Dec 2026, as PVE's own wizard does.
         """
         live = self._fetch_pve_cpu_types()
         return self._sort_cpu_types(live if live else list(self._STATIC_CPU_TYPES))

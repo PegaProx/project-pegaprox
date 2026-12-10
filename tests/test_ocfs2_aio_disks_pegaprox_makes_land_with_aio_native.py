@@ -151,7 +151,8 @@ def test_create_puts_aio_on_every_disk_on_ocfs2_and_nothing_elsewhere(rig):
     assert data['scsihw'] == 'virtio-scsi-single'
     assert data['scsi0'] == 'ocfsdata:16,format=qcow2,aio=native,iothread=1'
     assert data['scsi1'] == 'local-lvm:4'
-    assert data['virtio1'] == 'ocfsdata:4,cache=writeback,aio=threads'
+    # VirtIO Block takes its IO thread as in PVE's dialog
+    assert data['virtio1'] == 'ocfsdata:4,cache=writeback,iothread=1,aio=threads'
     assert data['efidisk0'] == 'ocfsdata:1,efitype=4m'
 
 

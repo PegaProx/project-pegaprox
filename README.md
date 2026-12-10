@@ -265,9 +265,13 @@ Running PegaProx from source can be useful for debugging, contributing to the pr
 ```bash
 git clone https://github.com/PegaProx/project-pegaprox.git
 cd project-pegaprox
+python3 -m venv venv
+. venv/bin/activate
 pip install -r requirements.txt
 python3 pegaprox_multi_cluster.py
 ```
+
+Debian 12 and newer (and so Proxmox VE 8 and 9) refuse a `pip install` into the system Python (PEP 668), which is why the packages go into a virtual environment. If `python3 -m venv` is missing, install it with `apt install python3-venv`. Run `. venv/bin/activate` again in each new shell before you start PegaProx.
 
 ### Docker
 ```bash
