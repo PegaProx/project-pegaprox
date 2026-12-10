@@ -863,11 +863,12 @@
                 const devices = Array.isArray(n.devices) ? n.devices.filter(x => x && typeof x === 'object') : [];
                 return { ...n, name, devices };
             }) : [];
-            const badge = !st || !total ? null
+            // no device counted says nothing either while a node was not read
+            const badge = !st ? null
                 : failed ? <CrBadge tone="error">{crFill(t('crDcMpSomeFailed'), { n: failed })}</CrBadge>
                     : degraded ? <CrBadge tone="warning">{crFill(t('crDcMpSomeDegraded'), { n: degraded })}</CrBadge>
-                        : gaps > 0 ? <CrBadge tone="warning" data-cr-dc-mp-gaps="">{t('crDcMpNotAllRead')}</CrBadge>
-                            : <CrBadge tone="success">{t('crDcMpAllHealthy')}</CrBadge>;
+                        : gaps > 0 ? <CrBadge tone="warning">{t('crDcMpNotAllRead')}</CrBadge>
+                            : !total ? null : <CrBadge tone="success">{t('crDcMpAllHealthy')}</CrBadge>;
             const columns = [
                 { key: 'name', label: t('node'), width: 120, mono: true, render: n => n.name },
                 { key: 'daemon', label: t('crDcMpDaemon'), width: 150, sortValue: n => crDcMpDaemon(n)[1],
