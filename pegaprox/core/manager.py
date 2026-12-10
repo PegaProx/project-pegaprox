@@ -1316,7 +1316,9 @@ def _whole(value, what, low=0, high=None, field=None):
         n = value
     elif isinstance(value, float) and value.is_integer():
         n = int(value)
-    elif isinstance(value, str) and value.strip().isdigit() and value.strip().isascii():
+    elif isinstance(value, str) and value.strip().isdigit() and value.strip().isascii() and len(value.strip()) <= 18:
+        # more digits than any bound here has: refused below, before int() would refuse a few
+        # thousand of them with a ValueError of its own
         n = int(value.strip())
     else:
         n = None
@@ -1558,6 +1560,11 @@ def vm_create_params(vm_config, vmid):
         if _switched_on(ssd) and on_bus in ('scsi', 'sata', 'ide'):
             opts.append('ssd=1')
         opts += _drive_advanced(get, on_bus, what, fld)
+        # QEMU opens a disk with native async IO only with O_DIRECT, which the caching modes
+        # writeback, writethrough and unsafe leave out: the guest would not start
+        if 'aio=native' in opts and cache not in (None, '', 'none', 'directsync'):
+            raise CreateRefused(f'{what}: native async IO needs the cache mode none or directsync, '
+                                f'not {cache}', fld('aio'))
         target = _storage_id(store, f'{what} storage', fld('storage'))
         # MK Dec 2026 - a disk filled from an image of an import storage: STORAGE:0 and the
         # image, which brings its own size
@@ -2255,11 +2262,19 @@ def create_storage_refused(mgr, node, params, kind):
     by_name = {r.get('storage'): r for r in rows if isinstance(r, dict)}
     content = 'images' if kind == 'qemu' else 'rootdir'
     # MK Dec 2026 - an imported disk comes from an image of an import storage of this node
+    listed = {}
     for key, src in imports:
         sid = _PVE_IMPORT_VOLUME.fullmatch(src).group(1)
         row = by_name.get(sid)
         if row is None or not storage_takes(row, 'import') or not storage_usable(row):
             raise CreateRefused(f"Storage '{sid}' ({key}) is no usable import storage of {node}",
+                                _param_field(params, key, 'import_from'))
+        # the image itself: a listing that answers without it is a refusal, one that does not
+        # answer leaves it to PVE
+        if sid not in listed:
+            listed[sid] = _import_images(mgr, node, sid)
+        if listed[sid] is not None and src not in listed[sid]:
+            raise CreateRefused(f"Storage '{sid}' ({key}) has no image {src.split(':', 1)[1]} on {node}",
                                 _param_field(params, key, 'import_from'))
     for key, sid, fmt, opts in asked:
         row = by_name.get(sid)
@@ -2281,6 +2296,20 @@ def create_storage_refused(mgr, node, params, kind):
         if opts.get('quota') == '1' and row.get('type') in ('zfs', 'zfspool'):
             raise CreateRefused(f"Storage '{sid}' ({key}) is ZFS: quotas need a privileged container on a "
                                 'storage other than ZFS', _param_field(params, key, 'quota'))
+
+
+def _import_images(mgr, node, sid):
+    """The volids of the images an import storage of the node lists, None where it gives no list"""
+    from urllib.parse import quote
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{quote(str(node), safe='')}/storage/"
+                         f"{quote(sid, safe='')}/content", params={'content': 'import'}, timeout=15)
+        data = r.json().get('data') if r.status_code == 200 else None
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    return {e.get('volid') for e in data if isinstance(e, dict) and isinstance(e.get('volid'), str)}
 
 
 def import_image_bytes(mgr, node, image):
@@ -17929,7 +17958,17 @@ echo "AGENT_INSTALLED_OK"
             if fill:
                 return {'success': False, 'error': fill, 'code': ocfs2_fill.LOCK_CODE}
             if dry_run:
-                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan)}
+                # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore with subclusters is made on
+                # the node at the create, and PVE gets that volume instead of the size shown here
+                from pegaprox.core import ocfs2_subclusters
+                try:
+                    subs = ocfs2_subclusters.candidates(self.id, data)
+                except Exception:
+                    subs = []
+                said = [f"{key} on {sid}: made on the node first with subclusters, Proxmox VE gets the volume "
+                        f"in place of the size and format shown" for key, sid, *_rest in subs]
+                return {'success': True, 'vmid': vmid, 'params': dict(data), 'ha': create_ha_answer(ha_plan),
+                        **({'warnings': said} if said else {})}
 
             self.logger.info(f"Creating VM {vmid} on {node} with config: {data}")
             # MK Dec 2026 - a new qcow2 disk on an OCFS2 datastore that asks for subclusters is made
