@@ -899,7 +899,8 @@
         // the heartbeat from the look: the worst heartbeat item; not known while a node or the look
         // could not be read, which never reads as fine
         function crOcHeartbeat(d) {
-            const hb = crOcList(d.items).filter(i => /^(heartbeat_|o2cb_not_running$)/.test(String(i.code || '')));
+            // the kernel's own heartbeat lines (kmsg_hb_*) are heartbeat findings as well
+            const hb = crOcList(d.items).filter(i => /^(heartbeat_|kmsg_hb_|o2cb_not_running$)/.test(String(i.code || '')));
             if (hb.some(i => i.severity === 'critical')) return 'critical';
             if (hb.some(i => i.severity === 'warning')) return 'warning';
             const nodes = d.nodes && typeof d.nodes === 'object' ? Object.values(d.nodes) : [];
@@ -1038,6 +1039,7 @@
                                      verdict: regions.verdict } : null,
                 kernels: kn ? { tested: kn.nodes.filter(r => r.state === 'tested').length, all: kn.nodes.length, unchecked: crOcUnchecked(kn.nodes) } : null,
                 health: { attention: attention.length, notes: (rows || []).filter(r => r.sev === 'info').length,
+                          unread: (rows || []).filter(r => r.sev === 'unread').length,
                           worst: attention.some(r => r.sev !== 'warning') ? 'error' : attention.length ? 'warning' : '' },
             };
         }
@@ -1175,11 +1177,13 @@
                         <CrNcState key={k} id={`oc-items-${id}-${k}`} kind={k}>
                             <ul className="cr-oc-items">
                                 {g.map((i, n) => (
-                                    <li key={`${i.code}-${n}`} data-cr-oc-item={i.code || ''} data-cr-oc-sev={i.severity || ''}
-                                        title={Array.isArray(i.all) && i.all.length > 1 ? i.all.join('\n') : undefined}>
+                                    <li key={`${i.code}-${n}`} data-cr-oc-item={i.code || ''} data-cr-oc-sev={i.severity || ''}>
                                         {i.node && <span className="cr-mono">{String(i.node)}</span>}
                                         {crOcCodeKey(i.code) && <span className="cr-strong" data-cr-oc-item-head="">{t(crOcCodeKey(i.code))}</span>}
-                                        <span>{String(i.message || i.code || '')}</span>
+                                        {/* nodes that gave one code with other words: each of them, not only the first */}
+                                        {Array.isArray(i.all) && i.all.length > 1
+                                            ? <span>{i.all.map((m, x) => <React.Fragment key={x}>{x > 0 && <br />}<span data-cr-oc-item-msg="">{String(m)}</span></React.Fragment>)}</span>
+                                            : <span>{String(i.message || i.code || '')}</span>}
                                     </li>
                                 ))}
                             </ul>
@@ -3624,7 +3628,8 @@
                         sub={sk ? t('ocfs2TileKernelsSub') : missingText} tone={sk && sk.unchecked ? 'warning' : undefined}
                         onClick={() => go(tabs.includes('oc-kernels') ? 'oc-kernels' : 'oc-nodes')} />
                     <CrStat id="oc-health" label={t('ocfs2TileHealth')} value={sa.attention} title={t('ocfs2Health')}
-                        sub={sa.notes ? crFill(t('ocfs2TileHealthSub'), { n: sa.notes }) : sa.attention ? null : t('ocfs2NothingToReport')}
+                        sub={sa.notes ? crFill(t('ocfs2TileHealthSub'), { n: sa.notes }) : sa.attention ? null
+                            : sa.unread ? crFill(t('ocfs2TileHealthUnread'), { n: sa.unread }) : t('ocfs2NothingToReport')}
                         tone={sa.worst || undefined} onClick={health} />
                 </section>
             );

@@ -855,6 +855,9 @@
             const total = num(sum.total_devices);
             const degraded = num(sum.degraded_devices);
             const failed = num(sum.failed_devices);
+            // a node offline or not read, or a device of no known state, is no all-clear
+            const gaps = (num(sum.nodes_unknown) || 0) + (num(sum.nodes_error) || 0) + (total || 0)
+                - (num(sum.healthy_devices) || 0) - (degraded || 0) - (failed || 0);
             const nodes = st && st.nodes && typeof st.nodes === 'object' ? Object.keys(st.nodes).sort(crCompare).map(name => {
                 const n = st.nodes[name] && typeof st.nodes[name] === 'object' ? st.nodes[name] : {};
                 const devices = Array.isArray(n.devices) ? n.devices.filter(x => x && typeof x === 'object') : [];
@@ -863,7 +866,8 @@
             const badge = !st || !total ? null
                 : failed ? <CrBadge tone="error">{crFill(t('crDcMpSomeFailed'), { n: failed })}</CrBadge>
                     : degraded ? <CrBadge tone="warning">{crFill(t('crDcMpSomeDegraded'), { n: degraded })}</CrBadge>
-                        : <CrBadge tone="success">{t('crDcMpAllHealthy')}</CrBadge>;
+                        : gaps > 0 ? <CrBadge tone="warning" data-cr-dc-mp-gaps="">{t('crDcMpNotAllRead')}</CrBadge>
+                            : <CrBadge tone="success">{t('crDcMpAllHealthy')}</CrBadge>;
             const columns = [
                 { key: 'name', label: t('node'), width: 120, mono: true, render: n => n.name },
                 { key: 'daemon', label: t('crDcMpDaemon'), width: 150, sortValue: n => crDcMpDaemon(n)[1],
