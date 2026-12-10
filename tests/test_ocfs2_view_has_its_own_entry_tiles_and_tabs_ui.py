@@ -128,9 +128,14 @@ def test_runtime_the_entry_is_under_storage_and_tabs_read_nothing(open_app):
     assert dom.locator('[data-cr-oc-tiles] [data-cr-stat]').count() == 6
     assert dom.locator('[data-cr-tab="oc-datastores"]').get_attribute('aria-selected') == 'true'
     assert dom.locator('[data-cr-oc-tab="oc-guests"]').get_attribute('hidden') is not None
-    page.wait_for_timeout(800)
     # every tab is mounted at the open: the tested kernel list is read once, before its tab was ever shown
     kernels = lambda: [p for m, p in app.server.calls if m == 'GET' and p.startswith('/api/ocfs2/kernels')]  # noqa: E731
+    for _ in range(80):
+        if kernels():
+            break
+        page.wait_for_timeout(100)
+    # and a second read, if one came, would have come by now
+    page.wait_for_timeout(400)
     assert kernels() == ['/api/ocfs2/kernels']
     tabs = dom.locator('[role="tab"]').evaluate_all('xs => xs.map(x => x.dataset.crTab.slice(3))')
     assert tabs == ['datastores', 'nodes', 'heartbeat', 'kernels', 'guests', 'health', 'settings']

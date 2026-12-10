@@ -771,7 +771,8 @@ def test_runtime_the_thin_fix_ends_and_says_so_after_its_panel_closed(open_app):
     app.server.release()
     assert _until(page, lambda: reads() > before), 'the status was not read again after the fix'
     panel = _ds(page, dom, 'san-ds1')
-    assert panel.locator('[data-cr-oc-thin]').count() == 0
+    # the read is recorded before its answer is drawn: wait for the drawing
+    assert _until(page, lambda: panel.locator('[data-cr-oc-thin]').count() == 0), 'the thin disks still show'
     # held requests are counted in calls only: one PUT, the click on the reopened panel was not to be had
     assert app.server.calls.count(put) == 1
     page.keyboard.press('Escape')
@@ -853,4 +854,43 @@ def test_runtime_thin_in_the_options_dialog_waits_for_the_box(open_app):
     save.click()
     dlg.wait_for(state='detached', timeout=8000)
     assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'preallocation': 'off', 'thin_ack': True}
+    assert not app.errors, app.errors
+
+
+def test_runtime_an_emptied_fill_limit_goes_back_to_the_default(open_app):
+    """The route takes a number only: the field emptied left the limit stored as it was, while the
+    placeholder said the default. The default goes out now."""
+    status = dict(_status([_domain(datastores=[_store(options=dict(_store()['options'], fill_limit=80))])]),
+                  defaults={'fill_limit': 90})
+    app = open_app(extra=_reads(status, {('PUT', f'{OC}/datastores/san-ds1/options'): (200, {'success': True, 'datastore': {}})}))
+    page = _open_ocfs2(app)
+    dom = page.locator('[data-cr-oc-domain="ppexample012"]')
+    _menu(page, dom, 'san-ds1', 'options')
+    dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
+    fill = dlg.locator('[data-cr-oc-field="fill_limit"]')
+    fill.wait_for(timeout=5000)
+    assert fill.input_value() == '80'
+    fill.fill('')
+    assert fill.get_attribute('placeholder') and '90' in fill.get_attribute('placeholder')
+    dlg.locator('[data-cr-oc-ds-options-save]').click()
+    dlg.wait_for(state='detached', timeout=8000)
+    assert app.server.bodies[f'{OC}/datastores/san-ds1/options'][-1] == {'fill_limit': 90}
+    assert not app.errors, app.errors
+
+
+def test_runtime_on_a_phone_the_options_dialog_opens_above_the_datastore_panel(open_app):
+    app = open_app(extra=_reads(_status([_domain(datastores=[_store()])])))
+    page = _open_ocfs2(app)
+    panel = _ds(page, page.locator('[data-cr-oc-domain="ppexample012"]'), 'san-ds1')
+    # the panel covers the whole width up to 820 px (headless Chromium keeps about 500 px at least)
+    page.set_viewport_size({'width': 700, 'height': 900})
+    page.wait_for_timeout(300)
+    assert panel.evaluate('p => getComputedStyle(p.closest(".cr-sidepanel")).zIndex') == '55'
+    panel.locator('[data-cr-oc-ds-edit="san-ds1"]').click()
+    dlg = page.locator('[data-cr-upd-dialog="oc-ds-options"]')
+    dlg.wait_for(timeout=5000)
+    on_top = dlg.evaluate('''d => { const r = d.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(40, r.height / 2));
+        return !!hit && d.contains(hit); }''')
+    assert on_top, 'the datastore panel covers the dialog'
     assert not app.errors, app.errors
