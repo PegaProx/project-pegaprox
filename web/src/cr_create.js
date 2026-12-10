@@ -780,13 +780,15 @@
         }
 
         // label, control, hint and the field's error line; group: the control is a group, no input to label
+        const crCwFieldId = (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`;
+
         function CrCwF({ w, field, label, tip, hint, children, wide, group }) {
             const msg = w.err(field);
             return (
                 <CrVcField label={label} htmlFor={group ? undefined : w.id(field)} wide={wide} hint={hint}
                     tip={tip ? <CrCwTip label={label} text={tip} /> : undefined}>
                     {children}
-                    {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error={field}>{msg}</p>}
+                    {msg && <p id={`${w.id(field)}-err`} className="cr-vc-error" role="alert" data-cr-cw-error={field}>{msg}</p>}
                 </CrVcField>
             );
         }
@@ -870,7 +872,7 @@
                             )}
                         </span>
                     </div>
-                    {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error="tags">{msg}</p>}
+                    {msg && <p id={`${crCwFieldId('tags')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="tags">{msg}</p>}
                 </CrVcSection>
             );
         }
@@ -884,7 +886,7 @@
                     <textarea id={w.id('description')} {...w.ctl('description', 'cr-vc-textarea cr-cw-notes')} rows={3} value={f.description}
                         aria-label={t('crCwNotes')} onChange={(e) => w.set('description', e.target.value)} />
                     <div className="cr-vc-count">{crCwT(t, 'crVcDescCount', { n: f.description.length, max: CR_VC_DESC_MAX })}</div>
-                    {msg && <p className="cr-vc-error" role="alert" data-cr-cw-error="description">{msg}</p>}
+                    {msg && <p id={`${crCwFieldId('description')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="description">{msg}</p>}
                 </CrVcSection>
             );
         }
@@ -1396,7 +1398,7 @@
                     {st && st.state === 'error' && <CrNcState id="storages" kind="error" onRetry={() => w.reload('storages')}>{t('crCwReadFailed')}</CrNcState>}
                     {(!st || st.state === 'loading') && !rows.length && <CrNcState id="storages" kind="loading" />}
                     {w.err('storage') && !rows.length && st && st.state === 'ok' && (
-                        <p className="cr-vc-error" role="alert" data-cr-cw-error="storage">{w.err('storage')}</p>
+                        <p id={`${crCwFieldId('storage')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="storage">{w.err('storage')}</p>
                     )}
                     {st && st.state === 'ok' && !rows.length && !w.err('storage') && (
                         <CrNcState id="nostorage" kind="info">{crCwT(t, 'crCwNoDiskStorage', { node: f.node })}</CrNcState>
@@ -1518,7 +1520,7 @@
                                     </div>
                                 ))}
                             </div>
-                            {w.err('cpu_flags') && <p className="cr-vc-error" role="alert" data-cr-cw-error="cpu_flags">{w.err('cpu_flags')}</p>}
+                            {w.err('cpu_flags') && <p id={`${crCwFieldId('cpu_flags')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="cpu_flags">{w.err('cpu_flags')}</p>}
                         </CrCwFold>
                     </CrCwFold>
                 </CrVcSection>
@@ -1892,7 +1894,7 @@
                         </div>
                         {!quotaOk && <p className="cr-vc-hint" data-cr-cw-why-off={fld('quota')}>{t('crCwQuotaNo')}</p>}
                         {['ro', 'quota', 'replicate', 'keepattrs'].filter(k => w.err(fld(k))).map(k => (
-                            <p key={k} className="cr-vc-error" role="alert" data-cr-cw-error={fld(k)}>{w.err(fld(k))}</p>
+                            <p key={k} id={`${crCwFieldId(fld(k))}-err`} className="cr-vc-error" role="alert" data-cr-cw-error={fld(k)}>{w.err(fld(k))}</p>
                         ))}
                         <div className="cr-cw-diskrow">
                             <CrCwF w={w} field={fld('acl')} label={t('crCwAcl')} tip={t('crCwTipAcl')} group>
@@ -1937,7 +1939,7 @@
                     {st && st.state === 'error' && <CrNcState id="storages" kind="error" onRetry={() => w.reload('storages')}>{t('crCwReadFailed')}</CrNcState>}
                     {(!st || st.state === 'loading') && !rows.length && <CrNcState id="storages" kind="loading" />}
                     {w.err('storage') && !rows.length && st && st.state === 'ok' && (
-                        <p className="cr-vc-error" role="alert" data-cr-cw-error="storage">{w.err('storage')}</p>
+                        <p id={`${crCwFieldId('storage')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="storage">{w.err('storage')}</p>
                     )}
                     {st && st.state === 'ok' && !rows.length && !w.err('storage') && (
                         <CrNcState id="nostorage" kind="info">{crCwT(t, 'crCwNoCtStorage', { node: f.node })}</CrNcState>
@@ -2075,7 +2077,7 @@
                                 <CrCwToggle field="net_host_managed" checked={f.net_host_managed} label={t('crCwHostManaged')} tip={t('crCwTipHostManaged')}
                                     onChange={(c) => w.set('net_host_managed', c)} />
                             </div>
-                            {w.err('net_host_managed') && <p className="cr-vc-error" role="alert" data-cr-cw-error="net_host_managed">{w.err('net_host_managed')}</p>}
+                            {w.err('net_host_managed') && <p id={`${crCwFieldId('net_host_managed')}-err`} className="cr-vc-error" role="alert" data-cr-cw-error="net_host_managed">{w.err('net_host_managed')}</p>}
                             <div className="cr-vc-grid">
                                 <CrCwF w={w} field="net_mtu" label={t('crCwMtu')} tip={t('crCwTipCtMtu')}>
                                     <input id={w.id('net_mtu')} {...w.ctl('net_mtu', 'cr-input cr-vc-input')} type="number" min="64" max="65535" step="1"
@@ -2746,10 +2748,12 @@
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
                 onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); setSrvErr(null); } : null,
-                id: (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`,
+                id: crCwFieldId,
                 err: (field) => errMap[field] || '',
+                // the error under a field is read out with it when it gets the focus again
                 ctl: (field, base) => ({ 'data-cr-cw-field': field, className: `${base}${errMap[field] ? ' cr-vc-invalid' : ''}`,
-                                         'aria-invalid': errMap[field] ? 'true' : undefined }),
+                                         'aria-invalid': errMap[field] ? 'true' : undefined,
+                                         'aria-describedby': errMap[field] ? `${crCwFieldId(field)}-err` : undefined }),
                 fold,
             };
             const View = CR_CW_STEP_VIEW[kind][sid];
