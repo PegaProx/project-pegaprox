@@ -2769,7 +2769,10 @@
             const overNum = /^\s*[0-9]{1,4}\s*$/.test(over) ? parseInt(over, 10) : NaN;
             const overValid = over.trim() === '' || (overNum >= CR_OC_OVERCOMMIT[0] && overNum <= CR_OC_OVERCOMMIT[1]);
             const draft = { ...stored, ...edits };
-            const body = crOcStoreOptionsBody({ ...(gate.config ? edits : {}), ...(gate.fill && fill.trim() !== '' && fillValid ? { fill_limit: fillNum } : {}),
+            // an emptied fill limit goes back to the server's default: the route takes a number only
+            const fillBack = defaults && Number.isInteger(defaults.fill_limit) ? defaults.fill_limit : null;
+            const fillOut = fill.trim() === '' ? fillBack : fillNum;
+            const body = crOcStoreOptionsBody({ ...(gate.config ? edits : {}), ...(gate.fill && fillValid && fillOut !== null ? { fill_limit: fillOut } : {}),
                                                 ...(gate.fill && overValid ? { overcommit_warn: over.trim() === '' ? null : overNum } : {}) }, stored);
             // a change to thin goes out with the admin's word for it, or not at all
             const thin = body.preallocation === 'off';

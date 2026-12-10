@@ -5250,6 +5250,8 @@
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-kv dd { margin: 0; color: var(--cr-text-primary); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-recs, body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-recent { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-layer { position: fixed; top: 0; left: 0; right: 0; bottom: var(--cr-bottom-h); z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(4, 10, 14, 0.55); }
+        /* a dialog opened from a panel that covers a phone (.cr-sidepanel, z-index 55) goes on top of it */
+        @media (max-width: 820px) { body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-layer { z-index: 56; } }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-dialog { display: flex; flex-direction: column; width: min(660px, 100%); max-height: 100%; color: var(--cr-text-primary); background: var(--cr-bg-panel); border: 1px solid var(--cr-border-strong); border-radius: 4px; box-shadow: var(--cr-shadow-pop); }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-dialog:focus { outline: none !important; }
         body[data-layout="corporate"][data-corp-variant="redesigned"] .cr-sb-dbody { display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px 14px 12px; overscroll-behavior: contain; }
