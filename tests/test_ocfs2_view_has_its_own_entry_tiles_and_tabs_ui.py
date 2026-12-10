@@ -190,15 +190,21 @@ def test_runtime_the_health_tile_says_what_was_not_read_rather_than_nothing_to_r
     assert not app.errors, app.errors
 
 
-def test_runtime_multipath_gives_no_all_clear_while_a_node_was_not_read(open_app):
+HEALTHY_ON_NODE1 = {'state': 'ok', 'running': True, 'installed': True, 'managed_by_pve': False,
+                   'devices': [{'name': 'mpatha', 'wwid': '3600a', 'size_gb': 100, 'status': 'healthy',
+                                'active_paths': 2, 'total_paths': 2}]}
+NOT_READ = {'state': 'unknown', 'devices': [], 'error': 'was not read within 20 s'}
+
+
+# one node read with a healthy device and one not read; no node read, so no device counted at all
+@pytest.mark.parametrize('nodes, total', [({'node1': HEALTHY_ON_NODE1, 'node2': NOT_READ}, 1),
+                                          ({'node1': NOT_READ, 'node2': NOT_READ}, 0)], ids=['one-read', 'none-read'])
+def test_runtime_multipath_gives_no_all_clear_while_a_node_was_not_read(open_app, nodes, total):
     stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1}]
-    mp = {'summary': {'total_nodes': 2, 'nodes_with_multipath': 1, 'nodes_unknown': 1, 'nodes_error': 0, 'total_devices': 1,
-                      'healthy_devices': 1, 'degraded_devices': 0, 'failed_devices': 0},
-          'nodes': {'node1': {'state': 'ok', 'running': True, 'installed': True, 'managed_by_pve': False,
-                              'devices': [{'name': 'mpatha', 'wwid': '3600a', 'size_gb': 100, 'status': 'healthy',
-                                           'active_paths': 2, 'total_paths': 2}]},
-                    'node2': {'state': 'unknown', 'devices': [], 'error': 'node2 was not read within 20 s'}},
-          'luns': [], 'name_conflicts': []}
+    unknown = sum(1 for n in nodes.values() if n['state'] == 'unknown')
+    mp = {'summary': {'total_nodes': 2, 'nodes_with_multipath': 2 - unknown, 'nodes_unknown': unknown, 'nodes_error': 0,
+                      'total_devices': total, 'healthy_devices': total, 'degraded_devices': 0, 'failed_devices': 0},
+          'nodes': nodes, 'luns': [], 'name_conflicts': []}
     app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{C1}/datacenter/storage'): (200, stores),
                                                        ('GET', f'{C1}/datacenter/multipath/status'): (200, mp)}))
     page = _open_storage(app)
