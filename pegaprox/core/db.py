@@ -1972,6 +1972,16 @@ class PegaProxDB:
                     cursor.executemany("UPDATE cross_cluster_replications SET last_ok_at = ? WHERE id = ?",
                                        [(found[j], j) for j in pending if j in found])
                 logging.info("Added last_ok_at column to cross_cluster_replications")
+            # MK Dec 2026 - the VM ID of the replica a local job cloned itself. Only a guest on it
+            # may be removed for the next run: a name or a tag on the guest can be written with
+            # vm.config. A pinned local job that went through before, and whose replica was not
+            # refused since, made the guest on its ID; one that never went through made nothing
+            if 'replica_vmid' not in cols:
+                cursor.execute("ALTER TABLE cross_cluster_replications ADD COLUMN replica_vmid INTEGER")
+                cursor.execute("UPDATE cross_cluster_replications SET replica_vmid = target_vmid "
+                               "WHERE source_cluster = target_cluster AND target_vmid > 0 "
+                               "AND last_ok_at IS NOT NULL AND COALESCE(last_error, '') NOT LIKE '%is not a replica%'")
+                logging.info("Added replica_vmid column to cross_cluster_replications")
         except Exception:
             pass
 

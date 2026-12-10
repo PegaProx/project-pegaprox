@@ -117,12 +117,12 @@ class _Local:
 def test_a_local_run_with_a_pinned_vmid_keeps_its_replica_under_the_setting(monkeypatch):
     monkeypatch.setattr(vms, '_wait_for_task', lambda *a, **k: (True, 'OK'))
     mgr = _Local(UNIQUE)
-    ok, why = vms._free_local_target_vmid(mgr, 9000, 100, 'qemu', 'n2')
+    ok, why = vms._free_local_target_vmid(mgr, 9000, 100, 'qemu', 'n2', made=9000)
     assert not ok and 'main enforces unique guest IDs' in why
     assert mgr.posts == [] and mgr.deletes == []
     # without it the old replica goes, as before
     mgr = _Local({})
-    assert vms._free_local_target_vmid(mgr, 9000, 100, 'qemu', 'n2') == (True, '')
+    assert vms._free_local_target_vmid(mgr, 9000, 100, 'qemu', 'n2', made=9000) == (True, '')
     assert mgr.deletes == ['/nodes/n2/qemu/9000']
 
 

@@ -112,6 +112,11 @@ def test_saving_unchanged_cores_at_the_ceiling_is_not_refused(api, seed):
     ('qemu', {'memory': 'current=65536'}),
     # a container mount point with its key written out
     ('lxc', {'mp0': 'volume=local-lvm:500,mp=/data'}),
+    # PVE takes the volume in any part of the string, and a VM's volume= for its file=
+    ('qemu', {'scsi1': 'ssd=1,local-lvm:500'}),
+    ('qemu', {'scsi1': 'volume=local-lvm:500'}),
+    ('qemu', {'scsi1': 'import-from=local:iso/big.qcow2,local-lvm:0'}),
+    ('lxc', {'mp0': 'mp=/data,local-lvm:500'}),
     # a container without a core limit runs on every core of its node
     ('lxc', {'delete': 'cores'}),
 ])

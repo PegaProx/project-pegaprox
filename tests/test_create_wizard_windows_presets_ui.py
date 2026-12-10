@@ -36,7 +36,7 @@ def _preset(page, label):
     page.locator('button', has_text=label).first.click()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_the_windows_11_preset_brings_its_tpm_and_the_driver_cd(open_app, layout):
     app = open_app(layout)
     page = open_wizard(app, layout)

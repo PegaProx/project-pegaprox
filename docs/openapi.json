@@ -2372,6 +2372,7 @@
           }
         },
         "summary": "Get all resource pools from Proxmox",
+        "description": "Each pool with its members. ?members=0: poolid and comment only, without the request per\npool the members take (the pool picker of the create dialog). A pool- or ACL-scoped caller\nsees the pools they hold a grant on either way.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -2380,6 +2381,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "members",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0"
+              ]
+            },
+            "description": "0: poolid and comment only, no member request per pool"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -16448,6 +16461,7 @@
           }
         },
         "summary": "Get list of nodes with status info - LW: alternative endpoint with more details",
+        "description": "Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null\nunknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16480,18 +16494,29 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "{vmid, range}: the next free ID, inside the tenant range [start, end] where the caller has one (range null otherwise); with vmid {vmid, free (null: PVE gave no answer), in_range, range, reason}"
           },
           "400": {
-            "description": "Bad request"
+            "description": "vmid is no whole number from 100 to 999999999, or Proxmox VE gave no next ID"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions; with vmid, the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "{error, range}: no free ID in the tenant range"
+          },
+          "503": {
+            "description": "The tenant table or the guests of the cluster could not be read"
           }
         },
+        "summary": "The VM ID a new guest of the create dialog gets: {vmid, range}",
+        "description": "range is [start, end] of the caller's tenant VMID range, null without one. With a range\nthe answer is the lowest ID in it no guest of the cluster has, none an ESXi migration or\nportal create here holds, and Proxmox VE takes (/cluster/nextid?vmid=N); a full range is\na 409 {error, range}. Without one it is Proxmox VE's next ID.\n\n?vmid=N checks a typed ID: {vmid, free, in_range, range, reason}; free is null when\nProxmox VE gave no answer, reason says why one is not free. N that is no whole number from\n100 to 999999999 is a 400. Only for callers who may create (the whole cluster): a confined\ncaller gets 403. MK Dec 2026",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16508,6 +16533,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "vmid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 999999999
+            },
+            "description": "check this ID instead: {vmid, free, in_range, range, reason}"
           }
         ],
         "x-pegaprox-auth": "decorator",
@@ -16630,20 +16666,32 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "{success, vmid, task, warnings?}: the VM is being created; a failed HA add after it comes back in warnings"
           },
           "400": {
-            "description": "Bad request"
+            "description": "code INVALID_CREATE: a value Proxmox VE would not take, with 'field', the body field it is about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "502": {
+            "description": "code PVE_ROOT_LOGIN_FAILED: the root@pam login for what only root@pam may set failed"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "Create a new VM on a node",
-        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the\nEFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create\ncomes back in 'warnings'. Without an HA group, a node whose create takes ha-managed gets\nha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection (its\nuser or API token), as on its HA routes.",
+        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'\n('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each\ndisk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403\nTENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free\none of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add\nthat failed after the create comes back in 'warnings'. Without an HA group, a node whose\ncreate takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the\ncluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview\nruns the same checks.\n\nGeneral options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,\nelse 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),\n'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),\n'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'\n(whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.\n\nCD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console\non / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false\nleaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type\npattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the\nVM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out\nas cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).\n\nDisk options, on the first disk as disk_<name> and on each of 'additional_disks' as\n<name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'\n(io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),\n'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).\n'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the\nnode (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and\ntakes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403\nMISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any\nquota where that size cannot be read.\n\nCPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'\n(0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),\n'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam\nlogin of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server\n9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,\nVirtIO NIC only), 'net_mtu' 1 or 576 to 65520.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16663,11 +16711,602 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "vmid": {
+                    "type": "integer",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
+                    "minimum": 100,
+                    "maximum": 999999999
+                  },
+                  "pool": {
+                    "type": "string",
+                    "description": "a resource pool the cluster lists (pve-poolid, up to three levels); needs pool.assign"
+                  },
+                  "tags": {
+                    "description": "a list of pve-tags, or one string split on ';', ',' and blanks; 64 at most",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 64
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "the notes",
+                    "maxLength": 8192
+                  },
+                  "startup_order": {
+                    "type": "integer",
+                    "description": "start/shutdown order",
+                    "minimum": 0
+                  },
+                  "startup_up": {
+                    "type": "integer",
+                    "description": "seconds before the next guest starts",
+                    "minimum": 0
+                  },
+                  "startup_down": {
+                    "type": "integer",
+                    "description": "seconds the shutdown may take",
+                    "minimum": 0
+                  },
+                  "protection": {
+                    "type": "boolean",
+                    "description": "protection=1"
+                  },
+                  "onboot": {
+                    "type": "boolean",
+                    "description": "start at boot"
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "description": "start after the create; needs vm.start"
+                  },
+                  "ha_enabled": {
+                    "type": "boolean",
+                    "description": "add the guest to HA; needs ha.config"
+                  },
+                  "ha_group": {
+                    "type": "string",
+                    "description": "an HA group of the cluster (pve-configid)"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "a DNS name; empty: vm-<id>"
+                  },
+                  "memory": {
+                    "type": "integer",
+                    "description": "MiB (default 2048)",
+                    "minimum": 16
+                  },
+                  "ballooning": {
+                    "type": "boolean",
+                    "description": "false: balloon=0"
+                  },
+                  "min_memory": {
+                    "type": "integer",
+                    "description": "MiB, the balloon minimum, at most memory",
+                    "minimum": 0
+                  },
+                  "shares": {
+                    "type": "integer",
+                    "description": "memory shares below the memory",
+                    "minimum": 0,
+                    "maximum": 50000
+                  },
+                  "allow_ksm": {
+                    "type": "boolean",
+                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node)"
+                  },
+                  "cores": {
+                    "type": "integer",
+                    "description": "cores per socket (default 2)",
+                    "minimum": 1
+                  },
+                  "sockets": {
+                    "type": "integer",
+                    "description": "default 1",
+                    "minimum": 1
+                  },
+                  "cpu": {
+                    "type": "string",
+                    "description": "a CPU model, like x86-64-v2-AES or host"
+                  },
+                  "cpu_flags": {
+                    "type": "object",
+                    "description": "VM-specific flags of qemu-server to '+' or '-'; nested-virt needs qemu-server 9.0.27",
+                    "propertyNames": {
+                      "enum": [
+                        "aes",
+                        "amd-no-ssb",
+                        "amd-ssbd",
+                        "hv-evmcs",
+                        "hv-tlbflush",
+                        "ibpb",
+                        "md-clear",
+                        "nested-virt",
+                        "pcid",
+                        "pdpe1gb",
+                        "spec-ctrl",
+                        "ssbd",
+                        "virt-ssbd"
+                      ]
+                    },
+                    "additionalProperties": {
+                      "enum": [
+                        "+",
+                        "-",
+                        "",
+                        null
+                      ]
+                    }
+                  },
+                  "vcpus": {
+                    "type": "integer",
+                    "description": "active vCPUs, at most sockets x cores",
+                    "minimum": 1
+                  },
+                  "cpulimit": {
+                    "type": "number",
+                    "description": "0 to 128, two decimals; 0 none",
+                    "minimum": 0,
+                    "maximum": 128
+                  },
+                  "cpuunits": {
+                    "type": "integer",
+                    "description": "CPU weight, 100 the default",
+                    "minimum": 1,
+                    "maximum": 10000
+                  },
+                  "cpu_affinity": {
+                    "type": "string",
+                    "description": "host CPUs like 0,5,8-11; only root@pam may set it, the create goes through a root@pam login or is a 403 PVE_ROOT_REQUIRED"
+                  },
+                  "numa": {
+                    "type": "boolean",
+                    "description": "numa=1"
+                  },
+                  "ostype": {
+                    "type": "string",
+                    "description": "guest OS type",
+                    "enum": [
+                      "l26",
+                      "l24",
+                      "win11",
+                      "win10",
+                      "win8",
+                      "win7",
+                      "wvista",
+                      "w2k8",
+                      "w2k3",
+                      "w2k",
+                      "wxp",
+                      "solaris",
+                      "other"
+                    ]
+                  },
+                  "bios": {
+                    "type": "string",
+                    "description": "firmware",
+                    "enum": [
+                      "seabios",
+                      "ovmf"
+                    ]
+                  },
+                  "efi_disk": {
+                    "type": "boolean",
+                    "description": "false: an OVMF VM without efidisk0 (default true)"
+                  },
+                  "efi_storage": {
+                    "type": "string",
+                    "description": "EFI disk storage, default the first disk's"
+                  },
+                  "efi_format": {
+                    "type": "string",
+                    "description": "EFI disk format",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "efi_pre_enroll": {
+                    "type": "boolean",
+                    "description": "pre-enrolled-keys=1"
+                  },
+                  "tpm_storage": {
+                    "type": "string",
+                    "description": "a TPM state on this storage"
+                  },
+                  "tpm_version": {
+                    "type": "string",
+                    "description": "TPM version",
+                    "enum": [
+                      "v1.2",
+                      "v2.0"
+                    ]
+                  },
+                  "tpm_format": {
+                    "type": "string",
+                    "description": "TPM state format",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "machine": {
+                    "type": "string",
+                    "description": "q35, pc (or i440fx) or a pinned version like pc-q35-10.1+pve1",
+                    "maxLength": 40
+                  },
+                  "vga": {
+                    "type": "string",
+                    "description": "a display type like std, qxl, virtio or serial0 (serialN gets its port)"
+                  },
+                  "agent": {
+                    "type": "boolean",
+                    "description": "agent=1"
+                  },
+                  "scsihw": {
+                    "type": "string",
+                    "description": "SCSI controller, sent whenever a SCSI disk is there",
+                    "enum": [
+                      "lsi",
+                      "lsi53c810",
+                      "virtio-scsi-pci",
+                      "virtio-scsi-single",
+                      "megasas",
+                      "pvscsi"
+                    ]
+                  },
+                  "cd_mode": {
+                    "type": "string",
+                    "description": "the CD drive: an ISO, the node's drive, or no media; left out, iso when an ISO is given",
+                    "enum": [
+                      "iso",
+                      "cdrom",
+                      "none"
+                    ]
+                  },
+                  "iso": {
+                    "type": "string",
+                    "description": "storage:iso/name.iso"
+                  },
+                  "virtio_iso": {
+                    "type": "string",
+                    "description": "a second CD drive (ide3) with this ISO, for the VirtIO drivers"
+                  },
+                  "storage": {
+                    "type": "string",
+                    "description": "the first disk's storage, one with 'images' content"
+                  },
+                  "disk_size": {
+                    "description": "GiB of the first disk, at least 0.001 (default 32); none with disk_import_from",
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "disk_type": {
+                    "type": "string",
+                    "description": "bus; the slot is the next free one of it, after ide2/ide3",
+                    "enum": [
+                      "scsi",
+                      "virtio",
+                      "sata",
+                      "ide"
+                    ]
+                  },
+                  "disk_format": {
+                    "type": "string",
+                    "description": "a format the storage takes",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "disk_cache": {
+                    "type": "string",
+                    "description": "cache mode",
+                    "enum": [
+                      "none",
+                      "writethrough",
+                      "writeback",
+                      "unsafe",
+                      "directsync"
+                    ]
+                  },
+                  "disk_discard": {
+                    "type": "boolean",
+                    "description": "discard=on"
+                  },
+                  "disk_iothread": {
+                    "type": "boolean",
+                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                  },
+                  "disk_ssd": {
+                    "type": "boolean",
+                    "description": "ssd=1, not on VirtIO Block"
+                  },
+                  "disk_ro": {
+                    "type": "boolean",
+                    "description": "read-only, SCSI and VirtIO Block only"
+                  },
+                  "disk_backup": {
+                    "type": "boolean",
+                    "description": "false: backup=0"
+                  },
+                  "disk_replicate": {
+                    "type": "boolean",
+                    "description": "false: replicate=0"
+                  },
+                  "disk_aio": {
+                    "type": "string",
+                    "description": "async IO",
+                    "enum": [
+                      "io_uring",
+                      "native",
+                      "threads"
+                    ]
+                  },
+                  "disk_import_from": {
+                    "type": "string",
+                    "description": "fill the disk from an image of an import storage of the node (storage:import/name.qcow2, .raw or .vmdk); no size then; needs storage.view"
+                  },
+                  "disk_mbps_rd": {
+                    "type": "number",
+                    "description": "MB/s from 1, up to three decimals",
+                    "minimum": 1
+                  },
+                  "disk_mbps_rd_max": {
+                    "type": "number",
+                    "description": "burst, needs disk_mbps_rd and is at least it",
+                    "minimum": 1
+                  },
+                  "disk_mbps_wr": {
+                    "type": "number",
+                    "description": "MB/s from 1, up to three decimals",
+                    "minimum": 1
+                  },
+                  "disk_mbps_wr_max": {
+                    "type": "number",
+                    "description": "burst, needs disk_mbps_wr and is at least it",
+                    "minimum": 1
+                  },
+                  "disk_iops_rd": {
+                    "type": "integer",
+                    "description": "operations per second from 10",
+                    "minimum": 10
+                  },
+                  "disk_iops_rd_max": {
+                    "type": "integer",
+                    "description": "burst, needs disk_iops_rd and is at least it",
+                    "minimum": 10
+                  },
+                  "disk_iops_wr": {
+                    "type": "integer",
+                    "description": "operations per second from 10",
+                    "minimum": 10
+                  },
+                  "disk_iops_wr_max": {
+                    "type": "integer",
+                    "description": "burst, needs disk_iops_wr and is at least it",
+                    "minimum": 10
+                  },
+                  "additional_disks": {
+                    "type": "array",
+                    "description": "more disks, numbered per bus",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "format": {
+                          "type": "string",
+                          "description": "a format the storage takes",
+                          "enum": [
+                            "raw",
+                            "qcow2",
+                            "vmdk"
+                          ]
+                        },
+                        "cache": {
+                          "type": "string",
+                          "description": "cache mode",
+                          "enum": [
+                            "none",
+                            "writethrough",
+                            "writeback",
+                            "unsafe",
+                            "directsync"
+                          ]
+                        },
+                        "discard": {
+                          "type": "boolean",
+                          "description": "discard=on"
+                        },
+                        "iothread": {
+                          "type": "boolean",
+                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                        },
+                        "ssd": {
+                          "type": "boolean",
+                          "description": "ssd=1, not on VirtIO Block"
+                        },
+                        "ro": {
+                          "type": "boolean",
+                          "description": "read-only, SCSI and VirtIO Block only"
+                        },
+                        "backup": {
+                          "type": "boolean",
+                          "description": "false: backup=0"
+                        },
+                        "replicate": {
+                          "type": "boolean",
+                          "description": "false: replicate=0"
+                        },
+                        "aio": {
+                          "type": "string",
+                          "description": "async IO",
+                          "enum": [
+                            "io_uring",
+                            "native",
+                            "threads"
+                          ]
+                        },
+                        "import_from": {
+                          "type": "string",
+                          "description": "fill the disk from an image of an import storage of the node (storage:import/name.qcow2, .raw or .vmdk); no size then; needs storage.view"
+                        },
+                        "mbps_rd": {
+                          "type": "number",
+                          "description": "MB/s from 1, up to three decimals",
+                          "minimum": 1
+                        },
+                        "mbps_rd_max": {
+                          "type": "number",
+                          "description": "burst, needs mbps_rd and is at least it",
+                          "minimum": 1
+                        },
+                        "mbps_wr": {
+                          "type": "number",
+                          "description": "MB/s from 1, up to three decimals",
+                          "minimum": 1
+                        },
+                        "mbps_wr_max": {
+                          "type": "number",
+                          "description": "burst, needs mbps_wr and is at least it",
+                          "minimum": 1
+                        },
+                        "iops_rd": {
+                          "type": "integer",
+                          "description": "operations per second from 10",
+                          "minimum": 10
+                        },
+                        "iops_rd_max": {
+                          "type": "integer",
+                          "description": "burst, needs iops_rd and is at least it",
+                          "minimum": 10
+                        },
+                        "iops_wr": {
+                          "type": "integer",
+                          "description": "operations per second from 10",
+                          "minimum": 10
+                        },
+                        "iops_wr_max": {
+                          "type": "integer",
+                          "description": "burst, needs iops_wr and is at least it",
+                          "minimum": 10
+                        },
+                        "type": {
+                          "type": "string",
+                          "description": "bus; the slot is the next free one of it, after ide2/ide3",
+                          "enum": [
+                            "scsi",
+                            "virtio",
+                            "sata",
+                            "ide"
+                          ]
+                        },
+                        "storage": {
+                          "type": "string",
+                          "description": "a storage with 'images' content, default the first disk's"
+                        },
+                        "size": {
+                          "description": "GiB, at least 0.001 (default 32)",
+                          "type": [
+                            "number",
+                            "string"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "net_none": {
+                    "type": "boolean",
+                    "description": "no network device; the net_* fields are not read"
+                  },
+                  "net_model": {
+                    "type": "string",
+                    "description": "NIC model",
+                    "enum": [
+                      "e1000",
+                      "e1000-82540em",
+                      "e1000-82544gc",
+                      "e1000-82545em",
+                      "e1000e",
+                      "i82551",
+                      "i82557b",
+                      "i82559er",
+                      "ne2k_isa",
+                      "ne2k_pci",
+                      "pcnet",
+                      "rtl8139",
+                      "virtio",
+                      "vmxnet3"
+                    ]
+                  },
+                  "net_bridge": {
+                    "type": "string",
+                    "description": "bridge or VNet (default vmbr0)"
+                  },
+                  "net_tag": {
+                    "type": "integer",
+                    "description": "VLAN tag",
+                    "minimum": 1,
+                    "maximum": 4094
+                  },
+                  "net_firewall": {
+                    "type": "boolean",
+                    "description": "firewall=1"
+                  },
+                  "net_macaddr": {
+                    "type": "string",
+                    "description": "a unicast MAC address, not all zero"
+                  },
+                  "net_mtu": {
+                    "type": "integer",
+                    "description": "1 (the bridge's) or 576 to 65520",
+                    "anyOf": [
+                      {
+                        "enum": [
+                          1
+                        ]
+                      },
+                      {
+                        "minimum": 576,
+                        "maximum": 65520
+                      }
+                    ]
+                  },
+                  "net_rate": {
+                    "type": "number",
+                    "description": "MB/s",
+                    "minimum": 0
+                  },
+                  "net_queues": {
+                    "type": "integer",
+                    "description": "packet queues, VirtIO only",
+                    "minimum": 1,
+                    "maximum": 64
+                  },
+                  "net_disconnect": {
+                    "type": "boolean",
+                    "description": "link_down=1"
+                  }
+                }
               }
             }
           }
@@ -16694,20 +17333,32 @@
         ],
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "{success, vmid, task, warnings?}: the container is being created; a failed HA add after it comes back in warnings"
           },
           "400": {
-            "description": "Bad request"
+            "description": "code INVALID_CREATE: a value Proxmox VE would not take, with 'field', the body field it is about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'"
           },
           "401": {
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "502": {
+            "description": "code PVE_ROOT_LOGIN_FAILED: the root@pam login for what only root@pam may set failed"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
           }
         },
         "summary": "Create a new container on a node",
-        "description": "The body needs a root password ('password', 5 characters or more) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root\npassword is set.\nValues are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts\nthe rootfs and every mount point. Feature flags other than nesting, and any flag of a\nprivileged container, go through a root@pam login of the cluster or are a 403\nPVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.\nWithout an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that\nPVE checks Sys.Console on / for the cluster's connection, as on the VM create.",
+        "description": "The body needs a root password ('password', 5 characters or more) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root\npassword is set.\nValues are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant\nquota counts the rootfs and every mount point. Feature flags other than nesting, and any\nflag of a privileged container, go through a root@pam login of the cluster or are a 403\nPVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.\nWithout an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that\nPVE checks Sys.Console on / for the cluster's connection, as on the VM create.\nPOST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and\n'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.\n\nContainer options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);\n'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,\nnoatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',\n'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',\n'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.\n'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),\n'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'\n(addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16727,11 +17378,1478 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "vmid": {
+                    "type": "integer",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
+                    "minimum": 100,
+                    "maximum": 999999999
+                  },
+                  "pool": {
+                    "type": "string",
+                    "description": "a resource pool the cluster lists (pve-poolid, up to three levels); needs pool.assign"
+                  },
+                  "tags": {
+                    "description": "a list of pve-tags, or one string split on ';', ',' and blanks; 64 at most",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 64
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "the notes",
+                    "maxLength": 8192
+                  },
+                  "startup_order": {
+                    "type": "integer",
+                    "description": "start/shutdown order",
+                    "minimum": 0
+                  },
+                  "startup_up": {
+                    "type": "integer",
+                    "description": "seconds before the next guest starts",
+                    "minimum": 0
+                  },
+                  "startup_down": {
+                    "type": "integer",
+                    "description": "seconds the shutdown may take",
+                    "minimum": 0
+                  },
+                  "protection": {
+                    "type": "boolean",
+                    "description": "protection=1"
+                  },
+                  "onboot": {
+                    "type": "boolean",
+                    "description": "start at boot"
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "description": "start after the create; needs vm.start"
+                  },
+                  "ha_enabled": {
+                    "type": "boolean",
+                    "description": "add the guest to HA; needs ha.config"
+                  },
+                  "ha_group": {
+                    "type": "string",
+                    "description": "an HA group of the cluster (pve-configid)"
+                  },
+                  "hostname": {
+                    "type": "string",
+                    "description": "a DNS name; empty: ct-<id>"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "the hostname where hostname is missing (the client portal sends it so)"
+                  },
+                  "template": {
+                    "type": "string",
+                    "description": "storage:vztmpl/name of the template"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "root password, 5 characters at least; it or a key is needed",
+                    "minLength": 5
+                  },
+                  "ssh_public_keys": {
+                    "type": "string",
+                    "description": "one OpenSSH public key a line, 64 KiB at most"
+                  },
+                  "ssh_key": {
+                    "type": "string",
+                    "description": "ssh_public_keys by its older name; the first that holds a key counts"
+                  },
+                  "unprivileged": {
+                    "type": "boolean",
+                    "description": "default true; always sent"
+                  },
+                  "nesting": {
+                    "type": "boolean",
+                    "description": "nesting=1"
+                  },
+                  "keyctl": {
+                    "type": "boolean",
+                    "description": "keyctl=1; root@pam only"
+                  },
+                  "fuse": {
+                    "type": "boolean",
+                    "description": "fuse=1; root@pam only"
+                  },
+                  "mknod": {
+                    "type": "boolean",
+                    "description": "mknod=1; root@pam only"
+                  },
+                  "mount": {
+                    "type": "string",
+                    "description": "file systems like nfs;cifs; root@pam only"
+                  },
+                  "memory": {
+                    "type": "integer",
+                    "description": "MiB (default 512)",
+                    "minimum": 16
+                  },
+                  "swap": {
+                    "type": "integer",
+                    "description": "MiB (default 512)",
+                    "minimum": 0
+                  },
+                  "cores": {
+                    "type": "integer",
+                    "description": "default 1",
+                    "minimum": 1
+                  },
+                  "cpulimit": {
+                    "type": "number",
+                    "description": "0 to 8192, two decimals; 0 none",
+                    "minimum": 0,
+                    "maximum": 8192
+                  },
+                  "cpuunits": {
+                    "type": "integer",
+                    "description": "CPU weight, 100 the default",
+                    "minimum": 1,
+                    "maximum": 10000
+                  },
+                  "storage": {
+                    "type": "string",
+                    "description": "the root disk's storage, one with 'rootdir' content"
+                  },
+                  "disk_size": {
+                    "description": "GiB of the root disk (default 8)",
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "rootfs_quota": {
+                    "type": "boolean",
+                    "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                  },
+                  "rootfs_acl": {
+                    "description": "ACLs: 1 on, 0 off, empty the default",
+                    "enum": [
+                      "",
+                      "1",
+                      "0",
+                      true,
+                      false,
+                      1,
+                      0
+                    ]
+                  },
+                  "rootfs_mountoptions": {
+                    "type": "array",
+                    "description": "mount options",
+                    "items": {
+                      "enum": [
+                        "discard",
+                        "lazytime",
+                        "noatime",
+                        "nosuid"
+                      ]
+                    }
+                  },
+                  "rootfs_replicate": {
+                    "type": "boolean",
+                    "description": "false: replicate=0"
+                  },
+                  "additional_disks": {
+                    "type": "array",
+                    "description": "mount points mp0, mp1, ...",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "storage": {
+                          "type": "string",
+                          "description": "a storage with 'rootdir' content, default the root disk's"
+                        },
+                        "size": {
+                          "description": "GiB (default 8)",
+                          "type": [
+                            "number",
+                            "string"
+                          ]
+                        },
+                        "path": {
+                          "type": "string",
+                          "description": "absolute path in the container, unique (default /mnt/data<N>)"
+                        },
+                        "backup": {
+                          "type": "boolean",
+                          "description": "in backups (default true)"
+                        },
+                        "idmap": {
+                          "type": "string",
+                          "description": "'passthrough' or u:1000:1000:1;g:1000:1000:1 (pve-container 6.1.6)"
+                        },
+                        "keepattrs": {
+                          "type": "boolean",
+                          "description": "keepattrs=1 (pve-container 6.1.2)"
+                        },
+                        "quota": {
+                          "type": "boolean",
+                          "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                        },
+                        "acl": {
+                          "description": "ACLs: 1 on, 0 off, empty the default",
+                          "enum": [
+                            "",
+                            "1",
+                            "0",
+                            true,
+                            false,
+                            1,
+                            0
+                          ]
+                        },
+                        "mountoptions": {
+                          "type": "array",
+                          "description": "mount options",
+                          "items": {
+                            "enum": [
+                              "discard",
+                              "lazytime",
+                              "noatime",
+                              "nodev",
+                              "noexec",
+                              "nosuid"
+                            ]
+                          }
+                        },
+                        "replicate": {
+                          "type": "boolean",
+                          "description": "false: replicate=0"
+                        },
+                        "ro": {
+                          "type": "boolean",
+                          "description": "read-only"
+                        }
+                      }
+                    }
+                  },
+                  "net_name": {
+                    "type": "string",
+                    "description": "device name in the container (default eth0)",
+                    "pattern": "^[A-Za-z0-9_.-]{1,15}$"
+                  },
+                  "net_bridge": {
+                    "type": "string",
+                    "description": "bridge or VNet (default vmbr0)"
+                  },
+                  "net_ip_type": {
+                    "type": "string",
+                    "description": "IPv4: dhcp (default), static, manual",
+                    "enum": [
+                      "dhcp",
+                      "static",
+                      "manual"
+                    ]
+                  },
+                  "net_ip": {
+                    "type": "string",
+                    "description": "IPv4/CIDR with static"
+                  },
+                  "net_gw": {
+                    "type": "string",
+                    "description": "IPv4 gateway with static"
+                  },
+                  "net_ip6_type": {
+                    "type": "string",
+                    "description": "IPv6: dhcp (default), slaac, static (empty address: unconfigured), manual",
+                    "enum": [
+                      "dhcp",
+                      "slaac",
+                      "static",
+                      "manual"
+                    ]
+                  },
+                  "net_ip6": {
+                    "type": "string",
+                    "description": "IPv6/CIDR with static"
+                  },
+                  "net_gw6": {
+                    "type": "string",
+                    "description": "IPv6 gateway with static"
+                  },
+                  "net_tag": {
+                    "type": "integer",
+                    "description": "VLAN tag",
+                    "minimum": 1,
+                    "maximum": 4094
+                  },
+                  "net_firewall": {
+                    "type": "boolean",
+                    "description": "firewall=1"
+                  },
+                  "net_disconnected": {
+                    "type": "boolean",
+                    "description": "link_down=1"
+                  },
+                  "net_macaddr": {
+                    "type": "string",
+                    "description": "a unicast MAC address, not all zero"
+                  },
+                  "net_mtu": {
+                    "type": "integer",
+                    "description": "MTU",
+                    "minimum": 64,
+                    "maximum": 65535
+                  },
+                  "net_rate": {
+                    "type": "number",
+                    "description": "MB/s",
+                    "minimum": 0
+                  },
+                  "net_host_managed": {
+                    "type": "boolean",
+                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC)"
+                  },
+                  "dns_domain": {
+                    "type": "string",
+                    "description": "DNS names, separated by spaces"
+                  },
+                  "dns_servers": {
+                    "type": "string",
+                    "description": "IP addresses, separated by spaces"
+                  }
+                },
+                "required": [
+                  "template"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "password"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_public_keys"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_key"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/nodes/{node}/qemu/preview": {
+      "post": {
+        "operationId": "vms.preview_vm_create_api_post",
+        "tags": [
+          "vms"
+        ],
+        "responses": {
+          "200": {
+            "description": "{params, hidden, ha: {how, group}, root: {needed, via}, quota: {ok, enforce, violations} or null, warnings}: params are the parameters the create would send to Proxmox VE, with '***' for every key listed in hidden"
+          },
+          "400": {
+            "description": "code INVALID_CREATE: a value Proxmox VE would not take, with 'field', the body field it is about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'; a VM ID the cluster has (field vmid)"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
+          }
+        },
+        "summary": "What a VM create with this body would send to Proxmox VE, without creating it",
+        "description": "The same body, checks and refusals as POST .../qemu (400 with 'field', 403 for a missing\npermission, the tenant VMID range or a quota that blocks, PVE_ROOT_REQUIRED), and a VM ID\nthe cluster already has is a 400 with field vmid. Nothing is written, no quota is held,\nnothing is audited. Answer: {params: the parameters of POST /nodes/{node}/qemu, hidden: [],\nha: {how: 'param'|'post'|null, group}, root: {needed: words|null, via}, quota:\n{ok, enforce, violations}|null, warnings: []}. Proxmox VE clusters only.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "vmid": {
+                    "type": "integer",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
+                    "minimum": 100,
+                    "maximum": 999999999
+                  },
+                  "pool": {
+                    "type": "string",
+                    "description": "a resource pool the cluster lists (pve-poolid, up to three levels); needs pool.assign"
+                  },
+                  "tags": {
+                    "description": "a list of pve-tags, or one string split on ';', ',' and blanks; 64 at most",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 64
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "the notes",
+                    "maxLength": 8192
+                  },
+                  "startup_order": {
+                    "type": "integer",
+                    "description": "start/shutdown order",
+                    "minimum": 0
+                  },
+                  "startup_up": {
+                    "type": "integer",
+                    "description": "seconds before the next guest starts",
+                    "minimum": 0
+                  },
+                  "startup_down": {
+                    "type": "integer",
+                    "description": "seconds the shutdown may take",
+                    "minimum": 0
+                  },
+                  "protection": {
+                    "type": "boolean",
+                    "description": "protection=1"
+                  },
+                  "onboot": {
+                    "type": "boolean",
+                    "description": "start at boot"
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "description": "start after the create; needs vm.start"
+                  },
+                  "ha_enabled": {
+                    "type": "boolean",
+                    "description": "add the guest to HA; needs ha.config"
+                  },
+                  "ha_group": {
+                    "type": "string",
+                    "description": "an HA group of the cluster (pve-configid)"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "a DNS name; empty: vm-<id>"
+                  },
+                  "memory": {
+                    "type": "integer",
+                    "description": "MiB (default 2048)",
+                    "minimum": 16
+                  },
+                  "ballooning": {
+                    "type": "boolean",
+                    "description": "false: balloon=0"
+                  },
+                  "min_memory": {
+                    "type": "integer",
+                    "description": "MiB, the balloon minimum, at most memory",
+                    "minimum": 0
+                  },
+                  "shares": {
+                    "type": "integer",
+                    "description": "memory shares below the memory",
+                    "minimum": 0,
+                    "maximum": 50000
+                  },
+                  "allow_ksm": {
+                    "type": "boolean",
+                    "description": "false: allow-ksm=0 (qemu-server 9.0.30 on the node)"
+                  },
+                  "cores": {
+                    "type": "integer",
+                    "description": "cores per socket (default 2)",
+                    "minimum": 1
+                  },
+                  "sockets": {
+                    "type": "integer",
+                    "description": "default 1",
+                    "minimum": 1
+                  },
+                  "cpu": {
+                    "type": "string",
+                    "description": "a CPU model, like x86-64-v2-AES or host"
+                  },
+                  "cpu_flags": {
+                    "type": "object",
+                    "description": "VM-specific flags of qemu-server to '+' or '-'; nested-virt needs qemu-server 9.0.27",
+                    "propertyNames": {
+                      "enum": [
+                        "aes",
+                        "amd-no-ssb",
+                        "amd-ssbd",
+                        "hv-evmcs",
+                        "hv-tlbflush",
+                        "ibpb",
+                        "md-clear",
+                        "nested-virt",
+                        "pcid",
+                        "pdpe1gb",
+                        "spec-ctrl",
+                        "ssbd",
+                        "virt-ssbd"
+                      ]
+                    },
+                    "additionalProperties": {
+                      "enum": [
+                        "+",
+                        "-",
+                        "",
+                        null
+                      ]
+                    }
+                  },
+                  "vcpus": {
+                    "type": "integer",
+                    "description": "active vCPUs, at most sockets x cores",
+                    "minimum": 1
+                  },
+                  "cpulimit": {
+                    "type": "number",
+                    "description": "0 to 128, two decimals; 0 none",
+                    "minimum": 0,
+                    "maximum": 128
+                  },
+                  "cpuunits": {
+                    "type": "integer",
+                    "description": "CPU weight, 100 the default",
+                    "minimum": 1,
+                    "maximum": 10000
+                  },
+                  "cpu_affinity": {
+                    "type": "string",
+                    "description": "host CPUs like 0,5,8-11; only root@pam may set it, the create goes through a root@pam login or is a 403 PVE_ROOT_REQUIRED"
+                  },
+                  "numa": {
+                    "type": "boolean",
+                    "description": "numa=1"
+                  },
+                  "ostype": {
+                    "type": "string",
+                    "description": "guest OS type",
+                    "enum": [
+                      "l26",
+                      "l24",
+                      "win11",
+                      "win10",
+                      "win8",
+                      "win7",
+                      "wvista",
+                      "w2k8",
+                      "w2k3",
+                      "w2k",
+                      "wxp",
+                      "solaris",
+                      "other"
+                    ]
+                  },
+                  "bios": {
+                    "type": "string",
+                    "description": "firmware",
+                    "enum": [
+                      "seabios",
+                      "ovmf"
+                    ]
+                  },
+                  "efi_disk": {
+                    "type": "boolean",
+                    "description": "false: an OVMF VM without efidisk0 (default true)"
+                  },
+                  "efi_storage": {
+                    "type": "string",
+                    "description": "EFI disk storage, default the first disk's"
+                  },
+                  "efi_format": {
+                    "type": "string",
+                    "description": "EFI disk format",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "efi_pre_enroll": {
+                    "type": "boolean",
+                    "description": "pre-enrolled-keys=1"
+                  },
+                  "tpm_storage": {
+                    "type": "string",
+                    "description": "a TPM state on this storage"
+                  },
+                  "tpm_version": {
+                    "type": "string",
+                    "description": "TPM version",
+                    "enum": [
+                      "v1.2",
+                      "v2.0"
+                    ]
+                  },
+                  "tpm_format": {
+                    "type": "string",
+                    "description": "TPM state format",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "machine": {
+                    "type": "string",
+                    "description": "q35, pc (or i440fx) or a pinned version like pc-q35-10.1+pve1",
+                    "maxLength": 40
+                  },
+                  "vga": {
+                    "type": "string",
+                    "description": "a display type like std, qxl, virtio or serial0 (serialN gets its port)"
+                  },
+                  "agent": {
+                    "type": "boolean",
+                    "description": "agent=1"
+                  },
+                  "scsihw": {
+                    "type": "string",
+                    "description": "SCSI controller, sent whenever a SCSI disk is there",
+                    "enum": [
+                      "lsi",
+                      "lsi53c810",
+                      "virtio-scsi-pci",
+                      "virtio-scsi-single",
+                      "megasas",
+                      "pvscsi"
+                    ]
+                  },
+                  "cd_mode": {
+                    "type": "string",
+                    "description": "the CD drive: an ISO, the node's drive, or no media; left out, iso when an ISO is given",
+                    "enum": [
+                      "iso",
+                      "cdrom",
+                      "none"
+                    ]
+                  },
+                  "iso": {
+                    "type": "string",
+                    "description": "storage:iso/name.iso"
+                  },
+                  "virtio_iso": {
+                    "type": "string",
+                    "description": "a second CD drive (ide3) with this ISO, for the VirtIO drivers"
+                  },
+                  "storage": {
+                    "type": "string",
+                    "description": "the first disk's storage, one with 'images' content"
+                  },
+                  "disk_size": {
+                    "description": "GiB of the first disk, at least 0.001 (default 32); none with disk_import_from",
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "disk_type": {
+                    "type": "string",
+                    "description": "bus; the slot is the next free one of it, after ide2/ide3",
+                    "enum": [
+                      "scsi",
+                      "virtio",
+                      "sata",
+                      "ide"
+                    ]
+                  },
+                  "disk_format": {
+                    "type": "string",
+                    "description": "a format the storage takes",
+                    "enum": [
+                      "raw",
+                      "qcow2",
+                      "vmdk"
+                    ]
+                  },
+                  "disk_cache": {
+                    "type": "string",
+                    "description": "cache mode",
+                    "enum": [
+                      "none",
+                      "writethrough",
+                      "writeback",
+                      "unsafe",
+                      "directsync"
+                    ]
+                  },
+                  "disk_discard": {
+                    "type": "boolean",
+                    "description": "discard=on"
+                  },
+                  "disk_iothread": {
+                    "type": "boolean",
+                    "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                  },
+                  "disk_ssd": {
+                    "type": "boolean",
+                    "description": "ssd=1, not on VirtIO Block"
+                  },
+                  "disk_ro": {
+                    "type": "boolean",
+                    "description": "read-only, SCSI and VirtIO Block only"
+                  },
+                  "disk_backup": {
+                    "type": "boolean",
+                    "description": "false: backup=0"
+                  },
+                  "disk_replicate": {
+                    "type": "boolean",
+                    "description": "false: replicate=0"
+                  },
+                  "disk_aio": {
+                    "type": "string",
+                    "description": "async IO",
+                    "enum": [
+                      "io_uring",
+                      "native",
+                      "threads"
+                    ]
+                  },
+                  "disk_import_from": {
+                    "type": "string",
+                    "description": "fill the disk from an image of an import storage of the node (storage:import/name.qcow2, .raw or .vmdk); no size then; needs storage.view"
+                  },
+                  "disk_mbps_rd": {
+                    "type": "number",
+                    "description": "MB/s from 1, up to three decimals",
+                    "minimum": 1
+                  },
+                  "disk_mbps_rd_max": {
+                    "type": "number",
+                    "description": "burst, needs disk_mbps_rd and is at least it",
+                    "minimum": 1
+                  },
+                  "disk_mbps_wr": {
+                    "type": "number",
+                    "description": "MB/s from 1, up to three decimals",
+                    "minimum": 1
+                  },
+                  "disk_mbps_wr_max": {
+                    "type": "number",
+                    "description": "burst, needs disk_mbps_wr and is at least it",
+                    "minimum": 1
+                  },
+                  "disk_iops_rd": {
+                    "type": "integer",
+                    "description": "operations per second from 10",
+                    "minimum": 10
+                  },
+                  "disk_iops_rd_max": {
+                    "type": "integer",
+                    "description": "burst, needs disk_iops_rd and is at least it",
+                    "minimum": 10
+                  },
+                  "disk_iops_wr": {
+                    "type": "integer",
+                    "description": "operations per second from 10",
+                    "minimum": 10
+                  },
+                  "disk_iops_wr_max": {
+                    "type": "integer",
+                    "description": "burst, needs disk_iops_wr and is at least it",
+                    "minimum": 10
+                  },
+                  "additional_disks": {
+                    "type": "array",
+                    "description": "more disks, numbered per bus",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "format": {
+                          "type": "string",
+                          "description": "a format the storage takes",
+                          "enum": [
+                            "raw",
+                            "qcow2",
+                            "vmdk"
+                          ]
+                        },
+                        "cache": {
+                          "type": "string",
+                          "description": "cache mode",
+                          "enum": [
+                            "none",
+                            "writethrough",
+                            "writeback",
+                            "unsafe",
+                            "directsync"
+                          ]
+                        },
+                        "discard": {
+                          "type": "boolean",
+                          "description": "discard=on"
+                        },
+                        "iothread": {
+                          "type": "boolean",
+                          "description": "iothread=1 on VirtIO Block, and on SCSI behind VirtIO SCSI single"
+                        },
+                        "ssd": {
+                          "type": "boolean",
+                          "description": "ssd=1, not on VirtIO Block"
+                        },
+                        "ro": {
+                          "type": "boolean",
+                          "description": "read-only, SCSI and VirtIO Block only"
+                        },
+                        "backup": {
+                          "type": "boolean",
+                          "description": "false: backup=0"
+                        },
+                        "replicate": {
+                          "type": "boolean",
+                          "description": "false: replicate=0"
+                        },
+                        "aio": {
+                          "type": "string",
+                          "description": "async IO",
+                          "enum": [
+                            "io_uring",
+                            "native",
+                            "threads"
+                          ]
+                        },
+                        "import_from": {
+                          "type": "string",
+                          "description": "fill the disk from an image of an import storage of the node (storage:import/name.qcow2, .raw or .vmdk); no size then; needs storage.view"
+                        },
+                        "mbps_rd": {
+                          "type": "number",
+                          "description": "MB/s from 1, up to three decimals",
+                          "minimum": 1
+                        },
+                        "mbps_rd_max": {
+                          "type": "number",
+                          "description": "burst, needs mbps_rd and is at least it",
+                          "minimum": 1
+                        },
+                        "mbps_wr": {
+                          "type": "number",
+                          "description": "MB/s from 1, up to three decimals",
+                          "minimum": 1
+                        },
+                        "mbps_wr_max": {
+                          "type": "number",
+                          "description": "burst, needs mbps_wr and is at least it",
+                          "minimum": 1
+                        },
+                        "iops_rd": {
+                          "type": "integer",
+                          "description": "operations per second from 10",
+                          "minimum": 10
+                        },
+                        "iops_rd_max": {
+                          "type": "integer",
+                          "description": "burst, needs iops_rd and is at least it",
+                          "minimum": 10
+                        },
+                        "iops_wr": {
+                          "type": "integer",
+                          "description": "operations per second from 10",
+                          "minimum": 10
+                        },
+                        "iops_wr_max": {
+                          "type": "integer",
+                          "description": "burst, needs iops_wr and is at least it",
+                          "minimum": 10
+                        },
+                        "type": {
+                          "type": "string",
+                          "description": "bus; the slot is the next free one of it, after ide2/ide3",
+                          "enum": [
+                            "scsi",
+                            "virtio",
+                            "sata",
+                            "ide"
+                          ]
+                        },
+                        "storage": {
+                          "type": "string",
+                          "description": "a storage with 'images' content, default the first disk's"
+                        },
+                        "size": {
+                          "description": "GiB, at least 0.001 (default 32)",
+                          "type": [
+                            "number",
+                            "string"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "net_none": {
+                    "type": "boolean",
+                    "description": "no network device; the net_* fields are not read"
+                  },
+                  "net_model": {
+                    "type": "string",
+                    "description": "NIC model",
+                    "enum": [
+                      "e1000",
+                      "e1000-82540em",
+                      "e1000-82544gc",
+                      "e1000-82545em",
+                      "e1000e",
+                      "i82551",
+                      "i82557b",
+                      "i82559er",
+                      "ne2k_isa",
+                      "ne2k_pci",
+                      "pcnet",
+                      "rtl8139",
+                      "virtio",
+                      "vmxnet3"
+                    ]
+                  },
+                  "net_bridge": {
+                    "type": "string",
+                    "description": "bridge or VNet (default vmbr0)"
+                  },
+                  "net_tag": {
+                    "type": "integer",
+                    "description": "VLAN tag",
+                    "minimum": 1,
+                    "maximum": 4094
+                  },
+                  "net_firewall": {
+                    "type": "boolean",
+                    "description": "firewall=1"
+                  },
+                  "net_macaddr": {
+                    "type": "string",
+                    "description": "a unicast MAC address, not all zero"
+                  },
+                  "net_mtu": {
+                    "type": "integer",
+                    "description": "1 (the bridge's) or 576 to 65520",
+                    "anyOf": [
+                      {
+                        "enum": [
+                          1
+                        ]
+                      },
+                      {
+                        "minimum": 576,
+                        "maximum": 65520
+                      }
+                    ]
+                  },
+                  "net_rate": {
+                    "type": "number",
+                    "description": "MB/s",
+                    "minimum": 0
+                  },
+                  "net_queues": {
+                    "type": "integer",
+                    "description": "packet queues, VirtIO only",
+                    "minimum": 1,
+                    "maximum": 64
+                  },
+                  "net_disconnect": {
+                    "type": "boolean",
+                    "description": "link_down=1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "vm.create"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/nodes/{node}/lxc/preview": {
+      "post": {
+        "operationId": "vms.preview_container_create_api_post",
+        "tags": [
+          "vms"
+        ],
+        "responses": {
+          "200": {
+            "description": "{params, hidden, ha: {how, group}, root: {needed, via}, quota: {ok, enforce, violations} or null, warnings}: params are the parameters the create would send to Proxmox VE, with '***' for every key listed in hidden"
+          },
+          "400": {
+            "description": "code INVALID_CREATE: a value Proxmox VE would not take, with 'field', the body field it is about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'; a VM ID the cluster has (field vmid)"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "code OCFS2_FILL_LOCKED: a new volume on an OCFS2 datastore at its fill limit, or an imported image whose size cannot be read for one; code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given and no free ID in the caller's tenant range"
+          },
+          "503": {
+            "description": "code TENANT_VMID_RANGE (field vmid, 'range'): no vmid given, and the guests of the cluster could not be read to pick a free ID in the caller's tenant range"
+          }
+        },
+        "summary": "What a container create with this body would send to Proxmox VE, without creating it",
+        "description": "As the VM preview, for POST .../lxc. The root password is never answered: its value in\n'params' is '***' and 'hidden' lists 'password'.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "vmid": {
+                    "type": "integer",
+                    "description": "the ID, left out: the next free one, the lowest free one of the caller's tenant range where the caller has one",
+                    "minimum": 100,
+                    "maximum": 999999999
+                  },
+                  "pool": {
+                    "type": "string",
+                    "description": "a resource pool the cluster lists (pve-poolid, up to three levels); needs pool.assign"
+                  },
+                  "tags": {
+                    "description": "a list of pve-tags, or one string split on ';', ',' and blanks; 64 at most",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 64
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "the notes",
+                    "maxLength": 8192
+                  },
+                  "startup_order": {
+                    "type": "integer",
+                    "description": "start/shutdown order",
+                    "minimum": 0
+                  },
+                  "startup_up": {
+                    "type": "integer",
+                    "description": "seconds before the next guest starts",
+                    "minimum": 0
+                  },
+                  "startup_down": {
+                    "type": "integer",
+                    "description": "seconds the shutdown may take",
+                    "minimum": 0
+                  },
+                  "protection": {
+                    "type": "boolean",
+                    "description": "protection=1"
+                  },
+                  "onboot": {
+                    "type": "boolean",
+                    "description": "start at boot"
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "description": "start after the create; needs vm.start"
+                  },
+                  "ha_enabled": {
+                    "type": "boolean",
+                    "description": "add the guest to HA; needs ha.config"
+                  },
+                  "ha_group": {
+                    "type": "string",
+                    "description": "an HA group of the cluster (pve-configid)"
+                  },
+                  "hostname": {
+                    "type": "string",
+                    "description": "a DNS name; empty: ct-<id>"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "the hostname where hostname is missing (the client portal sends it so)"
+                  },
+                  "template": {
+                    "type": "string",
+                    "description": "storage:vztmpl/name of the template"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "root password, 5 characters at least; it or a key is needed",
+                    "minLength": 5
+                  },
+                  "ssh_public_keys": {
+                    "type": "string",
+                    "description": "one OpenSSH public key a line, 64 KiB at most"
+                  },
+                  "ssh_key": {
+                    "type": "string",
+                    "description": "ssh_public_keys by its older name; the first that holds a key counts"
+                  },
+                  "unprivileged": {
+                    "type": "boolean",
+                    "description": "default true; always sent"
+                  },
+                  "nesting": {
+                    "type": "boolean",
+                    "description": "nesting=1"
+                  },
+                  "keyctl": {
+                    "type": "boolean",
+                    "description": "keyctl=1; root@pam only"
+                  },
+                  "fuse": {
+                    "type": "boolean",
+                    "description": "fuse=1; root@pam only"
+                  },
+                  "mknod": {
+                    "type": "boolean",
+                    "description": "mknod=1; root@pam only"
+                  },
+                  "mount": {
+                    "type": "string",
+                    "description": "file systems like nfs;cifs; root@pam only"
+                  },
+                  "memory": {
+                    "type": "integer",
+                    "description": "MiB (default 512)",
+                    "minimum": 16
+                  },
+                  "swap": {
+                    "type": "integer",
+                    "description": "MiB (default 512)",
+                    "minimum": 0
+                  },
+                  "cores": {
+                    "type": "integer",
+                    "description": "default 1",
+                    "minimum": 1
+                  },
+                  "cpulimit": {
+                    "type": "number",
+                    "description": "0 to 8192, two decimals; 0 none",
+                    "minimum": 0,
+                    "maximum": 8192
+                  },
+                  "cpuunits": {
+                    "type": "integer",
+                    "description": "CPU weight, 100 the default",
+                    "minimum": 1,
+                    "maximum": 10000
+                  },
+                  "storage": {
+                    "type": "string",
+                    "description": "the root disk's storage, one with 'rootdir' content"
+                  },
+                  "disk_size": {
+                    "description": "GiB of the root disk (default 8)",
+                    "type": [
+                      "number",
+                      "string"
+                    ]
+                  },
+                  "rootfs_quota": {
+                    "type": "boolean",
+                    "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                  },
+                  "rootfs_acl": {
+                    "description": "ACLs: 1 on, 0 off, empty the default",
+                    "enum": [
+                      "",
+                      "1",
+                      "0",
+                      true,
+                      false,
+                      1,
+                      0
+                    ]
+                  },
+                  "rootfs_mountoptions": {
+                    "type": "array",
+                    "description": "mount options",
+                    "items": {
+                      "enum": [
+                        "discard",
+                        "lazytime",
+                        "noatime",
+                        "nosuid"
+                      ]
+                    }
+                  },
+                  "rootfs_replicate": {
+                    "type": "boolean",
+                    "description": "false: replicate=0"
+                  },
+                  "additional_disks": {
+                    "type": "array",
+                    "description": "mount points mp0, mp1, ...",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "storage": {
+                          "type": "string",
+                          "description": "a storage with 'rootdir' content, default the root disk's"
+                        },
+                        "size": {
+                          "description": "GiB (default 8)",
+                          "type": [
+                            "number",
+                            "string"
+                          ]
+                        },
+                        "path": {
+                          "type": "string",
+                          "description": "absolute path in the container, unique (default /mnt/data<N>)"
+                        },
+                        "backup": {
+                          "type": "boolean",
+                          "description": "in backups (default true)"
+                        },
+                        "idmap": {
+                          "type": "string",
+                          "description": "'passthrough' or u:1000:1000:1;g:1000:1000:1 (pve-container 6.1.6)"
+                        },
+                        "keepattrs": {
+                          "type": "boolean",
+                          "description": "keepattrs=1 (pve-container 6.1.2)"
+                        },
+                        "quota": {
+                          "type": "boolean",
+                          "description": "quota=1; needs a privileged container on a storage other than ZFS"
+                        },
+                        "acl": {
+                          "description": "ACLs: 1 on, 0 off, empty the default",
+                          "enum": [
+                            "",
+                            "1",
+                            "0",
+                            true,
+                            false,
+                            1,
+                            0
+                          ]
+                        },
+                        "mountoptions": {
+                          "type": "array",
+                          "description": "mount options",
+                          "items": {
+                            "enum": [
+                              "discard",
+                              "lazytime",
+                              "noatime",
+                              "nodev",
+                              "noexec",
+                              "nosuid"
+                            ]
+                          }
+                        },
+                        "replicate": {
+                          "type": "boolean",
+                          "description": "false: replicate=0"
+                        },
+                        "ro": {
+                          "type": "boolean",
+                          "description": "read-only"
+                        }
+                      }
+                    }
+                  },
+                  "net_name": {
+                    "type": "string",
+                    "description": "device name in the container (default eth0)",
+                    "pattern": "^[A-Za-z0-9_.-]{1,15}$"
+                  },
+                  "net_bridge": {
+                    "type": "string",
+                    "description": "bridge or VNet (default vmbr0)"
+                  },
+                  "net_ip_type": {
+                    "type": "string",
+                    "description": "IPv4: dhcp (default), static, manual",
+                    "enum": [
+                      "dhcp",
+                      "static",
+                      "manual"
+                    ]
+                  },
+                  "net_ip": {
+                    "type": "string",
+                    "description": "IPv4/CIDR with static"
+                  },
+                  "net_gw": {
+                    "type": "string",
+                    "description": "IPv4 gateway with static"
+                  },
+                  "net_ip6_type": {
+                    "type": "string",
+                    "description": "IPv6: dhcp (default), slaac, static (empty address: unconfigured), manual",
+                    "enum": [
+                      "dhcp",
+                      "slaac",
+                      "static",
+                      "manual"
+                    ]
+                  },
+                  "net_ip6": {
+                    "type": "string",
+                    "description": "IPv6/CIDR with static"
+                  },
+                  "net_gw6": {
+                    "type": "string",
+                    "description": "IPv6 gateway with static"
+                  },
+                  "net_tag": {
+                    "type": "integer",
+                    "description": "VLAN tag",
+                    "minimum": 1,
+                    "maximum": 4094
+                  },
+                  "net_firewall": {
+                    "type": "boolean",
+                    "description": "firewall=1"
+                  },
+                  "net_disconnected": {
+                    "type": "boolean",
+                    "description": "link_down=1"
+                  },
+                  "net_macaddr": {
+                    "type": "string",
+                    "description": "a unicast MAC address, not all zero"
+                  },
+                  "net_mtu": {
+                    "type": "integer",
+                    "description": "MTU",
+                    "minimum": 64,
+                    "maximum": 65535
+                  },
+                  "net_rate": {
+                    "type": "number",
+                    "description": "MB/s",
+                    "minimum": 0
+                  },
+                  "net_host_managed": {
+                    "type": "boolean",
+                    "description": "host-managed=1 (pve-container 6.0.15; no SLAAC)"
+                  },
+                  "dns_domain": {
+                    "type": "string",
+                    "description": "DNS names, separated by spaces"
+                  },
+                  "dns_servers": {
+                    "type": "string",
+                    "description": "IP addresses, separated by spaces"
+                  }
+                },
+                "required": [
+                  "template"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "password"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_public_keys"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "ssh_key"
+                    ]
+                  }
+                ]
               }
             }
           }

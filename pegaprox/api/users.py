@@ -2447,7 +2447,11 @@ def _pool_visibility(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/pools', methods=['GET'])
 @require_auth(perms=['cluster.view'])
 def get_cluster_pools(cluster_id):
-    """Get all resource pools from Proxmox"""
+    """Get all resource pools from Proxmox
+
+    Each pool with its members. ?members=0: poolid and comment only, without the request per
+    pool the members take (the pool picker of the create dialog). A pool- or ACL-scoped caller
+    sees the pools they hold a grant on either way."""
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
 
@@ -2461,8 +2465,14 @@ def get_cluster_pools(cluster_id):
     if _confined:
         pools = [p for p in pools if p.get('poolid') in _granted]
 
+    # MK Dec 2026 - a picker needs the names; one PVE request per pool for the members was
+    # 200 of them on a cluster with 200 pools, each time the create dialog opened
+    names_only = request.args.get('members') == '0'
+    if names_only:
+        pools = [{'poolid': p.get('poolid'), 'comment': p.get('comment') or ''}
+                 for p in pools if isinstance(p, dict)]
     # Add pool member details
-    for pool in pools:
+    for pool in ([] if names_only else pools):
         try:
             details = mgr.get_pool_members(pool['poolid'])
             members = details.get('members', [])

@@ -15047,6 +15047,9 @@
             // cluster, defer the modal until that cluster's metrics actually arrived.
             // Otherwise the modal mounts with the *previous* cluster's nodes/storages.
             const [pendingCreateVm, setPendingCreateVm] = useState(null);  // {type, clusterId}
+            // LW Dec 2026 - the node a node's context menu opened the create on; the wizard of Corporate
+            // Redesigned starts on it, the classic one has no use for it
+            const [createVmNode, setCreateVmNode] = useState(null);
             const [loading, setLoading] = useState(false);
             const [error, setError] = useState(null);
             const [toasts, setToasts] = useState([]);
@@ -15146,6 +15149,7 @@
                 if (selectedCluster?.id !== pendingCreateVm.clusterId) return;
                 if (Object.keys(clusterMetrics || {}).length === 0) return;  // wait for fetch
                 setShowCreateVm(pendingCreateVm.type);
+                setCreateVmNode(pendingCreateVm.node || null);
                 setPendingCreateVm(null);
             }, [pendingCreateVm, selectedCluster?.id, clusterMetrics]);
             // NS May 2026 — restore wizard state
@@ -21704,8 +21708,10 @@
 
             // LW Dec 2026 - the wizard gets the answer back ({ok, error, code, reason}) and shows a refusal
             // inside itself, so no toast for it (one at the bottom covered the wizard's own footer);
-            // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own
-            const handleCreateVm = async (vmType, node, config) => {
+            // what did not go with a create that did (an HA add PVE refused) comes as a warning of its own.
+            // coded: a refusal with a code of its own (a full OCFS2 datastore) leads with its headline, as
+            // the preview of the redesign's wizard has it; the classic wizard keeps the server's sentence
+            const handleCreateVm = async (vmType, node, config, { coded = false } = {}) => {
                 if (!selectedCluster) return { ok: false, error: t('connectionError') };
                 
                 try {
@@ -21724,11 +21730,16 @@
                         addToast(`${vmType === 'qemu' ? 'VM' : 'Container'} ${result.vmid} ${t('created') || 'created'}`);
                         (Array.isArray(result.warnings) ? result.warnings : []).forEach(w => addToast(String(w), 'warning'));
                         setShowCreateVm(null);
+                        setCreateVmNode(null);
                         setTimeout(() => fetchClusterResources(selectedCluster.id), 2000);
                         return { ok: true };
                     } else if (response) {
                         const err = await response.json().catch(() => ({}));
-                        return { ok: false, error: PegaProxApiErrors.said(err, t('creationFailed')), code: err.code || '', reason: err.reason || '' };
+                        // field: the body field a refusal is about, so a wizard can lead back to it
+                        const said = coded ? PegaProxApiErrors.coded(err, t, t('creationFailed')) : PegaProxApiErrors.said(err, t('creationFailed'));
+                        return { ok: false, error: said, code: err.code || '', reason: err.reason || '',
+                                 field: typeof err.field === 'string' ? err.field : '', required: err.required || '',
+                                 quota: err.quota && typeof err.quota === 'object' ? err.quota : null };
                     }
                     return { ok: false, error: t('connectionError') };
                 } catch (error) {
@@ -22151,12 +22162,12 @@
                     const selectCluster = () => { const c = allClusters.find(cl => cl.id === clusterId); if (c && (!selectedCluster || selectedCluster.id !== clusterId)) setSelectedCluster(c); };
                     // NS May 2026 — open Create modal in node context; defer if cluster changes
                     const openCreateOnCluster = (vmType) => {
-                        if (selectedCluster?.id === clusterId) { setShowCreateVm(vmType); return; }
+                        if (selectedCluster?.id === clusterId) { setCreateVmNode(nodeName); setShowCreateVm(vmType); return; }
                         const c = allClusters.find(cl => cl.id === clusterId);
                         if (!c) return;
                         setClusterMetrics({}); setClusterResources([]); setClusterDatastores({shared:[], local:{}});
                         setSelectedCluster(c);
-                        setPendingCreateVm({ type: vmType, clusterId });
+                        setPendingCreateVm({ type: vmType, clusterId, node: nodeName });
                     };
                     return [
                         { perm: 'vm.create', label: t('newVm') || 'New VM', icon: <Icons.Monitor className="w-3.5 h-3.5" />, onClick: () => openCreateOnCluster('qemu') },
@@ -33077,17 +33088,29 @@
                         />
                     )}
 
-                    {/* Create VM/CT Modal */}
-                    {showCreateVm && selectedCluster && (
+                    {/* Create VM/CT Modal. LW Dec 2026 - Corporate Redesigned creates a VM or a container of a
+                        Proxmox VE cluster in its own wizard (cr_create.js); XCP-ng keeps this one */}
+                    {showCreateVm && selectedCluster && (isCorpRedesigned && (selectedCluster.cluster_type || 'proxmox') === 'proxmox' ? (
+                        <CrCreateGuest
+                            vmType={showCreateVm}
+                            clusterId={selectedCluster.id}
+                            clusterName={selectedCluster.display_name || selectedCluster.name}
+                            nodes={Object.keys(clusterMetrics)}
+                            initialNode={createVmNode}
+                            onCreate={(type, node, body) => handleCreateVm(type, node, body, { coded: true })}
+                            onBlueprints={crTaskNav ? () => { setShowCreateVm(null); setCreateVmNode(null); crTaskNav.openBlueprints(selectedCluster.id); } : undefined}
+                            onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
+                        />
+                    ) : (
                         <CreateVmModal
                             vmType={showCreateVm}
                             clusterId={selectedCluster.id}
                             clusterType={selectedCluster.cluster_type || 'proxmox'}
                             nodes={Object.keys(clusterMetrics)}
                             onCreate={handleCreateVm}
-                            onClose={() => setShowCreateVm(null)}
+                            onClose={() => { setShowCreateVm(null); setCreateVmNode(null); }}
                         />
-                    )}
+                    ))}
 
                     {/* LW: Mar 2026 - Corporate sidebar context menu */}
                     {ctxMenu && isCorporate && (

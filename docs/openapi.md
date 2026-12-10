@@ -63,6 +63,7 @@ Python next to the routes, not in the JSON:
 | Module | Routes |
 |---|---|
 | `pegaprox/api/ocfs2_openapi.py` | the OCFS2 datastores (`/api/clusters/{cluster_id}/ocfs2/...`), plus the answers an OCFS2 domain adds to storage delete and the firewall options |
+| `pegaprox/api/create_openapi.py` | the VM and container create and their previews (`/api/clusters/{cluster_id}/nodes/{node}/qemu`, `.../lxc`, `.../qemu/preview`, `.../lxc/preview`): every body field with its range, and every answer; the `vmid` query of the node's `nextid` and the `members` query of the pool list |
 
 Each module has a `parts()` function that returns, per path and method, up to
 four things: the query parameters, the request body, the answers (status and
@@ -83,6 +84,9 @@ and `tests/test_openapi_regeneration_keeps_the_hand_written_parts.py` turns red
 before that. `tests/test_openapi_ocfs2_routes_name_their_query_and_their_answers.py`
 reads the handlers and fails when an OCFS2 route can answer a status that its
 part leaves out.
+`tests/test_openapi_create_parts_name_every_body_field.py` reads the functions
+that build the Proxmox VE parameters of a create and fails when they take a body
+field the part does not describe.
 
 ## What is NOT in it yet
 

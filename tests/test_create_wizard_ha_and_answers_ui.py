@@ -12,6 +12,8 @@
   PVE_ROOT_REQUIRED for a container greys out keyctl and FUSE with the reason, so the next
   try goes without them.
 - A create that worked can carry warnings (an HA add PVE refused): each one is a warning toast.
+- A refusal with a code of its own (a full OCFS2 datastore) shows the server's sentence alone
+  here; the headline for the code is the Corporate Redesigned wizard's.
 
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
@@ -99,8 +101,8 @@ def test_runtime_the_ha_group_is_picked_from_the_cluster(open_app, layout):
 
 
 def test_runtime_with_ha_rules_there_is_no_group_to_pick(open_app):
-    app = open_app('corporate-redesigned', ha_groups=RULES)
-    page = _ct_last_step(app, 'corporate-redesigned')
+    app = open_app('corporate', ha_groups=RULES)
+    page = _ct_last_step(app, 'corporate')
     page.locator('label', has_text=HA).locator('input').check()
     assert page.locator('input[placeholder^="Default group"]').count() == 0
     assert page.locator('select').filter(has=page.locator('option[value="keep-db"]')).count() == 0
@@ -122,6 +124,18 @@ def test_runtime_a_refused_create_says_why_inside_the_wizard(open_app, layout):
     # gone once the step changes
     step(page, 'Back')
     assert REFUSED not in dialog.inner_text()
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+def test_runtime_a_full_ocfs2_datastore_is_the_servers_sentence(open_app, layout):
+    said = ('ocfsdata is 90.2 % full counting the local alloc windows of its nodes (limit 90 %): PegaProx '
+            'puts no new disk, clone, copy, restore, import or snapshot on it.')
+    app = open_app(layout, created=(409, {'error': said, 'code': 'OCFS2_FILL_LOCKED'}))
+    page = _vm_last_step(app, layout)
+    _create(page)
+    text = _dialog(page, layout).inner_text()
+    assert said in text
+    assert 'over its fill limit' not in text
 
 
 def test_runtime_a_root_refusal_greys_out_keyctl_and_fuse(open_app):
@@ -160,8 +174,10 @@ def test_runtime_a_refusal_is_said_once(open_app, kind):
     # the root reason stood twice, after the server's sentence and next to the flags
     answer = (400, {'error': REFUSED, 'code': 'INVALID_CREATE'}) if kind == 'VM' else (
         403, {'error': ROOT, 'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
-    app = open_app('corporate-redesigned', created=answer)
-    page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, 'corporate-redesigned')
+    # classic Corporate: Corporate Redesigned has a wizard of its own (cr_create.js)
+    layout = 'corporate'
+    app = open_app(layout, created=answer)
+    page = (_vm_last_step if kind == 'VM' else _ct_last_step)(app, layout)
     if kind == 'Container':
         page.locator('label', has_text=re.compile(r'^\s*keyctl\b')).locator('input').check()
     _create(page, kind)

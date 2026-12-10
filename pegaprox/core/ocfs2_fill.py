@@ -411,6 +411,12 @@ def unknown_text(sid):
     return f'The fill level of {sid} cannot be read right now; PegaProx puts nothing new on it blind.'
 
 
+def image_unknown_text(sid, image):
+    return (f'The size of the image {image} cannot be read, and PegaProx imports no image of unknown size '
+            f'onto {sid}: it is on an OCFS2 datastore with a fill limit. Check that the image is listed on '
+            f'its storage, or import it onto another storage.')
+
+
 def _on_ocfs2(mgr, cluster_id, targets):
     """(the targets on an OCFS2 datastore, /storage list or None). The database and the
     status cache first; /storage once only while the cluster has OCFS2 mounts at all and a
@@ -429,10 +435,10 @@ def _on_ocfs2(mgr, cluster_id, targets):
     return hit, storages
 
 
-def _judge(mgr, cluster_id, wanted, copies):
+def _judge(mgr, cluster_id, wanted, copies, copied=None):
     """The refusal for putting `wanted` {storage: bytes} on those storages, None when it
     fits. copies: the bytes count whatever the datastore does; else (a new disk) only where
-    it preallocates."""
+    it preallocates. copied: {storage: bytes} written there in any case (an imported image)."""
     targets = [t for t in wanted if isinstance(t, str) and t]
     if not targets:
         return None
@@ -449,6 +455,7 @@ def _judge(mgr, cluster_id, wanted, copies):
             b = wanted.get(t) or 0
             if not copies and (ds or {}).get('preallocation') not in PREALLOC_COUNTS:
                 b = 0
+            b += (copied or {}).get(t) or 0
             out[sid] = out.get(sid, 0) + (b if type(b) is int and b > 0 else 0)
         return out
     lv, stores = _worked_out(mgr, cluster_id)
@@ -487,32 +494,81 @@ def refusal(mgr, cluster_id, targets, action='copy', adds=None):
         return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
 
 
-def new_volumes(config):
-    """{storage: bytes} of the volumes a config PegaProx is about to write would create:
-    store:<GiB> drives and import-from (size not known: 0)."""
-    out = {}
+def _drives(config):
+    """(key, volume, {option: value}) of the drive and mount point values of a config, read
+    as the tenant quota reads them (rbac.drive_property): Proxmox VE takes the volume bare or
+    as file= in any part of the string, and import-from in any part as well. MK Dec 2026 - only
+    the first part was looked at, so 'import-from=IMAGE,ocfsdata:0' or 'discard=on,ocfsdata:5'
+    in a config change put a disk on a datastore at its limit"""
+    from pegaprox.utils.rbac import drive_property
     for key, value in (config or {}).items():
         if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
             continue
-        parts = value.split(',')
-        vol = parts[0].strip()
-        if vol.startswith('file='):
-            vol = vol[5:]
+        vol, opts = drive_property(key, value)
+        yield key, vol or '', opts
+
+
+def new_volumes(config):
+    """{storage: bytes} of the volumes a config PegaProx is about to write would create:
+    store:<GiB> drives and import-from (0 here, config_refusal adds the image's size)."""
+    out = {}
+    for _key, vol, opts in _drives(config):
         m = _ALLOCATE.match(vol)
         if m:
             out[m.group(1)] = out.get(m.group(1), 0) + int(float(m.group(2)) * GIB)
-        elif any(p.strip().startswith('import-from=') for p in parts[1:]) and ':' in vol:
+        elif opts.get('import-from') and ':' in vol:
             out.setdefault(vol.split(':', 1)[0], 0)
     return out
 
 
-def config_refusal(mgr, cluster_id, config):
+def imports(config):
+    """[(storage, image)] of the drives of a config that fill a new volume from an image
+    (STORAGE:0,import-from=IMAGE in any order)"""
+    out = []
+    for _key, vol, opts in _drives(config):
+        src = opts.get('import-from') or ''
+        if src and ':' in vol:
+            out.append((vol.split(':', 1)[0], src))
+    return out
+
+
+def _imported(mgr, cluster_id, node, config):
+    """({storage: bytes} the images a config imports onto an OCFS2 datastore write there, None),
+    or (None, the refusal) where the size of one cannot be read. The size is the one the image's
+    storage on the node gives, as the tenant quota counts it; nothing is read for an import
+    onto any other storage."""
+    wanted = imports(config)
+    if not wanted:
+        return {}, None
+    hit, _storages = _on_ocfs2(mgr, cluster_id, sorted({t for t, _i in wanted}))
+    if not hit:
+        return {}, None
+    from pegaprox.core.manager import import_image_bytes
+    out = {}
+    for t, image in wanted:
+        if t not in hit:
+            continue
+        size = import_image_bytes(mgr, node, image) if node else None
+        if not size:
+            return None, image_unknown_text(t, image)
+        out[t] = out.get(t, 0) + size
+    return out, None
+
+
+def config_refusal(mgr, cluster_id, config, node=None):
     """The refusal for a create or config change whose drives make new volumes on a locked
     datastore, None otherwise. A new disk counts its size only where the datastore
-    preallocates it."""
+    preallocates it; one imported from an image counts at the image's size (read on `node`)
+    wherever it lands, and is refused on an OCFS2 datastore where that size cannot be read."""
     try:
         wanted = new_volumes(config)
-        return _judge(mgr, cluster_id, wanted, copies=False) if wanted else None
+        if not wanted:
+            return None
+        copied, why = _imported(mgr, cluster_id, node, config)
+        if why:
+            log.info(f"[OCFS2] import on {cluster_id} refused: {why}")
+            return why
+        return _judge(mgr, cluster_id, wanted, copies=False, copied=copied)
     except Exception as e:
         log.warning(f"[OCFS2] fill check of {cluster_id} broke off: {type(e).__name__}: {e}")
         return 'The fill level of the OCFS2 datastores cannot be read right now; PegaProx puts nothing new there blind.'
@@ -534,15 +590,12 @@ def _config(mgr, node, vmid, vm_type, snapname=None):
 def _volumes(cfg):
     """[(key, storage, bytes|None)] of the volumes of a guest config (cd-roms left out)."""
     out = []
-    for key, value in sorted((cfg or {}).items()):
-        if not isinstance(key, str) or not _DISK_KEY.match(key) or not isinstance(value, str):
+    for key, vol, opts in sorted(_drives(cfg), key=lambda d: d[0]):
+        if opts.get('media') == 'cdrom':
             continue
-        if 'media=cdrom' in value.split(',')[1:]:
-            continue
-        vol = value.split(',')[0].strip()
         if ':' not in vol or vol.startswith('/'):
             continue
-        out.append((key, vol.split(':', 1)[0], size_of(value)))
+        out.append((key, vol.split(':', 1)[0], size_of(cfg[key])))
     return out
 
 

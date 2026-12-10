@@ -497,12 +497,15 @@ def put(mgr, cid, node, vmid, url, config):
         return resp, place.report()
 
 
-def create(mgr, cid, node, vmid, url, config):
+def create(mgr, cid, node, vmid, url, config, post=None):
     """POST the create of VM `vmid` to `url` with the qualifying drives made here first; the
-    create task is followed when it names such a volume. (response, report or None)."""
+    create task is followed when it names such a volume. (response, report or None).
+    post: what POSTs it, mgr._api_post when not given (a root@pam session's for a create
+    only root@pam may make)."""
+    post = post or mgr._api_post
     place = prepare(mgr, cid, node, vmid, config)
     try:
-        resp = mgr._api_post(url, data=config)
+        resp = post(url, data=config)
     except Exception as e:
         if place is None or not place.made:
             raise
@@ -514,7 +517,7 @@ def create(mgr, cid, node, vmid, url, config):
             return _unclear(place, resp), place.report()
         if resp.status_code != 200:
             again = _fall_back(place, f'Proxmox VE did not create the VM with the new images ({_said(resp)})',
-                               lambda: mgr._api_post(url, data=place.original))
+                               lambda: post(url, data=place.original))
             return (again if again is not None else resp), place.report()
         upid = _upid(resp)
         ended = _wait(mgr, node, upid, TASK_WAIT) if upid else 'no task'
@@ -524,7 +527,7 @@ def create(mgr, cid, node, vmid, url, config):
             place.notes.append('the create task did not end while PegaProx waited; the new images were not checked')
         else:
             again = _fall_back(place, f'the create task ended with: {ended}',
-                               lambda: mgr._api_post(url, data=place.original))
+                               lambda: post(url, data=place.original))
             if again is not None:
                 return again, place.report()
             verify(place)

@@ -67,7 +67,7 @@ def test_runtime_a_container_starts_with_pves_defaults(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_swap_is_labelled_without_a_unit(open_app, layout):
     app = open_app(layout)
     page = _to(app, layout, 2)
@@ -94,8 +94,8 @@ def test_runtime_a_privileged_container_greys_out_nesting_and_keyctl(open_app):
 
 
 def test_runtime_a_mount_point_is_in_the_backups_unless_unticked(open_app):
-    app = open_app('corporate-redesigned')
-    page = _to(app, 'corporate-redesigned', 3)
+    app = open_app('corporate')
+    page = _to(app, 'corporate', 3)
     add = page.locator('button', has_text='Add Mount Point').last
     add.click()
     add.click()

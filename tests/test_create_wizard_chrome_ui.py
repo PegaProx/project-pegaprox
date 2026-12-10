@@ -1,6 +1,6 @@
 """The create wizard can be read and reached in every layout, at the 1600x1000 the UI tests use.
 
-- Corporate (classic, and the redesigned preview that renders the same wizard): the numbered
+- Corporate (classic; Corporate Redesigned has a wizard of its own, cr_create.js): the numbered
   stepper was wider than the dialog (857 of 758 px in English) with its scroll bar hidden, so
   the last step read '6' or '6 Optior' even while it was open. It wraps now.
 - Corporate: Back on the first step was disabled but looked like an enabled one.
@@ -48,7 +48,7 @@ def _stepper_box(page):
 
 
 @pytest.mark.parametrize('layout,kind,language', [
-    ('corporate', 'VM', 'en'), ('corporate-redesigned', 'Container', 'en'), ('corporate-redesigned', 'VM', 'de'),
+    ('corporate', 'VM', 'en'), ('corporate', 'Container', 'en'), ('corporate', 'VM', 'de'),
 ])
 def test_runtime_the_corporate_stepper_shows_every_step(open_app, layout, kind, language):
     app = open_app(layout, language=language)

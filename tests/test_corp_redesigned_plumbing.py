@@ -22,7 +22,7 @@ CR_FILES = ('cr.js', 'cr_views.js', 'cr_topology.js', 'cr_compliance.js', 'cr_ta
             'cr_storage.js', 'cr_vm.js', 'cr_reports.js', 'cr_whatif.js', 'cr_harden.js', 'cr_alerts.js', 'cr_datacenter.js',
             'cr_updates.js', 'cr_perf.js', 'cr_vmcfg.js', 'cr_node.js', 'cr_nodecfg.js', 'cr_nodestore.js', 'cr_nodemisc.js', 'cr_modules.js',
             'cr_recovery.js', 'cr_sla.js', 'cr_isosync.js', 'cr_blueprints.js', 'cr_images.js', 'cr_ocfs2.js',
-            'cr_ocfs2_ops.js')
+            'cr_ocfs2_ops.js', 'cr_create.js')
 
 
 def _read(*parts):

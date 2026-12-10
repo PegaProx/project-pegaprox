@@ -247,7 +247,7 @@ def test_a_replica_takes_a_vmid_of_the_tenant_too(api, seed):
     seed.db.save_tenant('ranged', {'name': 'ranged', 'clusters': [CID, 'cluster_2'],
                                    'vmid_range_start': 1000, 'vmid_range_end': 1999})
     c = api.as_user(seed.user('repl_op', role='user', tenant_id='ranged',
-                              permissions=['cluster.config']))
+                              permissions=['cluster.config', 'vm.delete']))
     admin = api.as_user(seed.user('root', role='admin'))
     _manager(api, CID)
     _manager(api, 'cluster_2')
@@ -258,9 +258,11 @@ def test_a_replica_takes_a_vmid_of_the_tenant_too(api, seed):
         assert r.status_code == 403 and '1000-1999' in r.get_json()['error'], (extra, r.data)
     r = c.post('/api/cross-cluster-replications', json=dict(body, target_vmid=1500))
     assert r.status_code == 200 and r.get_json()['success'], r.data
-    # a job inside one cluster takes the next free VMID: nothing to judge there
-    r = c.post('/api/cross-cluster-replications',
-               json={'source_cluster': CID, 'target_cluster': CID, 'vmid': 100, 'target_node': 'pve2'})
+    # a job inside one cluster names its target VMID in the range: one picked for it would hold nothing
+    local_job = {'source_cluster': CID, 'target_cluster': CID, 'vmid': 100, 'target_node': 'pve2'}
+    r = c.post('/api/cross-cluster-replications', json=local_job)
+    assert r.status_code == 400 and r.get_json()['field'] == 'target_vmid', r.data
+    r = c.post('/api/cross-cluster-replications', json=dict(local_job, target_vmid=1001))
     assert r.status_code == 200, r.data
     assert admin.post('/api/cross-cluster-replications', json=body).status_code == 200
 

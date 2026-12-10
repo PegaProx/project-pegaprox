@@ -165,12 +165,16 @@ def release(owner):
 # MK Dec 2026 - the client portal holds its creates' ids here too, under 'portal-...' owners,
 # and a refusal that blamed an ESXi migration sent the operator looking for one
 PORTAL_OWNER = 'portal-'
+# a create or clone without a VM ID holds the one it picked in a tenant range for a moment
+CREATE_OWNER = 'create-'
 
 
 def held_by(owner):
     """Who holds an id, as a refusal says it: a client portal create or an ESXi migration"""
     if str(owner or '').startswith(PORTAL_OWNER):
         return 'a client portal create'
+    if str(owner or '').startswith(CREATE_OWNER):
+        return 'another create'
     return 'another ESXi migration'
 
 

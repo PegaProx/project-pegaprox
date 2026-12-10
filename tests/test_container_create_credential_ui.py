@@ -132,7 +132,7 @@ def _create_button(page):
         'xpath=following-sibling::button[1]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'corporate-redesigned'])
+@pytest.mark.parametrize('layout', ['modern', 'corporate'])
 def test_runtime_create_waits_for_a_password_or_a_key(open_app, layout):
     app = open_app(layout)
     page = _open_wizard(app, layout)

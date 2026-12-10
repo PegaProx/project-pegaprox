@@ -42,8 +42,9 @@ def test_runtime_a_default_vm_becomes_pves_wizard_result(open_app):
 
 
 def test_runtime_the_windows_11_preset_becomes_a_vm_windows_setup_takes(open_app):
-    app = open_app('corporate-redesigned')
-    page = open_wizard(app, 'corporate-redesigned')
+    # classic Corporate: Corporate Redesigned creates a VM in a wizard of its own (cr_create.js)
+    app = open_app('corporate')
+    page = open_wizard(app, 'corporate')
     page.locator('input[placeholder="my-virtual-machine"]').fill('win-new')
     page.locator('button', has_text='Windows 11').first.click()
     step(page, times=5)

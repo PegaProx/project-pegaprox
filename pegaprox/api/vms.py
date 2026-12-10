@@ -9,6 +9,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117 t
 from pegaprox.utils.ssh_security import apply_host_key_policy, persist_host_keys, secure_ssh_client  # TOFU SSH host-key verification
 import threading
 import uuid
+import types
 import hashlib
 import re
 import shlex
@@ -5056,21 +5057,28 @@ def _node_cores(manager, node):
 
 def _imported_size_gb(manager, node, value):
     """GB of the image a new disk is filled from (import-from=STORAGE:VOLUME), as its
-    storage lists it; None when it cannot be told (a path, no answer)"""
-    from urllib.parse import quote
+    storage lists it; None when it cannot be told (a path, no answer). The OCFS2 fill check
+    reads it the same way"""
+    from pegaprox.core.manager import import_image_bytes
     from pegaprox.utils.rbac import property_string, GIB
     _, opts = property_string(value, 'file')
-    src = opts.get('import-from') or ''
-    if ':' not in src or src.startswith('/'):
-        return None
-    try:
-        r = manager._api_get(f"https://{manager.host}:{manager.api_port}/api2/json/nodes/{node}/storage/"
-                             f"{quote(src.split(':', 1)[0], safe='')}/content/{quote(src, safe='')}", timeout=15)
-        data = r.json().get('data') if r.status_code == 200 else None
-        size = float(data.get('size') or 0) if isinstance(data, dict) else 0.0
-    except Exception:
-        return None
-    return size / GIB if size > 0 else None
+    size = import_image_bytes(manager, node, opts.get('import-from') or '')
+    return size / GIB if size else None
+
+
+def _new_volumes_gb(manager, node, values):
+    """GB the new volumes of these config or create values allocate, as the tenant quota
+    counts them: a disk filled from an image at the size its storage lists for the image,
+    more than any quota (QUOTA_UNKNOWN) when that cannot be read. The config change and the
+    create count with this one. MK Dec 2026"""
+    from pegaprox.utils.rbac import drive_new_gb, QUOTA_UNKNOWN
+    total = 0.0
+    for k, v in values.items():
+        gb = drive_new_gb(k, v)
+        if gb >= QUOTA_UNKNOWN:
+            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
+        total += gb
+    return total
 
 
 def _config_growth(manager, node, vm_type, vmid, updates):
@@ -5083,13 +5091,8 @@ def _config_growth(manager, node, vm_type, vmid, updates):
     (import-from: the image's size, more than any quota when that is unknown), and a
     container whose core limit is deleted, which then runs on every core of its node. The
     current values are the guest's own config (its raw keys), not the defaults."""
-    from pegaprox.utils.rbac import drive_new_gb, memory_mb, raw_guest_config, QUOTA_UNKNOWN
-    new_gb = 0.0
-    for k, v in updates.items():
-        gb = drive_new_gb(k, v)
-        if gb >= QUOTA_UNKNOWN:
-            gb = _imported_size_gb(manager, node, v) or QUOTA_UNKNOWN
-        new_gb += gb
+    from pegaprox.utils.rbac import memory_mb, raw_guest_config, QUOTA_UNKNOWN
+    new_gb = _new_volumes_gb(manager, node, updates)
     deleted = {p.strip() for p in str(updates.get('delete') or '').split(',') if p.strip()}
     cpu = {'cores', 'sockets'} & (set(updates) | deleted)
     mem = 'memory' in updates or 'memory' in deleted
@@ -5242,6 +5245,14 @@ def clone_vm_api(cluster_id, node, vm_type, vmid):
             _rok, _rmsg = check_tenant_vmid(user.get('tenant_id') or DEFAULT_TENANT_ID, newid)
             if not _rok:
                 return jsonify({'error': _rmsg}), 403
+        elif getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
+            # MK Dec 2026 - without newid the clone took Proxmox VE's next ID below, wherever the
+            # tenant's range was: one with a range gets the lowest free ID of it, as a create does.
+            # XCP-ng picks its own ID whatever we pass, so the quota hold keeps its next ID there
+            newid, _nopick = _range_vmid_for(manager, cluster_id, user.get('tenant_id') or DEFAULT_TENANT_ID,
+                                             'newid', hold=True)
+            if _nopick:
+                return _nopick
         _nerr = _authz_restore_node(cluster_id, data.get('target_node') or node, user)
         if _nerr:
             return _nerr
@@ -9509,12 +9520,21 @@ def _resolve_vm_node(mgr, vmid, vm_type='qemu'):
     return (None, None)
 
 
-def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
+def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node, job_id=None, made=None):
     """For a pinned local-replication target VMID: if a VM already sits on it,
     remove it ONLY when it is EXACTLY this job's prior replica — the name PegaProx
     writes is `repl-<src>-<target_node>` (clone_label), so match that exactly rather
     than a loose prefix. Refuse to touch anything else so we never clobber an
     unrelated VM. Returns (ok, error_message). #552 (exact-match hardening sec-review)
+
+    MK Dec 2026 - a replica carries the source's name since its identity is restored
+    (#646), and the job's tag: one with this job's tag (job_id) is the job's too, else
+    every second run of a pinned job refused its own replica.
+
+    Name and tag are written with vm.config, so neither proves the job made the guest:
+    one who may only configure the guest on the ID could tag it and have the run delete
+    it. made is the VM ID the job cloned its replica to (replica_vmid); a guest on any
+    other ID than that is left alone, whatever it is called or tagged.
     """
     try:
         node, existing = _resolve_vm_node(mgr, tgt_vmid, vm_type)
@@ -9522,7 +9542,15 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
             return (True, '')  # free, go ahead
 
         vname = existing.get('name', '') or ''
-        if vname != f'repl-{src_vmid}-{target_node}':
+        try:
+            made = int(made) if made not in (None, '') else None
+        except (TypeError, ValueError):
+            made = None
+        if made != tgt_vmid:
+            return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}", which this job did not '
+                            f'create. Pick a free VMID or remove that VM first.'))
+        if vname != f'repl-{src_vmid}-{target_node}' and not (
+                job_id and _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id)):
             return (False, (f'Target VMID {tgt_vmid} is in use by "{vname or "unknown"}" which is not a '
                             f'replica of VM {src_vmid}. Pick a free VMID or remove that VM first.'))
         # the clone that follows takes the VMID anew (PVE 9.3 next-id)
@@ -9530,13 +9558,11 @@ def _free_local_target_vmid(mgr, tgt_vmid, src_vmid, vm_type, target_node):
         if refused:
             return (False, refused)
 
-        # it's our old replica — stop (if running) and delete
+        # MK Dec 2026 - a replica that runs is in use: brought up after its source failed, it is
+        # the guest now. The run leaves it, as the cross-cluster runs do, and says how to go on
         if existing.get('status') == 'running':
-            try:
-                mgr._api_post(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}/status/stop", data={})
-                time.sleep(5)
-            except Exception:
-                pass
+            return (False, (f'The replica on target VMID {tgt_vmid} is running, so it may be in use. Stop it '
+                            f'to have the next run replace it, or give the job another target VMID.'))
         del_resp = mgr._api_delete(f"https://{mgr.host}:{mgr.api_port}/api2/json/nodes/{node}/{vm_type}/{tgt_vmid}",
                                    params={'purge': 1, 'destroy-unreferenced-disks': 1})
         if del_resp.status_code != 200:
@@ -9626,7 +9652,8 @@ def _execute_local_replication(job):
         # but only if it's actually one of ours (name-matched, never a foreign VM).
         tgt_vmid = int(job.get('target_vmid') or 0)
         if tgt_vmid:
-            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node)
+            freed, free_err = _free_local_target_vmid(mgr, tgt_vmid, vmid, vm_type, target_node, job_id,
+                                                      job.get('replica_vmid'))
             if not freed:
                 _cleanup_snapshot(mgr, source_node, vmid, vm_type, snap_name)
                 _update_repl_status(db, job_id, 'error', free_err)
@@ -9693,6 +9720,12 @@ def _execute_local_replication(job):
             return
 
         logging.info(f"[REPL] Job {job_id}: clone {clone_vmid} created")
+        # the guest on the pinned ID is the job's own now, and the next run may replace it
+        if tgt_vmid:
+            try:
+                db.execute('UPDATE cross_cluster_replications SET replica_vmid = ? WHERE id = ?', (clone_vmid, job_id))
+            except Exception as _re:
+                logging.error(f"[REPL] Job {job_id}: could not note replica {clone_vmid}, the next run will refuse it: {_re}")
 
         # 5. migrate clone to target node (if on different node)
         if source_node != target_node:
@@ -11494,9 +11527,32 @@ def create_cross_cluster_replication():
     if not acts_as_admin(_xu):
         from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
         _land = target_vmid or (None if source_cluster == target_cluster else vmid)
+        if _land is None:
+            # MK Dec 2026 - a job inside one cluster takes Proxmox VE's next ID at each run,
+            # wherever the tenant's range is. An ID picked for the job now would hold nothing
+            # (a second job or a create takes it too, and the job then fails at every run), so
+            # a tenant with a range names the target ID itself
+            from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+            try:
+                _start, _end = tenant_vmid_range(_xu.get('tenant_id') or DEFAULT_TENANT_ID)
+            except TenantRangeUnknown:
+                return jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid'}), 403
+            if _start:
+                return jsonify({'error': f'Give the job a target VM ID in your range {_start}-{_end}',
+                                'code': 'TENANT_VMID_RANGE', 'field': 'target_vmid',
+                                'range': [_start, _end]}), 400
         _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
+        # MK Dec 2026 - a local job with a target ID deletes the guest it finds there at each
+        # run once the name or the job's tag says it is the replica, and a tag is something
+        # vm.config may write. So the one who pins the ID may delete a guest on it
+        if source_cluster == target_cluster and target_vmid and not user_can_access_vm(
+                _xu, target_cluster, target_vmid, 'vm.delete', data.get('vm_type', 'qemu')):
+            return jsonify({'error': f'The job replaces the guest on VM ID {target_vmid} at each run, '
+                                     f'and you may not delete a guest there',
+                            'code': 'REPLICA_TARGET_DELETE', 'field': 'target_vmid'}), 403
     # the replica is a guest of its own on the target, for the tenant quota as well (MK Oct 2026).
     # The job makes it at its first run, maybe days from now: the hold stays until that run
     # went through or the job is deleted (_update_repl_status, delete_cross_cluster_replication)
@@ -11581,7 +11637,16 @@ def _delete_replica_target(job):
         # ownership check — never delete a VM that isn't provably ours.
         # local: EXACT replica name repl-<src>-<target_node> (not a loose prefix);
         # xcrepl: the job-specific replica tag.
-        if is_local:
+        if is_local and job.get('target_vmid'):
+            # a pinned job's own replica: the guest on the ID it cloned to, named or tagged so
+            try:
+                made = int(job.get('replica_vmid') or 0)
+            except (TypeError, ValueError):
+                made = 0
+            vname = found.get('name', '') or ''
+            owned = made == tgt_vmid and (vname == f"repl-{src_vmid}-{job.get('target_node', '')}"
+                                          or _is_replica_of_job(mgr, node, tgt_vmid, vm_type, job_id))
+        elif is_local:
             vname = found.get('name', '') or ''
             owned = (vname == f"repl-{src_vmid}-{job.get('target_node', '')}")
         else:
@@ -14513,7 +14578,10 @@ def cross_cluster_migrate_api():
 @bp.route('/api/clusters/<cluster_id>/nodes-status', methods=['GET'])
 @require_auth(perms=["node.view"])
 def get_cluster_nodes_status_api(cluster_id):
-    """Get list of nodes with status info - LW: alternative endpoint with more details"""
+    """Get list of nodes with status info - LW: alternative endpoint with more details
+
+    Each row: node, status, cpu_percent, mem_percent, mem_total (bytes), cpus (threads, null
+    unknown) and arch (amd64, arm64, ... of the running kernel, null where PVE names none)."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -14538,7 +14606,12 @@ def get_cluster_nodes_status_api(cluster_id):
             'node': node_name,
             'status': status.get('status', 'unknown'),
             'cpu_percent': status.get('cpu_percent', 0),
-            'mem_percent': status.get('mem_percent', 0)
+            'mem_percent': status.get('mem_percent', 0),
+            # MK Dec 2026 - what the create dialog fits a guest to: the templates of the node's
+            # architecture, a memory hint
+            'mem_total': status.get('mem_total', 0),
+            'cpus': (status.get('cpuinfo') or {}).get('cpus'),
+            'arch': status.get('arch'),
         })
     
     return jsonify(nodes)
@@ -14548,20 +14621,160 @@ def get_cluster_nodes_status_api(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/nextid', methods=['GET'])
 @require_auth(perms=['vm.view'])
 def get_next_vmid_for_node_api(cluster_id, node):
+    """The VM ID a new guest of the create dialog gets: {vmid, range}
+
+    range is [start, end] of the caller's tenant VMID range, null without one. With a range
+    the answer is the lowest ID in it no guest of the cluster has, none an ESXi migration or
+    portal create here holds, and Proxmox VE takes (/cluster/nextid?vmid=N); a full range is
+    a 409 {error, range}. Without one it is Proxmox VE's next ID.
+
+    ?vmid=N checks a typed ID: {vmid, free, in_range, range, reason}; free is null when
+    Proxmox VE gave no answer, reason says why one is not free. N that is no whole number from
+    100 to 999999999 is a 400. Only for callers who may create (the whole cluster): a confined
+    caller gets 403. MK Dec 2026
+    """
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
-    
     if cluster_id not in cluster_managers:
         return jsonify({'error': 'Cluster not found'}), 404
-    
     manager = cluster_managers[cluster_id]
+    from pegaprox.core import target_vmid
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown, DEFAULT_TENANT_ID
+    try:
+        tid = load_users().get(request.session.get('user', ''), {}).get('tenant_id') or DEFAULT_TENANT_ID
+        start, end = tenant_vmid_range(tid)
+    except TenantRangeUnknown:
+        return jsonify({'error': 'Cannot read the tenant VMID range right now - check the server logs'}), 503
+    rng = [start, end] if start else None
+
+    raw = request.args.get('vmid')
+    if raw is not None:
+        # whether an ID is taken is a question about the whole cluster's guests
+        _cerr = require_unconfined(cluster_id)
+        if _cerr:
+            return _cerr
+        try:
+            vmid = target_vmid.parse(raw, 'vmid')
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        if vmid is None:
+            return jsonify({'error': 'vmid is a whole number from 100 to 999999999'}), 400
+        state, why = 'taken', f'VM ID {vmid} is in use on this cluster'
+        if not _vmid_in_use(manager, vmid) and vmid not in target_vmid.claimed(cluster_id):
+            state, why = target_vmid.ask(manager, vmid)
+        return jsonify({'vmid': vmid, 'free': None if state == 'unknown' else state == 'free',
+                        'in_range': not rng or start <= vmid <= end, 'range': rng,
+                        'reason': '' if state == 'free' else why})
+
+    if rng:
+        vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end)
+        if refused:
+            return jsonify(refused[0]), refused[1]
+        return jsonify({'vmid': vmid, 'range': rng})
+
     result = manager.get_next_vmid()
-    
     if result.get('success'):
-        return jsonify({'vmid': result['vmid']})
-    else:
-        return jsonify(result), 400
+        return jsonify({'vmid': result['vmid'], 'range': None})
+    return jsonify(result), 400
+
+
+def _next_id_bounds(mgr):
+    """(lower, upper) of the IDs Proxmox VE gives a new guest where its datacenter option next-id
+    enforces a range (upper exclusive), else None; None as well where the options cannot be
+    read, and each candidate is asked as before"""
+    try:
+        r = mgr._api_get(f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/options")
+        opts = (r.json().get('data') or {}) if r.status_code == 200 else None
+    except Exception:
+        return None
+    nid = opts.get('next-id') if isinstance(opts, dict) else None
+    if isinstance(nid, str):
+        nid = dict(p.strip().split('=', 1) for p in nid.split(',') if '=' in p)
+    if not isinstance(nid, dict) or str(nid.get('enforce', '')).strip().lower() not in ('1', 'true', 'yes', 'on'):
+        return None
+    try:
+        return int(nid.get('lower') or 100), int(nid.get('upper') or 1000000)
+    except (TypeError, ValueError):
+        return 100, 1000000
+
+
+# a create or clone without a VM ID holds the one it picked this long: Proxmox VE writes the
+# guest's config at the start of the task, after that the guest list has it
+CREATE_HOLD_S = 120
+
+
+def _free_vmid_in_range(manager, cluster_id, start, end, hold=False):
+    """(vmid, None): the lowest ID from start to end that no guest of the cluster has, none an
+    ESXi migration or portal create here holds, and Proxmox VE takes. (None, (body, status))
+    when there is none (409) or the guests cannot be read (503). The create dialog's nextid
+    offers it, and a create without a VM ID takes it. MK Dec 2026
+
+    The part of the range that the cluster's next-id range leaves is searched, and an ID
+    Proxmox VE refuses for that range is passed over rather than taken as an answer for the
+    whole range. hold: the ID is held for CREATE_HOLD_S seconds, so a second create or clone
+    without an ID that picks at the same moment takes the next one."""
+    from pegaprox.core import target_vmid
+    rng = [start, end]
+    lo, hi = start, end
+    bounds = _next_id_bounds(manager)
+    if bounds:
+        lo, hi = max(start, bounds[0]), min(end, bounds[1] - 1)
+        if lo > hi:
+            return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: its next-id '
+                                    f'range is {bounds[0]}-{bounds[1] - 1}', 'range': rng}, 409)
+    try:
+        rows = manager.get_vm_resources(max_age=target_vmid.RESOURCES_MAX_AGE)
+    except Exception:
+        rows = None
+    if not isinstance(rows, list) or getattr(rows, 'unavailable', False) is True:
+        return None, ({'error': 'The guests of the cluster could not be read, so no free VM ID in '
+                                f'your range {start}-{end} could be picked', 'range': rng}, 503)
+    owner = f'{target_vmid.CREATE_OWNER}{uuid.uuid4().hex[:12]}'
+    until = time.monotonic() + CREATE_HOLD_S
+    refused = ''
+    tries = 0
+    for vmid in target_vmid.free_ids(rows, lo, hi, skip=target_vmid.claimed(cluster_id)):
+        if tries >= target_vmid.PICK_TRIES:
+            return None, ({'error': f'No free VM ID found in your range {start}-{end}: the first '
+                                    f'{target_vmid.PICK_TRIES} the guest list shows as free are taken'
+                                    + (f' or refused ({refused})' if refused else ''), 'range': rng}, 409)
+        if hold and target_vmid.claim(cluster_id, vmid, owner, lambda: time.monotonic() < until) is not None:
+            continue
+        state, why = target_vmid.ask(manager, vmid)
+        # the guest list names candidates, Proxmox VE confirms them; without its answer the
+        # candidate stands, the create asks again
+        if state in ('free', 'unknown'):
+            return vmid, None
+        if hold:
+            target_vmid.let_go(cluster_id, vmid, owner)
+        if state == 'range':
+            refused = why
+        tries += 1
+    if refused:
+        return None, ({'error': f'Proxmox VE takes no VM ID of your range {start}-{end}: {refused}',
+                       'range': rng}, 409)
+    return None, ({'error': f'No free VM ID in your range {start}-{end}', 'range': rng}, 409)
+
+
+def _range_vmid_for(manager, cluster_id, tenant, field, hold=False):
+    """The VM ID of a new guest that names none, for a tenant: (vmid, None) with the lowest free
+    ID of its range, (None, None) without a range (Proxmox VE's next ID stands), (None, refusal)
+    when no pick is possible: 403 for a tenant table that cannot be read, as a given ID gets,
+    else nextid's 409 or 503. `field` is the body field the refusal names. A create and a clone
+    take it. MK Dec 2026"""
+    from pegaprox.utils.rbac import tenant_vmid_range, TenantRangeUnknown
+    try:
+        start, end = tenant_vmid_range(tenant)
+    except TenantRangeUnknown:
+        return None, (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                               'code': 'TENANT_VMID_RANGE', 'field': field}), 403)
+    if not start:
+        return None, None
+    vmid, refused = _free_vmid_in_range(manager, cluster_id, start, end, hold=hold)
+    if refused:
+        return None, (jsonify({**refused[0], 'code': 'TENANT_VMID_RANGE', 'field': field}), refused[1])
+    return vmid, None
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/templates', methods=['GET'])
@@ -14611,8 +14824,10 @@ def get_xcp_os_types(cluster_id):
 def _start_after_create_refused(config, manager):
     """403 when the new guest is to be started by someone who may create but not start.
     The permission is the one the power route asks for: xapi.vm.power on XCP-ng, vm.start
-    elsewhere. NS Nov 2026"""
-    if not isinstance(config, dict) or not config.get('start'):
+    elsewhere. NS Nov 2026. MK Dec 2026 - read as the create reads it: 'false' as text starts
+    nothing and needs no permission"""
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('start')):
         return None
     needed = 'xapi.vm.power' if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng' else 'vm.start'
     from pegaprox.utils.rbac import has_permission
@@ -14625,13 +14840,336 @@ def _start_after_create_refused(config, manager):
 def _ha_after_create_refused(config):
     """403 when the new guest is to go into HA for someone who may not configure HA: the HA
     route asks for ha.config, a create was a way around it. MK Dec 2026"""
-    if not isinstance(config, dict) or not config.get('ha_enabled'):
+    from pegaprox.core.manager import _switched_on
+    if not isinstance(config, dict) or not _switched_on(config.get('ha_enabled')):
         return None
     from pegaprox.utils.rbac import has_permission
     if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'ha.config'):
         return None
     return jsonify({'error': 'Adding the new guest to HA needs the ha.config permission',
                     'code': 'MISSING_PERMISSION', 'required': 'ha.config'}), 403
+
+
+# MK Dec 2026 - what the create and its preview check, in one place so the two cannot drift.
+# The flight carries what the checks found out on to the quota and the create.
+_ROOT_WHAT = {'qemu': 'the CPU affinity', 'lxc': 'LXC feature flags'}
+
+
+def _create_preflight(cluster_id, node, kind, preview=False):
+    """(refusal, None) or (None, flight) for a create request of `kind` (qemu, lxc).
+
+    flight: manager, config (the body), params (what goes to PVE, None off Proxmox), size
+    ((cores, memory GB, disk GB) for the quota), tenant, root (words of what needs root@pam,
+    or None) and access (pve_root_access() where root is needed)."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err, None
+    # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
+    # it takes is a call for the whole cluster, as on template and OCI deploy (#1081, #1086)
+    _cerr = require_unconfined(cluster_id)
+    if _cerr:
+        return _cerr, None
+    if cluster_id not in cluster_managers:
+        return (jsonify({'error': 'Cluster not found'}), 404), None
+    manager = cluster_managers[cluster_id]
+    ctype = getattr(manager, 'cluster_type', 'proxmox')
+    # XCP-ng and ESXi have no containers, say that rather than ask for a root password
+    if kind == 'lxc' and ctype in ('xcpng', 'esxi'):
+        return (jsonify({'error': 'Containers can only be created on a Proxmox cluster',
+                         'code': 'UNSUPPORTED'}), 400), None
+    if preview and ctype != 'proxmox':
+        return (jsonify({'error': 'A create preview is there for Proxmox VE clusters only',
+                         'code': 'UNSUPPORTED'}), 400), None
+    # NS Mar 2026: XCP-ng clusters need xapi.vm.create permission
+    if ctype == 'xcpng':
+        from pegaprox.utils.rbac import has_permission
+        if not has_permission(build_authz_user(request.session.get('user', ''), request.session),
+                              'xapi.vm.create'):
+            return (jsonify({'error': 'Permission denied: xapi.vm.create'}), 403), None
+
+    config = request.json or {}
+    if not isinstance(config, dict):
+        return (jsonify({'error': 'Expected a JSON object'}), 400), None
+    refused = (_start_after_create_refused(config, manager) or _ha_after_create_refused(config)
+               or _pool_on_create_refused(config) or _import_on_create_refused(config))
+    if refused:
+        return refused, None
+
+    from pegaprox.core.manager import CreateRefused
+    if kind == 'lxc':
+        # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
+        # An empty password counts as none. Neither, or one PVE would not set as given, is refused
+        # with the code of the other create refusals (ct_create_params raises the same one)
+        from pegaprox.core.manager import ct_root_credentials
+        _pw, _keys, _err = ct_root_credentials(config)
+        if _err:
+            return (jsonify(CreateRefused(_err, 'password' if _err.startswith('Password')
+                                          else 'ssh_public_keys').body()), 400), None
+        if not _pw and not _keys:
+            return (jsonify(CreateRefused('Set a root password or an SSH public key for the container',
+                                          'password').body()), 400), None
+
+    flight = types.SimpleNamespace(manager=manager, config=config, params=None, size=None,
+                                   tenant=None, root=None, access=None)
+    # NS Sep 2026 - VMID range. Not fail-open like the quota: the quota is a ceiling and erring
+    # open there is right, but a range exists to stop two tenants landing on the same id, and
+    # silently allowing that produces a collision nobody notices until restore time. A tenant
+    # with no range configured is unaffected. Before the values: a VMID the range cannot read
+    # (a list) is the range's refusal, not a format error
+    from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID
+    from pegaprox.api.helpers import acting_user
+    # MK Dec 2026 - the tenant came from a second read of the whole users table, and a read that
+    # failed made the caller a default-tenant user with no range. It is the record require_auth
+    # signed the request in with now, and a caller whose record cannot be read creates nothing
+    _unread = (jsonify({'error': 'Cannot verify the tenant VMID range right now - check the server logs',
+                        'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 503)
+    try:
+        _me = acting_user()
+    except Exception as _ue:
+        logging.error(f"[vmid-range] {kind} create: the caller's record could not be read: {_ue}")
+        _me = None
+    if not _me:
+        return _unread, None
+    flight.tenant = _me.get('tenant_id') or DEFAULT_TENANT_ID
+    # MK Dec 2026 - a body without a VM ID had nothing to judge, and the manager took Proxmox VE's
+    # next ID wherever the range was. A tenant with a range gets the ID nextid offers the dialogs
+    if ctype == 'proxmox' and config.get('vmid') in (None, ''):
+        _picked, _nopick = _range_vmid_for(manager, cluster_id, flight.tenant, 'vmid', hold=not preview)
+        if _nopick:
+            return _nopick, None
+        if _picked:
+            config['vmid'] = _picked
+    try:
+        _rok, _rmsg = check_tenant_vmid(flight.tenant, config.get('vmid'))
+    except Exception as _re:
+        logging.error(f"[vmid-range] {kind} create refused, the range check failed: {_re}")
+        return _unread, None
+    if not _rok:
+        return (jsonify({'error': _rmsg, 'code': 'TENANT_VMID_RANGE', 'field': 'vmid'}), 403), None
+
+    # MK Dec 2026 - the request checked as Proxmox VE will get it, before the quota counts it:
+    # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
+    # quota below used to skip itself on it while the create went on
+    if ctype == 'proxmox':
+        from pegaprox.core.manager import (vm_create_params, ct_create_params, ct_features_need_root,
+                                           vm_create_need_root)
+        build = vm_create_params if kind == 'qemu' else ct_create_params
+        try:
+            params = build(config, config.get('vmid') or 100)
+        except CreateRefused as e:
+            return (jsonify(e.body()), 400), None
+        except (ValueError, OverflowError) as e:
+            # a value the builder could not read at all is the caller's, not a server error
+            logging.info(f"[CREATE] {kind} body not readable: {type(e).__name__}: {str(e)[:120]}")
+            return (jsonify({'error': 'A value of the create could not be read as Proxmox VE takes it',
+                             'code': CreateRefused.code}), 400), None
+        flight.params = params
+        # a whole number of some hundred digits passes the builder and is no float: a 400, not
+        # the OverflowError of the division
+        try:
+            mem_gb = params['memory'] / 1024.0
+        except OverflowError:
+            return (jsonify(CreateRefused('Memory (MiB) is larger than any node has', 'memory').body()), 400), None
+        # an imported disk counts at the size of its image, QUOTA_UNKNOWN where that is unknown
+        flight.size = (params['cores'] * params.get('sockets', 1), mem_gb, _new_volumes_gb(manager, node, params))
+        # feature flags other than nesting, and any on a privileged container, are root@pam's on
+        # PVE (check_ct_modify_config_perm), and so is a VM's CPU affinity. On a token or another
+        # user the create failed with PVE's raw permission error: it goes through a root@pam
+        # login where the cluster has one, as the features route does, and is refused with the
+        # reason where it has none
+        flight.root = ct_features_need_root(params) if kind == 'lxc' else vm_create_need_root(params)
+        if flight.root:
+            flight.access = manager.pve_root_access()
+            if not flight.access.get('root'):
+                return _root_refusal(flight.access, flight.root), None
+
+    return None, flight
+
+
+def _create_quota(flight, cluster_id, hold):
+    """(refusal, held, check) of the tenant quota for the new guest. The create holds what it
+    counted until the guest shows (hold), so two creates at the same moment do not both fit
+    into one slot; the preview only asks. Fail-open: a quota bug must never block a create."""
+    import contextlib
+    held, chk = None, None
+    try:
+        from pegaprox.utils.rbac import check_tenant_quota
+        from pegaprox.utils import rbac as _rbac
+        cfg = flight.config
+        if flight.size:
+            cores, mem, disk = flight.size
+        else:
+            cores = int(cfg.get('cores') or 1) * int(cfg.get('sockets') or 1)
+            mem = float(cfg.get('memory') or 0) / 1024.0  # MB -> GB
+            disk = float(cfg.get('disk_size') or 0)       # already GB
+        with (_rbac.quota_tenant_lock(flight.tenant) if hold else contextlib.nullcontext()):
+            chk = check_tenant_quota(flight.tenant, add_cores=cores, add_mem_gb=mem, add_vms=1,
+                                     add_disk_gb=disk)
+            if not chk['ok'] and chk.get('enforce') == 'block':
+                return (jsonify({'error': f"Tenant quota exceeded ({', '.join(chk['violations'])}) - "
+                                          f"usage {chk['usage']} vs quota {chk['quota']}", 'quota': chk}), 403), None, chk
+            if hold and chk.get('quota'):
+                held = _rbac.quota_hold(flight.tenant, cluster_id, {'vms': 1, 'cores': cores, 'memory_gb': mem,
+                                                                    'disk_gb': disk},
+                                        vmids=[cfg['vmid']] if cfg.get('vmid') else ())
+    except Exception as _qe:
+        logging.debug(f"[quota] create pre-flight skipped: {_qe}")
+    return None, held, chk
+
+
+def _create_call(flight, cluster_id, node, kind, dry_run=False):
+    """(refusal, result, through_root): the manager's create, through a root@pam session where
+    the request asks for something only root@pam may set. A dry run opens no session."""
+    create = flight.manager.create_vm if kind == 'qemu' else flight.manager.create_container
+    if dry_run:
+        return None, create(node, flight.config, dry_run=True), False
+    if not flight.root:
+        return None, create(node, flight.config), False
+    try:
+        session, owned, refused = _session_as_root(flight.manager, cluster_id, flight.access, _ROOT_WHAT[kind])
+    except requests.exceptions.RequestException as e:
+        # a paused or unreachable cluster: no create went out, so the caller gives the hold back
+        logging.warning(f"[CREATE] no root@pam session on {cluster_id}: {e}")
+        return (jsonify({'error': 'Could not open a root@pam session on the cluster, nothing was created',
+                         'code': 'PVE_ROOT_LOGIN_FAILED'}), 503), None, False
+    if refused:
+        return refused, None, False
+    try:
+        return None, create(node, flight.config, session=session), True
+    finally:
+        if owned is not None:
+            try:
+                owned.close()
+            except Exception:
+                pass
+
+
+def _create_guest(cluster_id, node, kind):
+    refused, flight = _create_preflight(cluster_id, node, kind)
+    if refused:
+        return refused
+    refused, held, _chk = _create_quota(flight, cluster_id, hold=True)
+    if refused:
+        return refused
+    from pegaprox.utils.rbac import quota_release, quota_hold_update
+    refused, result, via_root = _create_call(flight, cluster_id, node, kind)
+    if refused:
+        quota_release(held)
+        return refused
+    if not result.get('success'):
+        quota_release(held)
+        return jsonify(result), _create_failed_status(result)
+
+    config, manager = flight.config, flight.manager
+    user = getattr(request, 'session', {}).get('user', 'unknown')
+    # without an ID in the request the manager took the next free one
+    vmid = config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
+    if str(vmid).isdigit():
+        quota_hold_update(held, vmids=[vmid])
+    else:
+        quota_release(held)        # one it cannot tell apart would count twice for hours
+    _via = ' (through a root@pam login)' if via_root else ''
+    if kind == 'qemu':
+        name = config.get('name') or f'vm-{vmid}'
+        log_audit(user, 'vm.create', f"Created VM {vmid} ({name}) on {node}{_via}", cluster=manager.config.name)
+    else:
+        # the name the container got: the create form sends it as `name` (manager.create_container)
+        name = config.get('hostname', config.get('name', f'ct-{vmid}'))
+        log_audit(user, 'container.create', f"Created CT {vmid} ({name}) on {node}{_via}",
+                  cluster=manager.config.name)
+    broadcast_action('create', kind, str(vmid), {'node': node, 'name': name}, cluster_id, user)
+    if (flight.params or {}).get('pool'):
+        # pool membership drives who reaches the guest
+        from pegaprox.utils.rbac import invalidate_pool_cache
+        invalidate_pool_cache(cluster_id)
+    # NS: Push immediate update for live UI
+    push_immediate_update(cluster_id, delay=0.5)
+    return jsonify(result)
+
+
+def _create_failed_status(result):
+    """400 for a create the manager or PVE refused; a full OCFS2 datastore is a 409 with its
+    code, as on the other routes its fill lock refuses"""
+    from pegaprox.core import ocfs2_fill
+    return 409 if result.get('code') == ocfs2_fill.LOCK_CODE else 400
+
+
+def _vmid_in_use(manager, vmid):
+    try:
+        return any(str(r.get('vmid')) == str(vmid) for r in (manager.get_vm_resources() or [])
+                   if isinstance(r, dict))
+    except Exception:
+        return False
+
+
+def _create_preview(cluster_id, node, kind):
+    refused, flight = _create_preflight(cluster_id, node, kind, preview=True)
+    if refused:
+        return refused
+    refused, _held, chk = _create_quota(flight, cluster_id, hold=False)
+    if refused:
+        return refused
+    _r, result, _v = _create_call(flight, cluster_id, node, kind, dry_run=True)
+    if not result.get('success'):
+        return jsonify(result), _create_failed_status(result)
+    params = dict(result.get('params') or {})
+    from pegaprox.core.manager import CreateRefused
+    # the create leaves a taken ID to PVE; the preview says it before the user presses Create
+    if _vmid_in_use(flight.manager, params.get('vmid')):
+        return jsonify(CreateRefused(f"VM ID {params.get('vmid')} is in use on this cluster", 'vmid').body()), 400
+    # one the guest list does not have may still be one Proxmox VE refuses: outside its next-id
+    # range, or used before where it keeps IDs unique. Without its answer the create asks again
+    from pegaprox.core import target_vmid
+    try:
+        _state, _why = target_vmid.ask(flight.manager, int(params.get('vmid')))
+    except (TypeError, ValueError):
+        _state, _why = 'unknown', ''
+    if _state in ('taken', 'range'):
+        return jsonify(CreateRefused(f"Proxmox VE takes no new guest with VM ID {params.get('vmid')}: {_why}",
+                                     'vmid').body()), 400
+    hidden = []
+    if 'password' in params:
+        params['password'] = '***'
+        hidden.append('password')
+    return jsonify({
+        'params': params, 'hidden': hidden, 'ha': result.get('ha'),
+        'root': {'needed': flight.root, 'via': (flight.access or {}).get('via') if flight.root else None},
+        'quota': {k: chk.get(k) for k in ('ok', 'enforce', 'violations')} if chk and chk.get('quota') else None,
+        'warnings': result.get('warnings') or [],
+    })
+
+
+def _pool_on_create_refused(config):
+    """403 when the new guest is to go into a resource pool for someone who may not put guests
+    into pools: the pool member route asks for pool.assign, a create was a way around it.
+    PVE itself checks that the pool exists and VM.Allocate on /vms/{vmid} or /pool/{pool}
+    for the cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict) or config.get('pool') in (None, ''):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'pool.assign'):
+        return None
+    return jsonify({'error': 'Putting the new guest into a resource pool needs the pool.assign permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'pool.assign'}), 403
+
+
+def _import_on_create_refused(config):
+    """403 when a disk of the new VM is to be filled from an image of an import storage for
+    someone who may not read storages: the content route that lists the images asks for
+    storage.view. PVE checks Datastore.Audit or AllocateSpace on that storage for the
+    cluster's connection. MK Dec 2026"""
+    if not isinstance(config, dict):
+        return None
+    extra = config.get('additional_disks')
+    extra = extra if isinstance(extra, list) else []
+    if config.get('disk_import_from') in (None, '') and not any(
+            isinstance(d, dict) and d.get('import_from') not in (None, '') for d in extra):
+        return None
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'storage.view'):
+        return None
+    return jsonify({'error': 'Importing a disk from an image needs the storage.view permission',
+                    'code': 'MISSING_PERMISSION', 'required': 'storage.view'}), 403
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu', methods=['POST'])
@@ -14641,118 +15179,47 @@ def create_vm_api(cluster_id, node):
 
     A value that Proxmox VE would not read as that value (a size that is no number of GiB, a
     storage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)
-    is a 400 with code INVALID_CREATE. The tenant quota counts every new volume: each disk, the
-    EFI and TPM volumes. ha_enabled needs ha.config; an HA add that failed after the create
-    comes back in 'warnings'. Without an HA group, a node whose create takes ha-managed gets
-    ha-managed=1, and for that PVE checks Sys.Console on / for the cluster's connection (its
-    user or API token), as on its HA routes.
+    is a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'
+    ('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each
+    disk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403
+    TENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free
+    one of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add
+    that failed after the create comes back in 'warnings'. Without an HA group, a node whose
+    create takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the
+    cluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview
+    runs the same checks.
+
+    General options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,
+    else 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),
+    'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),
+    'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'
+    (whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.
+
+    CD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console
+    on / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false
+    leaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type
+    pattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the
+    VM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out
+    as cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).
+
+    Disk options, on the first disk as disk_<name> and on each of 'additional_disks' as
+    <name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'
+    (io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),
+    'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).
+    'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the
+    node (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and
+    takes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403
+    MISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any
+    quota where that size cannot be read.
+
+    CPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'
+    (0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),
+    'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam
+    login of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server
+    9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,
+    VirtIO NIC only), 'net_mtu' 1 or 576 to 65520.
     """
-    ok, err = check_cluster_access(cluster_id)
-    if not ok: return err
-    # NS Oct 2026 - a new guest has no grant to ask about yet: which node, storage and bridge
-    # it takes is a call for the whole cluster, as on template and OCI deploy (#1081, #1086)
-    _cerr = require_unconfined(cluster_id)
-    if _cerr:
-        return _cerr
-
-    if cluster_id not in cluster_managers:
-        return jsonify({'error': 'Cluster not found'}), 404
-
-    manager = cluster_managers[cluster_id]
-
-    # NS Mar 2026: XCP-ng clusters need xapi.vm.create permission
-    if getattr(manager, 'cluster_type', 'proxmox') == 'xcpng':
-        u = build_authz_user(request.session.get('user', ''), request.session)
-        from pegaprox.utils.rbac import has_permission
-        if not has_permission(u, 'xapi.vm.create'):
-            return jsonify({'error': 'Permission denied: xapi.vm.create'}), 403
-
-    vm_config = request.json or {}
-    if not isinstance(vm_config, dict):
-        return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(vm_config, manager) or _ha_after_create_refused(vm_config)
-    if _serr:
-        return _serr
-
-    # MK Dec 2026 - the request checked as Proxmox VE will get it, before the quota counts it:
-    # every disk of it, the EFI and TPM volumes too. A size that is no number is a 400 here; the
-    # quota below used to skip itself on it while the create went on
-    _size = None
-    if getattr(manager, 'cluster_type', 'proxmox') == 'proxmox':
-        from pegaprox.core.manager import vm_create_params, create_disk_gb, CreateRefused
-        try:
-            _p = vm_create_params(vm_config, 100)      # the VMID is the range check's below
-        except CreateRefused as e:
-            return jsonify({'error': str(e), 'code': e.code}), 400
-        _size = (_p['cores'] * _p['sockets'], _p['memory'] / 1024.0, create_disk_gb(_p))
-
-    # NS #502 — tenant quota pre-flight (fail-open: a quota bug must never block a create)
-    # MK Oct 2026 - under the tenant's lock, with a hold on the new guest until it shows, so
-    # two creates at the same moment do not both fit into one slot
-    _held = None
-    try:
-        from pegaprox.utils.rbac import check_tenant_quota, DEFAULT_TENANT_ID
-        from pegaprox.utils import rbac as _rbac
-        _qu = load_users().get(request.session.get('user', ''), {})
-        _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        if _size:
-            _qcores, _qmem, _qdisk = _size
-        else:
-            _qcores = int(vm_config.get('cores') or 1) * int(vm_config.get('sockets') or 1)
-            _qmem = float(vm_config.get('memory') or 0) / 1024.0  # MB → GB
-            _qdisk = float(vm_config.get('disk_size') or 0)       # already GB
-        with _rbac.quota_tenant_lock(_tid):
-            _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
-                                       add_disk_gb=_qdisk)
-            if not _qchk['ok'] and _qchk.get('enforce') == 'block':
-                return jsonify({'error': f"Tenant quota exceeded ({', '.join(_qchk['violations'])}) - "
-                                f"usage {_qchk['usage']} vs quota {_qchk['quota']}", 'quota': _qchk}), 403
-            if _qchk.get('quota'):
-                _held = _rbac.quota_hold(_tid, cluster_id, {'vms': 1, 'cores': _qcores, 'memory_gb': _qmem,
-                                                            'disk_gb': _qdisk},
-                                         vmids=[vm_config['vmid']] if vm_config.get('vmid') else ())
-    except Exception as _qe:
-        logging.debug(f"[quota] qemu pre-flight skipped: {_qe}")
-
-    # NS Sep 2026 — VMID range. Deliberately NOT inside the fail-open block above: the quota is a
-    # ceiling and erring open there is right, but a range exists to stop two tenants landing on
-    # the same id, and silently allowing that produces a collision nobody notices until restore
-    # time. A tenant with no range configured is unaffected.
-    try:
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-        _ru = load_users().get(request.session.get('user', ''), {})
-        _rok, _rmsg = check_tenant_vmid(_ru.get('tenant_id') or _DT, vm_config.get('vmid'))
-    except Exception as _re:
-        logging.debug(f"[vmid-range] qemu pre-flight skipped: {_re}")
-        _rok, _rmsg = True, ''
-    from pegaprox.utils.rbac import quota_release, quota_hold_update
-    if not _rok:
-        quota_release(_held)
-        return jsonify({'error': _rmsg}), 403
-
-    result = manager.create_vm(node, vm_config)
-
-    if result.get('success'):
-        # Audit log
-        user = getattr(request, 'session', {}).get('user', 'unknown')
-        vmid = vm_config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
-        if str(vmid).isdigit():
-            quota_hold_update(_held, vmids=[vmid])
-        else:
-            quota_release(_held)        # one it cannot tell apart would count twice for hours
-        vm_name = vm_config.get('name', f'vm-{vmid}')
-        log_audit(user, 'vm.create', f"Created VM {vmid} ({vm_name}) on {node}", cluster=manager.config.name)
-
-        # Broadcast to all clients
-        broadcast_action('create', 'qemu', str(vmid), {'node': node, 'name': vm_name}, cluster_id, user)
-
-        # NS: Push immediate update for live UI
-        push_immediate_update(cluster_id, delay=0.5)
-
-        return jsonify(result)
-    else:
-        quota_release(_held)
-        return jsonify(result), 400
+    return _create_guest(cluster_id, node, 'qemu')
 
 
 @bp.route('/api/clusters/<cluster_id>/nodes/<node>/lxc', methods=['POST'])
@@ -14763,137 +15230,49 @@ def create_container_api(cluster_id, node):
     The body needs a root password ('password', 5 characters or more) or an SSH public key
     ('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root
     password is set.
-    Values are checked as on the VM create (400, INVALID_CREATE) and the tenant quota counts
-    the rootfs and every mount point. Feature flags other than nesting, and any flag of a
-    privileged container, go through a root@pam login of the cluster or are a 403
+    Values are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant
+    quota counts the rootfs and every mount point. Feature flags other than nesting, and any
+    flag of a privileged container, go through a root@pam login of the cluster or are a 403
     PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
     Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
     PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
+    POST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and
+    'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.
+
+    Container options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);
+    'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,
+    noatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',
+    'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',
+    'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.
+    'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),
+    'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'
+    (addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).
     """
-    ok, err = check_cluster_access(cluster_id)
-    if not ok: return err
-    _cerr = require_unconfined(cluster_id)   # same as the VM twin above (#1081)
-    if _cerr:
-        return _cerr
-    
-    if cluster_id not in cluster_managers:
-        return jsonify({'error': 'Cluster not found'}), 404
-    
-    manager = cluster_managers[cluster_id]
-    # XCP-ng and ESXi have no containers, say that rather than ask for a root password
-    if getattr(manager, 'cluster_type', 'proxmox') in ('xcpng', 'esxi'):
-        return jsonify({'error': 'Containers can only be created on a Proxmox cluster',
-                        'code': 'UNSUPPORTED'}), 400
-    ct_config = request.json or {}
-    if not isinstance(ct_config, dict):
-        return jsonify({'error': 'Expected a JSON object'}), 400
-    _serr = _start_after_create_refused(ct_config, manager) or _ha_after_create_refused(ct_config)
-    if _serr:
-        return _serr
+    return _create_guest(cluster_id, node, 'lxc')
 
-    # like the PVE wizard: a root password or an SSH key, else nobody gets in as root.
-    # An empty password counts as none. Neither, or one PVE would not set as given, is refused
-    # with the code of the other create refusals (ct_create_params raises the same one as CreateRefused)
-    from pegaprox.core.manager import ct_root_credentials, CreateRefused
-    _ct_pw, _ct_keys, _ct_err = ct_root_credentials(ct_config)
-    if _ct_err:
-        return jsonify({'error': _ct_err, 'code': CreateRefused.code}), 400
-    if not _ct_pw and not _ct_keys:
-        return jsonify({'error': 'Set a root password or an SSH public key for the container',
-                        'code': CreateRefused.code}), 400
 
-    # MK Dec 2026 - checked as Proxmox VE will get it, as the VM twin above: the quota counts the
-    # rootfs and every mount point
-    from pegaprox.core.manager import ct_create_params, create_disk_gb, CreateRefused, ct_features_need_root
-    try:
-        _p = ct_create_params(ct_config, 100)
-    except CreateRefused as e:
-        return jsonify({'error': str(e), 'code': e.code}), 400
-    # feature flags other than nesting, and any on a privileged container, are root@pam's on PVE
-    # (check_ct_modify_config_perm). On a token or another user the create failed with PVE's raw
-    # permission error: it goes through a root@pam login where the cluster has one, as the
-    # features route does, and is refused with the reason where it has none
-    _root_what = ct_features_need_root(_p)
-    if _root_what:
-        _access = manager.pve_root_access()
-        if not _access.get('root'):
-            return _root_refusal(_access, _root_what)
+@bp.route('/api/clusters/<cluster_id>/nodes/<node>/qemu/preview', methods=['POST'])
+@require_auth(perms=["vm.create"])
+def preview_vm_create_api(cluster_id, node):
+    """What a VM create with this body would send to Proxmox VE, without creating it
 
-    # NS #502 — tenant quota pre-flight (fail-open)
-    # MK Oct 2026 - under the tenant's lock with a hold, as the VM twin above
-    _held = None
-    try:
-        from pegaprox.utils.rbac import check_tenant_quota, DEFAULT_TENANT_ID
-        from pegaprox.utils import rbac as _rbac
-        _qu = load_users().get(request.session.get('user', ''), {})
-        _tid = _qu.get('tenant_id') or DEFAULT_TENANT_ID
-        _qcores = _p['cores']
-        _qmem = _p['memory'] / 1024.0  # MB → GB
-        _qdisk = create_disk_gb(_p)
-        with _rbac.quota_tenant_lock(_tid):
-            _qchk = check_tenant_quota(_tid, add_cores=_qcores, add_mem_gb=_qmem, add_vms=1,
-                                       add_disk_gb=_qdisk)
-            if not _qchk['ok'] and _qchk.get('enforce') == 'block':
-                return jsonify({'error': f"Tenant quota exceeded ({', '.join(_qchk['violations'])}) - "
-                                f"usage {_qchk['usage']} vs quota {_qchk['quota']}", 'quota': _qchk}), 403
-            if _qchk.get('quota'):
-                _held = _rbac.quota_hold(_tid, cluster_id, {'vms': 1, 'cores': _qcores, 'memory_gb': _qmem,
-                                                            'disk_gb': _qdisk},
-                                         vmids=[ct_config['vmid']] if ct_config.get('vmid') else ())
-    except Exception as _qe:
-        logging.debug(f"[quota] lxc pre-flight skipped: {_qe}")
+    The same body, checks and refusals as POST .../qemu (400 with 'field', 403 for a missing
+    permission, the tenant VMID range or a quota that blocks, PVE_ROOT_REQUIRED), and a VM ID
+    the cluster already has is a 400 with field vmid. Nothing is written, no quota is held,
+    nothing is audited. Answer: {params: the parameters of POST /nodes/{node}/qemu, hidden: [],
+    ha: {how: 'param'|'post'|null, group}, root: {needed: words|null, via}, quota:
+    {ok, enforce, violations}|null, warnings: []}. Proxmox VE clusters only.
+    """
+    return _create_preview(cluster_id, node, 'qemu')
 
-    # NS Sep 2026 — VMID range, same reasoning as the qemu twin above.
-    try:
-        from pegaprox.utils.rbac import check_tenant_vmid, DEFAULT_TENANT_ID as _DT
-        _ru = load_users().get(request.session.get('user', ''), {})
-        _rok, _rmsg = check_tenant_vmid(_ru.get('tenant_id') or _DT, ct_config.get('vmid'))
-    except Exception as _re:
-        logging.debug(f"[vmid-range] lxc pre-flight skipped: {_re}")
-        _rok, _rmsg = True, ''
-    from pegaprox.utils.rbac import quota_release, quota_hold_update
-    if not _rok:
-        quota_release(_held)
-        return jsonify({'error': _rmsg}), 403
 
-    _priv = None
-    if _root_what:
-        _session, _priv, _refused = _session_as_root(manager, cluster_id, _access, 'LXC feature flags')
-        if _refused:
-            quota_release(_held)
-            return _refused
-        try:
-            result = manager.create_container(node, ct_config, session=_session)
-        finally:
-            if _priv is not None:
-                try: _priv.close()
-                except Exception: pass
-    else:
-        result = manager.create_container(node, ct_config)
+@bp.route('/api/clusters/<cluster_id>/nodes/<node>/lxc/preview', methods=['POST'])
+@require_auth(perms=["vm.create"])
+def preview_container_create_api(cluster_id, node):
+    """What a container create with this body would send to Proxmox VE, without creating it
 
-    if result.get('success'):
-        # Audit log
-        user = getattr(request, 'session', {}).get('user', 'unknown')
-        # without a CT ID in the request the manager took the next free one, as the VM twin reads it
-        vmid = ct_config.get('vmid') or result.get('vmid') or result.get('data', {}).get('vmid', 'unknown')
-        if str(vmid).isdigit():
-            quota_hold_update(_held, vmids=[vmid])
-        else:
-            quota_release(_held)        # one it cannot tell apart would count twice for hours
-        # the name the container got: the create form sends it as `name` (manager.create_container)
-        ct_name = ct_config.get('hostname', ct_config.get('name', f'ct-{vmid}'))
-        _via = ' (through a root@pam login)' if _priv is not None else ''
-        log_audit(user, 'container.create', f"Created CT {vmid} ({ct_name}) on {node}{_via}",
-                  cluster=manager.config.name)
-        
-        # Broadcast to all clients
-        broadcast_action('create', 'lxc', str(vmid), {'node': node, 'name': ct_name}, cluster_id, user)
-        
-        # NS: Push immediate update for live UI
-        push_immediate_update(cluster_id, delay=0.5)
-
-        return jsonify(result)
-    else:
-        quota_release(_held)
-        return jsonify(result), 400
+    As the VM preview, for POST .../lxc. The root password is never answered: its value in
+    'params' is '***' and 'hidden' lists 'password'.
+    """
+    return _create_preview(cluster_id, node, 'lxc')
 
