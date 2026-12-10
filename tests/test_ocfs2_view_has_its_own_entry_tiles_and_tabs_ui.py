@@ -216,6 +216,33 @@ def test_runtime_multipath_gives_no_all_clear_while_a_node_was_not_read(open_app
     assert not app.errors, app.errors
 
 
+def test_runtime_a_refresh_that_fails_takes_the_all_clear_back(open_app):
+    # the read before stays on screen, said to be that, and without its all healthy
+    stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1}]
+    mp = {'summary': {'total_nodes': 1, 'nodes_with_multipath': 1, 'nodes_unknown': 0, 'nodes_error': 0, 'total_devices': 1,
+                      'healthy_devices': 1, 'degraded_devices': 0, 'failed_devices': 0},
+          'nodes': {'node1': HEALTHY_ON_NODE1}, 'luns': [], 'name_conflicts': []}
+    route = ('GET', f'{C1}/datacenter/multipath/status')
+    app = open_app(extra=_reads(_status([_domain()]), {('GET', f'{C1}/datacenter/storage'): (200, stores), route: (200, mp)}))
+    page = _open_storage(app)
+    sec = page.locator('[data-cr-dc-mpath]')
+    sec.locator('[data-cr-dc-mp-refresh]').click()
+    sec.locator('[data-cr-table="dc-mpath-nodes"] tbody tr').first.wait_for(timeout=8000)
+    assert 'all healthy' in sec.locator('.cr-dc-mp-titleline').inner_text()
+    assert sec.locator('[data-cr-nc-for="dc-mp-stale"]').count() == 0
+    app.server.extra[route] = (500, {'error': 'the nodes did not answer'})
+    sec.locator('[data-cr-dc-mp-refresh]').click()
+    sec.locator('[data-cr-nc-for="dc-mp-stale"]').wait_for(timeout=8000)
+    line = sec.locator('.cr-dc-mp-titleline').inner_text()
+    assert 'refresh failed' in line and 'all healthy' not in line, line
+    # a refresh that answers again clears it
+    app.server.extra[route] = (200, mp)
+    sec.locator('[data-cr-dc-mp-refresh]').click()
+    page.wait_for_function("""() => !document.querySelector('[data-cr-dc-mpath] [data-cr-nc-for="dc-mp-stale"]')""", timeout=8000)
+    assert 'all healthy' in sec.locator('.cr-dc-mp-titleline').inner_text()
+    assert not app.errors, app.errors
+
+
 def test_runtime_the_storage_page_reads_multipath_on_a_click_and_opens_a_node(open_app):
     stores = [{'storage': 'san-ds1', 'type': 'dir', 'path': '/mnt/pve/san-ds1', 'content': 'images', 'shared': 1}]
     mp = {'summary': {'total_nodes': 2, 'nodes_with_multipath': 1, 'total_devices': 1, 'healthy_devices': 0,
