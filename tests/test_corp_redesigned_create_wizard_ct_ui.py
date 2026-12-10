@@ -129,7 +129,12 @@ def test_runtime_root_gets_a_password_of_five_with_its_twin_or_a_key(cr_app):
     page.wait_for_function("""() => document.querySelector('[data-cr-cw-field="ssh_public_keys"]').value.length > 0""")
     page.locator(f'{CT_DIALOG} [data-cr-cw-keyfile-input]').set_input_files(
         {'name': 'big.pub', 'mimeType': 'text/plain', 'buffer': b'x' * (70 * 1024)})
-    assert error_of(page, 'keyfile').inner_text() == 'The file is larger than 64 KiB'
+    assert error_of(page, 'keyfile').inner_text() == 'The files picked come to more than 64 KiB'
+    assert field(page, 'ssh_public_keys').input_value() == KEY
+    # so are many small ones that come to more together
+    page.locator(f'{CT_DIALOG} [data-cr-cw-keyfile-input]').set_input_files(
+        [{'name': f'k{i}.pub', 'mimeType': 'text/plain', 'buffer': b'x' * (20 * 1024)} for i in range(4)])
+    assert error_of(page, 'keyfile').inner_text() == 'The files picked come to more than 64 KiB'
     assert field(page, 'ssh_public_keys').input_value() == KEY
     next_step(page)
     assert step_id(page) == 'template'

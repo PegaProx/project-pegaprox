@@ -9,7 +9,7 @@ where Playwright is not installed. MK Dec 2026
 """
 import pytest
 
-from _cr_create_rig import (DIALOG, IMAGE, OTHER_ISO, VIRTIO_ISO, browser, cr_app, error_of, field, kv,  # noqa: F401
+from _cr_create_rig import (DIALOG, IMAGE, NODE, OTHER_ISO, VIRTIO_ISO, browser, cr_app, error_of, field, kv,  # noqa: F401
                             next_step, open_cr, previews, step_id, to_step, wait_preview)
 
 
@@ -118,6 +118,32 @@ def test_runtime_the_windows_11_quick_start_takes_the_driver_iso(cr_app):
     assert body['virtio_iso'] == VIRTIO_ISO and body['disk_type'] == 'scsi' and body['net_model'] == 'virtio', body
     assert body['memory'] == 8192 and body['cores'] == 4 and body['disk_size'] == '64', body
     assert rows['ide3'] == f'{VIRTIO_ISO},media=cdrom' and 'tpmstate0' in rows, rows
+
+
+def test_runtime_windows_picked_before_the_iso_list_gets_the_driver_drive_when_it_comes(cr_app):
+    # the ISO list comes after Windows was picked: the driver drive and its defaults come with it,
+    # as they would have with the list there
+    app = cr_app()
+    listed = app.server.extra[('GET', f'{NODE}/isos')]
+    app.server.extra[('GET', f'{NODE}/isos')] = (500, {'error': 'the storage did not answer'})
+    page = open_cr(app)
+    to_step(page, 'os')
+    field(page, 'ostype').select_option('win10')
+    assert not field(page, 'virtio_cd').is_checked()
+    app.server.extra[('GET', f'{NODE}/isos')] = listed
+    page.locator(f'{DIALOG} [data-cr-cw-field="cd_mode"] [data-cr-cw-choice="iso"]').click()
+    page.locator(f'{DIALOG} [data-cr-nc-retry="isos"]').click()
+    page.wait_for_function(f"""() => {{
+        const c = document.querySelector('{DIALOG} [data-cr-cw-field="virtio_cd"]');
+        return c && c.checked; }}""", timeout=8000)
+    assert field(page, 'virtio_iso').input_value() == VIRTIO_ISO
+    note = page.locator(f'{DIALOG} [data-cr-upd-note="osdefaults"]').inner_text()
+    assert 'SCSI' in note and 'VirtIO' in note, note
+    field(page, 'iso').select_option(OTHER_ISO)
+    _confirm(page)
+    body = previews(app)[-1]
+    assert body['virtio_iso'] == VIRTIO_ISO and body['disk_type'] == 'scsi' and body['net_model'] == 'virtio', body
+    assert not app.errors, app.errors
 
 
 def test_runtime_extra_disks_show_the_slot_the_server_gives_them(cr_app):

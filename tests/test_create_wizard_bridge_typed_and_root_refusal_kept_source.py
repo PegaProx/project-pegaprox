@@ -7,7 +7,7 @@
 - A preview refused because only root@pam may set an option (CPU affinity, container
   features) dropped the option from the body, the next preview of the smaller body passed and
   cleared the note, and Create came back as if nothing had been dropped. The refusal now stays
-  on Confirm, and Create waits, until it is edited or taken with Create without it.
+  on Confirm, and Create waits, until it is edited or taken with Continue without it.
 
 MK Dec 2026
 """
@@ -50,12 +50,20 @@ def test_the_root_refusal_stays_until_it_is_taken():
     assert 'setSrvErr(rootErr.current && !rootAck ? rootErr.current : null);' in src
     assert "disabled={busy || pv.state !== 'ok' || (!!rootRefused && !rootAck)} data-cr-cw-create=\"\"" in src
     assert "if (busy || pv.state !== 'ok' || (rootRefused && !rootAck)) return;" in src
-    assert "onRootAccept: onConfirm && rootRefused && !rootAck ? () => { setRootAck(true); setSrvErr(null); } : null," in src
+    # taken, the refusal is gone for a preview already queued as well (it read the old answer)
+    assert ("onRootAccept: onConfirm && rootRefused && !rootAck ? () => { rootErr.current = null; setRootAck(true); "
+            "setSrvErr(null); } : null,") in src
     # both ways a refusal comes in (preview and create) keep it and take a former yes back
     assert src.count('rootErr.current = err;') == 2
     assert src.count('setRootAck(false);') == 2
     note = _fn(src, 'CrCwServerNote')
     assert "err.code === 'PVE_ROOT_REQUIRED' && w.onRootAccept" in note and 'data-cr-cw-root-accept=""' in note
+
+
+def test_the_button_says_it_goes_on_and_creates_nothing_yet():
+    blocks = _blocks()
+    assert 'crCwRootAccept: "Continue without it"' in blocks['en']
+    assert 'crCwRootAccept: "Ohne diese Option weiter"' in blocks['de']
 
 
 def test_every_language_has_the_new_words():
