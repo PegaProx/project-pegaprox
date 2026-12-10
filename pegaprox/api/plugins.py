@@ -248,9 +248,21 @@ def load_plugin(app, plugin_id):
         with _plugin_lock:
             _plugin_routes.pop(plugin_id, None)
             _loaded_plugins.pop(plugin_id, None)
-        if f'plugins.{plugin_id}' in sys.modules:
-            del sys.modules[f'plugins.{plugin_id}']
+        _forget_plugin_module(plugin_id)
         return False, str(e)
+
+
+def _forget_plugin_module(plugin_id):
+    """Drop a plugin module, and its replication provider if it registered one."""
+    mod_name = f'plugins.{plugin_id}'
+    mod = sys.modules.get(mod_name)
+    if mod is not None and hasattr(mod, 'unregister'):
+        try:
+            mod.unregister()
+        except Exception as exc:
+            logging.warning(f"[PLUGINS] {plugin_id} unregister failed: {exc}")
+    if mod_name in sys.modules:
+        del sys.modules[mod_name]
 
 
 def unload_plugin(plugin_id):
@@ -258,9 +270,7 @@ def unload_plugin(plugin_id):
     with _plugin_lock:
         _plugin_routes.pop(plugin_id, None)
         _loaded_plugins.pop(plugin_id, None)
-    mod_name = f'plugins.{plugin_id}'
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
+    _forget_plugin_module(plugin_id)
     logging.info(f"[PLUGINS] Unloaded: {plugin_id}")
 
 

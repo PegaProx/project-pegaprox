@@ -1,0 +1,140 @@
+"""External plans resolve a provider. Native plans do not."""
+
+from pegaprox.core.replication_providers import (
+    get_replication_provider,
+    plan_is_external,
+    provider_for_plan,
+    register_replication_provider,
+    unregister_replication_provider,
+)
+
+
+class _Provider:
+    provider_id = 'pure'
+
+
+def test_native_plan_is_not_external():
+    assert plan_is_external({}) is False
+    assert plan_is_external({'replication_provider': ''}) is False
+    assert plan_is_external({'replication_provider': 'native', 'provider_id': 'pure'}) is False
+    assert plan_is_external({'replication_provider': 'external', 'provider_id': 'pure'}) is True
+
+
+def test_external_plan_resolves_its_provider_and_a_native_plan_does_not():
+    register_replication_provider(_Provider())
+    try:
+        assert provider_for_plan({'replication_provider': 'native', 'provider_id': 'pure'}) is None
+        assert provider_for_plan({'replication_provider': 'external', 'provider_id': 'other'}) is None
+        resolved = provider_for_plan({'replication_provider': 'external', 'provider_id': 'pure'})
+        assert resolved is not None
+        assert resolved.provider_id == 'pure'
+        assert get_replication_provider('pure') is resolved
+    finally:
+        unregister_replication_provider('pure')
+    assert get_replication_provider('pure') is None
+    assert provider_for_plan({'replication_provider': 'external', 'provider_id': 'pure'}) is None
+
+
+def test_setting_a_plan_back_to_native_clears_its_provider():
+    import pegaprox.api.site_recovery as sr
+
+    err, kind, provider_id = sr._resolved_provider(
+        {'replication_provider': 'native'},
+        {'replication_provider': 'external', 'provider_id': 'pure'})
+    assert err is None
+    assert kind == 'native'
+    assert provider_id == ''
+
+    err, kind, provider_id = sr._resolved_provider(
+        {'replication_provider': 'external'},
+        {'replication_provider': 'external', 'provider_id': 'pure'})
+    assert err is None and kind == 'external' and provider_id == 'pure'
+
+    err, _kind, _provider_id = sr._resolved_provider({'replication_provider': 'external'})
+    assert err and 'provider_id' in err
+
+    err, _kind, _provider_id = sr._resolved_provider(
+        {'provider_id': 'pure'},
+        {'replication_provider': 'native', 'provider_id': ''})
+    assert err and 'external' in err
+
+
+class _Mgr:
+    is_connected = True
+
+
+def _guest():
+    return {
+        'id': 'p', 'name': 'prod', 'source_cluster': 'a', 'target_cluster': 'b',
+        'network_mappings': {}, 'storage_mappings': {}, 'provider_id': 'pure',
+    }
+
+
+def _vm():
+    return {'id': 'row', 'vmid': 107, 'vm_type': 'qemu', 'vm_name': 'db', 'provider_ref': ''}
+
+
+def test_a_prepare_error_does_not_promote_or_start(monkeypatch):
+    from pegaprox.background import site_recovery as sr
+
+    class Provider:
+        def prepare_failover(self, ctx, ref, mode):
+            return {'error': 'link down'}
+
+        def promote(self, ctx, ref, mode):
+            raise AssertionError('promote ran after prepare failed')
+
+        def ensure_target_vm(self, ctx, ref, mode):
+            raise AssertionError('ensure ran after prepare failed')
+
+    started = []
+    monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
+    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: started.append(args) or (True, ''))
+    ok, err = sr._external_failover_guest(
+        Provider(), _guest(), 'planned', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
+    assert ok is False
+    assert err == 'link down'
+    assert started == []
+
+
+def test_emergency_promotes_without_prepare_and_failback_reprotects(monkeypatch):
+    from pegaprox.background import site_recovery as sr
+
+    calls = []
+
+    class Provider:
+        def prepare_failover(self, ctx, ref, mode):
+            calls.append('prepare')
+
+        def promote(self, ctx, ref, mode):
+            calls.append('promote:' + mode)
+            return {}
+
+        def reprotect_or_failback(self, ctx, ref):
+            calls.append('reprotect')
+            return {}
+
+        def ensure_target_vm(self, ctx, ref, mode):
+            calls.append('ensure:' + mode)
+            return {'vmid': 107, 'vm_type': 'qemu'}
+
+    monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
+    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: (True, ''))
+    ok, err = sr._external_failover_guest(
+        Provider(), _guest(), 'emergency', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
+    assert ok is True and err == ''
+    assert calls == ['promote:emergency', 'ensure:emergency']
+
+    calls.clear()
+    ok, err = sr._external_failover_guest(
+        Provider(), _guest(), 'failback', _Mgr(), _Mgr(), 'b', 'a', _vm(), {}, {})
+    assert ok is True and err == ''
+    assert calls == ['reprotect', 'ensure:failback']
+
+
+def test_a_test_handle_keeps_only_what_json_can_store():
+    from pegaprox.background.site_recovery import _json_handle
+
+    stored = _json_handle({'test_vmid': 90107, 'node': 'pve1', 'client': object()})
+    assert stored == {'test_vmid': 90107, 'node': 'pve1'}
+    assert _json_handle(None) is None

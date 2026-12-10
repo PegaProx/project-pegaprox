@@ -275,6 +275,235 @@ def _get_plan_vms(plan_id):
     return [dict(r) for r in rows] if rows else []
 
 
+def _provider_for(plan):
+    """The loaded provider for an external plan, else None."""
+    from pegaprox.core.replication_providers import provider_for_plan
+    return provider_for_plan(plan)
+
+
+def _as_map(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            loaded = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+    return {}
+
+
+def _plan_ctx(plan, failover_type, src_id, tgt_id, net_map, stor_map):
+    """What a provider is allowed to see. Mappings are already reversed on failback."""
+    return {
+        'plan_id': plan.get('id'),
+        'name': plan.get('name') or '',
+        'source_cluster': plan.get('source_cluster') or '',
+        'target_cluster': plan.get('target_cluster') or '',
+        'acting_source': src_id,
+        'acting_target': tgt_id,
+        'network_mappings': _as_map(net_map),
+        'storage_mappings': _as_map(stor_map),
+        'provider_id': plan.get('provider_id') or '',
+        'failover_type': failover_type,
+        'test_disconnect_nics': bool(plan.get('test_disconnect_nics')),
+    }
+
+
+def _vm_ref(vm):
+    """The guest plus its opaque provider_ref. Core does not interpret the object."""
+    raw = vm.get('provider_ref') or ''
+    parsed = {}
+    if isinstance(raw, dict):
+        parsed = raw
+        raw = json.dumps(raw)
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            parsed = loaded if isinstance(loaded, dict) else {}
+        except (ValueError, TypeError):
+            parsed = {}
+    return {
+        'id': vm.get('id'),
+        'vmid': vm.get('vmid'),
+        'vm_type': vm.get('vm_type') or 'qemu',
+        'vm_name': vm.get('vm_name') or '',
+        'target_vmid': vm.get('target_vmid'),
+        'provider_ref': parsed,
+    }
+
+
+def _stop_guest_for_recovery(mgr, vmid, vm_type):
+    """Shut the guest down. A guest that is already stopped, or already gone, is fine."""
+    if not mgr or not getattr(mgr, 'is_connected', False):
+        return False, 'cluster not connected'
+    try:
+        res = mgr._api_get(
+            f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/resources",
+            params={'type': 'vm'})
+        if res.status_code != 200:
+            return False, f'cannot list guests (HTTP {res.status_code})'
+        node = status = None
+        for row in res.json().get('data', []):
+            if int(row.get('vmid', 0)) == int(vmid):
+                node = row.get('node')
+                status = row.get('status')
+                break
+    except Exception as exc:
+        return False, str(exc)
+    if not node or status != 'running':
+        return True, ''
+    try:
+        mgr.vm_action(node, int(vmid), vm_type, 'shutdown')
+    except Exception as exc:
+        logger.warning(f"[SR] shutdown of {vmid} on {node} failed: {exc}")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        running, checked = _source_vm_is_running(mgr, vmid)
+        if checked and not running:
+            return True, ''
+        time.sleep(2)
+    try:
+        mgr.vm_action(node, int(vmid), vm_type, 'stop', force=True)
+    except Exception as exc:
+        return False, str(exc)
+    running, checked = _source_vm_is_running(mgr, vmid)
+    if checked and not running:
+        return True, ''
+    return False, f'VM {vmid} did not stop'
+
+
+def _provider_error(result):
+    """A provider may raise, or return {'error': ...}. None and any other return proceed."""
+    if isinstance(result, dict) and result.get('error'):
+        return str(result['error'])
+    return ''
+
+
+def _json_handle(handle):
+    """The part of a test handle that can be stored on the event and handed back later."""
+    if not isinstance(handle, dict):
+        return None
+    try:
+        return json.loads(json.dumps(handle))
+    except (TypeError, ValueError):
+        safe = {}
+        for key, value in handle.items():
+            try:
+                json.dumps(value)
+            except (TypeError, ValueError):
+                continue
+            safe[key] = value
+        return safe
+
+
+def _external_failover_guest(provider, plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_id, vm, stor_map, net_map):
+    """Provider steps, then the same start the emergency path already uses.
+
+    Planned and failback shut the running side down first. Planned then prepares
+    and promotes. Emergency promotes without prepare: the source is the side we
+    cannot reach. Failback reprotects instead of those two. Network and storage
+    maps are the plan's, handed to the provider because it writes the new config.
+    """
+    if not tgt_mgr or not getattr(tgt_mgr, 'is_connected', False):
+        return False, 'Target cluster not connected'
+    ctx = _plan_ctx(plan, failover_type, src_id, tgt_id, net_map, stor_map)
+    ref = _vm_ref(vm)
+    try:
+        if failover_type != 'emergency':
+            stopped, err = _stop_guest_for_recovery(src_mgr, vm['vmid'], vm.get('vm_type') or 'qemu')
+            if not stopped:
+                return False, err or 'source guest did not stop'
+        if failover_type == 'failback':
+            step = provider.reprotect_or_failback(ctx, ref)
+        elif failover_type == 'emergency':
+            step = provider.promote(ctx, ref, failover_type)
+        else:
+            step = provider.prepare_failover(ctx, ref, failover_type)
+            err = _provider_error(step)
+            if err:
+                return False, err
+            step = provider.promote(ctx, ref, failover_type)
+        err = _provider_error(step)
+        if err:
+            return False, err
+        ensured = provider.ensure_target_vm(ctx, ref, failover_type) or {}
+    except Exception as exc:
+        return False, str(exc)
+    if not isinstance(ensured, dict):
+        return False, 'provider ensure_target_vm returned nothing usable'
+    if ensured.get('error'):
+        return False, ensured['error']
+    vmid = ensured.get('vmid') or vm['vmid']
+    vm_type = ensured.get('vm_type') or vm.get('vm_type') or 'qemu'
+    return _start_replicated_vm(tgt_mgr, vmid, vm_type)
+
+
+def _external_test_guest(provider, plan, tgt_mgr, vm):
+    """A test guest built by the provider, then isolated and started by core.
+
+    Returns (result, handle). The handle is kept for cleanup even when start fails,
+    so a volume copied for the test can still be removed.
+    """
+    ctx = _plan_ctx(plan, 'test', plan.get('source_cluster'), plan.get('target_cluster'),
+                    plan.get('network_mappings'), plan.get('storage_mappings'))
+    try:
+        handle = provider.test_prepare(ctx, _vm_ref(vm)) or {}
+    except Exception as exc:
+        return {'success': False, 'error': str(exc)}, None
+    if not isinstance(handle, dict):
+        return {'success': False, 'error': 'provider test_prepare returned nothing usable'}, None
+    if handle.get('error'):
+        return {'success': False, 'error': handle['error']}, handle
+    test_vmid = handle.get('test_vmid')
+    node = handle.get('node')
+    if not test_vmid or not node:
+        return {'success': False, 'error': 'provider did not return a test guest'}, handle
+    if plan.get('test_disconnect_nics'):
+        isolated = _disconnect_test_nics(tgt_mgr, node, int(test_vmid), 'qemu')
+        if not isolated.get('ok'):
+            return {
+                'success': False,
+                'test_vmid': test_vmid,
+                'error': "test guest created but NIC isolation failed, not started: "
+                         + str(isolated.get('error') or ''),
+            }, handle
+    try:
+        started = tgt_mgr.vm_action(node, int(test_vmid), 'qemu', 'start')
+    except Exception as exc:
+        return {'success': False, 'test_vmid': test_vmid, 'error': str(exc)}, handle
+    if isinstance(started, dict) and not started.get('success'):
+        return {'success': False, 'test_vmid': test_vmid,
+                'error': started.get('error') or 'start failed'}, handle
+    return {'success': True, 'test_vmid': test_vmid, 'node': node}, handle
+
+
+def _abort_before_move(plan_id, event_id, plan, message):
+    logger.error(f"[SR] {message} for plan '{_sl(plan['name'])}'")
+    _broadcast_progress(plan_id, message, 100)
+    _complete_event(event_id, 'failed', {'aborted': 'before any VM moved', 'error': message})
+    get_db().execute("UPDATE site_recovery_plans SET status = 'failed', updated_at = ? WHERE id = ?",
+                     (datetime.utcnow().isoformat(), plan_id))
+
+
+def _external_issues(plan, vms):
+    """Readiness issues from the provider. A missing provider is an error."""
+    from pegaprox.core.replication_providers import plan_is_external
+    if not plan_is_external(plan):
+        return []
+    provider = _provider_for(plan)
+    if provider is None:
+        return [{'severity': 'error',
+                 'msg': f"Replication provider '{plan.get('provider_id') or ''}' is not loaded"}]
+    try:
+        issues = provider.readiness_check(_plan_ctx(
+            plan, 'readiness', plan.get('source_cluster'), plan.get('target_cluster'),
+            plan.get('network_mappings') or {}, plan.get('storage_mappings') or {}), vms)
+    except Exception as exc:
+        return [{'severity': 'error', 'msg': f'Replication provider readiness failed: {exc}'}]
+    return list(issues or [])
+
+
 def _group_vms_by_boot(vms):
     """Group VMs by boot_group, returns sorted list of (group_num, [vms])"""
     groups = {}
@@ -844,6 +1073,14 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
                    (datetime.utcnow().isoformat(), plan_id))
         return
 
+    from pegaprox.core.replication_providers import plan_is_external
+    provider = _provider_for(plan)
+    if plan_is_external(plan) and provider is None:
+        _abort_before_move(
+            plan_id, event_id, plan,
+            f"Replication provider '{plan.get('provider_id') or ''}' is not loaded")
+        return
+
     # MK Oct 2026 - a target with a transfer network the migrations cannot use: said up
     # front here, each guest's log line and the audit say it again
     if failover_type != 'emergency' and tgt_mgr is not None and vms:
@@ -887,11 +1124,14 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
             # failover put it for a failback, its own for a planned migration
             dr_vmid = _dr_vmid_of(vm) if going_home else vmid
             if failover_type == 'emergency':
-                dr_vmid, why = replicas[int(vmid)]
-                if why:
-                    err = f"not started: {why}"
-                    logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): {why}")
-                else:
+                # An external plan has no pre-seeded replica. Its guest is created
+                # from the provider's cache under the source VMID.
+                if not plan_is_external(plan):
+                    dr_vmid, why = replicas[int(vmid)]
+                    if why:
+                        err = f"not started: {why}"
+                        logger.error(f"[SR] refusing emergency start of {_sl(vm_name)} ({vmid}): {why}")
+                if err is None:
                     _running, _checked = _source_vm_is_running(src_mgr, vmid)
                     if _running:
                         err = ("source guest is still running - this is not an "
@@ -904,6 +1144,10 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
                                        f"which is what emergency failover is for")
             elif not src_mgr or not src_mgr.is_connected:
                 err = "Source cluster not connected"
+            elif plan_is_external(plan):
+                # The DR guest is created during this run. It is not a pre-seeded replica,
+                # and on failback the home guest is supposed to still be there.
+                pass
             else:
                 # MK Jul 2026 (#413) - fast pre-flight: a target VMID already
                 # present (pre-seeded by replication) can't be reconciled by
@@ -950,6 +1194,11 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
             # before each guest's start or migration (design 5.2, #625)
             elif not ha.confirm_step(f'site recovery of {_sl(vm_name)} ({vmid})'):
                 ok, err = False, 'not started: this instance does not hold the lease of its group'
+            elif plan_is_external(plan):
+                logger.info(f"[SR] External {failover_type} {_sl(vm_name)} ({vmid}): {src_id} → {tgt_id}")
+                _broadcast_progress(plan_id, f"Recovering {_sl(vm_name)}...", int(completed / total_vms * 100))
+                ok, err = _external_failover_guest(
+                    provider, plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_id, vm, stor_map, net_map)
             elif failover_type == 'emergency':
                 # source is down - start replicated VM on target
                 logger.info(f"[SR] Emergency: starting {_sl(vm_name)} ({vmid}) on target"
@@ -1046,7 +1295,9 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
     tgt_mgr = cluster_managers.get(plan['target_cluster'])
     results = {}
     test_vmids = []
+    provider_handles = []
     booted = []
+    from pegaprox.core.replication_providers import plan_is_external
 
     logger.info(f"[SR] Test failover for '{_sl(plan['name'])}' ({len(vms)} VMs)")
     _broadcast_progress(plan_id, "Starting test failover...", 0)
@@ -1069,6 +1320,26 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
             # what is cloned stays for the cleanup, nothing more is cloned
             results[str(vmid)] = {'success': False, 'cancelled': True, 'vm_name': vm_name,
                                   'error': 'not cloned: the test was cancelled'}
+            continue
+        if plan_is_external(plan):
+            _broadcast_progress(plan_id, f"Preparing test copy of {_sl(vm_name)}...", int(i / len(vms) * 100))
+            provider = _provider_for(plan)
+            if provider is None:
+                results[str(vmid)] = {
+                    'success': False, 'vm_name': vm_name,
+                    'error': f"Replication provider '{plan.get('provider_id') or ''}' is not loaded"}
+                continue
+            outcome, handle = _external_test_guest(provider, plan, tgt_mgr, vm)
+            outcome['vm_name'] = vm_name
+            results[str(vmid)] = outcome
+            if handle:
+                stored = _json_handle(handle)
+                if stored:
+                    provider_handles.append(stored)
+            if handle and handle.get('test_vmid'):
+                test_vmids.append({'vmid': handle['test_vmid'], 'vm_type': 'qemu'})
+            if outcome.get('success'):
+                booted.append(sr_boot_shots.booted(vm, outcome['test_vmid'], 'qemu', outcome.get('node')))
             continue
         # MK May 2026 (#413) — site_recovery_vms has a `target_vmid` column for
         # asymmetric VMID mappings (xcrepl that renumbers, manual restore to a
@@ -1209,6 +1480,8 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
         'test_vmids': test_vmids,
         'counts': {'ok': ok_count, 'failed': failed_count, 'total': total},
     }
+    if provider_handles:
+        summary['provider_handles'] = provider_handles
     # MK Oct 2026 - the event is complete before the boot screenshots: the outcome is
     # decided without them, and a cleanup started while they are taken finds the clones
     shots = sr_boot_shots.pending(booted)
@@ -1265,6 +1538,13 @@ def cleanup_test(plan_id):
         details = {}
 
     test_vmids = details.get('test_vmids', [])
+    provider = _provider_for(plan)
+    if provider is not None:
+        for handle in details.get('provider_handles') or []:
+            try:
+                provider.test_cleanup(handle)
+            except Exception as exc:
+                logger.warning(f"[SR] provider test cleanup failed: {exc}")
     # NS Oct 2026 - the clones this cleanup could not remove; whatever else was listed is
     # gone now and taken off the event, so a later cleanup cannot purge a guest that
     # reused one of those VMIDs (#1055)
@@ -1519,7 +1799,14 @@ def _heartbeat_check():
                 _last_fail_times.pop(plan_id, None)
                 continue
             blockers = []
+            from pegaprox.core.replication_providers import plan_is_external
+            if plan_is_external(plan):
+                for issue in _external_issues(plan, waiting):
+                    if issue.get('severity') == 'error':
+                        blockers.append(issue.get('msg') or 'replication provider is not ready')
             for vm in waiting:
+                if plan_is_external(plan):
+                    continue
                 repl_id = (vm.get('replication_job_id') or '').strip()
                 if not repl_id:
                     blockers.append(f"VM {vm['vmid']} has no replication job linked")
