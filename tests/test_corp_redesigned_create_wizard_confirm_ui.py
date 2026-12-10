@@ -233,3 +233,52 @@ def test_runtime_a_full_ocfs2_datastore_gets_its_headline_on_create(cr_app):
     note.wait_for(timeout=5000)
     assert f'The OCFS2 datastore is over its fill limit: {said}' in note.inner_text(), note.inner_text()
     assert page.locator(DIALOG).count() == 1
+
+
+def test_runtime_a_root_refusal_stays_on_confirm_until_it_is_taken(cr_app):
+    """The body without the affinity passes its preview: the refusal stays, and Create with it,
+    until Create without it says the smaller VM is wanted."""
+    answer = (403, {'error': 'Proxmox VE accepts the CPU affinity only from root@pam, and this cluster connects with an API token',
+                    'code': 'PVE_ROOT_REQUIRED', 'reason': 'token'})
+    app = cr_app(created=answer)
+    page = open_cr(app)
+    _confirm(page)
+    page.locator(f'{DIALOG} [data-cr-step="cpu"] button').click()
+    page.locator(f'{DIALOG} [data-cr-cw-fold="cpu-adv"] > button').click()
+    field(page, 'cpu_affinity').fill('0-3')
+    to_step(page, 'confirm')
+    wait_preview(page)
+    page.locator(f'{DIALOG} [data-cr-cw-create]').click()
+    note = page.locator(f'{DIALOG} [data-cr-cw-server-error="PVE_ROOT_REQUIRED"]')
+    note.wait_for(timeout=5000)
+    for _ in range(30):
+        if 'cpu_affinity' not in previews(app)[-1]:
+            break
+        page.wait_for_timeout(100)
+    assert 'cpu_affinity' not in previews(app)[-1]
+    wait_preview(page)
+    page.wait_for_timeout(400)
+    assert note.is_visible()
+    create = page.locator(f'{DIALOG} [data-cr-cw-create]')
+    assert create.is_disabled()
+    assert 'root@pam' in page.locator(f'{DIALOG} [data-cr-cw-why]').inner_text()
+    note.locator('[data-cr-cw-root-accept]').click()
+    assert note.count() == 0
+    assert not create.is_disabled()
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_bridge_list_that_cannot_be_read_takes_one_typed_in(cr_app):
+    app = cr_app()
+    app.server.extra[('GET', f'{NODE}/networks')] = (500, {'error': 'the network read failed'})
+    page = open_cr(app)
+    to_step(page, 'os')
+    field(page, 'iso').select_option(OTHER_ISO)
+    to_step(page, 'network')
+    bridge = page.locator(f'{DIALOG} [data-cr-cw-bridge-typed]')
+    bridge.wait_for(timeout=5000)
+    assert bridge.input_value() == 'vmbr0'
+    bridge.fill('vmbr7')
+    to_step(page, 'confirm')
+    wait_preview(page)
+    assert previews(app)[-1]['net_bridge'] == 'vmbr7'
