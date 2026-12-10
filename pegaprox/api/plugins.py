@@ -233,8 +233,13 @@ def load_plugin(app, plugin_id):
         spec.loader.exec_module(mod)
 
         # plugin calls register_plugin_route() inside register()
-        if hasattr(mod, 'register'):
-            mod.register(app)
+        from pegaprox.core.replication_providers import bind_plugin, unbind_plugin
+        bind_plugin(plugin_id)
+        try:
+            if hasattr(mod, 'register'):
+                mod.register(app)
+        finally:
+            unbind_plugin(plugin_id)
 
         with _plugin_lock:
             _loaded_plugins[plugin_id] = mod
@@ -253,7 +258,11 @@ def load_plugin(app, plugin_id):
 
 
 def _forget_plugin_module(plugin_id):
-    """Drop a plugin module, and its replication provider if it registered one."""
+    """Drop a plugin module, and every replication provider it registered.
+
+    The hook runs first. Its absence or its failure does not leave the provider
+    in place: the registry recorded the ids at register() time.
+    """
     mod_name = f'plugins.{plugin_id}'
     mod = sys.modules.get(mod_name)
     if mod is not None and hasattr(mod, 'unregister'):
@@ -261,6 +270,8 @@ def _forget_plugin_module(plugin_id):
             mod.unregister()
         except Exception as exc:
             logging.warning(f"[PLUGINS] {plugin_id} unregister failed: {exc}")
+    from pegaprox.core.replication_providers import drop_plugin_providers
+    drop_plugin_providers(plugin_id)
     if mod_name in sys.modules:
         del sys.modules[mod_name]
 

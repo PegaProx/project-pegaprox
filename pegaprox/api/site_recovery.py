@@ -113,16 +113,21 @@ def _plan_with_vms(plan):
         from pegaprox.background.site_recovery import _provider_for, _vm_ref
         provider = _provider_for(plan)
     for vm in plan['vms']:
-        if external and provider is not None:
+        if external:
+            # An unloaded provider must not fall through to a native job this plan
+            # used to have. The status stays unavailable until the plugin is back.
+            if provider is None:
+                vm['replication_status'] = 'unavailable'
+                vm['last_replication'] = ''
+                continue
             try:
                 status = provider.get_status(_vm_ref(vm)) or {}
             except Exception:
                 status = {}
-            if status:
-                vm['replication_status'] = status.get('state') or ''
-                vm['last_replication'] = status.get('last_sync') or ''
-                if status.get('rpo_seconds') is not None:
-                    vm['rpo_seconds'] = status.get('rpo_seconds')
+            vm['replication_status'] = status.get('state') or 'unavailable'
+            vm['last_replication'] = status.get('last_sync') or ''
+            if status.get('rpo_seconds') is not None:
+                vm['rpo_seconds'] = status.get('rpo_seconds')
             continue
         if vm.get('replication_job_id'):
             repl = db.query_one('SELECT last_run, last_status FROM cross_cluster_replications WHERE id = ?',
@@ -302,7 +307,11 @@ def _provider_choice(kind, provider_id):
     kind = kind or 'native'
     if kind not in ('native', 'external'):
         return 'replication_provider must be native or external', None, None
-    provider_id = (provider_id or '').strip()
+    if provider_id is None:
+        provider_id = ''
+    elif not isinstance(provider_id, str):
+        return 'provider_id must be a string', None, None
+    provider_id = provider_id.strip()
     if kind == 'external':
         if not _PROVIDER_ID.match(provider_id):
             return 'an external plan needs a provider_id such as pure', None, None
@@ -865,11 +874,13 @@ def check_readiness(plan_id):
         else:
             issues.append({'severity': 'info', 'msg': f"VM {vm['vmid']}: no replication job linked"})
     # MK Nov 2026 - the replica an emergency failover starts: one it cannot tell apart is
-    # refused there, so it is said here
-    from pegaprox.background.site_recovery import replica_vmids
-    for vmid, (_there, why) in replica_vmids(plan, [v for v in vms if not v.get('failed_over')]).items():
-        if why:
-            issues.append({'severity': 'error', 'msg': f"VM {vmid}: {why}"})
+    # refused there, so it is said here. An external plan has no pre-seeded replica,
+    # so another guest's native jobs must not make this check fail.
+    if not plan_is_external(plan):
+        from pegaprox.background.site_recovery import replica_vmids
+        for vmid, (_there, why) in replica_vmids(plan, [v for v in vms if not v.get('failed_over')]).items():
+            if why:
+                issues.append({'severity': 'error', 'msg': f"VM {vmid}: {why}"})
 
     # check target resources (basic: is there enough RAM?)
     # MK Apr 2026 (#350) — get_node_status() returns mem_total/mem_used, not the

@@ -333,42 +333,60 @@ def _vm_ref(vm):
     }
 
 
-def _stop_guest_for_recovery(mgr, vmid, vm_type):
-    """Shut the guest down. A guest that is already stopped, or already gone, is fine."""
+def _guest_observed(mgr, vmid):
+    """(state, node). state is running, stopped, absent, or unknown.
+
+    unknown is a guest we can see but not classify, or a list we could not read.
+    It is not treated as stopped: a planned cutover must not proceed on it.
+    """
     if not mgr or not getattr(mgr, 'is_connected', False):
-        return False, 'cluster not connected'
+        return 'unknown', None
     try:
         res = mgr._api_get(
             f"https://{mgr.host}:{mgr.api_port}/api2/json/cluster/resources",
             params={'type': 'vm'})
         if res.status_code != 200:
-            return False, f'cannot list guests (HTTP {res.status_code})'
-        node = status = None
+            return 'unknown', None
         for row in res.json().get('data', []):
-            if int(row.get('vmid', 0)) == int(vmid):
-                node = row.get('node')
-                status = row.get('status')
-                break
-    except Exception as exc:
-        return False, str(exc)
-    if not node or status != 'running':
+            if int(row.get('vmid', 0)) != int(vmid):
+                continue
+            status = row.get('status') or ''
+            node = row.get('node')
+            if status == 'running':
+                return 'running', node
+            if status == 'stopped':
+                return 'stopped', node
+            return 'unknown', node
+        return 'absent', None
+    except Exception:
+        return 'unknown', None
+
+
+def _stop_guest_for_recovery(mgr, vmid, vm_type):
+    """Shut the guest down. Stopped or absent is success. Unknown is not."""
+    if not mgr or not getattr(mgr, 'is_connected', False):
+        return False, 'cluster not connected'
+    state, node = _guest_observed(mgr, vmid)
+    if state in ('stopped', 'absent'):
         return True, ''
+    if state != 'running' or not node:
+        return False, f'VM {vmid} power state is unknown'
     try:
         mgr.vm_action(node, int(vmid), vm_type, 'shutdown')
     except Exception as exc:
         logger.warning(f"[SR] shutdown of {vmid} on {node} failed: {exc}")
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        running, checked = _source_vm_is_running(mgr, vmid)
-        if checked and not running:
+        state, _node = _guest_observed(mgr, vmid)
+        if state in ('stopped', 'absent'):
             return True, ''
         time.sleep(2)
     try:
         mgr.vm_action(node, int(vmid), vm_type, 'stop', force=True)
     except Exception as exc:
         return False, str(exc)
-    running, checked = _source_vm_is_running(mgr, vmid)
-    if checked and not running:
+    state, _node = _guest_observed(mgr, vmid)
+    if state in ('stopped', 'absent'):
         return True, ''
     return False, f'VM {vmid} did not stop'
 
@@ -397,46 +415,106 @@ def _json_handle(handle):
         return safe
 
 
+_LEASE = 'not started: this instance does not hold the lease of its group'
+
+
+def _holds_lease(what):
+    return ha.confirm_step(what)
+
+
 def _external_failover_guest(provider, plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_id, vm, stor_map, net_map):
     """Provider steps, then the same start the emergency path already uses.
 
+    Returns (ok, error, storage_moved, started_vmid). storage_moved is true once
+    promote or reprotect has been asked: a later failure keeps the failover mark
+    so the guest can be failed back. started_vmid is the id the provider named.
+
     Planned and failback shut the running side down first. Planned then prepares
     and promotes. Emergency promotes without prepare: the source is the side we
-    cannot reach. Failback reprotects instead of those two. Network and storage
-    maps are the plan's, handed to the provider because it writes the new config.
+    cannot reach. Failback reprotects instead of those two. The lease is
+    confirmed again before each of those, and before the start.
     """
     if not tgt_mgr or not getattr(tgt_mgr, 'is_connected', False):
-        return False, 'Target cluster not connected'
+        return False, 'Target cluster not connected', False, None
     ctx = _plan_ctx(plan, failover_type, src_id, tgt_id, net_map, stor_map)
     ref = _vm_ref(vm)
+    vm_type = vm.get('vm_type') or 'qemu'
+    stop_vmid = vm['vmid']
+    if failover_type == 'failback':
+        try:
+            stop_vmid = int(vm.get('failed_over_vmid') or vm['vmid'])
+        except (TypeError, ValueError):
+            stop_vmid = vm['vmid']
+        ref = dict(ref)
+        ref['recovery_vmid'] = stop_vmid
+    was_running = False
     try:
         if failover_type != 'emergency':
-            stopped, err = _stop_guest_for_recovery(src_mgr, vm['vmid'], vm.get('vm_type') or 'qemu')
+            if not _holds_lease(f'shut down {_sl(vm.get("vm_name") or vm["vmid"])} for site recovery'):
+                return False, _LEASE, False, None
+            was_running = _guest_observed(src_mgr, stop_vmid)[0] == 'running'
+            stopped, err = _stop_guest_for_recovery(src_mgr, stop_vmid, vm_type)
             if not stopped:
-                return False, err or 'source guest did not stop'
+                return False, err or 'source guest did not stop', False, None
+        if not _holds_lease(f'promote site recovery of {_sl(vm.get("vm_name") or vm["vmid"])}'):
+            _restart_stopped_source(was_running, src_mgr, stop_vmid, vm_type)
+            return False, _LEASE, False, None
         if failover_type == 'failback':
             step = provider.reprotect_or_failback(ctx, ref)
         elif failover_type == 'emergency':
             step = provider.promote(ctx, ref, failover_type)
         else:
-            step = provider.prepare_failover(ctx, ref, failover_type)
+            try:
+                step = provider.prepare_failover(ctx, ref, failover_type)
+            except Exception as exc:
+                _restart_stopped_source(was_running, src_mgr, stop_vmid, vm_type)
+                return False, str(exc), False, None
             err = _provider_error(step)
             if err:
-                return False, err
+                _restart_stopped_source(was_running, src_mgr, stop_vmid, vm_type)
+                return False, err, False, None
+            if not _holds_lease(f'promote site recovery of {_sl(vm.get("vm_name") or vm["vmid"])}'):
+                _restart_stopped_source(was_running, src_mgr, stop_vmid, vm_type)
+                return False, _LEASE, False, None
             step = provider.promote(ctx, ref, failover_type)
         err = _provider_error(step)
         if err:
-            return False, err
+            _restart_stopped_source(was_running, src_mgr, stop_vmid, vm_type)
+            return False, err, False, None
         ensured = provider.ensure_target_vm(ctx, ref, failover_type) or {}
     except Exception as exc:
-        return False, str(exc)
+        # promote or reprotect may already have changed the storage
+        return False, str(exc), True, None
     if not isinstance(ensured, dict):
-        return False, 'provider ensure_target_vm returned nothing usable'
+        return False, 'provider ensure_target_vm returned nothing usable', True, None
     if ensured.get('error'):
-        return False, ensured['error']
-    vmid = ensured.get('vmid') or vm['vmid']
-    vm_type = ensured.get('vm_type') or vm.get('vm_type') or 'qemu'
-    return _start_replicated_vm(tgt_mgr, vmid, vm_type)
+        return False, ensured['error'], True, None
+    try:
+        started = int(ensured.get('vmid'))
+    except (TypeError, ValueError):
+        started = 0
+    if started <= 0:
+        return False, 'provider did not name the guest to start', True, None
+    vm_type = ensured.get('vm_type') or vm_type
+    if failover_type != 'failback' and started != int(vm['vmid']):
+        try:
+            _mark_guest(vm, failover_type, send=True, dr_vmid=started)
+        except Exception as exc:
+            return False, f'could not record the recovery guest id: {exc}', True, None
+    if not _holds_lease(f'start site recovery of {_sl(vm.get("vm_name") or vm["vmid"])}'):
+        return False, _LEASE, True, started
+    ok, err = _start_replicated_vm(tgt_mgr, started, vm_type)
+    return ok, err, True, started
+
+
+def _restart_stopped_source(was_running, mgr, vmid, vm_type):
+    """Best effort, and only before the storage has been promoted."""
+    if not was_running:
+        return
+    try:
+        _start_replicated_vm(mgr, vmid, vm_type)
+    except Exception as exc:
+        logger.warning(f"[SR] could not start VM {vmid} again after a refused recovery: {exc}")
 
 
 def _external_test_guest(provider, plan, tgt_mgr, vm):
@@ -1120,6 +1198,7 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
 
             # what refuses the guest before anything is written or asked; reads only
             err = None
+            moved = False
             # its VMID on the DR site: the replica's for an emergency failover, where its
             # failover put it for a failback, its own for a planned migration
             dr_vmid = _dr_vmid_of(vm) if going_home else vmid
@@ -1197,8 +1276,10 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
             elif plan_is_external(plan):
                 logger.info(f"[SR] External {failover_type} {_sl(vm_name)} ({vmid}): {src_id} → {tgt_id}")
                 _broadcast_progress(plan_id, f"Recovering {_sl(vm_name)}...", int(completed / total_vms * 100))
-                ok, err = _external_failover_guest(
+                ok, err, moved, started_vmid = _external_failover_guest(
                     provider, plan, failover_type, src_mgr, tgt_mgr, src_id, tgt_id, vm, stor_map, net_map)
+                if started_vmid and not going_home:
+                    dr_vmid = started_vmid
             elif failover_type == 'emergency':
                 # source is down - start replicated VM on target
                 logger.info(f"[SR] Emergency: starting {_sl(vm_name)} ({vmid}) on target"
@@ -1218,12 +1299,17 @@ def execute_failover(plan_id, failover_type='planned', authorized_vmids=None, on
             if not ok:
                 logger.error(f"[SR] Failed for {_sl(vm_name)}: {err}")
                 failed = True
-                if marked:
+                # an external promote that already happened keeps the mark, so failback
+                # can reverse the storage. A failure before that takes the mark back.
+                if marked and not (plan_is_external(plan) and moved):
                     # it did not move; the next etag tick takes this to the members
                     try:
                         _mark_guest(vm, '')
                     except Exception as e:
                         logger.error(f"[SR] could not take back the failover mark of {_sl(vm_name)} ({vmid}): {e}")
+                elif marked:
+                    logger.error(f"[SR] {_sl(vm_name)} ({vmid}): storage was already moved, "
+                                 f"the failover mark stays so it can be failed back")
             else:
                 logger.info(f"[SR] {_sl(vm_name)} OK")
                 if going_home:
@@ -1482,6 +1568,7 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
     }
     if provider_handles:
         summary['provider_handles'] = provider_handles
+        summary['provider_id'] = plan.get('provider_id') or ''
     # MK Oct 2026 - the event is complete before the boot screenshots: the outcome is
     # decided without them, and a cleanup started while they are taken finds the clones
     shots = sr_boot_shots.pending(booted)
@@ -1538,13 +1625,27 @@ def cleanup_test(plan_id):
         details = {}
 
     test_vmids = details.get('test_vmids', [])
-    provider = _provider_for(plan)
-    if provider is not None:
-        for handle in details.get('provider_handles') or []:
+    provider_left = []
+    handles = details.get('provider_handles') or []
+    if handles:
+        from pegaprox.core.replication_providers import get_replication_provider
+        provider_id = details.get('provider_id') or plan.get('provider_id') or ''
+        provider = get_replication_provider(provider_id)
+        for handle in handles:
+            if provider is None:
+                provider_left.append(handle)
+                logger.error(f"[SR] provider '{provider_id}' is not loaded; test cleanup left in place")
+                continue
             try:
-                provider.test_cleanup(handle)
+                outcome = provider.test_cleanup(handle)
             except Exception as exc:
-                logger.warning(f"[SR] provider test cleanup failed: {exc}")
+                provider_left.append(handle)
+                logger.error(f"[SR] provider test cleanup failed: {exc}")
+                continue
+            err = _provider_error(outcome)
+            if err:
+                provider_left.append(handle)
+                logger.error(f"[SR] provider test cleanup failed: {err}")
     # NS Oct 2026 - the clones this cleanup could not remove; whatever else was listed is
     # gone now and taken off the event, so a later cleanup cannot purge a guest that
     # reused one of those VMIDs (#1055)
@@ -1610,8 +1711,14 @@ def cleanup_test(plan_id):
             left.append(entry)
             logger.warning(f"[SR] Cleanup failed for test VM {test_vmid}: {e}")
 
+    details_changed = False
     if left != test_vmids:
         details['test_vmids'] = left
+        details_changed = True
+    if handles and provider_left != handles:
+        details['provider_handles'] = provider_left
+        details_changed = True
+    if details_changed:
         db.execute('UPDATE site_recovery_events SET details = ? WHERE id = ?',
                    (json.dumps(details), event['id']))
 
@@ -1620,9 +1727,15 @@ def cleanup_test(plan_id):
                "AND status NOT IN ('running', 'cancelling')",
                (datetime.utcnow().isoformat(), plan_id))
 
-    log_audit('system', 'site_recovery.test_cleanup_complete',
-              f"Cleaned up {len(test_vmids)} test VMs for plan '{_sl(plan['name'])}'")
-    _broadcast_progress(plan_id, "Test cleanup complete", 100)
+    pending = len(left) + len(provider_left)
+    if pending:
+        log_audit('system', 'site_recovery.test_cleanup_incomplete',
+                  f"Cleanup for plan '{_sl(plan['name'])}' left {pending} item(s) to retry")
+        _broadcast_progress(plan_id, f"Test cleanup incomplete: {pending} item(s) still to remove", 100)
+    else:
+        log_audit('system', 'site_recovery.test_cleanup_complete',
+                  f"Cleaned up {len(test_vmids)} test VMs for plan '{_sl(plan['name'])}'")
+        _broadcast_progress(plan_id, "Test cleanup complete", 100)
 
 
 # ---- Replication of a failed-over guest ----

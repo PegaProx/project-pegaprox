@@ -90,10 +90,12 @@ def test_a_prepare_error_does_not_promote_or_start(monkeypatch):
     started = []
     monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
     monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: started.append(args) or (True, ''))
-    ok, err = sr._external_failover_guest(
+    ok, err, moved, started_vmid = sr._external_failover_guest(
         Provider(), _guest(), 'planned', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
     assert ok is False
     assert err == 'link down'
+    assert moved is False
+    assert started_vmid is None
     assert started == []
 
 
@@ -120,16 +122,92 @@ def test_emergency_promotes_without_prepare_and_failback_reprotects(monkeypatch)
 
     monkeypatch.setattr(sr, '_stop_guest_for_recovery', lambda *args, **kwargs: (True, ''))
     monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: (True, ''))
-    ok, err = sr._external_failover_guest(
+    ok, err, moved, started_vmid = sr._external_failover_guest(
         Provider(), _guest(), 'emergency', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
     assert ok is True and err == ''
+    assert moved is True and started_vmid == 107
     assert calls == ['promote:emergency', 'ensure:emergency']
 
     calls.clear()
-    ok, err = sr._external_failover_guest(
+    ok, err, moved, started_vmid = sr._external_failover_guest(
         Provider(), _guest(), 'failback', _Mgr(), _Mgr(), 'b', 'a', _vm(), {}, {})
     assert ok is True and err == ''
+    assert moved is True and started_vmid == 107
     assert calls == ['reprotect', 'ensure:failback']
+
+
+def test_a_missing_target_id_does_not_start_the_source_guest(monkeypatch):
+    from pegaprox.background import site_recovery as sr
+
+    class Provider:
+        def promote(self, ctx, ref, mode):
+            return {}
+
+        def ensure_target_vm(self, ctx, ref, mode):
+            return {}
+
+    started = []
+    monkeypatch.setattr(sr, '_start_replicated_vm', lambda *args, **kwargs: started.append(args) or (True, ''))
+    ok, err, moved, started_vmid = sr._external_failover_guest(
+        Provider(), _guest(), 'emergency', _Mgr(), _Mgr(), 'a', 'b', _vm(), {}, {})
+    assert ok is False
+    assert 'name the guest' in err
+    assert moved is True
+    assert started == []
+    assert started_vmid is None
+
+
+def test_an_unknown_power_state_is_not_treated_as_stopped():
+    from pegaprox.background.site_recovery import _stop_guest_for_recovery
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {'data': [{'vmid': 107, 'node': 'pve1', 'status': 'unknown'}]}
+
+    class Mgr:
+        is_connected = True
+        host = 'pve.example'
+        api_port = 8006
+
+        def _api_get(self, url, params=None):
+            return Response()
+
+    ok, err = _stop_guest_for_recovery(Mgr(), 107, 'qemu')
+    assert ok is False
+    assert 'unknown' in err
+
+
+def test_unloading_a_plugin_drops_the_provider_it_registered():
+    from pegaprox.core.replication_providers import (
+        bind_plugin,
+        drop_plugin_providers,
+        get_replication_provider,
+        register_replication_provider,
+        unbind_plugin,
+    )
+
+    class Provider:
+        provider_id = 'pure'
+
+    bind_plugin('pure_watchdog')
+    try:
+        register_replication_provider(Provider())
+    finally:
+        unbind_plugin('pure_watchdog')
+    assert get_replication_provider('pure') is not None
+    drop_plugin_providers('pure_watchdog')
+    assert get_replication_provider('pure') is None
+
+
+def test_a_provider_id_that_is_not_text_is_rejected():
+    import pegaprox.api.site_recovery as sr
+
+    err, _kind, _provider_id = sr._provider_choice('external', 123)
+    assert err and 'string' in err
+    err, kind, provider_id = sr._provider_choice('native', None)
+    assert err is None and kind == 'native' and provider_id == ''
 
 
 def test_a_test_handle_keeps_only_what_json_can_store():
