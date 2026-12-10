@@ -1568,6 +1568,24 @@
             );
         }
 
+        // the bridge of the NIC: from the node's list, or typed in when that list could not be read
+        // (the create takes a bridge the list does not show, PVE checks it)
+        function CrCwBridgePick({ w, br, local, vnets }) {
+            const { t, f } = w;
+            if (br && br.state === 'error') {
+                return <input id={w.id('net_bridge')} {...w.ctl('net_bridge', 'cr-input cr-vc-input cr-mono')} value={f.net_bridge}
+                    spellCheck={false} autoComplete="off" placeholder="vmbr0" data-cr-cw-bridge-typed=""
+                    onChange={(e) => w.set('net_bridge', e.target.value.trim())} />;
+            }
+            return (
+                <select id={w.id('net_bridge')} {...w.ctl('net_bridge', 'cr-select cr-vc-input')} value={f.net_bridge} onChange={(e) => w.set('net_bridge', e.target.value)}>
+                    {!f.net_bridge && <option value="">{t('crCwPick')}</option>}
+                    {local.length > 0 && <optgroup label={t('crVcNicLocal')}>{local.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
+                    {vnets.length > 0 && <optgroup label={t('crVcNicVnets')}>{vnets.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
+                </select>
+            );
+        }
+
         function CrCwVmNetwork({ w }) {
             const { t, f } = w;
             const br = w.rd.bridges;
@@ -1588,11 +1606,7 @@
                             {br && br.state === 'error' && <CrNcState id="bridges" kind="error" onRetry={() => w.reload('bridges')}>{t('crCwReadFailed')}</CrNcState>}
                             <div className="cr-vc-grid">
                                 <CrCwF w={w} field="net_bridge" label={t('crVcNicBridge')} tip={t('crVcTipNicBridge')}>
-                                    <select id={w.id('net_bridge')} {...w.ctl('net_bridge', 'cr-select cr-vc-input')} value={f.net_bridge} onChange={(e) => w.set('net_bridge', e.target.value)}>
-                                        {!f.net_bridge && <option value="">{t('crCwPick')}</option>}
-                                        {local.length > 0 && <optgroup label={t('crVcNicLocal')}>{local.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
-                                        {vnets.length > 0 && <optgroup label={t('crVcNicVnets')}>{vnets.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
-                                    </select>
+                                    <CrCwBridgePick w={w} br={br} local={local} vnets={vnets} />
                                 </CrCwF>
                                 <CrCwF w={w} field="net_tag" label={t('crVcNicVlan')} tip={t('crVcTipNicVlan')}>
                                     <input id={w.id('net_tag')} {...w.ctl('net_tag', 'cr-input cr-vc-input')} type="number" min="1" max="4094" step="1" value={f.net_tag}
@@ -2037,11 +2051,7 @@
                                     autoComplete="off" placeholder="eth0" onChange={(e) => w.set('net_name', e.target.value)} />
                             </CrCwF>
                             <CrCwF w={w} field="net_bridge" label={t('crVcNicBridge')} tip={t('crVcTipNicBridge')}>
-                                <select id={w.id('net_bridge')} {...w.ctl('net_bridge', 'cr-select cr-vc-input')} value={f.net_bridge} onChange={(e) => w.set('net_bridge', e.target.value)}>
-                                    {!f.net_bridge && <option value="">{t('crCwPick')}</option>}
-                                    {local.length > 0 && <optgroup label={t('crVcNicLocal')}>{local.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
-                                    {vnets.length > 0 && <optgroup label={t('crVcNicVnets')}>{vnets.map(b => <option key={b.iface} value={b.iface}>{b.iface}</option>)}</optgroup>}
-                                </select>
+                                <CrCwBridgePick w={w} br={br} local={local} vnets={vnets} />
                             </CrCwF>
                             <CrCwF w={w} field="net_tag" label={t('crVcNicVlan')} tip={t('crVcTipNicVlan')}>
                                 <input id={w.id('net_tag')} {...w.ctl('net_tag', 'cr-input cr-vc-input')} type="number" min="1" max="4094" step="1" value={f.net_tag}
@@ -2241,6 +2251,9 @@
                             {step && steps.includes(step) && step !== steps[w.at] && (
                                 <CrButton onClick={() => w.editIn(err)} data-cr-cw-edit-in={step}>{crCwT(t, 'crCwEditIn', { step: t(CR_CW_STEP_WORD[step]) })}</CrButton>
                             )}
+                            {err.code === 'PVE_ROOT_REQUIRED' && w.onRootAccept && (
+                                <CrButton onClick={w.onRootAccept} data-cr-cw-root-accept="">{t('crCwRootAccept')}</CrButton>
+                            )}
                             {w.onRetry && <CrButton onClick={w.onRetry} data-cr-cw-retry="">{t('crCwRetry')}</CrButton>}
                         </div>
                     </div>
@@ -2282,6 +2295,10 @@
             const [srvErr, setSrvErr] = useState(null);
             const [srvField, setSrvField] = useState(null);
             const [rootRefused, setRootRefused] = useState(null);
+            // a root@pam refusal stays on the Confirm step until it is edited or taken: the body
+            // without the option can pass, and Create came back as if nothing was dropped
+            const [rootAck, setRootAck] = useState(false);
+            const rootErr = useRef(null);
             const [busy, setBusy] = useState(false);
             const [preview, setPreview] = useState({ state: 'idle', key: '', answer: null });
             const [idCheck, setIdCheck] = useState(null);
@@ -2419,6 +2436,11 @@
                 });
             }, [rd.isos]);
             useEffect(() => {
+                // an unread list leaves the old form's default, the field takes another one typed in
+                if (rd.bridges && rd.bridges.state === 'error') {
+                    setF(p => (p.net_bridge ? p : { ...p, net_bridge: 'vmbr0' }));
+                    return;
+                }
                 if (!rd.bridges || rd.bridges.state !== 'ok') return;
                 const rows = rd.bridges.rows;
                 setF(p => {
@@ -2568,7 +2590,7 @@
                 const key = bodyKey;
                 const node = f.node;
                 setPreview(p => ({ ...p, state: 'loading', key }));
-                setSrvErr(null);
+                setSrvErr(rootErr.current && !rootAck ? rootErr.current : null);
                 crCwCall(getAuthHeaders, 'POST', `${crCwBase(clusterId, node)}/${kind}/preview`, sent).then(r => {
                     if (!alive.current || pvTok.current !== my) return;
                     if (r.ok && r.data && r.data.params) {
@@ -2576,8 +2598,13 @@
                         return;
                     }
                     setPreview({ state: 'error', key, answer: null });
-                    if (r.code === 'PVE_ROOT_REQUIRED') setRootRefused((r.data && r.data.reason) || 'not_root');
-                    setSrvErr(crCwRefusal(t, r, kind));
+                    const err = crCwRefusal(t, r, kind);
+                    if (r.code === 'PVE_ROOT_REQUIRED') {
+                        rootErr.current = err;
+                        setRootAck(false);
+                        setRootRefused((r.data && r.data.reason) || 'not_root');
+                    }
+                    setSrvErr(err);
                 });
             };
             const firstPreview = useRef(true);
@@ -2658,7 +2685,7 @@
                 setFocusReq(n => n + 1);
             };
             const create = async () => {
-                if (busy || pv.state !== 'ok') return;
+                if (busy || pv.state !== 'ok' || (rootRefused && !rootAck)) return;
                 setBusy(true);
                 setSrvErr(null);
                 const res = await onCreate(kind, f.node, body);
@@ -2668,8 +2695,10 @@
                 const err = { error: res.error || t('creationFailed'), code: res.code || '', field: res.field || '', reason: res.reason || '',
                               required: res.required || '', quota: res.quota || null };
                 if (err.code === 'PVE_ROOT_REQUIRED') {
-                    setRootRefused(err.reason || 'not_root');
                     err.field = kind === 'qemu' ? 'cpu_affinity' : 'features';
+                    rootErr.current = err;
+                    setRootAck(false);
+                    setRootRefused(err.reason || 'not_root');
                 }
                 setPreview(p => ({ ...p, state: 'error' }));
                 setSrvErr(err);
@@ -2693,6 +2722,7 @@
             if (stepErrs.length) why = crCwT(t, 'crCwWhyFields', { n: stepErrs.length });
             else if (onConfirm && pv.state === 'loading') why = t('crCwWhyPreview');
             else if (onConfirm && pv.state === 'error') why = t('crCwWhyPreviewFailed');
+            else if (onConfirm && rootRefused && !rootAck) why = t('crCwWhyRootDropped');
             else if (loading) why = crCwT(t, 'crCwWhyLoading', { node: f.node });
 
             const diskGib = Math.round(f.disks.reduce((n, d) => {
@@ -2706,6 +2736,7 @@
                 canHa, canPool, canStart, canImport, rootRefused, drivers, preview: pv, diskGib, onBlueprints,
                 set, setMany, setWith, setDisk, addDisk, removeDisk, setOs, setDrivers, applyPreset, checkVmid, go, editIn, templates,
                 onRetry: onConfirm ? runPreview : null,
+                onRootAccept: onConfirm && rootRefused && !rootAck ? () => { setRootAck(true); setSrvErr(null); } : null,
                 id: (field) => `cr-cw-${field.replace(/[^A-Za-z0-9_-]/g, '-')}`,
                 err: (field) => errMap[field] || '',
                 ctl: (field, base) => ({ 'data-cr-cw-field': field, className: `${base}${errMap[field] ? ' cr-vc-invalid' : ''}`,
@@ -2723,7 +2754,7 @@
                     <CrButton onClick={onClose} disabled={busy} data-cr-cw-cancel="">{t('cancel')}</CrButton>
                     {at > 0 && <CrButton icon={<Icons.ArrowLeft />} onClick={back} disabled={busy} data-cr-cw-back="">{t('back')}</CrButton>}
                     {onConfirm ? (
-                        <CrButton variant="primary" icon={<Icons.Plus />} onClick={create} disabled={busy || pv.state !== 'ok'} data-cr-cw-create="">
+                        <CrButton variant="primary" icon={<Icons.Plus />} onClick={create} disabled={busy || pv.state !== 'ok' || (!!rootRefused && !rootAck)} data-cr-cw-create="">
                             {busy ? t('crCwCreating') : t(kind === 'qemu' ? 'crCwCreateVm' : 'crCwCreateCt')}
                         </CrButton>
                     ) : (
