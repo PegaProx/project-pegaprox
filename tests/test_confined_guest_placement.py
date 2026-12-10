@@ -247,7 +247,7 @@ def test_a_replica_takes_a_vmid_of_the_tenant_too(api, seed):
     seed.db.save_tenant('ranged', {'name': 'ranged', 'clusters': [CID, 'cluster_2'],
                                    'vmid_range_start': 1000, 'vmid_range_end': 1999})
     c = api.as_user(seed.user('repl_op', role='user', tenant_id='ranged',
-                              permissions=['cluster.config']))
+                              permissions=['cluster.config', 'vm.delete']))
     admin = api.as_user(seed.user('root', role='admin'))
     _manager(api, CID)
     _manager(api, 'cluster_2')

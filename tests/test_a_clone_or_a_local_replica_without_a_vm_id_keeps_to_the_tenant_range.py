@@ -143,7 +143,9 @@ def _jobs(seed):
 
 
 def _repl_op(api, seed, tenant='ranged'):
-    return api.as_user(seed.user('repl_op', role='user', tenant_id=tenant, permissions=['cluster.config']))
+    # vm.delete: a local job with a target ID replaces the guest on it at each run
+    return api.as_user(seed.user('repl_op', role='user', tenant_id=tenant,
+                                 permissions=['cluster.config', 'vm.delete']))
 
 
 @pytest.mark.parametrize('extra', [{}, {'target_vmid': None}, {'target_vmid': ''}, {'target_vmid': 0}], ids=repr)

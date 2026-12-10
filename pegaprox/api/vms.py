@@ -11528,6 +11528,14 @@ def create_cross_cluster_replication():
         _rok, _rmsg = check_tenant_vmid(_xu.get('tenant_id') or DEFAULT_TENANT_ID, _land)
         if not _rok:
             return jsonify({'error': _rmsg}), 403
+        # MK Dec 2026 - a local job with a target ID deletes the guest it finds there at each
+        # run once the name or the job's tag says it is the replica, and a tag is something
+        # vm.config may write. So the one who pins the ID may delete a guest on it
+        if source_cluster == target_cluster and target_vmid and not user_can_access_vm(
+                _xu, target_cluster, target_vmid, 'vm.delete', data.get('vm_type', 'qemu')):
+            return jsonify({'error': f'The job replaces the guest on VM ID {target_vmid} at each run, '
+                                     f'and you may not delete a guest there',
+                            'code': 'REPLICA_TARGET_DELETE', 'field': 'target_vmid'}), 403
     # the replica is a guest of its own on the target, for the tenant quota as well (MK Oct 2026).
     # The job makes it at its first run, maybe days from now: the hold stays until that run
     # went through or the job is deleted (_update_repl_status, delete_cross_cluster_replication)
