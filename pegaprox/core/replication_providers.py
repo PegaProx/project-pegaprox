@@ -13,7 +13,7 @@ On an external plan, core calls:
     promote(plan_ctx, vm_ref, mode)            # planned and emergency
     reprotect_or_failback(plan_ctx, vm_ref)    # failback, instead of those two
     ensure_target_vm(plan_ctx, vm_ref, mode) -> {vmid, vm_type} or {error}
-    test_prepare(plan_ctx, vm_ref) -> {test_vmid, node, ...} or {error}
+    test_prepare(plan_ctx, vm_ref) -> {test_vmid, node, vm_type, ...} or {error}
     test_cleanup(handle)
 
 A step may raise, or return a dict whose 'error' is set. Either one stops
@@ -23,6 +23,9 @@ that guest and does not start it. ensure_target_vm has to name the guest
 test_cleanup receives the handle even when the test did not start, so a copy
 made for the test can still be removed. The handle is stored on the test
 event, which an operator can read, so it must not contain a credential.
+The test guest is named SR-TEST-<guest>. Cleanup will not delete a guest
+under any other name. vm_type is qemu or lxc; core uses the one the provider
+returns, then the plan guest's type.
 On failback the vm_ref also carries recovery_vmid, the id core started at
 the recovery site, which can differ from the plan's vmid.
 """
@@ -30,6 +33,7 @@ the recovery site, which can differ from the plan's vmid.
 
 _providers = {}
 _plugin_providers = {}
+_plugin_epoch = {}
 _plugin_stack = []
 
 
@@ -38,12 +42,19 @@ class ProviderError(Exception):
 
 
 def bind_plugin(plugin_id):
-    """Providers registered until unbind_plugin belong to this plugin."""
-    _plugin_stack.append(plugin_id)
+    """Providers registered until unbind_plugin belong to this load of the plugin.
+
+    Each load gets its own epoch, so unloading an older copy cannot drop the
+    provider a newer load of the same plugin just registered.
+    """
+    epoch = _plugin_epoch.get(plugin_id, 0) + 1
+    _plugin_epoch[plugin_id] = epoch
+    _plugin_stack.append((plugin_id, epoch))
+    return epoch
 
 
 def unbind_plugin(plugin_id):
-    if _plugin_stack and _plugin_stack[-1] == plugin_id:
+    if _plugin_stack and _plugin_stack[-1][0] == plugin_id:
         _plugin_stack.pop()
 
 
@@ -53,23 +64,45 @@ def register_replication_provider(provider):
     if not isinstance(provider_id, str) or not provider_id:
         raise ValueError('replication provider needs a provider_id')
     for owned in _plugin_providers.values():
-        owned.discard(provider_id)
+        owned.pop(provider_id, None)
     if _plugin_stack:
-        _plugin_providers.setdefault(_plugin_stack[-1], set()).add(provider_id)
+        plugin_id, epoch = _plugin_stack[-1]
+        _plugin_providers.setdefault(plugin_id, {})[provider_id] = epoch
     _providers[provider_id] = provider
     return provider
 
 
 def unregister_replication_provider(provider_id):
-    """Drop a provider. Used when its plugin is unloaded."""
-    _providers.pop(provider_id, None)
+    """Drop a provider no loaded plugin still owns.
+
+    A plugin that registered this id and was then replaced leaves it alone:
+    the replacement's unload is what removes it.
+    """
     for owned in _plugin_providers.values():
-        owned.discard(provider_id)
+        if provider_id in owned:
+            return
+    _providers.pop(provider_id, None)
 
 
-def drop_plugin_providers(plugin_id):
-    """Drop every provider this plugin registered, even if its unregister hook failed."""
-    for provider_id in _plugin_providers.pop(plugin_id, ()):
+def drop_plugin_providers(plugin_id, epoch=None):
+    """Drop the providers this load registered, even if its unregister hook failed.
+
+    An epoch keeps a newer load of the same plugin. None drops every epoch,
+    which is the explicit unload of a plugin that has no newer copy.
+    """
+    owned = _plugin_providers.get(plugin_id) or {}
+    if epoch is None:
+        doomed = list(_plugin_providers.pop(plugin_id, {}))
+    else:
+        doomed = [provider_id for provider_id, owned_epoch in list(owned.items()) if owned_epoch == epoch]
+        for provider_id in doomed:
+            if owned.get(provider_id) == epoch:
+                del owned[provider_id]
+        if not owned:
+            _plugin_providers.pop(plugin_id, None)
+    for provider_id in doomed:
+        if any(provider_id in other for other in _plugin_providers.values()):
+            continue
         _providers.pop(provider_id, None)
 
 

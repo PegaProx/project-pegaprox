@@ -385,9 +385,14 @@ def _stop_guest_for_recovery(mgr, vmid, vm_type):
         mgr.vm_action(node, int(vmid), vm_type, 'stop', force=True)
     except Exception as exc:
         return False, str(exc)
-    state, _node = _guest_observed(mgr, vmid)
-    if state in ('stopped', 'absent'):
-        return True, ''
+    # the force stop is accepted before the guest is off; one read would
+    # report failure while that task is still running
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        state, _node = _guest_observed(mgr, vmid)
+        if state in ('stopped', 'absent'):
+            return True, ''
+        time.sleep(2)
     return False, f'VM {vmid} did not stop'
 
 
@@ -535,25 +540,32 @@ def _external_test_guest(provider, plan, tgt_mgr, vm):
         return {'success': False, 'error': handle['error']}, handle
     test_vmid = handle.get('test_vmid')
     node = handle.get('node')
+    vm_type = handle.get('vm_type') or vm.get('vm_type') or 'qemu'
+    if vm_type not in ('qemu', 'lxc'):
+        return {'success': False, 'error': f'unsupported test guest type {vm_type}'}, handle
+    name = str(handle.get('name') or '')
+    if name and not name.startswith('SR-TEST-'):
+        return {'success': False, 'error': 'a test guest must be named SR-TEST-<guest>'}, handle
     if not test_vmid or not node:
         return {'success': False, 'error': 'provider did not return a test guest'}, handle
     if plan.get('test_disconnect_nics'):
-        isolated = _disconnect_test_nics(tgt_mgr, node, int(test_vmid), 'qemu')
+        isolated = _disconnect_test_nics(tgt_mgr, node, int(test_vmid), vm_type)
         if not isolated.get('ok'):
             return {
                 'success': False,
                 'test_vmid': test_vmid,
+                'vm_type': vm_type,
                 'error': "test guest created but NIC isolation failed, not started: "
                          + str(isolated.get('error') or ''),
             }, handle
     try:
-        started = tgt_mgr.vm_action(node, int(test_vmid), 'qemu', 'start')
+        started = tgt_mgr.vm_action(node, int(test_vmid), vm_type, 'start')
     except Exception as exc:
-        return {'success': False, 'test_vmid': test_vmid, 'error': str(exc)}, handle
+        return {'success': False, 'test_vmid': test_vmid, 'vm_type': vm_type, 'error': str(exc)}, handle
     if isinstance(started, dict) and not started.get('success'):
-        return {'success': False, 'test_vmid': test_vmid,
+        return {'success': False, 'test_vmid': test_vmid, 'vm_type': vm_type,
                 'error': started.get('error') or 'start failed'}, handle
-    return {'success': True, 'test_vmid': test_vmid, 'node': node}, handle
+    return {'success': True, 'test_vmid': test_vmid, 'vm_type': vm_type, 'node': node}, handle
 
 
 def _abort_before_move(plan_id, event_id, plan, message):
@@ -579,7 +591,27 @@ def _external_issues(plan, vms):
             plan.get('network_mappings') or {}, plan.get('storage_mappings') or {}), vms)
     except Exception as exc:
         return [{'severity': 'error', 'msg': f'Replication provider readiness failed: {exc}'}]
-    return list(issues or [])
+    return _readiness_issues(issues)
+
+
+def _readiness_issues(issues):
+    """A list of {severity, msg}. An error dict is one issue, not its keys."""
+    if isinstance(issues, dict):
+        if issues.get('error'):
+            return [{'severity': 'error', 'msg': str(issues['error'])}]
+        if issues.get('msg'):
+            return [issues]
+        return [{'severity': 'error', 'msg': 'Replication provider readiness returned nothing usable'}]
+    if not issues:
+        return []
+    if not isinstance(issues, (list, tuple)):
+        return [{'severity': 'error', 'msg': 'Replication provider readiness returned nothing usable'}]
+    out = []
+    for item in issues:
+        if not isinstance(item, dict) or not item.get('msg'):
+            return [{'severity': 'error', 'msg': 'Replication provider readiness returned nothing usable'}]
+        out.append(item)
+    return out
 
 
 def _group_vms_by_boot(vms):
@@ -1423,9 +1455,11 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
                 if stored:
                     provider_handles.append(stored)
             if handle and handle.get('test_vmid'):
-                test_vmids.append({'vmid': handle['test_vmid'], 'vm_type': 'qemu'})
+                test_vmids.append({'vmid': handle['test_vmid'],
+                                   'vm_type': outcome.get('vm_type') or handle.get('vm_type') or vm.get('vm_type') or 'qemu'})
             if outcome.get('success'):
-                booted.append(sr_boot_shots.booted(vm, outcome['test_vmid'], 'qemu', outcome.get('node')))
+                booted.append(sr_boot_shots.booted(
+                    vm, outcome['test_vmid'], outcome.get('vm_type') or 'qemu', outcome.get('node')))
             continue
         # MK May 2026 (#413) — site_recovery_vms has a `target_vmid` column for
         # asymmetric VMID mappings (xcrepl that renumbers, manual restore to a
@@ -1600,57 +1634,9 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
     logger.info(f"[SR] Test failover complete for '{_sl(plan['name'])}': {len(test_vmids)} clones created")
 
 
-@_on_the_plan('cleanup')
-def cleanup_test(plan_id):
-    """Stop and delete test clone VMs"""
-    plan = _get_plan(plan_id)
-    if not plan:
-        return
-
-    tgt_mgr = cluster_managers.get(plan['target_cluster'])
-    if not tgt_mgr:
-        return
-
-    # find last test event with test_vmids
-    db = get_db()
-    event = db.query_one(
-        "SELECT id, details FROM site_recovery_events WHERE plan_id = ? AND event_type = 'test' ORDER BY started_at DESC LIMIT 1",
-        (plan_id,))
-    if not event:
-        return
-
-    try:
-        details = json.loads(event['details'] or '{}')
-    except Exception:
-        details = {}
-
-    test_vmids = details.get('test_vmids', [])
-    provider_left = []
-    handles = details.get('provider_handles') or []
-    if handles:
-        from pegaprox.core.replication_providers import get_replication_provider
-        provider_id = details.get('provider_id') or plan.get('provider_id') or ''
-        provider = get_replication_provider(provider_id)
-        for handle in handles:
-            if provider is None:
-                provider_left.append(handle)
-                logger.error(f"[SR] provider '{provider_id}' is not loaded; test cleanup left in place")
-                continue
-            try:
-                outcome = provider.test_cleanup(handle)
-            except Exception as exc:
-                provider_left.append(handle)
-                logger.error(f"[SR] provider test cleanup failed: {exc}")
-                continue
-            err = _provider_error(outcome)
-            if err:
-                provider_left.append(handle)
-                logger.error(f"[SR] provider test cleanup failed: {err}")
-    # NS Oct 2026 - the clones this cleanup could not remove; whatever else was listed is
-    # gone now and taken off the event, so a later cleanup cannot purge a guest that
-    # reused one of those VMIDs (#1055)
+def _release_test_guests(tgt_mgr, test_vmids):
+    """Stop and delete the test guests this cleanup still owns. The rest stay listed."""
     left = []
-
     for entry in test_vmids:
         # LW: entry can be dict {vmid, vm_type} or int (legacy)
         if isinstance(entry, dict):
@@ -1710,6 +1696,66 @@ def cleanup_test(plan_id):
         except Exception as e:
             left.append(entry)
             logger.warning(f"[SR] Cleanup failed for test VM {test_vmid}: {e}")
+    return left
+
+
+@_on_the_plan('cleanup')
+def cleanup_test(plan_id):
+    """Stop and delete test clone VMs"""
+    plan = _get_plan(plan_id)
+    if not plan:
+        return
+
+    tgt_mgr = cluster_managers.get(plan['target_cluster'])
+
+    # find last test event with test_vmids. Provider cleanup does not need the
+    # cluster: a removed cluster must not leave the provider's copies behind.
+    db = get_db()
+    event = db.query_one(
+        "SELECT id, details FROM site_recovery_events WHERE plan_id = ? AND event_type = 'test' ORDER BY started_at DESC LIMIT 1",
+        (plan_id,))
+    if not event:
+        return
+
+    try:
+        details = json.loads(event['details'] or '{}')
+    except Exception:
+        details = {}
+
+    test_vmids = details.get('test_vmids', [])
+    # NS Oct 2026 - the clones this cleanup could not remove; whatever else was listed is
+    # gone now and taken off the event, so a later cleanup cannot purge a guest that
+    # reused one of those VMIDs (#1055)
+    left = []
+    if not tgt_mgr:
+        left = list(test_vmids)
+        if test_vmids:
+            logger.error(f"[SR] test cleanup for '{_sl(plan['name'])}': target cluster is not configured")
+    else:
+        left = _release_test_guests(tgt_mgr, test_vmids)
+
+    # after the guests are gone, so a volume still attached to one can be released
+    provider_left = []
+    handles = details.get('provider_handles') or []
+    if handles:
+        from pegaprox.core.replication_providers import get_replication_provider
+        provider_id = details.get('provider_id') or plan.get('provider_id') or ''
+        provider = get_replication_provider(provider_id)
+        for handle in handles:
+            if provider is None:
+                provider_left.append(handle)
+                logger.error(f"[SR] provider '{provider_id}' is not loaded; test cleanup left in place")
+                continue
+            try:
+                outcome = provider.test_cleanup(handle)
+            except Exception as exc:
+                provider_left.append(handle)
+                logger.error(f"[SR] provider test cleanup failed: {exc}")
+                continue
+            err = _provider_error(outcome)
+            if err:
+                provider_left.append(handle)
+                logger.error(f"[SR] provider test cleanup failed: {err}")
 
     details_changed = False
     if left != test_vmids:

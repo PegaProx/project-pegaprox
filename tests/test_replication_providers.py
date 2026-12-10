@@ -201,6 +201,73 @@ def test_unloading_a_plugin_drops_the_provider_it_registered():
     assert get_replication_provider('pure') is None
 
 
+def test_unloading_the_old_copy_keeps_the_provider_that_replaced_it():
+    from pegaprox.core.replication_providers import (
+        bind_plugin,
+        drop_plugin_providers,
+        get_replication_provider,
+        register_replication_provider,
+        unbind_plugin,
+        unregister_replication_provider,
+    )
+
+    class Old:
+        provider_id = 'pure'
+
+    class New:
+        provider_id = 'pure'
+
+    first = bind_plugin('pure_watchdog')
+    try:
+        register_replication_provider(Old())
+    finally:
+        unbind_plugin('pure_watchdog')
+    second = bind_plugin('pure_watchdog')
+    try:
+        fresh = register_replication_provider(New())
+    finally:
+        unbind_plugin('pure_watchdog')
+    unregister_replication_provider('pure')
+    assert get_replication_provider('pure') is fresh
+    drop_plugin_providers('pure_watchdog', first)
+    assert get_replication_provider('pure') is fresh
+    drop_plugin_providers('pure_watchdog', second)
+    assert get_replication_provider('pure') is None
+
+
+def test_a_provider_error_is_one_readiness_issue():
+    from pegaprox.background.site_recovery import _readiness_issues
+
+    assert _readiness_issues({'error': 'pod is stretched'}) == [
+        {'severity': 'error', 'msg': 'pod is stretched'}]
+    assert _readiness_issues([{'severity': 'warning', 'msg': 'lag'}])[0]['msg'] == 'lag'
+
+
+def test_a_test_guest_of_the_wrong_type_is_not_started(monkeypatch):
+    from pegaprox.background import site_recovery as sr
+
+    class Provider:
+        def test_prepare(self, ctx, ref):
+            return {'test_vmid': 90107, 'node': 'pve1', 'vm_type': 'lxc', 'name': 'SR-TEST-web'}
+
+    started = []
+    monkeypatch.setattr(sr, '_disconnect_test_nics', lambda *a, **k: {'ok': True})
+
+    class Mgr:
+        is_connected = True
+
+        def vm_action(self, node, vmid, vm_type, action):
+            started.append(vm_type)
+            return {'success': True}
+
+    plan = _guest()
+    plan['test_disconnect_nics'] = True
+    outcome, handle = sr._external_test_guest(Provider(), plan, Mgr(), _vm())
+    assert outcome['success'] is True
+    assert started == ['lxc']
+    assert handle['test_vmid'] == 90107
+
+
 def test_a_provider_id_that_is_not_text_is_rejected():
     import pegaprox.api.site_recovery as sr
 
