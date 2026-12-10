@@ -151,7 +151,8 @@ def vm_body():
         'net_tag': _s('integer', 'VLAN tag', minimum=1, maximum=4094),
         'net_firewall': _flag('firewall=1'),
         'net_macaddr': _s('string', 'a unicast MAC address, not all zero'),
-        'net_mtu': _s('integer', '1 (the bridge\'s) or 576 to 65520', minimum=1, maximum=65520),
+        'net_mtu': _s('integer', '1 (the bridge\'s) or 576 to 65520',
+                      anyOf=[{'enum': [1]}, {'minimum': 576, 'maximum': 65520}]),
         'net_rate': _s('number', 'MB/s', minimum=0),
         'net_queues': _s('integer', 'packet queues, VirtIO only', minimum=1, maximum=64),
         'net_disconnect': _flag('link_down=1'),
@@ -226,7 +227,9 @@ def ct_body():
         'dns_domain': _s('string', 'DNS names, separated by spaces'),
         'dns_servers': _s('string', 'IP addresses, separated by spaces'),
     })
-    return {'type': 'object', 'properties': props}
+    # a template, and a root password or an SSH key to get in with (ct_root_credentials)
+    return {'type': 'object', 'properties': props, 'required': ['template'],
+            'anyOf': [{'required': ['password']}, {'required': ['ssh_public_keys']}, {'required': ['ssh_key']}]}
 
 
 def _body(schema):
