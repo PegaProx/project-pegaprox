@@ -353,7 +353,7 @@
                 fill: admin && live && has('storage.config'),
                 kernels: role && live,
                 bundle: admin && live,
-                recover: write && has('vm.migrate'),
+                recover: write && has('vm.migrate') && has('vm.stop') && has('vm.start'),
             };
         }
 
