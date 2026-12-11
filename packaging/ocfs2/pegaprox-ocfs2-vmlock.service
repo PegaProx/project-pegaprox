@@ -1,0 +1,19 @@
+# PegaProx OCFS2 node bundle 15
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# The reconcile of the VM start guard, from its timer: a holder for each VM that runs here
+# with disks on a datastore and has none, and the hookscript snippet on the datastores. The
+# holders are units of their own (systemd-run), so they outlive this run; it writes on the
+# mounted datastores and in /run, which ProtectSystem=full leaves writable.
+[Unit]
+Description=PegaProx OCFS2 VM start guard: holders and hookscript snippet
+After=pegaprox-ocfs2-gate.service pve-cluster.service
+ConditionPathExists=/etc/pegaprox/ocfs2/domain.conf
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=/usr/lib/pegaprox/ocfs2-vmlock reconcile
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes

@@ -1,0 +1,592 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 15
+#
+# The VM start guard: a VM whose disks lie on a PegaProx OCFS2 datastore runs on one node at
+# a time, as VMFS keeps a VM on one host with its on-disk locks. QEMU locks its images with
+# fcntl, and o2cb keeps those locks on the node that takes them (it has no plock op): another
+# node never sees them and starts the same VM on the same images. flock(2) goes through the
+# DLM on o2cb and every node sees it. So a holder on the node that runs a VM keeps flock -x
+# on each of the VM's images there, on a descriptor opened read-only, which QEMU's own fcntl
+# locks do not get in the way of; it ends, and lets go, once the VM's QEMU is gone.
+#
+#   hook <vmid> <phase>    what the hookscript snippet on the datastores runs. pre-start starts
+#                          the holder as the transient unit pegaprox-ocfs2-vmlock-<vmid> and
+#                          waits until it holds every image, 10 s per image at most. Where
+#                          another node holds one, the start is refused: exit 3, which the
+#                          snippet makes the 1 that stops Proxmox VE (HA tries again). The
+#                          target of a live migration (PVE_MIGRATED_FROM) gets a holder that
+#                          follows: it never holds the migration up and takes the images once
+#                          the config is on this node and the source let go of them. post-stop
+#                          stops the holder. Every other phase, and a VM without disks on a
+#                          datastore, is left alone.
+#   hold <vmid> take|follow|adopt
+#                          the holder itself. It ends once the QEMU of the VM is gone on two
+#                          looks in a row after it ran, or did not come up within 60 s. It
+#                          reads the disks again every 30 s, takes a new one without waiting
+#                          and lets go of one the VM no longer has.
+#   reconcile              pegaprox-ocfs2-vmlock.timer, at boot and every minute: an adopt
+#                          holder for each VM that runs here with disks on a datastore and
+#                          has none (started before the guard, or without its hookscript),
+#                          and the snippet on every datastore mounted here. adopt never
+#                          refuses or stops anything: an image another node holds is a VM
+#                          that runs twice, which it writes down and logs, and it keeps
+#                          trying to take that image.
+#   snippet [<storeid>...] the snippet onto those datastores, or onto every one mounted here
+#
+# Only a volume of a directory storage whose path is the mount of a PegaProx datastore, or a
+# directory below it, counts (storage.cfg, /etc/pegaprox/ocfs2/<storeid>.conf), and only the
+# VM's own images (images/<vmid>/): the base of a linked clone and a disk of another VM are
+# shared by design. Containers are not guarded.
+#
+# GUARD=0 in /etc/pegaprox/ocfs2/vmlock switches it off: the hooks do nothing, no holder
+# starts, one that runs lets go at its next look. Without that file, or with one it cannot
+# read, the guard is on. The holders write their state to /run/pegaprox-ocfs2/vmlock, where
+# the status of PegaProx reads it.
+#
+# NS Dec 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+# the wait for one image at a start; the other times follow from it
+WAIT=${PEGAPROX_OCFS2_WAIT:-10}
+case $WAIT in ''|*[!0-9]*|0) WAIT=10 ;; esac
+TICK=1
+RESCAN=$((WAIT * 3))
+START_GRACE=$((WAIT * 6))
+
+SELF=/usr/lib/pegaprox/ocfs2-vmlock
+SNIPPET=pegaprox-ocfs2-vmlock.sh
+SNIPPET_SRC=$ROOT/usr/lib/pegaprox/$SNIPPET
+SWITCH=$ROOT/etc/pegaprox/ocfs2/vmlock
+CONF_DIR=$ROOT/etc/pegaprox/ocfs2
+STORAGE_CFG=$ROOT/etc/pve/storage.cfg
+VMCONF=$ROOT/etc/pve/local/qemu-server
+QEMU_RUN=$ROOT/run/qemu-server
+DIR=$ROOT/run/pegaprox-ocfs2/vmlock
+# what the status reads of the images another node holds
+BUSY_SHOWN=8
+
+VMID_RX='^[1-9][0-9]{0,8}$'
+STOREID_RX='^[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]$'
+VERSION_RX='^# PegaProx OCFS2 node bundle ([0-9]{1,6})$'
+
+log() { printf 'pegaprox-ocfs2-vmlock: %s\n' "$*"; }
+# a line the journal keeps as critical
+loud() { printf '<2>pegaprox-ocfs2-vmlock: %s\n' "$*" >&2; }
+safe() { local s=${1//[![:graph:]]/?}; printf '%s' "${s:0:200}"; }
+said() { local s=${1//[![:print:]]/?}; printf '%s' "${s:0:200}"; }
+
+# whether root alone can change the directory $1 and every one above it (as in ocfs2-jfence)
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+
+# 0 unless the switch file says GUARD=0 in the format this version reads: off is the one
+# answer that needs PegaProx to have written it
+guard_on() {
+    local line n=0 fmt=- guard=- bad=''
+    [ -e "$SWITCH" ] || [ -L "$SWITCH" ] || return 0
+    if [ -L "$SWITCH" ] || [ ! -f "$SWITCH" ] || [ ! -r "$SWITCH" ]; then return 0; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 20 ]; then bad=1; break; fi
+        case $line in
+            ''|'#'*) ;;
+            FORMAT=*) if [ "$fmt" = - ]; then fmt=${line#FORMAT=}; else bad=1; fi ;;
+            GUARD=*) if [ "$guard" = - ]; then guard=${line#GUARD=}; else bad=1; fi ;;
+            *) bad=1 ;;
+        esac
+    done < "$SWITCH"
+    [ -z "$bad" ] && [ "$fmt" = 1 ] && [ "$guard" = 0 ] && return 1
+    return 0
+}
+
+# a datastore of PegaProx: its conf names it and its mountpoint
+is_datastore() {
+    local f=$CONF_DIR/$1.conf
+    [[ $1 =~ $STOREID_RX ]] || return 1
+    case $1 in domain|bundle) return 1 ;; esac
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -qxF -- "MOUNTPOINT=/mnt/pve/$1" "$f" 2>/dev/null
+}
+
+# whether $1 is an ocfs2 mount on this node
+mounted() {
+    [ -r "$ROOT/proc/self/mountinfo" ] || return 1
+    awk -v m="$1" '$5 == m { for (i = 7; i <= NF; i++) if ($i == "-") { if ($(i + 1) == "ocfs2") f = 1; break } }
+                   END { exit !f }' "$ROOT/proc/self/mountinfo"
+}
+
+# STORE[storage]: the path of each directory storage on the mount of a PegaProx datastore
+declare -A STORE=()
+load_stores() {
+    local line type='' name='' p sid
+    STORE=()
+    [ -r "$STORAGE_CFG" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ $line =~ ^([a-z0-9]+):[[:space:]]+([A-Za-z][A-Za-z0-9_.-]*)[[:space:]]*$ ]]; then
+            type=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}
+            continue
+        fi
+        [ "$type" = dir ] || continue
+        [[ $line =~ ^[[:space:]]+path[[:space:]]+(/[^[:space:]]*)[[:space:]]*$ ]] || continue
+        p=${BASH_REMATCH[1]}
+        while [ "${p%/}" != "$p" ]; do p=${p%/}; done
+        case $p/ in */../*|*/./*|*//*) continue ;; esac
+        [[ $p =~ ^/mnt/pve/([^/]+)(/.*)?$ ]] || continue
+        sid=${BASH_REMATCH[1]}
+        if is_datastore "$sid"; then STORE[$name]=$p; fi
+    done < "$STORAGE_CFG"
+}
+
+# the images of VM $1 on the datastores, one node path per line, from its config on this
+# node or the config $2; 1 when that is not there
+disks_of() {
+    local vmid=$1 conf=${2:-$VMCONF/$1.conf} line val vol st name
+    [ -f "$conf" ] || return 1
+    load_stores
+    while IFS= read -r line || [ -n "$line" ]; do
+        # a snapshot or the pending changes start here: what runs is above
+        case $line in '['*) break ;; esac
+        [[ $line =~ ^((ide|sata|scsi|virtio)[0-9]{1,3}|efidisk0|tpmstate0):[[:space:]]*(.*)$ ]] || continue
+        val=${BASH_REMATCH[3]}
+        case ,$val, in *,media=cdrom,*) continue ;; esac
+        vol=${val%%,*}
+        vol=${vol#file=}
+        [[ $vol =~ ^([A-Za-z][A-Za-z0-9_.-]*):(.+)$ ]] || continue
+        st=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}
+        [ -n "${STORE[$st]:-}" ] || continue
+        # <vmid>/<file>, or <base vmid>/<base file>/<vmid>/<file> for a linked clone: the image
+        # is the last two, and only one of the VM's own counts
+        [[ $name =~ (^|/)([0-9]{1,9})/([A-Za-z0-9][A-Za-z0-9_.+-]{0,200})$ ]] || continue
+        [ "${BASH_REMATCH[2]}" = "$vmid" ] || continue
+        printf '%s/images/%s/%s\n' "${STORE[$st]}" "$vmid" "${BASH_REMATCH[3]}"
+    done < "$conf" | sort -u
+}
+
+# the datastore of a node path /mnt/pve/<storeid>/...
+sid_of() { local p=${1#/mnt/pve/}; printf '%s' "${p%%/*}"; }
+
+# whether the QEMU of VM $1 runs here: its pid file names a process whose command line has -id <vmid>
+qemu_runs() {
+    local pid='' f=$QEMU_RUN/$1.pid
+    [ -f "$f" ] || return 1
+    IFS= read -r pid 2>/dev/null < "$f" || [ -n "$pid" ] || return 1
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    [ -r "$ROOT/proc/$pid/cmdline" ] || return 1
+    head -c 262144 -- "$ROOT/proc/$pid/cmdline" 2>/dev/null | tr '\000' '\n' |
+        awk -v v="$1" 'p == "-id" && $0 == v { f = 1 } { p = $0 } END { exit !f }'
+}
+
+state_dir() {
+    if [ ! -d "$DIR" ] && [ ! -L "$DIR" ]; then
+        if [ ! -d "${DIR%/*}" ]; then mkdir -m 0755 -- "${DIR%/*}" 2>/dev/null || true; fi
+        mkdir -m 0755 -- "$DIR" 2>/dev/null || true
+    fi
+    root_only "$DIR"
+}
+
+# $2 into $DIR/$1, whole: written to a temporary file and renamed over it
+put() {
+    local tmp
+    state_dir || return 1
+    tmp=$(mktemp "$DIR/.$1.XXXXXX" 2>/dev/null) || return 1
+    if printf '%s' "$2" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -T -- "$tmp" "$DIR/$1"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+unit_of() { printf 'pegaprox-ocfs2-vmlock-%s.service' "$1"; }
+
+# --- the holder --------------------------------------------------------------------------
+
+declare -A FD=() BUSY=() NOTED=()
+VMID=
+MODE=
+STATE=waiting
+STARTED=0
+HELD=
+HERE=
+LAST=
+
+# flock -x on the image $1 (a node path), waiting up to $2 s; 0 once it is held
+take() {
+    local img=$1 fd
+    [ -z "${FD[$img]:-}" ] || return 0
+    if [ ! -f "$ROOT$img" ] || [ -L "$ROOT$img" ]; then return 0; fi
+    exec {fd}< "$ROOT$img" || return 1
+    if [ "$2" -gt 0 ]; then
+        if flock -x -w "$2" "$fd" 2>/dev/null; then FD[$img]=$fd; unset 'BUSY[$img]' 'NOTED[$img]'; return 0; fi
+    elif flock -x -n "$fd" 2>/dev/null; then
+        FD[$img]=$fd; unset 'BUSY[$img]' 'NOTED[$img]'; return 0
+    fi
+    exec {fd}<&-
+    BUSY[$img]=1
+    return 1
+}
+
+let_go() {
+    local img=$1 fd=${FD[$1]:-}
+    if [ -n "$fd" ]; then exec {fd}<&-; fi
+    unset 'FD[$img]' 'BUSY[$img]' 'NOTED[$img]'
+}
+
+# an image another node holds while the VM runs here: once per image, loud
+conflict() {
+    local img=$1
+    [ -z "${NOTED[$img]:-}" ] || return 0
+    NOTED[$img]=1
+    loud "VM $VMID runs on this node, and another node holds its image $(safe "$img"): it runs twice," \
+        "or a node holds it that did not let go. Stop the VM on one of them (Runbooks: A VM runs on two nodes)"
+}
+
+write_state() {
+    local busy='' img n=0 text
+    for img in "${!BUSY[@]}"; do
+        n=$((n + 1))
+        [ "$n" -le "$BUSY_SHOWN" ] || break
+        busy+="${busy:+,}$(safe "$img")"
+    done
+    text="FORMAT=1
+VMID=$VMID
+MODE=$MODE
+PID=$$
+STARTED=$STARTED
+STATE=$STATE
+HELD=$HELD
+HERE=$HERE
+IMAGES=${#FD[@]}
+BUSY=$busy
+BUSY_COUNT=${#BUSY[@]}
+"
+    if [ "$text" = "$LAST" ] && [ -f "$DIR/$VMID.state" ]; then return 0; fi
+    put "$VMID.state" "$text" || true
+    LAST=$text
+}
+
+notify() { systemd-notify --ready --status="$1" >/dev/null 2>&1 || true; }
+
+finish() {
+    local img
+    for img in "${!FD[@]}"; do let_go "$img"; done
+    # only its own: a holder that followed may have been replaced already
+    if [ -f "$DIR/$VMID.state" ] && grep -qxF -- "PID=$$" "$DIR/$VMID.state" 2>/dev/null; then
+        rm -f -- "$DIR/$VMID.state"
+    fi
+}
+
+# the disks as the config has them now: new ones taken without waiting, gone ones let go.
+# Without the config here (a migration moved it away) nothing changes
+rescan() {
+    local img
+    local -a now=()
+    local -A want=()
+    mapfile -t now < <(disks_of "$VMID" || true)
+    [ -f "$VMCONF/$VMID.conf" ] || return 0
+    for img in "${now[@]}"; do
+        [ -n "$img" ] || continue
+        want[$img]=1
+        if [ -z "${FD[$img]:-}" ] && ! take "$img" 0 && [ "$STATE" = holding ]; then conflict "$img"; fi
+    done
+    for img in "${!FD[@]}" "${!BUSY[@]}"; do
+        [ -n "${want[$img]:-}" ] || let_go "$img"
+    done
+}
+
+hold() {
+    local img gone=0 ran=0 next now NAP
+    local -a imgs=()
+    VMID=$1 MODE=$2
+    [[ $VMID =~ $VMID_RX ]] || { echo "usage: ocfs2-vmlock hold <vmid> take|follow|adopt"; exit 2; }
+    case $MODE in take|follow|adopt) ;; *) echo "usage: ocfs2-vmlock hold <vmid> take|follow|adopt"; exit 2 ;; esac
+    if ! guard_on; then
+        notify 'switched off'
+        exit 0
+    fi
+    STARTED=$(date +%s)
+    # the pause between two looks: a read that times out on a pipe this process holds both ends
+    # of. A sleep would inherit the descriptors of the images and hold them past a stop
+    exec {NAP}<> <(:)
+    trap finish EXIT
+    trap 'exit 0' TERM INT HUP
+    if [ "$MODE" = take ]; then
+        mapfile -t imgs < <(disks_of "$VMID" || true)
+        for img in "${imgs[@]}"; do
+            [ -n "$img" ] || continue
+            take "$img" "$WAIT" || true
+        done
+        if [ "${#BUSY[@]}" -gt 0 ]; then
+            local said=''
+            for img in "${imgs[@]}"; do
+                [ -z "${BUSY[$img]:-}" ] || said+="${said:+, }$(safe "$img")"
+            done
+            put "$VMID.refused" "VM $VMID was not started: another node holds $said (waited ${WAIT} s each). It runs there, or a node that failed still holds it until o2cb evicted that node; HA tries the start again.
+" || true
+            log "VM $VMID: another node holds $said; its start is refused"
+            exit 3
+        fi
+        STATE=holding
+        HELD=$(date +%s)
+        write_state
+        notify "VM $VMID: ${#FD[@]} image(s) held"
+        log "VM $VMID: ${#FD[@]} image(s) held on this node"
+    else
+        notify "VM $VMID: $MODE"
+        if [ "$MODE" = adopt ]; then
+            mapfile -t imgs < <(disks_of "$VMID" || true)
+            for img in "${imgs[@]}"; do
+                [ -n "$img" ] || continue
+                take "$img" 0 || conflict "$img"
+            done
+            STATE=holding
+            HELD=$(date +%s)
+            log "VM $VMID ran without the guard: ${#FD[@]} image(s) held on this node now"
+        fi
+        write_state
+    fi
+    next=$((SECONDS + RESCAN))
+    while :; do
+        read -r -t "$TICK" -u "$NAP" _ || true
+        if qemu_runs "$VMID"; then
+            ran=1; gone=0
+        else
+            gone=$((gone + 1))
+            if [ "$ran" = 1 ] && [ "$gone" -ge 2 ]; then break; fi
+            if [ "$ran" = 0 ] && [ "$SECONDS" -ge "$START_GRACE" ]; then break; fi
+        fi
+        if [ "$STATE" = waiting ]; then
+            # the follower: once the config is here, every image as soon as the source lets go
+            if [ -f "$VMCONF/$VMID.conf" ]; then
+                now=$(date +%s)
+                HERE=${HERE:-$now}
+                mapfile -t imgs < <(disks_of "$VMID" || true)
+                for img in "${imgs[@]}"; do
+                    [ -n "$img" ] || continue
+                    take "$img" 0 || true
+                done
+                if [ "${#BUSY[@]}" -eq 0 ]; then
+                    STATE=holding
+                    HELD=$now
+                    log "VM $VMID: ${#FD[@]} image(s) held on this node after its migration"
+                fi
+            fi
+        elif [ "${#BUSY[@]}" -gt 0 ]; then
+            for img in "${!BUSY[@]}"; do take "$img" 0 || true; done
+        fi
+        if [ "$SECONDS" -ge "$next" ]; then
+            next=$((SECONDS + RESCAN))
+            if ! guard_on; then
+                log "VM $VMID: the guard was switched off, its images are let go"
+                break
+            fi
+            [ "$STATE" != holding ] || rescan
+        fi
+        write_state
+    done
+    log "VM $VMID no longer runs here: its images are let go"
+    exit 0
+}
+
+# --- the hook ------------------------------------------------------------------------------
+
+start_holder() {
+    local vmid=$1 mode=$2 timeout=$3
+    local -a after=() args=()
+    local img sid
+    shift 3
+    for img in "$@"; do
+        sid=$(sid_of "$img")
+        case " ${after[*]} " in *" pegaprox-ocfs2@$sid.service "*) ;; *) after+=("pegaprox-ocfs2@$sid.service") ;; esac
+    done
+    # stopped before the mounts at a shutdown
+    for sid in "${after[@]}"; do args+=(-p "After=$sid"); done
+    [ "$mode" != adopt ] || args+=(--no-block)
+    systemd-run --quiet --collect --unit="pegaprox-ocfs2-vmlock-$vmid" \
+        --description="PegaProx OCFS2 VM start guard of VM $vmid" \
+        -p Type=notify -p NotifyAccess=all -p "TimeoutStartSec=$timeout" -p NoNewPrivileges=yes "${args[@]}" \
+        "$SELF" hold "$vmid" "$mode"
+}
+
+hook() {
+    local vmid=${1:-} phase=${2:-} unit mode conf out rc=0 img busy=''
+    local -a imgs=()
+    [[ $vmid =~ $VMID_RX ]] || exit 0
+    case $phase in pre-start|post-stop) ;; *) exit 0 ;; esac
+    guard_on || exit 0
+    unit=$(unit_of "$vmid")
+    if [ "$phase" = post-stop ]; then
+        systemctl stop -- "$unit" >/dev/null 2>&1 || true
+        exit 0
+    fi
+    mode=take
+    conf=$VMCONF/$vmid.conf
+    if [ -n "${PVE_MIGRATED_FROM:-}" ]; then
+        # the config stays on the source until the migration is done, and the start here reads it there
+        mode=follow
+        if [[ $PVE_MIGRATED_FROM =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] && [ ! -f "$conf" ]; then
+            conf=$ROOT/etc/pve/nodes/$PVE_MIGRATED_FROM/qemu-server/$vmid.conf
+        fi
+    fi
+    mapfile -t imgs < <(disks_of "$vmid" "$conf" || true)
+    if [ "${#imgs[@]}" -eq 0 ] || [ -z "${imgs[0]}" ]; then exit 0; fi
+    # a holder this node still runs for the VM holds its images too: it goes first
+    systemctl stop -- "$unit" >/dev/null 2>&1 || true
+    systemctl reset-failed -- "$unit" >/dev/null 2>&1 || true
+    rm -f -- "$DIR/$vmid.refused"
+    out=$(start_holder "$vmid" "$mode" $((WAIT * ${#imgs[@]} + 30)) "${imgs[@]}" 2>&1) || rc=$?
+    if [ "$rc" = 0 ]; then
+        if [ "$mode" = take ]; then
+            log "VM $vmid holds its ${#imgs[@]} image(s) on the datastores on this node"
+        else
+            log "VM $vmid comes from $(safe "$PVE_MIGRATED_FROM"): its images are taken over once that node lets go of them"
+        fi
+        exit 0
+    fi
+    # the holder refused, or did not get going: the images tell which, whether or not it
+    # could leave its reason in the state directory
+    for img in "${imgs[@]}"; do
+        if ! free "$img"; then busy+="${busy:+, }$(safe "$img")"; fi
+    done
+    if [ -n "$busy" ]; then
+        if [ -f "$DIR/$vmid.refused" ] && [ ! -L "$DIR/$vmid.refused" ]; then
+            printf 'pegaprox-ocfs2-vmlock: %s\n' "$(head -c 2048 -- "$DIR/$vmid.refused")" >&2
+        else
+            printf 'pegaprox-ocfs2-vmlock: VM %s was not started: another node holds %s\n' "$vmid" "$busy" >&2
+        fi
+        rm -f -- "$DIR/$vmid.refused"
+        exit 3
+    fi
+    rm -f -- "$DIR/$vmid.refused"
+    printf 'pegaprox-ocfs2-vmlock: the start guard of VM %s could not start its holder (exit %s: %s): the VM starts without it, and the next reconcile adopts it within a minute\n' \
+        "$vmid" "$rc" "$(said "${out%%$'\n'*}")" >&2
+    exit 0
+}
+
+# whether no other node holds the image $1 now; one that is not there is free
+free() {
+    local fd
+    if [ ! -f "$ROOT$1" ] || [ -L "$ROOT$1" ]; then return 0; fi
+    exec {fd}< "$ROOT$1" || return 0
+    if flock -x -n "$fd" 2>/dev/null; then exec {fd}<&-; return 0; fi
+    exec {fd}<&-
+    return 1
+}
+
+# --- the snippet ---------------------------------------------------------------------------
+
+bundle_of() {
+    local line n=0
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    while IFS= read -r line && [ "$n" -lt 3 ]; do
+        n=$((n + 1))
+        if [[ $line =~ $VERSION_RX ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
+    done < "$1"
+    return 1
+}
+
+# the snippet onto the datastore $1, where it is mounted here: written when it is missing or
+# one of an older node bundle; one PegaProx did not write stays, and so does a newer one
+snippet_put() {
+    local sid=$1 mp=/mnt/pve/$1 d f tmp have want
+    is_datastore "$sid" || return 1
+    mounted "$mp" || return 1
+    d=$ROOT$mp/snippets
+    f=$d/$SNIPPET
+    want=$(bundle_of "$SNIPPET_SRC") || { log "$SNIPPET_SRC is not there; no snippet for $sid"; return 1; }
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -m 0755 -- "$d" 2>/dev/null || true; fi
+    if ! root_only "$d"; then
+        log "$mp/snippets is no directory that root alone can change; the snippet is not written there"
+        return 1
+    fi
+    if [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] && cmp -s -- "$SNIPPET_SRC" "$f"; then return 0; fi
+    if [ -e "$f" ] || [ -L "$f" ]; then
+        if ! have=$(bundle_of "$f"); then
+            log "$mp/snippets/$SNIPPET was not written by PegaProx; it stays"
+            return 1
+        fi
+        [ "$have" -le "$want" ] || return 0
+    fi
+    tmp=$(mktemp "$d/.$SNIPPET.XXXXXX" 2>/dev/null) || { log "no temporary file in $mp/snippets"; return 1; }
+    if cp -- "$SNIPPET_SRC" "$tmp" && chmod 0755 -- "$tmp" && mv -f -T -- "$tmp" "$f"; then
+        log "the hookscript snippet is on $sid now"
+        return 0
+    fi
+    rm -f -- "$tmp"
+    log "the hookscript snippet could not be written to $sid"
+    return 1
+}
+
+snippets() {
+    local f sid rc=0
+    if [ "$#" -gt 0 ]; then
+        for sid; do snippet_put "$sid" || rc=1; done
+        return "$rc"
+    fi
+    for f in "$CONF_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        sid=${f##*/}; sid=${sid%.conf}
+        is_datastore "$sid" || continue
+        mounted "/mnt/pve/$sid" || continue
+        snippet_put "$sid" || true
+    done
+}
+
+# --- the reconcile ---------------------------------------------------------------------------
+
+# whether the holder unit of VM $1 runs or is on its way up or down
+has_holder() {
+    local st
+    st=$(systemctl is-active -- "$(unit_of "$1")" 2>/dev/null) || true
+    case $st in active|activating|deactivating|reloading) return 0 ;; esac
+    return 1
+}
+
+reconcile() {
+    local f vmid
+    local -a imgs=()
+    guard_on || exit 0
+    snippets || true
+    # what a holder that is gone left behind; one that runs writes its state again
+    for f in "$DIR"/*.state; do
+        [ -f "$f" ] || continue
+        vmid=${f##*/}; vmid=${vmid%.state}
+        if ! [[ $vmid =~ $VMID_RX ]] || ! has_holder "$vmid"; then rm -f -- "$f"; fi
+    done
+    for f in "$QEMU_RUN"/*.pid; do
+        [ -f "$f" ] || continue
+        vmid=${f##*/}; vmid=${vmid%.pid}
+        [[ $vmid =~ $VMID_RX ]] || continue
+        qemu_runs "$vmid" || continue
+        mapfile -t imgs < <(disks_of "$vmid" || true)
+        if [ "${#imgs[@]}" -eq 0 ] || [ -z "${imgs[0]}" ]; then continue; fi
+        if has_holder "$vmid"; then continue; fi
+        systemctl reset-failed -- "$(unit_of "$vmid")" >/dev/null 2>&1 || true
+        if start_holder "$vmid" adopt 30 "${imgs[@]}" >/dev/null 2>&1; then
+            log "VM $vmid runs here without a holder: one adopts its ${#imgs[@]} image(s)"
+        else
+            log "VM $vmid runs here without a holder, and none could be started"
+        fi
+    done
+}
+
+case ${1:-} in
+    hook) shift; hook "$@" ;;
+    hold) shift; hold "${1:-}" "${2:-}" ;;
+    reconcile) reconcile ;;
+    snippet) shift; snippets "$@" ;;
+    *) echo "usage: ocfs2-vmlock hook <vmid> <phase> | hold <vmid> take|follow|adopt | reconcile | snippet [<storeid>...]"
+       exit 2 ;;
+esac
