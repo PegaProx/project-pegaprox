@@ -104,6 +104,7 @@ _HEALTH_SECTIONS = (
     # a few thousand image names per datastore
     ('images', 30, 1024 * 1024, '_images'),
     ('qemu', 10, 256 * 1024, '_qemu'),
+    ('jfence', 5, 16384, '_jfence'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -157,7 +158,7 @@ PACKAGES = ('pve-manager', 'qemu-server', 'pve-qemu-kvm', 'libpve-storage-perl',
             'ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service',
          'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.timer', 'fstrim.timer',
-         'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer')
+         'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-jfence.service')
 O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_THRESHOLD',
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
 ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)')
@@ -278,6 +279,10 @@ FSCK_OWN_ERROR = (r'^([a-z_][a-z0-9_]*(\.[a-z0-9]+)?|journal recovery): '
 # how many of those lines the fsck status hands the job, each cut to this many characters
 FSCK_OWN_NAMED = 5
 FSCK_OWN_LINE_MAX = 200
+
+# the lines of /etc/pegaprox/ocfs2/jfence the node's journal fence reads at most; a longer
+# file is none it takes, and the fence stays on
+JFENCE_LINES = 20
 
 # what the next boot of a node needs of OCFS2 (modinfo resolves them through modules.dep)
 BOOT_MODULES = ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm',
@@ -593,7 +598,7 @@ _o2hb() {
 }
 _units() {
   local u e a l s x out rc
-  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.timer; do
+  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.timer pegaprox-ocfs2-jfence.service; do
     e=$(systemctl is-enabled "$u" 2>/dev/null); a=$(systemctl is-active "$u" 2>/dev/null)
     e=${e//[![:graph:]]/?}; a=${a//[![:graph:]]/?}
     printf 'unit %s %s %s\n' "$u" "${e:--}" "${a:--}"
@@ -1279,6 +1284,33 @@ _qemu() {
   done
   return 0
 }
+# MK Dec 2026 - the journal fence of the node: the lines of its switch file as the fence reads
+# them (one more than it takes), the marker it leaves when it fenced the node, and the boot the
+# node runs now, which tells a fence of this boot (one that did not take) from an earlier one
+_jfence() {
+  local d=/var/lib/pegaprox-ocfs2/ f=/etc/pegaprox/ocfs2/jfence l n=0
+  _v /proc/sys/kernel/random/boot_id
+  [[ $v =~ ^[0-9a-f-]{36}$ ]] || v=-
+  printf 'boot %s\n' "$v"
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    echo 'switch 1'
+    while IFS= read -r l || [ -n "$l" ]; do
+      n=$((n + 1))
+      [ "$n" -le %%JFENCE_LINES%% ] || break
+      l=${l:0:200}
+      printf 's %s\n' "${l//[![:print:]]/?}"
+    done < "$f"
+  else
+    echo 'switch 0'
+  fi
+  if [ -f "${d}ocfs2-jfence.marker" ] && [ ! -L "${d}ocfs2-jfence.marker" ] && _root_only "${d%/}"; then
+    echo 'marker 1'
+    _kv "${d}ocfs2-jfence.marker" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+  else
+    echo 'marker 0'
+  fi
+  echo 'done'
+}
 '''
 
 _FULL_FUNCS = r'''_signatures() {
@@ -1327,6 +1359,7 @@ def _filled(text):
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
                      ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS), ('QEMU_MAX', QEMU_MAX),
                      ('TAINT_BAD_PAGE', TAINT_BAD_PAGE), ('DLM_SLAB_LEAK', DLM_SLAB_LEAK),
+                     ('JFENCE_LINES', JFENCE_LINES + 1),
                      ('FSCK_OWN_ERROR', FSCK_OWN_ERROR),
                      ('LOCKSTATE_AWK', LOCKSTATE_AWK), ('QEMU_AWK', QEMU_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
@@ -3496,6 +3529,59 @@ def parse_qemu(sec):
     return _blank('ok', vms=vms, more=more)
 
 
+_BOOT_ID = re.compile(r'^[0-9a-f-]{36}\Z')
+
+
+def jfence_switch(lines):
+    """Whether the journal fence of a node is on, from the lines of /etc/pegaprox/ocfs2/jfence
+    as packaging/ocfs2/ocfs2-jfence reads them: off only for FORMAT=1 and FENCE=0, each once,
+    with nothing but empty lines and comments besides, in JFENCE_LINES lines at most."""
+    if len(lines) > JFENCE_LINES:
+        return True
+    got = {}
+    for ln in lines:
+        if ln == '' or ln.startswith('#'):
+            continue
+        key, sep, value = ln.partition('=')
+        if not sep or key not in ('FORMAT', 'FENCE') or key in got:
+            return True
+        got[key] = value
+    return not (got.get('FORMAT') == '1' and got.get('FENCE') == '0')
+
+
+@_defaults(boot_id=None, switch_file=None, switch=None, marker=None)
+def parse_jfence(sec):
+    """What the journal fence of the node reads and leaves: boot_id (the boot the node runs,
+    None when it could not be read), switch_file (bool: /etc/pegaprox/ocfs2/jfence is there),
+    switch (bool, as the fence reads that file; on without it) and marker ({KEY: value} of
+    /var/lib/pegaprox-ocfs2/ocfs2-jfence.marker, which the fence writes before it fences the
+    node: FORMAT, AT, BOOT, DEVICE, JOURNAL, MOUNTPOINT, STOREID, WWID, METHOD; None for none,
+    and for one in a directory another user than root can change)."""
+    lines, bad = _body(sec, parse_jfence.defaults)
+    if bad:
+        return bad
+    if len(lines) < 4 or lines[-1] != 'done' or lines.count('done') != 1 or not lines[0].startswith('boot '):
+        raise _Odd('the section did not end')
+    boot = lines[0][5:]
+    if boot != '-' and not _BOOT_ID.match(boot):
+        raise _Odd('boot id')
+    if lines[1] not in ('switch 0', 'switch 1'):
+        raise _Odd('switch')
+    k, text = 2, []
+    # an empty line comes as 's ', or as 's' where the way back dropped the blank
+    while lines[k] == 's' or lines[k].startswith('s '):
+        text.append(lines[k][2:])
+        k += 1
+    if (lines[1] == 'switch 0' and text) or lines[k] not in ('marker 0', 'marker 1'):
+        raise _Odd('marker')
+    rest = lines[k + 1:-1]
+    if lines[k] == 'marker 0' and rest:
+        raise _Odd('a marker without its file')
+    marker = _kv_files(['file marker'] + rest, ('file',))[('file', 'marker')] if lines[k] == 'marker 1' else None
+    return _blank('ok', boot_id=None if boot == '-' else boot, switch_file=lines[1] == 'switch 1',
+                  switch=jfence_switch(text) if lines[1] == 'switch 1' else True, marker=marker)
+
+
 PARSERS = {
     'host': parse_host, 'packages': parse_packages, 'modules': parse_modules,
     'cluster_conf': parse_cluster_conf, 'o2cb_conf': parse_o2cb_conf, 'configfs': parse_configfs,
@@ -3506,7 +3592,7 @@ PARSERS = {
     'net': parse_net, 'pp_conf': parse_pp_conf, 'hbwatch': parse_hbwatch, 'trim_state': parse_trim_state,
     'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
     'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
-    'hb_labels': parse_hb_labels, 'images': parse_images, 'qemu': parse_qemu,
+    'hb_labels': parse_hb_labels, 'images': parse_images, 'qemu': parse_qemu, 'jfence': parse_jfence,
 }
 
 

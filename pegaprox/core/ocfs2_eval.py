@@ -91,6 +91,12 @@ RECOVERY_MARGIN_S = 30
 # guest discard stays off on a new datastore until it has been proven under load and through
 # a node crash
 GUEST_TRIM_DEFAULT = False
+# the node scripts that bring the journal fence (pegaprox-ocfs2-jfence.service), its unit, and
+# how long a fence it left a marker of is a warning, then a note
+JFENCE_BUNDLE = 14
+JFENCE_UNIT = 'pegaprox-ocfs2-jfence.service'
+JFENCE_WARN_S = 24 * 3600
+JFENCE_NOTE_S = 7 * 24 * 3600
 # the key under which kmsg_items keeps, per node, the slab leak of ocfs2_dlm it saw in a boot
 KMSG_CARRY = 'kmsg'
 # and the end of the newest repair of a datastore of the domain it saw (orphans_repaired)
@@ -2153,7 +2159,8 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     the database keeps them (managed domains), 'managed' bool, 'pending' (an unfinished node or
     region change with 'job_running', 'old_set', 'new_set') | None,
     'datastores': [{'storeid', 'wwid', 'uuid', 'size_bytes', 'slots'?, 'localalloc_mb'?,
-    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}]}. now: the Unix time the age
+    'fill_limit_pct'?, 'mountpoint'? (default /mnt/pve/<storeid>)}], 'journal_fence'? (the switch
+    the nodes of a managed domain should run, None where it could not be read)}. now: the Unix time the age
     of a kernel message is told by, this host's clock by default (the nodes keep NTP time).
     carry, since, lists, maintenance and kernels: see Look.
 
@@ -2174,6 +2181,7 @@ def health(domain, probes, *, storages=None, guests=None, previous=None, cluster
     look.disks = disk_scan(guests, look.on_mounts) if guests is not None else None
     items.extend(kmsg_items(look))
     items.extend(_unit_items(look))
+    items.extend(jfence_items(look))
     items.extend(module_items(look))
     items.extend(_version_items(look))
     if look.readable:
@@ -2462,12 +2470,25 @@ def _slab_leak(look, n, k, count, last, span, seen):
 
 def _journal_items(look):
     """kmsg_journal_aborted: a node that aborted its journal of a datastore keeps its cluster
-    locks there until it is rebooted, and does not fence while its heartbeat runs on other
-    LUNs."""
+    locks there until it is rebooted. Its heartbeat runs on other LUNs, so o2cb does not fence
+    it; the journal fence of its node scripts does, while it is on and runs."""
     items = []
     for sid, by in sorted(journal_aborts(look).items()):
         for n, e in sorted(by.items()):
             at = e['at']
+            fence = jfence_state(look, n)
+            if fence == 'on':
+                way = (f"its heartbeat runs on other LUNs, so o2cb does not fence it, but its journal fence is on: "
+                       f"{n} fences itself as o2cb would, within seconds of the abort, and the others replay its "
+                       f"journal and go on. Still up, the fence did not take: migrate what can still move off {n}, "
+                       f"then reboot it")
+            else:
+                why = {'off': ', and its journal fence is off (ocfs2_journal_fence)',
+                       'stopped': ', and its journal fence does not run',
+                       'old': ', and its node scripts have no journal fence'}.get(fence, '')
+                way = (f"its heartbeat runs on other LUNs, so it does not fence{why}. Only a reboot of {n} releases "
+                       f"them: migrate what can still move off {n}, then reboot it; the others replay its journal "
+                       f"and go on")
             items.append(item(
                 'kmsg_journal_aborted', 'critical',
                 f"{n} aborted its journal of {sid}: {e['count']} kernel line(s) since its boot, the last "
@@ -2475,11 +2496,107 @@ def _journal_items(look):
                 f"file, a delete, a size change) could not reach the LUN, most likely because its paths of {sid} were "
                 f"gone when the queueing gave up. {n} cannot write metadata to {sid} any more and keeps every cluster "
                 f"lock it holds there, so the other nodes wait on the files and directories it touched, without "
-                f"limit; its heartbeat runs on other LUNs, so it does not fence. Only a reboot of {n} releases them: "
-                f"migrate what can still move off {n}, then reboot it; the others replay its journal and go on "
-                f"(Runbooks: A node aborted its journal). Last: {e['last'][:160]}",
+                f"limit; {way} (Runbooks: A node aborted its journal). Last: {e['last'][:160]}",
                 node=n, storage=sid, count=e['count'], at=at))
     return items
+
+
+def _bundle_of(p):
+    pp = (p or {}).get('pp_conf') or {}
+    v = ((pp.get('files') or {}).get('bundle.conf') or {}).get('VERSION') if pp.get('state') == 'ok' else None
+    return int(v) if isinstance(v, str) and v.isdigit() and len(v) <= 6 else None
+
+
+def jfence_state(look, n):
+    """What the journal fence of node n does about an aborted journal: 'on' (it fences the node),
+    'off' (its switch file says so), 'stopped' (its unit is not active), 'old' (node scripts
+    without it), or None where that cannot be told or the domain is not PegaProx's."""
+    p = look.readable.get(n)
+    if not look.managed or not p:
+        return None
+    v = _bundle_of(p)
+    if v is None:
+        return None
+    if v < JFENCE_BUNDLE:
+        return 'old'
+    units, jf = p.get('units') or {}, p.get('jfence') or {}
+    if units.get('state') != 'ok' or jf.get('state') != 'ok':
+        return None
+    if (units['units'].get(JFENCE_UNIT) or {}).get('active') != 'active':
+        return 'stopped'
+    return 'on' if jf['switch'] else 'off'
+
+
+def jfence_items(look):
+    """The journal fence of the nodes of a managed domain: journal_fence_fenced for a node that
+    left its marker (a warning for a day, then a note for a week; critical while it is of the
+    boot the node still runs, as the fence did not take), journal_fence_not_running for a node
+    whose unit is not active while the switch is on, and journal_fence_differs for a node whose
+    switch file says other than this PegaProx. Nodes with older node scripts are left to
+    scripts_outdated."""
+    items = []
+    if not look.managed:
+        return items
+    want = look.domain.get('journal_fence')
+    names = {ds.get('storeid') for ds in look.domain.get('datastores') or []}
+    for n, p in sorted(look.readable.items()):
+        v = _bundle_of(p)
+        if v is None or v < JFENCE_BUNDLE:
+            continue
+        jf = p.get('jfence') or {}
+        if jf.get('state') != 'ok':
+            look.unknown.append(_unknown(n, 'journal fence', jf.get('error')))
+            continue
+        if jf['marker'] is not None:
+            got = _jfence_marker(look, n, jf, names)
+            if got:
+                items.append(got)
+        units = p.get('units') or {}
+        if want is True and units.get('state') == 'ok':
+            u = units['units'].get(JFENCE_UNIT) or {}
+            if u.get('active') != 'active':
+                items.append(item('journal_fence_not_running', 'warning',
+                                  f"The journal fence of {n} does not run (its unit is "
+                                  f"{u.get('active') or 'not known to systemd'}): should {n} abort its journal of a "
+                                  f"datastore, it keeps its cluster locks there and the other nodes wait on them until "
+                                  f"someone reboots it. Restart {JFENCE_UNIT} on {n}, or update the node scripts.",
+                                  node=n))
+        if isinstance(want, bool) and jf['switch'] != want:
+            items.append(item('journal_fence_differs', 'warning',
+                              f"The journal fence is {'on' if want else 'off'} on this PegaProx (ocfs2_journal_fence), "
+                              f"but {'off' if want else 'on'} on {n}: \"Update node scripts\" writes it to the nodes.",
+                              node=n))
+    return items
+
+
+def _jfence_marker(look, n, jf, names):
+    """journal_fence_fenced of the marker the journal fence of node n left, None once it is
+    older than JFENCE_NOTE_S or cannot be read."""
+    m = jf['marker']
+    at = _whole(m.get('AT'))
+    if m.get('FORMAT') != '1' or at is None:
+        return None
+    sid = m.get('STOREID') if m.get('STOREID') in names else None
+    where = sid or str(m.get('MOUNTPOINT') or 'a datastore')[:80]
+    dev = str(m.get('DEVICE') or '?')[:32]
+    how = 'a panic' if m.get('METHOD') == 'panic' else 'a reset'
+    kw = {'node': n, 'at': at}
+    if sid:
+        kw['storage'] = sid
+    if jf['boot_id'] and m.get('BOOT') == jf['boot_id']:
+        return item('journal_fence_fenced', 'critical',
+                    f"{n} tried to fence itself at {_when(at)}, as its journal of {where} ({dev}) aborted, but it "
+                    f"still runs the same boot: the SysRq write did not take. It keeps its cluster locks on {where} "
+                    f"and the other nodes wait on them: migrate what can still move off {n}, then reboot it "
+                    f"(Runbooks: A node aborted its journal).", **kw)
+    age = look.now - at
+    if age >= JFENCE_NOTE_S:
+        return None
+    return item('journal_fence_fenced', 'warning' if age < JFENCE_WARN_S else 'info',
+                f"{n} fenced itself by {how} at {_when(at)}: its journal of {where} ({dev}) aborted, which leaves a "
+                f"node holding its cluster locks there, and the others replayed its journal once it was gone. Most "
+                f"likely its paths of {where} were lost while it wrote metadata there: look at its paths and the "
+                f"array before it takes load again (Runbooks: A node aborted its journal).", **kw)
 
 
 def journal_aborts(look):
