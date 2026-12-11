@@ -242,7 +242,8 @@ SHIPPED = {3: '0b34cba32edc34d5517e9434c4be675714765d454fcd66824d24044b84fc3e6e'
            10: '896aa33b53965e87e7b10947e2d2bca9abd06a45fe65b2d2bb47f2a9ac7b597e',
            11: 'ea2e8686f78650302c34171652f3ec895fd2272325ef955bafaadb475e8c7440',
            12: '19671fd5b44d6c2d4b0e3e0c7ee941238f8706c9d5289e0e88a7c942596ce7dd',
-           13: 'd442966b3a88e91c2f70b3491fd249bcc318b6ee0b9cf750f9b387c94c3398d3'}
+           13: 'd442966b3a88e91c2f70b3491fd249bcc318b6ee0b9cf750f9b387c94c3398d3',
+           14: '9cd49698e0cb0fc0bbcdf9856caf9cd0d86669d99dfe2e31724dffbba6b9c88c'}
 
 
 def test_a_changed_node_script_comes_with_a_new_version():
@@ -255,7 +256,7 @@ def test_a_changed_node_script_comes_with_a_new_version():
 
 def test_the_bundle_has_one_version_in_every_file_and_one_sha256():
     b = F.bundle()
-    assert b['version'] == 13
+    assert b['version'] == 14
     assert len(b['files']) == len(F.BUNDLE_FILES) and re.fullmatch(r'[0-9a-f]{64}', b['sha256'])
     for src, path, mode in F.BUNDLE_FILES:
         with open(os.path.join(F.packaging_dir(), src), 'rb') as fh:
@@ -304,12 +305,15 @@ def test_every_unit_a_node_runs_has_its_way_up_and_no_other_is_listed():
                    and 'Install' in _sections(s)}
     assert set(names) == installable
     assert dict(F.NODE_UNITS)['pegaprox-ocfs2-hbwatch.service'] == 'restart-on-update'
+    # the journal fence runs a script all the time as well: an update restarts it onto the new one
+    assert dict(F.NODE_UNITS)['pegaprox-ocfs2-jfence.service'] == 'restart-on-update'
     assert dict(F.NODE_UNITS)['pegaprox-ocfs2-trim.timer'] == 'enable-now'
     for u in ('pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-retry.service'):
         assert u in shipped and 'Install' not in _sections(u)
     # the new files reach the nodes with the rest of the bundle, with the modes the installer gives
     for path, mode in (('/usr/lib/pegaprox/ocfs2-hbwatch', 0o755), ('/usr/lib/pegaprox/ocfs2-fsck', 0o755),
-                       ('/usr/lib/pegaprox/ocfs2-trim', 0o755),
+                       ('/usr/lib/pegaprox/ocfs2-trim', 0o755), ('/usr/lib/pegaprox/ocfs2-jfence', 0o755),
+                       ('/etc/systemd/system/pegaprox-ocfs2-jfence.service', 0o644),
                        ('/etc/systemd/system/pegaprox-ocfs2-hbwatch.service', 0o644),
                        ('/etc/systemd/system/pegaprox-ocfs2-fsck@.service', 0o644),
                        ('/etc/systemd/system/pegaprox-ocfs2-trim.service', 0o644),

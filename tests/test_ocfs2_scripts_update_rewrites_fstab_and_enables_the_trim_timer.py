@@ -2,8 +2,8 @@
 jobs that set a domain up, tear it down and update its node scripts (core/ocfs2_flows.py):
 
   * an update writes the bundle with the fstab line of every datastore as this version
-    renders it (with X-fstrim.notrim) and the reclaim file; a node that has all of it answers
-    unchanged and counts as done
+    renders it (with X-fstrim.notrim), the reclaim file and the journal fence switch as it is
+    now; a node that has all of it answers unchanged and counts as done
   * after systemd reloaded, every unit of NODE_UNITS comes up as its mode says, the trim
     timer started and the heartbeat watch restarted onto the new script; a node where that
     fails is named, as is one the files did not reach
@@ -47,12 +47,23 @@ def test_an_update_writes_the_fstab_lines_and_the_reclaim_file_with_the_scripts(
         assert node.fstab['ocfsdata'] == F.fstab_line('ocfsdata', N.DATA, 4096), n
         assert node.fstab['ocfsdata'].endswith(',X-fstrim.notrim 0 0')
         assert node.files[F.RECLAIM_CONF] == F.reclaim_conf([{'storeid': 'ocfsdata'}])
+        assert node.files[F.JFENCE_CONF] == F.jfence_conf(True)
+
+
+def test_an_update_writes_the_journal_fence_as_the_switch_is_now(env):
+    ocfs2_state.save_switch(ocfs2_state.SWITCH_JOURNAL_FENCE, False)
+    p = plan(env, 'scripts-update', {})
+    assert F.JFENCE_CONF in [s for s in p.steps if s['id'] == 'files'][0]['text']
+    assert run_job(env, 'scripts-update', {})['state'] == 'done'
+    for n, node in env.c.nodes.items():
+        assert node.files[F.JFENCE_CONF] == F.jfence_conf(False), n
 
 
 def test_the_units_come_up_after_the_reload_with_the_watch_restarted(env):
     for node in env.c.nodes.values():
         node.units.pop('pegaprox-ocfs2-trim.timer', None)
         node.units.pop('pegaprox-ocfs2-hbwatch.service', None)
+        node.units.pop('pegaprox-ocfs2-jfence.service', None)
     row = run_job(env, 'scripts-update', {})
     assert row['state'] == 'done', row
     for n, node in env.c.nodes.items():
@@ -62,9 +73,14 @@ def test_the_units_come_up_after_the_reload_with_the_watch_restarted(env):
             calls.index('units:restart:pegaprox-ocfs2-hbwatch.service')
         assert node.units['pegaprox-ocfs2-trim.timer'] == ['enabled', 'active'], n
         assert node.units['pegaprox-ocfs2-hbwatch.service'] == ['enabled', 'active'], n
+        # the journal fence runs the new script as well
+        assert calls.index('units:enable:pegaprox-ocfs2-jfence.service') < \
+            calls.index('units:restart:pegaprox-ocfs2-jfence.service')
+        assert node.units['pegaprox-ocfs2-jfence.service'] == ['enabled', 'active'], n
     assert FL.units_refresh() == ['enable:pegaprox-ocfs2-san.service', 'enable:pegaprox-ocfs2-gate.service',
                                   'enable-now:pegaprox-ocfs2-retry.timer', 'enable:pegaprox-ocfs2-hbwatch.service',
-                                  'restart:pegaprox-ocfs2-hbwatch.service', 'enable-now:pegaprox-ocfs2-trim.timer']
+                                  'restart:pegaprox-ocfs2-hbwatch.service', 'enable:pegaprox-ocfs2-jfence.service',
+                                  'restart:pegaprox-ocfs2-jfence.service', 'enable-now:pegaprox-ocfs2-trim.timer']
 
 
 def test_nodes_that_have_it_all_answer_unchanged_and_are_done(env):
@@ -115,8 +131,10 @@ def test_a_new_domain_brings_every_unit_up_and_its_timers_once_o2cb_runs(fresh):
     for n, node in fresh.c.nodes.items():
         for unit, _mode in F.NODE_UNITS:
             assert node.units[unit][0] == 'enabled', (n, unit)
-        for unit in ('pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-hbwatch.service'):
+        for unit in ('pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-hbwatch.service',
+                     'pegaprox-ocfs2-jfence.service'):
             assert node.units[unit][1] == 'active', (n, unit)
+        assert node.files[F.JFENCE_CONF] == F.jfence_conf(True), n
         calls = [c[1] for c in fresh.c.called(node=n)]
         assert calls.index('units:enable-now:o2cb.service') < calls.index('units:enable-now:pegaprox-ocfs2-trim.timer')
 
@@ -137,8 +155,9 @@ def standing(db, monkeypatch):
     c.seed_domain(datastore=False)
     for node in c.nodes.values():
         node.units.update({'pegaprox-ocfs2-hbwatch.service': ['enabled', 'active'],
+                           'pegaprox-ocfs2-jfence.service': ['enabled', 'active'],
                            'pegaprox-ocfs2-trim.timer': ['enabled', 'active']})
-        node.install(F.manifest({F.RECLAIM_CONF: F.reclaim_conf([])})[0])
+        node.install(F.manifest({F.RECLAIM_CONF: F.reclaim_conf([]), F.JFENCE_CONF: F.jfence_conf(True)})[0])
     e = make_env(monkeypatch, c, storages=PLAIN)
     db_domain(datastore=False)
     return e
@@ -148,12 +167,14 @@ def test_a_teardown_stops_the_timers_first_and_releases_every_node_file(standing
     row = run_job(standing, 'domain-delete', {})
     assert row['state'] == 'done', row
     assert FL.units_down() == ['stop:pegaprox-ocfs2-trim.timer', 'disable:pegaprox-ocfs2-trim.timer',
+                               'stop:pegaprox-ocfs2-jfence.service', 'disable:pegaprox-ocfs2-jfence.service',
                                'stop:pegaprox-ocfs2-hbwatch.service', 'disable:pegaprox-ocfs2-hbwatch.service',
                                'stop:pegaprox-ocfs2-retry.timer', 'disable:pegaprox-ocfs2-retry.timer',
                                'disable:pegaprox-ocfs2-gate.service', 'disable:pegaprox-ocfs2-san.service']
     for n, node in standing.c.nodes.items():
         assert node.units['pegaprox-ocfs2-trim.timer'] == ['disabled', 'inactive'], n
         assert node.units['pegaprox-ocfs2-hbwatch.service'] == ['disabled', 'inactive'], n
+        assert node.units['pegaprox-ocfs2-jfence.service'] == ['disabled', 'inactive'], n
         assert not set(F.NODE_FILES) & {p for p in node.files if p in node.ledger}, n
-        assert F.RECLAIM_CONF not in node.files
+        assert F.RECLAIM_CONF not in node.files and F.JFENCE_CONF not in node.files
     assert ocfs2_state.list_domains(CID) == []
