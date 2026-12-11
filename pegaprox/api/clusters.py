@@ -226,14 +226,41 @@ def _added_already(pve_id, exclude=None):
 _adding = threading.Lock()
 
 
+def _caller_lists(cluster_id):
+    """Whether GET /api/clusters shows `cluster_id` to the caller: one of their tenant's
+    clusters (all without a list) with cluster.view, or one where they hold a VM ACL or a
+    pool grant. The rule of get_clusters for one cluster."""
+    user = build_authz_user(request.session.get('user', ''), request.session)
+    allowed = get_user_clusters(user)
+    if has_permission(user, 'cluster.view') and (allowed is None or cluster_id in allowed):
+        return True
+    from pegaprox.utils.rbac import load_vm_acls, acl_grants_user
+    name = user.get('username', '')
+    if any(acl_grants_user(acl, name) for acl in (load_vm_acls().get(cluster_id) or {}).values()):
+        return True
+    try:
+        return cluster_id in get_db().get_user_pool_clusters(name, user.get('groups', []))
+    except Exception:
+        return False
+
+
 def _already_added_refusal(manager, exclude=None):
     """409 when the cluster `manager` just connected to is added here already under
-    another entry, else None. An API token the connect made for it goes again."""
+    another entry, else None. An API token the connect made for it goes again.
+
+    MK Dec 2026 - the entry is named only to a caller the cluster list shows it to, as
+    also_added_as there. Any other, another tenant's say, refuses all the same without its
+    id or name."""
     same = _added_already(getattr(manager.config, 'pve_cluster_id', ''), exclude)
     if not same:
         return None
-    cid, name = same[0]
     _drop_minted_token(manager)
+    seen = [(cid, name) for cid, name in same if _caller_lists(cid)]
+    if not seen:
+        return jsonify({'error': 'This Proxmox VE cluster is added already, under an entry an '
+                                 'administrator can tell you about',
+                        'code': 'cluster_already_added'}), 409
+    cid, name = seen[0]
     return jsonify({'error': f"This Proxmox VE cluster is added already, as '{name}'",
                     'code': 'cluster_already_added',
                     'existing_cluster': {'id': cid, 'name': name}}), 409
@@ -268,8 +295,9 @@ _NOT_FROM_THE_BODY = ('paused', 'paused_by', 'paused_at', 'paused_note', 'pve_cl
 def add_cluster():
     """Add a new cluster
 
-    MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the
-    Proxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."""
+    MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the
+    cluster list shows the caller that entry, when the Proxmox VE cluster is configured
+    already: told by its cluster id (PVE 9.3+)."""
     data = request.json
 
     # Validate required fields
@@ -575,7 +603,8 @@ def reconfigure_cluster(cluster_id):
     Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.
 
     MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under
-    another entry, 409 CLUSTER_PAUSED while the cluster is paused.
+    another entry (existing_cluster where the caller sees that entry), 409 CLUSTER_PAUSED
+    while the cluster is paused.
     """
     # NS Jul 2026 (CodeAnt re-scan auth-bypass/IDOR) — cluster-scoped route was missing the tenant gate
     ok, err = check_cluster_access(cluster_id)
