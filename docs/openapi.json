@@ -57811,7 +57811,8 @@
                 "datastore-slots",
                 "dead-time",
                 "kernel-qualify",
-                "kernel-guard"
+                "kernel-guard",
+                "vm-guard"
               ]
             },
             "description": "The change to plan"
@@ -61134,6 +61135,94 @@
         "x-pegaprox-permissions": [
           "cluster.admin",
           "vm.migrate"
+        ]
+      }
+    },
+    "/api/clusters/{cluster_id}/ocfs2/vm-guard": {
+      "post": {
+        "operationId": "ocfs2.ocfs2_vm_guard_post",
+        "tags": [
+          "ocfs2"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "The job holds the claim and started: {success, job_id, job}. Before its first step it reads the plan again under the claim; where that plan changed since the digest, has refusals, asks for another typed text, or reaches a guest the caller lacks a permission on, the job ends failed with that reason (its plan step) and runs nothing"
+          },
+          "400": {
+            "description": "Bad request: a value the route does not take, or no digest of a plan (code consent_required)"
+          },
+          "401": {
+            "description": "Not authenticated, or the password does not confirm it"
+          },
+          "403": {
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off; the job ends failed where vm.config is missing on one of the VMs"
+          },
+          "404": {
+            "description": "Cluster not found"
+          },
+          "409": {
+            "description": "A job holds the claim (claim_held)"
+          },
+          "429": {
+            "description": "Too many password attempts from this account or address; try again in 5 minutes"
+          },
+          "500": {
+            "description": "The job could not be started, or the OCFS2 domains could not be read"
+          },
+          "503": {
+            "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
+          }
+        },
+        "summary": "Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none; a VM with a hookscript of its own keeps it",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "digest",
+                  "password"
+                ],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "digest of the plan agreed to"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "the caller's own password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "cluster.admin"
         ]
       }
     },

@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 14
+# PegaProx OCFS2 node bundle 15
 #
 # pegaprox-ocfs2-hbwatch.service: reads the disk heartbeat of every live region every 2 s
 # and keeps how long its write has been pending, because the status look of PegaProx comes

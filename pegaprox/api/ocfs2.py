@@ -82,6 +82,11 @@ The data path (core/ocfs2_datapath.py, core/ocfs2_clone.py, background/ocfs2_dri
   GET .../ocfs2/fast-clone[/<job>]              whether a VM can be cloned fast, and such a
                                                 job; vm.clone on the VM, the job for whoever
                                                 started it or a cluster.admin
+  POST .../ocfs2/vm-guard                       the hookscript of the VM start guard on every VM
+                                                with disks on the datastores that has none
+                                                (core/ocfs2_vmguard.py; a planned job: digest
+                                                and password; cluster.admin and vm.config on
+                                                each VM)
 
 The offline work on one datastore (core/ocfs2_offline.py), each a job with a plan like the
 others, cluster.admin and storage.config, the password and, for a repair or a slot change,
@@ -1859,6 +1864,22 @@ def ocfs2_guests_recover(cluster_id):
     if bad:
         return bad
     return _start(cluster_id, mgr, 'guests-recover', params, data)
+
+
+@bp.route('/api/clusters/<cluster_id>/ocfs2/vm-guard', methods=['POST'])
+@require_auth(perms=['cluster.admin'])
+def ocfs2_vm_guard(cluster_id):
+    """Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none; a VM with a hookscript of its own keeps it"""
+    data = _body()
+    if data is None:
+        return _bad('The request body must be a JSON object')
+    mgr, err = _writable(cluster_id)
+    if err:
+        return err
+    bad = _digest_given(data) or _password(data, 'guarding the VM starts on the datastores')
+    if bad:
+        return bad
+    return _start(cluster_id, mgr, 'vm-guard', {}, data, vet=_guests_vet(cluster_id, 'guests', ('vm.config',)))
 
 
 def _fast_clone_gate(cluster_id):

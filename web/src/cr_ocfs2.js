@@ -160,6 +160,18 @@
             snapshots_expose_writes: 'ocfs2CodeSnapshotsExpose',
             kernel_known_issue: 'ocfs2CodeKernelIssue',
             kq_known_issue: 'ocfs2CodeKernelIssue',
+            // the VM start guard: what the status finds, and what its plan says
+            vm_runs_twice: 'ocfs2CodeVmRunsTwice',
+            vm_start_unguarded: 'ocfs2CodeVmUnguarded',
+            vm_start_guard_not_running: 'ocfs2CodeVmGuardNotRunning',
+            vm_start_guard_waiting: 'ocfs2CodeVmGuardWaiting',
+            vm_start_guard_differs: 'ocfs2CodeVmGuardDiffers',
+            vm_start_own_hookscript: 'ocfs2CodeVmOwnHookscript',
+            vm_start_guard_off: 'ocfs2CodeVmGuardOff',
+            vm_guard_off: 'ocfs2CodeVmGuardOff',
+            vm_guard_nothing: 'ocfs2CodeVmGuardNothing',
+            vm_guard_left: 'ocfs2CodeVmGuardLeft',
+            no_snippet_storage: 'ocfs2CodeNoSnippetStorage',
         };
         // why a fast dead time is possible or not, as the status and the plans name it
         const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
@@ -448,6 +460,7 @@
             'dead-time': (f) => ({ dead_time: f.dead_time }),
             // the guests come back unless told not to, as the route has it
             'kernel-qualify': (f) => ({ node: f.node, kernel: f.kernel, soak_minutes: f.soak_minutes, return_guests: crOcFlag(f.return_guests !== false) }),
+            'vm-guard': () => ({}),
         };
 
         function crOcPlanParams(op, f) {
@@ -508,11 +521,13 @@
             'kernel-qualify': (f, a) => ({ method: 'POST', path: '/kernel-qualify', body: {
                 node: f.node, kernel: f.kernel, soak_minutes: f.soak_minutes, return_guests: f.return_guests !== false,
                 digest: a.digest, password: a.password } }),
+            'vm-guard': (f, a) => ({ method: 'POST', path: '/vm-guard', body: { digest: a.digest, password: a.password } }),
         };
         // the routes that always want the password again; the plan's confirm.password adds the rest
         const CR_OC_PASSWORD = ['domain-create', 'domain-delete', 'datastore-create', 'datastore-import', 'datastore-delete',
                                 'heartbeat-add', 'heartbeat-release', 'regions-apply', 'node-add', 'node-remove', 'node-dead',
-                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover', 'dead-time', 'kernel-qualify'];
+                                'datastore-grow', 'datastore-slots', 'datastore-fsck', 'guests-recover', 'dead-time', 'kernel-qualify',
+                                'vm-guard'];
 
         // the LUNs a write formats, in the order their WWIDs are typed: the datastore LUN and the
         // heartbeat LUNs of a new domain, the LUN of a new datastore or heartbeat LUN. null for
@@ -939,7 +954,7 @@
             'node-dead': 'ocfs2KindNodeDead', 'maint-leave': 'ocfs2KindMaintLeave', 'maint-rejoin': 'ocfs2KindMaintRejoin',
             'maint-packages': 'ocfs2KindMaintPackages', 'dead-time': 'ocfs2KindDeadTime', 'guests-recover': 'ocfs2KindGuestsRecover',
             'kernel-qualify': 'ocfs2KindKernelQualify', 'kernel-guard': 'ocfs2KindKernelGuard', 'aio-fix': 'ocfs2KindAioFix',
-            'guest-timeouts': 'ocfs2KindGuestTimeouts',
+            'guest-timeouts': 'ocfs2KindGuestTimeouts', 'vm-guard': 'ocfs2KindVmGuard',
         };
         const crOcKindWord = (t, kind) => (Object.prototype.hasOwnProperty.call(CR_OC_JOB_KIND, kind) ? t(CR_OC_JOB_KIND[kind]) : String(kind || ''));
 
@@ -949,7 +964,7 @@
             [/^(kernel|kq_|guard)/, 'ocfs2TopicKernel'],
             [/^(paths_|san_|multipath|mtu|o2net|iscsi|net)/, 'ocfs2TopicNetwork'],
             [/^(datastore_|preallocation|images_|snapshot|space_reclaim|fill|slots|fsck|lun_|journal|localalloc)/, 'ocfs2TopicDatastores'],
-            [/^(guest|aio|ha_|disk_)/, 'ocfs2TopicGuests'],
+            [/^(guest|aio|ha_|disk_|vm_)/, 'ocfs2TopicGuests'],
             [/^(node_|pve|cluster_|domain_|maint|scripts|packages)/, 'ocfs2TopicNodes'],
         ];
         function crOcTopic(code) {
@@ -1046,6 +1061,17 @@
 
         // the tabs a domain shows: Datastores, Nodes, Heartbeat and Health always, the others when
         // their section has something to show or to offer. o: { full, mine, gate, can }
+        // what the status look says of the VM start guard (core/ocfs2_vmguard.py): its lists for a
+        // cluster.admin, their counts for anybody else; null where the look has none
+        function crOcVmGuardOf(d) {
+            const views = d && d.views && typeof d.views === 'object' ? d.views : {};
+            const v = views.ocfs2_vmguard;
+            if (!v || typeof v !== 'object') return null;
+            const n = (x) => (Array.isArray(x) ? x.length : Number.isInteger(x) && x >= 0 ? x : 0);
+            return { on: v.switch === true ? true : v.switch === false ? false : null, guarded: n(v.guarded),
+                     unguarded: n(v.unguarded), running: n(v.running_unguarded), own: n(v.own), twice: n(v.twice) };
+        }
+
         function crOcTabList(d, o) {
             const can = (o && o.can) || {};
             const gate = (o && o.gate) || {};
@@ -1056,7 +1082,7 @@
             const kernels = (typeof crOcsKernelNodes === 'function' && !!crOcsKernelNodes(d)) || (can.kernels === true && full && d.managed === true)
                 || typeof (d && d.kernel_pin_guard) === 'boolean';
             const guests = (aio && (crOcList(aio.pending).length > 0 || crOcFixedByGuest(aio.fixed_recently).length > 0)) || hints.length > 0
-                || (mine && can.timeouts === true);
+                || (mine && can.timeouts === true) || (mine && !!crOcVmGuardOf(d));
             const settings = mine && ((!!d.options && typeof d.options === 'object')
                 || (gate.domain === true && !crOcList(d.datastores).filter(s => s.storeid).length));
             return ['oc-datastores', 'oc-nodes', 'oc-heartbeat', kernels && 'oc-kernels', guests && 'oc-guests', 'oc-health',
@@ -2606,6 +2632,7 @@
             'datastore-evacuate': { title: 'ocfs2EvacuateTitle', intro: 'ocfs2EvacuateIntro' },
             'node-add': { title: 'ocfs2AddNodeFinishTitle', intro: 'ocfs2ChangeFinishIntro' },
             'regions-apply': { title: 'ocfs2RegionsFinishTitle', intro: 'ocfs2ChangeFinishIntro' },
+            'vm-guard': { title: 'ocfs2VmGuardTitle', intro: 'ocfs2VmGuardIntro' },
         };
 
         // texts: { title, intro, warn } in place of CR_OC_SIMPLE's, for the same op in another case
@@ -3552,6 +3579,7 @@
             const Network = full ? crOcPart('CrOcNetwork') : null;
             const LockCell = full ? crOcPart('CrOcLockCell') : null;
             const Timeouts = mine ? crOcPart('CrOcGuestTimeouts') : null;
+            const vmGuard = mine ? crOcVmGuardOf(d) : null;
             const dead = crOcDeadTimeOf(d);
             const hb = crOcHeartbeat(d);
 
@@ -3898,6 +3926,22 @@
                             {!pending.length && aioFixed}
                             {Hints && <Hints {...part} />}
                             {Timeouts && <Timeouts {...part} />}
+                            {vmGuard && (
+                                <CrNcSection id={`oc-vmguard-${d.domain}`} title={t('ocfs2VmGuard')} desc={t('ocfs2VmGuardDesc')} data-cr-oc-vmguard={d.domain}
+                                    badge={vmGuard.running > 0 ? <CrBadge tone="warning">{vmGuard.running}</CrBadge> : null}
+                                    actions={gate.write && vmGuard.on === true && vmGuard.unguarded > 0 ? (
+                                        <CrButton icon={<Icons.Shield />} data-cr-oc-vmguard-go={d.domain}
+                                            onClick={() => onOpen({ kind: 'simple', op: 'vm-guard', form: {}, label: name })}>{t('ocfs2VmGuardButton')}</CrButton>
+                                    ) : null}>
+                                    <span className="cr-muted" data-cr-oc-vmguard-counts="">
+                                        {crFill(t('ocfs2VmGuardCounts'), { guarded: vmGuard.guarded, unguarded: vmGuard.unguarded,
+                                                                          running: vmGuard.running, own: vmGuard.own })}
+                                    </span>
+                                    {vmGuard.on === false && (
+                                        <CrNcState id={`oc-vmguard-off-${d.domain}`} kind="warning">{t('ocfs2VmGuardSwitchedOff')}</CrNcState>
+                                    )}
+                                </CrNcSection>
+                            )}
                         </div>
                     ))}
                     {panel('oc-health', (

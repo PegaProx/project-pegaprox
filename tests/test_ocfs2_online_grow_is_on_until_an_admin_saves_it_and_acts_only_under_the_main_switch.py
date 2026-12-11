@@ -38,9 +38,10 @@ def test_saved_off_it_stays_off_and_saved_on_it_stays_on(db):
 
 
 def test_the_other_switches_keep_their_defaults(db):
-    # the journal fence is on until saved too; it is the nodes' own (test_ocfs2_journal_fence_*)
+    # the journal fence and the VM start guard are on until saved too; they are the nodes' own
+    # (test_ocfs2_journal_fence_*, test_ocfs2_vm_start_guard_*)
     assert st.SWITCH_DEFAULTS == {st.SWITCH_ONLINE_REGIONS: True, st.SWITCH_ONLINE_GROW: True,
-                                  st.SWITCH_JOURNAL_FENCE: True}
+                                  st.SWITCH_JOURNAL_FENCE: True, st.SWITCH_VM_START_GUARD: True}
     assert st.switch_on(st.SWITCH_ENABLED) is False and st.switch_on(st.SWITCH_FAST_CLONE) is False
     from pegaprox.api.helpers import load_server_settings
     got = load_server_settings()

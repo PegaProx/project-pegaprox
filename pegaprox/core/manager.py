@@ -18003,6 +18003,12 @@ echo "AGENT_INSTALLED_OK"
                 
                 from pegaprox.background import guest_index
                 guest_index.drop(self.id, 'qemu', vmid)    # a guest that had the id before
+                # MK Dec 2026 - with its disks on an OCFS2 datastore, the hookscript of the VM start
+                # guard once the create ended; only root sets one, the token cannot ask for it here
+                from pegaprox.background import ocfs2_aio
+                if ocfs2_aio.may_have_ocfs2(self.id):
+                    from pegaprox.core import ocfs2_vmguard
+                    ocfs2_vmguard.guard_after(self.id, task_data.get('data'), vmid, 'create', mgr=self)
                 return {'success': True, 'vmid': vmid, 'task': task_data.get('data'), **sub,
                         **({'warnings': [warn]} if warn else {})}
             else:

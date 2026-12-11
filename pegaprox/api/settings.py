@@ -1708,7 +1708,8 @@ _OCFS2_SWITCH_LABELS = {ocfs2_state.SWITCH_ENABLED: 'OCFS2 datastores',
                         ocfs2_state.SWITCH_ONLINE_GROW: 'OCFS2 online grow',
                         ocfs2_state.SWITCH_ONLINE_REGIONS: 'OCFS2 online region changes',
                         ocfs2_state.SWITCH_FAST_CLONE: 'OCFS2 fast clone',
-                        ocfs2_state.SWITCH_JOURNAL_FENCE: 'OCFS2 journal fence'}
+                        ocfs2_state.SWITCH_JOURNAL_FENCE: 'OCFS2 journal fence',
+                        ocfs2_state.SWITCH_VM_START_GUARD: 'OCFS2 VM start guard'}
 
 
 def _ocfs2_switch_changes(data, settings):

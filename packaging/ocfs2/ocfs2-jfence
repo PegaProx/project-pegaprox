@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 14
+# PegaProx OCFS2 node bundle 15
 #
 # pegaprox-ocfs2-jfence.service: fences this node once JBD2 aborted its journal of an OCFS2
 # cluster mount, as o2cb fences a node whose heartbeat failed. The kernel panics a cluster

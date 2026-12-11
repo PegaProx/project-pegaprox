@@ -54,9 +54,10 @@ TASK_WAIT = 120
 TASK_EVERY = 2
 CI_KEYS = ('ciuser', 'cipassword', 'sshkeys', 'ipconfig0', 'ipconfig1', 'nameserver', 'searchdomain')
 # what a clone never takes over from its source; the disks go in with the attach. vmgenid:
-# Proxmox VE lets only root set it and gives every new VM one of its own
+# Proxmox VE lets only root set it and gives every new VM one of its own. hookscript: only root
+# sets one too; the VM start guard gives the clone its own once it is there (ocfs2_vmguard)
 DENY = frozenset(('digest', 'lock', 'parent', 'snaptime', 'vmstate', 'template', 'meta', 'runningmachine',
-                  'runningcpu', 'vmgenid'))
+                  'runningcpu', 'vmgenid', 'hookscript'))
 LATER = frozenset(('boot', 'bootdisk'))
 _UNUSED = re.compile(r'^unused[0-9]{1,3}\Z')
 _NET = re.compile(r'^net[0-9]{1,2}\Z')
@@ -614,6 +615,16 @@ def _run(run, ctx):
         if bad:
             return end('partial', f'VM {newid} reads otherwise than made ({bad}); it is left as it is', 'verify')
         run.log('verify', 'ok', 'Volumes, aio and MACs read back as made')
+        # the clone is there whatever this says: the status lists a VM without the hookscript
+        from pegaprox.core import ocfs2_vmguard
+        try:
+            got = ocfs2_vmguard.guard_vm(mgr, cid, newid, 'fast clone')
+        except Exception as e:
+            got = f'failed ({type(e).__name__})'
+        run.log('guard', 'ok' if got in ('set', 'already', 'skipped') else 'failed',
+                {'set': 'The hookscript of the VM start guard is set', 'already': 'It has the hookscript of the VM '
+                 'start guard', 'skipped': 'The VM start guard is off or does not reach it'}.get(
+                    got, f'The hookscript of the VM start guard is not set ({got}); "Guard VM starts" sets it'))
         end('done', '')
     except nodejobs.StepFailed as e:
         if made:

@@ -1654,6 +1654,12 @@ def _attach_pve_volumes(tgt_mgr, task, new_vmid, volumes):
                                  f"and its volumes ({', '.join(v['vol_id'] for v in volumes)}) are left in place: "
                                  f"{'; '.join(failed)}")
         return False
+    # MK Dec 2026 - on an OCFS2 datastore the VM gets the hookscript of the VM start guard
+    try:
+        from pegaprox.core import ocfs2_vmguard
+        ocfs2_vmguard.guard_soon(cid, new_vmid, 'import', mgr=tgt_mgr)
+    except Exception as e:
+        logger.warning(f"VM start guard of VM {new_vmid} not started: {e}")
     return True
 
 

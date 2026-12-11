@@ -301,6 +301,56 @@ panic), flushed to disk, so the status can name the fence after the reboot
 whatever touches the dead device hangs. ext4 and the other filesystems print the same JBD2
 line, and a local OCFS2 mount (`heartbeat=none`) holds no cluster lock: neither is fenced for.
 
+### The VM start guard
+
+VMFS keeps a VM on one host with its locks on the disk. On OCFS2 nothing on the disk did:
+QEMU locks its images with `fcntl`, and with the o2cb stack those locks stay on the node that
+takes them (o2cb has no cluster lock for them), so a second node that starts the same VM sees
+no lock and writes the same images. `flock` is different: on o2cb it goes through the lock
+manager and every node of the domain sees it. Node bundle 15 uses that (switch
+`ocfs2_vm_start_guard`, on by default).
+
+Each VM with disks on a datastore gets a hookscript, the snippet
+`<storeid>:snippets/pegaprox-ocfs2-vmlock.sh` on one of its datastores, which every node keeps
+there from its node scripts. At the start of the VM the snippet runs
+`/usr/lib/pegaprox/ocfs2-vmlock` on that node, which starts a holder for the VM
+(`pegaprox-ocfs2-vmlock-<vmid>.service`, a unit of its own). The holder opens each image of the
+VM read-only and takes `flock` on it, waiting at most 10 s per image, and only then lets the
+start go on. Where another node holds an image, the start is refused and the task log names
+the images; HA tries again (the status wants a `max_restart` of 2 or more on the datastores
+already). The holder keeps the images while the VM runs here and lets go once its QEMU is gone,
+or did not come up within 60 s; it reads the disks of the VM every 30 s and takes one plugged in
+later. Its `flock` does not get in the way of QEMU's own locks.
+
+A live migration does not wait for it: on the target the holder follows. It takes the images
+once the config of the VM is on the target and the source let go of them, which it does a
+second or two after its QEMU quit. A node that crashed holding an image keeps it until the
+others evicted it (the dead time): on two test nodes with a dead time of 60 s the other node
+got the lock 63 s after the crash, right after the eviction. A start inside that time is refused, and HA's next try goes
+through.
+
+`pegaprox-ocfs2-vmlock.timer` runs a reconcile a minute after the boot and every minute: a
+VM that runs on the node without a holder (started before the guard, or without its
+hookscript) gets one that adopts it. That holder never refuses or stops anything: an image
+another node holds is a VM that runs twice, which it writes down and logs as critical, and the
+status names it (`vm_runs_twice`). The reconcile also puts the snippet on every datastore
+mounted on the node, and replaces one of an older node bundle.
+
+Only the VM's own images count (`images/<vmid>/` on a datastore): the base image of a linked
+clone and a disk of another VM are shared by design. Containers are not guarded. A VM with a
+hookscript of its own keeps it and is not guarded, as Proxmox VE runs one hookscript per VM
+(`vm_start_own_hookscript`); call `/usr/lib/pegaprox/ocfs2-vmlock hook <vmid> <phase>` from
+yours to guard it, and stop its start where that exits with 3. A node with an older node
+bundle, or whose guard fails, starts the VM all the same.
+
+**Guard VM starts** (`POST .../vm-guard`, a plan with the password, cluster.admin and
+`vm.config` on each VM) gives every VM with disks on the datastores the hookscript where it has
+none, after letting the storages take `snippets` as well. Only root may set a hookscript, so
+PegaProx sets it over its node login (`qm set --hookscript` with the digest of the config it
+read), never with the API token. A VM PegaProx creates, clones (also by Fast clone), imports or
+moves onto a datastore gets it by itself once the task ended, while both switches are on; one
+whose disks moved to another datastore gets the snippet of that one.
+
 ### Locks, journals and the local alloc window
 
 Locks are held by the o2dlm lock manager over o2net. Each node that mounts a datastore
@@ -440,7 +490,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 14`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 15`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -451,12 +501,15 @@ units carry the line `PegaProx OCFS2 node bundle 14`. A file that existed before
 | `/etc/pegaprox/ocfs2/bundle.conf` | the version of the node scripts |
 | `/etc/pegaprox/ocfs2/reclaim` | the datastores whose daily trim is off |
 | `/etc/pegaprox/ocfs2/jfence` | whether a node whose journal of a datastore aborted fences itself (`ocfs2_journal_fence`) |
+| `/etc/pegaprox/ocfs2/vmlock` | whether the VM start guard holds the images of the VMs that run on the node (`ocfs2_vm_start_guard`) |
 | `/etc/pegaprox/ocfs2/<storeid>.conf` | one per datastore: WWID, UUID, mountpoint, size, an offline hold |
 | `/usr/lib/pegaprox/ocfs2-san`, `/usr/lib/pegaprox/ocfs2-mount`, `/usr/lib/pegaprox/ocfs2-gate`, `/usr/lib/pegaprox/ocfs2-retry` | the boot scripts |
 | `/usr/lib/pegaprox/ocfs2-hbwatch`, `/usr/lib/pegaprox/ocfs2-jfence`, `/usr/lib/pegaprox/ocfs2-fsck`, `/usr/lib/pegaprox/ocfs2-trim`, `/usr/lib/pegaprox/ocfs2-apt-hook` | heartbeat watch, journal fence, filesystem check, daily trim, apt guard |
+| `/usr/lib/pegaprox/ocfs2-vmlock`, `/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh` | the VM start guard and the hookscript snippet it copies onto the datastores (`/mnt/pve/<storeid>/snippets/pegaprox-ocfs2-vmlock.sh`) |
 | `/etc/systemd/system/pegaprox-ocfs2-san.service`, `/etc/systemd/system/pegaprox-ocfs2@.service`, `/etc/systemd/system/pegaprox-ocfs2-gate.service` | the boot units |
 | `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
 | `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-jfence.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, fence, check and trim units |
+| `/etc/systemd/system/pegaprox-ocfs2-vmlock.service`, `/etc/systemd/system/pegaprox-ocfs2-vmlock.timer` | the reconcile of the VM start guard, every minute |
 | `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, starts its heartbeat only once the node is up for longer than the dead time, checks its regions |
 | `/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf` | only while a job stops o2cb: lifts the refusal, removed right after the stop |
 | `/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf` | an empty stop, in case ocfs2.service is unmasked |
@@ -497,6 +550,7 @@ along, except for the records of what stays on the node:
 | `/var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
 | `/var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
 | `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
+| `/run/pegaprox-ocfs2/vmlock/<vmid>.state` | what the holder of a VM holds, waits for or finds held elsewhere | removed by its holder when it lets go, by the reconcile when a holder left it, at the latest by the next boot |
 | `/var/lib/pegaprox-ocfs2/ocfs2-jfence.marker` | the last time the journal fence fenced the node: when, in which boot, the device, the datastore, reset or panic | removed |
 | `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
 | `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
@@ -1280,7 +1334,11 @@ someone saves it as well, and it is the nodes' own: PegaProx writes it to
 scripts**), and the nodes act on it by themselves. A change reaches a domain with its next
 **Update node scripts**, which needs `ocfs2_enabled`; until then the status names each node
 that runs otherwise (`journal_fence_differs`). A node without the file, or with one it cannot
-read, fences.
+read, fences. `ocfs2_vm_start_guard` is the nodes' own in the same way, on until someone saves
+it, in `/etc/pegaprox/ocfs2/vmlock`: switched off there, the hookscripts do nothing, no holder
+starts and the ones that run let go within 30 s (`vm_start_guard_differs` names a node that
+runs otherwise). PegaProx sets the hookscript on new VMs only while it and `ocfs2_enabled` are
+on.
 
 | Switch | What it allows |
 |---|---|
@@ -1289,6 +1347,7 @@ read, fences.
 | `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_fast_clone` | clones by reflink, on top of `ocfs2_enabled` |
 | `ocfs2_journal_fence` | a node whose journal of a datastore aborted fences itself ([A node aborted its journal](#a-node-aborted-its-journal)); on until someone saves it, it reaches the nodes with their node scripts |
+| `ocfs2_vm_start_guard` | a VM with disks on a datastore runs on one node at a time ([The VM start guard](#the-vm-start-guard)); on until someone saves it, it reaches the nodes with their node scripts |
 
 With `ocfs2_enabled` off, PegaProx writes nothing to the nodes for OCFS2 and formats
 nothing. Mounted datastores stay mounted, the nodes keep booting with them, and the status,
@@ -1328,7 +1387,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 14`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 15`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -1929,6 +1988,7 @@ reason (its `plan` step) and nothing of it runs.
 | `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone |
 | `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
 | `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate` on every guest |
+| `POST /api/clusters/{cluster_id}/ocfs2/vm-guard` | cluster.admin | yes | Switch; `vm.config` on every VM it gives the hookscript |
 | `GET /api/clusters/{cluster_id}/ocfs2/fast-clone` | vm.clone | no | `vm.clone` on the VM; answers `fast_clone_off` while that switch is off |
 | `GET /api/clusters/{cluster_id}/ocfs2/fast-clone/{job_id}` | vm.clone | no | Whoever started the job, or `cluster.admin` |
 | `GET /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/locks` | cluster.admin | no | `?node=`; logs in to that node and the lock masters |
@@ -1942,7 +2002,7 @@ reason (its `plan` step) and nothing of it runs.
 | `POST /api/clusters/{cluster_id}/ocfs2/domain/kernel-pin-guard` | Admin role | yes | Database only; the guard pins only with the switch on; audited |
 | `GET /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config | no | `vm.config` on every guest it reads |
 | `POST /api/clusters/{cluster_id}/ocfs2/guest-timeouts` | cluster.admin, vm.config, vm.console | yes | Switch; `vm.config` and `vm.console` on every guest |
-| `POST /api/settings/server` with an `ocfs2_*` key | Admin role, no tenant and no cluster limit | no | The four switches; refused with 403 `OCFS2_ADMIN_ONLY` otherwise |
+| `POST /api/settings/server` with an `ocfs2_*` key | Admin role, no tenant and no cluster limit | no | The OCFS2 switches; refused with 403 `OCFS2_ADMIN_ONLY` otherwise |
 <!-- /permissions -->
 
 ## Status codes
@@ -2133,7 +2193,7 @@ critical links to its runbook.
 | `snapshots_expose_writes` | critical or warning | VMs with internal snapshots have qcow2 disks on a datastore: while a snapshot exists their images grow at their end again, also with `metadata`, which the current kernels can lose writes of; critical while such a guest runs with cache none or directsync. Storages with volume chains are not counted. | Delete the snapshots you do not need ([Disk images that still grow](#disk-images-that-still-grow)). |
 | `snapshots_internal` | info | A storage keeps snapshots inside the qcow2. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
 | `snapshots_volume_chain` | info | A storage keeps snapshots as volume chains. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
-| `storage_content_unsupported` | warning | A storage on a datastore takes more than images. | Set its content to images. |
+| `storage_content_unsupported` | warning | A storage on a datastore takes more than images and the snippets of the VM start guard. | Set its content to images and snippets. |
 | `storage_disabled` | info | A storage on a datastore is disabled; its disks are checked once it is enabled. | Nothing. |
 | `storage_falloc_chain` | warning | A storage preallocates and keeps snapshots as volume chains: each snapshot can reserve the whole size again. | Set preallocation metadata on it. |
 | `storage_mountpoint_wrong_path` | warning | A storage below a mount waits for the wrong mountpoint and never becomes active. | Set `is_mountpoint` to the datastore mount. |
@@ -2156,6 +2216,13 @@ critical links to its runbook.
 | `trim_overdue` | warning | Freed space of a datastore was not returned to the array for more than three days. | [Discard and the daily trim](#discard-and-the-daily-trim). |
 | `trim_timer_missing` | warning | No domain node has `pegaprox-ocfs2-trim.timer` enabled. | Update node scripts. |
 | `trim_unsupported` | info | The LUN takes no UNMAP: the array keeps what is freed. | Nothing. |
+| `vm_runs_twice` | critical | A VM runs on two nodes and is not being migrated, or the VM start guard of the node that runs it finds an image of it held by another node. Two QEMUs on the same images destroy them. | [A VM runs on two nodes](#a-vm-runs-on-two-nodes) |
+| `vm_start_guard_differs` | warning | The VM start guard is switched otherwise on a node than in this PegaProx (`ocfs2_vm_start_guard` against `/etc/pegaprox/ocfs2/vmlock`). | Update node scripts ([Switch it on](#switch-it-on)). |
+| `vm_start_guard_not_running` | warning | The reconcile of the VM start guard does not run on a node (`pegaprox-ocfs2-vmlock.timer`), or a node runs VMs with disks on the datastores without a holder for more than 3 minutes. | Start the timer, or update node scripts; look at the journal of `pegaprox-ocfs2-vmlock.service` on that node. |
+| `vm_start_guard_off` | info | The VM start guard is switched off: nothing keeps a VM on the datastores from a start on a second node while it runs. | Switch it on ([Switch it on](#switch-it-on)). |
+| `vm_start_guard_waiting` | warning | The holder on the target of a migration still waits 2 minutes after the config came over: the source node holds the images, so the VM may still run there too. | [A VM runs on two nodes](#a-vm-runs-on-two-nodes) |
+| `vm_start_own_hookscript` | info | VMs with disks on the datastores have a hookscript of their own and are not guarded. | Call the guard from that hookscript ([The VM start guard](#the-vm-start-guard)). |
+| `vm_start_unguarded` | warning | VMs with disks on the datastores run without the hookscript of the VM start guard: their node holds their disks, but a start on another node is not refused. | **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `volume_chain_needs_pve9` | warning | A storage with volume chains is offered on a node below Proxmox VE 9. | Update that node, or limit the storage. |
 | `volumes_without_guest` | info | Volumes on the datastores belong to no guest. | Delete them if nobody needs them. |
 <!-- /status-codes -->
@@ -2386,6 +2453,31 @@ again once its paths are back. **Do not:** unmount by hand on that node or wait 
 recover: it cannot write back what its locks cover, so nothing but the reboot lets them go.
 **Check:** `kmsg_journal_aborted` is gone after the reboot, the datastore answers on every
 node, no `lock_wait_long` left.
+
+### A VM runs on two nodes
+
+**Shows as:** `vm_runs_twice` (critical): the VM, the nodes that run it and the images another
+node holds. On the node whose holder found an image held elsewhere, the journal of
+`pegaprox-ocfs2-vmlock-<vmid>.service` says "it runs twice" once per image. A
+`vm_start_guard_waiting` names a migration whose target still waits for its source.
+
+**Happens:** a VM was started on a second node while it ran on the first: by hand
+(`qm start` after its config was moved), by HA after a fence that did not take, or on a VM
+without the hookscript of the VM start guard, which nothing refuses. QEMU's own image locks do
+not reach the other nodes on o2cb. With the guard on and the hookscript in place, a second start
+is refused instead ([The VM start guard](#the-vm-start-guard)); what remains are VMs without it
+and the reconcile's adopt, which writes the conflict down and never stops a VM by itself.
+
+**Do:** right away, stop the VM on the node that should not run it, with `qm stop <vmid>` there
+(a hard stop: a shutdown waits on the guest while both write). Which node should run it is
+the one its config is on (`/etc/pve/nodes/<node>/qemu-server/<vmid>.conf`). Then check the
+disks: `qemu-img check` on each qcow2 while the VM is off, and a filesystem check in the guest.
+Restore from a backup where they are damaged. Give the VM the hookscript (**Guard VM starts**).
+For a waiting migration: on the source node `qm list` shows whether the VM still runs there;
+stop it there if it does, otherwise stop its holder there
+(`systemctl stop pegaprox-ocfs2-vmlock-<vmid>`). **Do not:** start the VM again on either node
+before the other copy is gone. **Check:** `vm_runs_twice` is gone, and on the node that runs it
+`/run/pegaprox-ocfs2/vmlock/<vmid>.state` says `STATE=holding` and `BUSY_COUNT=0`.
 
 ### A region LUN or an array is gone
 
@@ -3190,7 +3282,11 @@ cut off; what it read until then is in the section.
 - 255 slots per datastore at most, fixed at format time and raised offline.
 - A datastore is one whole LUN, up to 4 PiB (2^32 clusters of 1 MiB). It grows, it never
   shrinks.
-- Images only: no containers, no ISO images, no backups on a datastore.
+- Images only: no containers, no ISO images, no backups on a datastore; the snippets of the
+  VM start guard are the one other content.
+- The VM start guard covers VMs, not containers, and not a VM with a hookscript of its own.
+  A start waits up to 10 s per image another node holds and is then refused; after a node
+  crash that lasts until the others evicted it.
 - No LVM or partition below; NVMe namespaces only through dm-multipath; o2net on IPv4.
 - The dead time is 20 s to 120 s; the standard one is 60 s at least.
 - A fill limit of 80 to 95 %, default 90. The Proxmox VE GUI and CLI pass by the fill lock,
@@ -3233,7 +3329,7 @@ the speed figures in this guide come from a nested lab and are ratios only.
 | Hosts | as the ESXi limits say | 3 to 8 per domain, one domain per cluster |
 | Guests per volume | no fixed number of its own | no fixed number; all of them share the stall after a node crash, so several smaller datastores keep it smaller |
 | Out of space | a VM on a thin disk is paused with a question | PegaProx locks its own disk operations at the fill limit; at 100 % QEMU pauses the writing guests (in the lab with pause on error on: it went on after a resume once space was freed) |
-| Starting a VM twice | prevented by file locks | not prevented on disk: Proxmox VE config ownership and HA fencing only |
+| Starting a VM twice | prevented by file locks | refused by the VM start guard: a `flock` on each image of a running VM, which every node sees, taken before the start; after a host crash the start waits until the others evicted it (HA tries again). Containers and VMs with a hookscript of their own are not covered |
 | Disk timeout in the guest | raised by the guest tools | read and set through the QEMU guest agent |
 | Filesystem check | an offline check of the metadata | Check filesystem: offline on every node, `fsck.ocfs2` on one |
 | Boot without the manager | yes | yes, units on the nodes |
@@ -3264,10 +3360,12 @@ disks can take minutes.
 
 ### No image locking
 
-QEMU on Proxmox VE does not lock a running VM's disk image, on any storage: in the lab a
-second writer opened the qcow2 of a running VM from the same node and from another node.
-Double starts are prevented only by Proxmox VE's config ownership and HA fencing, on OCFS2
-exactly as on other storages. `shared 1` is no lock.
+QEMU on Proxmox VE does not lock a running VM's disk image across nodes: in the lab a second
+writer opened the qcow2 of a running VM from the same node and from another node. Its own
+locks are `fcntl` locks, which o2cb keeps on the node. Proxmox VE itself prevents double
+starts only by its config ownership and HA fencing. On the datastores the VM start guard of
+PegaProx adds a lock every node sees ([The VM start guard](#the-vm-start-guard)). `shared 1`
+is no lock.
 
 ### Mixed Proxmox VE versions and HA
 
@@ -3314,7 +3412,7 @@ failed, and its `plan` step says why. The jobs are under `GET .../ocfs2/jobs` an
 `heartbeat-release`, `regions-apply`, `node-add`, `node-remove`, `node-dead`,
 `datastore-rescan`, `datastore-grow`, `datastore-evacuate`, `maint-leave`, `maint-rejoin`,
 `maint-packages`, `guests-recover`, `datastore-fsck`, `datastore-slots`, `dead-time`,
-`kernel-qualify`, `kernel-guard` (started by PegaProx itself)
+`kernel-qualify`, `kernel-guard` (started by PegaProx itself), `vm-guard`
 <!-- /ops -->
 
 The query and body of each route, and every answer it gives, are in the API reference

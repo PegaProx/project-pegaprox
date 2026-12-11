@@ -2858,6 +2858,8 @@
             { key: 'ocfs2_fast_clone', label: 'srvOcfs2FastClone', hint: 'srvOcfs2FastCloneHint' },
             // the nodes act on this one themselves: with the main switch off it only stops reaching them
             { key: 'ocfs2_journal_fence', label: 'srvOcfs2JFence', hint: 'srvOcfs2JFenceHint', idle: 'srvOcfs2JFenceIdle' },
+            // so does the VM start guard; PegaProx sets its hookscript on new VMs only under the main switch
+            { key: 'ocfs2_vm_start_guard', label: 'srvOcfs2VmGuard', hint: 'srvOcfs2VmGuardHint', idle: 'srvOcfs2VmGuardIdle' },
         ];
         // a stored true is on and anything else off, as the server reads them
         function ocfs2SwitchesRead(settings) {

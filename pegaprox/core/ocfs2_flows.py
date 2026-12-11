@@ -69,6 +69,7 @@ _OP_MODULES = (
     'pegaprox.core.ocfs2_offline',
     'pegaprox.core.ocfs2_deadtime',
     'pegaprox.core.ocfs2_kq',
+    'pegaprox.core.ocfs2_vmguard',
 )
 _OP_MODULE_NAMES = ('OPS', 'PLANS', 'RUNNERS', 'PARAMS', 'BLOCKERS', 'NO_PASSWORD')
 # heartbeat LUNs a new domain may bring besides its first datastore LUN
@@ -117,6 +118,8 @@ AIO_TEXT = ('Disks on OCFS2 over multipath fail with io_uring once their qcow2 g
             'disks it creates there aio=native, and the status lists every other disk that still runs '
             'io_uring until it is switched and the VM stopped and started.')
 PLAN_CHANGED = 'The state changed since the plan was made: make a new plan'
+# what PegaProx makes the storage of a datastore take
+STORAGE_CONTENT = 'images,snippets'
 TYPED_WRONG = 'typed: what the plan asks you to type, in its order'
 # what Proxmox VE itself makes qcow2 disks with on a directory: each image has its full length
 # from the start, which keeps the guests clear of the kernel issue of growing images
@@ -1357,6 +1360,9 @@ def _references(mgr, reads, nodes, sids, storages):
         if got is None and not ocfs2_eval.storage_disabled(entry):
             items.append(_item('refs_unreadable', 'refusal', f'The content of the storage {sid} could not be read.'))
         for v in got or ():
+            # the hookscript of the VM start guard is the nodes' own copy; a VM that names it is a guest that uses it
+            if v.get('content') == 'snippets' and v.get('volid') == f'{sid}:snippets/{ocfs2_files.SNIPPET}':
+                continue
             if v.get('content') in ('images', 'rootdir', 'iso', 'vztmpl', 'backup', 'snippets', 'import'):
                 found['volumes'].append(str(v.get('volid'))[:200])
     if found['volumes']:
@@ -1683,8 +1689,8 @@ def _plan_scripts(p, reaches):
                                       for n, st in sorted(have.items())})
     if todo:
         p.step('files', f"Write node scripts {b['version'] if b else '?'}, the fstab line of every datastore, "
-                        f"{ocfs2_files.RECLAIM_CONF} and {ocfs2_files.JFENCE_CONF} on {', '.join(todo)}; nothing is "
-                        f"remounted")
+                        f"{ocfs2_files.RECLAIM_CONF}, {ocfs2_files.JFENCE_CONF} and {ocfs2_files.VMLOCK_CONF} on "
+                        f"{', '.join(todo)}; nothing is remounted")
         p.step('reload', 'Reload systemd on those nodes')
         p.step('units', 'Enable ' + ', '.join(u for u, _m in ocfs2_files.NODE_UNITS) + ' there; restart '
                + ', '.join(u for u, m in ocfs2_files.NODE_UNITS if m == 'restart-on-update') + ' to run the new script')
@@ -2293,6 +2299,7 @@ def run_domain_create(run, plan):
         b = plan.ctx['bundle']
         files = ocfs2_files.bundle_files(b)
         files.update(jfence_file())
+        files.update(vmlock_file())
         base = ocfs2_files.cluster_conf(name, rows, [])
         files[ocfs2_files.CLUSTER_CONF] = base
         # no region UUID before the mkfs below: format 1 until o2cb gets the real one
@@ -2490,6 +2497,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
     def fn():
         files = ocfs2_files.bundle_files(b)
         files.update(jfence_file())
+        files.update(vmlock_file())
         files.update(ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                               held=d.get('held') or []))
         res = _install(run, 'rollback', shells, nodes, files=files)
@@ -2719,6 +2727,13 @@ def jfence_file():
     return {ocfs2_files.JFENCE_CONF: ocfs2_files.jfence_conf(ocfs2_state.journal_fence_on())}
 
 
+def vmlock_file():
+    """{VMLOCK_CONF: text} with the VM start guard switch as it is now, written with jfence_file()
+    and for the same reason: a node without the file guards. Raises Ocfs2StateError when the
+    switch cannot be read."""
+    return {ocfs2_files.VMLOCK_CONF: ocfs2_files.vmlock_conf(ocfs2_state.vm_start_guard_on())}
+
+
 def units_up(modes=None):
     """Unit actions that bring the units of ocfs2_files.NODE_UNITS (those of `modes`, all by
     default) up as their mode says."""
@@ -2771,8 +2786,9 @@ def _targets_step(run, trail, shells, nodes, d, targets):
 
 
 def _storage_create(run, trail, mgr, sid, nodes, mode, preallocation=DEFAULT_PREALLOCATION):
-    # qcow2: both snapshot modes need it; a raw file on a directory takes none
-    body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': 'images',
+    # qcow2: both snapshot modes need it; a raw file on a directory takes none. snippets for the
+    # hookscript of the VM start guard (ocfs2_vmguard), which lies on the datastore
+    body = {'storage': sid, 'type': 'dir', 'path': ocfs2_files.mountpoint(sid), 'content': STORAGE_CONTENT,
             'is_mountpoint': 'yes', 'shared': 1, 'preallocation': preallocation, 'format': 'qcow2',
             'nodes': ','.join(sorted(nodes))}
     if mode == 'volume-chain':
@@ -3426,6 +3442,7 @@ def run_scripts_update(run, plan):
         files = ocfs2_files.bundle_files(b)
         files[ocfs2_files.RECLAIM_CONF] = ocfs2_files.reclaim_conf(d['datastores'])
         files.update(jfence_file())
+        files.update(vmlock_file())
         # the fstab lines as this version renders them; where a node has them already the
         # installer answers unchanged
         fstab = {s['storeid']: ocfs2_files.datastore_files(d['name'], s)[1] for s in d['datastores']}

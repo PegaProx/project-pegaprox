@@ -811,6 +811,13 @@ def _datapath():
                 '403': _SWITCH_403 + ', or vm.migrate is missing on one of the guests',
             },
         },
+        (f'{BASE}/vm-guard', 'post'): {
+            'requestBody': _json({'digest': _DIGEST, 'password': _PASSWORD}, required=('digest', 'password')),
+            'responses': {
+                **_PASSWORD_WRITE,
+                '403': _SWITCH_403 + '; the job ends failed where vm.config is missing on one of the VMs',
+            },
+        },
         (f'{BASE}/fast-clone', 'get'): {
             'query': [
                 _q('node', 'The node of the VM', required=True),
