@@ -58,6 +58,9 @@ def load_server_settings():
         # them in every region stage, see ocfs2_state.SWITCH_DEFAULTS), and reflink clones
         'ocfs2_online_regions': True,
         'ocfs2_fast_clone': False,
+        # MK Dec 2026 - a node whose journal of a datastore aborted fences itself, on until saved
+        # (ocfs2_state.SWITCH_DEFAULTS); the nodes get it with their node scripts
+        'ocfs2_journal_fence': True,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
         'acme_email': '',

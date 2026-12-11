@@ -28,6 +28,8 @@ files that run as root at every boot.
   <storeid>.conf    one datastore for its mount unit; FORMAT 2 only while it is held
                     offline (fsck, a slot change), which older scripts would not read
   reclaim           the datastores whose daily trim is off
+  jfence            whether a node whose journal of a cluster mount aborted fences itself
+                    (ocfs2_state.SWITCH_JOURNAL_FENCE); the node script reads it at each abort
   fstab line        the /etc/fstab entry of a datastore; the installer puts a marker line
                     in front of it
   bundle            the node scripts and units of packaging/ocfs2: one version, which every
@@ -63,6 +65,9 @@ BUNDLE_CONF = CONF_DIR + '/bundle.conf'
 # no .conf: the mount and gate scripts take every .conf in CONF_DIR for a datastore
 RECLAIM_CONF = CONF_DIR + '/reclaim'
 RECLAIM_FORMAT = 1
+# no .conf either; without it, or with one it cannot read, a node fences
+JFENCE_CONF = CONF_DIR + '/jfence'
+JFENCE_FORMAT = 1
 MOUNT_BASE = '/mnt/pve'
 BY_ID = '/dev/disk/by-id/dm-uuid-mpath-'
 # names a datastore cannot have: its .conf would be one of these
@@ -100,6 +105,8 @@ BUNDLE_FILES = (
     ('ocfs2-trim', '/usr/lib/pegaprox/ocfs2-trim', 0o755),
     ('pegaprox-ocfs2-trim.service', '/etc/systemd/system/pegaprox-ocfs2-trim.service', 0o644),
     ('pegaprox-ocfs2-trim.timer', '/etc/systemd/system/pegaprox-ocfs2-trim.timer', 0o644),
+    ('ocfs2-jfence', '/usr/lib/pegaprox/ocfs2-jfence', 0o755),
+    ('pegaprox-ocfs2-jfence.service', '/etc/systemd/system/pegaprox-ocfs2-jfence.service', 0o644),
 )
 # The units of the bundle a domain node runs, each with how it comes up there: 'enable'
 # (the boot starts it, or the job that needs it first), 'enable-now' (started at once as
@@ -112,10 +119,12 @@ NODE_UNITS = (
     ('pegaprox-ocfs2-gate.service', 'enable'),
     ('pegaprox-ocfs2-retry.timer', 'enable-now'),
     ('pegaprox-ocfs2-hbwatch.service', 'restart-on-update'),
+    ('pegaprox-ocfs2-jfence.service', 'restart-on-update'),
     ('pegaprox-ocfs2-trim.timer', 'enable-now'),
 )
 INSTALLER = 'ocfs2-install'
-RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644}
+RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644,
+            JFENCE_CONF: 0o644}
 ALLOWED = dict(RENDERED, **{path: mode for _src, path, mode in BUNDLE_FILES})
 # every file a domain node holds that is no datastore's own, for the jobs that set a node
 # up or take it back
@@ -533,6 +542,14 @@ def reclaim_conf(datastores):
         if mode == 'off':
             off.append(sid)
     return '\n'.join([HEADER, f'FORMAT={RECLAIM_FORMAT}', f"OFF={','.join(sorted(off))}"]) + '\n'
+
+
+def jfence_conf(on):
+    """/etc/pegaprox/ocfs2/jfence: whether a node fences itself once JBD2 aborted its journal of
+    an OCFS2 cluster mount, as ocfs2_state.journal_fence_on() says."""
+    if not isinstance(on, bool):
+        _err('the journal fence is on or off', 'journal_fence')
+    return '\n'.join([HEADER, f'FORMAT={JFENCE_FORMAT}', f'FENCE={1 if on else 0}']) + '\n'
 
 
 # X-fstrim.notrim last: the node's own fstrim.timer leaves the volume to ocfs2-trim, which

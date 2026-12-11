@@ -11,7 +11,9 @@ datastores formatted for it, and LUNs that only heartbeat.
             Server settings, off until an admin turns them on (api/settings.py), but online
             regions and online grow, which are on until an admin saves them and act only
             under the main switch. A setting that is anything but true, or cannot be read,
-            is off.
+            is off. ocfs2_journal_fence is the nodes' own: on until saved, it has a node
+            whose journal of a datastore aborted fence itself (packaging/ocfs2/ocfs2-jfence),
+            and reaches the nodes in /etc/pegaprox/ocfs2/jfence with their node scripts.
   state     ocfs2_domains, ocfs2_luns, ocfs2_domain_nodes, ocfs2_datastores, ocfs2_jobs and
             ocfs2_kernels (core/db.py). What the nodes hold (cluster.conf, configfs, the
             superblocks) and storage.cfg stay what counts; a row is what PegaProx expects
@@ -55,14 +57,18 @@ SWITCH_ENABLED = 'ocfs2_enabled'
 SWITCH_ONLINE_GROW = 'ocfs2_online_grow'
 SWITCH_ONLINE_REGIONS = 'ocfs2_online_regions'
 SWITCH_FAST_CLONE = 'ocfs2_fast_clone'
-SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE)
+SWITCH_JOURNAL_FENCE = 'ocfs2_journal_fence'
+SWITCHES = (SWITCH_ENABLED, SWITCH_ONLINE_GROW, SWITCH_ONLINE_REGIONS, SWITCH_FAST_CLONE, SWITCH_JOURNAL_FENCE)
 # a switch nobody saved yet: region changes while o2cb runs passed every region stage of the
 # lab (2, 3 and 3b to 3f), so they are on, under the main switch; the others are off.
 # MK Dec 2026 - online grow too: the lab grew a datastore under fio on every node (rescan and
 # tunefs.ocfs2 no slower than the load alone, the check after it clean), and a tunefs.ocfs2
 # killed half way left the same consistent size on every node, finished by the next Grow,
 # whose report and lock domain are now taken care of (ocfs2_grow, ocfs2_steps)
-SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True, SWITCH_ONLINE_GROW: True}
+# MK Dec 2026 - and the journal fence: a node whose commit thread aborted its journal of a
+# datastore keeps its locks there and the others stand still until it reboots (lab: 1001 s);
+# the kernel panics such a mount only when a new transaction meets the aborted journal
+SWITCH_DEFAULTS = {SWITCH_ONLINE_REGIONS: True, SWITCH_ONLINE_GROW: True, SWITCH_JOURNAL_FENCE: True}
 
 NAME_PREFIX = 'pp'
 NAME_ALPHABET = string.ascii_lowercase + string.digits
@@ -227,6 +233,19 @@ def online_regions_enabled():
 
 def fast_clone_enabled():
     return datastores_enabled() and switch_on(SWITCH_FAST_CLONE)
+
+
+def journal_fence_on():
+    """Whether the nodes fence themselves on an aborted journal. Unlike switch_on() this
+    raises Ocfs2StateError when the setting cannot be read: its off is not the safe side, and
+    a job that writes it to the nodes stops rather than guess."""
+    try:
+        got = get_db().get_server_setting(SWITCH_JOURNAL_FENCE, None)
+    except Exception as e:
+        raise Ocfs2StateError(f'the setting {SWITCH_JOURNAL_FENCE} could not be read: {e}', SWITCH_JOURNAL_FENCE)
+    if got is None:
+        return SWITCH_DEFAULTS[SWITCH_JOURNAL_FENCE]
+    return got is True
 
 
 def switches():

@@ -94,7 +94,7 @@ STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'a
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
-         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service')
+         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-jfence.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop', 'o2cb-start',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
@@ -122,9 +122,11 @@ HA_MARKER = f'{STATE_DIR}/ocfs2-ha-maint'
 # what the node scripts and steps keep for the status and their own next run; state-discard
 # takes it off a node the domain leaves. The logs and the SAN note stay, as the packages and
 # the iSCSI records they tell of do
+# the marker of the journal fence goes too: a later domain would report that fence as its own
+JFENCE_MARKER = f'{STATE_DIR}/ocfs2-jfence.marker'
 STATE_FILES = (f'{STATE_DIR}/ocfs2-trim/<storeid>.state', f'{STATE_DIR}/ocfs2-fsck-<storeid>.result',
                '/run/pegaprox-ocfs2/hbwatch', '/run/pegaprox-ocfs2-retry.stamp', MAINT_MARKER,
-               '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid')
+               '/run/pegaprox-ocfs2-apt.rc', '/run/pegaprox-ocfs2-apt.pid', JFENCE_MARKER)
 KEPT_RECORDS = (f'{STATE_DIR}/ocfs2-san-added', '/var/log/pegaprox/ocfs2-fsck-<storeid>.log',
                 '/var/log/pegaprox-ocfs2-apt.log')
 # ha-manager gets 30 s, the marker and the answer the rest
@@ -875,6 +877,7 @@ _unit() {
   case $1 in
     o2cb.service|ocfs2.service|pegaprox-ocfs2-san.service|pegaprox-ocfs2-gate.service|pegaprox-ocfs2-retry.timer|pegaprox-ocfs2-retry.service) return 0 ;;
     pegaprox-ocfs2-hbwatch.service|pegaprox-ocfs2-trim.timer|pegaprox-ocfs2-trim.service) return 0 ;;
+    pegaprox-ocfs2-jfence.service) return 0 ;;
     pegaprox-ocfs2@*.service)
       id=${1#pegaprox-ocfs2@}; id=${id%.service}
       [[ $id =~ $RX_STOREID ]] || return 1
@@ -1221,7 +1224,8 @@ _act() {
       # node bundle left in /var/lib/pegaprox
       local f n=0 left=0
       local -a gone=("$TRIM_DIR"/*.state "$OLD_STATE"/ocfs2-trim/*.state "$STATE"/ocfs2-fsck-*.result
-                     "$OLD_STATE"/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch" "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT")
+                     "$OLD_STATE"/ocfs2-fsck-*.result "$WATCH_DIR/hbwatch" "$ROOT/run/pegaprox-ocfs2-retry.stamp" "$MAINT"
+                     "$STATE"/ocfs2-jfence.marker)
       # an install that still runs keeps its two: the next one waits for it by them
       [ ! -s "$APT_RC" ] || gone+=("$APT_RC" "$APT_PID")
       for f in "${gone[@]}"; do

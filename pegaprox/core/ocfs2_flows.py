@@ -1682,8 +1682,9 @@ def _plan_scripts(p, reaches):
     p.basis.update(todo=todo, stamps={n: [(st or {}).get('version'), (st or {}).get('sha256')]
                                       for n, st in sorted(have.items())})
     if todo:
-        p.step('files', f"Write node scripts {b['version'] if b else '?'}, the fstab line of every datastore and "
-                        f"{ocfs2_files.RECLAIM_CONF} on {', '.join(todo)}; nothing is remounted")
+        p.step('files', f"Write node scripts {b['version'] if b else '?'}, the fstab line of every datastore, "
+                        f"{ocfs2_files.RECLAIM_CONF} and {ocfs2_files.JFENCE_CONF} on {', '.join(todo)}; nothing is "
+                        f"remounted")
         p.step('reload', 'Reload systemd on those nodes')
         p.step('units', 'Enable ' + ', '.join(u for u, _m in ocfs2_files.NODE_UNITS) + ' there; restart '
                + ', '.join(u for u, m in ocfs2_files.NODE_UNITS if m == 'restart-on-update') + ' to run the new script')
@@ -2291,6 +2292,7 @@ def run_domain_create(run, plan):
         run.check(step)
         b = plan.ctx['bundle']
         files = ocfs2_files.bundle_files(b)
+        files.update(jfence_file())
         base = ocfs2_files.cluster_conf(name, rows, [])
         files[ocfs2_files.CLUSTER_CONF] = base
         # no region UUID before the mkfs below: format 1 until o2cb gets the real one
@@ -2487,6 +2489,7 @@ def _domain_reinstall(run, shells, nodes, d, b):
     """Put a domain's files, units and o2cb back on `nodes`, from the database."""
     def fn():
         files = ocfs2_files.bundle_files(b)
+        files.update(jfence_file())
         files.update(ocfs2_files.domain_files(d, d.get('targets') or [], ha_maintenance=d.get('ha_maintenance', True),
                                               held=d.get('held') or []))
         res = _install(run, 'rollback', shells, nodes, files=files)
@@ -2707,6 +2710,13 @@ def conf_format(stamps, shipped):
     boot. stamps: one per domain node, as ocfs2_eval.stamp_current takes them."""
     stamps = list(stamps)
     return 2 if stamps and all(ocfs2_eval.stamp_current(st, shipped) for st in stamps) else 1
+
+
+def jfence_file():
+    """{JFENCE_CONF: text} with the journal fence switch as it is now, for every write of the
+    node scripts: a node that lacks the file fences, so off has to be written. Raises
+    Ocfs2StateError when the switch cannot be read."""
+    return {ocfs2_files.JFENCE_CONF: ocfs2_files.jfence_conf(ocfs2_state.journal_fence_on())}
 
 
 def units_up(modes=None):
@@ -3415,6 +3425,7 @@ def run_scripts_update(run, plan):
         run.check('files')
         files = ocfs2_files.bundle_files(b)
         files[ocfs2_files.RECLAIM_CONF] = ocfs2_files.reclaim_conf(d['datastores'])
+        files.update(jfence_file())
         # the fstab lines as this version renders them; where a node has them already the
         # installer answers unchanged
         fstab = {s['storeid']: ocfs2_files.datastore_files(d['name'], s)[1] for s in d['datastores']}

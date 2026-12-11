@@ -233,8 +233,8 @@ _b_units() {
   _have systemctl || return 69
   for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service \
       pegaprox-ocfs2-retry.timer pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service \
-      pegaprox-ocfs2-trim.timer pegaprox-ocfs2-trim.service multipathd.service iscsid.service open-iscsi.service \
-      pve-ha-lrm.service pve-ha-crm.service corosync.service pve-cluster.service; do
+      pegaprox-ocfs2-jfence.service pegaprox-ocfs2-trim.timer pegaprox-ocfs2-trim.service multipathd.service \
+      iscsid.service open-iscsi.service pve-ha-lrm.service pve-ha-crm.service corosync.service pve-cluster.service; do
     _h "$u"
     systemctl status --no-pager -l -n 0 -- "$u" 2>&1 | head -n 40
   done
@@ -454,8 +454,8 @@ _b_journal() {
   local -A seen
   _have journalctl || return 69
   units=(o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service
-    pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.service
-    multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service
+    pegaprox-ocfs2-retry.service pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-jfence.service
+    pegaprox-ocfs2-trim.service multipathd.service iscsid.service open-iscsi.service pve-ha-lrm.service
     pve-ha-crm.service corosync.service pve-cluster.service)
   for f in /etc/pegaprox/ocfs2/*.conf; do
     id=${f##*/}
