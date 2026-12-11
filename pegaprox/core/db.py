@@ -6960,6 +6960,12 @@ class PegaProxDB:
                 else:
                     result[pool_id] = perms
 
+        # MK Dec 2026 - a reboot or reset asks for vm.restart, which no pool grant could carry
+        # before it was in POOL_PERMISSIONS. Who may stop and start a VM can restart it by hand
+        # anyway, so a grant with both covers it, the ones saved before included
+        for pool_id, perms in result.items():
+            if 'vm.start' in perms and 'vm.stop' in perms and 'vm.restart' not in perms:
+                result[pool_id] = list(perms) + ['vm.restart']
         return result
 
     def get_user_pool_clusters(self, username: str, groups: List[str] = None) -> List[str]:

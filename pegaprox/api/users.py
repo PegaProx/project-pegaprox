@@ -2411,6 +2411,7 @@ POOL_PERMISSIONS = [
     'pool.view',        # View pool and members
     'vm.start',         # Start VMs in pool
     'vm.stop',          # Stop VMs in pool
+    'vm.restart',       # Reboot or reset VMs in pool
     'vm.console',       # Access VM console
     'vm.config',        # Modify VM config
     'vm.snapshot',      # Create/delete snapshots
