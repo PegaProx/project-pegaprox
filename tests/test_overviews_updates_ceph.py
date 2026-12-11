@@ -218,6 +218,24 @@ def test_a_backup_server_names_the_clusters_it_belongs_to(estate):
     assert pbs['backup-a']['linked_clusters'] == ['c1']
 
 
+
+def test_a_backup_server_names_only_the_clusters_the_caller_sees(estate):
+    # p1 belongs to c1 of acme as well: a user of initech reads it through c2, and the ID of
+    # acme's cluster stays out of the row
+    import pegaprox.globals as g
+    estate.seed.tenant('acme', ['c1'])
+    estate.seed.tenant('initech', ['c2'])
+    g.pbs_managers['p1'].linked_clusters = ['c1', 'c2']
+    settings_mod._update_check_cache['c2']['payload']['pbs']['backup-a'] = dict(_host([]), pbs_id='p1')
+    code, body = _updates(estate.api.as_user(estate.seed.user('milton', role='user', tenant_id='initech')))
+    assert code == 200, body
+    pbs = {h['name']: h for h in body['hosts'] if h['kind'] == 'pbs'}
+    assert pbs['backup-a']['linked_clusters'] == ['c2']
+    assert not any('c1' in (h.get('linked_clusters') or []) for h in body['hosts'])
+    # the admin still reads both
+    pbs = {h['name']: h for h in _updates(_admin(estate))[1]['hosts'] if h['kind'] == 'pbs'}
+    assert pbs['backup-a']['linked_clusters'] == ['c1', 'c2']
+
 def test_without_node_view_nothing_is_listed(estate):
     c = estate.api.as_user(estate.seed.user('plain', role='user', denied=['node.view']))
     r = c.get('/api/updates-overview')
