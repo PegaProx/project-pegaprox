@@ -3533,8 +3533,9 @@ def _register_uefi_fallback_loader(pve_mgr, task, guest_running=False):
 # as Proxmox LVs by this point, so we losetup+kpartx them, ntfs-3g mount the largest
 # NTFS partition, copy the right SYS/INF/CAT files out of virtio-win.iso, and merge
 # a registry stub into the SYSTEM hive that flags the storage drivers as boot-critical.
-# After this, the user can switch scsihw to virtio-scsi-pci (or net0 to virtio) without
-# Windows BSODing on next boot.
+# After this, net0 can switch to virtio. A boot disk on VirtIO SCSI is another matter on
+# Windows 11 / Server 2025: they bind vioscsi only after one boot that saw such a device
+# (#1248), the two-stage boot (core/v2p_twostage.py) gives them that boot.
 #
 # Tools needed on the Proxmox node: kpartx, ntfs-3g, libhivex-bin (hivexregedit),
 # losetup. We auto-apt-install if missing (one-time cost ~5s).
@@ -3718,7 +3719,7 @@ def _inject_virtio_drivers(pve_mgr, task):
     # network out of the copied registry and registers the first boot service; firstboot.cmd
     # travels in base64 (its CRLF line ends intact). Neither holds a secret.
     import base64
-    from pegaprox.core import v2p_winprep
+    from pegaprox.core import v2p_twostage, v2p_winprep
     wp_helper = _write_node_script(pve_mgr, node, v2p_winprep.helper_source(), 'winprep')
     wp_fb64 = _write_node_script(pve_mgr, node, base64.b64encode(v2p_winprep.firstboot_bytes()).decode('ascii'),
                                  'firstboot')
@@ -4159,12 +4160,21 @@ def _inject_virtio_drivers(pve_mgr, task):
         # reliably during early boot when the source OS was installed under
         # VMware pvscsi. Migration now ends with the same controller the source
         # had (typically pvscsi → pvscsi). Drivers are still copied + registered
-        # so user can switch manually after a successful first boot.
+        # so the boot disk can move once a boot bound vioscsi to a device (#1248).
         # If we ever want to re-enable: gate behind explicit task.config opt-in
         # AND verify the OS isn't Win11/Server2025-class.
         # MK Nov 2026 - what the auto switch could not do, the two-stage boot does: one boot on
         # SATA with a VirtIO SCSI device present, then the boot disk moves (core/v2p_twostage.py)
-        task.log("[VirtIO]   scsihw left as it is here; the two-stage boot moves the boot disk when it is on")
+        _ts = getattr(task, '_two_stage', None) or {}
+        if _ts.get('on'):
+            _to = v2p_twostage.FINAL.get(_ts.get('final_bus'), v2p_twostage.FINAL['scsi'])['label']
+            task.log(f"[VirtIO]   scsihw left as it is here: the two-stage boot moves the boot disk to {_to}")
+        else:
+            # (#1248) the old line said to switch by hand after the first boot, which Windows 11
+            # and Server 2025 do not survive without that one boot
+            task.log("[VirtIO]   scsihw left as it is: Windows 11 / Server 2025 need one boot with a VirtIO SCSI "
+                     f"device before their boot disk can move there, see \"{v2p_twostage.RUNBOOK}\" in "
+                     "docs/esxi-windows-prep.md")
         return True
     task.log(f"[VirtIO] ✗ Injection failed (rc={rc}). Last 400 chars of output:")
     task.log(out_str[-400:])

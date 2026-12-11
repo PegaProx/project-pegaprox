@@ -47,6 +47,14 @@ VIRTIO_SCSI = ('virtio-scsi-single', 'virtio-scsi-pci')
 _OLD_WINDOWS = ('win7', 'w2k8', 'wxp', 'w2k', 'wvista')
 _REG_RE = re.compile(r'\b(Start|Count)\s+REG_DWORD\s+0x([0-9a-fA-F]+)')
 _DRIVE_RE = re.compile(r'^(scsi|virtio|sata|ide)(\d+)$')
+# MK Dec 2026 (#1248) - Windows 11 and Server 2025 stop with INACCESSIBLE_BOOT_DEVICE when the
+# boot disk sits on VirtIO SCSI from their first boot, with the drivers injected offline or
+# installed in the source (Driver Store, vioscsi at boot start) alike: they bind vioscsi only
+# after a boot that saw such a device. Server 2022 is left out: it got past its loader on VirtIO
+# SCSI with the BusType fix of the injection. ESXi's guest ids (windows2022srvNext is Server 2025)
+_LATE_VIOSCSI_IDS = ('windows11_64Guest', 'windows2022srvNext_64Guest')
+_LATE_VIOSCSI_NAME = re.compile(r'\bwindows\s+(?:11|server\s+2025)\b', re.I)
+RUNBOOK = 'Move a Windows 11 / Server 2025 boot disk to VirtIO SCSI'
 
 
 # --------------------------------------------------------------------------- the rule
@@ -61,6 +69,13 @@ def is_windows(ostype='', guest_id='', guest_os=''):
     if mapped:
         return mapped.startswith('win') or mapped in _OLD_WINDOWS
     return 'windows' in str(guest_os or '').lower()
+
+
+def binds_vioscsi_late(guest_id='', guest_os=''):
+    """Windows 11 or Server 2025: ESXi's guest id, else the guest's name"""
+    if str(guest_id or '') in _LATE_VIOSCSI_IDS:
+        return True
+    return bool(_LATE_VIOSCSI_NAME.search(str(guest_os or '')))
 
 
 def decide(cfg, *, windows, transfer_mode, disk_bus_req='', scsihw_req='', agent=True, drivers=True):
@@ -152,6 +167,21 @@ def plan_view(vm_detail, data, kept_disks=1, drivers=True):
             'drivers_from': 'guest_prep' if gp else 'injection', 'errors': [], 'warnings': []}
     if data.get('two_stage_boot') is True and not d['on']:
         view['errors'].append(f"two_stage_boot: {d['why']}")
+    # the boot disk on VirtIO SCSI from the first boot: no two-stage boot, and no Live Mirror
+    # that boots a guest prepared in ESXi on SATA first (live_first_sata). A warning only, the
+    # choice stays the user's
+    bus = str(data.get('disk_bus') or '').lower()
+    if bus in ('', 'auto'):
+        bus = d['final_bus'] if d['on'] else str(hw.get('disk_bus') or 'scsi')
+    mirror_sata = gp and str(data.get('transfer_mode') or '') == 'sshfs_boot'
+    if (win and not d['on'] and not mirror_sata and bus == 'scsi' and view['scsihw'] in VIRTIO_SCSI
+            and binds_vioscsi_late(vd.get('guest_id'), vd.get('guest_OS') or vd.get('guest_os'))):
+        view['warnings'].append(
+            f"Windows 11 / Server 2025 does not boot from VirtIO SCSI ({view['scsihw']}) at its first boot on "
+            f"Proxmox VE: it stops with INACCESSIBLE_BOOT_DEVICE (0x7B) until vioscsi was bound to a device "
+            f"once, with injected or pre-installed drivers alike, and the two-stage boot that does that is off "
+            f"({d['why']}). Keep pvscsi for the first boot; \"{RUNBOOK}\" in docs/esxi-windows-prep.md moves "
+            f"the disk later")
     return view
 
 
