@@ -61055,7 +61055,7 @@
             "description": "Not authenticated, or the password does not confirm it"
           },
           "403": {
-            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.migrate is missing on one of the guests"
+            "description": "Insufficient permissions, the caller does not reach the whole cluster, or code switched_off while OCFS2 changes are off, or vm.migrate, vm.stop or vm.start is missing on one of the guests"
           },
           "404": {
             "description": "Cluster not found"

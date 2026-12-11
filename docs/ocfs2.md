@@ -1885,8 +1885,8 @@ fence: its guests on those datastores hang or get I/O errors. Two things help th
   with no pending change, while QEMU keeps what it was started with. Until then the status
   lists those disks as `disk_error_policy_restart`, read from the QEMU command line on the
   node (in the lab the running VM had neither until its stop and start);
-- **Recover guests** (`POST .../guests-recover`, `cluster.admin` and `vm.migrate`, the
-  password, at most 20 VMs) stops each listed guest through Proxmox VE, moves it offline
+- **Recover guests** (`POST .../guests-recover`, `cluster.admin` and `vm.migrate`, on every
+  guest `vm.migrate`, `vm.stop` and `vm.start`, the password, at most 20 VMs) stops each listed guest through Proxmox VE, moves it offline
   to a healthy node of the domain and starts it there. A guest that is
   not confirmed stopped stays where it is and is never started elsewhere. HA-managed
   guests are refused: HA moves them. Where the answer to the stop gives no task to follow,
@@ -1987,7 +1987,7 @@ reason (its `plan` step) and nothing of it runs.
 | `DELETE /api/ocfs2/kernels/{kernel}` | Admin role | yes | No tenant and no cluster limit; `?cluster=` removes the check entry of that cluster |
 | `PUT /api/clusters/{cluster_id}/ocfs2/datastores/{storeid}/options` | cluster.admin, storage.config | no | Switch, except for `fill_limit` and `overcommit_warn` alone |
 | `POST /api/clusters/{cluster_id}/ocfs2/drive-fix` | cluster.admin | no | Switch |
-| `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate` on every guest |
+| `POST /api/clusters/{cluster_id}/ocfs2/guests-recover` | cluster.admin, vm.migrate | yes | Switch; `vm.migrate`, `vm.stop` and `vm.start` on every guest |
 | `POST /api/clusters/{cluster_id}/ocfs2/vm-guard` | cluster.admin | yes | Switch; `vm.config` on every VM it gives the hookscript |
 | `GET /api/clusters/{cluster_id}/ocfs2/fast-clone` | vm.clone | no | `vm.clone` on the VM; answers `fast_clone_off` while that switch is off |
 | `GET /api/clusters/{cluster_id}/ocfs2/fast-clone/{job_id}` | vm.clone | no | Whoever started the job, or `cluster.admin` |
