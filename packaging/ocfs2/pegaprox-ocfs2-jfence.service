@@ -1,0 +1,27 @@
+# PegaProx OCFS2 node bundle 14
+# Managed by PegaProx: "Update node scripts" replaces this file.
+# After o2cb and requiring nothing, like the heartbeat watch. It writes /proc/sysrq-trigger
+# and /dev/kmsg and reads the kernel log: no ProtectKernelTunables= (it makes
+# /proc/sysrq-trigger read-only), no ProtectKernelLogs= and no PrivateDevices= (both take
+# /dev/kmsg away). ProtectSystem=strict leaves /proc, /sys and /dev as they are; of the
+# rest only the state directory is writable, for the marker.
+[Unit]
+Description=PegaProx OCFS2 fence of a node whose journal aborted
+After=o2cb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/pegaprox/ocfs2-jfence
+Restart=always
+RestartSec=10
+SyslogIdentifier=pegaprox-ocfs2-jfence
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/pegaprox-ocfs2
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

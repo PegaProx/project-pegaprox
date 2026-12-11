@@ -89,17 +89,17 @@ mode_of() {
     case $1 in
         /usr/lib/pegaprox/ocfs2-san|/usr/lib/pegaprox/ocfs2-mount|/usr/lib/pegaprox/ocfs2-gate|\
         /usr/lib/pegaprox/ocfs2-retry|/usr/lib/pegaprox/ocfs2-apt-hook|/usr/lib/pegaprox/ocfs2-hbwatch|\
-        /usr/lib/pegaprox/ocfs2-fsck|/usr/lib/pegaprox/ocfs2-trim)
+        /usr/lib/pegaprox/ocfs2-fsck|/usr/lib/pegaprox/ocfs2-trim|/usr/lib/pegaprox/ocfs2-jfence)
             echo 0755 ;;
         /etc/ocfs2/cluster.conf|/etc/default/o2cb|/etc/pegaprox/ocfs2/domain.conf|/etc/pegaprox/ocfs2/bundle.conf|\
-        /etc/pegaprox/ocfs2/reclaim|\
+        /etc/pegaprox/ocfs2/reclaim|/etc/pegaprox/ocfs2/jfence|\
         /etc/sysctl.d/90-pegaprox-ocfs2.conf|/etc/apt/apt.conf.d/90-pegaprox-ocfs2|\
         /etc/systemd/system/o2cb.service.d/50-pegaprox.conf|/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf|\
         /etc/systemd/system/pegaprox-ocfs2-san.service|/etc/systemd/system/pegaprox-ocfs2@.service|\
         /etc/systemd/system/pegaprox-ocfs2-gate.service|/etc/systemd/system/pegaprox-ocfs2-retry.service|\
         /etc/systemd/system/pegaprox-ocfs2-retry.timer|/etc/systemd/system/pegaprox-ocfs2-hbwatch.service|\
         /etc/systemd/system/pegaprox-ocfs2-fsck@.service|/etc/systemd/system/pegaprox-ocfs2-trim.service|\
-        /etc/systemd/system/pegaprox-ocfs2-trim.timer)
+        /etc/systemd/system/pegaprox-ocfs2-trim.timer|/etc/systemd/system/pegaprox-ocfs2-jfence.service)
             echo 0644 ;;
         /etc/pegaprox/ocfs2/*.conf)
             id=${1#/etc/pegaprox/ocfs2/}

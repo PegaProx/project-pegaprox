@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 13
+# PegaProx OCFS2 node bundle 14
 #
 # pegaprox-ocfs2-retry.service, from its timer: starts again what did not come up at boot
 # (a SAN that came later than the node, a region LUN that was away), the SAN unit and o2cb

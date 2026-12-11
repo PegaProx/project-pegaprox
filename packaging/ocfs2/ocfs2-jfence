@@ -1,0 +1,306 @@
+#!/bin/bash
+# PegaProx OCFS2 node bundle 14
+#
+# pegaprox-ocfs2-jfence.service: fences this node once JBD2 aborted its journal of an OCFS2
+# cluster mount, as o2cb fences a node whose heartbeat failed. The kernel panics a cluster
+# mount when a new transaction meets an aborted journal, but not when the commit thread is
+# the one that aborts it: then the mount stays rw, the node keeps every cluster lock it holds
+# on that volume (it cannot checkpoint) and does not fence while its heartbeat runs on other
+# LUNs. The other nodes wait on those locks until it reboots; in the lab that was 1001 s.
+#
+# It follows the kernel log (dmesg -w -k: /dev/kmsg, the whole ring buffer of this boot
+# first) for "Aborting journal on device <dev>-<inode>." and finds <dev> through
+# /sys/class/block/<dev>/dev in /proc/self/mountinfo. Only an ocfs2 mount with
+# heartbeat=global or heartbeat=local counts: ext4 and the others print the same JBD2 line,
+# and a local mount (heartbeat=none) holds no cluster lock. A line is looked at once no new
+# one came for half a second, or 2 s after it, so a line from before the start counts only
+# while no "ocfs2: Mounting device" or "Unmounting device" of that device came after it, and
+# only while the device is still mounted that way.
+#
+# Then, in this order: a line to the journal and one to the kernel log, the marker
+# /var/lib/pegaprox-ocfs2/ocfs2-jfence.marker (written whole and flushed, so the status of
+# PegaProx can tell after the reboot), and SysRq c where configfs says fence_method panic, b
+# where it says anything else. No sync, no unmount, no wait: whatever touches the dead
+# device hangs.
+#
+# FENCE=0 in /etc/pegaprox/ocfs2/jfence switches the fence off: an abort is logged once and
+# left to the admin. Without that file, or with one it cannot read, the fence is on.
+# "ocfs2-jfence check" reads the kernel log of this boot once and says what it would do.
+#
+# NS Dec 2026
+set -euo pipefail
+export LC_ALL=C
+umask 022
+# a test puts the node under another root and its own commands first; no unit sets these
+ROOT=${PEGAPROX_OCFS2_ROOT:-}
+PATH=${PEGAPROX_OCFS2_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+export PATH
+SWITCH=$ROOT/etc/pegaprox/ocfs2/jfence
+DIR=$ROOT/var/lib/pegaprox-ocfs2
+MARKER=$DIR/ocfs2-jfence.marker
+CFG=$ROOT/sys/kernel/config/cluster
+QUIET=0.5
+HOLD=2
+FLUSH_WAIT=5
+
+DEV_RX='^[A-Za-z0-9][A-Za-z0-9_.:!+-]{0,31}$'
+STOREID_RX='^/mnt/pve/([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])$'
+WWID_RX='^mpath-([0-9A-Za-z][0-9A-Za-z._:-]{1,127})$'
+STAMP_RX='^\[ *([0-9]{1,10}\.[0-9]{1,9})\] '
+PREFIX_RX='^\[[^]]{0,40}\] (.*)$'
+ABORT_RX='^Aborting journal on device ([^ ]+)-([0-9]{1,20})\.$'
+MOUNT_RX='^ocfs2: (Mounting|Unmounting) device \(([0-9]{1,5}),([0-9]{1,8})\)'
+
+MODE=${1:-follow}
+case $MODE in follow|check) ;; *) echo "usage: ocfs2-jfence [check]"; exit 2 ;; esac
+
+log() { printf 'pegaprox-ocfs2-jfence: %s\n' "$*"; }
+# userspace lines land in the kernel log as LOG_USER, so dmesg -k never reads one back
+kmsg() { printf '<2>pegaprox-ocfs2-jfence: %s\n' "$*" 2>/dev/null >> "$ROOT/dev/kmsg" || true; }
+
+# whether root alone can change the directory $1 and every one above it (as in ocfs2-hbwatch)
+root_only() {
+    local cur=$ROOT owner=0 part how
+    local -a parts
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    IFS=/ read -r -a parts <<< "${1#"$ROOT"/}"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        cur=$cur/$part
+        if [ -L "$cur" ] || [ ! -d "$cur" ]; then return 1; fi
+        how=$(stat -c '%u %a' -- "$cur" 2>/dev/null) || return 1
+        if [ "${how%% *}" != "$owner" ] || [ $((8#${how#* } & 8#022)) -ne 0 ]; then return 1; fi
+    done
+}
+
+# 0 unless the switch file says FENCE=0 in the format this version reads: off is the one
+# answer that needs PegaProx to have written it
+fence_on() {
+    local line n=0 fmt=- fence=- bad=''
+    [ -e "$SWITCH" ] || [ -L "$SWITCH" ] || return 0
+    if [ -L "$SWITCH" ] || [ ! -f "$SWITCH" ] || [ ! -r "$SWITCH" ]; then
+        log "${SWITCH#"$ROOT"} cannot be read; the fence stays on"
+        return 0
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" -gt 20 ]; then bad=1; break; fi
+        case $line in
+            ''|'#'*) ;;
+            FORMAT=*) if [ "$fmt" = - ]; then fmt=${line#FORMAT=}; else bad=1; fi ;;
+            FENCE=*) if [ "$fence" = - ]; then fence=${line#FENCE=}; else bad=1; fi ;;
+            *) bad=1 ;;
+        esac
+    done < "$SWITCH"
+    if [ -z "$bad" ] && [ "$fmt" = 1 ]; then
+        case $fence in
+            0) return 1 ;;
+            1) return 0 ;;
+        esac
+    fi
+    log "${SWITCH#"$ROOT"} is not as PegaProx writes it; the fence stays on"
+    return 0
+}
+
+# o2cb's own choice: panic where configfs says so, a reset otherwise
+KEY=b
+HOW=reset
+fence_method() {
+    local f m
+    KEY=b; HOW=reset
+    for f in "$CFG"/*/fence_method; do
+        [ -f "$f" ] || continue
+        m=; IFS= read -r m 2>/dev/null < "$f" || true
+        if [ "$m" = panic ]; then KEY=c; HOW=panic; fi
+    done
+}
+
+MM=
+majmin() {
+    local v=''
+    MM=
+    IFS= read -r v 2>/dev/null < "$ROOT/sys/class/block/$1/dev" || true
+    if [[ $v =~ ^[0-9]{1,5}:[0-9]{1,8}$ ]]; then MM=$v; fi
+}
+
+# the mount of the device $1 (major:minor): MP, FSTYPE and OPTS (its own options and those
+# of its superblock, comma separated); an ocfs2 one before any other, one of Proxmox VE's
+# before a bind mount. 1 when the device is not mounted
+MP=
+FSTYPE=
+OPTS=
+mount_of() {
+    local mm mp opts rest i t
+    local -a f
+    MP=; FSTYPE=; OPTS=
+    [ -r "$ROOT/proc/self/mountinfo" ] || return 1
+    while read -r _ _ mm _ mp opts rest; do
+        [ "$mm" = "$1" ] || continue
+        read -r -a f <<< "$rest"
+        # the optional fields end with a lone -, then come the type, the source and the
+        # options of the superblock
+        for ((i = 0; i < ${#f[@]}; i++)); do
+            [ "${f[i]}" != - ] || break
+        done
+        t=${f[i + 1]:-}
+        if [ -n "$FSTYPE" ]; then
+            [ "$t" = ocfs2 ] || continue
+            [ "$FSTYPE" != ocfs2 ] || [[ $mp == /mnt/pve/* && $MP != /mnt/pve/* ]] || continue
+        fi
+        MP=$mp; FSTYPE=$t; OPTS="$opts,${f[i + 3]:-}"
+    done < "$ROOT/proc/self/mountinfo"
+    [ -n "$FSTYPE" ]
+}
+
+# the marker reaches the disk before the reset; a root filesystem that does not answer within
+# 5 s does not hold the fence up (the flush is left behind, as whatever waits on a dead device)
+flush() {
+    local fd rc=''
+    exec {fd}< <(exec 2>/dev/null; rc=0; sync -- "$1" || rc=$?; echo "$rc")
+    IFS= read -r -t "$FLUSH_WAIT" -u "$fd" rc || true
+    exec {fd}<&-
+    if [ -z "$rc" ]; then
+        log "the flush of ${1#"$ROOT"} does not end; the fence goes on"
+        return 1
+    fi
+    [ "$rc" = 0 ]
+}
+
+# written whole and made 0644 through the descriptor of the file mktemp made, then renamed,
+# like the state of the heartbeat watch. What fails here is logged and the fence goes on
+put_marker() {
+    local tmp boot='' wwid='' sid=''
+    if [ ! -d "$DIR" ] || ! root_only "$DIR"; then
+        log "${DIR#"$ROOT"} is not there or another user than root can change it; no marker"
+        return 0
+    fi
+    IFS= read -r boot 2>/dev/null < "$ROOT/proc/sys/kernel/random/boot_id" || true
+    [[ $boot =~ ^[0-9a-f-]{36}$ ]] || boot=
+    IFS= read -r wwid 2>/dev/null < "$ROOT/sys/class/block/$1/dm/uuid" || true
+    if [[ $wwid =~ $WWID_RX ]]; then wwid=${BASH_REMATCH[1]}; else wwid=; fi
+    if [[ $MP =~ $STOREID_RX ]]; then sid=${BASH_REMATCH[1]}; fi
+    tmp=$(mktemp "$DIR/.jfence.XXXXXX" 2>/dev/null) || { log "no temporary file in ${DIR#"$ROOT"}; no marker"; return 0; }
+    if {
+        printf 'FORMAT=1\nAT=%s\nBOOT=%s\nDEVICE=%s\nJOURNAL=%s\n' "$(date +%s)" "$boot" "$1" "$2"
+        printf 'MOUNTPOINT=%s\nSTOREID=%s\nWWID=%s\nMETHOD=%s\n' "${MP//[![:graph:]]/?}" "$sid" "$wwid" "$HOW"
+        chmod 0644 /proc/self/fd/1
+    } > "$tmp" 2>/dev/null && flush "$tmp" && mv -f -- "$tmp" "$MARKER" && flush "$DIR"; then
+        return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    log "${MARKER#"$ROOT"} could not be written"
+}
+
+sysrq() {
+    # the kernel resets or panics inside this write; a node that gets past it did not fence
+    if printf '%s\n' "$KEY" 2>/dev/null > "$ROOT/proc/sysrq-trigger"; then
+        log "SysRq $KEY was written and this node still runs: reboot it"
+    else
+        log "SysRq $KEY could not be written to /proc/sysrq-trigger: this node does not fence, reboot it"
+    fi
+}
+
+FOUND=0
+judge() {
+    local dev=$1 ino=$2 stamp=$3 mm=$4 what
+    FOUND=$((FOUND + 1))
+    what="the journal of $dev (inode $ino) aborted"
+    [ "$stamp" = - ] || what="$what at $stamp s after the boot"
+    if [ -z "$mm" ]; then
+        log "$what; $dev is gone, nothing to do"
+        return 0
+    fi
+    if ! mount_of "$mm"; then
+        log "$what; $dev is not mounted any more, nothing to do"
+        return 0
+    fi
+    MP=${MP//[![:graph:]]/?}
+    if [ "$FSTYPE" != ocfs2 ]; then
+        log "$what; that is ${FSTYPE//[![:graph:]]/?} on $MP, no OCFS2: nothing to do"
+        return 0
+    fi
+    case ",$OPTS," in
+        *,heartbeat=global,*|*,heartbeat=local,*) ;;
+        *) log "$what; $MP is a local OCFS2 mount, which holds no cluster lock: nothing to do"
+           return 0 ;;
+    esac
+    fence_method
+    if [ "$MODE" = check ]; then
+        if fence_on; then
+            log "$what; this node keeps its cluster locks on $MP: the fence would $HOW it now"
+        else
+            log "$what; this node keeps its cluster locks on $MP; the fence is off: reboot it"
+        fi
+        return 0
+    fi
+    if ! fence_on; then
+        log "$what; this node keeps its cluster locks on $MP, and the other nodes wait on them until it" \
+            "reboots. The fence is off (FENCE=0 in ${SWITCH#"$ROOT"}): reboot this node"
+        return 0
+    fi
+    log "$what; this node keeps its cluster locks on $MP, where it cannot checkpoint: fencing it by $HOW as o2cb would"
+    kmsg "the journal of $dev (inode $ino) on $MP aborted; fencing this node by $HOW"
+    put_marker "$dev" "$ino"
+    sysrq
+}
+
+# an abort waits in WAIT ("<inode> <stamp> <major:minor>" by device) until the stream is quiet
+# or HOLD seconds passed: a mount or unmount of the device that follows takes it back out
+declare -A WAIT=() SEEN=()
+SINCE=0
+take() {
+    local msg=$1 stamp=- dev ino d
+    if [[ $msg =~ $STAMP_RX ]]; then stamp=${BASH_REMATCH[1]}; fi
+    while [[ $msg =~ $PREFIX_RX ]]; do msg=${BASH_REMATCH[1]}; done
+    if [[ $msg =~ $ABORT_RX ]]; then
+        dev=${BASH_REMATCH[1]}; ino=${BASH_REMATCH[2]}
+        if ! [[ $dev =~ $DEV_RX ]]; then
+            log "a journal aborted on a device whose name is no block device's: ${dev//[![:graph:]]/?}"
+            return 0
+        fi
+        [ -z "${SEEN[$dev-$ino@$stamp]:-}" ] || return 0
+        majmin "$dev"
+        [ "${#WAIT[@]}" -gt 0 ] || SINCE=$SECONDS
+        WAIT[$dev]="$ino $stamp $MM"
+    elif [[ $msg =~ $MOUNT_RX ]]; then
+        for d in "${!WAIT[@]}"; do
+            if [ "${WAIT[$d]##* }" = "${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ]; then unset 'WAIT[$d]'; fi
+        done
+    fi
+}
+
+settle() {
+    local dev ino stamp mm
+    for dev in "${!WAIT[@]}"; do
+        read -r ino stamp mm <<< "${WAIT[$dev]}"
+        unset 'WAIT[$dev]'
+        SEEN[$dev-$ino@$stamp]=1
+        judge "$dev" "$ino" "$stamp" "${mm:-}"
+    done
+}
+
+if [ "$MODE" = check ]; then
+    exec {fd}< <(rc=0; dmesg -k || rc=$?; printf '~~end %s\n' "$rc")
+else
+    exec {fd}< <(rc=0; dmesg -w -k || rc=$?; printf '~~end %s\n' "$rc")
+fi
+rc=
+while :; do
+    if IFS= read -r -t "$QUIET" -u "$fd" line; then
+        case $line in '~~end '*) rc=${line#'~~end '}; break ;; esac
+        take "$line"
+        if [ "${#WAIT[@]}" -gt 0 ] && [ $((SECONDS - SINCE)) -ge "$HOLD" ]; then settle; fi
+    elif [ $? -gt 128 ]; then
+        [ "${#WAIT[@]}" -eq 0 ] || settle
+    else
+        break
+    fi
+done
+settle
+if [ "$MODE" = check ]; then
+    [ "$FOUND" -gt 0 ] || log "no journal aborted in the kernel log of this boot"
+    [ "$rc" = 0 ] || { log "dmesg ended with exit ${rc:-?}"; exit 1; }
+    exit 0
+fi
+log "the kernel log ended (dmesg exit ${rc:-?}); nothing follows it until the unit starts again"
+[ "$rc" = 0 ] || exit 1
