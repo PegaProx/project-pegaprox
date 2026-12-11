@@ -284,6 +284,23 @@ in a reboot: PegaProx ships `/etc/sysctl.d/90-pegaprox-ocfs2.conf` with
 itself and stayed halted until it was reset by hand, so the status calls a node that
 lacks them critical (`panic_sysctl`).
 
+A node also fences itself when JBD2 aborts its journal of a datastore (node bundle 14, switch
+`ocfs2_journal_fence`, on by default). The kernel panics an OCFS2 cluster mount when a new
+transaction meets an aborted journal, but not when the commit thread is the one that aborts
+it: then the mount stays read-write, the node keeps every cluster lock it holds on that
+datastore and does not fence while its heartbeat runs on other LUNs, and the other nodes wait
+on those locks without limit ([A node aborted its journal](#a-node-aborted-its-journal)).
+`pegaprox-ocfs2-jfence.service` follows the kernel log for "Aborting journal on device", and
+where the device is an OCFS2 mount with `heartbeat=global` or `heartbeat=local` it fences the
+node the way o2cb would: SysRq `b` (a reset), or SysRq `c` (a crash, which ends in a reboot
+through the panic settings above) where `fence_method` in configfs says `panic`. Before that it
+writes a line to the journal and to the kernel log and leaves
+`/var/lib/pegaprox-ocfs2/ocfs2-jfence.marker` (when, the device, the datastore, reset or
+panic), flushed to disk, so the status can name the fence after the reboot
+(`journal_fence_fenced`). It does nothing else first: no sync, no unmount, no wait, as
+whatever touches the dead device hangs. ext4 and the other filesystems print the same JBD2
+line, and a local OCFS2 mount (`heartbeat=none`) holds no cluster lock: neither is fenced for.
+
 ### Locks, journals and the local alloc window
 
 Locks are held by the o2dlm lock manager over o2net. Each node that mounts a datastore
@@ -423,7 +440,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 13`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 14`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -433,12 +450,13 @@ units carry the line `PegaProx OCFS2 node bundle 13`. A file that existed before
 | `/etc/pegaprox/ocfs2/domain.conf` | region LUNs, iSCSI targets, the expected hashes |
 | `/etc/pegaprox/ocfs2/bundle.conf` | the version of the node scripts |
 | `/etc/pegaprox/ocfs2/reclaim` | the datastores whose daily trim is off |
+| `/etc/pegaprox/ocfs2/jfence` | whether a node whose journal of a datastore aborted fences itself (`ocfs2_journal_fence`) |
 | `/etc/pegaprox/ocfs2/<storeid>.conf` | one per datastore: WWID, UUID, mountpoint, size, an offline hold |
 | `/usr/lib/pegaprox/ocfs2-san`, `/usr/lib/pegaprox/ocfs2-mount`, `/usr/lib/pegaprox/ocfs2-gate`, `/usr/lib/pegaprox/ocfs2-retry` | the boot scripts |
-| `/usr/lib/pegaprox/ocfs2-hbwatch`, `/usr/lib/pegaprox/ocfs2-fsck`, `/usr/lib/pegaprox/ocfs2-trim`, `/usr/lib/pegaprox/ocfs2-apt-hook` | heartbeat watch, filesystem check, daily trim, apt guard |
+| `/usr/lib/pegaprox/ocfs2-hbwatch`, `/usr/lib/pegaprox/ocfs2-jfence`, `/usr/lib/pegaprox/ocfs2-fsck`, `/usr/lib/pegaprox/ocfs2-trim`, `/usr/lib/pegaprox/ocfs2-apt-hook` | heartbeat watch, journal fence, filesystem check, daily trim, apt guard |
 | `/etc/systemd/system/pegaprox-ocfs2-san.service`, `/etc/systemd/system/pegaprox-ocfs2@.service`, `/etc/systemd/system/pegaprox-ocfs2-gate.service` | the boot units |
 | `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
-| `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, check and trim units |
+| `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-jfence.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, fence, check and trim units |
 | `/etc/systemd/system/o2cb.service.d/50-pegaprox.conf` | o2cb requires the SAN unit, refuses a manual stop, starts its heartbeat only once the node is up for longer than the dead time, checks its regions |
 | `/run/systemd/system/o2cb.service.d/90-pegaprox-stop.conf` | only while a job stops o2cb: lifts the refusal, removed right after the stop |
 | `/etc/systemd/system/ocfs2.service.d/50-pegaprox.conf` | an empty stop, in case ocfs2.service is unmasked |
@@ -479,6 +497,7 @@ along, except for the records of what stays on the node:
 | `/var/lib/pegaprox-ocfs2/ocfs2-trim/<storeid>.state` | what the last daily trim of a datastore did there | removed |
 | `/var/lib/pegaprox-ocfs2/ocfs2-fsck-<storeid>.result` | the result of the last filesystem check that ran there | removed |
 | `/run/pegaprox-ocfs2/hbwatch` | the figures of the heartbeat watch | removed |
+| `/var/lib/pegaprox-ocfs2/ocfs2-jfence.marker` | the last time the journal fence fenced the node: when, in which boot, the device, the datastore, reset or panic | removed |
 | `/run/pegaprox-ocfs2-retry.stamp` | when the retry last ran | removed |
 | `/run/pegaprox/ocfs2-maint` | the node left its domain for maintenance | removed |
 | `/run/pegaprox/ocfs2-san.pair` | the hashes of domain.conf and cluster.conf the SAN unit checked last, which o2cb starts on | stays until the next boot |
@@ -1255,7 +1274,13 @@ it is. The switches hold for every cluster of the installation. All are off on a
 installation but `ocfs2_online_regions` and `ocfs2_online_grow`, which the lab ran: region
 changes in every region stage, and grows under load and one cut off half way, which the next
 Grow finished ([Grow a datastore](#grow-a-datastore)). They act only once `ocfs2_enabled` is
-on, and an admin can switch them off like the others.
+on, and an admin can switch them off like the others. `ocfs2_journal_fence` is on until
+someone saves it as well, and it is the nodes' own: PegaProx writes it to
+`/etc/pegaprox/ocfs2/jfence` with the node scripts (a domain or a node set up, **Update node
+scripts**), and the nodes act on it by themselves. A change reaches a domain with its next
+**Update node scripts**, which needs `ocfs2_enabled`; until then the status names each node
+that runs otherwise (`journal_fence_differs`). A node without the file, or with one it cannot
+read, fences.
 
 | Switch | What it allows |
 |---|---|
@@ -1263,6 +1288,7 @@ on, and an admin can switch them off like the others.
 | `ocfs2_online_grow` | rescan and grow of a mounted datastore, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_online_regions` | region changes while o2cb runs, on top of `ocfs2_enabled`; on until someone saves it |
 | `ocfs2_fast_clone` | clones by reflink, on top of `ocfs2_enabled` |
+| `ocfs2_journal_fence` | a node whose journal of a datastore aborted fences itself ([A node aborted its journal](#a-node-aborted-its-journal)); on until someone saves it, it reaches the nodes with their node scripts |
 
 With `ocfs2_enabled` off, PegaProx writes nothing to the nodes for OCFS2 and formats
 nothing. Mounted datastores stay mounted, the nodes keep booting with them, and the status,
@@ -1302,7 +1328,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 13`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 14`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -2022,6 +2048,9 @@ critical links to its runbook.
 | `heartbeat_write_lag` | info | Heartbeat writes lag. | Watch it. |
 | `heartbeat_write_slow` | warning | Heartbeat writes of a region stay pending for a quarter of the dead time or more. | Look at that LUN, its paths and its array. |
 | `images_growing` | critical or warning | Disk images on a datastore are shorter than their virtual size and still grow at their end, which the current kernels can lose writes of; critical while a running guest writes to one with cache none or directsync. | [Disk images that still grow](#disk-images-that-still-grow) |
+| `journal_fence_differs` | warning | The journal fence is switched otherwise on a node than in this PegaProx (`ocfs2_journal_fence` against `/etc/pegaprox/ocfs2/jfence`): the switch reaches the nodes with their node scripts. | Update node scripts ([Switch it on](#switch-it-on)). |
+| `journal_fence_fenced` | critical or warning or info | A node fenced itself because its journal of a datastore aborted (`/var/lib/pegaprox-ocfs2/ocfs2-jfence.marker`): a warning for a day, then info for a week. Critical while the marker is of the boot the node still runs: the fence did not take, and the node keeps its locks there. | [A node aborted its journal](#a-node-aborted-its-journal) |
+| `journal_fence_not_running` | warning | The journal fence of a node does not run while the switch is on: a node that aborts its journal of a datastore would keep its locks there until someone reboots it. | Restart `pegaprox-ocfs2-jfence.service`, or update node scripts. |
 | `kernel_check_pending` | warning | The kernel check chosen at setup has not run yet, or could not start: refused, more than 2 hours after the setup, or the node it named runs another kernel now. One refused for more than another job or a read that failed is not tried again on its own. | Read why, then start it from the panel. [Kernel checks](#kernel-checks) |
 | `kernel_known_bad` | critical | A node runs a kernel with a known OCFS2 problem, or one that failed its check on this cluster. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates), [Kernel checks](#kernel-checks) |
 | `kernel_known_issue` | info | The nodes run a kernel with a known OCFS2 issue that PegaProx works around; the message names the nodes and whether any kernel carries a fix. | [Known issues of a kernel](#known-issues-of-a-kernel) |
@@ -2043,7 +2072,7 @@ critical links to its runbook.
 | `kmsg_hb_io_error` | critical or warning or info | The kernel logged heartbeat I/O errors: a region LUN fails its writes. The item names a region only by the lines its own heartbeat thread logs: the I/O error line carries whichever task completed the I/O. It names it as the other items do, by the start of its UUID and its LUN; a region the domain no longer runs (a repair removed it) the same way where the database still knows its LUN, else as "a region the domain no longer runs". | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_hung` | critical or warning or info | The kernel logged a heartbeat write hung for half the dead time. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_hb_write_timeout` | critical or warning or info | The kernel gave up on a region: after the dead time, or usually after about one and a half dead times when every node lost it at once and runs it under the same o2hb number (sometimes after one, when the timeout negotiation comes too late). | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
-| `kmsg_journal_aborted` | critical | A node aborted its journal of a datastore: a metadata write of it (a new file, a delete, a size change) could not reach the LUN. It keeps its cluster locks there, and the other nodes wait on what it touched until it is rebooted; with its heartbeat on other LUNs it does not fence. The commit errors that follow, every few seconds, keep it in sight. `datastore_hanging` and `lock_wait_long` on the others name that node. | [A node aborted its journal](#a-node-aborted-its-journal) |
+| `kmsg_journal_aborted` | critical | A node aborted its journal of a datastore: a metadata write of it (a new file, a delete, a size change) could not reach the LUN. It keeps its cluster locks there, and the other nodes wait on what it touched until it is rebooted; with its heartbeat on other LUNs o2cb does not fence it. With the journal fence on, the node fences itself within seconds, so this stays only where the fence is off, does not run or did not take, and the item says which. The commit errors that follow, every few seconds, keep it in sight. `datastore_hanging` and `lock_wait_long` on the others name that node. | [A node aborted its journal](#a-node-aborted-its-journal) |
 | `kmsg_lun_lost_permanently` | critical or warning or info | The array answers that a LUN is gone for good. | [A region LUN or an array is gone](#a-region-lun-or-an-array-is-gone) |
 | `kmsg_no_free_slots` | warning | The kernel logged 'no free slots': more nodes mounted than the datastore has slots. | [Add or remove a node](#add-or-remove-a-node) |
 | `kmsg_o2net_idle` | critical or warning or info | An o2net connection timed out. | [Network split](#network-split) |
@@ -2310,9 +2339,12 @@ datastore mounted, HA maintenance lifted.
 
 ### A node aborted its journal
 
-**Shows as:** `kmsg_journal_aborted` (critical) on that node, often with `paths_failed` and
-`kmsg_dm_io_error` there; on the other nodes `datastore_hanging` and `lock_wait_long`
-(critical), which name it.
+**Shows as:** with the journal fence on (`ocfs2_journal_fence`, node bundle 14), the node
+reboots within seconds of the abort, and once it is back `journal_fence_fenced` (a warning for
+a day, then info for a week) names it, the datastore and the time. With the fence off, or on a
+node whose fence does not run: `kmsg_journal_aborted` (critical) on that node, often with
+`paths_failed` and `kmsg_dm_io_error` there; on the other nodes `datastore_hanging` and
+`lock_wait_long` (critical), which name it.
 
 **Happens:** a node lost the paths of a datastore whose LUN carries no heartbeat region (or
 the LUN failed) while a metadata change of its own was in flight there: a new file, a
@@ -2320,19 +2352,36 @@ delete, a size change. When multipath gave up (`no_path_retry` x `polling_interv
 journal write failed and JBD2 aborted the node's journal of that volume ("Aborting journal
 on device dm-N-..."). The node can no longer write metadata there, and the commit thread
 fails every few seconds from then on. It keeps every cluster lock it held on that
-datastore, since it cannot write back what they cover, and it does not fence, because its
-heartbeat runs on other LUNs. The other nodes wait on every file and directory it held,
-without limit; a lock on the root directory stops every path lookup there, and their
-pvestatd with it (in the lab Proxmox VE then no longer listed them as online, and the
-status reads such a node all the same). Nothing clears by itself, not even
-the paths coming back. Guest writes into space already allocated go on through it. In the
-lab the other nodes stood still on the datastore for 1001 s, until that node was rebooted;
-the others replayed its journal, and every acknowledged guest write was there. Up to node bundle 9 the gate made such a change on
-every datastore at each of its runs (a probe file created and removed every 2 to 10
-minutes); from node bundle 10 on it writes over one file per node in place.
+datastore, since it cannot write back what they cover, and o2cb does not fence it, because
+its heartbeat runs on other LUNs. The kernel would panic the mount at the node's next
+transaction there, but not when the commit thread aborts the journal. The other nodes wait on
+every file and directory it held, without limit; a lock on the root directory stops every
+path lookup there, and their pvestatd with it (in the lab Proxmox VE then no longer listed
+them as online, and the status reads such a node all the same). Nothing clears by itself, not
+even the paths coming back. Guest writes into space already allocated go on through it. In
+the lab the other nodes stood still on the datastore for 1001 s, until that node was
+rebooted; the others replayed its journal, and every acknowledged guest write was there. Up
+to node bundle 9 the gate made such a change on every datastore at each of its runs (a probe
+file created and removed every 2 to 10 minutes); from node bundle 10 on it writes over one
+file per node in place.
 
-**Do:** migrate what can still move off that node (guests whose disks are on other
-datastores), then reboot it. The others evict it and replay its journal; the node mounts
+From node bundle 14 on the node takes itself out: `pegaprox-ocfs2-jfence.service` reads the
+abort in the kernel log and fences the node as o2cb would, a reset (SysRq `b`) or, where
+`fence_method` is `panic`, a crash (SysRq `c`) that the panic settings turn into a reboot.
+The others evict it once its heartbeat stops and replay its journal, as after any fence
+([A node crashed](#a-node-crashed)). Its guests go down with it, also those on its other
+datastores; HA restarts the ones it manages. An abort from before the unit started (an
+update of the node scripts, a restart of the unit) counts as long as its device is still
+mounted so and no mount or unmount of that device came after it in the kernel log of this
+boot. `ocfs2-jfence check` on the node says what the fence would do with the kernel log as it
+is, and does nothing.
+
+**Do:** with the fence on, there is no hang left to end: the node rebooted and mounts again
+once its paths are back. Look at what took its paths (`journal_fence_fenced` names
+the datastore and the time; the journal of the boot before has the multipath and iSCSI lines)
+before it takes load again. With the fence off, or where `kmsg_journal_aborted` stays because
+the fence did not take: migrate what can still move off that node (guests whose disks are on
+other datastores), then reboot it. The others evict it and replay its journal; the node mounts
 again once its paths are back. **Do not:** unmount by hand on that node or wait for it to
 recover: it cannot write back what its locks cover, so nothing but the reboot lets them go.
 **Check:** `kmsg_journal_aborted` is gone after the reboot, the datastore answers on every
