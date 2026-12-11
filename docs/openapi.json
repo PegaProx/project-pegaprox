@@ -61176,7 +61176,7 @@
             "description": "This is a standby instance, the cluster is not connected, or the job could not be started"
           }
         },
-        "summary": "Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none; a VM with a hookscript of its own keeps it",
+        "summary": "Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none or still name the copy on a datastore; a VM with a hookscript of its own keeps it",
         "parameters": [
           {
             "name": "cluster_id",

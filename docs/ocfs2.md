@@ -311,8 +311,12 @@ manager and every node of the domain sees it. Node bundle 15 uses that (switch
 `ocfs2_vm_start_guard`, on by default).
 
 Each VM with disks on a datastore gets a hookscript, the snippet
-`<storeid>:snippets/pegaprox-ocfs2-vmlock.sh` on one of its datastores, which every node keeps
-there from its node scripts. At the start of the VM the snippet runs
+`pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh`. `pegaprox-snippets` is a directory
+storage PegaProx makes for the domain nodes (content `snippets`, not shared, on
+`/var/lib/pegaprox-ocfs2/hookscripts`), and every node keeps its own copy of the snippet there
+from its node scripts (node bundle 16). Root runs the hookscript at every start of the VM, so it
+never lies on a datastore: a host that has the LUN mapped outside the cluster, or an array admin,
+could change it there and have every node run it. At the start of the VM the snippet runs
 `/usr/lib/pegaprox/ocfs2-vmlock` on that node, which starts a holder for the VM
 (`pegaprox-ocfs2-vmlock-<vmid>.service`, a unit of its own). The holder opens each image of the
 VM read-only and takes `flock` on it, waiting at most 10 s per image, and only then lets the
@@ -333,8 +337,10 @@ through.
 VM that runs on the node without a holder (started before the guard, or without its
 hookscript) gets one that adopts it. That holder never refuses or stops anything: an image
 another node holds is a VM that runs twice, which it writes down and logs as critical, and the
-status names it (`vm_runs_twice`). The reconcile also puts the snippet on every datastore
-mounted on the node, and replaces one of an older node bundle.
+status names it (`vm_runs_twice`). The reconcile also puts the snippet in place in
+`/var/lib/pegaprox-ocfs2/hookscripts/snippets/`, only where root alone can change that directory
+and every one above it, and writes it again wherever it is not the same as the one of the node
+scripts (`cmp`); the status names a node where it is not in place (`vm_start_snippet_missing`).
 
 Only the VM's own images count (`images/<vmid>/` on a datastore): the base image of a linked
 clone and a disk of another VM are shared by design. Containers are not guarded. A VM with a
@@ -344,12 +350,29 @@ yours to guard it, and stop its start where that exits with 3. A node with an ol
 bundle, or whose guard fails, starts the VM all the same.
 
 **Guard VM starts** (`POST .../vm-guard`, a plan with the password, cluster.admin and
-`vm.config` on each VM) gives every VM with disks on the datastores the hookscript where it has
-none, after letting the storages take `snippets` as well. Only root may set a hookscript, so
+`vm.config` on each VM) makes the storage `pegaprox-snippets` for the domain nodes (or offers it
+on the domain nodes it is not offered on yet), then gives every VM with disks on the datastores
+the hookscript where it has none. It needs node bundle 16 on every domain node, as a node
+without the snippet could not start a guarded VM; until then the plan leaves the VMs as they are
+(`scripts_outdated`). A storage `pegaprox-snippets` that is there already but is not that
+directory storage on `/var/lib/pegaprox-ocfs2/hookscripts` for snippets, unshared and enabled,
+is refused (`vm_start_guard_storage`): it is not PegaProx's. Only root may set a hookscript, so
 PegaProx sets it over its node login (`qm set --hookscript` with the digest of the config it
-read), never with the API token. A VM PegaProx creates, clones (also by Fast clone), imports or
-moves onto a datastore gets it by itself once the task ended, while both switches are on; one
-whose disks moved to another datastore gets the snippet of that one.
+read), and the node first checks that `pvesm path` leads the volume to its own copy; never with
+the API token. A VM PegaProx creates, clones (also by Fast clone), imports or moves onto a
+datastore gets it by itself once the task ended, while both switches are on.
+
+Node bundle 15 kept the snippet on the datastores, `<storeid>:snippets/pegaprox-ocfs2-vmlock.sh`,
+and let their storages take `snippets` for it. A VM that still names such a copy is listed
+(`vm_start_hookscript_on_datastore`), and **Guard VM starts** gives it the hookscript on
+`pegaprox-snippets` like a VM without one. After that the storage of the datastore takes images
+alone again, unless a VM the plan reads names another snippet on it. The reconcile of each node
+removes the copy on a datastore once no VM config of the cluster names it any more, and only one
+that carries the line `PegaProx OCFS2 node bundle`; a file of that name without it is not
+PegaProx's and stays. Until every node runs node bundle 16, a node of bundle 15 writes the copy
+again. A domain removal leaves `pegaprox-snippets` and the copy of each node, so a VM that still
+names the hookscript starts: without the guard the snippet does nothing. Take the hookscript off
+those VMs (`qm set <vmid> --delete hookscript`), then remove the storage.
 
 ### Locks, journals and the local alloc window
 
@@ -505,7 +528,7 @@ units carry the line `PegaProx OCFS2 node bundle 16`. A file that existed before
 | `/etc/pegaprox/ocfs2/<storeid>.conf` | one per datastore: WWID, UUID, mountpoint, size, an offline hold |
 | `/usr/lib/pegaprox/ocfs2-san`, `/usr/lib/pegaprox/ocfs2-mount`, `/usr/lib/pegaprox/ocfs2-gate`, `/usr/lib/pegaprox/ocfs2-retry` | the boot scripts |
 | `/usr/lib/pegaprox/ocfs2-hbwatch`, `/usr/lib/pegaprox/ocfs2-jfence`, `/usr/lib/pegaprox/ocfs2-fsck`, `/usr/lib/pegaprox/ocfs2-trim`, `/usr/lib/pegaprox/ocfs2-apt-hook` | heartbeat watch, journal fence, filesystem check, daily trim, apt guard |
-| `/usr/lib/pegaprox/ocfs2-vmlock`, `/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh` | the VM start guard and the hookscript snippet it copies onto the datastores (`/mnt/pve/<storeid>/snippets/pegaprox-ocfs2-vmlock.sh`) |
+| `/usr/lib/pegaprox/ocfs2-vmlock`, `/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh` | the VM start guard and the hookscript snippet it copies into the storage `pegaprox-snippets` of the node (`/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh`) |
 | `/etc/systemd/system/pegaprox-ocfs2-san.service`, `/etc/systemd/system/pegaprox-ocfs2@.service`, `/etc/systemd/system/pegaprox-ocfs2-gate.service` | the boot units |
 | `/etc/systemd/system/pegaprox-ocfs2-retry.service`, `/etc/systemd/system/pegaprox-ocfs2-retry.timer` | the retry |
 | `/etc/systemd/system/pegaprox-ocfs2-hbwatch.service`, `/etc/systemd/system/pegaprox-ocfs2-jfence.service`, `/etc/systemd/system/pegaprox-ocfs2-fsck@.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.service`, `/etc/systemd/system/pegaprox-ocfs2-trim.timer` | watch, fence, check and trim units |
@@ -2193,7 +2216,7 @@ critical links to its runbook.
 | `snapshots_expose_writes` | critical or warning | VMs with internal snapshots have qcow2 disks on a datastore: while a snapshot exists their images grow at their end again, also with `metadata`, which the current kernels can lose writes of; critical while such a guest runs with cache none or directsync. Storages with volume chains are not counted. | Delete the snapshots you do not need ([Disk images that still grow](#disk-images-that-still-grow)). |
 | `snapshots_internal` | info | A storage keeps snapshots inside the qcow2. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
 | `snapshots_volume_chain` | info | A storage keeps snapshots as volume chains. | [Snapshots inside the qcow2 or as a volume chain](#snapshots-inside-the-qcow2-or-as-a-volume-chain). |
-| `storage_content_unsupported` | warning | A storage on a datastore takes more than images and the snippets of the VM start guard. | Set its content to images and snippets. |
+| `storage_content_unsupported` | warning | A storage on a datastore takes more than images. | Set its content to images. |
 | `storage_disabled` | info | A storage on a datastore is disabled; its disks are checked once it is enabled. | Nothing. |
 | `storage_falloc_chain` | warning | A storage preallocates and keeps snapshots as volume chains: each snapshot can reserve the whole size again. | Set preallocation metadata on it. |
 | `storage_mountpoint_wrong_path` | warning | A storage below a mount waits for the wrong mountpoint and never becomes active. | Set `is_mountpoint` to the datastore mount. |
@@ -2220,8 +2243,11 @@ critical links to its runbook.
 | `vm_start_guard_differs` | warning | The VM start guard is switched otherwise on a node than in this PegaProx (`ocfs2_vm_start_guard` against `/etc/pegaprox/ocfs2/vmlock`). | Update node scripts ([Switch it on](#switch-it-on)). |
 | `vm_start_guard_not_running` | warning | The reconcile of the VM start guard does not run on a node (`pegaprox-ocfs2-vmlock.timer`), or a node runs VMs with disks on the datastores without a holder for more than 3 minutes. | Start the timer, or update node scripts; look at the journal of `pegaprox-ocfs2-vmlock.service` on that node. |
 | `vm_start_guard_off` | info | The VM start guard is switched off: nothing keeps a VM on the datastores from a start on a second node while it runs. | Switch it on ([Switch it on](#switch-it-on)). |
+| `vm_start_guard_storage` | warning | VMs name the hookscript `pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh`, but the storage `pegaprox-snippets` is not there, or is not the directory storage PegaProx makes. Proxmox VE does not start them, or runs what that storage holds. | **Guard VM starts** makes it where it is missing; rename or remove one that is not PegaProx's ([The VM start guard](#the-vm-start-guard)). |
 | `vm_start_guard_waiting` | warning | The holder on the target of a migration still waits 2 minutes after the config came over: the source node holds the images, so the VM may still run there too. | [A VM runs on two nodes](#a-vm-runs-on-two-nodes) |
+| `vm_start_hookscript_on_datastore` | warning | VMs run the hookscript of the VM start guard from a datastore, where node bundle 15 put it. Root runs it at every start on every node, and a host that has the LUN outside the cluster can change it there. | **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `vm_start_own_hookscript` | info | VMs with disks on the datastores have a hookscript of their own and are not guarded. | Call the guard from that hookscript ([The VM start guard](#the-vm-start-guard)). |
+| `vm_start_snippet_missing` | warning | On a node of node bundle 16 the hookscript snippet is not in `/var/lib/pegaprox-ocfs2/hookscripts/snippets/`, or is not the one of its node scripts: a guarded VM does not start there. | The reconcile writes it every minute; look at the journal of `pegaprox-ocfs2-vmlock.service` on that node. |
 | `vm_start_unguarded` | warning | VMs with disks on the datastores run without the hookscript of the VM start guard: their node holds their disks, but a start on another node is not refused. | **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `volume_chain_needs_pve9` | warning | A storage with volume chains is offered on a node below Proxmox VE 9. | Update that node, or limit the storage. |
 | `volumes_without_guest` | info | Volumes on the datastores belong to no guest. | Delete them if nobody needs them. |
@@ -3292,8 +3318,7 @@ cut off; what it read until then is in the section.
 - 255 slots per datastore at most, fixed at format time and raised offline.
 - A datastore is one whole LUN, up to 4 PiB (2^32 clusters of 1 MiB). It grows, it never
   shrinks.
-- Images only: no containers, no ISO images, no backups on a datastore; the snippets of the
-  VM start guard are the one other content.
+- Images only: no containers, no ISO images, no backups on a datastore.
 - The VM start guard covers VMs, not containers, and not a VM with a hookscript of its own.
   A start waits up to 10 s per image another node holds and is then refused; after a node
   crash that lasts until the others evicted it.
