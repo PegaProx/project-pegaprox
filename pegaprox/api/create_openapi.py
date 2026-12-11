@@ -134,8 +134,8 @@ def vm_body():
         'vga': _s('string', 'a display type like std, qxl, virtio or serial0 (serialN gets its port)'),
         'agent': _flag('agent=1'),
         'scsihw': _s('string', 'SCSI controller, sent whenever a SCSI disk is there', enum=list(QEMU_SCSI_HW)),
-        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive, or no media; left out, iso when an '
-                                'ISO is given', enum=['iso', 'cdrom', 'none']),
+        'cd_mode': _s('string', 'the CD drive: an ISO, the node\'s drive (administrators only), or no media; '
+                                'left out, iso when an ISO is given', enum=['iso', 'cdrom', 'none']),
         'iso': _s('string', 'storage:iso/name.iso'),
         'virtio_iso': _s('string', 'a second CD drive (ide3) with this ISO, for the VirtIO drivers'),
         'storage': _s('string', "the first disk's storage, one with 'images' content"),

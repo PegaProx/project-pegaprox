@@ -14853,6 +14853,22 @@ def _ha_after_create_refused(config):
 # MK Dec 2026 - what the create and its preview check, in one place so the two cannot drift.
 # The flight carries what the checks found out on to the quota and the create.
 _ROOT_WHAT = {'qemu': 'the CPU affinity', 'lxc': 'LXC feature flags'}
+_QEMU_CREATE_DRIVE = re.compile(r'(?:ide|sata|scsi|virtio)[0-9]+')
+
+
+def _host_cd_refused(params):
+    """Raises CreateRefused when the new VM gets the node's own CD/DVD drive ('cdrom' as the
+    volume of a drive) and the caller does not act as admin. PVE asks Sys.Console on / for
+    that drive, but of PegaProx's connection, never of the caller: vm.create alone reached a
+    device of the host. MK Dec 2026"""
+    if not any(_QEMU_CREATE_DRIVE.fullmatch(str(key)) and str(value).split(',', 1)[0].strip() == 'cdrom'
+               for key, value in params.items()):
+        return
+    from pegaprox.api.helpers import caller_acts_as_admin
+    from pegaprox.core.manager import CreateRefused
+    if not caller_acts_as_admin():
+        raise CreateRefused("The node's physical CD/DVD drive is for administrators only: "
+                            "pick an ISO image or no media", 'cd_mode')
 
 
 def _create_preflight(cluster_id, node, kind, preview=False):
@@ -14956,6 +14972,8 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         build = vm_create_params if kind == 'qemu' else ct_create_params
         try:
             params = build(config, config.get('vmid') or 100)
+            if kind == 'qemu':
+                _host_cd_refused(params)
         except CreateRefused as e:
             return (jsonify(e.body()), 400), None
         except (ValueError, OverflowError) as e:
@@ -15195,8 +15213,9 @@ def create_vm_api(cluster_id, node):
     'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'
     (whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.
 
-    CD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console
-    on / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false
+    CD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive, for administrators
+    only, else 400 INVALID_CREATE with field cd_mode; PVE checks Sys.Console on / for its
+    connection, not for the caller) or none; without it an 'iso' given is used. 'efi_disk' false
     leaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type
     pattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the
     VM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out
