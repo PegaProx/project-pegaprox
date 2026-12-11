@@ -75,10 +75,83 @@ failed migration.
 | the guest agent does not answer in the first boot, or `vioscsi` is not bound | the disks stay on (or go back to) SATA, warning |
 | the second boot from VirtIO SCSI does not come up | the boot disk goes back to SATA and the guest starts from there, warning |
 
+A boot disk left on SATA or on the controller of the source can be moved to VirtIO SCSI later
+with the runbook below.
+
+Windows 11 and Windows Server 2025 do not boot from VirtIO SCSI before that one boot: with the
+two-stage boot off and a VirtIO SCSI controller (picked, or the preset of the preparation in the
+guest), the wizard warns on its Hardware step and the dry run warns in the review. Neither stops
+the migration. Keep PVSCSI (`pvscsi`) for the first boot then, or leave the two-stage boot on.
+
 Over the API: `install_virtio_drivers` (absent = on for Windows, false = off),
 `two_stage_boot` (absent or null = the rule above, false = off, true is refused where it
 cannot run), `virtio_iso_path`, `allow_package_install`. The dry run answers
 `windows_prep` and `two_stage` with what will happen.
+
+## Move a Windows 11 / Server 2025 boot disk to VirtIO SCSI
+
+Windows 11 and Windows Server 2025 bind `vioscsi` at boot only after a boot in which they saw
+a VirtIO SCSI device. Drivers injected offline are not enough, and neither are the virtio-win
+guest tools installed in the source before the migration (the driver in the Driver Store,
+`vioscsi` at boot start, no device bound): a boot disk that is on VirtIO SCSI before that one
+boot stops with INACCESSIBLE_BOOT_DEVICE (0x7B), from the first boot after the migration or
+after a later switch of the controller alike.
+
+During a migration the two-stage boot above does these steps on its own. This runbook is for a
+guest that did not get it: migrated with the two-stage boot off, with Live Mirror without the
+preparation in the guest, with an older PegaProx, or one whose boot disk stayed on SATA or on
+PVSCSI. PegaProx does not do it yet for a VM that already runs on Proxmox VE. It is the method
+the Proxmox VE wiki gives for the paravirtualized drivers on a running Windows
+([Paravirtualized Block Drivers for Windows](https://pve.proxmox.com/wiki/Paravirtualized_Block_Drivers_for_Windows),
+"Setup On Running Windows"): a small temporary disk on the VirtIO controller lets Windows install
+and bind the driver, then the boot disk follows. A VM has one SCSI controller type in Proxmox VE,
+so the boot disk leaves the SCSI bus for that one boot and runs on SATA.
+
+`<vmid>` is the VM, `<volume>` the boot disk as `qm config <vmid>` shows it on its `scsi0` line
+(for example `local-lvm:vm-120-disk-1`), `<storage>` a storage for the temporary disk. A boot
+disk already on `sata0` (kept there by the two-stage boot) starts at step 3.
+
+1. Shut the guest down and note its boot disk and options:
+   `qm config <vmid> | grep -E '^(scsi0|scsihw|boot):'`
+2. Move the boot disk to SATA:
+
+       qm set <vmid> --delete scsi0
+       qm set <vmid> --sata0 <volume>
+       qm set <vmid> --boot order=sata0
+
+   The first command only detaches the disk, its volume stays. In the GUI: Hardware, the disk
+   `scsi0`, Detach; the Unused Disk it became, Edit, Bus/Device SATA 0, Add; Options, Boot
+   Order, `sata0` first.
+3. Set the controller and add a 1 GiB temporary disk on `scsi1`:
+
+       qm set <vmid> --scsihw virtio-scsi-single
+       qm set <vmid> --scsi1 <storage>:1
+
+4. Boot once and log on. Windows installs `vioscsi` for the new controller and the temporary
+   disk (if the controller stays an unknown device, update its driver from the `vioscsi`
+   folder of `virtio-win.iso`). Check it in Device Manager: under Storage controllers, "Red
+   Hat VirtIO SCSI pass-through controller" without a warning sign; the 1 GiB disk shows in
+   Disk Management. From an administrator prompt, `sc qc vioscsi` says `START_TYPE: 0
+   BOOT_START` (else `sc config vioscsi start= boot`), and
+   `reg query HKLM\SYSTEM\CurrentControlSet\Services\vioscsi\Enum /v Count` says 1 or more.
+5. Shut the guest down.
+6. Detach the temporary disk and remove it: `qm disk unlink <vmid> --idlist scsi1 --force`
+   (this destroys its volume). In the GUI: the disk `scsi1`, Detach, then the Unused Disk it
+   became, Remove.
+7. Move the boot disk back to `scsi0` and boot from it:
+
+       qm set <vmid> --delete sata0
+       qm set <vmid> --scsi0 <volume>,iothread=1
+       qm set <vmid> --boot order=scsi0
+
+   Add the options the disk had on `scsi0` before (`discard=on`, `ssd=1`) to the second line.
+8. Boot. Should Windows still stop with INACCESSIBLE_BOOT_DEVICE, shut it down, put the boot
+   disk back on `sata0` (step 2) and check step 4 again.
+
+Never remove an unused disk that names the boot disk's volume: `qm set <vmid> --delete unusedN`
+and Remove in the GUI destroy the volume the VM boots from. If `qm config` still lists that
+volume as `unusedN` after it was attached again, delete only that line from
+`/etc/pve/qemu-server/<vmid>.conf`.
 
 ## With a Windows login (optional)
 
