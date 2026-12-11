@@ -170,7 +170,8 @@ CREATE_OWNER = 'create-'
 
 
 def held_by(owner):
-    """Who holds an id, as a refusal says it: a client portal create or an ESXi migration"""
+    """Who holds an id, as a refusal says it: a client portal create, another create or clone
+    that picked it in a tenant range, or an ESXi migration"""
     if str(owner or '').startswith(PORTAL_OWNER):
         return 'a client portal create'
     if str(owner or '').startswith(CREATE_OWNER):
