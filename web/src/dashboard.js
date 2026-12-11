@@ -2282,7 +2282,8 @@
             const bus = ['', 'auto'].includes(String(form.disk_bus || '')) ? String(src.disk_bus || 'scsi') : form.disk_bus;
             if (bus !== 'scsi') return false;
             const hw = String(form.scsihw || 'auto');
-            // auto: VirtIO SCSI single with the preparation in the guest, else the source's controller
+            // auto: VirtIO SCSI single with the preparation in the guest (which the server refuses for
+            // these guests, v2p_twostage.guest_refusal), else the source's controller
             const used = hw === 'auto' ? (form.guest_prep ? 'virtio-scsi-single' : String(src.scsi_controller_pve || '')) : hw;
             return used === 'virtio-scsi-single' || used === 'virtio-scsi-pci';
         }
@@ -31168,7 +31169,8 @@
                                                                     {v2pVioscsiFirstBoot(vmwareMigrateForm, vmwareMigrationPlan.source) && (
                                                                         <div className="col-span-2 p-2 rounded border border-yellow-500/40" style={{background:'rgba(234,179,8,0.07)'}} data-v2p-vioscsi-first-boot>
                                                                             <p className="text-xs text-yellow-300 font-semibold mb-1">{t('v2pVioscsiBootWarnTitle')}</p>
-                                                                            <p className="text-xs text-yellow-200/80">{t('v2pVioscsiBootWarnBody')}</p>
+                                                                            {/* the preparation in the guest takes the pvscsi driver along with the ESXi guest tools */}
+                                                                            <p className="text-xs text-yellow-200/80">{vmwareMigrateForm.guest_prep ? t('v2pVioscsiBootWarnPrep') : t('v2pVioscsiBootWarnBody')}</p>
                                                                         </div>
                                                                     )}
                                                                     <div>
