@@ -2856,6 +2856,8 @@
             { key: 'ocfs2_online_grow', label: 'srvOcfs2Grow', hint: 'srvOcfs2GrowHint' },
             { key: 'ocfs2_online_regions', label: 'srvOcfs2Regions', hint: 'srvOcfs2RegionsHint' },
             { key: 'ocfs2_fast_clone', label: 'srvOcfs2FastClone', hint: 'srvOcfs2FastCloneHint' },
+            // the nodes act on this one themselves: with the main switch off it only stops reaching them
+            { key: 'ocfs2_journal_fence', label: 'srvOcfs2JFence', hint: 'srvOcfs2JFenceHint', idle: 'srvOcfs2JFenceIdle' },
         ];
         // a stored true is on and anything else off, as the server reads them
         function ocfs2SwitchesRead(settings) {
@@ -2943,7 +2945,7 @@
                                 <div>
                                     <div className="text-sm font-medium text-white">{t(row.label)}</div>
                                     <p className="text-sm text-gray-400 mt-1">{t(row.hint)}</p>
-                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t('srvOcfs2NeedsMain')}</p>}
+                                    {sub && !mainOn && <p className="text-xs text-yellow-400 mt-1" data-ocfs2-switch-idle="">{t(row.idle || 'srvOcfs2NeedsMain')}</p>}
                                 </div>
                                 <label className="flex items-center gap-2 cursor-pointer shrink-0">
                                     <input type="checkbox" checked={!!draft[row.key]} disabled={haStandby || saving}
