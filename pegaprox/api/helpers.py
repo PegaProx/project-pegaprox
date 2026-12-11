@@ -61,6 +61,8 @@ def load_server_settings():
         # MK Dec 2026 - a node whose journal of a datastore aborted fences itself, on until saved
         # (ocfs2_state.SWITCH_DEFAULTS); the nodes get it with their node scripts
         'ocfs2_journal_fence': True,
+        # MK Dec 2026 - and the VM start guard of the nodes, on until saved as well
+        'ocfs2_vm_start_guard': True,
         # MK: Mar 2026 - ACME / Let's Encrypt auto-certs (#96)
         'acme_enabled': False,
         'acme_email': '',

@@ -62,6 +62,11 @@ after "log "):
   subdisk     a new qcow2 image of a VM on a datastore, made with 128 KiB clusters and
               subclusters (qemu-img create, which the PVE API cannot ask for), under a
               temporary name, read back and linked into place; never over a file that is there
+  vmguard     the hookscript of the VM start guard on VMs of the node: the snippet onto the
+              datastore through the node's guard (ocfs2-vmlock snippet), then qm set
+              --hookscript with the digest of the config read, only on a VM whose hookscript
+              is still the one PegaProx read (none, or the guard's on another datastore), and
+              read back. Only root may set a hookscript, so the API token cannot
 
 Builders return a Call; run(shell, call) sends it and parse(call, rc, out, err) reads the
 answer: {'step', 'ok', 'status', 'error', 'log', ...}. ok is True only for a whole answer
@@ -90,11 +95,12 @@ APT_RUN = 900
 Call = collections.namedtuple('Call', 'step data timeout limit values')
 
 STEPS = ('mkfs', 'superblock', 'region', 'units', 'mount', 'probe', 'verify', 'apt', 'member', 'slotwatch',
-         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk', 'kernel', 'kq')
+         'san-setup', 'reach', 'grow', 'clone', 'locks', 'fsck', 'slots', 'subdisk', 'kernel', 'kq', 'vmguard')
 
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service', 'pegaprox-ocfs2-gate.service',
          'pegaprox-ocfs2-retry.timer', 'pegaprox-ocfs2-retry.service', 'pegaprox-ocfs2-hbwatch.service',
-         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-jfence.service')
+         'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-trim.service', 'pegaprox-ocfs2-jfence.service',
+         'pegaprox-ocfs2-vmlock.timer', 'pegaprox-ocfs2-vmlock.service')
 UNIT_VERBS = ('enable', 'enable-now', 'disable', 'start', 'stop', 'restart', 'mask', 'unmask', 'trigger')
 PLAIN_ACTIONS = ('daemon-reload', 'sysctl', 'sysctl-restore', 'units-keep', 'units-restore', 'o2cb-stop', 'o2cb-start',
                  'o2cb-dropin-restore', 'o2cb-dropin-discard', 'leave-hold', 'leave-release', 'ha-maint-release',
@@ -877,7 +883,7 @@ _unit() {
   case $1 in
     o2cb.service|ocfs2.service|pegaprox-ocfs2-san.service|pegaprox-ocfs2-gate.service|pegaprox-ocfs2-retry.timer|pegaprox-ocfs2-retry.service) return 0 ;;
     pegaprox-ocfs2-hbwatch.service|pegaprox-ocfs2-trim.timer|pegaprox-ocfs2-trim.service) return 0 ;;
-    pegaprox-ocfs2-jfence.service) return 0 ;;
+    pegaprox-ocfs2-jfence.service|pegaprox-ocfs2-vmlock.timer|pegaprox-ocfs2-vmlock.service) return 0 ;;
     pegaprox-ocfs2@*.service)
       id=${1#pegaprox-ocfs2@}; id=${id%.service}
       [[ $id =~ $RX_STOREID ]] || return 1
@@ -3015,6 +3021,63 @@ MADE_DIR=0
 _end ok 0
 '''
 
+# MK Dec 2026 - the hookscript of the VM start guard on VMs of this node. The snippet first, through
+# the node's own guard, which writes it only onto a datastore mounted here; then each VM whose
+# hookscript is still what PegaProx read: none (-) or the snippet on another datastore (<storeid>)
+_VMGUARD = r'''_key() {
+  case $1 in
+    STOREID) echo "$RX_STOREID" ;;
+    VMS) echo 'list:1:64:^[1-9][0-9]{0,8}=(-|[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])$' ;;
+    *) return 1 ;;
+  esac
+}
+_doc
+_need STOREID VMS
+ID=${DOC[STOREID]}
+case $ID in domain|bundle) _refuse "bad_name $ID is no datastore id" ;; esac
+MP=/mnt/pve/$ID
+_mounted "$MP" || _refuse "not_mounted $MP is no OCFS2 mount on this node"
+GUARD=$ROOT/usr/lib/pegaprox/ocfs2-vmlock
+[[ -f $GUARD && -x $GUARD ]] || _refuse "no_guard the node scripts of this node have no VM start guard yet: update them first"
+_bounded 30 "$GUARD" snippet "$ID"
+SNIP=$ROOT$MP/snippets/pegaprox-ocfs2-vmlock.sh
+if [ "$RC" != 0 ] || [ ! -f "$SNIP" ] || [ -L "$SNIP" ] || [ ! -x "$SNIP" ]; then
+  _refuse "no_snippet the hookscript could not be put on $ID: $(_safe "${OUT%%$'\n'*}")"
+fi
+printf 'snippet %s\n' "$ID"
+HS="$ID:snippets/pegaprox-ocfs2-vmlock.sh"
+# the hookscript line of the config as it runs, above the first snapshot or pending section
+_hs() { sed -n -e '/^\[/q' -e 's/^hookscript: *//p' -- "$1" 2>/dev/null | head -n 1; }
+IFS=, read -r -a PAIRS <<< "${DOC[VMS]}"
+declare -A SEEN=()
+for pr in "${PAIRS[@]}"; do
+  v=${pr%%=*}; was=${pr#*=}
+  [ -z "${SEEN[$v]+x}" ] || _refuse "bad_name VM $v is named twice"
+  SEEN[$v]=1
+done
+for pr in "${PAIRS[@]}"; do
+  v=${pr%%=*}; was=${pr#*=}
+  CONF=$ROOT/etc/pve/local/qemu-server/$v.conf
+  if [[ ! -f $CONF || -L $CONF ]]; then printf 'vm %s gone\n' "$v"; continue; fi
+  cur=$(_hs "$CONF")
+  if [ "$cur" = "$HS" ]; then printf 'vm %s already\n' "$v"; continue; fi
+  want=
+  [ "$was" = - ] || want="$was:snippets/pegaprox-ocfs2-vmlock.sh"
+  if [ "$cur" != "$want" ]; then printf 'vm %s other %s\n' "$v" "$(_safe "${cur:-none}")"; continue; fi
+  SUM=$(sha1sum < "$CONF") || SUM=
+  SUM=${SUM%% *}
+  if ! [[ $SUM =~ ^[0-9a-f]{40}$ ]]; then printf 'vm %s failed %s\n' "$v" 'the digest of its config cannot be read'; continue; fi
+  _bounded 60 qm set "$v" --hookscript "$HS" --digest "$SUM"
+  if [ "$RC" != 0 ]; then
+    printf 'vm %s failed %s\n' "$v" "$(_safe "qm set ended with exit $RC: ${OUT%%$'\n'*}")"
+    continue
+  fi
+  cur=$(_hs "$CONF")
+  if [ "$cur" = "$HS" ]; then printf 'vm %s set\n' "$v"; else printf 'vm %s failed %s\n' "$v" 'it reads back otherwise'; fi
+done
+_end ok 0
+'''
+
 _KERNEL = r'''_key() {
   case $1 in
     ACTION) echo '^(list|read|pin|unpin)$' ;;
@@ -3329,12 +3392,13 @@ _USES = {
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),
     'kq': ('rx_storeid', 'mounted', 'orphan'),
+    'vmguard': ('rx_storeid', 'mounted'),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
            'probe': _PROBE, 'verify': _VERIFY, 'apt': _APT, 'member': _MEMBER, 'slotwatch': _SLOTWATCH,
            'san-setup': _SAN_SETUP, 'reach': _REACH, 'grow': _GROW, 'clone': _CLONE, 'locks': _LOCKS,
-           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK, 'kernel': _KERNEL, 'kq': _KQ}
+           'fsck': _FSCK, 'slots': _SLOTS, 'subdisk': _SUBDISK, 'kernel': _KERNEL, 'kq': _KQ, 'vmguard': _VMGUARD}
 
 
 def _compose(step):
@@ -3917,6 +3981,33 @@ def subdisk(storeid, wwid, vmid, file, size_bytes, preallocation, tag):
                   'preallocation': preallocation})
 
 
+VMGUARD_MAX = 64
+VMGUARD_WAIT = 60
+
+
+def vmguard(storeid, vms):
+    """The hookscript of the VM start guard on the snippet of the datastore `storeid` for the VMs
+    of this node `vms` {vmid: the hookscript PegaProx read: None for none, or the storeid of the
+    guard's snippet on another datastore}. A VM whose hookscript is no longer that is left as it
+    is and answered 'other'."""
+    sid = _checked(F.check_storeid, storeid)
+    if not isinstance(vms, dict) or not 1 <= len(vms) <= VMGUARD_MAX:
+        _err(f'1 to {VMGUARD_MAX} VMs at a time')
+    pairs = []
+    for vmid, was in sorted(vms.items()):
+        if type(vmid) is not int or not 1 <= vmid <= 999999999:
+            _err('a VM id is a whole number from 1 to 999999999')
+        if was is not None:
+            was = _checked(F.check_storeid, was)
+            if was == sid:
+                _err(f'VM {vmid} has the hookscript of {sid} already')
+        pairs.append(f"{vmid}={was or '-'}")
+    # the snippet, then each qm set with its read back
+    timeout = 30 + len(pairs) * (VMGUARD_WAIT + 5) + 20
+    return _call('vmguard', [('STOREID', sid), ('VMS', ','.join(pairs))], min(timeout, STEP_MAX),
+                 {'storeid': sid, 'vms': dict(vms)})
+
+
 # a Proxmox VE kernel as uname -r prints it, the same rule the node scripts read it with
 KVER_RE = re.compile(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[0-9]{1,6}-pve')
 # pin: the list, the two pins, a refresh where an ESP list exists, and the way back the same
@@ -4198,6 +4289,10 @@ _LINES = {
         'line': re.compile(rf'^line ({_SAFE}{{0,300}})$'),
         'cleaned': re.compile(r'^(cleaned)$'),
         'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
+    },
+    'vmguard': {
+        'snippet': re.compile(rf'^snippet ({_SID})$'),
+        'vm': re.compile(rf'^vm ([1-9][0-9]{{0,8}}) (set|already|gone|other|failed)( {_SAFE}{{1,300}})?$'),
     },
     'slots': {
         'before': re.compile(r'^before ([0-9]{1,3})$'),
@@ -4993,6 +5088,29 @@ def _p_subdisk(call, res, got):
     res['_complete'] = res['status'] == 'ok'
 
 
+def _p_vmguard(call, res, got):
+    """res['vms'] {vmid: (set|already|gone|other|failed, text)} and res['snippet'] (bool). Every
+    VM asked about is answered once, after the snippet."""
+    res['snippet'], res['vms'] = False, {}
+    want = call.values['vms']
+    for verb, m in got:
+        if verb == 'snippet':
+            if res['snippet'] or res['vms'] or m.group(1) != call.values['storeid']:
+                raise _Odd('the snippet line')
+            res['snippet'] = True
+            continue
+        vmid = int(m.group(1))
+        if not res['snippet'] or vmid not in want or vmid in res['vms']:
+            raise _Odd('a VM line')
+        text = (m.group(3) or '').strip()
+        if bool(text) != (m.group(2) in ('other', 'failed')):
+            raise _Odd('a VM line')
+        res['vms'][vmid] = (m.group(2), text)
+    if res['status'] == 'ok' and set(res['vms']) != set(want):
+        raise _Odd('a VM is not answered')
+    res['_complete'] = res['status'] == 'ok'
+
+
 def _p_kernel(call, res, got):
     v = call.values
     one = {}
@@ -5089,7 +5207,8 @@ def _p_kq(call, res, got):
 _PARSE = {'mkfs': _p_mkfs, 'superblock': _p_superblock, 'region': _p_region, 'units': _p_units, 'mount': _p_mount,
           'probe': _p_probe, 'verify': _p_verify, 'apt': _p_apt, 'member': _p_member, 'slotwatch': _p_slotwatch,
           'san-setup': _p_san, 'reach': _p_reach, 'grow': _p_grow, 'clone': _p_clone, 'locks': _p_locks,
-          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk, 'kernel': _p_kernel, 'kq': _p_kq}
+          'fsck': _p_fsck, 'slots': _p_slots, 'subdisk': _p_subdisk, 'kernel': _p_kernel, 'kq': _p_kq,
+          'vmguard': _p_vmguard}
 
 
 def run(shell, call):

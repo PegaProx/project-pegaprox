@@ -105,6 +105,7 @@ _HEALTH_SECTIONS = (
     ('images', 30, 1024 * 1024, '_images'),
     ('qemu', 10, 256 * 1024, '_qemu'),
     ('jfence', 5, 16384, '_jfence'),
+    ('vmlock', 10, 512 * 1024, '_vmlock'),
 )
 # what the LUN list and the discovery need besides: these read every multipath map or
 # every block device, too much for a run every five minutes
@@ -158,7 +159,8 @@ PACKAGES = ('pve-manager', 'qemu-server', 'pve-qemu-kvm', 'libpve-storage-perl',
             'ocfs2-tools', 'multipath-tools', 'sg3-utils', 'open-iscsi')
 UNITS = ('o2cb.service', 'ocfs2.service', 'pegaprox-ocfs2-san.service',
          'pegaprox-ocfs2-gate.service', 'pegaprox-ocfs2-retry.timer', 'fstrim.timer',
-         'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-jfence.service')
+         'pegaprox-ocfs2-hbwatch.service', 'pegaprox-ocfs2-trim.timer', 'pegaprox-ocfs2-jfence.service',
+         'pegaprox-ocfs2-vmlock.timer')
 O2CB_KEYS = ('O2CB_ENABLED', 'O2CB_STACK', 'O2CB_BOOTCLUSTER', 'O2CB_HEARTBEAT_THRESHOLD',
              'O2CB_IDLE_TIMEOUT_MS', 'O2CB_KEEPALIVE_DELAY_MS', 'O2CB_RECONNECT_DELAY_MS')
 ORPHAN_INODE = re.compile(r'Invalid dinode #([0-9]{1,20}): Corrupt state \(nlink = 0 or mode = [1-9][0-9]{0,5}\)')
@@ -283,6 +285,8 @@ FSCK_OWN_LINE_MAX = 200
 # the lines of /etc/pegaprox/ocfs2/jfence the node's journal fence reads at most; a longer
 # file is none it takes, and the fence stays on
 JFENCE_LINES = 20
+# the same for /etc/pegaprox/ocfs2/vmlock and the VM start guard
+VMLOCK_LINES = 20
 
 # what the next boot of a node needs of OCFS2 (modinfo resolves them through modules.dep)
 BOOT_MODULES = ('ocfs2', 'ocfs2_stack_o2cb', 'ocfs2_stackglue', 'ocfs2_nodemanager', 'ocfs2_dlm',
@@ -598,7 +602,7 @@ _o2hb() {
 }
 _units() {
   local u e a l s x out rc
-  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.timer pegaprox-ocfs2-jfence.service; do
+  for u in o2cb.service ocfs2.service pegaprox-ocfs2-san.service pegaprox-ocfs2-gate.service pegaprox-ocfs2-retry.timer fstrim.timer pegaprox-ocfs2-hbwatch.service pegaprox-ocfs2-trim.timer pegaprox-ocfs2-jfence.service pegaprox-ocfs2-vmlock.timer; do
     e=$(systemctl is-enabled "$u" 2>/dev/null); a=$(systemctl is-active "$u" 2>/dev/null)
     e=${e//[![:graph:]]/?}; a=${a//[![:graph:]]/?}
     printf 'unit %s %s %s\n' "$u" "${e:--}" "${a:--}"
@@ -1311,6 +1315,59 @@ _jfence() {
   fi
   echo 'done'
 }
+# MK Dec 2026 - the VM start guard of the node: its switch file as the guard reads it (one line
+# more than it takes), the state each holder keeps (only from a directory that root alone can
+# change) and whether its process still runs, and the QEMUs that run here, each with the time
+# its pid file was written, which is when it started
+_vmlock() {
+  local d=/run/pegaprox-ocfs2/vmlock f=/etc/pegaprox/ocfs2/vmlock l n=0 v pid t
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    echo 'switch 1'
+    while IFS= read -r l || [ -n "$l" ]; do
+      n=$((n + 1))
+      [ "$n" -le %%VMLOCK_LINES%% ] || break
+      l=${l:0:200}
+      printf 's %s\n' "${l//[![:print:]]/?}"
+    done < "$f"
+  else
+    echo 'switch 0'
+  fi
+  t=$(date +%s 2>/dev/null) || t=
+  [[ $t =~ ^[0-9]{1,12}$ ]] || t=-
+  printf 'now %s\n' "$t"
+  n=0
+  if [ -d "$d" ] && _root_only "$d"; then
+    for f in "$d"/*.state; do
+      if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+      v=${f##*/}; v=${v%.state}
+      [[ $v =~ ^[1-9][0-9]{0,8}$ ]] || continue
+      n=$((n + 1))
+      if [ "$n" -gt %%QEMU_MAX%% ]; then echo 'more'; break; fi
+      pid=$(sed -n 's/^PID=\([0-9]\{1,10\}\)$/\1/p' "$f" 2>/dev/null | head -n 1)
+      if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then printf 'holder %s 1\n' "$v"; else printf 'holder %s 0\n' "$v"; fi
+      _kv "$f" %%RESULT_FILE_MAX%% %%RESULT_KEYS_MAX%%
+    done
+  fi
+  n=0
+  for f in /run/qemu-server/*.pid; do
+    [ -f "$f" ] || continue
+    v=${f##*/}; v=${v%.pid}
+    [[ $v =~ ^[1-9][0-9]{0,8}$ ]] || continue
+    pid=
+    IFS= read -r pid < "$f" 2>/dev/null || true
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    [ -r "/proc/$pid/cmdline" ] || continue
+    head -c 262144 -- "/proc/$pid/cmdline" 2>/dev/null | tr '\000' '\n' |
+      awk -v v="$v" 'p == "-id" && $0 == v { f = 1 } { p = $0 } END { exit !f }' || continue
+    n=$((n + 1))
+    if [ "$n" -gt %%QEMU_MAX%% ]; then echo 'runmore'; break; fi
+    t=$(find "$f" -maxdepth 0 -printf '%T@' 2>/dev/null) || t=
+    t=${t%%.*}
+    [[ $t =~ ^[0-9]{1,12}$ ]] || t=-
+    printf 'run %s %s\n' "$v" "$t"
+  done
+  echo 'done'
+}
 '''
 
 _FULL_FUNCS = r'''_signatures() {
@@ -1359,7 +1416,7 @@ def _filled(text):
                      ('LOCK_WAITERS_MAX', LOCK_WAITERS_MAX), ('LOCK_SLOW_MAX', LOCK_SLOW_MAX),
                      ('HB_LABEL_FRESH_MS', HB_LABEL_FRESH_MS), ('QEMU_MAX', QEMU_MAX),
                      ('TAINT_BAD_PAGE', TAINT_BAD_PAGE), ('DLM_SLAB_LEAK', DLM_SLAB_LEAK),
-                     ('JFENCE_LINES', JFENCE_LINES + 1),
+                     ('JFENCE_LINES', JFENCE_LINES + 1), ('VMLOCK_LINES', VMLOCK_LINES + 1),
                      ('FSCK_OWN_ERROR', FSCK_OWN_ERROR),
                      ('LOCKSTATE_AWK', LOCKSTATE_AWK), ('QEMU_AWK', QEMU_AWK)):
         text = text.replace(f'%%{key}%%', str(val))
@@ -3532,21 +3589,32 @@ def parse_qemu(sec):
 _BOOT_ID = re.compile(r'^[0-9a-f-]{36}\Z')
 
 
-def jfence_switch(lines):
-    """Whether the journal fence of a node is on, from the lines of /etc/pegaprox/ocfs2/jfence
-    as packaging/ocfs2/ocfs2-jfence reads them: off only for FORMAT=1 and FENCE=0, each once,
-    with nothing but empty lines and comments besides, in JFENCE_LINES lines at most."""
-    if len(lines) > JFENCE_LINES:
+def _switch_on(lines, key, most):
+    if len(lines) > most:
         return True
     got = {}
     for ln in lines:
         if ln == '' or ln.startswith('#'):
             continue
-        key, sep, value = ln.partition('=')
-        if not sep or key not in ('FORMAT', 'FENCE') or key in got:
+        k, sep, value = ln.partition('=')
+        if not sep or k not in ('FORMAT', key) or k in got:
             return True
-        got[key] = value
-    return not (got.get('FORMAT') == '1' and got.get('FENCE') == '0')
+        got[k] = value
+    return not (got.get('FORMAT') == '1' and got.get(key) == '0')
+
+
+def jfence_switch(lines):
+    """Whether the journal fence of a node is on, from the lines of /etc/pegaprox/ocfs2/jfence
+    as packaging/ocfs2/ocfs2-jfence reads them: off only for FORMAT=1 and FENCE=0, each once,
+    with nothing but empty lines and comments besides, in JFENCE_LINES lines at most."""
+    return _switch_on(lines, 'FENCE', JFENCE_LINES)
+
+
+def vmlock_switch(lines):
+    """Whether the VM start guard of a node is on, from the lines of /etc/pegaprox/ocfs2/vmlock
+    as packaging/ocfs2/ocfs2-vmlock reads them: off only for FORMAT=1 and GUARD=0, by the
+    rules of jfence_switch()."""
+    return _switch_on(lines, 'GUARD', VMLOCK_LINES)
 
 
 @_defaults(boot_id=None, switch_file=None, switch=None, marker=None)
@@ -3582,6 +3650,83 @@ def parse_jfence(sec):
                   switch=jfence_switch(text) if lines[1] == 'switch 1' else True, marker=marker)
 
 
+_VMLOCK_KEYS = ('FORMAT', 'VMID', 'MODE', 'PID', 'STARTED', 'STATE', 'HELD', 'HERE', 'IMAGES', 'BUSY',
+                'BUSY_COUNT')
+_HOLDER_MODES = ('take', 'follow', 'adopt')
+
+
+def _epoch(v):
+    return int(v) if isinstance(v, str) and re.match(r'^[0-9]{1,12}\Z', v) else None
+
+
+@_defaults(switch_file=None, switch=None, now=None, holders={}, running={}, more=False)
+def parse_vmlock(sec):
+    """What the VM start guard of the node reads and keeps: switch_file (bool: the switch file
+    /etc/pegaprox/ocfs2/vmlock is there), switch (bool, as the guard reads it; on without it),
+    now (the node's clock, None where it could not be read), holders {vmid: {'alive' bool (its
+    process runs), 'mode' take|follow|adopt|None, 'state' waiting|holding|None, 'started',
+    'held', 'here' (epochs or None), 'images' int|None (held), 'busy' [node paths another
+    node holds, the first 8], 'busy_count' int|None}}, running {vmid: the epoch its QEMU
+    started, None where it cannot be told} of the QEMUs that run here, and more (a list was
+    cut). A holder state that is not FORMAT 1 is left out."""
+    lines, bad = _body(sec, parse_vmlock.defaults)
+    if bad:
+        return bad
+    if len(lines) < 3 or lines[-1] != 'done' or lines.count('done') != 1 or lines[0] not in ('switch 0', 'switch 1'):
+        raise _Odd('the section did not end')
+    k, text = 1, []
+    while lines[k] == 's' or lines[k].startswith('s '):
+        text.append(lines[k][2:])
+        k += 1
+    if lines[0] == 'switch 0' and text:
+        raise _Odd('switch lines without the file')
+    if not lines[k].startswith('now '):
+        raise _Odd('now')
+    now = None if lines[k] == 'now -' else _int(lines[k][4:], 0, 10 ** 12)
+    holders, running, more, cur, block = {}, {}, False, None, []
+
+    def close():
+        if cur is None:
+            return
+        kv = _kv_files(['file h'] + block, ('file',))[('file', 'h')]
+        if kv.get('FORMAT') != '1' or kv.get('VMID') != str(cur[0]):
+            return
+        busy = [b for b in (kv.get('BUSY') or '').split(',') if b][:8]
+        holders[cur[0]] = {
+            'alive': cur[1], 'mode': kv.get('MODE') if kv.get('MODE') in _HOLDER_MODES else None,
+            'state': kv.get('STATE') if kv.get('STATE') in ('waiting', 'holding') else None,
+            'started': _epoch(kv.get('STARTED')), 'held': _epoch(kv.get('HELD')), 'here': _epoch(kv.get('HERE')),
+            'images': _epoch(kv.get('IMAGES')), 'busy': busy, 'busy_count': _epoch(kv.get('BUSY_COUNT'))}
+
+    for line in lines[k + 1:-1]:
+        parts = line.split(' ')
+        if parts[0] == 'holder' and len(parts) == 3 and parts[2] in ('0', '1'):
+            close()
+            vmid = _int(parts[1], 1, 999999999)
+            if vmid in holders:
+                raise _Odd('a holder twice')
+            cur, block = (vmid, parts[2] == '1'), []
+        elif parts[0] in ('kv', 'cut') and cur is not None and not running:
+            block.append(line)
+        elif parts[0] == 'run' and len(parts) == 3:
+            close()
+            cur = None
+            vmid = _int(parts[1], 1, 999999999)
+            if vmid in running:
+                raise _Odd('a QEMU twice')
+            running[vmid] = None if parts[2] == '-' else _int(parts[2], 0, 10 ** 12)
+        elif line in ('more', 'runmore'):
+            close()
+            cur = None
+            more = True
+        else:
+            raise _Odd(parts[0][:20])
+    close()
+    return _blank('ok', switch_file=lines[0] == 'switch 1',
+                  switch=vmlock_switch(text) if lines[0] == 'switch 1' else True, now=now, holders=holders,
+                  running=running, more=more)
+
+
 PARSERS = {
     'host': parse_host, 'packages': parse_packages, 'modules': parse_modules,
     'cluster_conf': parse_cluster_conf, 'o2cb_conf': parse_o2cb_conf, 'configfs': parse_configfs,
@@ -3593,6 +3738,7 @@ PARSERS = {
     'dmstat': parse_dmstat, 'boot': parse_boot, 'mp_policy': parse_mp_policy, 'mtu': parse_mtu,
     'locks': parse_locks, 'signatures': parse_signatures, 'pvs': parse_pvs, 'ocfs2_devs': parse_ocfs2_devs,
     'hb_labels': parse_hb_labels, 'images': parse_images, 'qemu': parse_qemu, 'jfence': parse_jfence,
+    'vmlock': parse_vmlock,
 }
 
 

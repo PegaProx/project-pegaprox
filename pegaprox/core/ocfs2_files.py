@@ -30,6 +30,9 @@ files that run as root at every boot.
   reclaim           the datastores whose daily trim is off
   jfence            whether a node whose journal of a cluster mount aborted fences itself
                     (ocfs2_state.SWITCH_JOURNAL_FENCE); the node script reads it at each abort
+  vmlock            whether the VM start guard of the nodes holds the images of the VMs that
+                    run there (ocfs2_state.SWITCH_VM_START_GUARD); its hook, holders and
+                    reconcile read it each time
   fstab line        the /etc/fstab entry of a datastore; the installer puts a marker line
                     in front of it
   bundle            the node scripts and units of packaging/ocfs2: one version, which every
@@ -68,6 +71,12 @@ RECLAIM_FORMAT = 1
 # no .conf either; without it, or with one it cannot read, a node fences
 JFENCE_CONF = CONF_DIR + '/jfence'
 JFENCE_FORMAT = 1
+# the VM start guard reads it the same way: without it, or with one it cannot read, it is on
+VMLOCK_CONF = CONF_DIR + '/vmlock'
+VMLOCK_FORMAT = 1
+# the hookscript of a guarded VM: this file in the snippets of one of its datastores, where the
+# guard of each node keeps a copy of its own
+SNIPPET = 'pegaprox-ocfs2-vmlock.sh'
 MOUNT_BASE = '/mnt/pve'
 BY_ID = '/dev/disk/by-id/dm-uuid-mpath-'
 # names a datastore cannot have: its .conf would be one of these
@@ -107,6 +116,10 @@ BUNDLE_FILES = (
     ('pegaprox-ocfs2-trim.timer', '/etc/systemd/system/pegaprox-ocfs2-trim.timer', 0o644),
     ('ocfs2-jfence', '/usr/lib/pegaprox/ocfs2-jfence', 0o755),
     ('pegaprox-ocfs2-jfence.service', '/etc/systemd/system/pegaprox-ocfs2-jfence.service', 0o644),
+    ('ocfs2-vmlock', '/usr/lib/pegaprox/ocfs2-vmlock', 0o755),
+    (SNIPPET, '/usr/lib/pegaprox/' + SNIPPET, 0o755),
+    ('pegaprox-ocfs2-vmlock.service', '/etc/systemd/system/pegaprox-ocfs2-vmlock.service', 0o644),
+    ('pegaprox-ocfs2-vmlock.timer', '/etc/systemd/system/pegaprox-ocfs2-vmlock.timer', 0o644),
 )
 # The units of the bundle a domain node runs, each with how it comes up there: 'enable'
 # (the boot starts it, or the job that needs it first), 'enable-now' (started at once as
@@ -121,10 +134,11 @@ NODE_UNITS = (
     ('pegaprox-ocfs2-hbwatch.service', 'restart-on-update'),
     ('pegaprox-ocfs2-jfence.service', 'restart-on-update'),
     ('pegaprox-ocfs2-trim.timer', 'enable-now'),
+    ('pegaprox-ocfs2-vmlock.timer', 'enable-now'),
 )
 INSTALLER = 'ocfs2-install'
 RENDERED = {CLUSTER_CONF: 0o644, O2CB_DEFAULTS: 0o644, DOMAIN_CONF: 0o644, BUNDLE_CONF: 0o644, RECLAIM_CONF: 0o644,
-            JFENCE_CONF: 0o644}
+            JFENCE_CONF: 0o644, VMLOCK_CONF: 0o644}
 ALLOWED = dict(RENDERED, **{path: mode for _src, path, mode in BUNDLE_FILES})
 # every file a domain node holds that is no datastore's own, for the jobs that set a node
 # up or take it back
@@ -550,6 +564,14 @@ def jfence_conf(on):
     if not isinstance(on, bool):
         _err('the journal fence is on or off', 'journal_fence')
     return '\n'.join([HEADER, f'FORMAT={JFENCE_FORMAT}', f'FENCE={1 if on else 0}']) + '\n'
+
+
+def vmlock_conf(on):
+    """/etc/pegaprox/ocfs2/vmlock: whether the VM start guard of a node holds the images of the
+    VMs it runs, as ocfs2_state.vm_start_guard_on() says."""
+    if not isinstance(on, bool):
+        _err('the VM start guard is on or off', 'vm_start_guard')
+    return '\n'.join([HEADER, f'FORMAT={VMLOCK_FORMAT}', f'GUARD={1 if on else 0}']) + '\n'
 
 
 # X-fstrim.notrim last: the node's own fstrim.timer leaves the volume to ocfs2-trim, which

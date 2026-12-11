@@ -130,7 +130,7 @@ TITLES = {
     'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
     'preallocation_exposes_writes': 'a storage makes new disks that grow, which can lose writes',
     'storage_not_shared': 'a storage is not marked shared',
-    'storage_content_unsupported': 'a storage takes more than images',
+    'storage_content_unsupported': 'a storage takes more than images and snippets',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
     'volume_chain_needs_pve9': 'volume chain snapshots need Proxmox VE 9 on every node',
     'container_on_ocfs2': 'a container lives on OCFS2',
@@ -517,23 +517,34 @@ def _keep_labels(t, probes):
         log.warning(f"[OCFS2] label numbers of {t['name']} on {t['cluster_id']} not kept: {e}")
 
 
-def _journal_fence():
-    """The journal fence switch for the look, None when it cannot be read: the look then
-    leaves the items that compare the nodes with it out."""
+def _nodes_switch(read):
     try:
-        return ocfs2_state.journal_fence_on()
+        return read()
     except ocfs2_state.Ocfs2StateError as e:
         log.warning(f"[OCFS2] {e}")
         return None
 
 
+def _journal_fence():
+    """The journal fence switch for the look, None when it cannot be read: the look then
+    leaves the items that compare the nodes with it out."""
+    return _nodes_switch(ocfs2_state.journal_fence_on)
+
+
+def _vm_start_guard():
+    """The VM start guard switch for the look, None when it cannot be read, as _journal_fence()."""
+    return _nodes_switch(ocfs2_state.vm_start_guard_on)
+
+
 _ASK = object()
 
 
-def _managed_target(d, running=None, fence=_ASK):
+def _managed_target(d, running=None, fence=_ASK, guard=_ASK):
     nodes = sorted(n['node'] for n in d['nodes'])
     if fence is _ASK:
         fence = _journal_fence()
+    if guard is _ASK:
+        guard = _vm_start_guard()
     return {
         'cluster_id': d['cluster_id'], 'name': d['name'], 'managed': True,
         'display_name': d.get('display_name') or '', 'nodes': nodes,
@@ -560,7 +571,7 @@ def _managed_target(d, running=None, fence=_ASK):
             'kernel_check_kernel': d.get('kernel_check_kernel') or '',
             'kernel_check_why': d.get('kernel_check_why') or '', 'created_at': d.get('created_at') or '',
             # the switch is the installation's; the nodes hold what their node scripts were written with
-            'journal_fence': fence,
+            'journal_fence': fence, 'vm_start_guard': guard,
             'datastores': [{'storeid': s['storeid'], 'wwid': s['wwid'], 'uuid': s['fs_uuid'],
                             'size_bytes': s['size_bytes'], 'slots': s['slots'],
                             'localalloc_mb': s['localalloc_mb'], 'fill_limit_pct': s['fill_limit'],
@@ -591,7 +602,8 @@ def targets(managed):
     """Every domain a cycle looks at: the managed ones, then what discoveries found that the
     database does not hold."""
     fence = _journal_fence() if managed else None
-    out = [_managed_target(d, fence=fence) for d in managed]
+    guard = _vm_start_guard() if managed else None
+    out = [_managed_target(d, fence=fence, guard=guard) for d in managed]
     names = {d['name'].lower() for d in managed}
     with _lock:
         for cid in sorted(_discovered):

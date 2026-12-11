@@ -1530,6 +1530,7 @@ def run_node_add(run, plan):
                                               held=d.get('held') or [], fmt=plan.ctx['fmt']))
         files[ocfs2_files.RECLAIM_CONF] = ocfs2_files.reclaim_conf(d['datastores'])
         files.update(ocfs2_flows.jfence_file())
+        files.update(ocfs2_flows.vmlock_file())
         written = sorted(files)
         res = ocfs2_flows._install(run, step, shells, [node], files=files)
         trail.add(f'node files removed from {node}, originals back', _undo_release(run, shells, node, written))
