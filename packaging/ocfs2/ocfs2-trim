@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 15
+# PegaProx OCFS2 node bundle 16
 #
 # pegaprox-ocfs2-trim.service, from its timer once a night on every node of the domain:
 # returns the free space of each datastore to the array with fstrim. One fstrim trims the
@@ -290,8 +290,22 @@ last_from_state() {
     LAST_AT=${C[LAST_AT]:-}; LAST_BY=${C[LAST_BY]:-}; LAST_BYTES=${C[LAST_BYTES]:-}
 }
 
+# $2 and a line end as the file $1 on the volume, whole: into the file mktemp made next to it,
+# opened nofollow, then renamed over $1. Root alone reads these, 0600 as mktemp makes it is fine
+put_note() {
+    local tmp
+    tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
+    if [ -f "$tmp" ] && [ ! -L "$tmp" ] &&
+            printf '%s\n' "$2" | dd of="$tmp" oflag=nofollow conv=notrunc status=none 2>/dev/null &&
+            mv -f -T -- "$tmp" "$1"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 trim_one() {
-    local id=$1 f mp what fstype opts got lk max bytes stamp openf fresh unfinished tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf
+    local id=$1 f mp what fstype opts got lk max bytes stamp openf fresh unfinished tmp prev blocks bsize size part parts first slow done_parts began left t0 took cut nextf lockf
     f=$CONF_DIR/$id.conf
     RESULT=failed; ERROR=; PARTS=; FIRST=; DONE=; SIZE_TXT=
     last_from_state "$id"
@@ -315,8 +329,13 @@ trim_one() {
     # a hung volume answers nothing, a lock or an fstrim on it would hang this run for good
     _bounded 10 _statfs "$ROOT$mp"
     if [ "$RC" != 0 ]; then ERROR=hanging; return 0; fi
-    # flock on OCFS2 holds across the nodes: whoever has it trims, the others go on
-    if ! exec {lk}<>"$ROOT$mp/.pegaprox-trim.lock"; then ERROR="the lock file on $mp cannot be opened"; return 0; fi 2>/dev/null
+    # flock on OCFS2 holds across the nodes: whoever has it trims, the others go on. Whoever
+    # writes the LUN outside the cluster can put a link or a device there: the lock is made
+    # with O_EXCL (noclobber), which no link passes, and opened read-only as a regular file
+    lockf=$ROOT$mp/.pegaprox-trim.lock
+    if [ ! -e "$lockf" ] && [ ! -L "$lockf" ]; then (set -C; : > "$lockf") 2>/dev/null || true; fi
+    if [ -L "$lockf" ] || [ ! -f "$lockf" ]; then ERROR="the lock file on $mp is no regular file"; return 0; fi
+    if ! exec {lk}<"$lockf"; then ERROR="the lock file on $mp cannot be opened"; return 0; fi 2>/dev/null
     if ! flock -n "$lk"; then
         exec {lk}>&-
         RESULT=busy
@@ -392,27 +411,22 @@ trim_one() {
         return 0
     fi
     # where the next night begins, then the stamp; both go in whole: written next to their
-    # place, then renamed, which the cluster sees at once
-    tmp=$nextf.$HOST
-    if ! { printf 'FORMAT=1\nNEXT=%s\nPARTS=%s\n' "$(( (first + done_parts) % parts ))" "$parts" > "$tmp" &&
-            mv -f -T -- "$tmp" "$nextf"; }; then
-        rm -f -- "$tmp"
+    # place, then renamed, which the cluster sees at once. The temporary file is one mktemp made
+    # (O_EXCL), and the rename replaces a link in the way instead of writing through it
+    if ! put_note "$nextf" "$(printf 'FORMAT=1\nNEXT=%s\nPARTS=%s\n' "$(( (first + done_parts) % parts ))" "$parts")"; then
         log "$id: where the next night begins could not be noted on $mp"
     fi
     # a pass a slow part ended is named on the volume, a whole one takes that note away; the
     # note goes before the stamp, so no node reads a stamp without it
     if [ -n "$slow" ]; then
-        tmp=$openf.$HOST
-        if ! { printf 'FORMAT=1\nAT=%s\nNODE=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\n' "$NOW" "$HOST" "$parts" \
-                "$((first + 1))" "$done_parts" > "$tmp" && mv -f -T -- "$tmp" "$openf"; }; then
-            rm -f -- "$tmp"
+        if ! put_note "$openf" "$(printf 'FORMAT=1\nAT=%s\nNODE=%s\nPARTS=%s\nFIRST=%s\nDONE=%s\n' "$NOW" "$HOST" \
+                "$parts" "$((first + 1))" "$done_parts")"; then
             log "$id: that the pass stopped early could not be noted on $mp"
         fi
     else
         rm -f -- "$openf"
     fi
-    tmp=$stamp.$HOST
-    if printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes" > "$tmp" && mv -f -T -- "$tmp" "$stamp"; then
+    if put_note "$stamp" "$(printf 'FORMAT=1\nAT=%s\nNODE=%s\nBYTES=%s\n' "$NOW" "$HOST" "$bytes")"; then
         LAST_AT=$NOW; LAST_BY=$HOST; LAST_BYTES=$bytes
         if [ -n "$slow" ]; then
             RESULT=slow
@@ -421,7 +435,6 @@ trim_one() {
             RESULT=trimmed
         fi
     else
-        rm -f -- "$tmp"
         ERROR="trimmed, but the stamp on $mp could not be written"
     fi
     exec {lk}>&-

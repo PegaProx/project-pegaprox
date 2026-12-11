@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 15
+# PegaProx OCFS2 node bundle 16
 # Managed by PegaProx: the hookscript of the VMs on its OCFS2 datastores (the VM start
 # guard). Each node keeps a copy on every datastore it mounts, from its node scripts. It
 # hands the phase to the guard of the node that starts the VM: a refusal there (another node

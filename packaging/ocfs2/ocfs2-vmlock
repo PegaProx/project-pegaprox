@@ -1,5 +1,5 @@
 #!/bin/bash
-# PegaProx OCFS2 node bundle 15
+# PegaProx OCFS2 node bundle 16
 #
 # The VM start guard: a VM whose disks lie on a PegaProx OCFS2 datastore runs on one node at
 # a time, as VMFS keeps a VM on one host with its on-disk locks. QEMU locks its images with
