@@ -2608,8 +2608,10 @@ for pr in "${PAIRS[@]}"; do
   src=$SRC/$s; dst=$DST/$d; tmp=$DST/.pp-clone-$TAG-$d
   [[ -f $src && ! -L $src ]] || _refuse "src_missing $s is no regular file of VM $VMID"
   [[ ! -e $dst && ! -L $dst ]] || _refuse "exists $d is there already"
-  _bounded 20 qemu-img info -U --output=json -- "$src"
-  [ "$RC" = 0 ] || _refuse "image_unreadable qemu-img cannot read $s"
+  # the format the name says, as Proxmox VE opens it: a raw image that holds a qcow2 header of
+  # the guest's is not probed as one (FILES allows qcow2 and raw alone)
+  _bounded 20 qemu-img info -U -f "${s##*.}" --output=json -- "$src"
+  [ "$RC" = 0 ] || _refuse "image_unreadable qemu-img cannot read $s as ${s##*.}"
   case $OUT in *'"backing-filename"'*) _refuse "backing_file $s has a backing file (a linked clone)" ;; esac
   printf '%s' "$OUT" | grep -Eq "\"format\": *\"${s##*.}\"" || _refuse "format_differs $s is no ${s##*.} image"
   MADE+=("$tmp")
