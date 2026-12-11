@@ -104,7 +104,7 @@ def test_the_switch_file_is_rendered_byte_for_byte_and_every_write_of_the_script
 
 def test_bundle_15_ships_the_guard_its_snippet_and_the_reconcile_timer():
     b = F.bundle()
-    assert b['version'] == 15
+    assert b['version'] >= 15
     paths = {f['path']: f['mode'] for f in b['files']}
     assert paths['/usr/lib/pegaprox/ocfs2-vmlock'] == 0o755
     assert paths['/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh'] == 0o755

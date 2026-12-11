@@ -462,7 +462,7 @@ def test_the_snippet_starts_the_vm_where_the_guard_is_missing_or_fails(nodes):
     snip = os.path.join(PKG, F.SNIPPET)
     with open(snip) as fh:
         head = fh.read().split('\n')[:3]
-    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 15']
+    assert head[:2] == ['#!/bin/bash', '# PegaProx OCFS2 node bundle 16']
     # an older node bundle: no guard at all
     os.unlink(a.path('usr/lib/pegaprox/ocfs2-vmlock'))
     out = a.run_file(F.SNIPPET, '100', 'pre-start')
@@ -502,10 +502,10 @@ def test_the_reconcile_puts_the_snippet_on_the_datastores_and_keeps_one_it_did_n
     # one of an older bundle is replaced, one of a newer stays
     with open(os.path.join(PKG, F.SNIPPET)) as fh:
         text = fh.read()
-    a.f(SNIPPET_AT, text.replace('node bundle 15', 'node bundle 14'), 0o755)
+    a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 15'), 0o755)
     a.vmlock('snippet', 'ocfsdata')
     assert a.read(SNIPPET_AT) == text
-    a.f(SNIPPET_AT, text.replace('node bundle 15', 'node bundle 16') + '# newer\n', 0o755)
+    a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 17') + '# newer\n', 0o755)
     assert a.vmlock('snippet', 'ocfsdata').returncode == 0
     assert a.read(SNIPPET_AT).endswith('# newer\n')
     # an admin's own file of that name stays, and the call says so
