@@ -2261,6 +2261,32 @@
             return '';
         }
 
+        // LW Dec 2026 (#1248) - Windows 11 and Server 2025 by the guest's name in ESXi; the OS type
+        // picked here does not change the guest. The server's review checks ESXi's guest id as well
+        function v2pBindsVioscsiLate(source) {
+            const s = source || {};
+            return [s.guest_OS, s.guest_os].some(v => /\bwindows\s+(11|server\s+2025)\b/i.test(String(v || '')));
+        }
+
+        // such a guest with its boot disk on VirtIO SCSI from the first boot, which it does not survive:
+        // no two-stage boot, and no Live Mirror booting a guest prepared in ESXi on SATA first
+        // (core/v2p_twostage.plan_view says the same in the review)
+        function v2pVioscsiFirstBoot(form, source) {
+            const o = String(form.ostype || '').toLowerCase();
+            if ((o && o !== 'auto' && !o.startsWith('win')) || !v2pBindsVioscsiLate(source)) return false;
+            const mirror = form.transfer_mode === 'sshfs_boot';
+            const drivers = (form.install_virtio_drivers !== false && !mirror) || !!form.guest_prep;
+            if (!v2pTwoStageBlock(form, drivers) && form.two_stage_boot !== false) return false;
+            if (mirror && form.guest_prep) return false;
+            const src = (source && source.hardware) || {};
+            const bus = ['', 'auto'].includes(String(form.disk_bus || '')) ? String(src.disk_bus || 'scsi') : form.disk_bus;
+            if (bus !== 'scsi') return false;
+            const hw = String(form.scsihw || 'auto');
+            // auto: VirtIO SCSI single with the preparation in the guest, else the source's controller
+            const used = hw === 'auto' ? (form.guest_prep ? 'virtio-scsi-single' : String(src.scsi_controller_pve || '')) : hw;
+            return used === 'virtio-scsi-single' || used === 'virtio-scsi-pci';
+        }
+
         // the script of the preparation in the guest, for a run by hand; false when it did not come
         async function v2pDownloadPrepScript(authFetch) {
             try {
@@ -31137,6 +31163,14 @@
                                                                             <option value="virtio">VirtIO Block</option>
                                                                         </select>
                                                                     </div>
+                                                                    {/* LW Dec 2026 (#1248) - right under the controller and bus that make it: no block,
+                                                                        the choice stays the user's */}
+                                                                    {v2pVioscsiFirstBoot(vmwareMigrateForm, vmwareMigrationPlan.source) && (
+                                                                        <div className="col-span-2 p-2 rounded border border-yellow-500/40" style={{background:'rgba(234,179,8,0.07)'}} data-v2p-vioscsi-first-boot>
+                                                                            <p className="text-xs text-yellow-300 font-semibold mb-1">{t('v2pVioscsiBootWarnTitle')}</p>
+                                                                            <p className="text-xs text-yellow-200/80">{t('v2pVioscsiBootWarnBody')}</p>
+                                                                        </div>
+                                                                    )}
                                                                     <div>
                                                                         <label className="text-xs text-gray-500 mb-1 block">VGA Display</label>
                                                                         <select value={vmwareMigrateForm.vga} onChange={e => setVmwareMigrateForm(f => ({...f, vga: e.target.value}))} className="w-full bg-proxmox-dark border border-proxmox-border rounded-lg px-3 py-2 text-sm text-white">
