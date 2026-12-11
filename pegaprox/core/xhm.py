@@ -1171,8 +1171,10 @@ def _run_pve_to_xcpng(task):
             return
 
         for d in disks:
+            # MK Dec 2026 - the volume id is the guest config's, and this runs in a root shell
+            # on the node: quoted, as every other value of a command here
             rc, out, err = _pve_node_exec(src_mgr, task.source_node,
-                                          f"pvesm path {d['volume']}", timeout=30)
+                                          f"pvesm path {shlex.quote(d['volume'])}", timeout=30)
             if rc == 0 and out.strip():
                 d['path'] = out.strip()
                 # detect format
@@ -1289,7 +1291,7 @@ def _run_pve_to_xcpng(task):
                 # NS: for LVM-thin (local-lvm), the LV might not be activated
                 # when the VM is stopped. Activate before reading.
                 if '/dev/' in disk['path']:
-                    ssh.exec_command(f"lvchange -ay '{disk['path']}' 2>/dev/null", timeout=10)
+                    ssh.exec_command(f"lvchange -ay {shlex.quote(disk['path'])} 2>/dev/null", timeout=10)
                     time.sleep(0.5)  # give udev a moment
 
                 # build export command — #272: rbd URIs need qemu-img, dd can't read them
@@ -1307,9 +1309,10 @@ def _run_pve_to_xcpng(task):
                     # qcow2 and vmdk alike: XCP-ng takes the disk's own bytes, not its container
                     export_cmd = f"qemu-img convert -f {disk['format']} -O raw {shlex.quote(disk['path'])} -"
                 elif disk['path'].startswith('rbd:'):
-                    export_cmd = f"qemu-img dd -f raw -O raw bs=4M if='{disk['path']}' of=/dev/stdout"
+                    export_cmd = f"qemu-img dd -f raw -O raw bs=4M {shlex.quote('if=' + disk['path'])} of=/dev/stdout"
                 else:
-                    export_cmd = f"dd if='{disk['path']}' bs=4M status=none"
+                    # the path is what pvesm path printed: quoted whole, a ' in it closed the old quotes
+                    export_cmd = f"dd {shlex.quote('if=' + disk['path'])} bs=4M status=none"
 
                 stdin_ch, stdout_ch, stderr_ch = ssh.exec_command(export_cmd, timeout=7200)
                 stdout_stream = stdout_ch
@@ -1540,7 +1543,7 @@ def _run_pve_to_xcpng(task):
                              f"copied - left in place, remove it by hand if needed")
                 else:
                     _pve_node_exec(src_mgr, task.source_node,
-                                   f"qm destroy {task.source_vmid} --purge", timeout=120)
+                                   f"qm destroy {int(task.source_vmid)} --purge", timeout=120)
                     task.log("Source VM destroyed on Proxmox")
             except Exception as e:
                 task.log(f"Source cleanup failed: {e}")
@@ -1887,7 +1890,7 @@ def _raw_alloc_cmd(storage, vmid, size_bytes):
     Not v2p's _pvesm_alloc_disk: that one falls back to qcow2 on file storages, and a raw
     copy into a qcow2 file is the same broken disk again."""
     kb = max(1, (int(size_bytes or 0) + 1023) // 1024)
-    return f"pvesm alloc {shlex.quote(str(storage))} {vmid} '' {kb} --format raw"
+    return f"pvesm alloc {shlex.quote(str(storage))} {shlex.quote(str(vmid))} '' {kb} --format raw"
 
 
 def _alloc_raw_volume(ssh, storage, vmid, size_bytes):
@@ -1990,7 +1993,7 @@ def _allocated_volid(output):
 def _ssh_cleanup(ssh, path):
     """Remove temp file via SSH, ignore errors."""
     try:
-        ssh.exec_command(f"rm -f '{path}'", timeout=10)
+        ssh.exec_command(f"rm -f {shlex.quote(str(path))}", timeout=10)
     except:
         pass
 
@@ -2539,7 +2542,7 @@ def _run_esxi_to_pve(task):
                     conv_exit = conv_out.channel.recv_exit_status()
                     if conv_exit != 0:
                         err_msg = conv_err.read().decode()[:200]
-                        ssh_pve.exec_command(f"rm -f {tmp_path}", timeout=10)
+                        ssh_pve.exec_command(f"rm -f {_q_local(tmp_path)}", timeout=10)
                         left = _free_partial(ssh_pve, vol_id, rbd_dev)
                         task.set_phase('failed', f'qemu-img convert failed: {err_msg}'
                                        + _left_behind(task, vol_id, left) + _volumes_left(task, imported_volumes))
@@ -2547,7 +2550,7 @@ def _run_esxi_to_pve(task):
                         return
 
                     # cleanup temp
-                    ssh_pve.exec_command(f"rm -f {tmp_path}", timeout=10)
+                    ssh_pve.exec_command(f"rm -f {_q_local(tmp_path)}", timeout=10)
                     task.log(f"  Imported as {vol_id}")
                     imported_volumes.append({'vol_id': vol_id, 'bootable': idx == 0, 'index': idx})
                     _rbd_unmap(ssh_pve, rbd_dev, task)
@@ -2578,8 +2581,8 @@ def _run_esxi_to_pve(task):
 
                 # unmount SSHFS
                 ssh_pve.exec_command(
-                    f"fusermount -u {mount_dir} 2>/dev/null; rmdir {mount_dir} 2>/dev/null; "
-                    f"rmdir {task.scratch} 2>/dev/null", timeout=10)
+                    f"fusermount -u {_q_local(mount_dir)} 2>/dev/null; rmdir {_q_local(mount_dir)} 2>/dev/null; "
+                    f"rmdir {_q_local(task.scratch)} 2>/dev/null", timeout=10)
 
                 if conv_exit != 0:
                     err_msg = conv_err.read().decode()[:200]
