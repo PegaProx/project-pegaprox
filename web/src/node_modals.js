@@ -3478,6 +3478,34 @@
             );
         }
 
+        // LW Dec 2026 (#1222) - the link speed of an interface of a node as GET .../netstats gives it
+        // (speed_mbps of its row, what /sys/class/net/<interface>/speed says): "10 Gbit/s",
+        // "2.5 Gbit/s", "100 Mbit/s". null where the kernel gave none (-1 of a virtual interface, a
+        // file nobody can read) or the number is no number. Nothing is added up: a bond shows what
+        // its own row says.
+        function formatLinkSpeed(mbps) {
+            if (typeof mbps !== 'number' || mbps <= 0) return null;
+            return mbps >= 1000 ? `${mbps / 1000} Gbit/s` : `${mbps} Mbit/s`;
+        }
+
+        // the speed_mbps of the row of an interface in the answer of .../netstats: undefined where
+        // the answer has no row for it
+        function nicLinkSpeed(rows, name) {
+            const row = (rows || []).find(r => r && r.iface === name);
+            return row ? row.speed_mbps : undefined;
+        }
+
+        // the badge of the link speed in the head of the card of an interface: the speed where the
+        // node gave one, a muted "unknown" where it gave none
+        function NicSpeed({ rows, name }) {
+            const { t } = useTranslation();
+            const said = formatLinkSpeed(nicLinkSpeed(rows, name));
+            return (
+                <span className={`text-xs bg-proxmox-card px-2 py-0.5 rounded ${said ? 'text-gray-300' : 'text-gray-500'}`}
+                      title={t('linkSpeed')} data-nic-speed={name}>{said || t('unknown')}</span>
+            );
+        }
+
         // Node Management Modal Component
         // NS: Full node management - shell, network, disks, etc.
         // Shell tab uses xterm.js (web terminal), pretty cool
@@ -4436,6 +4464,8 @@
                                                                 <span className="font-medium text-white">{iface.iface}</span>
                                                                 <span className="text-xs text-gray-500 bg-proxmox-card px-2 py-0.5 rounded">{iface.type}</span>
                                                                 {iface.active && <span className="text-xs text-green-400 bg-green-500/10 px-2 py-0.5 rounded">Active</span>}
+                                                                {/* LW Dec 2026 (#1222) - the link speed beside the type, where the counters were read; classic Corporate as before */}
+                                                                {!isCorporate && data.netstats && <NicSpeed rows={data.netstats} name={iface.iface} />}
                                                             </div>
                                                             <div className="flex items-center gap-2">
                                                                 <button 
