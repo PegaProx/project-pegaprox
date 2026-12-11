@@ -7111,7 +7111,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 rounded"
                                                             >
@@ -7121,7 +7121,7 @@
                                                                 type="button"
                                                                 onClick={() => setPoolPermForm({
                                                                     ...poolPermForm,
-                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
+                                                                    permissions: ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot', 'vm.backup']
                                                                 })}
                                                                 className="px-2 py-1 text-xs bg-green-500/20 text-green-400 hover:bg-green-500/30 rounded"
                                                             >
