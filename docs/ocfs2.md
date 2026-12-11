@@ -490,7 +490,7 @@ at 100.7 to 100.8 s, the gate ran at 100.8 to 100.9 s and the HA LRM started at 
 ### What PegaProx writes on a node
 
 The files PegaProx renders carry a header that says so, and the shipped scripts and
-units carry the line `PegaProx OCFS2 node bundle 15`. A file that existed before is kept as
+units carry the line `PegaProx OCFS2 node bundle 16`. A file that existed before is kept as
 `<file>.pegaprox-orig` and comes back when the domain is removed.
 
 | Path | What it is |
@@ -1387,7 +1387,7 @@ The node scripts and units ship with PegaProx, in `packaging/ocfs2/`:
 | rpm | next to the code | the package update |
 | Docker | in the image | pull the image and recreate the container |
 
-Each file carries the line `PegaProx OCFS2 node bundle 15`, and every change to one of them
+Each file carries the line `PegaProx OCFS2 node bundle 16`, and every change to one of them
 comes with a new number. The node keeps the number and a sha256 over all the files; when a
 node runs other scripts than this PegaProx ships, the status says `scripts_outdated`, and
 names a node with the same number but other files another build of it. **Update node scripts**
@@ -2431,6 +2431,16 @@ rebooted; the others replayed its journal, and every acknowledged guest write wa
 to node bundle 9 the gate made such a change on every datastore at each of its runs (a probe
 file created and removed every 2 to 10 minutes); from node bundle 10 on it writes over one
 file per node in place.
+
+Root writes these files into the root directory of a datastore, which a host that has the
+LUN outside the cluster can write as well. From node bundle 16 on nothing goes through a
+link someone put there: the gate opens its probe file with `O_NOFOLLOW` and writes only a
+regular file (`<mountpoint>/.pegaprox-probe-<node> is no regular file; the probe does not
+write through it`, and the probe counts as failed); the trim makes its lock file with
+`O_EXCL`, opens it read-only as a regular file (else `the lock file on <mountpoint> is no
+regular file`), and writes `.pegaprox-trim.next`, `.pegaprox-trim.open` and
+`.pegaprox-trim.last` into a file mktemp made next to them, opened `O_NOFOLLOW`, then renamed
+over them: a link in their place is replaced, not written through.
 
 From node bundle 14 on the node takes itself out: `pegaprox-ocfs2-jfence.service` reads the
 abort in the kernel log and fences the node as o2cb would, a reset (SysRq `b`) or, where
