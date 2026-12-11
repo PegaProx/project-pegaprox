@@ -20,7 +20,8 @@ _INVALID_400 = ("code INVALID_CREATE: a value Proxmox VE would not take, with 'f
                 "about ('disk_size', 'additional_disks[1].size'); code UNSUPPORTED: a container on XCP-ng or "
                 "ESXi, a preview off Proxmox VE; or what Proxmox VE answered, in 'error'")
 _REFUSED_403 = ("Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, "
-                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code "
+                "ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for "
+                "what only root@pam may set); code "
                 "TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code "
                 "PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may "
                 "set; or the caller does not reach the whole cluster")

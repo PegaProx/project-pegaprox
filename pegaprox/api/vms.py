@@ -14871,6 +14871,21 @@ def _host_cd_refused(params):
                             "pick an ISO image or no media", 'cd_mode')
 
 
+def _root_create_refused(kind, what):
+    """403 when a create asks for what only root@pam may set (`what`, the words of
+    ct_features_need_root or vm_create_need_root) and the caller may not configure guests.
+    Such a create goes out on a root@pam session, where PVE checks nothing more: keyctl, fuse,
+    mknod and mount reach from a container to its node. The features route asks vm.config for
+    the same flags, so does this. MK Dec 2026"""
+    from pegaprox.utils.rbac import has_permission
+    if has_permission(build_authz_user(request.session.get('user', ''), request.session), 'vm.config'):
+        return None
+    return jsonify({'error': f'Proxmox lets only root@pam {what}. PegaProx does it through a root@pam '
+                             'login, and only for a caller with the vm.config permission besides vm.create',
+                    'code': 'MISSING_PERMISSION', 'required': 'vm.config',
+                    'field': 'cpu_affinity' if kind == 'qemu' else 'features'}), 403
+
+
 def _create_preflight(cluster_id, node, kind, preview=False):
     """(refusal, None) or (None, flight) for a create request of `kind` (qemu, lxc).
 
@@ -14997,6 +15012,9 @@ def _create_preflight(cluster_id, node, kind, preview=False):
         # reason where it has none
         flight.root = ct_features_need_root(params) if kind == 'lxc' else vm_create_need_root(params)
         if flight.root:
+            refused = _root_create_refused(kind, flight.root)
+            if refused:
+                return refused, None
             flight.access = manager.pve_root_access()
             if not flight.access.get('root'):
                 return _root_refusal(flight.access, flight.root), None
@@ -15233,8 +15251,9 @@ def create_vm_api(cluster_id, node):
 
     CPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'
     (0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),
-    'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam
-    login of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server
+    'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it needs vm.config besides
+    vm.create, else 403 MISSING_PERMISSION, and goes through a root@pam login of the cluster
+    or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server
     9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,
     VirtIO NIC only), 'net_mtu' 1 or 576 to 65520.
     """
@@ -15251,8 +15270,10 @@ def create_container_api(cluster_id, node):
     password is set.
     Values are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant
     quota counts the rootfs and every mount point. Feature flags other than nesting, and any
-    flag of a privileged container, go through a root@pam login of the cluster or are a 403
-    PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.
+    flag of a privileged container, need vm.config besides vm.create (else 403
+    MISSING_PERMISSION, as on PUT .../lxc/<vmid>/features) and go through a root@pam login of
+    the cluster or are a 403 PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add
+    comes back in 'warnings'.
     Without an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that
     PVE checks Sys.Console on / for the cluster's connection, as on the VM create.
     POST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and
