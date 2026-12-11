@@ -8,17 +8,22 @@ alike. The old dialog text promised a clean switch for guests that had the drive
 migration. Now the texts say what it takes, the review and the wizard warn when the boot disk of
 such a guest would sit on VirtIO SCSI from its first boot (no two-stage boot), the injection's log
 line points at the runbook, and the docs carry the runbook. The default (auto) stays: with the
-two-stage boot it boots on SATA first, without it on the source's controller.
+two-stage boot it boots on SATA first, without it on the source's controller. Only with the
+preparation in the guest auto is VirtIO SCSI single, and that preparation uninstalls the ESXi
+guest tools, which bring the pvscsi driver: there the advice is the two-stage boot, never pvscsi,
+and auto without the two-stage boot is refused.
 MK Dec 2026
 """
 import os
 import re
+import time
 import types
 
 import pytest
 
 import pegaprox.core.v2p as v2p
 from pegaprox.core import v2p_twostage as ts
+from test_esxi_bulk import env  # noqa: F401 (a fixture)
 from test_esxi_mapping_verify import route  # noqa: F401 (a fixture)
 from test_v2p_node_packages_1252 import probe  # noqa: F401 (a fixture)
 
@@ -92,15 +97,36 @@ def test_the_new_warning_is_in_every_language_in_its_own_words_and_names_the_box
             < block.index('// LW Oct 2026 (#625) - the banners')
 
 
+def test_with_the_preparation_in_the_guest_the_warning_says_leave_the_two_stage_boot_on():
+    # the preparation uninstalls the ESXi guest tools, which bring the pvscsi driver: pvscsi is no
+    # advice there, the two-stage boot is
+    blocks = _blocks()
+    en = _value(blocks['en'], 'v2pVioscsiBootWarnPrep')
+    assert 'uninstalls the ESXi guest tools' in en and 'does not start without it' in en
+    for lang, block in blocks.items():
+        prep = _value(block, 'v2pVioscsiBootWarnPrep')
+        if lang != 'en':
+            assert prep != en, lang
+        assert not any(d in prep for d in DASHES) and not NAMING.search(prep), (lang, prep)
+        assert 'INACCESSIBLE_BOOT_DEVICE (0x7B)' in prep and RUNBOOK in prep and 'pvscsi' in prep, lang
+        assert f'"{_value(block, "v2pTwoStage")}"' in prep, lang
+        # no "keep PVSCSI (pvscsi)" in it, the way the other body puts that advice
+        assert 'PVSCSI (pvscsi)' not in prep, lang
+        assert block.index('v2pVioscsiBootWarnBody:') < block.index('v2pVioscsiBootWarnPrep:') \
+            < block.index('// LW Oct 2026 (#625) - the banners')
+
+
 def test_the_bundle_and_the_language_files_carry_it():
     import json
     bundle = _read('web', 'index.html')
     assert "v2pVioscsiBootWarnTitle:'Windows 11 / Server 2025 will not boot this way'" in bundle
     assert 'data-v2p-vioscsi-first-boot' in bundle
     assert 'switch to virtio-scsi cleanly afterwards' not in bundle
+    assert 'v2pVioscsiBootWarnPrep:' in bundle
     for lang in LANGS[:1] + LANGS[2:]:
         tr = json.loads(_read('web', 'i18n', f'{lang}.json'))
         assert RUNBOOK in tr['v2pVioscsiBootWarnBody'] and RUNBOOK in tr['virtioPreInstallWarnBody'], lang
+        assert RUNBOOK in tr['v2pVioscsiBootWarnPrep'], lang
 
 
 def test_the_markup_uses_classes_the_static_build_has_and_says_everything_through_t():
@@ -113,6 +139,7 @@ def test_the_markup_uses_classes_the_static_build_has_and_says_everything_throug
     have = {m.group(1).replace('\\', '') for m in re.finditer(r'\.((?:\\.|[A-Za-z0-9_-])+)', css)}
     assert not sorted(n for n in _classes(markup) if n not in have)
     assert "t('v2pVioscsiBootWarnTitle')" in markup and "t('v2pVioscsiBootWarnBody')" in markup
+    assert "vmwareMigrateForm.guest_prep ? t('v2pVioscsiBootWarnPrep') : t('v2pVioscsiBootWarnBody')" in markup
     for part in (markup, helpers):
         assert not any(d in part for d in DASHES) and not NAMING.search(part)
     # a warning, never a block: nothing in it disables or rewrites a choice
@@ -146,9 +173,9 @@ def _warned(view):
     (S2025, {'scsihw': 'virtio-scsi-single', 'transfer_mode': 'sshfs_boot'}, 'live mirror'),
     (S2025, {'scsihw': 'virtio-scsi-single', 'agent': False}, 'guest agent'),
     (S2025, {'scsihw': 'virtio-scsi-single', 'install_virtio_drivers': False}, 'drivers'),
-    # auto is VirtIO SCSI single with the preparation in the guest
-    (S2025, {'guest_prep': True, 'two_stage_boot': False}, 'turned off'),
-], ids=['2025-single', 'w11-pci', 'by-name', 'by-id', 'live-mirror', 'no-agent', 'no-drivers', 'guest-prep-auto'])
+    # picked by hand with the preparation in the guest: a warning, not a refusal
+    (S2025, {'scsihw': 'virtio-scsi-single', 'guest_prep': True, 'two_stage_boot': False}, 'turned off'),
+], ids=['2025-single', 'w11-pci', 'by-name', 'by-id', 'live-mirror', 'no-agent', 'no-drivers', 'guest-prep-picked'])
 def test_the_review_warns_when_the_boot_disk_of_such_a_guest_sits_on_virtio_scsi_from_its_first_boot(guest, data, why):
     view = _view(guest, **data)
     assert view['on'] is False and view['errors'] == []
@@ -158,6 +185,12 @@ def test_the_review_warns_when_the_boot_disk_of_such_a_guest_sits_on_virtio_scsi
     assert 'Windows 11 / Server 2025' in w and view['scsihw'] in w and why in w and 'pvscsi' in w, w
     assert RUNBOOK in w and 'docs/esxi-windows-prep.md' in w
     assert not any(d in w for d in DASHES) and not NAMING.search(w)
+    # pvscsi is advice only where the preparation in the guest does not uninstall the ESXi guest tools
+    if data.get('guest_prep'):
+        assert 'Leave the two-stage boot on: the preparation in the guest uninstalls the ESXi guest tools' in w, w
+        assert 'Keep pvscsi' not in w
+    else:
+        assert 'Keep pvscsi for the first boot' in w and 'uninstalls' not in w, w
 
 
 @pytest.mark.parametrize('guest,data', [
@@ -200,6 +233,57 @@ def test_which_guests_bind_vioscsi_late(gid, name, late):
     assert ts.binds_vioscsi_late(gid, name) is late
 
 
+# -- auto refused where nothing it picks boots (core/v2p_twostage.guest_refusal) ------------------
+# The preparation in the guest makes auto VirtIO SCSI single, and it uninstalls the ESXi guest
+# tools, which bring the pvscsi driver: without the two-stage boot no controller auto could pick
+# boots such a guest. A controller picked by hand stays the user's.
+
+AUTO_PREP_OFF = {'guest_prep': True, 'two_stage_boot': False, 'transfer_mode': 'offline'}
+REFUSED = 'boots from no SCSI controller auto can pick'
+
+
+def _vd(guest, disk_bus='scsi'):
+    gid, name = guest
+    return {'guest_id': gid, 'guest_OS': name, 'hardware': {'scsi_controller_pve': 'pvscsi', 'disk_bus': disk_bus}}
+
+
+@pytest.mark.parametrize('guest,data,why', [
+    (S2025, {}, 'turned off'),
+    (W11, {'scsihw': 'auto'}, 'turned off'),
+    ((None, S2025[1]), {}, 'turned off'),
+    (S2025, {'disk_bus': 'scsi'}, 'turned off'),
+    (S2025, {'transfer_mode': 'auto'}, 'turned off'),
+    (S2025, {'two_stage_boot': None, 'agent': False}, 'guest agent'),
+], ids=['2025', 'w11-auto', 'by-name', 'bus-scsi', 'mode-auto', 'no-agent'])
+def test_auto_with_the_preparation_in_the_guest_and_no_two_stage_boot_is_refused(guest, data, why):
+    cfg = dict(AUTO_PREP_OFF, **data)
+    msg = ts.guest_refusal(cfg, _vd(guest))
+    assert msg and REFUSED in msg and why in msg, msg
+    assert 'Leave the two-stage boot on (two_stage_boot)' in msg and 'pick the SCSI controller yourself (scsihw)' in msg
+    assert 'uninstalls the ESXi guest tools' in msg and 'INACCESSIBLE_BOOT_DEVICE (0x7B)' in msg
+    assert not any(d in msg for d in DASHES) and not NAMING.search(msg)
+    # a bulk guest has no door of its own: its review has it as the error, no warning next to it
+    view = _view(guest, **cfg)
+    assert view['errors'] == [msg] and _warned(view) == []
+
+
+@pytest.mark.parametrize('guest,data,disk_bus', [
+    (S2025, {'scsihw': 'virtio-scsi-single'}, 'scsi'),        # picked by hand: the review warns
+    (S2025, {'scsihw': 'pvscsi'}, 'scsi'),
+    (S2025, {'two_stage_boot': None}, 'scsi'),                 # the two-stage boot runs
+    (S2025, {'transfer_mode': 'sshfs_boot'}, 'scsi'),          # Live Mirror boots it on SATA first
+    (S2025, {'guest_prep': False}, 'scsi'),                    # auto keeps the source's controller
+    (S2025, {'disk_bus': 'sata'}, 'scsi'),
+    (S2025, {}, 'sata'),                                       # the source's disks stay on SATA
+    (S2025, {'ostype': 'l26'}, 'scsi'),
+    (S2022, {}, 'scsi'),
+    (LINUX, {}, 'scsi'),
+], ids=['picked-virtio', 'picked-pvscsi', 'two-stage', 'live-mirror', 'no-prep', 'bus-sata', 'source-sata',
+        'not-windows', 'server-2022', 'linux'])
+def test_no_refusal_where_auto_is_not_the_problem(guest, data, disk_bus):
+    assert ts.guest_refusal(dict(AUTO_PREP_OFF, **data), _vd(guest, disk_bus)) is None
+
+
 # -- the review over the real route ----------------------------------------------------------------
 
 def _server_2025(esxi):
@@ -226,6 +310,50 @@ def test_the_dry_run_warns_and_still_lets_it_start(route, probe):
     assert r.status_code == 202, r.get_data(as_text=True)
     task = route.wait_started()[0]
     assert task.scsihw_override == 'virtio-scsi-single'
+
+
+def _running_windows(esxi):
+    esxi.guest_state = lambda vm_id: {'data': {'power_state': 'POWERED_ON', 'tools_running': True, 'ops_ready': True,
+                                               'family': 'windowsGuest', 'full_name': 'Windows', 'soap': True}}
+
+
+def test_the_route_refuses_auto_for_such_a_guest_dry_run_or_not(route, probe, monkeypatch):
+    monkeypatch.setattr(v2p, '_node_cannot_reach', lambda *a, **k: '')
+    _server_2025(route.esxi)
+    _running_windows(route.esxi)
+    prep = {'guest_prep': True, 'guest_user': 'Administrator'}
+    r = route.post(dry_run=True, esxi_password=None, two_stage_boot=False, **prep)
+    # without the refusal the review passes, and auto is VirtIO SCSI single for the first boot
+    assert r.status_code == 400, ('accepted, auto picks', (r.get_json() or {}).get('windows_prep', {}).get('scsihw'))
+    assert REFUSED in r.get_json()['error'] and 'Leave the two-stage boot on' in r.get_json()['error']
+    r = route.post(two_stage_boot=False, guest_password='Gu3st-pw', **prep)
+    assert r.status_code == 400, ('started', r.get_data(as_text=True)[:300])
+    assert REFUSED in r.get_json()['error']
+    time.sleep(0.05)
+    assert route.started == []
+    # picked by hand: no refusal, the review warns with the advice for the preparation
+    p = route.post(dry_run=True, esxi_password=None, two_stage_boot=False, scsihw='virtio-scsi-single', **prep).get_json()
+    assert p['ok'] is True, p['errors']
+    assert any('Leave the two-stage boot on: the preparation in the guest uninstalls' in w for w in p['warnings'])
+    # with the two-stage boot (the preset) auto is fine
+    p = route.post(dry_run=True, esxi_password=None, **prep).get_json()
+    assert p['ok'] is True and p['two_stage']['on'] is True, p['errors']
+
+
+def test_a_bulk_check_fails_such_a_guest_and_leaves_the_others(env, probe):
+    real = env.esxi.get_vm
+
+    def get_vm(vm_id):
+        d = real(vm_id)
+        if vm_id == 'vm-1' and 'data' in d:
+            d['data'].update(guest_OS=S2025[1], guest_id=S2025[0])
+        return d
+    env.esxi.get_vm = get_vm
+    r = env.post(dry_run=True, esxi_password=None, guest_prep=True, two_stage_boot=False)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    items = {it['vm_id']: it for it in r.get_json()['items']}
+    assert items['vm-1']['ok'] is False and any(REFUSED in e for e in items['vm-1']['errors']), items['vm-1']
+    assert not any(REFUSED in e for e in items['vm-2']['errors'])
 
 
 # -- the injection's log line ----------------------------------------------------------------------
@@ -294,3 +422,25 @@ def test_the_docs_carry_the_runbook_the_texts_point_at():
                                         'Device Manager', '--idlist scsi1', '--scsi0 <volume>')]
     assert order == sorted(order)
     assert not any(d in section for d in DASHES) and not NAMING.search(section)
+
+
+def test_the_docs_give_the_advice_by_preparation_and_name_the_refusal():
+    doc = ' '.join(_read('docs', 'esxi-windows-prep.md').split())
+    assert 'Without the preparation in the guest, keep PVSCSI (`pvscsi`) for the first boot' in doc
+    assert ('With the preparation in the guest, leave the two-stage boot on. PVSCSI is no way out there: the '
+            'preparation uninstalls the ESXi guest tools, which bring the pvscsi driver.') in doc
+    assert 'With the SCSI controller on auto the migration is refused (the API answers 400' in doc
+    assert '`guest_prep: true` with `scsihw` absent or `auto` is refused for a Windows 11 / Server 2025 guest' in doc
+
+
+def test_the_pvscsi_warning_of_the_preparation_names_the_two_stage_boot():
+    # its advice was auto alone, which the refusal above turns down for these guests without the
+    # two-stage boot
+    from pegaprox.core import v2p_guestprep
+    mgr = types.SimpleNamespace(guest_state=lambda vm_id: {'data': {
+        'power_state': 'POWERED_ON', 'tools_running': True, 'ops_ready': True, 'family': 'windowsGuest',
+        'full_name': S2025[1], 'soap': True}})
+    view = v2p_guestprep.plan_view(mgr, 'vm-7', {}, {'guest_prep': True, 'scsihw': 'pvscsi'})
+    w = [x for x in view['warnings'] if 'which bring the pvscsi driver' in x]
+    assert w == ['Prepare Windows uninstalls the ESXi guest tools, which bring the pvscsi driver: leave the SCSI '
+                 'controller on auto (VirtIO SCSI single), with the two-stage boot on for Windows 11 / Server 2025.']
