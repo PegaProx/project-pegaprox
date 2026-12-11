@@ -238,6 +238,7 @@
     "pegaprox/core/ocfs2_state.py",
     "pegaprox/core/ocfs2_steps.py",
     "pegaprox/core/ocfs2_subclusters.py",
+    "pegaprox/core/ocfs2_vmguard.py",
     "pegaprox/core/ocfs2_watch.py",
     "pegaprox/core/ocfs2_window.py",
     "pegaprox/core/pbs.py",
