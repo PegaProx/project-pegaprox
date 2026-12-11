@@ -37,7 +37,7 @@ def _seed_pool_membership(cluster_id, mapping):
         }
 
 # The three quick-select presets from the Pool Permissions UI, verbatim.
-OPERATOR = ['pool.view', 'vm.start', 'vm.stop', 'vm.console']
+OPERATOR = ['pool.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console']
 POWER_USER = OPERATOR + ['vm.config', 'vm.snapshot', 'vm.backup']
 ADMIN = ['pool.admin']
 
