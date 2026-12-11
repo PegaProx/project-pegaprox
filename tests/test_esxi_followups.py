@@ -685,6 +685,27 @@ def test_a_caller_who_may_view_the_guest_gets_its_hardware(route, monkeypatch):
     assert src['nics'][0]['type'] == 'VirtualVmxnet3'
 
 
+def test_the_hardware_of_the_export_reaches_only_a_caller_who_may_view(route, monkeypatch):
+    # the export of the real manager carries hardware and guest_OS, the fake's above does not:
+    # here it does, as ESXi's does
+    real = route.esxi.get_vm_disks_for_export
+
+    def export(vm_id):
+        d = real(vm_id)
+        d['data'].update(guest_OS='Microsoft Windows Server 2025 (64-bit)',
+                         hardware={'firmware': 'efi', 'scsi_controller_pve': 'pvscsi', 'disk_bus': 'scsi'})
+        return d
+    route.esxi.get_vm_disks_for_export = export
+    _may(monkeypatch, route, {'vmware.vm.migrate'})
+    src = route.admin.get('/api/vmware/vw1/vms/vm-42/migration-plan').get_json()['source']
+    assert not [k for k in HW_KEYS if k in src], src.keys()
+    assert src['details'] is False and src['guest_os'] == 'Linux'
+    _may(monkeypatch, route, {'vmware.vm.migrate', 'vmware.vm.view'})
+    src = route.admin.get('/api/vmware/vw1/vms/vm-42/migration-plan').get_json()['source']
+    assert src['hardware']['scsi_controller_pve'] == 'pvscsi' and src['guest_OS'].startswith('Microsoft Windows')
+    assert src['details'] is True
+
+
 def test_a_caller_who_may_not_migrate_gets_nothing(route, monkeypatch):
     _may(monkeypatch, route, {'vmware.vm.view'})
     assert route.admin.get('/api/vmware/vw1/vms/vm-42/migration-plan').status_code == 403

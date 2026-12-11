@@ -1334,6 +1334,10 @@ def get_vmware_migration_plan(vmware_id, vm_id):
     else:
         vm_data['nics'] = [{k: n[k] for k in _V2P_PLAN_NIC_KEYS if k in n} if isinstance(n, dict) else {}
                            for n in _nics]
+        # MK Dec 2026 - the export itself carries hardware and guest_OS (for the dialog's Auto
+        # labels): not adding them was not enough, they reached this caller from there
+        for _k in ('hardware', 'cpu', 'memory', 'guest_OS', 'notes'):
+            vm_data.pop(_k, None)
     vm_data['details'] = bool(_may_view)
     
     # Available Proxmox targets — only clusters the caller may reach (don't leak others' topology)
