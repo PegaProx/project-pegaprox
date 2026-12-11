@@ -9,7 +9,7 @@
 # on each of the VM's images there, on a descriptor opened read-only, which QEMU's own fcntl
 # locks do not get in the way of; it ends, and lets go, once the VM's QEMU is gone.
 #
-#   hook <vmid> <phase>    what the hookscript snippet on the datastores runs. pre-start starts
+#   hook <vmid> <phase>    what the hookscript snippet runs. pre-start starts
 #                          the holder as the transient unit pegaprox-ocfs2-vmlock-<vmid> and
 #                          waits until it holds every image, 10 s per image at most. Where
 #                          another node holds one, the start is refused: exit 3, which the
@@ -27,11 +27,17 @@
 #   reconcile              pegaprox-ocfs2-vmlock.timer, at boot and every minute: an adopt
 #                          holder for each VM that runs here with disks on a datastore and
 #                          has none (started before the guard, or without its hookscript),
-#                          and the snippet on every datastore mounted here. adopt never
-#                          refuses or stops anything: an image another node holds is a VM
-#                          that runs twice, which it writes down and logs, and it keeps
-#                          trying to take that image.
-#   snippet [<storeid>...] the snippet onto those datastores, or onto every one mounted here
+#                          and the snippet in place. adopt never refuses or stops anything:
+#                          an image another node holds is a VM that runs twice, which it
+#                          writes down and logs, and it keeps trying to take that image.
+#   snippet                the snippet in place
+#
+# The snippet lies on this node, in the storage pegaprox-snippets PegaProx makes for the domain
+# nodes (/var/lib/pegaprox-ocfs2/hookscripts, a directory root alone can change), and is
+# written again wherever it differs from the one of the node bundle. Root runs it on every
+# start, so it is never on a datastore: a host that has the LUN outside the cluster could
+# change it there. Node bundle 15 kept it in <datastore>/snippets; such a copy, one with the
+# bundle line, goes once no VM config of the cluster names it any more.
 #
 # Only a volume of a directory storage whose path is the mount of a PegaProx datastore, or a
 # directory below it, counts (storage.cfg, /etc/pegaprox/ocfs2/<storeid>.conf), and only the
@@ -61,6 +67,7 @@ START_GRACE=$((WAIT * 6))
 SELF=/usr/lib/pegaprox/ocfs2-vmlock
 SNIPPET=pegaprox-ocfs2-vmlock.sh
 SNIPPET_SRC=$ROOT/usr/lib/pegaprox/$SNIPPET
+HOOKS=$ROOT/var/lib/pegaprox-ocfs2/hookscripts
 SWITCH=$ROOT/etc/pegaprox/ocfs2/vmlock
 CONF_DIR=$ROOT/etc/pegaprox/ocfs2
 STORAGE_CFG=$ROOT/etc/pve/storage.cfg
@@ -497,50 +504,59 @@ bundle_of() {
     return 1
 }
 
-# the snippet onto the datastore $1, where it is mounted here: written when it is missing or
-# one of an older node bundle; one PegaProx did not write stays, and so does a newer one
+# the snippet in the storage pegaprox-snippets of this node: written where it is missing or
+# differs from the one of the node bundle, only into a directory root alone can change
 snippet_put() {
-    local sid=$1 mp=/mnt/pve/$1 d f tmp have want
-    is_datastore "$sid" || return 1
-    mounted "$mp" || return 1
-    d=$ROOT$mp/snippets
+    local d=$HOOKS/snippets f tmp owner=0
     f=$d/$SNIPPET
-    want=$(bundle_of "$SNIPPET_SRC") || { log "$SNIPPET_SRC is not there; no snippet for $sid"; return 1; }
-    if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -m 0755 -- "$d" 2>/dev/null || true; fi
+    if [ ! -f "$SNIPPET_SRC" ] || [ -L "$SNIPPET_SRC" ]; then log "$SNIPPET_SRC is not there; no snippet"; return 1; fi
+    if [ -n "$ROOT" ]; then owner=$(stat -c %u -- "$ROOT" 2>/dev/null) || return 1; fi
+    # the umask of 022 makes every directory of it 0755
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -p -- "$d" 2>/dev/null || true; fi
     if ! root_only "$d"; then
-        log "$mp/snippets is no directory that root alone can change; the snippet is not written there"
+        log "${d#"$ROOT"} or a directory above it can be changed by another user than root; the snippet is not written there"
         return 1
     fi
-    if [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] && cmp -s -- "$SNIPPET_SRC" "$f"; then return 0; fi
-    if [ -e "$f" ] || [ -L "$f" ]; then
-        if ! have=$(bundle_of "$f"); then
-            log "$mp/snippets/$SNIPPET was not written by PegaProx; it stays"
-            return 1
-        fi
-        [ "$have" -le "$want" ] || return 0
+    if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%u %a' -- "$f" 2>/dev/null)" = "$owner 755" ] &&
+            cmp -s -- "$SNIPPET_SRC" "$f"; then
+        return 0
     fi
-    tmp=$(mktemp "$d/.$SNIPPET.XXXXXX" 2>/dev/null) || { log "no temporary file in $mp/snippets"; return 1; }
+    tmp=$(mktemp "$d/.$SNIPPET.XXXXXX" 2>/dev/null) || { log "no temporary file in ${d#"$ROOT"}"; return 1; }
     if cp -- "$SNIPPET_SRC" "$tmp" && chmod 0755 -- "$tmp" && mv -f -T -- "$tmp" "$f"; then
-        log "the hookscript snippet is on $sid now"
+        log "the hookscript snippet is in place in ${d#"$ROOT"} now"
         return 0
     fi
     rm -f -- "$tmp"
-    log "the hookscript snippet could not be written to $sid"
+    log "the hookscript snippet could not be written to ${d#"$ROOT"}"
     return 1
 }
 
+# the copy node bundle 15 wrote onto the datastore $1 goes once no VM config of the cluster
+# names it; a file there without the bundle line is not PegaProx's and stays
+old_snippet() {
+    local sid=$1 d f rc=0
+    d=$ROOT/mnt/pve/$sid/snippets
+    f=$d/$SNIPPET
+    if [ -L "$d" ] || [ ! -f "$f" ] || [ -L "$f" ]; then return 0; fi
+    bundle_of "$f" > /dev/null || return 0
+    # 1 is a cluster where no config names it; 0 one that does, 2 one /etc/pve did not answer for
+    [ -d "$ROOT/etc/pve/nodes" ] || return 0
+    grep -rqsF -- "$sid:snippets/$SNIPPET" "$ROOT/etc/pve/nodes" || rc=$?
+    [ "$rc" = 1 ] || return 0
+    rm -f -- "$f" || return 0
+    rmdir -- "$d" 2>/dev/null || true
+    log "the hookscript snippet an older node bundle wrote onto $sid is gone, no VM names it any more"
+}
+
 snippets() {
-    local f sid rc=0
-    if [ "$#" -gt 0 ]; then
-        for sid; do snippet_put "$sid" || rc=1; done
-        return "$rc"
-    fi
+    local f sid
+    snippet_put || true
     for f in "$CONF_DIR"/*.conf; do
         [ -f "$f" ] || continue
         sid=${f##*/}; sid=${sid%.conf}
         is_datastore "$sid" || continue
         mounted "/mnt/pve/$sid" || continue
-        snippet_put "$sid" || true
+        old_snippet "$sid"
     done
 }
 
@@ -586,7 +602,7 @@ case ${1:-} in
     hook) shift; hook "$@" ;;
     hold) shift; hold "${1:-}" "${2:-}" ;;
     reconcile) reconcile ;;
-    snippet) shift; snippets "$@" ;;
-    *) echo "usage: ocfs2-vmlock hook <vmid> <phase> | hold <vmid> take|follow|adopt | reconcile | snippet [<storeid>...]"
+    snippet) snippet_put ;;
+    *) echo "usage: ocfs2-vmlock hook <vmid> <phase> | hold <vmid> take|follow|adopt | reconcile | snippet"
        exit 2 ;;
 esac
