@@ -10,25 +10,37 @@ from the hookscript of the VM; a start on another node waits 10 s per image ther
 refused (HA tries again). The reconcile of each node, every minute, adopts a VM that runs
 without its holder. Containers are not guarded.
 
-  hookscript   <storeid>:snippets/pegaprox-ocfs2-vmlock.sh: the snippet on a datastore the
-               VM has disks on, which the guard of each node keeps there. Only root may set a
-               hookscript, so PegaProx sets it over the node login (step vmguard, qm set with
-               the digest of the config it read), never through the API token. A VM with a
-               hookscript of its own keeps it and is not guarded.
-  vm-guard     the op of "Guard VM starts": the storages of the datastores take snippets,
-               then every VM of the domain with disks there gets the hookscript, where it has
-               none or has the guard's on a datastore it has no disk on any more. cluster.admin,
-               vm.config on each VM, the password; every VM audited
+  hookscript   pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh (ocfs2_files.HOOKSCRIPT):
+               the storage pegaprox-snippets is a directory storage PegaProx makes for the
+               domain nodes, not shared, on /var/lib/pegaprox-ocfs2/hookscripts, and the guard
+               of each node (node bundle 16) keeps the snippet there, the same as the one of
+               its node scripts. Root runs it at every start of the VM, so it is never on a
+               datastore: a host with the LUN mapped outside the cluster could change it there.
+               Node bundle 15 kept it in <datastore>/snippets; a VM that still names such a
+               copy is the guard's too, and gets the new one. Only root may set a hookscript,
+               so PegaProx sets it over the node login (step vmguard, qm set with the digest of
+               the config it read), never through the API token. A VM with a hookscript of its
+               own keeps it and is not guarded.
+  vm-guard     the op of "Guard VM starts": the storage pegaprox-snippets (made, or given the
+               domain nodes it lacks), then every VM of the domain with disks on the datastores
+               gets the hookscript where it has none or the copy of node bundle 15, then the
+               storages of the datastores no longer take snippets where they took them for that
+               copy. Every domain node runs node bundle 16 first: a node without the snippet
+               could not start a guarded VM. cluster.admin, vm.config on each VM, the password;
+               every VM audited
   guard_after  the same for one VM PegaProx made, cloned, imported or moved onto a datastore,
                once its task ended well, in a thread of its own; never in the way of what made
                it. Under ocfs2_enabled and ocfs2_vm_start_guard. guard_soon() for an import
                that ended already, guard_vm() where a job of PegaProx waits for it (fast clone)
   status       (ocfs2_eval._ITEM_MODULES) vm_runs_twice, a VM that runs on two nodes or whose
                image another node holds, critical; vm_start_unguarded, VMs that run without
-               the hookscript; vm_start_guard_not_running, a node whose reconcile does not run
-               or that runs a VM without its holder; vm_start_guard_waiting, the target of a
-               migration still waiting for the source; vm_start_guard_differs, a node switched
-               otherwise; vm_start_own_hookscript, the VMs with their own (a note)
+               the hookscript; vm_start_hookscript_on_datastore, VMs that still name the copy
+               on a datastore; vm_start_guard_storage, VMs that name pegaprox-snippets while it
+               is missing or not PegaProx's; vm_start_snippet_missing, a node of bundle 16 without
+               the snippet in place; vm_start_guard_not_running, a node whose reconcile does
+               not run or that runs a VM without its holder; vm_start_guard_waiting, the target
+               of a migration still waiting for the source; vm_start_guard_differs, a node
+               switched otherwise; vm_start_own_hookscript, the VMs with their own (a note)
 
 The switch (ocfs2_state.SWITCH_VM_START_GUARD) is the nodes' own, on until saved, and goes to
 them with their node scripts (/etc/pegaprox/ocfs2/vmlock).
@@ -47,10 +59,15 @@ from pegaprox.background import ocfs2_health
 log = logging.getLogger(__name__)
 
 KEY = 'ocfs2_vmguard'
+# the node bundle of the guard, and the one that keeps its snippet on the node
 BUNDLE = 15
+LOCAL_BUNDLE = 16
 TIMER = 'pegaprox-ocfs2-vmlock.timer'
 SNIPPET = ocfs2_files.SNIPPET
-OURS = re.compile(r'([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]):snippets/' + re.escape(SNIPPET))
+STORAGE = ocfs2_files.SNIPPET_STORAGE
+HOOKSCRIPT = ocfs2_files.HOOKSCRIPT
+# what node bundle 15 set: its copy on a datastore
+ON_DATASTORE = re.compile(r'([A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9]):snippets/' + re.escape(SNIPPET))
 # the reconcile adopts a VM a minute after its start at the latest; the timer has 10 s of slack
 ADOPT_GRACE_S = 180
 # a target that still waits this long after the config came over: the source did not let go
@@ -71,6 +88,9 @@ BLOCKERS = frozenset()
 TITLES = {
     'vm_runs_twice': 'a VM runs on two nodes, or another node holds its disk',
     'vm_start_unguarded': 'VMs on the datastores run without the VM start guard',
+    'vm_start_hookscript_on_datastore': 'VMs run the hookscript of the VM start guard from a datastore',
+    'vm_start_guard_storage': 'the storage of the VM start guard hookscript is missing or not the one PegaProx makes',
+    'vm_start_snippet_missing': 'the hookscript of the VM start guard is not in place on a node',
     'vm_start_guard_not_running': 'the VM start guard of a node does not hold what runs there',
     'vm_start_guard_waiting': 'a migrated VM waits for its source node to let go of its disks',
     'vm_start_guard_differs': 'the VM start guard of a node is not switched as in PegaProx',
@@ -86,14 +106,64 @@ _sleep = time.sleep
 _opener = None
 
 
-def hookscript(sid):
-    return f'{sid}:snippets/{SNIPPET}'
+def on_datastore(value):
+    """The datastore whose copy of node bundle 15 a hookscript names, None for any other."""
+    m = ON_DATASTORE.fullmatch(value) if isinstance(value, str) else None
+    return m.group(1) if m and m.group(1) != STORAGE else None
 
 
-def ours(value):
-    """The datastore of a hookscript that is the guard's, None for any other."""
-    m = OURS.fullmatch(value) if isinstance(value, str) else None
-    return m.group(1) if m else None
+# ---------------------------------------------------------------------------
+# the storage of the snippet
+# ---------------------------------------------------------------------------
+
+def _content(e):
+    return [c.strip() for c in str((e or {}).get('content') or '').split(',') if c.strip()]
+
+
+def storage_entry(storages):
+    return next((e for e in storages or () if isinstance(e, dict) and e.get('storage') == STORAGE), None)
+
+
+def storage_differs(e):
+    """Why the storage pegaprox-snippets `e` is not the one PegaProx makes, None where it is."""
+    if e.get('type') != 'dir' or ocfs2_eval._norm(e.get('path')) != ocfs2_files.SNIPPET_DIR:
+        return f"it is a {str(e.get('type'))[:16]} storage on {str(e.get('path'))[:200]}, not a directory storage " \
+               f"on {ocfs2_files.SNIPPET_DIR}"
+    if str(e.get('shared') or '0').strip() in ocfs2_eval.TRUE:
+        return 'it is marked shared, but each node has a copy of its own'
+    if 'snippets' not in _content(e):
+        return 'it takes no snippets'
+    if ocfs2_eval.storage_disabled(e):
+        return 'it is disabled'
+    return None
+
+
+def storage_change(storages, nodes):
+    """('create', nodes), ('nodes', nodes) or None: what the storage pegaprox-snippets needs so that
+    the domain nodes `nodes` have it. Nodes of another domain it lists stay."""
+    e = storage_entry(storages)
+    if e is None:
+        return 'create', sorted(nodes)
+    listed = ocfs2_eval.storage_nodes(e)
+    if listed and not set(nodes) <= listed:
+        return 'nodes', sorted(listed | set(nodes))
+    return None
+
+
+def put_storage(mgr, change):
+    """(ok, why) of storage_change() written to Proxmox VE."""
+    what, nodes = change
+    if what == 'create':
+        return FL._pve_write(mgr, 'POST', '/storage', {
+            'storage': STORAGE, 'type': 'dir', 'path': ocfs2_files.SNIPPET_DIR, 'content': 'snippets', 'shared': 0,
+            'nodes': ','.join(nodes)})
+    return FL._pve_write(mgr, 'PUT', f"/storage/{quote(STORAGE, safe='')}", {'nodes': ','.join(nodes)})
+
+
+def _old_nodes(cid, d, nodes):
+    """The domain nodes whose node scripts the last look found older than LOCAL_BUNDLE."""
+    scripts = (ocfs2_health.cached(cid, d['name']) or {}).get('scripts') or {}
+    return sorted(n for n in nodes if isinstance(scripts.get(n), int) and scripts[n] < LOCAL_BUNDLE)
 
 
 # ---------------------------------------------------------------------------
@@ -108,18 +178,6 @@ def _datastore_of(on_mounts, sids):
         sid = mp[len(ocfs2_files.MOUNT_BASE) + 1:] if mp.startswith(ocfs2_files.MOUNT_BASE + '/') else None
         if sid in sids:
             out[st] = sid
-    return out
-
-
-def snippet_storages(storages, sids):
-    """The datastores of `sids` whose PVE storage of the same name is a directory storage on
-    its mount: the hookscript names that storage, and the guard of each node keeps the
-    snippet in the mount's snippets."""
-    out = set()
-    for e in storages or ():
-        sid = e.get('storage') if isinstance(e, dict) else None
-        if sid in sids and e.get('type') == 'dir' and ocfs2_eval._norm(e.get('path')) == ocfs2_files.mountpoint(sid):
-            out.add(sid)
     return out
 
 
@@ -144,21 +202,16 @@ def vms_of(guests, on_mounts, sids):
     return out
 
 
-def wanted(vm, usable):
-    """(storeid, what it has now: None or the datastore of the guard's hookscript) for a VM
-    that should get the guard's hookscript, None for one that is fine or not PegaProx's to
-    change. usable: the datastores whose snippet a hookscript can name."""
-    if vm['template']:
+def wanted(vm):
+    """None for a VM that is fine or not PegaProx's to change: a template, one with the guard's
+    hookscript, one with a hookscript of its own. Else (was,): what it has now, None for no
+    hookscript or the datastore whose copy of node bundle 15 it names."""
+    if vm['template'] or vm['hookscript'] == HOOKSCRIPT:
         return None
-    have = ours(vm['hookscript'])
-    if vm['hookscript'] and have is None:
-        return None
-    if have in vm['sids']:
-        return None
-    to = next((s for s in vm['sids'] if s in usable), None)
-    if to is None:
-        return None
-    return to, have
+    if vm['hookscript'] is None:
+        return (None,)
+    was = on_datastore(vm['hookscript'])
+    return (was,) if was else None
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +225,16 @@ def params(args):
 def _vm_list(vmids, most=12):
     ids = sorted(vmids)
     return ', '.join(str(v) for v in ids[:most]) + (f' and {len(ids) - most} more' if len(ids) > most else '')
+
+
+def _snippets_elsewhere(guests, sid):
+    """Whether a VM config other than the copy of node bundle 15 names a snippet of `sid`."""
+    mark = f'{sid}:snippets/'
+    for g in guests or ():
+        for v in (g.get('config') or {}).values():
+            if isinstance(v, str) and mark in v and v.strip() != f'{sid}:snippets/{SNIPPET}':
+                return True
+    return False
 
 
 def _plan(p, reaches):
@@ -193,6 +256,13 @@ def _plan(p, reaches):
     if not sids:
         p.add(FL._item('no_datastore', 'refusal', 'The domain has no datastore yet.'))
         return
+    e = storage_entry(storages)
+    why = storage_differs(e) if e is not None else None
+    if why:
+        p.add(FL._item('vm_start_guard_storage', 'refusal',
+                       f'A storage {STORAGE} is there already, but not the one PegaProx makes for the hookscript '
+                       f'({why}). Rename it, or remove it so that PegaProx makes its own.'))
+    change = storage_change(storages, nodes)
     on_mounts = ocfs2_eval.storages_on_mounts(storages, [ocfs2_files.mountpoint(s) for s in sids])
     guests, unknown, _notes, _held = ocfs2_health.guests_on(p.ctx['reads'], nodes, on_mounts,
                                                             _mono() + GUESTS_BUDGET)
@@ -200,75 +270,67 @@ def _plan(p, reaches):
         why = '; '.join(str(u.get('why')) for u in unknown or ()) or 'the guest list could not be read'
         p.add(FL._item('guests_unreadable', 'refusal', f'The VMs on the datastores could not all be read: {why}.'))
         return
-    usable = snippet_storages(storages, sids)
-    for sid in sorted(set(sids) - usable):
-        p.add(FL._item('no_snippet_storage', 'warning',
-                       f'{sid} has no directory storage of that name on {ocfs2_files.mountpoint(sid)}: a VM with '
-                       f'disks only there gets no hookscript.'))
-    fix = {}
-    for e in storages or ():
-        sid = e.get('storage')
-        if sid in usable:
-            content = [c.strip() for c in str(e.get('content') or '').split(',') if c.strip()]
-            if 'snippets' not in content:
-                fix[sid] = ','.join(content + ['snippets'])
     vms = vms_of(guests, on_mounts, sids)
-    scripts = (ocfs2_health.cached(p.cid, d['name']) or {}).get('scripts') or {}
-    old = sorted(n for n, v in scripts.items() if isinstance(v, int) and v < BUNDLE)
+    old = _old_nodes(p.cid, d, nodes)
     todo, own, left, guarded = [], [], [], 0
     for vmid, vm in sorted(vms.items()):
         if vm['template']:
             continue
-        w = wanted(vm, usable)
-        if vm['hookscript'] and ours(vm['hookscript']) is None:
-            own.append(vmid)
+        w = wanted(vm)
+        if vm['hookscript'] == HOOKSCRIPT:
+            guarded += 1
         elif w is None:
-            guarded += ours(vm['hookscript']) is not None
-        elif vm['node'] not in nodes or vm['node'] in old:
+            own.append(vmid)
+        elif old or vm['node'] not in nodes:
             left.append(vmid)
         else:
-            todo.append({'vmid': vmid, 'node': vm['node'], 'storeid': w[0], 'was': w[1]})
+            todo.append({'vmid': vmid, 'node': vm['node'], 'was': w[0]})
+    # the storages of the datastores took snippets for the copy of node bundle 15 alone; they go
+    # back once every VM that names a copy there gets the new hookscript in this job
+    moving = {t['vmid'] for t in todo}
+    back = {}
+    for x in storages or ():
+        sid = x.get('storage')
+        if sid not in sids or 'snippets' not in _content(x):
+            continue
+        named = [v for v, vm in vms.items() if on_datastore(vm['hookscript']) == sid]
+        if all(v in moving for v in named) and not _snippets_elsewhere(guests, sid):
+            back[sid] = ','.join(c for c in _content(x) if c != 'snippets')
     if old:
         p.add(FL._item('scripts_outdated', 'warning',
-                       f"{', '.join(old)} run{'s' if len(old) == 1 else ''} node scripts without the VM start guard: "
-                       f"run \"Update node scripts\" first, their VMs stay as they are.", None))
+                       f"{', '.join(old)} run{'s' if len(old) == 1 else ''} node scripts older than node bundle "
+                       f"{LOCAL_BUNDLE}, without the hookscript on the node: a guarded VM would not start there. Run "
+                       f"\"Update node scripts\" first; until then the VMs stay as they are.", None))
     if left:
         p.add(FL._item('vm_guard_left', 'warning',
-                       f'VM {_vm_list(left)} stay as they are: they are on a node without the guard or outside the '
-                       f'domain.'))
+                       f'VM {_vm_list(left)} stay as they are: a node of the domain runs older node scripts, or they '
+                       f'are outside the domain.'))
     if own:
         p.add(FL._item('vm_start_own_hookscript', 'info',
                        f'VM {_vm_list(own)} have a hookscript of their own, which stays: they are not guarded. Only '
                        f'one hookscript runs per VM; call the guard from yours to guard them (Runbooks: A VM runs on '
                        f'two nodes).'))
-    if not todo and not fix:
+    if not todo and not change and not back:
         p.add(FL._item('vm_guard_nothing', 'refusal',
                        f'Every VM on the datastores that can get the hookscript has it ({guarded}).'))
-    p.ctx.update(todo=todo, fix=fix, guests=[{'vmid': t['vmid'], 'type': 'qemu'} for t in todo])
-    p.basis.update(todo=[[t['vmid'], t['node'], t['storeid'], t['was']] for t in todo], fix=sorted(fix.items()),
+    p.ctx.update(todo=todo, change=change, back=back, guests=[{'vmid': t['vmid'], 'type': 'qemu'} for t in todo])
+    p.basis.update(todo=[[t['vmid'], t['node'], t['was']] for t in todo], change=change, back=sorted(back.items()),
                    own=own)
-    p.facts.update(guard=[dict(t) for t in todo], own=own, left=left, guarded=guarded,
-                   storages=sorted(fix))
-    if fix:
-        p.step('storage', f"Let the storage{'s' if len(fix) > 1 else ''} {', '.join(sorted(fix))} take snippets as "
-                          f"well, for the hookscript")
+    p.facts.update(guard=[dict(t) for t in todo], own=own, left=left, guarded=guarded, storage=change,
+                   storages=sorted(back))
+    if change:
+        p.step('storage', (f'Make the storage {STORAGE}, a directory storage for snippets on '
+                           f'{ocfs2_files.SNIPPET_DIR} of each node, not shared, for {", ".join(change[1])}'
+                           if change[0] == 'create' else f'Offer the storage {STORAGE} on {", ".join(change[1])}'))
     by = {}
     for t in todo:
         by.setdefault(t['node'], []).append(t['vmid'])
     for n in sorted(by):
-        p.step(f'guard-{n}', f"On {n}: the hookscript snippet onto the datastores, then the hookscript of VM "
+        p.step(f'guard-{n}', f"On {n}: the hookscript snippet in place in {STORAGE}, then the hookscript of VM "
                              f"{_vm_list(by[n])} (qm set as root, only where it is still what was read)")
-
-
-def _fix_storages(run, mgr, fix):
-    for sid, content in sorted(fix.items()):
-        run.check('storage')
-        ok, why = FL._pve_write(mgr, 'PUT', f"/storage/{quote(sid, safe='')}", {'content': content})
-        if not ok:
-            raise nodejobs.StepFailed('storage', f'The storage {sid} does not take snippets: {why}')
-        run.log('storage', 'ok', f'{sid} takes {content}')
-        FL._audit(run, 'ocfs2.vm.guard', f'Storage {sid} of OCFS2 domain {run.domain} takes {content}, for the '
-                                         f'hookscript of the VM start guard')
+    if back:
+        p.step('datastores', f"The storage{'s' if len(back) > 1 else ''} {', '.join(sorted(back))} no longer take "
+                             f"snippets, which they took for the hookscript of node bundle 15")
 
 
 _SAID = {'set': 'the hookscript of the VM start guard is set', 'already': 'it has the hookscript already',
@@ -276,14 +338,14 @@ _SAID = {'set': 'the hookscript of the VM start guard is set', 'already': 'it ha
          'failed': '{text}'}
 
 
-def guard_on_node(shell, sid, vms):
-    """{vmid: (state, text)} of the step vmguard for the VMs of one node, PER_CALL at a time;
-    a call that did not come back whole answers 'failed' for each of its VMs."""
+def guard_on_node(shell, vms):
+    """{vmid: (state, text)} of the step vmguard for the VMs of one node {vmid: what it had},
+    PER_CALL at a time; a call that did not come back whole answers 'failed' for each of its VMs."""
     out = {}
     ids = sorted(vms)
     for k in range(0, len(ids), PER_CALL):
         part = {v: vms[v] for v in ids[k:k + PER_CALL]}
-        res = ocfs2_steps.run(shell, ocfs2_steps.vmguard(sid, part))
+        res = ocfs2_steps.run(shell, ocfs2_steps.vmguard(part))
         if not res.get('ok'):
             for v in part:
                 out[v] = ('failed', res.get('error') or 'the step failed')
@@ -295,15 +357,22 @@ def guard_on_node(shell, sid, vms):
 def run_guard(run, plan):
     mgr = plan.ctx['mgr']
     d = plan.ctx['domain']
-    todo, fix = plan.ctx['todo'], plan.ctx['fix']
+    todo, change, back = plan.ctx['todo'], plan.ctx['change'], plan.ctx['back']
     what = f"VM start guard on the VMs of OCFS2 domain {d['name']}"
     shells = {}
     try:
-        if fix:
-            _fix_storages(run, mgr, fix)
+        if change:
+            run.check('storage')
+            ok, why = put_storage(mgr, change)
+            if not ok:
+                raise nodejobs.StepFailed('storage', f'Proxmox VE did not take the storage {STORAGE}: {why}')
+            run.log('storage', 'ok', f"{STORAGE} on {ocfs2_files.SNIPPET_DIR}, for {', '.join(change[1])}")
+            FL._audit(run, 'ocfs2.vm.guard', f"Storage {STORAGE} {'made' if change[0] == 'create' else 'offered'} "
+                                             f"for {', '.join(change[1])}, for the hookscript of the VM start guard "
+                                             f"of OCFS2 domain {d['name']}")
         by = {}
         for t in todo:
-            by.setdefault(t['node'], {}).setdefault(t['storeid'], {})[t['vmid']] = t['was']
+            by.setdefault(t['node'], {})[t['vmid']] = t['was']
         shells, errors = nodejobs.open_shells(mgr, sorted(by), opener=_opener or FL._opener)
         shells = FL._leased(run, shells)
         done, bad = [], []
@@ -312,27 +381,46 @@ def run_guard(run, plan):
             if n not in shells:
                 why = errors.get(n) or 'no SSH login'
                 run.log(step, 'failed', why)
-                bad.extend(v for per in by[n].values() for v in per)
+                bad.extend(by[n])
                 continue
             run.check(step)
-            for sid, vms in sorted(by[n].items()):
-                got = guard_on_node(shells[n], sid, vms)
-                for vmid in sorted(vms):
-                    state, text = got.get(vmid, ('failed', 'no answer'))
-                    said = _SAID[state].format(text=text)
-                    if state == 'set':
-                        done.append(vmid)
-                        FL._audit(run, 'ocfs2.vm.guard', f'VM {vmid} on {n}: hookscript {hookscript(sid)} set (VM '
-                                                         f'start guard of OCFS2 domain {d["name"]})')
-                    elif state != 'already':
-                        bad.append(vmid)
-                    run.log(f'VM {vmid}', 'ok' if state in ('set', 'already') else 'failed', said)
-        left = sorted(bad)
+            got = guard_on_node(shells[n], by[n])
+            for vmid in sorted(by[n]):
+                state, text = got.get(vmid, ('failed', 'no answer'))
+                said = _SAID[state].format(text=text)
+                if state == 'set':
+                    done.append(vmid)
+                    FL._audit(run, 'ocfs2.vm.guard', f'VM {vmid} on {n}: hookscript {HOOKSCRIPT} set (VM start guard '
+                                                     f'of OCFS2 domain {d["name"]})')
+                elif state != 'already':
+                    bad.append(vmid)
+                run.log(f'VM {vmid}', 'ok' if state in ('set', 'already') else 'failed', said)
+        # a datastore keeps snippets while a VM that names its copy is not moved
+        stay = {t['was'] for t in todo if t['vmid'] in bad and t['was']}
+        for sid, content in sorted(back.items()):
+            run.check('datastores')
+            if sid in stay:
+                run.log('datastores', 'failed', f'{sid} keeps snippets: a VM that names the hookscript there was not '
+                                                f'moved')
+                continue
+            ok, why = FL._pve_write(mgr, 'PUT', f"/storage/{quote(sid, safe='')}", {'content': content})
+            if not ok:
+                run.log('datastores', 'failed', f'{sid} keeps snippets: {why}')
+                stay.add(sid)
+                continue
+            run.log('datastores', 'ok', f'{sid} takes {content}')
+            FL._audit(run, 'ocfs2.vm.guard', f'Storage {sid} of OCFS2 domain {d["name"]} takes {content} again, no '
+                                             f'longer the hookscript of the VM start guard')
+        left, kept = sorted(bad), sorted(stay & set(back))
         if left:
             run.log('result', 'failed', f'VM {_vm_list(left)} not guarded, see their steps')
         _audit_end(run, what, done, left)
-        run.finish('done' if not left else ('partial' if done or fix else 'failed'),
-                   f'{len(left)} VM(s) not guarded, see the steps' if left else '')
+        if left or kept:
+            run.finish('partial' if done or change or len(kept) < len(back) else 'failed',
+                       f'{len(left)} VM(s) not guarded, see the steps' if left else
+                       f"{', '.join(kept)} still take snippets, see the steps")
+        else:
+            run.finish('done', '')
     except nodejobs.StepFailed as e:
         FL._end(run, None, e.step, e.message, 'ocfs2.vm.guard', what)
     except Exception as e:
@@ -461,8 +549,8 @@ def _after_task(cid, node, upid, vmid, why, mgr):
 
 def guard_vm(mgr, cid, vmid, why=''):
     """The guard's hookscript on one VM now, where it has disks on a datastore of the cluster and
-    no hookscript (or the guard's on a datastore it left). 'set', 'already', 'skipped' or
-    'failed'; never raises for the VM's sake."""
+    no hookscript (or the copy of node bundle 15). 'set', 'already', 'skipped' or 'failed'; never
+    raises for the VM's sake."""
     if not ha.is_active() or not _switched_on() or mgr is None:
         return 'skipped'
     domains = _managed(cid)
@@ -487,23 +575,38 @@ def guard_vm(mgr, cid, vmid, why=''):
         vm = vms_of([guest], on_mounts, sids).get(vmid)
         if vm is None:
             continue
-        if node not in {n['node'] for n in d['nodes']}:
+        nodes = sorted(n['node'] for n in d['nodes'])
+        if node not in nodes:
             return 'skipped'
-        w = wanted(vm, snippet_storages(storages, sids))
+        w = wanted(vm)
         if w is None:
-            return 'already' if ours(vm['hookscript']) else 'skipped'
-        sid, was = w
-        _storage_takes_snippets(mgr, storages, sid)
+            return 'already' if vm['hookscript'] == HOOKSCRIPT else 'skipped'
+        # a node without the snippet on it could not start the VM any more
+        old = _old_nodes(cid, d, nodes)
+        if old:
+            log.warning(f"[OCFS2] VM {vmid} on {cid} gets no VM start guard after the {why}: {', '.join(old)} run node "
+                        f"scripts older than node bundle {LOCAL_BUNDLE}")
+            return 'skipped'
+        e = storage_entry(storages)
+        bad = storage_differs(e) if e is not None else None
+        change = None if bad else storage_change(storages, nodes)
+        if change:
+            ok, bad = put_storage(mgr, change)
+            bad = None if ok else f'Proxmox VE did not take it: {bad}'
+        if bad:
+            log.warning(f"[OCFS2] VM {vmid} on {cid} gets no VM start guard after the {why}: the storage {STORAGE} "
+                        f"{bad}")
+            return 'failed'
         shells, errors = nodejobs.open_shells(mgr, [node], opener=_opener or FL._opener)
         try:
             if node not in shells:
                 log.warning(f"[OCFS2] VM start guard of VM {vmid} on {cid}: {errors.get(node) or 'no SSH login'}")
                 return 'failed'
-            state, text = guard_on_node(shells[node], sid, {vmid: was}).get(vmid, ('failed', 'no answer'))
+            state, text = guard_on_node(shells[node], {vmid: w[0]}).get(vmid, ('failed', 'no answer'))
         finally:
             nodejobs.close_all(shells)
         if state == 'set':
-            _audit(mgr, cid, f'VM {vmid} on {node}: hookscript {hookscript(sid)} set after the {why} by PegaProx '
+            _audit(mgr, cid, f'VM {vmid} on {node}: hookscript {HOOKSCRIPT} set after the {why} by PegaProx '
                              f'(VM start guard of OCFS2 domain {d["name"]})')
             log.info(f"[OCFS2] VM {vmid} on {cid}: the hookscript of the VM start guard is set after the {why}")
             return 'set'
@@ -511,16 +614,6 @@ def guard_vm(mgr, cid, vmid, why=''):
             log.warning(f"[OCFS2] VM start guard of VM {vmid} on {cid} after the {why}: {state} {text}")
         return 'already' if state == 'already' else 'failed'
     return 'skipped'
-
-
-def _storage_takes_snippets(mgr, storages, sid):
-    e = next((x for x in storages if x.get('storage') == sid), None) or {}
-    content = [c.strip() for c in str(e.get('content') or '').split(',') if c.strip()]
-    if 'snippets' in content:
-        return
-    ok, why = FL._pve_write(mgr, 'PUT', f"/storage/{quote(sid, safe='')}", {'content': ','.join(content + ['snippets'])})
-    if not ok:
-        log.warning(f"[OCFS2] the storage {sid} does not take snippets: {why}")
 
 
 def _audit(mgr, cid, text):
@@ -574,7 +667,8 @@ def _age(sec, at):
 def items(look):
     """(items, unknown, view, carry) of one look; see the module text. view: the switch, the VMs
     on the datastores without the hookscript ('unguarded', running ones first), those with
-    their own ('own'), how many have it ('guarded') and the VMs that run twice ('twice')."""
+    their own ('own'), how many have it ('guarded'), those that still name the copy on a
+    datastore ('on_datastore') and the VMs that run twice ('twice')."""
     d = look.domain
     if not look.managed:
         return [], [], None, {}
@@ -583,7 +677,8 @@ def items(look):
     nodes, unknown = _guard_nodes(look)
     out = []
     vms = vms_of(look.guests, look.on_mounts, sids) if look.guests is not None else None
-    view = {'switch': want, 'unguarded': [], 'running_unguarded': 0, 'own': [], 'guarded': 0, 'twice': []}
+    view = {'switch': want, 'unguarded': [], 'running_unguarded': 0, 'own': [], 'guarded': 0, 'on_datastore': [],
+            'twice': []}
     if want is False:
         out.append(ocfs2_eval.item('vm_start_guard_off', 'info',
                                    'The VM start guard is switched off (ocfs2_vm_start_guard): nothing keeps a VM on '
@@ -599,10 +694,12 @@ def items(look):
         for vmid, vm in sorted(vms.items()):
             if vm['template']:
                 continue
-            if vm['hookscript'] and ours(vm['hookscript']) is None:
-                view['own'].append(vmid)
-            elif ours(vm['hookscript']) is not None:
+            if vm['hookscript'] == HOOKSCRIPT:
                 view['guarded'] += 1
+            elif on_datastore(vm['hookscript']):
+                view['on_datastore'].append(vmid)
+            elif vm['hookscript']:
+                view['own'].append(vmid)
             else:
                 view['unguarded'].append(vmid)
         running = [v for v in view['unguarded'] if vms[v]['running']]
@@ -615,6 +712,15 @@ def items(look):
                 f"VM {_vm_list(running)}. Their node holds their disks, but a start on another node is not refused "
                 f"and would run them twice on the same disks. \"Guard VM starts\" gives them the hookscript.",
                 vmids=running[:ocfs2_eval.HINT_VMIDS_MAX], count=len(running)))
+        if view['on_datastore']:
+            on = view['on_datastore']
+            out.append(ocfs2_eval.item(
+                'vm_start_hookscript_on_datastore', 'warning',
+                f"{len(on)} VM(s) run the hookscript of the VM start guard from a datastore, where node bundle 15 put "
+                f"it: VM {_vm_list(on)}. Root runs it at every start on every node, and a host that has the LUN "
+                f"outside the cluster can change it there. \"Guard VM starts\" moves them to the copy each node keeps "
+                f"in {STORAGE}.", vmids=on[:ocfs2_eval.HINT_VMIDS_MAX], count=len(on)))
+        out.extend(_storage_items(look, vms))
         if view['own']:
             out.append(ocfs2_eval.item(
                 'vm_start_own_hookscript', 'info',
@@ -623,9 +729,45 @@ def items(look):
                 vmids=view['own'][:ocfs2_eval.HINT_VMIDS_MAX], count=len(view['own'])))
     out.extend(_twice(look, nodes, vms, view))
     if want is True:
+        out.extend(_snippet_missing(look, nodes))
         out.extend(_not_running(look, nodes, vms))
         out.extend(_waiting(nodes))
     return out, unknown, view, {}
+
+
+def _storage_items(look, vms):
+    """vm_start_guard_storage: VMs that name the hookscript while its storage is not there or is
+    not the one PegaProx makes; Proxmox VE refuses to start them, or runs what that storage holds."""
+    named = sorted(v for v, vm in (vms or {}).items() if vm['hookscript'] == HOOKSCRIPT)
+    if not named or look.storages is None:
+        return []
+    e = storage_entry(look.storages)
+    why = 'it is not there' if e is None else storage_differs(e)
+    if why is None:
+        return []
+    return [ocfs2_eval.item(
+        'vm_start_guard_storage', 'warning',
+        f"{len(named)} VM(s) name the hookscript {HOOKSCRIPT}, but the storage {STORAGE} is not the one PegaProx "
+        f"makes ({why}): VM {_vm_list(named)}. Proxmox VE does not start them, or runs what that storage holds. "
+        f"\"Guard VM starts\" makes the storage where it is missing.", vmids=named[:ocfs2_eval.HINT_VMIDS_MAX],
+        count=len(named), storage=STORAGE)]
+
+
+def _snippet_missing(look, nodes):
+    """vm_start_snippet_missing: a node of node bundle 16 on which the snippet is missing or not
+    the one its node scripts ship; a guarded VM does not start there."""
+    out = []
+    for n, sec in sorted(nodes.items()):
+        v = ocfs2_eval._bundle_of(look.readable.get(n) or {})
+        if v is None or v < LOCAL_BUNDLE or sec.get('snippet') in (None, 'ok'):
+            continue
+        how = 'not there' if sec['snippet'] == 'missing' else 'not the one of its node scripts'
+        out.append(ocfs2_eval.item(
+            'vm_start_snippet_missing', 'warning',
+            f"The hookscript snippet of the VM start guard is {how} on {n} ({ocfs2_files.SNIPPET_PATH}): a guarded "
+            f"VM does not start there. Its reconcile writes it every minute; where it does not, look at the journal "
+            f"of pegaprox-ocfs2-vmlock.service on {n}.", node=n))
+    return out
 
 
 def _twice(look, nodes, vms, view):
@@ -725,4 +867,5 @@ def public(view):
     view = view or {}
     return {'switch': view.get('switch'), 'unguarded': len(view.get('unguarded') or ()),
             'running_unguarded': view.get('running_unguarded') or 0, 'own': len(view.get('own') or ()),
-            'guarded': view.get('guarded') or 0, 'twice': len(view.get('twice') or ())}
+            'guarded': view.get('guarded') or 0, 'on_datastore': len(view.get('on_datastore') or ()),
+            'twice': len(view.get('twice') or ())}

@@ -74,9 +74,14 @@ JFENCE_FORMAT = 1
 # the VM start guard reads it the same way: without it, or with one it cannot read, it is on
 VMLOCK_CONF = CONF_DIR + '/vmlock'
 VMLOCK_FORMAT = 1
-# the hookscript of a guarded VM: this file in the snippets of one of its datastores, where the
-# guard of each node keeps a copy of its own
+# the hookscript of a guarded VM: this file in the storage SNIPPET_STORAGE, a directory storage
+# on each domain node, where the guard of each node keeps a copy of its own. Never on a datastore:
+# root runs it at every start, and a host with the LUN outside the cluster could change it there
 SNIPPET = 'pegaprox-ocfs2-vmlock.sh'
+SNIPPET_STORAGE = 'pegaprox-snippets'
+SNIPPET_DIR = '/var/lib/pegaprox-ocfs2/hookscripts'
+SNIPPET_PATH = f'{SNIPPET_DIR}/snippets/{SNIPPET}'
+HOOKSCRIPT = f'{SNIPPET_STORAGE}:snippets/{SNIPPET}'
 MOUNT_BASE = '/mnt/pve'
 BY_ID = '/dev/disk/by-id/dm-uuid-mpath-'
 # names a datastore cannot have: its .conf would be one of these

@@ -1872,7 +1872,7 @@ def ocfs2_guests_recover(cluster_id):
 @bp.route('/api/clusters/<cluster_id>/ocfs2/vm-guard', methods=['POST'])
 @require_auth(perms=['cluster.admin'])
 def ocfs2_vm_guard(cluster_id):
-    """Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none; a VM with a hookscript of its own keeps it"""
+    """Give the VMs with disks on the datastores of the domain the hookscript of the VM start guard, where they have none or still name the copy on a datastore; a VM with a hookscript of its own keeps it"""
     data = _body()
     if data is None:
         return _bad('The request body must be a JSON object')

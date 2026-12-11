@@ -3024,30 +3024,38 @@ _end ok 0
 '''
 
 # MK Dec 2026 - the hookscript of the VM start guard on VMs of this node. The snippet first, through
-# the node's own guard, which writes it only onto a datastore mounted here; then each VM whose
-# hookscript is still what PegaProx read: none (-) or the snippet on another datastore (<storeid>)
+# the node's own guard, which keeps it on this node in the storage pegaprox-snippets; then each
+# VM whose hookscript is still what PegaProx read: none (-) or the copy node bundle 15 kept on a
+# datastore (<storeid>)
 _VMGUARD = r'''_key() {
   case $1 in
-    STOREID) echo "$RX_STOREID" ;;
     VMS) echo 'list:1:64:^[1-9][0-9]{0,8}=(-|[A-Za-z][A-Za-z0-9_.-]{0,62}[A-Za-z0-9])$' ;;
     *) return 1 ;;
   esac
 }
 _doc
-_need STOREID VMS
-ID=${DOC[STOREID]}
-case $ID in domain|bundle) _refuse "bad_name $ID is no datastore id" ;; esac
-MP=/mnt/pve/$ID
-_mounted "$MP" || _refuse "not_mounted $MP is no OCFS2 mount on this node"
+_need VMS
 GUARD=$ROOT/usr/lib/pegaprox/ocfs2-vmlock
 [[ -f $GUARD && -x $GUARD ]] || _refuse "no_guard the node scripts of this node have no VM start guard yet: update them first"
-_bounded 30 "$GUARD" snippet "$ID"
-SNIP=$ROOT$MP/snippets/pegaprox-ocfs2-vmlock.sh
-if [ "$RC" != 0 ] || [ ! -f "$SNIP" ] || [ -L "$SNIP" ] || [ ! -x "$SNIP" ]; then
-  _refuse "no_snippet the hookscript could not be put on $ID: $(_safe "${OUT%%$'\n'*}")"
+# node bundle 15 would put the snippet onto the datastores
+V=$(sed -n '1,3s/^# PegaProx OCFS2 node bundle \([0-9]\{1,6\}\)$/\1/p' -- "$GUARD" 2>/dev/null | head -n 1)
+if ! [[ $V =~ ^[0-9]+$ ]] || [ "$V" -lt 16 ]; then
+  _refuse "no_guard the node scripts of this node (node bundle ${V:-?}) keep the snippet on the datastores: update them first"
 fi
-printf 'snippet %s\n' "$ID"
-HS="$ID:snippets/pegaprox-ocfs2-vmlock.sh"
+_bounded 30 "$GUARD" snippet
+SNIP=$ROOT/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh
+if [ "$RC" != 0 ] || [ ! -f "$SNIP" ] || [ -L "$SNIP" ] || [ ! -x "$SNIP" ] ||
+    ! cmp -s -- "$ROOT/usr/lib/pegaprox/pegaprox-ocfs2-vmlock.sh" "$SNIP"; then
+  _refuse "no_snippet the hookscript snippet could not be put in place: $(_safe "${OUT%%$'\n'*}")"
+fi
+HS=pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh
+# the storage of that name has to lead to this very file: one somewhere else is not PegaProx's
+_bounded 30 pvesm path "$HS"
+P=${OUT%%$'\n'*}
+if [ "$RC" != 0 ] || [ "$ROOT$P" != "$SNIP" ]; then
+  _refuse "storage_differs $HS is $(_safe "${P:-not there}") on this node, not the snippet of the guard"
+fi
+printf 'snippet ok\n'
 # the hookscript line of the config as it runs, above the first snapshot or pending section
 _hs() { sed -n -e '/^\[/q' -e 's/^hookscript: *//p' -- "$1" 2>/dev/null | head -n 1; }
 IFS=, read -r -a PAIRS <<< "${DOC[VMS]}"
@@ -3394,7 +3402,7 @@ _USES = {
     'subdisk': ('rx_wwid', 'rx_storeid', 'dm', 'mounted'),
     'kernel': ('rx_kver',),
     'kq': ('rx_storeid', 'mounted', 'orphan'),
-    'vmguard': ('rx_storeid', 'mounted'),
+    'vmguard': (),
 }
 
 _BODIES = {'mkfs': _MKFS, 'superblock': _SUPERBLOCK, 'region': _REGION, 'units': _UNITS, 'mount': _MOUNT,
@@ -3987,12 +3995,11 @@ VMGUARD_MAX = 64
 VMGUARD_WAIT = 60
 
 
-def vmguard(storeid, vms):
-    """The hookscript of the VM start guard on the snippet of the datastore `storeid` for the VMs
-    of this node `vms` {vmid: the hookscript PegaProx read: None for none, or the storeid of the
-    guard's snippet on another datastore}. A VM whose hookscript is no longer that is left as it
-    is and answered 'other'."""
-    sid = _checked(F.check_storeid, storeid)
+def vmguard(vms):
+    """The hookscript of the VM start guard (ocfs2_files.HOOKSCRIPT, the snippet on the node) for
+    the VMs of this node `vms` {vmid: the hookscript PegaProx read: None for none, or the storeid
+    of the datastore whose copy of node bundle 15 it names}. A VM whose hookscript is no longer
+    that is left as it is and answered 'other'."""
     if not isinstance(vms, dict) or not 1 <= len(vms) <= VMGUARD_MAX:
         _err(f'1 to {VMGUARD_MAX} VMs at a time')
     pairs = []
@@ -4001,13 +4008,12 @@ def vmguard(storeid, vms):
             _err('a VM id is a whole number from 1 to 999999999')
         if was is not None:
             was = _checked(F.check_storeid, was)
-            if was == sid:
-                _err(f'VM {vmid} has the hookscript of {sid} already')
+            if was == F.SNIPPET_STORAGE:
+                _err(f'VM {vmid} has the hookscript of {F.SNIPPET_STORAGE} already')
         pairs.append(f"{vmid}={was or '-'}")
-    # the snippet, then each qm set with its read back
-    timeout = 30 + len(pairs) * (VMGUARD_WAIT + 5) + 20
-    return _call('vmguard', [('STOREID', sid), ('VMS', ','.join(pairs))], min(timeout, STEP_MAX),
-                 {'storeid': sid, 'vms': dict(vms)})
+    # the snippet and pvesm path, then each qm set with its read back
+    timeout = 60 + len(pairs) * (VMGUARD_WAIT + 5) + 20
+    return _call('vmguard', [('VMS', ','.join(pairs))], min(timeout, STEP_MAX), {'vms': dict(vms)})
 
 
 # a Proxmox VE kernel as uname -r prints it, the same rule the node scripts read it with
@@ -4293,7 +4299,7 @@ _LINES = {
         'module': re.compile(r'^module ([a-z0-9_]{1,32}) ([01])$'),
     },
     'vmguard': {
-        'snippet': re.compile(rf'^snippet ({_SID})$'),
+        'snippet': re.compile(r'^snippet (ok)$'),
         'vm': re.compile(rf'^vm ([1-9][0-9]{{0,8}}) (set|already|gone|other|failed)( {_SAFE}{{1,300}})?$'),
     },
     'slots': {
@@ -5097,7 +5103,7 @@ def _p_vmguard(call, res, got):
     want = call.values['vms']
     for verb, m in got:
         if verb == 'snippet':
-            if res['snippet'] or res['vms'] or m.group(1) != call.values['storeid']:
+            if res['snippet'] or res['vms']:
                 raise _Odd('the snippet line')
             res['snippet'] = True
             continue

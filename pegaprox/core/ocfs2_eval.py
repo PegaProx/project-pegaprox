@@ -1308,12 +1308,11 @@ def storage_items(on_mounts, versions, *, preflight=False, domain_nodes=None, cl
                             f'The storage {sid} is not marked shared: migration and HA copy or refuse its disks.',
                             storage=sid))
         content = sorted({c.strip() for c in str(e.get('content') or '').split(',') if c.strip()})
-        # snippets: the hookscript of the VM start guard lies there (ocfs2_vmguard)
-        odd = [c for c in content if c not in ('images', 'snippets')]
+        odd = [c for c in content if c != 'images']
         if odd:
             out.append(item('storage_content_unsupported', 'warning',
-                            f"The storage {sid} also takes {', '.join(odd)}; on OCFS2 only images (and the snippets "
-                            f"of the VM start guard) are supported.", storage=sid, content=content))
+                            f"The storage {sid} also takes {', '.join(odd)}; on OCFS2 only images are supported.",
+                            storage=sid, content=content))
         nodes = storage_nodes(e) or set(cluster_node_names or ())
         if domain_nodes is not None:
             outside = sorted(n for n in nodes if n not in set(domain_nodes))

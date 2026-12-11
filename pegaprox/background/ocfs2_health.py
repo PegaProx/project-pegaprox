@@ -130,7 +130,7 @@ TITLES = {
     'storage_falloc_chain': 'a storage preallocates and keeps snapshots as volume chains',
     'preallocation_exposes_writes': 'a storage makes new disks that grow, which can lose writes',
     'storage_not_shared': 'a storage is not marked shared',
-    'storage_content_unsupported': 'a storage takes more than images and snippets',
+    'storage_content_unsupported': 'a storage takes more than images',
     'storage_nodes_outside_domain': 'a storage is offered outside the domain',
     'volume_chain_needs_pve9': 'volume chain snapshots need Proxmox VE 9 on every node',
     'container_on_ocfs2': 'a container lives on OCFS2',
