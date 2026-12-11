@@ -580,6 +580,20 @@ def _wrap_with_sudo(cmd):
     return f"echo {enc} | base64 -d | sudo -n bash"
 
 
+# MK Dec 2026 (#1222) - what get_node_netstats reads on a node, in one login: /proc/net/dev (the
+# counters), a marker line, then "<interface> <speed>" for every interface the kernel lists. The
+# speed is what /sys/class/net/<interface>/speed gives (world-readable, in Mbit/s): a number, -1
+# for an interface without a speed of its own (a virtual one), nothing where the file cannot be
+# read (lo, a bridge). POSIX sh, and nothing in it reads stdin: the sudo wrapper hands a command
+# over as a pipe.
+LINK_MARKER = '__pegaprox_link__'
+NETSTATS_COMMAND = (
+    "cat /proc/net/dev; printf '\\n" + LINK_MARKER + "\\n'; "
+    'for d in /sys/class/net/*; do i=${d##*/}; s=$(cat "$d/speed" 2>/dev/null); '
+    "printf '%s %s\\n' \"$i\" \"${s:--}\"; done"
+)
+
+
 def _normalise_private_key(key):
     """Make a configured private key safe to write to a file for `ssh -i`.
 
@@ -23088,7 +23102,7 @@ echo "AGENT_INSTALLED_OK"
             return {'error': f'no SSH-reachable IP for node {node}'}
 
         user = node_login(self.config)
-        output = self._ssh_read_output(ip, user, 'cat /proc/net/dev', timeout=10)
+        output = self._ssh_read_output(ip, user, NETSTATS_COMMAND, timeout=10)
         if not output:
             return {'error': 'SSH read failed (auth, timeout, or empty)'}
 
@@ -23096,12 +23110,29 @@ echo "AGENT_INSTALLED_OK"
         #   Inter-|   Receive                                                |  Transmit
         #    face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
         #     eth0:  1234  5  0  0  ...
+        # MK Dec 2026 (#1222) - after the counters the marker line, then one
+        # "<interface> <speed>" line per interface (NETSTATS_COMMAND). An answer
+        # without the marker is the counters alone: its rows have no speed.
         ifaces = []
+        speeds = {}
+        after_marker = False
         cols = ['rx_bytes', 'rx_packets', 'rx_errs', 'rx_drop', 'rx_fifo',
                 'rx_frame', 'rx_compressed', 'rx_multicast',
                 'tx_bytes', 'tx_packets', 'tx_errs', 'tx_drop', 'tx_fifo',
                 'tx_colls', 'tx_carrier', 'tx_compressed']
         for line in output.splitlines():
+            if line.strip() == LINK_MARKER:
+                after_marker = True
+                continue
+            if after_marker:
+                name, _, speed = line.strip().rpartition(' ')
+                try:
+                    value = int(speed)
+                except ValueError:
+                    continue
+                if value > 0:
+                    speeds[name] = value
+                continue
             if ':' not in line or 'Inter-' in line or 'face' in line[:6]:
                 continue
             name, _, rest = line.partition(':')
@@ -23115,6 +23146,8 @@ echo "AGENT_INSTALLED_OK"
                 except (TypeError, ValueError):
                     row[k] = 0
             ifaces.append(row)
+        for row in ifaces:
+            row['speed_mbps'] = speeds.get(row['iface'])
         return {'interfaces': ifaces, 'count': len(ifaces)}
 
     def get_node_lvmthin(self, node: str) -> List[Dict]:

@@ -6,6 +6,9 @@
         // Proxmox VE keeps for interfaces.new, read from GET .../network/changes) and Apply and
         // Revert behind a summary and a confirmation. Apply has no automatic rollback, and the
         // dialog says so. The requests are the classic ones: PUT and DELETE .../network.
+        // LW Dec 2026 (#1222) - a column "Link speed", read from GET .../netstats when the button in
+        // the head of the column is pressed and never by opening the sub tab (one login on the
+        // node, like the counters of the Monitor tab).
         // ═══════════════════════════════════════════════════════════
 
         const CR_NN_GROUPS = ['physical', 'bond', 'bridge', 'vlan', 'other'];
@@ -255,7 +258,8 @@
         }
 
         window.PegaProxNodeNet = Object.freeze({ model: crNnModel, chain: crNnChain, parseDiff: crNnParseDiff,
-                                                 management: crNnManagement, risk: crNnRisk, group: crNnGroup });
+                                                 management: crNnManagement, risk: crNnRisk, group: crNnGroup,
+                                                 speedText: formatLinkSpeed });
 
         // --- the view ---------------------------------------------------------------------------------
 
@@ -507,6 +511,35 @@
             const seq = useRef(0);
             const base = `${API_URL}/clusters/${clusterId}/nodes/${node}/network`;
 
+            // LW Dec 2026 (#1222) - the link speed of each interface (GET .../netstats, speed_mbps of
+            // its row), read when the button in the head of the column is pressed and never by
+            // opening the sub tab: like the counters of the Monitor tab it is a login on the node.
+            // The button is off while a read is under way, so reads never overlap. Another node
+            // starts unread: a change of the node sends the detail view of the node
+            // (CorporateNodeDetailView, node_modals.js) back to Summary, which takes this view
+            // out of the tree, and the one that opens for the other node is new. An answer that
+            // comes after the view is gone sets nothing.
+            const [speeds, setSpeeds] = useState({ state: 'unread' });
+            const readSpeeds = () => {
+                setSpeeds({ state: 'loading' });
+                authFetch(`${API_URL}/clusters/${clusterId}/nodes/${node}/netstats`).then(async res => {
+                    if (res && res.ok) {
+                        let body = null;
+                        try { body = await res.json(); } catch (_) { body = null; }
+                        if (body && Array.isArray(body.interfaces)) {
+                            // a Map: the kernel lets an interface be called "__proto__", which on a
+                            // plain object is the prototype and no place for a value
+                            const said = new Map();
+                            for (const row of body.interfaces) if (row && typeof row.iface === 'string') said.set(row.iface, row.speed_mbps);
+                            setSpeeds({ state: 'ok', said });
+                        } else setSpeeds({ state: 'error', error: t('linkSpeedNoList') });
+                        return;
+                    }
+                    const why = await crNnError(res, t);
+                    setSpeeds({ state: 'error', error: why });
+                });
+            };
+
             const readChanges = () => {
                 const my = ++seq.current;
                 setChanges(c => ({ ...c, state: 'loading' }));
@@ -620,6 +653,17 @@
                 if (!parts.length) return null;
                 return <p className="cr-nn-mgmt-line" data-cr-nn-mgmt-line="">{parts.map((p, i) => <span key={i}>{p}</span>)}</p>;
             };
+            // LW Dec 2026 (#1222) - the cell of the link speed: the speed where the node gave one, a
+            // muted "unknown" where it gave none (a bridge, a VLAN, a link that is down), and a dash
+            // while nothing was read or the read failed
+            const speedCell = (name) => {
+                const read = speeds.state === 'ok';
+                const said = read ? formatLinkSpeed(speeds.said.get(name)) : null;
+                return (
+                    <td className={said ? 'cr-nn-speed' : 'cr-nn-speed cr-muted'} title={read && !said ? t('linkSpeedUnknownHint') : undefined}
+                        data-cr-nn-speed={name}>{read ? (said || t('unknown')) : '-'}</td>
+                );
+            };
 
             return (
                 <CrNcSection id="network" data-cr-nn="" title={t('network')} desc={t('crNcNetDesc')}
@@ -671,12 +715,20 @@
                                 <thead>
                                     <tr>
                                         <th>{t('name')}</th><th>{t('crNnRole')}</th><th>{t('crNnBuiltFrom')}</th><th>{t('crNnAddress')}</th>
-                                        <th>{t('crNnState')}</th><th>{t('comment')}</th><th aria-label={t('actions')}></th>
+                                        <th>{t('crNnState')}</th>
+                                        <th data-cr-nn-speeds={speeds.state} style={{ whiteSpace: 'normal' }}>
+                                            {/* two lines, so the column stays narrow: the label above the button that reads */}
+                                            <span style={{ whiteSpace: 'nowrap' }}>{t('linkSpeed')}</span>
+                                            <button type="button" className="cr-nn-link" style={{ display: 'block', marginTop: 2, whiteSpace: 'nowrap' }}
+                                                    onClick={readSpeeds} disabled={speeds.state === 'loading'} title={t('linkSpeedReadHint')}
+                                                    data-cr-nn-speed-read="">{t('linkSpeedRead')}</button>
+                                        </th>
+                                        <th>{t('comment')}</th><th aria-label={t('actions')}></th>
                                     </tr>
                                 </thead>
                                 {CR_NN_GROUPS.filter(g => model.groups[g].length).map(g => (
                                     <tbody key={g} data-cr-nn-group={g}>
-                                        <tr className="cr-nn-grow"><th colSpan={7} scope="rowgroup">{groupLabel[g]} <span className="cr-muted">{model.groups[g].length}</span></th></tr>
+                                        <tr className="cr-nn-grow"><th colSpan={8} scope="rowgroup">{groupLabel[g]} <span className="cr-muted">{model.groups[g].length}</span></th></tr>
                                         {model.groups[g].map(row => {
                                             const name = String(row.iface);
                                             const e = diff.ifaces[name];
@@ -707,6 +759,7 @@
                                                         {!addr.length && !gw.length && <span className="cr-muted">-</span>}
                                                     </td>
                                                     <td>{row.active ? <CrBadge tone="success">{t('crNnActive')}</CrBadge> : <CrBadge tone="neutral">{t('crNnInactive')}</CrBadge>}</td>
+                                                    {speedCell(name)}
                                                     <td className="cr-nn-comment" title={row.comments || ''}>{row.comments || ''}</td>
                                                     <td className="cr-nn-rowacts"><div className="cr-nn-rowbtns">
                                                         <button type="button" className="cr-icon-btn" title={t('edit')} aria-label={`${t('edit')} ${name}`} onClick={() => onEdit(row)} data-cr-nn-edit={name}><span className="cr-ico" aria-hidden="true"><Icons.Cog /></span></button>
@@ -719,16 +772,23 @@
                                 ))}
                                 {removed.length > 0 && (
                                     <tbody data-cr-nn-group="removed">
-                                        <tr className="cr-nn-grow"><th colSpan={7} scope="rowgroup">{t('crNnGroupRemoved')} <span className="cr-muted">{removed.length}</span></th></tr>
+                                        <tr className="cr-nn-grow"><th colSpan={8} scope="rowgroup">{t('crNnGroupRemoved')} <span className="cr-muted">{removed.length}</span></th></tr>
                                         {removed.map(n => (
                                             <tr key={n} data-cr-nn-row={n} className="cr-nn-row-pending">
                                                 <td className="cr-nn-namecell"><span className="cr-mono cr-nn-name">{n}</span><span className="cr-nn-marks"><CrNnPendingBadge state="removed" /></span></td>
-                                                <td colSpan={6} className="cr-muted">{t('crNnRemovedHint')}</td>
+                                                <td colSpan={7} className="cr-muted">{t('crNnRemovedHint')}</td>
                                             </tr>
                                         ))}
                                     </tbody>
                                 )}
                             </table>
+                        </div>
+                    )}
+                    {speeds.state === 'error' && (
+                        <div className="cr-callout cr-callout-warning" role="alert" data-cr-nn-speed-error="">
+                            <Icons.AlertTriangle className="w-4 h-4" />
+                            <div><p>{crNnT(t, 'linkSpeedFailed', { reason: speeds.error })}</p></div>
+                            <button type="button" className="cr-btn cr-btn-xs" onClick={readSpeeds}>{t('retry')}</button>
                         </div>
                     )}
                     {dialog === 'apply' && (
