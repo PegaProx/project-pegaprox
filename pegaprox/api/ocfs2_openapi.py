@@ -808,7 +808,7 @@ def _datapath():
             }, required=('guests', 'target', 'digest', 'password')),
             'responses': {
                 **_PASSWORD_WRITE,
-                '403': _SWITCH_403 + ', or vm.migrate is missing on one of the guests',
+                '403': _SWITCH_403 + ', or vm.migrate, vm.stop or vm.start is missing on one of the guests',
             },
         },
         (f'{BASE}/vm-guard', 'post'): {

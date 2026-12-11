@@ -46,12 +46,14 @@ def test_each_gate_follows_its_route(mod):
         'admin': {'role': 'admin', 'permissions': []},
         'storage': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'storage.config']},
         'plain': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin']},
-        'mover': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate']},
+        'mover': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate', 'vm.stop', 'vm.start']},
+        'migrate_only': {'role': 'user', 'permissions': ['storage.view', 'cluster.admin', 'vm.migrate']},
     }
     on = {'enabled': True, 'online_grow': False, 'online_regions': True}
     cases = [('admin', False, on), ('admin', False, dict(on, online_grow=True)), ('admin', False, {'enabled': False, 'online_grow': True}),
              ('admin', True, on), ('storage', False, dict(on, online_grow=True)), ('storage', False, {'enabled': False}),
-             ('plain', False, dict(on, online_grow=True)), ('mover', False, on), ('admin', False, None)]
+             ('plain', False, dict(on, online_grow=True)), ('mover', False, on), ('migrate_only', False, on),
+             ('admin', False, None)]
     got = _js(mod, '%s.map(([u, standby, sw]) => crOcGate(%s[u], standby, sw))' % (json.dumps(cases), json.dumps(users)))
     pick = ('write', 'config', 'grow', 'fill', 'regions', 'onlineRegions', 'bundle', 'recover', 'kernels')
     rows = [tuple(g[k] for k in pick) for g in got]
@@ -68,6 +70,8 @@ def test_each_gate_follows_its_route(mod):
         (False, False, False, True, False, False, True, False, False),
         (True, False, False, False, False, True, True, False, False),
         (True, False, False, False, False, True, True, True, False),
+        # a recovery stops and starts the guests too
+        (True, False, False, False, False, True, True, False, False),
         # a status without switches is a server with everything off
         (False, False, False, True, False, False, True, False, True),
     ]

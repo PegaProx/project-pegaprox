@@ -201,7 +201,10 @@ CAN_CASES = [
     (('user', ['cluster.admin', 'storage.view'], _gate()), (False, False, False, False, False, False, True, True)),
     (('user', ['cluster.admin', 'storage.view', 'storage.config'], _gate()), (False, True, True, False, False, False, True, True)),
     (('user', ['cluster.admin', 'storage.view', 'storage.config'], _gate(grow=True)), (False, True, True, True, False, False, True, True)),
-    (('user', ['cluster.admin', 'storage.view', 'vm.migrate'], _gate()), (False, False, False, False, True, False, True, True)),
+    # a recovery stops each guest and starts it on the target: vm.migrate alone is not enough
+    (('user', ['cluster.admin', 'storage.view', 'vm.migrate'], _gate()), (False, False, False, False, False, False, True, True)),
+    (('user', ['cluster.admin', 'storage.view', 'vm.migrate', 'vm.stop', 'vm.start'], _gate()),
+     (False, False, False, False, True, False, True, True)),
     # switch off or a standby: nothing writes; the bundle and the lock reads still go on an instance that acts
     (('admin', [], _gate(domain=False, write=False, on=False, grow=True)), (False, False, False, False, False, True, True, False)),
     (('admin', [], _gate(domain=False, write=False, live=False)), (False, False, False, False, False, False, False, False)),

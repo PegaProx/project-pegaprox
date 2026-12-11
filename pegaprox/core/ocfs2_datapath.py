@@ -1367,6 +1367,8 @@ def _plan_guests_recover(p, reaches):
                        'status': str(r.get('status') or '')[:16], 'storages': sorted(sids)})
     p.facts.update(target=target, guests=guests)
     p.basis.update(guests=[[g['vmid'], g['node'], g['status']] for g in guests])
+    # what the route vets the caller on: the guests this plan stops, moves and starts
+    p.ctx.update(guests=[{'vmid': g['vmid'], 'type': 'qemu'} for g in guests])
     p.add(FL._item('recover_confirmed_stop', 'info',
                    'A guest starts on the target only after Proxmox VE confirms it stopped; one that does not stop '
                    'stays where it is and is named.'))
