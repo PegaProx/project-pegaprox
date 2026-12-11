@@ -11,7 +11,7 @@ not sent back over what another admin set in between. Turning the main switch on
 what that means before it is saved; a standby shows where the settings are changed instead.
 The journal fence (ocfs2_journal_fence) sits there as well; the nodes act on it by themselves,
 so with the main switch off it says that PegaProx does not write it to them, not that it does
-not act.
+not act. The VM start guard (ocfs2_vm_start_guard) is the nodes' own in the same way.
 
 The pure part runs in node; the runtime tests drive the built bundle in headless Chromium against
 the fake server of the Federation tab tests and skip where Playwright is not installed.
@@ -30,11 +30,13 @@ from test_settings_federation_tab_ui import _FedApp, _FedServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TAIL = '// LW Oct 2026 (#625) - the banners of a group that fails over automatically'
-SWITCHES = ('ocfs2_enabled', 'ocfs2_online_grow', 'ocfs2_online_regions', 'ocfs2_fast_clone', 'ocfs2_journal_fence')
+SWITCHES = ('ocfs2_enabled', 'ocfs2_online_grow', 'ocfs2_online_regions', 'ocfs2_fast_clone', 'ocfs2_journal_fence',
+            'ocfs2_vm_start_guard')
 KEYS = ('srvOcfs2Title', 'srvOcfs2Intro', 'srvOcfs2Enabled', 'srvOcfs2EnabledHint', 'srvOcfs2Grow', 'srvOcfs2GrowHint',
         'srvOcfs2Regions', 'srvOcfs2RegionsHint', 'srvOcfs2FastClone', 'srvOcfs2FastCloneHint', 'srvOcfs2NeedsMain',
         'srvOcfs2TurnOn', 'srvOcfs2TurnOff', 'srvOcfs2Save', 'srvOcfs2Saved', 'srvOcfs2LoadFailed', 'srvOcfs2SaveFailed',
-        'srvOcfs2JFence', 'srvOcfs2JFenceHint', 'srvOcfs2JFenceIdle')
+        'srvOcfs2JFence', 'srvOcfs2JFenceHint', 'srvOcfs2JFenceIdle', 'srvOcfs2VmGuard', 'srvOcfs2VmGuardHint',
+        'srvOcfs2VmGuardIdle')
 
 
 def _read(*parts):
@@ -68,14 +70,14 @@ def test_only_a_stored_true_reads_as_on(src):
                 {'ocfs2_enabled': 'yes', 'ocfs2_fast_clone': None}, {}, None, []]
     out = _pure(src, json.dumps(settings) + '.map(ocfs2SwitchesRead)')
     assert out[0] == {'ocfs2_enabled': True, 'ocfs2_online_grow': False, 'ocfs2_online_regions': False, 'ocfs2_fast_clone': True,
-                      'ocfs2_journal_fence': False}
+                      'ocfs2_journal_fence': False, 'ocfs2_vm_start_guard': False}
     off = dict.fromkeys(SWITCHES, False)
     assert out[1:] == [off, off, off, off]
 
 
 def test_a_save_sends_the_switches_turned_over_and_nothing_else(src):
     read = {'ocfs2_enabled': True, 'ocfs2_online_grow': False, 'ocfs2_online_regions': False, 'ocfs2_fast_clone': False,
-            'ocfs2_journal_fence': True}
+            'ocfs2_journal_fence': True, 'ocfs2_vm_start_guard': True}
     cases = [[read, dict(read)],
              [read, dict(read, ocfs2_fast_clone=True)],
              [read, dict(read, ocfs2_enabled=False, ocfs2_online_regions=True)],
@@ -83,10 +85,11 @@ def test_a_save_sends_the_switches_turned_over_and_nothing_else(src):
              [read, dict(read, ocfs2_fast_clone='true', smtp_enabled=True, ocfs2_online_grow=None)],
              [None, dict(read, ocfs2_fast_clone=True)],
              [read, None],
-             [read, dict(read, ocfs2_journal_fence=False)]]
+             [read, dict(read, ocfs2_journal_fence=False)],
+             [read, dict(read, ocfs2_vm_start_guard=False)]]
     out = _pure(src, json.dumps(cases) + '.map(([r, d]) => ocfs2SwitchChanges(r, d))')
     assert out == [{}, {'ocfs2_fast_clone': True}, {'ocfs2_enabled': False, 'ocfs2_online_regions': True}, {}, {}, {},
-                   {'ocfs2_journal_fence': False}]
+                   {'ocfs2_journal_fence': False}, {'ocfs2_vm_start_guard': False}]
     rows = _pure(src, 'OCFS2_SWITCH_ROWS.map(r => r.key)')
     assert rows == list(SWITCHES)
 
@@ -131,7 +134,7 @@ def test_the_words_are_english_once_before_the_pinned_tail_and_in_the_bundle(src
 # --- runtime ------------------------------------------------------------------------------------
 
 READ = {'domain': '', 'port': 5000, 'ocfs2_enabled': True, 'ocfs2_online_grow': False, 'ocfs2_online_regions': False,
-        'ocfs2_fast_clone': False, 'ocfs2_journal_fence': True}
+        'ocfs2_fast_clone': False, 'ocfs2_journal_fence': True, 'ocfs2_vm_start_guard': True}
 
 
 def _server_tab(browser, fed=None, read=(200, READ), save=(200, {'success': True, 'restart_required': False}), role='standalone'):  # noqa: F811
@@ -167,10 +170,12 @@ def test_runtime_the_block_shows_the_switches_and_saves_only_the_one_turned(brow
         # read again after the save
         assert block.locator('[data-ocfs2-switch-input="ocfs2_enabled"]').is_checked() is False
         idle = block.locator('[data-ocfs2-switch-idle]')
-        assert idle.count() == 4
+        assert idle.count() == 5
         # the nodes act on the journal fence themselves: with the main switch off it only stops reaching them
         fence = block.locator('[data-ocfs2-switch="ocfs2_journal_fence"] [data-ocfs2-switch-idle]').inner_text()
         assert 'writes it to the nodes only while OCFS2 datastores are on' in fence
+        guard = block.locator('[data-ocfs2-switch="ocfs2_vm_start_guard"] [data-ocfs2-switch-idle]').inner_text()
+        assert 'gives new VMs the hookscript, only while OCFS2 datastores are on' in guard
         assert block.locator('[data-ocfs2-switch="ocfs2_fast_clone"] [data-ocfs2-switch-idle]').inner_text() == \
             'Takes effect only while OCFS2 datastores are on.'
         assert save.is_disabled()
