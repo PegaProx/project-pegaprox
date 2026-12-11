@@ -143,6 +143,7 @@ _EXCLUDED = {
         ('POST', '/ocfs2/datastores/<storeid>/evacuate'), ('POST', '/ocfs2/domain/nodes/<node>/rejoin'),
         ('PUT', '/ocfs2/datastores/<storeid>/options'), ('POST', '/ocfs2/drive-fix'),
         ('POST', '/ocfs2/guests-recover'), ('GET', '/ocfs2/fast-clone'), ('GET', '/ocfs2/fast-clone/<job_id>'),
+        ('POST', '/ocfs2/vm-guard'),
         # a live read on the nodes, one per cluster at a time, held where the cluster is led
         ('GET', '/ocfs2/datastores/<storeid>/locks'),
         # commands in the guests through their agent, and what they read feeds the status there

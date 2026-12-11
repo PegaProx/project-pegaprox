@@ -69,6 +69,7 @@ _OP_MODULES = (
     'pegaprox.core.ocfs2_offline',
     'pegaprox.core.ocfs2_deadtime',
     'pegaprox.core.ocfs2_kq',
+    'pegaprox.core.ocfs2_vmguard',
 )
 _OP_MODULE_NAMES = ('OPS', 'PLANS', 'RUNNERS', 'PARAMS', 'BLOCKERS', 'NO_PASSWORD')
 # heartbeat LUNs a new domain may bring besides its first datastore LUN

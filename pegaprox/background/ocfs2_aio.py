@@ -922,6 +922,12 @@ def follow(cluster_id, upid, vmid, drives=None, why='copy'):
                         f"the auto-fix and the status")
         _follow.append({'cid': cluster_id, 'upid': upid, 'node': m.group(1), 'vmid': vmid, 'drives': only,
                         'at': _now(), 'why': why})
+    # MK Dec 2026 - and the hookscript of the VM start guard, where the copy left the VM on a datastore
+    try:
+        from pegaprox.core import ocfs2_vmguard
+        ocfs2_vmguard.guard_after(cluster_id, upid, vmid, why)
+    except Exception as e:
+        log.warning(f"[OCFS2] VM start guard of VM {vmid} after the {why} not followed: {e}")
     return True
 
 

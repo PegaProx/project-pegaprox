@@ -834,6 +834,13 @@ class V2PMigrationTask:
             self.log(f"FAILED: {error}")
         if phase == 'completed':
             self.status = 'completed'; self.completed_at = datetime.now(); self.progress = 100
+            # MK Dec 2026 - on an OCFS2 datastore the VM gets the hookscript of the VM start guard
+            try:
+                from pegaprox.core import ocfs2_vmguard
+                if self.target_cluster and getattr(self, 'proxmox_vmid', None):
+                    ocfs2_vmguard.guard_soon(self.target_cluster, self.proxmox_vmid, 'import')
+            except Exception as e:
+                self.log(f"VM start guard not started: {e}")
         elif phase == 'failed':
             self.status = 'failed'; self.completed_at = datetime.now()
         # MK May 2026 (audit fix M-10) — wipe ESXi password from memory once we
