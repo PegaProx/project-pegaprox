@@ -172,7 +172,7 @@ def test_runtime_the_button_reads_once_and_the_column_says_the_speeds(open_app):
     assert 'cr-muted' not in (known.get_attribute('class') or '')
     assert not known.get_attribute('title')
     assert 'cr-muted' in unknown.get_attribute('class')
-    assert 'reported no link speed' in unknown.get_attribute('title')
+    assert 'No link speed is available' in unknown.get_attribute('title')
     assert nn.locator('[data-cr-nn-speed-error]').count() == 0
     _no_errors(app)
 
@@ -413,3 +413,20 @@ def test_runtime_classic_corporate_shows_no_speed_in_the_dialog(open_app):
     assert app.server.reads(NETSTATS) == 1
     assert cards.count() == 0
     _no_errors(app)
+
+
+def test_rules_what_is_shown_is_what_was_read_for_this_node():
+    """What was read is kept with the node it was read for and is shown under that node alone
+    (web/src/cr_node.js). The detail view of a node goes back to Summary when its node changes,
+    in an effect, which is one frame later than the render of that frame."""
+    import os
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           'web', 'src', 'cr_node.js'), encoding='utf-8') as fh:
+        src = fh.read()
+    start = src.index('const [speeds, setSpeeds] = useState(')
+    code = src[start:src.index('const readChanges = () => {', start)]
+    assert "useState({ state: 'unread', of: node })" in code and code.count('of: node') == 5, \
+        'what was read is not kept with the node it was read for'
+    view = src[start:src.index('data-cr-nn-speed-error', start)]
+    assert "const shown = speeds.of === node ? speeds : { state: 'unread' };" in view
+    assert 'speeds.' not in view.replace('speeds.of === node', ''), 'a place shows what another node read'

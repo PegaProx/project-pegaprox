@@ -519,9 +519,13 @@
             // (CorporateNodeDetailView, node_modals.js) back to Summary, which takes this view
             // out of the tree, and the one that opens for the other node is new. An answer that
             // comes after the view is gone sets nothing.
-            const [speeds, setSpeeds] = useState({ state: 'unread' });
+            // what was read is kept with the node it was read for (of) and is shown under that
+            // node alone: not under another in the frame before the detail view of that other
+            // node goes back to Summary, which is an effect and comes after that render
+            const [speeds, setSpeeds] = useState({ state: 'unread', of: node });
+            const shown = speeds.of === node ? speeds : { state: 'unread' };
             const readSpeeds = () => {
-                setSpeeds({ state: 'loading' });
+                setSpeeds({ state: 'loading', of: node });
                 authFetch(`${API_URL}/clusters/${clusterId}/nodes/${node}/netstats`).then(async res => {
                     if (res && res.ok) {
                         let body = null;
@@ -531,12 +535,12 @@
                             // plain object is the prototype and no place for a value
                             const said = new Map();
                             for (const row of body.interfaces) if (row && typeof row.iface === 'string') said.set(row.iface, row.speed_mbps);
-                            setSpeeds({ state: 'ok', said });
-                        } else setSpeeds({ state: 'error', error: t('linkSpeedNoList') });
+                            setSpeeds({ state: 'ok', said, of: node });
+                        } else setSpeeds({ state: 'error', error: t('linkSpeedNoList'), of: node });
                         return;
                     }
                     const why = await crNnError(res, t);
-                    setSpeeds({ state: 'error', error: why });
+                    setSpeeds({ state: 'error', error: why, of: node });
                 });
             };
 
@@ -657,8 +661,8 @@
             // muted "unknown" where it gave none (a bridge, a VLAN, a link that is down), and a dash
             // while nothing was read or the read failed
             const speedCell = (name) => {
-                const read = speeds.state === 'ok';
-                const said = read ? formatLinkSpeed(speeds.said.get(name)) : null;
+                const read = shown.state === 'ok';
+                const said = read ? formatLinkSpeed(shown.said.get(name)) : null;
                 return (
                     <td className={said ? 'cr-nn-speed' : 'cr-nn-speed cr-muted'} title={read && !said ? t('linkSpeedUnknownHint') : undefined}
                         data-cr-nn-speed={name}>{read ? (said || t('unknown')) : '-'}</td>
@@ -716,11 +720,11 @@
                                     <tr>
                                         <th>{t('name')}</th><th>{t('crNnRole')}</th><th>{t('crNnBuiltFrom')}</th><th>{t('crNnAddress')}</th>
                                         <th>{t('crNnState')}</th>
-                                        <th data-cr-nn-speeds={speeds.state} style={{ whiteSpace: 'normal' }}>
+                                        <th data-cr-nn-speeds={shown.state} style={{ whiteSpace: 'normal' }}>
                                             {/* two lines, so the column stays narrow: the label above the button that reads */}
                                             <span style={{ whiteSpace: 'nowrap' }}>{t('linkSpeed')}</span>
                                             <button type="button" className="cr-nn-link" style={{ display: 'block', marginTop: 2, whiteSpace: 'nowrap' }}
-                                                    onClick={readSpeeds} disabled={speeds.state === 'loading'} title={t('linkSpeedReadHint')}
+                                                    onClick={readSpeeds} disabled={shown.state === 'loading'} title={t('linkSpeedReadHint')}
                                                     data-cr-nn-speed-read="">{t('linkSpeedRead')}</button>
                                         </th>
                                         <th>{t('comment')}</th><th aria-label={t('actions')}></th>
@@ -784,10 +788,10 @@
                             </table>
                         </div>
                     )}
-                    {speeds.state === 'error' && (
+                    {shown.state === 'error' && (
                         <div className="cr-callout cr-callout-warning" role="alert" data-cr-nn-speed-error="">
                             <Icons.AlertTriangle className="w-4 h-4" />
-                            <div><p>{crNnT(t, 'linkSpeedFailed', { reason: speeds.error })}</p></div>
+                            <div><p>{crNnT(t, 'linkSpeedFailed', { reason: shown.error })}</p></div>
                             <button type="button" className="cr-btn cr-btn-xs" onClick={readSpeeds}>{t('retry')}</button>
                         </div>
                     )}

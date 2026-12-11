@@ -585,11 +585,14 @@ def _wrap_with_sudo(cmd):
 # speed is what /sys/class/net/<interface>/speed gives (world-readable, in Mbit/s): a number, -1
 # for an interface without a speed of its own (a virtual one), nothing where the file cannot be
 # read (lo, a bridge). POSIX sh, and nothing in it reads stdin: the sudo wrapper hands a command
-# over as a pipe.
+# over as a pipe. A read of the counters that fails ends the command where it is, with the exit
+# code of the cat, as when the command was the cat alone; the speeds are read with the builtin
+# read, which starts no process: a node has thousands of guest interfaces, and a process for
+# each of them costs the ten seconds the read has.
 LINK_MARKER = '__pegaprox_link__'
 NETSTATS_COMMAND = (
-    "cat /proc/net/dev; printf '\\n" + LINK_MARKER + "\\n'; "
-    'for d in /sys/class/net/*; do i=${d##*/}; s=$(cat "$d/speed" 2>/dev/null); '
+    "cat /proc/net/dev || exit 1; printf '\\n" + LINK_MARKER + "\\n'; "
+    'for d in /sys/class/net/*; do i=${d##*/}; s=; read -r s 2>/dev/null < "$d/speed"; '
     "printf '%s %s\\n' \"$i\" \"${s:--}\"; done"
 )
 
@@ -23139,7 +23142,9 @@ echo "AGENT_INSTALLED_OK"
                 if value > 0:
                     speeds[name] = value
                 continue
-            if ':' not in line or 'Inter-' in line or 'face' in line[:6]:
+            # MK Dec 2026 (#1222) - a row is a line with a colon, the name before it: the two lines
+            # of the head have none, whatever an interface is called
+            if ':' not in line:
                 continue
             name, _, rest = line.partition(':')
             parts = rest.split()

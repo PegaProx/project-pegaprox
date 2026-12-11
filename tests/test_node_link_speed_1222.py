@@ -16,6 +16,8 @@ and as the sudo wrapper hands it over (read from a pipe), and the answer of the 
 with what that machine's own sysfs says.
 """
 import os
+import shlex
+import shutil
 import subprocess
 import types
 from unittest.mock import MagicMock
@@ -57,6 +59,7 @@ class _Node:
     def __init__(self):
         self.answer = answer('eno1 1000')
         self.tries = []
+        self.code = 0     # what the login answers with: 0, or the code of a failed read
 
     @property
     def sent(self):
@@ -65,7 +68,7 @@ class _Node:
 
     def ssh(self, argv, **kw):
         self.tries.append(list(argv))
-        return types.SimpleNamespace(returncode=0, stdout=self.answer, stderr='')
+        return types.SimpleNamespace(returncode=self.code, stdout=self.answer, stderr='')
 
 
 @pytest.fixture
@@ -217,9 +220,7 @@ def test_the_command_names_the_interface_and_then_its_speed(node, tmp_path, shel
     dev = tmp_path / 'dev'
     dev.write_text(HEAD + ''.join(ROW.format(n) for n in ('eno1', 'eno2', 'vmbr0', 'lo')))
     _read(node)
-    sent = node.sent
-    assert sent.count('/sys/class/net/') == 1 and sent.count('/proc/net/dev') == 1, sent
-    pointed = sent.replace('/sys/class/net', str(net)).replace('/proc/net/dev', str(dev))
+    pointed = _pointed(node, net, dev)
     done = subprocess.run([shell, '-c', pointed], capture_output=True, text=True, timeout=30)
     assert (done.returncode, done.stderr) == (0, ''), (done.returncode, done.stderr)
     lines = done.stdout.splitlines()
@@ -228,3 +229,76 @@ def test_the_command_names_the_interface_and_then_its_speed(node, tmp_path, shel
     assert said == ['eno1 1000', 'eno2 -1', 'vmbr0 -'], done.stdout
     node.answer = done.stdout
     assert speeds_of(_read(node)) == {'eno1': 1000, 'eno2': None, 'vmbr0': None, 'lo': None}
+
+
+def _pointed(node, net, dev):
+    """The command as it is sent, with its two paths pointed at `dev` and at `net`. Quoted: a
+    path of the machine the tests run on may hold spaces."""
+    sent = node.sent
+    assert sent.count('/sys/class/net/') == 1 and sent.count('/proc/net/dev') == 1, sent
+    return sent.replace('/sys/class/net', shlex.quote(str(net))).replace('/proc/net/dev', shlex.quote(str(dev)))
+
+
+def _net_of(tmp_path, **speeds):
+    """A tree in the shape of /sys/class/net: a directory per name, with a speed file where
+    one is given."""
+    net = tmp_path / 'net'
+    for name, speed in speeds.items():
+        (net / name).mkdir(parents=True)
+        if speed is not None:
+            (net / name / 'speed').write_text(speed)
+    return net
+
+
+@pytest.mark.skipif(not _SHELLS, reason='no /bin/sh here')
+@pytest.mark.parametrize('shell', _SHELLS or ['/bin/sh'])
+def test_a_read_of_the_counters_that_fails_ends_the_command_as_it_did(node, tmp_path, shell):
+    """Before the speeds were read in the same login the command was the cat of the counters
+    alone, and a cat that failed made the read fail (the route answers 502). That stays: the
+    command ends where the counters end, with the exit code of the cat, and prints no marker,
+    sent as it is and handed over as the sudo wrapper hands it (read from a pipe)."""
+    net = _net_of(tmp_path, eno1='1000\n')
+    _read(node)
+    pointed = _pointed(node, net, tmp_path / 'dev')        # no such file
+    for argv, given in (([shell, '-c', pointed], None), ([shell], pointed)):
+        done = subprocess.run(argv, input=given, capture_output=True, text=True, timeout=30)
+        assert done.returncode != 0, (argv, done.returncode)
+        assert done.stdout.strip() == '' and MARKER not in done.stdout, (argv, done.stdout)
+    # and the read is a failed read, as before: an error and no list
+    node.tries.clear()
+    node.code, node.answer = 1, ''
+    got = _read(node)
+    assert got.get('error') and 'interfaces' not in got, got
+
+
+@pytest.mark.skipif(not _SHELLS or not shutil.which('cat'), reason='no /bin/sh or no cat here')
+@pytest.mark.parametrize('shell', _SHELLS or ['/bin/sh'])
+def test_the_command_starts_one_process_for_the_counters_and_none_for_the_speeds(node, tmp_path, shell):
+    """The speeds are read with the builtin read of the shell: a node has thousands of guest
+    interfaces, and a process for each of them costs the ten seconds the read has. The cat of
+    this run is counted, by one of this test that stands in for it on the PATH."""
+    real = shutil.which('cat')
+    net = _net_of(tmp_path, eno1='1000\n', eno2='-1\n', eno3='1000\n', vmbr0=None)
+    dev = tmp_path / 'dev'
+    dev.write_text(HEAD + ''.join(ROW.format(n) for n in ('eno1', 'eno2', 'eno3', 'vmbr0')))
+    _read(node)
+    pointed = _pointed(node, net, dev)
+    binaries, log = tmp_path / 'bin', tmp_path / 'cat.log'
+    binaries.mkdir()
+    (binaries / 'cat').write_text(f'#!/bin/sh\necho "$@" >> {shlex.quote(str(log))}\n'
+                                  f'exec {shlex.quote(real)} "$@"\n')
+    (binaries / 'cat').chmod(0o755)
+    env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ.get('PATH', ''))
+    done = subprocess.run([shell, '-c', pointed], capture_output=True, text=True, timeout=30, env=env)
+    assert (done.returncode, done.stderr) == (0, ''), (done.returncode, done.stderr)
+    assert log.read_text().splitlines() == [str(dev)], log.read_text()
+    lines = done.stdout.splitlines()
+    assert sorted(lines[lines.index(MARKER) + 1:]) == ['eno1 1000', 'eno2 -1', 'eno3 1000', 'vmbr0 -'], done.stdout
+
+
+@pytest.mark.parametrize('name', ['Inter-1', 'faceabcdefghij', 'eno1'])
+def test_an_interface_whose_name_looks_like_the_head_of_the_counters_is_a_row(node, name):
+    """The head of /proc/net/dev starts with "Inter-|" and with "face |". An interface may be
+    called Inter-1, or begin with face: its row is a row, with its speed."""
+    node.answer = answer(f'{name} 1000', counters=(name, 'vmbr0'))
+    assert speeds_of(_read(node)) == {name: 1000, 'vmbr0': None}
