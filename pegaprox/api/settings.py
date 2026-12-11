@@ -5898,13 +5898,15 @@ def get_updates_overview():
             if pid and (pid not in backup or at > backup[pid][0]):
                 backup[pid] = (at, entry, str(pname), res)
     if backup and has_permission(user, 'pbs.view'):
+        seen = {e['cluster_id'] for e in clusters}
         for pid, (at, entry, pname, res) in sorted(backup.items(), key=lambda kv: kv[1][2].lower()):
             if pid not in pbs_managers or not check_pbs_access(pid)[0]:
                 continue
             row = _overview_host(res, 'pbs')
             # #1420 - cluster_id is the cluster whose check read it last, which for a PBS linked to
-            # no cluster is any of them; linked_clusters says what it belongs to ([] none)
-            linked = [c for c in (getattr(pbs_managers[pid], 'linked_clusters', None) or []) if c in cluster_managers]
+            # no cluster is any of them; linked_clusters says what it belongs to ([] none), and
+            # names only clusters this caller sees: the IDs of the others are not theirs to read
+            linked = [c for c in (getattr(pbs_managers[pid], 'linked_clusters', None) or []) if c in seen]
             row.update(cluster_id=entry['cluster_id'], cluster_name=entry['cluster_name'], kind='pbs',
                        name=pname, pbs_id=pid, checked_at=int(at), stale=now - at >= _UPDATE_CHECK_TTL,
                        linked_clusters=linked)
