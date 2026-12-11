@@ -861,6 +861,9 @@ AUTOMATIONS = {
     # the lease of a running OCFS2 job, pushed out every minute: this host's database only;
     # the job itself runs on the board of core/nodejobs.py (ha.as_job)
     ('pegaprox/core/ocfs2_jobs.py', 'Run.start'): (1, 'local'),
+    # the hookscript of the VM start guard on a VM PegaProx made or moved onto a datastore, once
+    # its task ended: started through ha.as_job by the request or job that made the VM
+    ('pegaprox/core/ocfs2_vmguard.py', '_launch'): (1, 'job'),
     # the support bundle of an OCFS2 domain an admin asked for: one script per node that
     # only reads, in ha.reading() (READ_SITES), GETs of the PVE API and a file of this host
     ('pegaprox/core/ocfs2_bundle.py', '_spawn'): (1, 'read'),

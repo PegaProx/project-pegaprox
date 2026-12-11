@@ -80,7 +80,8 @@ def test_the_units_come_up_after_the_reload_with_the_watch_restarted(env):
     assert FL.units_refresh() == ['enable:pegaprox-ocfs2-san.service', 'enable:pegaprox-ocfs2-gate.service',
                                   'enable-now:pegaprox-ocfs2-retry.timer', 'enable:pegaprox-ocfs2-hbwatch.service',
                                   'restart:pegaprox-ocfs2-hbwatch.service', 'enable:pegaprox-ocfs2-jfence.service',
-                                  'restart:pegaprox-ocfs2-jfence.service', 'enable-now:pegaprox-ocfs2-trim.timer']
+                                  'restart:pegaprox-ocfs2-jfence.service', 'enable-now:pegaprox-ocfs2-trim.timer',
+                                  'enable-now:pegaprox-ocfs2-vmlock.timer']
 
 
 def test_nodes_that_have_it_all_answer_unchanged_and_are_done(env):
@@ -157,7 +158,8 @@ def standing(db, monkeypatch):
         node.units.update({'pegaprox-ocfs2-hbwatch.service': ['enabled', 'active'],
                            'pegaprox-ocfs2-jfence.service': ['enabled', 'active'],
                            'pegaprox-ocfs2-trim.timer': ['enabled', 'active']})
-        node.install(F.manifest({F.RECLAIM_CONF: F.reclaim_conf([]), F.JFENCE_CONF: F.jfence_conf(True)})[0])
+        node.install(F.manifest({F.RECLAIM_CONF: F.reclaim_conf([]), F.JFENCE_CONF: F.jfence_conf(True),
+                                 F.VMLOCK_CONF: F.vmlock_conf(True)})[0])
     e = make_env(monkeypatch, c, storages=PLAIN)
     db_domain(datastore=False)
     return e
@@ -166,7 +168,8 @@ def standing(db, monkeypatch):
 def test_a_teardown_stops_the_timers_first_and_releases_every_node_file(standing):
     row = run_job(standing, 'domain-delete', {})
     assert row['state'] == 'done', row
-    assert FL.units_down() == ['stop:pegaprox-ocfs2-trim.timer', 'disable:pegaprox-ocfs2-trim.timer',
+    assert FL.units_down() == ['stop:pegaprox-ocfs2-vmlock.timer', 'disable:pegaprox-ocfs2-vmlock.timer',
+                               'stop:pegaprox-ocfs2-trim.timer', 'disable:pegaprox-ocfs2-trim.timer',
                                'stop:pegaprox-ocfs2-jfence.service', 'disable:pegaprox-ocfs2-jfence.service',
                                'stop:pegaprox-ocfs2-hbwatch.service', 'disable:pegaprox-ocfs2-hbwatch.service',
                                'stop:pegaprox-ocfs2-retry.timer', 'disable:pegaprox-ocfs2-retry.timer',
@@ -177,4 +180,5 @@ def test_a_teardown_stops_the_timers_first_and_releases_every_node_file(standing
         assert node.units['pegaprox-ocfs2-jfence.service'] == ['disabled', 'inactive'], n
         assert not set(F.NODE_FILES) & {p for p in node.files if p in node.ledger}, n
         assert F.RECLAIM_CONF not in node.files and F.JFENCE_CONF not in node.files
+        assert F.VMLOCK_CONF not in node.files and node.units['pegaprox-ocfs2-vmlock.timer'] == ['disabled', 'inactive']
     assert ocfs2_state.list_domains(CID) == []

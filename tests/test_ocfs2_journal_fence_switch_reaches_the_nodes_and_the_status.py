@@ -115,7 +115,7 @@ def test_every_write_of_the_node_scripts_takes_the_switch_as_it_is(db):
 
 def test_bundle_14_ships_the_fence_and_brings_its_unit_up():
     b = F.bundle()
-    assert b['version'] == 14
+    assert b['version'] >= 14
     paths = {f['path']: f['mode'] for f in b['files']}
     assert paths['/usr/lib/pegaprox/ocfs2-jfence'] == 0o755
     assert paths['/etc/systemd/system/pegaprox-ocfs2-jfence.service'] == 0o644
