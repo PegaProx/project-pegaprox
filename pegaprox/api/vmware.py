@@ -1695,8 +1695,10 @@ def check_vmware_guest_login(vmware_id, vm_id):
     MK Nov 2026 - body {guest_user, guest_password}. One login attempt in the guest over the ESXi
     guest operations per call (never retried: a wrong password tried in a loop locks the
     account), at most 15 per caller in 5 minutes over all guests and 5 per caller and guest
-    (429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored, logged
-    or audited."""
+    (429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored. A check
+    that tried the login and failed is audited (vmware.guest_login.failed) with the caller, the
+    guest and the account name tried, never the password: unaudited, the route was a way to
+    try Windows passwords against the guests unseen."""
     from pegaprox.core import v2p_guestprep
     from pegaprox.core.esxi_guestops import GuestSession, GuestOpsError
     if vmware_id not in vmware_managers:
@@ -1734,6 +1736,12 @@ def check_vmware_guest_login(vmware_id, vm_id):
     except GuestOpsError as e:
         out['error'] = e.msg
     finally:
+        if not out['ok']:
+            # MK Dec 2026 - the account name and nothing else of the body (no control
+            # characters in it, _winprep_refusal saw to that)
+            log_audit(who, 'vmware.guest_login.failed',
+                      f"Windows login check failed in guest {vm_id} @ {getattr(mgr, 'name', None) or vmware_id} "
+                      f"as '{data['guest_user']}'")
         sess.close()
     return jsonify(out)
 
