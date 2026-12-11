@@ -130,6 +130,36 @@ def refusal(cfg):
     return None
 
 
+def guest_refusal(cfg, vm_data):
+    """MK Dec 2026 (#1248) - why the SCSI controller cannot stay on auto, from the body and the
+    guest (vm_data: ESXi's detail of it), None when it can. A Windows 11 / Server 2025 guest
+    prepared in the guest, without the two-stage boot and not on Live Mirror, boots from nothing
+    auto picks: VirtIO SCSI single stops before vioscsi is bound, and the source's controller has
+    lost its driver, the preparation uninstalls the ESXi guest tools that bring pvscsi. An
+    explicit controller is the user's to pick (the review warns)"""
+    cfg, vd = cfg or {}, vm_data or {}
+    if str(cfg.get('scsihw') or '').lower() not in ('', 'auto') or cfg.get('guest_prep') is not True:
+        return None
+    mode = str(cfg.get('transfer_mode') or 'auto')
+    if mode == 'sshfs_boot':
+        return None
+    gid, name = vd.get('guest_id'), vd.get('guest_OS') or vd.get('guest_os')
+    if not (is_windows(cfg.get('ostype') or '', gid, name) and binds_vioscsi_late(gid, name)):
+        return None
+    d = decide(cfg, windows=True, transfer_mode=mode, disk_bus_req=cfg.get('disk_bus'), scsihw_req='auto',
+               agent=cfg.get('agent', True) is not False, drivers=True)
+    bus = str(cfg.get('disk_bus') or '').lower()
+    if bus in ('', 'auto'):
+        bus = str((vd.get('hardware') or {}).get('disk_bus') or 'scsi')
+    if d['on'] or bus != 'scsi':
+        return None
+    return (f"Windows 11 / Server 2025 prepared in the guest boots from no SCSI controller auto can pick while the "
+            f"two-stage boot is off ({d['why']}): VirtIO SCSI single stops with INACCESSIBLE_BOOT_DEVICE (0x7B) until "
+            f"vioscsi was bound to a device once, and the preparation uninstalls the ESXi guest tools, which bring the "
+            f"pvscsi driver. Leave the two-stage boot on (two_stage_boot), or pick the SCSI controller yourself "
+            f"(scsihw).")
+
+
 def first_bus(build=None, ostype=''):
     """'sata' (AHCI, storahci), 'ide' for Windows before 8 / 2012 only"""
     try:
@@ -168,20 +198,27 @@ def plan_view(vm_detail, data, kept_disks=1, drivers=True):
     if data.get('two_stage_boot') is True and not d['on']:
         view['errors'].append(f"two_stage_boot: {d['why']}")
     # the boot disk on VirtIO SCSI from the first boot: no two-stage boot, and no Live Mirror
-    # that boots a guest prepared in ESXi on SATA first (live_first_sata). A warning only, the
-    # choice stays the user's
+    # that boots a guest prepared in ESXi on SATA first (live_first_sata). On auto with the
+    # preparation in the guest an error (a bulk guest has no door of its own), else a warning,
+    # the choice stays the user's
+    refused = guest_refusal(data, vd)
+    if refused:
+        view['errors'].append(refused)
+        return view
     bus = str(data.get('disk_bus') or '').lower()
     if bus in ('', 'auto'):
         bus = d['final_bus'] if d['on'] else str(hw.get('disk_bus') or 'scsi')
     mirror_sata = gp and str(data.get('transfer_mode') or '') == 'sshfs_boot'
     if (win and not d['on'] and not mirror_sata and bus == 'scsi' and view['scsihw'] in VIRTIO_SCSI
             and binds_vioscsi_late(vd.get('guest_id'), vd.get('guest_OS') or vd.get('guest_os'))):
+        # pvscsi is no way out where the preparation uninstalls the ESXi guest tools
+        advice = ('Leave the two-stage boot on: the preparation in the guest uninstalls the ESXi guest tools, '
+                  'which bring the pvscsi driver' if gp else 'Keep pvscsi for the first boot')
         view['warnings'].append(
             f"Windows 11 / Server 2025 does not boot from VirtIO SCSI ({view['scsihw']}) at its first boot on "
             f"Proxmox VE: it stops with INACCESSIBLE_BOOT_DEVICE (0x7B) until vioscsi was bound to a device "
             f"once, with injected or pre-installed drivers alike, and the two-stage boot that does that is off "
-            f"({d['why']}). Keep pvscsi for the first boot; \"{RUNBOOK}\" in docs/esxi-windows-prep.md moves "
-            f"the disk later")
+            f"({d['why']}). {advice}; \"{RUNBOOK}\" in docs/esxi-windows-prep.md moves the disk later")
     return view
 
 

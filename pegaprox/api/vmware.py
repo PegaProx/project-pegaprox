@@ -1517,6 +1517,13 @@ def start_vmware_migration(vmware_id, vm_id):
     mgr.ensure_connected()
     vm_detail = mgr.get_vm(vm_id)
     vm_name = vm_detail.get('data', {}).get('name', vm_id) if 'data' in vm_detail else vm_id
+    # MK Dec 2026 (#1248) - the door of the Windows fields, for what needs the guest: a SCSI
+    # controller on auto that this guest cannot boot from is refused, dry run or not
+    from pegaprox.core import v2p_twostage as _v2p_ts
+    _vd = vm_detail.get('data') if isinstance(vm_detail, dict) and isinstance(vm_detail.get('data'), dict) else {}
+    _ts_refused = _v2p_ts.guest_refusal(data, _vd)
+    if _ts_refused:
+        return jsonify({'error': _ts_refused}), 400
 
     # the plan against the target node: what a dry run answers with, and the allowlist the
     # bridges and storages of nic_map / disk_map have to be on before anything starts
