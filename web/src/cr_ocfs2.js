@@ -171,7 +171,9 @@
             vm_guard_off: 'ocfs2CodeVmGuardOff',
             vm_guard_nothing: 'ocfs2CodeVmGuardNothing',
             vm_guard_left: 'ocfs2CodeVmGuardLeft',
-            no_snippet_storage: 'ocfs2CodeNoSnippetStorage',
+            vm_start_hookscript_on_datastore: 'ocfs2CodeVmOnDatastore',
+            vm_start_guard_storage: 'ocfs2CodeVmGuardStorage',
+            vm_start_snippet_missing: 'ocfs2CodeVmSnippetMissing',
         };
         // why a fast dead time is possible or not, as the status and the plans name it
         const CR_OC_FAST_WHY = { spread: 'ocfs2FastWhySpread', measured: 'ocfs2FastWhyMeasured', not_spread: 'ocfs2FastWhyNotSpread',
@@ -1069,7 +1071,8 @@
             if (!v || typeof v !== 'object') return null;
             const n = (x) => (Array.isArray(x) ? x.length : Number.isInteger(x) && x >= 0 ? x : 0);
             return { on: v.switch === true ? true : v.switch === false ? false : null, guarded: n(v.guarded),
-                     unguarded: n(v.unguarded), running: n(v.running_unguarded), own: n(v.own), twice: n(v.twice) };
+                     unguarded: n(v.unguarded), running: n(v.running_unguarded), own: n(v.own), twice: n(v.twice),
+                     moved: n(v.on_datastore) };
         }
 
         function crOcTabList(d, o) {
@@ -3929,7 +3932,7 @@
                             {vmGuard && (
                                 <CrNcSection id={`oc-vmguard-${d.domain}`} title={t('ocfs2VmGuard')} desc={t('ocfs2VmGuardDesc')} data-cr-oc-vmguard={d.domain}
                                     badge={vmGuard.running > 0 ? <CrBadge tone="warning">{vmGuard.running}</CrBadge> : null}
-                                    actions={gate.write && vmGuard.on === true && vmGuard.unguarded > 0 ? (
+                                    actions={gate.write && vmGuard.on === true && (vmGuard.unguarded > 0 || vmGuard.moved > 0) ? (
                                         <CrButton icon={<Icons.Shield />} data-cr-oc-vmguard-go={d.domain}
                                             onClick={() => onOpen({ kind: 'simple', op: 'vm-guard', form: {}, label: name })}>{t('ocfs2VmGuardButton')}</CrButton>
                                     ) : null}>
