@@ -257,6 +257,9 @@ def _execute_drill(drill_id):
                 continue
             jid = vm.get('replication_job_id') or ''
             if not jid:
+                if str(plan.get('replication_provider') or 'native') == 'external':
+                    details.append(f"vmid {vm['vmid']}: replicated by {plan.get('provider_id') or 'its provider'}")
+                    continue
                 details.append(f"vmid {vm['vmid']}: NO replication job linked")
                 if worst_status != 'fail': worst_status = 'warn'
                 continue

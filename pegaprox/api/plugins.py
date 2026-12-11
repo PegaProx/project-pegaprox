@@ -225,6 +225,7 @@ def load_plugin(app, plugin_id):
     try: log_audit('system', 'plugin.load', f"Plugin '{plugin_id}' loaded (trusted={is_trusted})")
     except: pass
 
+    mod = None
     try:
         mod_name = f'plugins.{plugin_id}'
         spec = importlib.util.spec_from_file_location(mod_name, init_file)
@@ -233,8 +234,13 @@ def load_plugin(app, plugin_id):
         spec.loader.exec_module(mod)
 
         # plugin calls register_plugin_route() inside register()
-        if hasattr(mod, 'register'):
-            mod.register(app)
+        from pegaprox.core.replication_providers import bind_plugin, unbind_plugin
+        mod._replication_epoch = bind_plugin(plugin_id)
+        try:
+            if hasattr(mod, 'register'):
+                mod.register(app)
+        finally:
+            unbind_plugin(plugin_id)
 
         with _plugin_lock:
             _loaded_plugins[plugin_id] = mod
@@ -248,19 +254,37 @@ def load_plugin(app, plugin_id):
         with _plugin_lock:
             _plugin_routes.pop(plugin_id, None)
             _loaded_plugins.pop(plugin_id, None)
-        if f'plugins.{plugin_id}' in sys.modules:
-            del sys.modules[f'plugins.{plugin_id}']
+        _forget_plugin_module(plugin_id, mod)
         return False, str(e)
+
+
+def _forget_plugin_module(plugin_id, mod=None):
+    """Drop one plugin module, and the replication providers that load registered.
+
+    The hook runs on this module, not on whatever later replaced it in
+    sys.modules. Its absence or its failure does not leave those providers
+    in place: the registry recorded the ids at register() time.
+    """
+    mod_name = f'plugins.{plugin_id}'
+    if mod is None:
+        mod = sys.modules.get(mod_name)
+    if mod is not None and hasattr(mod, 'unregister'):
+        try:
+            mod.unregister()
+        except Exception as exc:
+            logging.warning(f"[PLUGINS] {plugin_id} unregister failed: {exc}")
+    from pegaprox.core.replication_providers import drop_plugin_providers
+    drop_plugin_providers(plugin_id, getattr(mod, '_replication_epoch', None) if mod is not None else None)
+    if mod is not None and sys.modules.get(mod_name) is mod:
+        del sys.modules[mod_name]
 
 
 def unload_plugin(plugin_id):
     """Unload a plugin — remove routes and module"""
     with _plugin_lock:
         _plugin_routes.pop(plugin_id, None)
-        _loaded_plugins.pop(plugin_id, None)
-    mod_name = f'plugins.{plugin_id}'
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
+        mod = _loaded_plugins.pop(plugin_id, None)
+    _forget_plugin_module(plugin_id, mod)
     logging.info(f"[PLUGINS] Unloaded: {plugin_id}")
 
 
