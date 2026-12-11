@@ -2195,6 +2195,9 @@ def user_can_access_vmware_vm(user: dict, vmware_id: str, vm_id: str, permission
 # ROLE TEMPLATES - MK jan 2026
 # MK: preset roles for common use cases
 # LW: updated jan 2026 - tenant_admin was missing some perms
+# MK Dec 2026 - every per-VM backup route asks vm.backup on top of its backup.* permission
+# (backup now, restore, delete, the PBS restores). The templates that are there to back up
+# carried backup.create without it, and a role made from them backed up nothing.
 # =============================================================================
 
 ROLE_TEMPLATES = {
@@ -2246,7 +2249,7 @@ ROLE_TEMPLATES = {
         'name': 'Tenant User',
         'description': 'Basic VM stuff - start/stop/console',
         'permissions': [
-            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot',
+            'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.snapshot', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view',
@@ -2286,7 +2289,7 @@ ROLE_TEMPLATES = {
         'name': 'Backup Operator', 
         'description': 'Backups only - for backup admins',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'storage.view', 'storage.upload',
             'backup.view', 'backup.create', 'backup.restore', 'backup.delete', 'backup.schedule', 'backup.config',
         ]
@@ -2295,7 +2298,7 @@ ROLE_TEMPLATES = {
         'name': 'Storage Administrator',
         'description': 'Storage + backup management',
         'permissions': [
-            'vm.view',
+            'vm.view', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload', 'storage.delete', 'storage.config', 'storage.create', 'storage.download',
@@ -2359,7 +2362,7 @@ ROLE_TEMPLATES = {
         'description': 'Dev access - own VMs + snapshots',
         'permissions': [
             'vm.view', 'vm.start', 'vm.stop', 'vm.restart', 'vm.console',
-            'vm.snapshot', 'vm.clone', 'vm.config',
+            'vm.snapshot', 'vm.clone', 'vm.config', 'vm.backup',
             'cluster.view',
             'node.view',
             'storage.view', 'storage.upload',
