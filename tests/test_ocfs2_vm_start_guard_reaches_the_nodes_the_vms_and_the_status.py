@@ -6,19 +6,24 @@ core/ocfs2_probe.py, core/ocfs2_vmguard.py, background/ocfs2_health.py).
     it reaches them as /etc/pegaprox/ocfs2/vmlock with every write of the node scripts, and a
     switch that cannot be read stops that write instead of writing it off
   * node bundle 15 ships the guard, its hookscript snippet and the reconcile timer; the timer
-    comes up with the other units, and the storage of a new datastore takes snippets
-  * the step vmguard puts the snippet on the datastore through the node's guard and sets the
-    hookscript with qm set and the digest of the config, only where it is still what PegaProx
-    read, through a real bash
-  * Guard VM starts: the storages take snippets, every VM with disks there and no hookscript
-    gets it over the node login, a VM with its own keeps it, a VM on a node without the guard
-    stays; vm.config on each VM, the password
+    comes up with the other units. The hookscript is pegaprox-snippets:snippets/..., a copy on
+    each node, never on a datastore: the storage of a new datastore takes images alone again,
+    and a copy of node bundle 15 left there counts as a volume when the datastore goes
+  * the step vmguard puts the snippet in place through the node's guard (node bundle 16), checks
+    that pvesm path leads the volume to it, and sets the hookscript with qm set and the digest
+    of the config, only where it is still what PegaProx read, through a real bash
+  * Guard VM starts: the storage pegaprox-snippets for the domain nodes, every VM with disks
+    there and no hookscript or the copy of node bundle 15 gets it over the node login, then the
+    datastore storages take images alone again; a VM with its own keeps it, nothing moves while
+    a domain node runs an older node bundle, a storage of that name that is not PegaProx's is
+    refused; vm.config on each VM, the password
   * a VM PegaProx creates, clones, moves or imports there gets it once its task ended; a fast
     clone does not copy the source's hookscript through the API token, it gets its own
   * the status: a VM that runs on two nodes or whose image another node holds is critical,
-    a migration is not; VMs that run without the hookscript, holders or the reconcile that do
-    not run, a migration that waits long and a node switched otherwise are warnings, own
-    hookscripts and the switch off are notes
+    a migration is not; VMs that run without the hookscript, VMs on the copy of a datastore, a
+    storage pegaprox-snippets that is missing while VMs name it, a node without the snippet,
+    holders or the reconcile that do not run, a migration that waits long and a node switched
+    otherwise are warnings, own hookscripts and the switch off are notes
 
 MK Dec 2026
 """
@@ -40,7 +45,11 @@ from tests.conftest import _seed_user
 
 CID = 'cluster_1'
 SETTINGS = '/api/settings/server'
-HS = 'ocfsdata:snippets/pegaprox-ocfs2-vmlock.sh'
+HS = 'pegaprox-snippets:snippets/pegaprox-ocfs2-vmlock.sh'
+# where node bundle 15 put it
+OLD_HS = 'ocfsdata:snippets/pegaprox-ocfs2-vmlock.sh'
+SNIPPET_STORE = {'storage': 'pegaprox-snippets', 'type': 'dir', 'path': '/var/lib/pegaprox-ocfs2/hookscripts',
+                 'content': 'snippets', 'nodes': 'node1,node2,node3'}
 
 
 # --- the switch ---------------------------------------------------------------------------------
@@ -122,30 +131,29 @@ def test_bundle_15_ships_the_guard_its_snippet_and_the_reconcile_timer():
     for name in ('ocfs2-vmlock', 'pegaprox-ocfs2-vmlock.sh', 'pegaprox-ocfs2-vmlock.service',
                  'pegaprox-ocfs2-vmlock.timer'):
         assert f'"packaging/ocfs2/{name}"' in listed, name
-    assert F.SNIPPET == 'pegaprox-ocfs2-vmlock.sh' and G.hookscript('ocfsdata') == HS
+    assert F.SNIPPET == 'pegaprox-ocfs2-vmlock.sh' and F.HOOKSCRIPT == HS
+    assert F.SNIPPET_PATH == '/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh'
+    assert F.SNIPPET_DIR == SNIPPET_STORE['path'] and F.SNIPPET_STORAGE == SNIPPET_STORE['storage']
 
 
-def test_the_storage_of_a_new_datastore_takes_snippets_and_the_status_expects_them():
-    assert FL.STORAGE_CONTENT == 'images,snippets'
+def test_the_storage_of_a_new_datastore_takes_images_alone_and_snippets_there_are_unsupported():
+    # a hookscript root runs at every start never lies where a host outside the cluster can write
     src = open(FL.__file__, encoding='utf-8').read()
-    assert "'content': STORAGE_CONTENT," in src
-    entry = dict(N.STORAGES[4], content='images,snippets')
-    on = E.storages_on_mounts([entry], ['/mnt/pve/ocfsdata'])
-    assert not [i for i in E.storage_items(on, {}) if i['code'] == 'storage_content_unsupported']
-    on = E.storages_on_mounts([dict(entry, content='images,snippets,iso')], ['/mnt/pve/ocfsdata'])
+    assert "'path': ocfs2_files.mountpoint(sid), 'content': 'images'," in src and 'STORAGE_CONTENT' not in src
+    on = E.storages_on_mounts([dict(N.STORAGES[4], content='images,snippets')], ['/mnt/pve/ocfsdata'])
     (it,) = [i for i in E.storage_items(on, {}) if i['code'] == 'storage_content_unsupported']
-    assert 'also takes iso' in it['message']
+    assert 'also takes snippets; on OCFS2 only images are supported' in it['message']
 
 
-def test_a_datastore_delete_does_not_count_the_snippet_as_a_volume():
+def test_a_datastore_delete_counts_a_copy_left_there_as_a_volume():
     class Reads:
         def list(self, path):
             if path.endswith('/content'):
-                return [{'volid': HS, 'content': 'snippets'}]
+                return [{'volid': OLD_HS, 'content': 'snippets'}]
             return []
     got = FL._references(None, Reads(), ['node1'], ['ocfsdata'], [N.STORAGES[4]])
-    assert got['found']['volumes'] == []
-    assert not [i for i in got['items'] if i['code'] == 'storage_has_volumes']
+    assert got['found']['volumes'] == [OLD_HS]
+    assert [i for i in got['items'] if i['code'] == 'storage_has_volumes']
 
 
 # --- the step, through a real bash -----------------------------------------------------------------
@@ -157,11 +165,14 @@ def node(tmp_path):
     N.dirs(n.path('usr/lib/pegaprox'))
     with open(os.path.join(PKG, F.SNIPPET)) as fh:
         n.f(f'usr/lib/pegaprox/{F.SNIPPET}', fh.read(), 0o755)
-    n.f('usr/lib/pegaprox/ocfs2-vmlock', f'#!/bin/bash\nexec bash "{PKG}/ocfs2-vmlock" "$@"\n', 0o755)
+    n.f('usr/lib/pegaprox/ocfs2-vmlock', f'#!/bin/bash\n# PegaProx OCFS2 node bundle 16\nexec bash "{PKG}/ocfs2-vmlock" "$@"\n',
+        0o755)
     N.dirs(n.path('etc/pve/local/qemu-server'))
     n.f('mnt/pve/ocfsdata/images/100/vm-100-disk-0.qcow2', 'QFI')
+    # Proxmox VE resolves the volume through storage.cfg
+    n.rec('pvesm', f'[ "$*" = "path {HS}" ] && echo {F.SNIPPET_PATH}\n')
     for v, extra in ((100, ''), (101, 'hookscript: local:snippets/backup-hook.pl\n'), (102, f'hookscript: {HS}\n'),
-                     (103, 'hookscript: other:snippets/pegaprox-ocfs2-vmlock.sh\n')):
+                     (103, 'hookscript: other:snippets/pegaprox-ocfs2-vmlock.sh\n'), (105, f'hookscript: {OLD_HS}\n')):
         n.f(f'etc/pve/local/qemu-server/{v}.conf', f'cores: 2\n{extra}scsi0: ocfsdata:{v}/vm-{v}-disk-0.qcow2\n'
                                                    f'\n[snap]\nhookscript: local:snippets/old.pl\n')
     # qm set writes the hookscript into the config, as Proxmox VE does, after the digest check
@@ -177,8 +188,8 @@ def node(tmp_path):
     return n
 
 
-def _guard(node, vms, sid='ocfsdata'):
-    call = T.vmguard(sid, vms)
+def _guard(node, vms):
+    call = T.vmguard(vms)
     out = node.run_text(T.script('vmguard'), data=call.data)
     return T.parse(call, out.returncode, out.stdout, out.stderr)
 
@@ -186,19 +197,22 @@ def _guard(node, vms, sid='ocfsdata'):
 def test_the_step_puts_the_snippet_and_sets_the_hookscript_only_where_it_is_what_was_read(node):
     conf = node.path('etc/pve/local/qemu-server/100.conf')
     before = hashlib.sha1(open(conf, 'rb').read()).hexdigest()
-    res = _guard(node, {100: None, 101: None, 102: None, 103: 'other', 104: None})
+    res = _guard(node, {100: None, 101: None, 102: None, 103: 'other', 104: None, 105: 'ocfsdata'})
     assert res['ok'], res
     assert res['snippet'] is True
     assert res['vms'] == {100: ('set', ''), 101: ('other', 'local:snippets/backup-hook.pl'), 102: ('already', ''),
-                          103: ('set', ''), 104: ('gone', '')}
-    # the snippet through the node's guard, executable
-    snip = node.path(f'mnt/pve/ocfsdata/snippets/{F.SNIPPET}')
+                          103: ('set', ''), 104: ('gone', ''), 105: ('set', '')}
+    # the snippet through the node's guard, on the node and executable; nothing on the datastore
+    snip = node.path(F.SNIPPET_PATH.lstrip('/'))
     assert stat.S_IMODE(os.stat(snip).st_mode) == 0o755
+    assert not os.path.exists(node.path('mnt/pve/ocfsdata/snippets'))
+    assert node.called('pvesm') == [f'path {HS}']
     # qm set with the digest of the config as read; the snapshot's own line is not the VM's
     assert f'set 100 --hookscript {HS} --digest {before}' in node.called('qm')
     assert open(conf).read().startswith(f'hookscript: {HS}\ncores: 2\n')
     assert 'hookscript: local:snippets/backup-hook.pl' in node.read('etc/pve/local/qemu-server/101.conf')
-    assert [c.split()[1] for c in node.called('qm')] == ['100', '103']
+    assert [c.split()[1] for c in node.called('qm')] == ['100', '103', '105']
+    assert f'hookscript: {HS}\n' in node.read('etc/pve/local/qemu-server/105.conf')
 
 
 def test_a_config_that_changed_after_the_digest_fails_that_vm_alone(node):
@@ -207,21 +221,37 @@ def test_a_config_that_changed_after_the_digest_fails_that_vm_alone(node):
     assert res['ok'] and res['vms'][100][0] == 'failed' and 'qm set ended with exit 25' in res['vms'][100][1]
 
 
-def test_a_node_without_the_guard_or_the_datastore_refuses_the_step(node):
+@pytest.mark.parametrize('pvesm, why', [
+    ('echo /mnt/pve/ocfsdata/snippets/pegaprox-ocfs2-vmlock.sh', 'is /mnt/pve/ocfsdata/snippets/pegaprox-ocfs2-vmlock.sh'),
+    ('echo "storage \'pegaprox-snippets\' does not exist" >&2; exit 255', 'is not there'),
+])
+def test_a_storage_that_leads_the_volume_elsewhere_refuses_the_step(node, pvesm, why):
+    # a storage of that name somewhere else is not PegaProx's: no VM gets a hookscript it does not know
+    node.rec('pvesm', pvesm + '\n')
+    res = _guard(node, {100: None})
+    assert res['ok'] is False and res['error'].startswith('storage_differs ') and why in res['error'], res
+    assert node.called('qm') == []
+
+
+def test_a_node_without_the_guard_of_bundle_16_refuses_the_step(node):
+    # node bundle 15 would put the snippet onto the datastores
+    node.f('usr/lib/pegaprox/ocfs2-vmlock', f'#!/bin/bash\n# PegaProx OCFS2 node bundle 15\nexec bash "{PKG}/ocfs2-vmlock" "$@"\n',
+           0o755)
+    res = _guard(node, {100: None})
+    assert res['ok'] is False and res['error'].startswith('no_guard ') and '(node bundle 15)' in res['error']
+    assert node.called('qm') == [] and not os.path.exists(node.path(F.SNIPPET_PATH.lstrip('/')))
     os.unlink(node.path('usr/lib/pegaprox/ocfs2-vmlock'))
     res = _guard(node, {100: None})
     assert res['ok'] is False and res['error'].startswith('no_guard ') and node.called('qm') == []
-    res = _guard(node, {100: None}, sid='ocfsbase')
-    assert res['ok'] is False and res['error'].startswith('not_mounted ')
 
 
 def test_the_builder_refuses_what_the_step_would():
-    for vms in ({}, {0: None}, {'100': None}, {100: 'bad id!'}, {100: 'ocfsdata'},
+    for vms in ({}, {0: None}, {'100': None}, {100: 'bad id!'}, {100: 'pegaprox-snippets'},
                 {v: None for v in range(1, T.VMGUARD_MAX + 2)}):
         with pytest.raises(T.StepError):
-            T.vmguard('ocfsdata', vms)
-    call = T.vmguard('ocfsdata', {101: 'old', 100: None})
-    assert call.data == 'pegaprox-ocfs2-step vmguard 1\nSTOREID=ocfsdata\nVMS=100=-,101=old\nend\n'
+            T.vmguard(vms)
+    call = T.vmguard({101: 'ocfsdata', 100: None})
+    assert call.data == 'pegaprox-ocfs2-step vmguard 1\nVMS=100=-,101=ocfsdata\nend\n'
     assert call.timeout <= T.STEP_MAX
 
 
@@ -245,8 +275,8 @@ class GuardShell:
         head = ['~~pp-ocfs2-step vmguard 1']
         if self.refuse:
             return 3, '\n'.join(head + [f'refused {self.refuse} said the test', '~~end pp-ocfs2-step vmguard refused']), ''
-        hs = G.hookscript(doc['STOREID'])
-        out = [f"snippet {doc['STOREID']}"]
+        hs = HS
+        out = ['snippet ok']
         for pair in doc['VMS'].split(','):
             v, was = pair.split('=')
             g = self.pve.guests.get(int(v))
@@ -256,7 +286,7 @@ class GuardShell:
             cur = g['config'].get('hookscript')
             if cur == hs:
                 out.append(f'vm {v} already')
-            elif cur != (None if was == '-' else G.hookscript(was)):
+            elif cur != (None if was == '-' else f'{was}:snippets/{F.SNIPPET}'):
                 out.append(f'vm {v} other {cur}')
             else:
                 g['config']['hookscript'] = hs
@@ -276,6 +306,10 @@ class GuardPve(QemuPve):
 
     def write(self, method, url, data=None, params=None, **kw):
         path = url.split('/api2/json', 1)[1]
+        if method == 'POST' and path == '/storage':
+            self.calls.append((method, path, dict(data or {})))
+            self.storages.append({k: v for k, v in (data or {}).items()})
+            return types.SimpleNamespace(status_code=200, text='{"data": null}', json=lambda: {'data': None})
         if method == 'PUT' and path.startswith('/storage/'):
             self.calls.append((method, path, dict(data or {})))
             e = next(e for e in self.storages if e['storage'] == path.split('/')[2])
@@ -294,12 +328,15 @@ def world(db, monkeypatch):
     from pegaprox.globals import cluster_managers
     db_domain()
     st.save_switch('ocfs2_enabled', True)
+    # 103 still names the copy node bundle 15 put on the datastore, 106 has the hookscript already
     guests = {100: _vm('node1'), 101: _vm('node2', hookscript='local:snippets/backup-hook.pl'),
-              102: _vm('node2', status='stopped'), 103: _vm('node3', hookscript=HS),
-              104: _vm('node1', scsi0='local-lvm:vm-104-disk-0'), 105: _vm('node3', sid='ocfsbase')}
+              102: _vm('node2', status='stopped'), 103: _vm('node3', hookscript=OLD_HS),
+              104: _vm('node1', scsi0='local-lvm:vm-104-disk-0'), 105: _vm('node3', sid='ocfsbase'),
+              106: _vm('node1', hookscript=HS)}
     for v, g in guests.items():
         g['config']['scsi0'] = g['config']['scsi0'].replace('VMID', f'{v}/vm-{v}-disk-0.qcow2')
-    pve = GuardPve(guests, storages=[dict(e) for e in N.STORAGES])
+    storages = [dict(e, content='images,snippets') if e['storage'] == 'ocfsdata' else dict(e) for e in N.STORAGES]
+    pve = GuardPve(guests, storages=storages)
     mgr = pve.manager()
     mgr.get_task_status.side_effect = lambda node, upid: pve.tasks.get(upid)
     sent, shells = [], []
@@ -321,18 +358,20 @@ def _plan(w):
 def test_the_plan_names_what_gets_the_hookscript_and_leaves_an_own_one(world):
     p = _plan(world)
     assert p.ok, p.public()['refusals']
-    assert p.facts['guard'] == [{'vmid': 100, 'node': 'node1', 'storeid': 'ocfsdata', 'was': None},
-                                {'vmid': 102, 'node': 'node2', 'storeid': 'ocfsdata', 'was': None}]
-    assert p.facts['own'] == [101] and p.facts['guarded'] == 1 and p.facts['storages'] == ['ocfsdata']
-    assert [s['id'] for s in p.steps] == ['storage', 'guard-node1', 'guard-node2']
+    assert p.facts['guard'] == [{'vmid': 100, 'node': 'node1', 'was': None}, {'vmid': 102, 'node': 'node2', 'was': None},
+                                {'vmid': 103, 'node': 'node3', 'was': 'ocfsdata'}]
+    assert p.facts['own'] == [101] and p.facts['guarded'] == 1
+    assert p.facts['storage'] == ('create', ['node1', 'node2', 'node3']) and p.facts['storages'] == ['ocfsdata']
+    assert [s['id'] for s in p.steps] == ['storage', 'guard-node1', 'guard-node2', 'guard-node3', 'datastores']
     (own,) = [i for i in p.items if i['code'] == 'vm_start_own_hookscript']
     assert own['severity'] == 'info' and 'VM 101 have a hookscript of their own, which stays' in own['message']
     pub = p.public()
     assert pub['confirm']['password'] is True and pub['confirm']['type_text'] == []
-    assert p.ctx['guests'] == [{'vmid': 100, 'type': 'qemu'}, {'vmid': 102, 'type': 'qemu'}]
+    assert p.ctx['guests'] == [{'vmid': 100, 'type': 'qemu'}, {'vmid': 102, 'type': 'qemu'},
+                               {'vmid': 103, 'type': 'qemu'}]
 
 
-def test_the_job_lets_the_storage_take_snippets_and_sets_the_hookscript_over_the_node_login(world, db):
+def test_the_job_makes_the_storage_on_the_nodes_and_sets_the_hookscript_over_the_node_login(world, db):
     from pegaprox.core import ocfs2_jobs as J
     p = _plan(world)
     run = J.Run(CID, 'vm-guard', domain=N.CLUSTER, digest=p.digest(), user='root')
@@ -340,12 +379,16 @@ def test_the_job_lets_the_storage_take_snippets_and_sets_the_hookscript_over_the
     FL.runners()['vm-guard'](run, p)
     row = run.row()
     assert row['state'] == 'done', row
-    e = next(e for e in world.pve.storages if e['storage'] == 'ocfsdata')
-    assert e['content'] == 'images,snippets'
-    assert ('PUT', '/storage/ocfsdata', {'content': 'images,snippets'}) in world.pve.wrote('PUT')
-    assert world.pve.guests[100]['config']['hookscript'] == HS == world.pve.guests[102]['config']['hookscript']
+    # a directory storage on each node, not shared, for the domain nodes
+    assert ('POST', '/storage', dict(SNIPPET_STORE, shared=0)) in world.pve.wrote('POST')
+    assert [c[0] for c in world.pve.wrote() if c[1] == '/storage' or c[1] == '/storage/ocfsdata'] == ['POST', 'PUT']
+    for v in (100, 102, 103):
+        assert world.pve.guests[v]['config']['hookscript'] == HS, v
     assert world.pve.guests[101]['config']['hookscript'] == 'local:snippets/backup-hook.pl'
-    assert sorted((n, d['VMS']) for n, d in world.sent) == [('node1', '100=-'), ('node2', '102=-')]
+    assert sorted((n, d['VMS']) for n, d in world.sent) == [('node1', '100=-'), ('node2', '102=-'),
+                                                           ('node3', '103=ocfsdata')]
+    # the datastore takes images alone again once nothing names the copy there
+    assert ('PUT', '/storage/ocfsdata', {'content': 'images'}) in world.pve.wrote('PUT')
     # never through the API token: no config write of a hookscript went to Proxmox VE
     assert not [c for c in world.pve.wrote() if 'hookscript' in (c[2] or {})]
     assert all(s.closed for s in world.shells)
@@ -361,6 +404,7 @@ def test_the_job_lets_the_storage_take_snippets_and_sets_the_hookscript_over_the
 def test_a_node_whose_scripts_have_no_guard_fails_its_vms_and_the_rest_goes_on(world):
     from pegaprox.core import ocfs2_jobs as J
     world.refuse['node2'] = 'no_guard'
+    world.refuse['node3'] = 'storage_differs'
     p = _plan(world)
     run = J.Run(CID, 'vm-guard', domain=N.CLUSTER, digest=p.digest(), user='root')
     run.start()
@@ -370,6 +414,36 @@ def test_a_node_whose_scripts_have_no_guard_fails_its_vms_and_the_rest_goes_on(w
     assert world.pve.guests[100]['config']['hookscript'] == HS and 'hookscript' not in world.pve.guests[102]['config']
     steps = {s['step']: s for s in row['steps']}
     assert steps['VM 102']['state'] == 'failed' and 'no_guard' in steps['VM 102']['message']
+    # VM 103 still names the copy on ocfsdata: that storage keeps snippets
+    assert world.pve.guests[103]['config']['hookscript'] == OLD_HS
+    assert steps['datastores']['state'] == 'failed' and 'ocfsdata keeps snippets' in steps['datastores']['message']
+    assert not [c for c in world.pve.wrote('PUT') if c[1] == '/storage/ocfsdata']
+
+
+def test_nothing_moves_while_a_domain_node_runs_an_older_node_bundle(world, monkeypatch):
+    # a node without the snippet on it could not start a guarded VM that moves there
+    monkeypatch.setitem(H._cache, (CID, N.CLUSTER), {'scripts': {'node1': 16, 'node2': 15, 'node3': 16}})
+    p = _plan(world)
+    assert p.facts['guard'] == [] and p.facts['left'] == [100, 102, 103]
+    (old,) = [i for i in p.items if i['code'] == 'scripts_outdated']
+    assert old['message'].startswith('node2 runs node scripts older than node bundle 16')
+    # the storage still comes, and no datastore loses snippets while VM 103 names the copy there
+    assert [s['id'] for s in p.steps] == ['storage'] and p.facts['storages'] == []
+    assert G.guard_vm(world.mgr, CID, 100, 'create') == 'skipped' and world.sent == []
+
+
+def test_a_storage_of_that_name_that_is_not_pegaproxs_is_refused(world):
+    world.pve.storages.append(dict(SNIPPET_STORE, path='/mnt/pve/ocfsdata'))
+    p = _plan(world)
+    (it,) = [i for i in p.refusals if i['code'] == 'vm_start_guard_storage']
+    assert 'not a directory storage on /var/lib/pegaprox-ocfs2/hookscripts' in it['message']
+    world.pve.storages[-1] = dict(SNIPPET_STORE, shared=1)
+    assert 'marked shared' in [i for i in _plan(world).refusals if i['code'] == 'vm_start_guard_storage'][0]['message']
+    assert G.guard_vm(world.mgr, CID, 100, 'create') == 'failed' and world.sent == []
+    # one that is PegaProx's but lacks a domain node is offered there
+    world.pve.storages[-1] = dict(SNIPPET_STORE, nodes='node1,node9')
+    p = _plan(world)
+    assert p.ok and p.facts['storage'] == ('nodes', ['node1', 'node2', 'node3', 'node9'])
 
 
 def test_the_switch_off_refuses_the_plan(world):
@@ -423,16 +497,14 @@ def test_a_vm_pegaprox_made_there_gets_the_hookscript_once_its_task_ended(world)
     assert G.guard_vm(world.mgr, CID, 100, 'create') == 'already'
 
 
-def test_a_vm_whose_disks_moved_to_another_datastore_gets_the_snippet_of_that_one(world):
-    world.pve.storages.append({'storage': 'ocfstwo', 'type': 'dir', 'path': '/mnt/pve/ocfstwo', 'content': 'images'})
-    st.insert_datastore(N.CLUSTER, storeid='ocfstwo', wwid=N.FREE, fs_uuid='E' * 32, slots=8, cluster_size=1048576,
-                        size_bytes=100 * N.GIB, localalloc_mb=4096, snapshot_mode='internal')
-    world.pve.guests[103]['config']['scsi0'] = 'ocfstwo:103/vm-103-disk-0.qcow2'
+def test_a_vm_on_the_copy_of_bundle_15_gets_the_hookscript_on_the_node(world):
+    world.pve.storages.append(dict(SNIPPET_STORE))
+    world.pve.guests[103]['config']['scsi0'] = 'ocfsdata:103/vm-103-disk-0.qcow2'
     assert G.guard_vm(world.mgr, CID, 103, 'disk move') == 'set'
-    assert world.pve.guests[103]['config']['hookscript'] == 'ocfstwo:snippets/pegaprox-ocfs2-vmlock.sh'
-    assert ('node3', {'STOREID': 'ocfstwo', 'VMS': '103=ocfsdata'}) in world.sent
-    # the new datastore's storage takes snippets too
-    assert next(e for e in world.pve.storages if e['storage'] == 'ocfstwo')['content'] == 'images,snippets'
+    assert world.pve.guests[103]['config']['hookscript'] == HS
+    assert ('node3', {'VMS': '103=ocfsdata'}) in world.sent
+    # the storage was there with every domain node: nothing written to it, nor to the datastore
+    assert not [c for c in world.pve.wrote() if c[1].startswith('/storage')]
 
 
 def test_nothing_is_set_with_either_switch_off(world):
@@ -482,8 +554,10 @@ HOLDER = {'FORMAT': '1', 'VMID': '100', 'MODE': 'take', 'PID': '4242', 'STARTED'
 
 def test_the_probe_reads_the_switch_as_the_guard_does_the_holders_and_what_runs():
     r = P.parse_vmlock(sec(N.vmlock_lines()))
-    assert r == {'state': 'ok', 'error': None, 'switch_file': False, 'switch': True, 'now': N.CLOCK, 'holders': {},
-                 'running': {}, 'more': False}
+    assert r == {'state': 'ok', 'error': None, 'switch_file': False, 'switch': True, 'now': N.CLOCK, 'snippet': 'ok',
+                 'holders': {}, 'running': {}, 'more': False}
+    for how in ('missing', 'differs'):
+        assert P.parse_vmlock(sec(N.vmlock_lines(snippet=how)))['snippet'] == how
     r = P.parse_vmlock(sec(N.vmlock_lines(switch=F.vmlock_conf(False).splitlines(), holders={100: (True, HOLDER)},
                                           running={100: N.CLOCK - 901, 101: None})))
     assert (r['switch_file'], r['switch']) == (True, False)
@@ -502,6 +576,8 @@ def test_the_probe_reads_the_switch_as_the_guard_does_the_holders_and_what_runs(
     lambda f: f[:-1] + ['holder 100 2', 'done'],
     lambda f: f[:-1] + ['run 100 x', 'done'],
     lambda f: f[:-1] + ['hello', 'done'],
+    lambda f: [ln for ln in f if not ln.startswith('snippet ')],
+    lambda f: [('snippet maybe' if ln.startswith('snippet ') else ln) for ln in f],
 ])
 def test_a_vmlock_answer_that_is_not_whole_is_unknown(mutate):
     r = P.parse_vmlock(sec(mutate(N.vmlock_lines())))
@@ -526,6 +602,15 @@ def test_the_probe_script_reads_the_real_files_on_a_node(tmp_path):
     assert v['switch'] is False and v['holders'][100]['alive'] is True and v['holders'][100]['images'] == 2
     assert list(v['running']) == [100] and isinstance(v['running'][100], int)
     assert res['units']['units']['pegaprox-ocfs2-vmlock.timer']['active'] is not None
+    # the snippet in the storage of the node, against the one of the node scripts
+    assert v['snippet'] == 'missing'
+    with open(os.path.join(PKG, F.SNIPPET)) as fh:
+        text = fh.read()
+    n.f(f'usr/lib/pegaprox/{F.SNIPPET}', text, 0o755)
+    n.f(F.SNIPPET_PATH.lstrip('/'), text, 0o755)
+    assert P.parse_probe(n.run(n.rooted(P.HEALTH_SCRIPT)).stdout, node='node1')['vmlock']['snippet'] == 'ok'
+    n.f(F.SNIPPET_PATH.lstrip('/'), text + '# changed\n', 0o755)
+    assert P.parse_probe(n.run(n.rooted(P.HEALTH_SCRIPT)).stdout, node='node1')['vmlock']['snippet'] == 'differs'
 
 
 # --- the status -----------------------------------------------------------------------------------------
@@ -540,11 +625,13 @@ GUESTS = [
     {'node': 'node3', 'vmid': 103, 'type': 'qemu', 'status': 'running', 'template': False,
      'config': {'scsi0': 'ocfsdata:103/vm-103-disk-0.qcow2', 'hookscript': 'local:snippets/mine.pl'}},
 ]
+STORAGES = N.STORAGES + [SNIPPET_STORE]
 
 
-def _items(per_node=None, guard=True, guests=GUESTS):
+def _items(per_node=None, guard=True, guests=GUESTS, storages=STORAGES):
     domain = dict(N.DOMAIN, managed=True, vm_start_guard=guard)
-    look = E.Look(domain, N.domain(per_node=per_node), guests=[dict(g) for g in guests], now=N.CLOCK)
+    look = E.Look(domain, N.domain(per_node=per_node), guests=[dict(g) for g in guests], now=N.CLOCK,
+                  storages=storages)
     look.on_mounts = E.storages_on_mounts(N.STORAGES, ['/mnt/pve/ocfsdata'])
     its, unknown, view, _carry = G.items(look)
     return its, unknown, view
@@ -565,7 +652,39 @@ def test_a_vm_without_the_hookscript_that_runs_is_a_warning_and_an_own_one_a_not
     assert by['vm_start_own_hookscript']['severity'] == 'info' and by['vm_start_own_hookscript']['vmids'] == [103]
     assert view['unguarded'] == [101, 102] and view['running_unguarded'] == 1 and view['guarded'] == 1
     assert G.public(view) == {'switch': True, 'unguarded': 2, 'running_unguarded': 1, 'own': 1, 'guarded': 1,
-                              'twice': 0}
+                              'on_datastore': 0, 'twice': 0}
+
+
+def test_a_vm_on_the_copy_of_a_datastore_and_a_storage_that_is_not_there_are_warnings():
+    old = [dict(GUESTS[1], config=dict(GUESTS[1]['config'], hookscript=OLD_HS))] + GUESTS[2:]
+    its, _u, view = _items(guests=GUESTS[:1] + old)
+    (it,) = [i for i in its if i['code'] == 'vm_start_hookscript_on_datastore']
+    assert (it['severity'], it['vmids'], it['count']) == ('warning', [101], 1)
+    assert 'a host that has the LUN outside the cluster can change it there' in it['message']
+    assert view['on_datastore'] == [101] and view['unguarded'] == [102] and G.public(view)['on_datastore'] == 1
+    assert not [i for i in its if i['code'] == 'vm_start_unguarded']
+    # VM 100 names the storage, which is not there, or is somebody else's
+    for storages, why in ((N.STORAGES, 'it is not there'),
+                          (N.STORAGES + [dict(SNIPPET_STORE, type='nfs')], 'not a directory storage')):
+        (it,) = [i for i in _items(storages=storages)[0] if i['code'] == 'vm_start_guard_storage']
+        assert it['vmids'] == [100] and why in it['message'], why
+    # without a VM that names it, or without the storage list, nothing to say
+    assert not [i for i in _items(guests=GUESTS[1:], storages=N.STORAGES)[0] if i['code'] == 'vm_start_guard_storage']
+    assert not [i for i in _items(storages=None)[0] if i['code'] == 'vm_start_guard_storage']
+
+
+def test_a_node_of_bundle_16_without_the_snippet_in_place_is_a_warning():
+    its, _u, _v = _items({2: {'vmlock': {'snippet': 'missing'}}, 3: {'vmlock': {'snippet': 'differs'}}})
+    got = {i['node']: i['message'] for i in its if i['code'] == 'vm_start_snippet_missing'}
+    assert sorted(got) == ['node2', 'node3']
+    assert got['node2'].startswith('The hookscript snippet of the VM start guard is not there on node2 '
+                                   '(/var/lib/pegaprox-ocfs2/hookscripts/snippets/pegaprox-ocfs2-vmlock.sh)')
+    assert 'is not the one of its node scripts on node3' in got['node3']
+    # node bundle 15 kept no snippet there; with the guard off nothing starts it anyway
+    old = {'conf_extra': {'bundle.conf': {'VERSION': '15'}}, 'vmlock': {'snippet': 'missing'}}
+    assert not [i for i in _items({2: old})[0] if i['code'] == 'vm_start_snippet_missing']
+    assert not [i for i in _items({2: {'vmlock': {'snippet': 'missing'}}}, guard=False)[0]
+                if i['code'] == 'vm_start_snippet_missing']
 
 
 def test_a_vm_on_two_nodes_is_critical_and_a_migration_is_not():
@@ -637,7 +756,8 @@ def test_a_node_of_an_older_bundle_is_left_to_scripts_outdated_and_an_unread_par
 def test_the_codes_have_their_titles_and_the_look_the_switch(db):
     titles, infos = H.titles(), H.info_titles()
     for code in ('vm_runs_twice', 'vm_start_unguarded', 'vm_start_guard_not_running', 'vm_start_guard_waiting',
-                 'vm_start_guard_differs'):
+                 'vm_start_guard_differs', 'vm_start_hookscript_on_datastore', 'vm_start_guard_storage',
+                 'vm_start_snippet_missing'):
         assert code in titles, code
     assert {'vm_start_own_hookscript', 'vm_start_guard_off'} <= set(infos)
     from _ocfs2_flows import db_domain

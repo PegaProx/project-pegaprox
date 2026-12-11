@@ -17,6 +17,10 @@ that start a holder in the background, wait for its READY like a start job, and 
     writes the conflict down and logs it, and stops or kills nothing
   * only the VM's own images on a PegaProx datastore count
   * the snippet starts a VM where the guard is missing or fails; GUARD=0 makes all of it nothing
+  * the reconcile keeps the snippet on the node, in /var/lib/pegaprox-ocfs2/hookscripts/snippets
+    (the storage pegaprox-snippets), and writes it again wherever it is not the one of the node
+    scripts, only where root alone can change the directory; never on a datastore. The copy
+    node bundle 15 put on a datastore goes once no VM config names it, a foreign file stays
 
 MK Dec 2026
 """
@@ -56,7 +60,7 @@ STORAGE_CFG = '''dir: local
 
 dir: ocfsdata
 \tpath /mnt/pve/ocfsdata
-\tcontent images,snippets
+\tcontent images
 \tis_mountpoint yes
 \tshared 1
 
@@ -65,7 +69,9 @@ dir: ocfsbase
 \tcontent images
 \tshared 1
 '''
-SNIPPET_AT = f'{DS}/snippets/{F.SNIPPET}'
+SNIPPET_AT = F.SNIPPET_PATH.lstrip('/')
+# where node bundle 15 kept it
+OLD_AT = f'{DS}/snippets/{F.SNIPPET}'
 
 
 class Node(ScriptNode):
@@ -487,44 +493,87 @@ def test_a_holder_that_cannot_start_lets_the_vm_start_and_says_so(nodes):
                           'next reconcile adopts it within a minute\n')
 
 
-def test_the_reconcile_puts_the_snippet_on_the_datastores_and_keeps_one_it_did_not_write(nodes):
+def test_the_reconcile_keeps_the_snippet_on_the_node_and_never_on_a_datastore(nodes):
     a, _b = nodes
     out = a.vmlock('reconcile')
     assert out.returncode == 0, out.stderr
-    assert out.stdout == 'pegaprox-ocfs2-vmlock: the hookscript snippet is on ocfsdata now\n'
-    with open(a.path(SNIPPET_AT), 'rb') as fh, open(os.path.join(PKG, F.SNIPPET), 'rb') as src:
-        assert fh.read() == src.read()
+    assert out.stdout == ('pegaprox-ocfs2-vmlock: the hookscript snippet is in place in '
+                          '/var/lib/pegaprox-ocfs2/hookscripts/snippets now\n')
+    with open(os.path.join(PKG, F.SNIPPET), 'rb') as src:
+        text = src.read()
+    assert open(a.path(SNIPPET_AT), 'rb').read() == text
     assert stat.S_IMODE(os.stat(a.path(SNIPPET_AT)).st_mode) == 0o755
-    assert stat.S_IMODE(os.stat(a.path(f'{DS}/snippets')).st_mode) == 0o755
-    assert sorted(os.listdir(a.path(f'{DS}/snippets'))) == [F.SNIPPET]
+    for d in ('var/lib/pegaprox-ocfs2', 'var/lib/pegaprox-ocfs2/hookscripts', os.path.dirname(SNIPPET_AT)):
+        assert stat.S_IMODE(os.stat(a.path(d)).st_mode) == 0o755, d
+    assert os.listdir(a.path(os.path.dirname(SNIPPET_AT))) == [F.SNIPPET]
+    # nothing on the datastore, which a host outside the cluster can write
+    assert not os.path.exists(a.path(f'{DS}/snippets'))
     # the same once more says nothing
     assert a.vmlock('reconcile').stdout == ''
-    # one of an older bundle is replaced, one of a newer stays
+    assert a.vmlock('snippet').returncode == 0
+
+
+@pytest.mark.parametrize('how', ['changed', 'mode', 'link', 'newer'])
+def test_a_snippet_that_is_not_the_one_of_the_node_scripts_is_written_again(nodes, how):
+    a, _b = nodes
+    assert a.vmlock('snippet').returncode == 0
     with open(os.path.join(PKG, F.SNIPPET)) as fh:
         text = fh.read()
-    a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 15'), 0o755)
-    a.vmlock('snippet', 'ocfsdata')
-    assert a.read(SNIPPET_AT) == text
-    a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 17') + '# newer\n', 0o755)
-    assert a.vmlock('snippet', 'ocfsdata').returncode == 0
-    assert a.read(SNIPPET_AT).endswith('# newer\n')
-    # an admin's own file of that name stays, and the call says so
-    a.f(SNIPPET_AT, '#!/bin/sh\nexit 0\n', 0o755)
-    out = a.vmlock('snippet', 'ocfsdata')
-    assert out.returncode == 1 and 'was not written by PegaProx; it stays' in out.stdout
-    assert a.read(SNIPPET_AT) == '#!/bin/sh\nexit 0\n'
-    # a datastore that is not mounted here, or no datastore of PegaProx, gets none
-    assert a.vmlock('snippet', 'ocfsbase').returncode == 1
-    assert not os.path.exists(a.path('mnt/pve/ocfsbase/snippets'))
+    a.f('etc/keep', 'keep\n')
+    if how == 'changed':
+        a.f(SNIPPET_AT, text.replace('exit 0\n', 'touch /tmp/x; exit 0\n'), 0o755)
+    elif how == 'mode':
+        os.chmod(a.path(SNIPPET_AT), 0o777)
+    elif how == 'link':
+        os.unlink(a.path(SNIPPET_AT))
+        os.symlink(a.path('etc/keep'), a.path(SNIPPET_AT))
+    else:
+        # a newer bundle line is no reason to keep it: the node scripts say what runs
+        a.f(SNIPPET_AT, text.replace('node bundle 16', 'node bundle 17'), 0o755)
+    out = a.vmlock('snippet')
+    assert out.returncode == 0 and 'is in place' in out.stdout
+    assert not os.path.islink(a.path(SNIPPET_AT)) and a.read(SNIPPET_AT) == text
+    assert stat.S_IMODE(os.stat(a.path(SNIPPET_AT)).st_mode) == 0o755 and a.read('etc/keep') == 'keep\n'
 
 
 def test_no_snippet_into_a_directory_another_user_can_change(nodes):
     a, _b = nodes
-    dirs(a.path(f'{DS}/snippets'))
-    os.chmod(a.path(f'{DS}/snippets'), 0o777)
-    out = a.vmlock('snippet', 'ocfsdata')
-    assert out.returncode == 1 and 'no directory that root alone can change' in out.stdout
-    assert os.listdir(a.path(f'{DS}/snippets')) == []
+    hooks = os.path.dirname(os.path.dirname(SNIPPET_AT))
+    dirs(a.path(hooks))
+    os.chmod(a.path(hooks), 0o777)
+    out = a.vmlock('snippet')
+    assert out.returncode == 1 and ('/var/lib/pegaprox-ocfs2/hookscripts/snippets or a directory above it can be '
+                                    'changed by another user than root') in out.stdout
+    assert not os.path.exists(a.path(SNIPPET_AT))
+
+
+def test_the_copy_of_bundle_15_on_a_datastore_goes_once_no_vm_names_it(nodes):
+    a, _b = nodes
+    with open(os.path.join(PKG, F.SNIPPET)) as fh:
+        old = fh.read().replace('node bundle 16', 'node bundle 15')
+    a.f(OLD_AT, old, 0o755)
+    conf = 'etc/pve/nodes/node2/qemu-server/100.conf'
+    a.f(conf, f'cores: 2\nhookscript: ocfsdata:snippets/{F.SNIPPET}\nscsi0: ocfsdata:100/vm-100-disk-0.qcow2\n')
+    out = a.vmlock('reconcile')
+    assert out.returncode == 0 and a.read(OLD_AT) == old, out.stdout
+    # a snapshot that still names it keeps it too: a rollback brings the line back
+    a.f(conf, f'cores: 2\n\n[before]\nhookscript: ocfsdata:snippets/{F.SNIPPET}\n')
+    a.vmlock('reconcile')
+    assert os.path.exists(a.path(OLD_AT))
+    a.f(conf, f'cores: 2\nhookscript: {F.HOOKSCRIPT}\n')
+    out = a.vmlock('reconcile')
+    assert out.stdout == ('pegaprox-ocfs2-vmlock: the hookscript snippet an older node bundle wrote onto ocfsdata is '
+                          'gone, no VM names it any more\n')
+    assert not os.path.exists(a.path(f'{DS}/snippets'))
+    # a file of that name without the bundle line is not PegaProx's
+    a.f(OLD_AT, '#!/bin/sh\nexit 0\n', 0o755)
+    a.vmlock('reconcile')
+    assert a.read(OLD_AT) == '#!/bin/sh\nexit 0\n'
+    # without /etc/pve nothing tells who names it
+    a.f(OLD_AT, old, 0o755)
+    shutil.rmtree(a.path('etc/pve/nodes'))
+    a.vmlock('reconcile')
+    assert a.read(OLD_AT) == old
 
 
 def _unit(name):
@@ -541,7 +590,8 @@ def test_the_reconcile_runs_at_boot_and_every_minute_and_outlives_nothing_it_sta
     u = _unit('pegaprox-ocfs2-vmlock.service')
     assert u['ExecStart'] == ['/usr/lib/pegaprox/ocfs2-vmlock reconcile'] and u['Type'] == ['oneshot']
     assert u['ConditionPathExists'] == ['/etc/pegaprox/ocfs2/domain.conf'] and 'WantedBy' not in u
-    # it writes the snippets on the datastores and the state in /run: no strict
+    # it writes the snippet in /var/lib/pegaprox-ocfs2, takes the old copy off a datastore and
+    # writes the state in /run: no strict
     assert u['ProtectSystem'] == ['full'] and u['NoNewPrivileges'] == ['yes']
     t = _unit('pegaprox-ocfs2-vmlock.timer')
     assert t['OnBootSec'] == ['1min'] and t['OnUnitActiveSec'] == ['1min'] and t['WantedBy'] == ['timers.target']

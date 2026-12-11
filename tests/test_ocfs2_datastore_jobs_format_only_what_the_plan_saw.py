@@ -64,7 +64,7 @@ def test_a_new_datastore_is_formatted_mounted_probed_and_its_storage_comes_last(
         assert f'UUID={uuid}' in node.files[F.datastore_conf_path('ocfsnew')]
         assert node.units['pegaprox-ocfs2@ocfsnew.service'][0] == 'enabled'
     assert _storage(env, 'ocfsnew') == {'storage': 'ocfsnew', 'type': 'dir', 'path': '/mnt/pve/ocfsnew',
-                                        'content': 'images,snippets', 'is_mountpoint': 'yes', 'shared': 1,
+                                        'content': 'images', 'is_mountpoint': 'yes', 'shared': 1,
                                         'preallocation': 'metadata', 'format': 'qcow2', 'nodes': 'node1,node2,node3'}
     calls = [c[1] for c in env.c.calls]
     storage_at = calls.index('POST /storage')
