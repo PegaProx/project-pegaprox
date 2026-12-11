@@ -78,15 +78,24 @@ failed migration.
 A boot disk left on SATA or on the controller of the source can be moved to VirtIO SCSI later
 with the runbook below.
 
-Windows 11 and Windows Server 2025 do not boot from VirtIO SCSI before that one boot: with the
-two-stage boot off and a VirtIO SCSI controller (picked, or the preset of the preparation in the
-guest), the wizard warns on its Hardware step and the dry run warns in the review. Neither stops
-the migration. Keep PVSCSI (`pvscsi`) for the first boot then, or leave the two-stage boot on.
+Windows 11 and Windows Server 2025 do not boot from VirtIO SCSI before that one boot. With the
+two-stage boot off (and not Live Mirror) and the boot disk on VirtIO SCSI, the wizard warns on
+its Hardware step and the dry run warns in the review:
+
+- Without the preparation in the guest, keep PVSCSI (`pvscsi`) for the first boot, or leave the
+  two-stage boot on.
+- With the preparation in the guest, leave the two-stage boot on. PVSCSI is no way out there:
+  the preparation uninstalls the ESXi guest tools, which bring the pvscsi driver. With the SCSI
+  controller on auto the migration is refused (the API answers 400, a bulk run fails that
+  guest), since auto would pick VirtIO SCSI single; a controller picked by hand is warned about
+  and not refused.
 
 Over the API: `install_virtio_drivers` (absent = on for Windows, false = off),
 `two_stage_boot` (absent or null = the rule above, false = off, true is refused where it
-cannot run), `virtio_iso_path`, `allow_package_install`. The dry run answers
-`windows_prep` and `two_stage` with what will happen.
+cannot run), `virtio_iso_path`, `allow_package_install`. `guest_prep: true` with `scsihw`
+absent or `auto` is refused for a Windows 11 / Server 2025 guest whose boot disk is on SCSI when
+the two-stage boot is off (`two_stage_boot: false` or `agent: false`), except with Live Mirror.
+The dry run answers `windows_prep` and `two_stage` with what will happen.
 
 ## Move a Windows 11 / Server 2025 boot disk to VirtIO SCSI
 
