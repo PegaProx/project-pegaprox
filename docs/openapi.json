@@ -3131,7 +3131,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry"
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry where the cluster list shows it to the caller, else the answer names no entry"
           }
         },
         "summary": "Add a new cluster",
@@ -3157,7 +3157,7 @@
         "x-pegaprox-permissions": [
           "cluster.add"
         ],
-        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name}, when the\nProxmox VE cluster is configured already: told by its cluster id (PVE 9.3+)."
+        "description": "MK Dec 2026 - 409 cluster_already_added, with existing_cluster {id, name} where the\ncluster list shows the caller that entry, when the Proxmox VE cluster is configured\nalready: told by its cluster id (PVE 9.3+)."
       }
     },
     "/api/clusters/{cluster_id}/config/export": {
@@ -3279,7 +3279,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry, or CLUSTER_PAUSED: the cluster is paused, resume it first"
+            "description": "cluster_already_added: the Proxmox VE cluster is configured already, told by its cluster id (PVE 9.3+); existing_cluster {id, name} names the entry where the cluster list shows it to the caller, else the answer names no entry, or CLUSTER_PAUSED: the cluster is paused, resume it first"
           }
         },
         "summary": "Re-configure cluster credentials. Requires re-authentication. (#256) Keeps same cluster_id so VM ACLs, replication jobs etc. stay intact.",
@@ -3315,7 +3315,7 @@
         "x-pegaprox-permissions": [
           "cluster.config"
         ],
-        "description": "MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under\nanother entry, 409 CLUSTER_PAUSED while the cluster is paused."
+        "description": "MK Dec 2026 - 409 cluster_already_added when it points at a cluster configured under\nanother entry (existing_cluster where the caller sees that entry), 409 CLUSTER_PAUSED\nwhile the cluster is paused."
       }
     },
     "/api/clusters/{cluster_id}/pause": {
@@ -16675,7 +16675,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for what only root@pam may set); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
           },
           "404": {
             "description": "Cluster not found"
@@ -16691,7 +16691,7 @@
           }
         },
         "summary": "Create a new VM on a node",
-        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'\n('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each\ndisk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403\nTENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free\none of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add\nthat failed after the create comes back in 'warnings'. Without an HA group, a node whose\ncreate takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the\ncluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview\nruns the same checks.\n\nGeneral options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,\nelse 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),\n'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),\n'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'\n(whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.\n\nCD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive; PVE checks Sys.Console\non / for its connection) or none; without it an 'iso' given is used. 'efi_disk' false\nleaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type\npattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the\nVM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out\nas cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).\n\nDisk options, on the first disk as disk_<name> and on each of 'additional_disks' as\n<name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'\n(io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),\n'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).\n'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the\nnode (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and\ntakes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403\nMISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any\nquota where that size cannot be read.\n\nCPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'\n(0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),\n'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it goes through a root@pam\nlogin of the cluster or is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server\n9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,\nVirtIO NIC only), 'net_mtu' 1 or 576 to 65520.",
+        "description": "A value that Proxmox VE would not read as that value (a size that is no number of GiB, a\nstorage, bridge, MAC, VLAN or ISO in another format, a format the storage does not take)\nis a 400 with code INVALID_CREATE and, where it is about one, the body field in 'field'\n('disk_size', 'additional_disks[1].size'). The tenant quota counts every new volume: each\ndisk, the EFI and TPM volumes. A VM ID outside the caller's tenant range is a 403\nTENANT_VMID_RANGE (field vmid); without a VM ID a caller with a range gets the lowest free\none of it (409 TENANT_VMID_RANGE when there is none). ha_enabled needs ha.config; an HA add\nthat failed after the create comes back in 'warnings'. Without an HA group, a node whose\ncreate takes ha-managed gets ha-managed=1, and for that PVE checks Sys.Console on / for the\ncluster's connection (its user or API token), as on its HA routes. POST .../qemu/preview\nruns the same checks.\n\nGeneral options of both create routes: 'pool' (a pool the cluster lists; needs pool.assign,\nelse 403 MISSING_PERMISSION; PVE checks VM.Allocate on the pool for its connection),\n'tags' (a list, or a string split on ';', ',' and blanks; pve-tag each, 64 at most),\n'description' (8192 characters at most), 'startup_order', 'startup_up', 'startup_down'\n(whole seconds, only the parts given), 'protection'. 'name' is a DNS name, empty: vm-<id>.\n\nCD and system: 'cd_mode' iso (needs 'iso'), cdrom (the node's drive, for administrators\nonly, else 400 INVALID_CREATE with field cd_mode; PVE checks Sys.Console on / for its\nconnection, not for the caller) or none; without it an 'iso' given is used. 'efi_disk' false\nleaves an OVMF VM without efidisk0. 'bios', 'ostype' are PVE's enums, 'machine' its type\npattern, 'vga' a bare display type, 'cpu' a CPU model name; 'cpu_flags' maps the\nVM-specific flags of qemu-server (aes, nested-virt, pcid, ...) to '+' or '-' and goes out\nas cpu=<type>,flags=+a;-b (nested-virt needs qemu-server 9.0.27 on the node).\n\nDisk options, on the first disk as disk_<name> and on each of 'additional_disks' as\n<name>: 'ro' (SCSI and VirtIO Block), 'backup' and 'replicate' (false: =0), 'aio'\n(io_uring, native, threads), 'mbps_rd', 'mbps_wr' (MB/s from 1, three decimals),\n'iops_rd', 'iops_wr' (from 10) and their '<limit>_max' bursts (need the limit, at least it).\n'disk_import_from' / 'import_from' fills the disk from an image of an import storage of the\nnode (storage:import/name.qcow2, .raw or .vmdk, never a path or a guest's volume) and\ntakes no size: it goes out as <storage>:0,import-from=<image>. It needs storage.view (403\nMISSING_PERMISSION) and counts in the tenant quota at the image's size, as more than any\nquota where that size cannot be read.\n\nCPU, memory and NIC: 'vcpus' (1 to sockets x cores, the total sends nothing), 'cpulimit'\n(0 to 128, two decimals, 0 sends nothing), 'cpuunits' (1 to 10000, 100 sends nothing),\n'cpu_affinity' (host CPUs like 0,5,8-11; root@pam only on PVE: it needs vm.config besides\nvm.create, else 403 MISSING_PERMISSION, and goes through a root@pam login of the cluster\nor is a 403 PVE_ROOT_REQUIRED with 'reason'), 'allow_ksm' false (allow-ksm=0, qemu-server\n9.0.30 on the node), 'net_none' (no net0, none in the boot order), 'net_queues' (1 to 64,\nVirtIO NIC only), 'net_mtu' 1 or 576 to 65520.",
         "parameters": [
           {
             "name": "cluster_id",
@@ -16974,7 +16974,7 @@
                   },
                   "cd_mode": {
                     "type": "string",
-                    "description": "the CD drive: an ISO, the node's drive, or no media; left out, iso when an ISO is given",
+                    "description": "the CD drive: an ISO, the node's drive (administrators only), or no media; left out, iso when an ISO is given",
                     "enum": [
                       "iso",
                       "cdrom",
@@ -17342,7 +17342,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for what only root@pam may set); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
           },
           "404": {
             "description": "Cluster not found"
@@ -17358,7 +17358,7 @@
           }
         },
         "summary": "Create a new container on a node",
-        "description": "The body needs a root password ('password', 5 characters or more) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root\npassword is set.\nValues are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant\nquota counts the rootfs and every mount point. Feature flags other than nesting, and any\nflag of a privileged container, go through a root@pam login of the cluster or are a 403\nPVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add comes back in 'warnings'.\nWithout an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that\nPVE checks Sys.Console on / for the cluster's connection, as on the VM create.\nPOST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and\n'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.\n\nContainer options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);\n'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,\nnoatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',\n'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',\n'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.\n'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),\n'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'\n(addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).",
+        "description": "The body needs a root password ('password', 5 characters or more) or an SSH public key\n('ssh_public_keys', or 'ssh_key'), else 400 INVALID_CREATE. With only a key no root\npassword is set.\nValues are checked as on the VM create (400, INVALID_CREATE, with 'field') and the tenant\nquota counts the rootfs and every mount point. Feature flags other than nesting, and any\nflag of a privileged container, need vm.config besides vm.create (else 403\nMISSING_PERMISSION, as on PUT .../lxc/<vmid>/features) and go through a root@pam login of\nthe cluster or are a 403 PVE_ROOT_REQUIRED. ha_enabled needs ha.config; a failed HA add\ncomes back in 'warnings'.\nWithout an HA group, a node whose create takes ha-managed gets ha-managed=1, and for that\nPVE checks Sys.Console on / for the cluster's connection, as on the VM create.\nPOST .../lxc/preview runs the same checks. 'pool', 'tags', 'description', 'startup_*' and\n'protection' as on the VM create; 'hostname' (or 'name') is a DNS name, empty: ct-<id>.\n\nContainer options: 'cpulimit' (0 to 8192, two decimals), 'cpuunits' (1 to 10000);\n'rootfs_quota', 'rootfs_acl' ('', 1, 0), 'rootfs_mountoptions' (discard, lazytime,\nnoatime, nosuid), 'rootfs_replicate'; per mount point 'ro', 'quota', 'acl',\n'mountoptions' (also nodev, noexec), 'replicate' beside 'path' (unique), 'backup',\n'idmap', 'keepattrs'. A quota needs a privileged container on a storage other than ZFS.\n'net_name' (eth0), 'net_host_managed' (pve-container 6.0.15 on the node, no SLAAC),\n'mknod' (root@pam, as keyctl and fuse), 'dns_domain' (DNS names), 'dns_servers'\n(addresses, joined with spaces), 'ssh_public_keys' (one OpenSSH key a line, 64 KiB).",
         "parameters": [
           {
             "name": "cluster_id",
@@ -17783,7 +17783,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for what only root@pam may set); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
           },
           "404": {
             "description": "Cluster not found"
@@ -18079,7 +18079,7 @@
                   },
                   "cd_mode": {
                     "type": "string",
-                    "description": "the CD drive: an ISO, the node's drive, or no media; left out, iso when an ISO is given",
+                    "description": "the CD drive: an ISO, the node's drive (administrators only), or no media; left out, iso when an ISO is given",
                     "enum": [
                       "iso",
                       "cdrom",
@@ -18447,7 +18447,7 @@
             "description": "Not authenticated"
           },
           "403": {
-            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
+            "description": "Insufficient permissions; code MISSING_PERMISSION with 'required' (vm.start for start, ha.config for ha_enabled, pool.assign for pool, storage.view for an import, vm.config for what only root@pam may set); code TENANT_VMID_RANGE (field vmid); a tenant quota that blocks, with 'quota'; code PVE_ROOT_REQUIRED with 'reason' (token, not_root, no_password) for what only root@pam may set; or the caller does not reach the whole cluster"
           },
           "404": {
             "description": "Cluster not found"
@@ -35079,7 +35079,7 @@
           }
         },
         "summary": "Check a Windows login for the preparation in the running guest",
-        "description": "MK Nov 2026 - body {guest_user, guest_password}. One login attempt in the guest over the ESXi\nguest operations per call (never retried: a wrong password tried in a loop locks the\naccount), at most 15 per caller in 5 minutes over all guests and 5 per caller and guest\n(429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored, logged\nor audited.",
+        "description": "MK Nov 2026 - body {guest_user, guest_password}. One login attempt in the guest over the ESXi\nguest operations per call (never retried: a wrong password tried in a loop locks the\naccount), at most 15 per caller in 5 minutes over all guests and 5 per caller and guest\n(429). Answers {ok, tools_running, windows, error}. Nothing of the body is stored. A check\nthat tried the login and failed is audited (vmware.guest_login.failed) with the caller, the\nguest and the account name tried, never the password: unaudited, the route was a way to\ntry Windows passwords against the guests unseen.",
         "parameters": [
           {
             "name": "vmware_id",
