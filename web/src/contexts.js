@@ -41,12 +41,20 @@
         // Whatever goes wrong here counts as no lock, the server holds the line anyway.
         const NO_UI_LOCK = { layout: '', language: '', admins: false };
         // LW Nov 2026 - the redesign can be pinned as well (UI_LAYOUT_LOCKS of api/helpers.py)
-        const UI_LOCK_LAYOUTS = ['modern', 'corporate', 'corporate-redesigned', 'cloud'];
+        const UI_LOCK_LAYOUTS = ['modern', 'corporate-redesigned', 'cloud'];
+
+        // LW Dec 2026 - classic Corporate is gone with 1.6, its accounts and its lock went to the
+        // redesign on the server (current_ui_layout in core/db.py). A 'corporate' that still
+        // comes along (a lock kept in this browser, an older server) is read the same way here
+        const RETIRED_LAYOUTS = { corporate: 'corporate-redesigned' };
+        const currentUiLayout = (l) => RETIRED_LAYOUTS[l] || l;
+        const withCurrentLayout = (u) => (u && RETIRED_LAYOUTS[u.ui_layout]) ? { ...u, ui_layout: RETIRED_LAYOUTS[u.ui_layout] } : u;
 
         function cleanUiLock(d) {
             if (!d || typeof d !== 'object') return null;
+            const layout = currentUiLayout(d.layout);
             return {
-                layout: UI_LOCK_LAYOUTS.includes(d.layout) ? d.layout : '',
+                layout: UI_LOCK_LAYOUTS.includes(layout) ? layout : '',
                 language: SUPPORTED_LANGS.includes(d.language) ? d.language : '',
                 admins: d.admins === true,
             };
@@ -391,7 +399,7 @@
         function lockedTheme(theme, u, lockedLayout, defaultTheme) {
             if (lockedLayout === 'cloud') return 'cloud';
             // LW Nov 2026 - a pinned Corporate Redesigned wears the Corporate palette as well
-            if ((lockedLayout === 'corporate' || lockedLayout === 'corporate-redesigned') && theme !== 'system') {
+            if (lockedLayout === 'corporate-redesigned' && theme !== 'system') {
                 let light = false;
                 try { light = localStorage.getItem('corp-theme') === 'light'; } catch (_) {}
                 return light ? 'corporateLight' : 'corporateDark';
@@ -563,12 +571,13 @@
                                 return;
                             }
                             const lock = await lockLoad;
+                            const me = withCurrentLayout(d.user);
                             // before setUser: an exempt admin's dashboard opens in their own language
                             setLockRole(d.user?.role || '');
                             defaultThemeRef.current = d.default_theme || '';
                             // before the session id, so the dashboard's first look already knows
                             setFederationOn(d.federation_enabled === true);
-                            setUser(d.user);
+                            setUser(me);
                             setIsAuthenticated(true);
                             // NS: Get session_id from response for WebSocket auth
                             if (d.session_id) {
@@ -600,12 +609,12 @@
                                 // the local toggle; reading corp-theme here would turn "follow my
                                 // desktop" into whatever the toggle was last set to.
                                 // LW Oct 2026 - corporate-redesigned is Corporate underneath, same palettes
-                                if ((d.user?.ui_layout === 'corporate' || d.user?.ui_layout === 'corporate-redesigned') && userTheme !== 'system') {
+                                if (me?.ui_layout === 'corporate-redesigned' && userTheme !== 'system') {
                                     const isLight = localStorage.getItem('corp-theme') === 'light';
                                     userTheme = isLight ? 'corporateLight' : 'corporateDark';
                                 }
                             } catch (_) {}
-                            userTheme = lockedTheme(userTheme, d.user, lockedLayoutFor(lock, d.user), d.default_theme);
+                            userTheme = lockedTheme(userTheme, me, lockedLayoutFor(lock, me), d.default_theme);
                             console.log('[Theme] checkSession - Server theme:', d.user?.theme, 'Default:', d.default_theme, 'Using:', userTheme);
                             if (userTheme && PEGAPROX_THEMES[userTheme]) {
                                 applyTheme(userTheme);
@@ -692,10 +701,11 @@
                             return { success: false, portal_only: true };
                         }
                         const lock = await lockLoad;
+                        const me = withCurrentLayout(data.user);
                         setLockRole(data.user?.role || '');
                         defaultThemeRef.current = data.default_theme || '';
                         setFederationOn(data.federation_enabled === true);
-                        setUser(data.user);
+                        setUser(me);
                         setIsAuthenticated(true);
                         // NS: Keep session_id in memory for WebSocket auth
                         if (data.session_id) {
@@ -712,12 +722,12 @@
                         // NS: Apply user's theme (with fallback to default)
                         let userTheme = data.user?.theme || data.default_theme || 'proxmoxDark';
                         try {
-                            if ((data.user?.ui_layout === 'corporate' || data.user?.ui_layout === 'corporate-redesigned') && userTheme !== 'system') {
+                            if (me?.ui_layout === 'corporate-redesigned' && userTheme !== 'system') {
                                 const isLight = localStorage.getItem('corp-theme') === 'light';
                                 userTheme = isLight ? 'corporateLight' : 'corporateDark';
                             }
                         } catch (_) {}
-                        userTheme = lockedTheme(userTheme, data.user, lockedLayoutFor(lock, data.user), data.default_theme);
+                        userTheme = lockedTheme(userTheme, me, lockedLayoutFor(lock, me), data.default_theme);
                         console.log('[Theme] Login - Server theme:', data.user?.theme, 'Default:', data.default_theme, 'Using:', userTheme);
                         if (userTheme && PEGAPROX_THEMES[userTheme]) {
                             applyTheme(userTheme);
@@ -769,7 +779,7 @@
                                 ...currentUser,
                                 theme: data.theme,
                                 language: data.language,
-                                ui_layout: data.ui_layout,
+                                ui_layout: currentUiLayout(data.ui_layout),
                                 taskbar_auto_expand: data.taskbar_auto_expand,
                                 sidebar_show_vmid: data.sidebar_show_vmid,
                                 layout_chosen: data.layout_chosen
@@ -955,13 +965,13 @@
         function useLayout() {
             const { user, layoutLock } = useAuth();
             // a pinned layout (#1189) wins over the user's own, which stays stored
-            const layout = layoutLock || user?.ui_layout || 'modern';
+            const layout = currentUiLayout(layoutLock || user?.ui_layout || 'modern');
             // LW Oct 2026 - Corporate Redesigned is Corporate plus a scoped skin:
             // every isCorporate branch stays, the body keeps data-layout="corporate" and
-            // gets data-corp-variant on top. A corporate lock gives plain 'corporate' here,
-            // a corporate-redesigned lock the redesign
+            // gets data-corp-variant on top.
+            // LW Dec 2026 - classic Corporate is gone (1.6), so Corporate is the redesign alone
             const isCorpRedesigned = layout === 'corporate-redesigned';
-            const isCorporate = layout === 'corporate' || isCorpRedesigned;
+            const isCorporate = isCorpRedesigned;
             // NS 2026-06-05 — Cloud skin (Preview). Third layout alongside modern/corporate.
             const isCloud = layout === 'cloud';
 

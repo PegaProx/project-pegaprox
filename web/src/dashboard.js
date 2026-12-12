@@ -15564,11 +15564,6 @@
             const [showTaskBar, setShowTaskBar] = useState(true);  // localStorage.getItem('showTaskBar') !== 'false'
             const [actionLoading, setActionLoading] = useState({});
             const [warningBannerDismissed, setWarningBannerDismissed] = useState(false);
-            // LW Nov 2026 - classic Corporate only gets fixes from now on. The bar under its header
-            // says so until it is closed in this browser, the header button stays
-            const [corpClassicNoticeClosed, setCorpClassicNoticeClosed] = useState(() => {
-                try { return localStorage.getItem('corp-classic-notice') === 'closed'; } catch (_) { return false; }
-            });
             // LW Nov 2026 - the kind and severity the alert strip of Corporate Redesigned opens the Timeline with
             const [crTimelinePick, setCrTimelinePick] = useState(null);
             // LW: Feb 2026 - corporate sidebar resize
@@ -22837,23 +22832,6 @@
                     )}
                 </div>
             );
-            // not under a pinned Corporate: the server refuses the switch there (#1189)
-            const offerCorpRedesigned = isCorporate && !isCorpRedesigned && !layoutLocked;
-            // the palette stays, the redesign is Corporate underneath. useLayout paints it again
-            // for the new layout from corp-theme, so a 'system' choice survives the switch
-            const switchToCorpRedesigned = async () => {
-                const result = await updatePreferences({ ui_layout: 'corporate-redesigned' });
-                if (result.success) addToast(`${t('layoutStyle')}: ${t('layoutCorporateRedesigned')}`, 'success');
-                else addToast(result.error || t('saveError'), 'error');
-            };
-            const hdrCorpSwitch = offerCorpRedesigned && (
-                <button type="button" data-corp-switch="" onClick={switchToCorpRedesigned}
-                    className="flex items-center gap-1 px-2 py-0.5 rounded border border-proxmox-border text-[12px] text-gray-300 hover:text-white hover:border-proxmox-orange/50 transition-colors whitespace-nowrap"
-                    title={t('corpClassicSwitchTitle')}>
-                    {t('layoutCorporateRedesigned')}
-                    <Icons.ArrowRight className="w-3.5 h-3.5" />
-                </button>
-            );
             const hdrThemeToggle = isCorporate && (
                 <button
                     onClick={() => {
@@ -22881,7 +22859,7 @@
                         // user's own layout: the stored theme is that layout's and would
                         // paint it in a Corporate palette once the lock is lifted. The
                         // pinned Corporate goes by corp-theme in this browser anyway.
-                        if (layoutLocked && user?.ui_layout !== 'corporate' && user?.ui_layout !== 'corporate-redesigned') return;
+                        if (layoutLocked && user?.ui_layout !== 'corporate-redesigned') return;
                         fetch(`${API_URL}/user/preferences`, {
                             method: 'PUT', credentials: 'include',
                             headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
@@ -23265,8 +23243,6 @@
                                     {/* NS: Global Search - now with tag search + ctrl+k, LW: fixed width in corporate */}
                                     {hdrSearch}
 
-                                    {hdrCorpSwitch}
-                                    
                                     {/* light/dark toggle for corporate */}
                                     {hdrThemeToggle}
 
@@ -23351,26 +23327,6 @@
                             <CrAlertStrip clusters={clusters} status={allClusterMetrics} selectedId={selectedCluster?.id || null}
                                 nodes={clusterMetrics} sideData={sidebarClusterData} haAlerts={nodeAlerts} live={wsConnected} nav={crTaskNav} />
                         </CrBoundary>
-                    )}
-
-                    {offerCorpRedesigned && !corpClassicNoticeClosed && (
-                        <div className="corp-info-banner" data-corp-classic-notice="">
-                            <div className="flex items-center gap-2">
-                                <Icons.Info className="w-4 h-4 flex-shrink-0" />
-                                <span>{t('corpClassicDeprecated')}</span>
-                            </div>
-                            <div className="flex items-center gap-2 flex-shrink-0">
-                                <button type="button" className="corp-info-action" onClick={switchToCorpRedesigned}>
-                                    {t('corpClassicSwitchNow')}
-                                </button>
-                                <button type="button" className="corp-info-dismiss" onClick={() => {
-                                    setCorpClassicNoticeClosed(true);
-                                    try { localStorage.setItem('corp-classic-notice', 'closed'); } catch (_) {}
-                                }}>
-                                    {t('dismiss') || 'DISMISS'}
-                                </button>
-                            </div>
-                        </div>
                     )}
 
                     {/* LW: Feb 2026 - corporate warning banner */}
@@ -35557,9 +35513,8 @@
                                 {t('layoutSelectionDesc') || 'Choose your preferred interface style. You can change this anytime under My Profile \u2192 Layout Style.'}
                             </p>
 
-                            {/* LW Nov 2026 - Corporate Redesigned takes the place of classic Corporate, which
-                                only someone already on it still sees here */}
-                            <div className={`grid grid-cols-1 sm:grid-cols-2 ${user?.ui_layout === 'corporate' ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-4 mb-4`}>
+                            {/* LW Dec 2026 - Corporate Redesigned took the place of classic Corporate, which is gone with 1.6 */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 mb-4">
                                 {/* Modern */}
                                 <button
                                     onClick={() => pickLayout('modern')}
@@ -35587,40 +35542,6 @@
                                     </div>
                                 </button>
 
-                                {/* Corporate */}
-                                {user?.ui_layout === 'corporate' && (
-                                    <button
-                                        onClick={() => pickLayout('corporate')}
-                                        disabled={saving}
-                                        className={`p-4 rounded-xl border-2 transition-all hover:scale-[1.03] text-left ${
-                                            user?.ui_layout === 'corporate'
-                                                ? 'border-proxmox-orange ring-2 ring-proxmox-orange/30'
-                                                : 'border-proxmox-border hover:border-gray-500'
-                                        } disabled:opacity-60`}
-                                    >
-                                        <div className="h-20 rounded mb-3 relative overflow-hidden bg-proxmox-dark border border-proxmox-border">
-                                            <div className="absolute left-0 top-0 bottom-0 w-6 bg-proxmox-card border-r border-proxmox-border">
-                                                <div className="mt-2 ml-1.5 space-y-1">
-                                                    <div className="w-3 h-0.5 bg-gray-500" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                    <div className="w-3 h-0.5 bg-gray-500" />
-                                                    <div className="w-2.5 h-0.5 bg-gray-600 ml-1" />
-                                                </div>
-                                            </div>
-                                            <div className="absolute right-2 top-2 left-8 h-2.5 bg-proxmox-card border-b border-proxmox-border flex items-end gap-1.5 px-1">
-                                                <div className="w-4 h-0.5 bg-proxmox-orange" />
-                                                <div className="w-4 h-0.5 bg-gray-600" />
-                                                <div className="w-4 h-0.5 bg-gray-600" />
-                                            </div>
-                                            <div className="absolute right-2 top-6 left-8 bottom-2 bg-proxmox-card border border-proxmox-border" />
-                                        </div>
-                                        <div className="text-center">
-                                            <span className="text-sm font-medium text-white">{t('layoutCorporate') || 'Corporate'}</span>
-                                            <p className="text-xs text-gray-500 mt-0.5">{t('layoutCorporateDesc') || 'Enterprise style, dense'}</p>
-                                        </div>
-                                    </button>
-                                )}
                                 {/* LW Nov 2026 - Corporate Redesigned, offered from the first login on as under My Profile */}
                                 <button
                                     onClick={() => pickLayout('corporate-redesigned')}

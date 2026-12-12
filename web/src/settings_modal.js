@@ -4039,7 +4039,8 @@
                             trusted_proxies: data.trusted_proxies || '',
                             proxy_bind_address: data.proxy_bind_address || '',
                             default_theme: data.default_theme || 'proxmoxDark',
-                            ui_layout_lock: data.ui_layout_lock || '',
+                            // a pin on classic Corporate (an older server) is the redesign now
+                            ui_layout_lock: currentUiLayout(data.ui_layout_lock || ''),
                             ui_language_lock: data.ui_language_lock || '',
                             ui_lock_admins: data.ui_lock_admins === true,
                             login_background: data.login_background || '',
@@ -8454,11 +8455,8 @@
                                                 >
                                                     <option value="">{t('uiLockUsersChoose') || 'Users choose'}</option>
                                                     <option value="modern">{t('layoutModern') || 'Modern'}</option>
-                                                    {/* LW Nov 2026 - classic Corporate only while it is the pin, the redesign takes its place */}
-                                                    {serverSettings.ui_layout_lock === 'corporate' && (
-                                                        <option value="corporate">{t('layoutCorporate') || 'Corporate'}</option>
-                                                    )}
-                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it) */}
+                                                    {/* LW Nov 2026 - the redesign can be pinned too (ui_layout_lock takes it).
+                                                        LW Dec 2026 - and it is the only Corporate, classic Corporate is gone with 1.6 */}
                                                     <option value="corporate-redesigned">{t('layoutCorporateRedesigned')}</option>
                                                     <option value="cloud">Cloud ({t('preview') || 'Preview'})</option>
                                                 </select>
