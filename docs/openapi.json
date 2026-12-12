@@ -4420,6 +4420,46 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/guest-permissions": {
+      "get": {
+        "operationId": "clusters.get_guest_permissions_get",
+        "tags": [
+          "clusters"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "summary": "What the caller may do on the guests of a cluster, as the per-VM routes decide it",
+        "description": "Answer: {all: the permissions held on every guest the caller may view here, guests: {vmid:\nthe further ones held on that guest}}. A guest the caller may not view is not named. With\n?vmid=<id> (and ?type=qemu|lxc where it is known) only that guest: {vmid, permissions}.\nThe permissions are those of the guest routes: vm.start, vm.stop, vm.restart, vm.console,\nvm.config, vm.snapshot, vm.backup (backup now), vm.clone, vm.migrate, vm.delete. What a\nroute asks beyond the guest (the node a guest may go to, a quota) is the route's answer.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ]
+      }
+    },
     "/api/clusters/{cluster_id}/config": {
       "patch": {
         "operationId": "clusters.update_cluster_config_live_patch",
@@ -15869,9 +15909,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "What a migration of these guests inside the cluster would run into",
@@ -15904,9 +15941,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.migrate"
         ]
       }
     },

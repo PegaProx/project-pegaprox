@@ -13599,7 +13599,7 @@ def _scoped_guests(cluster_id, mgr, wanted, user):
 
 
 @bp.route('/api/clusters/<cluster_id>/migration-preflight', methods=['POST'])
-@require_auth(perms=['vm.migrate'])
+@require_auth()   # vm.migrate is asked of every guest named (_scoped_guests), a grant on it counts
 def migration_preflight_api(cluster_id):
     """What a migration of these guests inside the cluster would run into
 
@@ -13645,8 +13645,13 @@ def migration_preflight_api(cluster_id):
                                or not 2 <= parallel <= bulk.PARALLEL_MAX):
         return jsonify({'error': f'parallel is a number from 2 to {bulk.PARALLEL_MAX}'}), 400
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Dec 2026 - vm.migrate of the role as before, or a grant carrying it on every guest named
+    # (rbac.vm_grant_carries); which of them the caller reaches is _scoped_guests' question
+    from pegaprox.utils.rbac import vm_grant_carries
+    if not (has_permission(user, 'vm.migrate')
+            or all(vm_grant_carries(user, cluster_id, v, 'vm.migrate') for v in wanted)):
+        return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION', 'required': 'vm.migrate'}), 403
     if getattr(mgr, 'cluster_type', 'proxmox') == 'xcpng':
-        from pegaprox.utils.rbac import has_permission
         if not has_permission(user, 'xapi.vm.migrate'):
             return jsonify({'error': 'Permission denied: xapi.vm.migrate'}), 403
     _guests, refused = _scoped_guests(cluster_id, mgr, wanted, user)

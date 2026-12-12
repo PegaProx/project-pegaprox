@@ -29,7 +29,7 @@ ENDPOINTS = ('vms.create_snapshot_api', 'vms.delete_snapshot_api', 'vms.rollback
              'vms.migrate_check_api', 'vms.resize_vm_disk_api', 'vms.add_disk_api',
              'vms.remove_disk_api', 'vms.move_disk_api', 'vms.set_cdrom_api',
              'vms.add_network_api', 'vms.update_network_api', 'vms.remove_network_api',
-             'vms.toggle_network_link_api')
+             'vms.toggle_network_link_api', 'vms.migration_preflight_api')
 BACKUP = 'local:backup/vzdump-qemu-100-2026_12_01-00_00_00.vma.zst'
 
 
@@ -127,6 +127,24 @@ def test_a_grant_restores_over_its_guest_and_deletes_its_backup(rig):
     assert r.status_code == 200, r.get_data(as_text=True)
     r = rig.api.as_user(kim).delete(f'{VM}/backups/{BACKUP}')
     assert r.status_code == 200, r.get_data(as_text=True)
+
+
+def test_the_migration_preflight_asks_each_guest(rig, monkeypatch):
+    """The migrate dialog's preflight reads only: vm.migrate of the role, or a grant carrying it
+    on every guest named; a guest the role does not reach is the 400 of _scoped_guests."""
+    from pegaprox.core import preflight
+    asked = []
+    monkeypatch.setattr(preflight, 'intra', lambda cid, mgr, wanted, *a, **k: asked.append(wanted) or {})
+    vic = rig.seed.user('vic', role='viewer', tenant_id='t_own')
+    rig.seed.vm_acl(CLUSTER, 100, ['vic'])
+    wes = rig.seed.user('wes', role='viewer', tenant_id='t_own')
+    route = f'/api/clusters/{CLUSTER}/migration-preflight'
+
+    assert rig.api.as_user(vic).post(route, json={'vms': [100]}).status_code == 200
+    for who, vms in ((vic, [100, 101]), (wes, [100])):
+        r = rig.api.as_user(who).post(route, json={'vms': vms})
+        assert r.status_code == 403 and r.get_json().get('required') == 'vm.migrate', (vms, r.get_json())
+    assert asked == [[100]]
 
 
 def test_a_grant_restores_into_no_other_vmid(rig):

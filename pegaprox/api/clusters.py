@@ -2558,6 +2558,73 @@ def get_cluster_resources(cluster_id):
         return _whole_list_answer(cluster_id, all_resources, snapshot)
     return jsonify([vm for vm in all_resources if may_view(vm.get('vmid'), vm.get('type'))])
 
+
+# MK Dec 2026 - what the guest menus and buttons offer. They asked the account's global list,
+# and since a grant on a guest is enough on its routes (as in Proxmox VE) that list hid what an
+# ACL row or a pool grant lets an account do, and offered what a denial takes away. These are
+# the permissions of the per-VM routes; vm.backup stands for backup now (the role's
+# backup.create with it, or a grant carrying vm.backup on the guest).
+GUEST_ACTION_PERMS = ('vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot',
+                      'vm.backup', 'vm.clone', 'vm.migrate', 'vm.delete')
+
+
+@bp.route('/api/clusters/<cluster_id>/guest-permissions', methods=['GET'])
+@require_auth()
+def get_guest_permissions(cluster_id):
+    """What the caller may do on the guests of a cluster, as the per-VM routes decide it
+
+    Answer: {all: the permissions held on every guest the caller may view here, guests: {vmid:
+    the further ones held on that guest}}. A guest the caller may not view is not named. With
+    ?vmid=<id> (and ?type=qemu|lxc where it is known) only that guest: {vmid, permissions}.
+    The permissions are those of the guest routes: vm.start, vm.stop, vm.restart, vm.console,
+    vm.config, vm.snapshot, vm.backup (backup now), vm.clone, vm.migrate, vm.delete. What a
+    route asks beyond the guest (the node a guest may go to, a quota) is the route's answer.
+    """
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    if cluster_id not in cluster_managers:
+        return jsonify({'error': 'Cluster not found'}), 404
+    from pegaprox.utils.auth import build_authz_user
+    from pegaprox.utils.rbac import acts_as_admin, vm_grant_carries
+    user = build_authz_user(request.session['user'], request.session)
+    user['username'] = request.session['user']
+    by_role = has_permission(user, 'backup.create')
+
+    one = request.args.get('vmid')
+    if one is not None:
+        if not str(one).isdigit():
+            return jsonify({'error': 'vmid is a number'}), 400
+        vmid, kind = int(one), request.args.get('type') or None
+        if kind not in (None, 'qemu', 'lxc'):
+            return jsonify({'error': 'type is qemu or lxc'}), 400
+        if not user_can_access_vm(user, cluster_id, vmid, 'vm.view', kind):
+            return jsonify({'vmid': vmid, 'permissions': []})
+        held = [p for p in GUEST_ACTION_PERMS if user_can_access_vm(user, cluster_id, vmid, p, kind)
+                and (p != 'vm.backup' or by_role or vm_grant_carries(user, cluster_id, vmid, p, kind))]
+        return jsonify({'vmid': vmid, 'permissions': held})
+
+    if acts_as_admin(user):
+        return jsonify({'all': list(GUEST_ACTION_PERMS), 'guests': {}})
+    mgr = cluster_managers[cluster_id]
+    rows = mgr.get_vm_resources(max_age=6) if mgr.is_connected else []
+    if getattr(rows, 'unavailable', False):
+        rows = []
+    sees = user_vm_access(user, cluster_id, 'vm.view')
+    guests = [(r.get('vmid'), r.get('type')) for r in rows or []
+              if isinstance(r, dict) and r.get('vmid') is not None and sees(r.get('vmid'), r.get('type'))]
+    everywhere, per_guest = [], {}
+    for perm in GUEST_ACTION_PERMS:
+        may = user_vm_access(user, cluster_id, perm)
+        if getattr(may, 'everything', False) and (perm != 'vm.backup' or by_role):
+            everywhere.append(perm)
+            continue
+        for vmid, kind in guests:
+            if may(vmid, kind) and (perm != 'vm.backup' or by_role
+                                   or vm_grant_carries(user, cluster_id, vmid, perm, kind)):
+                per_guest.setdefault(str(vmid), []).append(perm)
+    return jsonify({'all': everywhere, 'guests': per_guest})
+
 # NS: Feb 2026 - SECURITY: explicit allowlist prevents mass assignment attacks
 # Password/key changes must go through dedicated endpoints with their own auth
 # MK: also keeps 'sort_order' out because that was causing issues with drag-and-drop
