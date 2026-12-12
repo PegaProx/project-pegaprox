@@ -15921,7 +15921,24 @@
                     if (timer) clearTimeout(timer);
                 }
             }, [getAuthHeaders]);
-            
+
+            // LW Dec 2026 - what the account may do on each guest of a cluster, as the per-VM check
+            // of the guest routes decides it: an ACL row or a pool grant counts there, a denial of the
+            // account wins (GET .../guest-permissions). The guest menu asks it; until a cluster's
+            // answer is here, and for an entry that reaches beyond the guest, the account's own list
+            const [guestPerms, setGuestPerms] = useState({});
+            const guestPermsAt = useRef({});
+            const loadGuestPerms = React.useCallback(async (cid, maxAge = 30000) => {
+                if (!cid || Date.now() - (guestPermsAt.current[cid] || 0) < maxAge) return;
+                guestPermsAt.current[cid] = Date.now();
+                const res = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/guest-permissions`);
+                if (!res || !res.ok) return;
+                const body = await res.json().catch(() => null);
+                if (body && Array.isArray(body.all) && body.guests && typeof body.guests === 'object') {
+                    setGuestPerms(prev => ({ ...prev, [cid]: { all: body.all, guests: body.guests } }));
+                }
+            }, [authFetch]);
+
             // Keep ref in sync with state
             // NS: this is a hack for the websocket callback closure issue
             // NS: Reset ref IMMEDIATELY when cluster changes to prevent cross-cluster data leaks
@@ -15929,6 +15946,16 @@
                 // First update the ref synchronously
                 selectedClusterRef.current = selectedCluster;
             }, [selectedCluster]);
+
+            // the selected cluster's guest permissions, and those of the cluster a guest menu opens in
+            // when they are older than half a minute (another site's cluster: its site decides there)
+            useEffect(() => {
+                if (selectedCluster && !selectedCluster.fed) loadGuestPerms(selectedCluster.id, 0);
+            }, [selectedCluster?.id, loadGuestPerms]);
+            useEffect(() => {
+                const cid = ctxMenu && ctxMenu.type === 'vm' && ctxMenu.target ? ctxMenu.target._clusterId : null;
+                if (cid && !(allClusters || []).find(c => c.id === cid && c.fed)) loadGuestPerms(cid);
+            }, [ctxMenu, loadGuestPerms]);
 
             // LW Nov 2026 - linked mode: another site opens one of this site's clusters here with
             // ?cluster=<id> (fedSiteHref). Taken once, when the clusters have loaded, and dropped
@@ -22285,6 +22312,8 @@
                         items.push({
                             perm: 'vm.config',
                             label: t('fixQemuArgs') || 'Fix QEMU args (after disk-bus change)',
+                            // QEMU args are root@pam's on PVE: the route keeps asking the role
+                            beyond: true,
                             icon: <Icons.Wrench className="w-3.5 h-3.5" />,
                             onClick: async () => {
                                 // LW #424 - the args: line PVE writes here blocks live- and
@@ -22313,7 +22342,7 @@
 
                     // cross-cluster only if multiple clusters
                     if (allClusters.length > 1) {
-                        items.push({ perm: 'vm.migrate', label: t('crossClusterMigrate') || 'Cross-Cluster', icon: <Icons.Globe className="w-3.5 h-3.5" />, onClick: () => {
+                        items.push({ perm: 'vm.migrate', label: t('crossClusterMigrate') || 'Cross-Cluster', beyond: true, icon: <Icons.Globe className="w-3.5 h-3.5" />, onClick: () => {
                             if (isCorporate) { setDashCrossClusterVm(vm); }
                             else { selectAndNav(); setPendingVmAction({ vm, action: 'crossCluster' }); }
                         }});
@@ -22402,6 +22431,15 @@
             // menu where this instance opens consoles, and a serving member does so with its
             // leader away too, while can() keeps only the reading permissions then.
             const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));
+            // LW Dec 2026 - an entry of a guest asks what the account may do on that guest (guestPerms),
+            // the standby rule as above; beyond: it reaches past the guest (another cluster), where the
+            // account's own list still decides, as it does until the cluster's answer is here
+            const guestAllows = (vm) => (i) => {
+                const gp = vm && guestPerms[vm._clusterId];
+                if (!i.perm || i.beyond || !gp || !CR_GUEST_PERMS.includes(i.perm)) return menuAllows(i);
+                const has = gp.all.includes(i.perm) || (gp.guests[String(vm.vmid)] || []).includes(i.perm);
+                return has && (i.console || !haReadOnly || haReadPermission(i.perm));
+            };
             const buildContextMenuItems = (type, target) => {
                 // LW Nov 2026 - linked mode: for another site's cluster, node, pool or guest an entry
                 // also asks what that site lets the account do there
@@ -22411,11 +22449,12 @@
                 // here); an entry that only leads to the site (here) is this site's
                 const siteAllows = (i) => i.here ? menuAllows(i) : (!i.perm || siteCan(i.perm, { fed: site }));
                 const raw = buildContextMenuItemsRaw(type, target);
-                const kept = site ? raw.filter(siteAllows) : raw.filter(menuAllows);
+                const allows = site ? siteAllows : type === 'vm' ? guestAllows(target) : menuAllows;
+                const kept = raw.filter(allows);
                 const out = [];
                 for (const item of kept) {
                     if (item.submenu) {
-                        const sub = site ? item.submenu.filter(siteAllows) : item.submenu.filter(menuAllows);
+                        const sub = item.submenu.filter(allows);
                         if (!sub.length) continue;          // no children left, drop the parent
                         out.push({ ...item, submenu: sub });
                         continue;

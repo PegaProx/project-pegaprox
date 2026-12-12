@@ -77,15 +77,42 @@
             return 'unknown';
         }
 
-        function crVmCan() {
+        // the permissions of the guest routes: the server decides them per guest
+        const CR_GUEST_PERMS = ['vm.start', 'vm.stop', 'vm.restart', 'vm.console', 'vm.config', 'vm.snapshot',
+                                'vm.backup', 'vm.clone', 'vm.migrate', 'vm.delete'];
+
+        // LW Dec 2026 - what the account may do on this guest, as the per-VM check of its routes
+        // decides it: an ACL row or a pool grant counts, a denial wins (GET .../guest-permissions).
+        // null until it is read, and where it cannot be: the account's own list decides then
+        function useCrVmGuestPerms(authFetch, clusterId, vm) {
+            const [got, setGot] = useState(null);
+            const vmid = vm && vm.vmid != null ? String(vm.vmid) : '';
+            const kind = vm && (vm.type === 'qemu' || vm.type === 'lxc') ? vm.type : '';
+            useEffect(() => {
+                let live = true;
+                setGot(null);
+                if (!authFetch || !clusterId || !vmid) return undefined;
+                const q = `vmid=${encodeURIComponent(vmid)}${kind ? `&type=${kind}` : ''}`;
+                Promise.resolve(authFetch(`${API_URL}/clusters/${encodeURIComponent(clusterId)}/guest-permissions?${q}`))
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(b => { if (live && b && Array.isArray(b.permissions)) setGot(b.permissions); })
+                    .catch(() => {});
+                return () => { live = false; };
+            }, [authFetch, clusterId, vmid, kind]);
+            return got;
+        }
+
+        // guest: the answer of useCrVmGuestPerms, for a view of one guest
+        function crVmCan(guest) {
             const { user, isAdmin, haReadOnly } = useAuth();
             return useMemo(() => {
                 const list = Array.isArray(user && user.permissions) ? user.permissions : [];
-                const holds = (p) => !!isAdmin || list.includes(p);
+                const own = (p) => !!isAdmin || list.includes(p);
+                const holds = (p) => (Array.isArray(guest) && CR_GUEST_PERMS.includes(p) ? guest.includes(p) : own(p));
                 // what changes something: never on a read-only standby (#625)
                 const can = (p) => (!haReadOnly || haReadPermission(p)) && holds(p);
                 return { holds, can };
-            }, [user, isAdmin, haReadOnly]);
+            }, [user, isAdmin, haReadOnly, guest]);
         }
 
         // --- the health of the guest ----------------------------------------------
@@ -382,9 +409,9 @@
         }
 
         function CrVmHealth({ vm, clusterId, kind, isQemu, isRunning, acts, authFetch, guestInfo, agentRead, config, lockInfo, lockRead,
-                              haRead, onHaChanged, backupStatus, backupFor, onMigrate, onTimeline, openConfig, open }) {
+                              haRead, onHaChanged, backupStatus, backupFor, onMigrate, onTimeline, openConfig, open, guestPerms }) {
             const { t } = useTranslation();
-            const { holds, can } = crVmCan();
+            const { holds, can } = crVmCan(guestPerms);
             const perm = { backup: holds('backup.view'), migrate: holds('vm.migrate'), config: can('vm.config'), ha: acts && can('ha.config'),
                            drift: holds('admin.audit') || holds('node.maintenance') };
             const [rr, setRr] = useState({ state: 'idle' });
@@ -854,9 +881,9 @@
             return Number.isFinite(n) && n > 0 ? crBytes(n * 1024 * 1024) : null;
         }
 
-        function CrVmHardware({ vm, isQemu, kind, config, onOpen, locked }) {
+        function CrVmHardware({ vm, isQemu, kind, config, onOpen, locked, guestPerms }) {
             const { t } = useTranslation();
-            const { can } = crVmCan();
+            const { can } = crVmCan(guestPerms);
             const may = can('vm.config');
             const ok = config && config.state === 'ok';
             const cfg = ok ? config.body : {};
@@ -1124,6 +1151,7 @@
             const { isQemu, isRunning, clusterId } = p;
             const fresh = useCrVmLiveRow(p.vm, clusterId);
             const vm = useMemo(() => (fresh ? { ...p.vm, hastate: fresh.hastate, lock: fresh.lock } : p.vm), [p.vm, fresh]);
+            const guestPerms = useCrVmGuestPerms(p.authFetch, clusterId, p.vm);
             // LW Nov 2026 - a lock the guest list gained or lost since the read asks the lock route again,
             // so the line and Unlock follow it (the read on open alone was only fresh then)
             const rowLock = vm.lock ? String(vm.lock) : '';
@@ -1170,12 +1198,14 @@
                     <CrVmHealth vm={vm} clusterId={clusterId} kind={p.kind} isQemu={isQemu} isRunning={isRunning} acts={p.acts} authFetch={p.authFetch}
                         guestInfo={p.guestInfo} agentRead={p.agentRead} config={p.config} lockInfo={p.lockInfo} lockRead={p.lockRead}
                         haRead={p.haRead} onHaChanged={p.onHaChanged} backupStatus={p.backupStatus} backupFor={p.backupFor}
-                        onMigrate={p.acts ? p.onMigrate : null} onTimeline={p.onTimeline} openConfig={openConfig} open={p.open} />
+                        onMigrate={p.acts ? p.onMigrate : null} onTimeline={p.onTimeline} openConfig={openConfig} open={p.open}
+                        guestPerms={guestPerms} />
                     <CrVmSparks isRunning={isRunning} metrics={p.metrics} />
                     <CrVmFilesystems vm={vm} clusterId={clusterId} kind={p.kind} authFetch={p.authFetch} isQemu={isQemu} isRunning={isRunning}
                         guestInfo={p.guestInfo} agentRead={p.agentRead} />
                     <div className="cr-vm-grid2">
-                        <CrVmHardware vm={vm} isQemu={isQemu} kind={p.kind} config={p.config} onOpen={openConfig} locked={!!lockedBy} />
+                        <CrVmHardware vm={vm} isQemu={isQemu} kind={p.kind} config={p.config} onOpen={openConfig} locked={!!lockedBy}
+                            guestPerms={guestPerms} />
                         <div className="cr-vm-col">
                             <CrVmRelated vm={vm} clusterId={clusterId} clusterName={p.clusterName} config={p.config} nav={p.nav} haRes={haRes} />
                             {isQemu && isRunning && <CrVmAgentInfo guestInfo={p.guestInfo} agentRead={p.agentRead} />}
