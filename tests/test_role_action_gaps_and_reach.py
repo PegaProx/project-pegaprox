@@ -10,7 +10,8 @@ import json
 import pytest
 
 from test_role_action_matrix import (  # noqa: F401  (estate is a fixture)
-    CLUSTER, KNOWN_GAPS, N, VM_ACTIONS, _Reply, _manager, estate, expected, run_cell)
+    CLUSTER, GUEST, KNOWN_GAPS, N, QEMU_ONLY, VM_ACTIONS, _Reply, _manager, estate, expected,
+    run_cell)
 
 
 # --- the known gaps --------------------------------------------------------------------
@@ -33,6 +34,8 @@ def test_no_role_does_anything_to_a_guest_out_of_its_reach(api, db, estate, role
     wrong = []
     for vmid in foreign:
         for action in VM_ACTIONS:
+            if action in QEMU_ONLY and GUEST[vmid]['type'] != 'qemu':
+                continue
             got, text = run_cell(api, db, estate, action, role, vmid=vmid)
             if got != N:
                 wrong.append(f'{action} on {vmid}: {got} - {text}')

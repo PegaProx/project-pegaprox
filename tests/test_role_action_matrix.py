@@ -157,6 +157,22 @@ EXPECTED = {
     'migrate':           (Y,   Y,   Y,   Y,   N,   N,    N,    Y,    N,     N,   N,    N, N, Y,   N, N),
     'clone':             (Y,   Y,   Y,   Y,   N,   N,    N,    Y,    N,     Y,   Y,    N, N, Y,   Y, N),
     'config_write':      (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    # the migrate dialog's read; where the guest may go is the move's own question
+    'migrate_check':     (Y,   Y,   Y,   Y,   N,   N,    N,    Y,    N,     Y,   Y,    N, N, Y,   Y, N),
+    # backup.restore / backup.delete of the role and vm.backup of the guest, or a grant
+    # carrying vm.backup on the guest alone
+    'backup_restore':    (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, Y),
+    'backup_delete':     (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, Y),
+    # the hardware of the guest is its config
+    'disk_resize':       (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'disk_add':          (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'disk_move':         (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'disk_remove':       (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'cdrom':             (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'nic_add':           (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'nic_update':        (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'nic_link':          (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
+    'nic_remove':        (Y,   Y,   Y,   Y,   N,   N,    Y,    Y,    Y,     Y,   Y,    N, N, Y,   Y, N),
     'settings_read':     (Y,   N,   N,   N,   N,   N,    N,    N,    N,     N,   N,    N, N, N,   N, N),
     'settings_write':    (Y,   N,   N,   N,   N,   N,    N,    N,    N,     N,   N,    N, N, N,   N, N),
     'users_list':        (ALL, TENANT, TENANT, N, N, N,  N,    N,    N,     N,   N,    N, N, N,   N, N),
@@ -204,6 +220,15 @@ class _PveSession:
         self.calls.append(('POST', url))
         if url.endswith('/vzdump'):
             return _Reply(200, 'UPID:pve1:vzdump')
+        # a restore is a create on the node from the backup
+        if url.endswith(('/qemu', '/lxc')):
+            return _Reply(200, 'UPID:pve1:qmrestore')
+        return _Reply(404)
+
+    def delete(self, url, **kw):
+        self.calls.append(('DELETE', url))
+        if '/storage/local/content/' in url:
+            return _Reply(200)
         return _Reply(404)
 
     def hit(self, method, tail):
@@ -231,6 +256,11 @@ def _manager(api):
         create_container={'success': True, 'vmid': 301, 'data': 'UPID:pve1:create'},
         get_node_summary={'node': 'pve2', 'status': 'online'},
         get_node_syslog=[{'n': 1, 't': 'a line'}],
+        **{name: dict(ok, message='done') for name in (
+            'resize_vm_disk', 'add_disk', 'remove_disk', 'move_disk', 'set_cdrom', 'add_network',
+            'update_network', 'remove_network', 'toggle_network_link')},
+        # the migrate dialog's read: a guest without snapshots
+        _api_get=_Reply(200, []),
     )
     m.is_connected = True
     m.host, m.api_port = 'pve.test', 8006
@@ -250,6 +280,10 @@ def _vm_path(vmid, tail=''):
 
 def _ids(key):
     return lambda body: {row.get(key) for row in body}
+
+
+def _backup_of(vmid):
+    return f"local:backup/vzdump-{GUEST[vmid]['type']}-{vmid}-2026_12_01-00_00_00.vma.zst"
 
 
 VM_BODY = {'vmid': 300, 'name': 'newvm', 'cores': 1, 'sockets': 1, 'memory': 512}
@@ -306,6 +340,33 @@ ACTIONS = {
               lambda m, db, r: m.clone_vm.called, None),
     'config_write': ('put', lambda v: _vm_path(v, '/config'), {'description': 'set here'},
                      lambda m, db, r: m.update_vm_config.called, None),
+    'migrate_check': ('get', lambda v: _vm_path(v, '/migrate-check'), None,
+                      lambda m, db, r: m._api_get.called, None),
+    # over the guest itself, from a backup of it
+    'backup_restore': ('post', lambda v: _vm_path(v, '/backups/restore'),
+                       lambda v: {'volid': _backup_of(v), 'storage': 'local'},
+                       lambda m, db, r: m.session.hit('POST', '/qemu') or m.session.hit('POST', '/lxc'),
+                       None),
+    'backup_delete': ('delete', lambda v: _vm_path(v, f'/backups/{_backup_of(v)}'), None,
+                      lambda m, db, r: any(k == 'DELETE' for k, _ in m.session.calls), None),
+    'disk_resize': ('put', lambda v: _vm_path(v, '/resize'), {'disk': 'scsi0', 'size': '+1G'},
+                    lambda m, db, r: m.resize_vm_disk.called, None),
+    'disk_add': ('post', lambda v: _vm_path(v, '/disks'), {'storage': 'local', 'size': '8'},
+                 lambda m, db, r: m.add_disk.called, None),
+    'disk_move': ('post', lambda v: _vm_path(v, '/disks/scsi0/move'), {'storage': 'local', 'delete': False},
+                  lambda m, db, r: m.move_disk.called, None),
+    'disk_remove': ('delete', lambda v: _vm_path(v, '/disks/scsi1'), None,
+                    lambda m, db, r: m.remove_disk.called, None),
+    'cdrom': ('put', lambda v: _vm_path(v, '/cdrom'), {'iso': None},
+              lambda m, db, r: m.set_cdrom.called, None),
+    'nic_add': ('post', lambda v: _vm_path(v, '/networks'), {'bridge': 'vmbr0'},
+                lambda m, db, r: m.add_network.called, None),
+    'nic_update': ('put', lambda v: _vm_path(v, '/networks/net0'), {'bridge': 'vmbr0'},
+                   lambda m, db, r: m.update_network.called, None),
+    'nic_link': ('put', lambda v: _vm_path(v, '/networks/net0/link'), {'link_down': True},
+                 lambda m, db, r: m.toggle_network_link.called, None),
+    'nic_remove': ('delete', lambda v: _vm_path(v, '/networks/net1'), None,
+                   lambda m, db, r: m.remove_network.called, None),
     'settings_write': ('post', lambda v: '/api/settings/server', {'password_min_length': 11},
                        lambda m, db, r: _min_length() == 11, None),
     'user_create': ('post', lambda v: '/api/users', NEW_USER,
@@ -322,7 +383,11 @@ assert set(ACTIONS) == set(EXPECTED), set(ACTIONS) ^ set(EXPECTED)
 VM_ACTIONS = [a for a in ACTIONS if a in (
     'vm_status', 'config_read', 'snapshot_list', 'start', 'stop', 'shutdown', 'reboot', 'reset',
     'suspend', 'resume', 'console', 'snapshot_create', 'snapshot_rollback', 'snapshot_delete',
-    'backup_now', 'migrate', 'clone', 'config_write', 'vm_delete')]
+    'backup_now', 'migrate', 'clone', 'config_write', 'migrate_check', 'backup_restore',
+    'backup_delete', 'disk_resize', 'disk_add', 'disk_move', 'disk_remove', 'cdrom', 'nic_add',
+    'nic_update', 'nic_link', 'nic_remove', 'vm_delete')]
+# a container has no route for these
+QEMU_ONLY = {'cdrom'}
 
 
 def _min_length():
@@ -384,8 +449,11 @@ def run_cell(api, db, clients, action, role, vmid=None):
     """(what the cell came to, the answer it read it from)"""
     method, path, body, made_call, listed = ACTIONS[action]
     m = _manager(api)
+    target = vmid or TARGET[role]
+    if callable(body):
+        body = body(target)
     kw = {'json': body} if body is not None else {}
-    r = getattr(clients[role], method)(path(vmid or TARGET[role]), **kw)
+    r = getattr(clients[role], method)(path(target), **kw)
     text = f'{r.status_code} {r.get_data(as_text=True)[:160]}'
     called = made_call(m, db, r)
     if r.status_code in (401, 403):

@@ -26,7 +26,7 @@ from pegaprox.core.db import get_db
 from pegaprox.utils.auth import (require_auth, load_users, validate_session, build_authz_user,
                                  resolve_authz_user)
 from pegaprox.utils.audit import log_audit
-from pegaprox.utils.rbac import user_can_access_vm, get_user_permissions, get_user_clusters
+from pegaprox.utils.rbac import user_can_access_vm, get_user_permissions, get_user_clusters, has_permission
 
 
 def _require_vm_access(cluster_id, vmid, perm, vm_type=None):
@@ -48,6 +48,19 @@ def _xapi_refusal(cluster_id, user, perm):
     if missing:
         return jsonify({'error': f'Permission denied: {missing}'}), 403
     return None
+
+
+def _role_or_grant(user, cluster_id, vmid, role_perm, vm_perm, vm_type=None):
+    """The 403 of a route whose role permission is another name than the one a grant on the
+    guest carries (backup now, restore, backup delete: backup.* of the role, vm.backup of the
+    guest), else None. MK Dec 2026 - the role keeps what it was asked before; an ACL row or a
+    pool grant carrying vm_perm on this guest is enough without it, as on the routes whose
+    two names are one. The per-VM check after it still decides the guest."""
+    from pegaprox.utils.rbac import vm_grant_carries
+    if has_permission(user, role_perm) or vm_grant_carries(user, cluster_id, vmid, vm_perm, vm_type):
+        return None
+    return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                    'required': role_perm}), 403
 from pegaprox.utils.realtime import broadcast_sse, broadcast_action, push_immediate_update, hold_websocket
 from pegaprox.core.config import save_config
 from pegaprox.api.helpers import get_connected_manager, check_cluster_access, register_task_user, safe_error, parse_pve_error, scope_vm_rows, require_unconfined, caller_is_scoped
@@ -1796,11 +1809,9 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
     # MK Dec 2026 - the role needs backup.create on top, as before. An ACL row or a pool grant
     # carrying vm.backup on this guest is enough without it: it was asked after the role
     # permission only, and never for an account whose role has none
-    from pegaprox.utils.rbac import has_permission, vm_grant_carries
-    if not (has_permission(user, 'backup.create')
-            or vm_grant_carries(user, cluster_id, vmid, 'vm.backup', vm_type)):
-        return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
-                        'required': 'backup.create'}), 403
+    denied = _role_or_grant(user, cluster_id, vmid, 'backup.create', 'vm.backup', vm_type)
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
     
@@ -1843,7 +1854,7 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/restore', methods=['POST'])
-@require_auth(perms=['backup.restore'])
+@require_auth()
 def restore_vm_backup(cluster_id, node, vm_type, vmid):
     """Restore a VM from backup
     
@@ -1867,12 +1878,24 @@ def restore_vm_backup(cluster_id, node, vm_type, vmid):
     
     # MK: Check pool permission for vm.backup
     user = build_authz_user(request.session.get('user', ''), request.session)
+    data = request.json or {}
+    target_vmid = data.get('target_vmid', vmid)  # default: restore to same vmid
+    # MK Dec 2026 - backup.restore of the role as before, or a grant carrying vm.backup on this
+    # guest for a restore over the guest itself. Into another VMID it is a new guest, which no
+    # grant on this one reaches: that keeps asking the role
+    if str(target_vmid) == str(vmid):
+        denied = _role_or_grant(user, cluster_id, vmid, 'backup.restore', 'vm.backup', vm_type)
+    elif not has_permission(user, 'backup.restore'):
+        denied = jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                          'required': 'backup.restore'}), 403
+    else:
+        denied = None
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
-    
-    data = request.json or {}
+
     volid = data.get('volid')
-    target_vmid = data.get('target_vmid', vmid)  # default: restore to same vmid
     target_storage = data.get('storage', '')
     start_after = data.get('start', False)
     
@@ -2318,7 +2341,7 @@ def restore_backup_file(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/<path:volid>', methods=['DELETE'])
-@require_auth(perms=['backup.delete'])
+@require_auth()
 def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
     """Delete a specific backup
 
@@ -2329,6 +2352,10 @@ def delete_vm_backup(cluster_id, node, vm_type, vmid, volid):
         return err
     # LW Feb 2026 - check VM-level backup permission
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # backup.delete of the role, or a grant carrying vm.backup on the guest (_role_or_grant)
+    denied = _role_or_grant(user, cluster_id, vmid, 'backup.delete', 'vm.backup', vm_type)
+    if denied:
+        return denied
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
     # sec (private disclosure Sep 2026 — audit): authorize the SOURCE backup, not only the URL vmid —
@@ -8152,7 +8179,9 @@ def set_lxc_features(cluster_id, node, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/resize', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+# the per-VM check of the disk, CD-ROM and NIC routes below asks the role and the guest's
+# grants alike (see create_snapshot_api)
+@require_auth()
 def resize_vm_disk_api(cluster_id, node, vm_type, vmid):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8296,7 +8325,7 @@ def _add_disk_problem(vm_type, cfg):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def add_disk_api(cluster_id, node, vm_type, vmid):
     """Add a disk to VM or container"""
     ok, err = check_cluster_access(cluster_id)
@@ -8359,7 +8388,7 @@ def add_disk_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>', methods=['DELETE'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
     """Remove disk from VM - boot order cleanup is now handled in remove_disk method"""
     ok, err = check_cluster_access(cluster_id)
@@ -8399,7 +8428,7 @@ def remove_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/disks/<disk_id>/move', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8455,7 +8484,7 @@ def move_disk_api(cluster_id, node, vm_type, vmid, disk_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/qemu/<int:vmid>/cdrom', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def set_cdrom_api(cluster_id, node, vmid):
     """Set or eject CD-ROM"""
     ok, err = check_cluster_access(cluster_id)
@@ -8517,7 +8546,7 @@ def set_cdrom_api(cluster_id, node, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks', methods=['POST'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def add_network_api(cluster_id, node, vm_type, vmid):
     """Add a network interface"""
     ok, err = check_cluster_access(cluster_id)
@@ -8543,7 +8572,7 @@ def add_network_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def update_network_api(cluster_id, node, vm_type, vmid, net_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8569,7 +8598,7 @@ def update_network_api(cluster_id, node, vm_type, vmid, net_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>', methods=['DELETE'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8594,7 +8623,7 @@ def remove_network_api(cluster_id, node, vm_type, vmid, net_id):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/networks/<net_id>/link', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+@require_auth()
 def toggle_network_link_api(cluster_id, node, vm_type, vmid, net_id):
     """Toggle network link_down state - simulates cable unplug
     
@@ -13315,7 +13344,8 @@ def node_shell_websocket_proxy(ws, cluster_id, node):
 
 # Migration API Routes
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate', methods=['POST'])
-@require_auth(perms=['vm.migrate'])
+# vm.migrate is the per-VM check's; where the guest may go is helpers.require_guest_node's
+@require_auth()
 def migrate_vm_api(cluster_id, node, vm_type, vmid):
     """Migrate a VM or container to another node"""
     ok, err = check_cluster_access(cluster_id)
@@ -13412,7 +13442,7 @@ _MIG_SNAPSHOTS_LISTED = 50
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate-check', methods=['GET'])
-@require_auth(perms=['vm.migrate'])
+@require_auth()
 def migrate_check_api(cluster_id, node, vm_type, vmid):
     """The snapshots of a guest and its local volumes, for the warnings of the migrate dialog"""
     ok, err = check_cluster_access(cluster_id)

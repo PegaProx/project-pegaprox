@@ -7626,9 +7626,6 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "Proxmox VE refused the restore over a guest the backup is not of (code IDENTITY_MISMATCH), or an OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED), or no target storage was named while one of them is"
           }
@@ -7687,9 +7684,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "backup.restore"
         ]
       }
     },
@@ -7858,9 +7852,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Delete a specific backup",
@@ -7916,9 +7907,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "backup.delete"
         ]
       }
     },
@@ -13263,9 +13251,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -13320,9 +13305,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13502,9 +13484,6 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "A new disk lands on an OCFS2 datastore at its fill limit, a preallocated one would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           },
@@ -13565,9 +13544,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13586,9 +13562,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Remove disk from VM - boot order cleanup is now handled in remove_disk method",
@@ -13642,9 +13615,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13663,9 +13633,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           },
           "409": {
             "description": "An OCFS2 datastore of the target is at its fill limit, a copy would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
@@ -13734,9 +13701,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13755,9 +13719,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Set or eject CD-ROM",
@@ -13805,9 +13766,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13826,9 +13784,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Add a network interface",
@@ -13884,9 +13839,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -13905,9 +13857,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -13970,9 +13919,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       },
       "delete": {
@@ -13989,9 +13935,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -14044,9 +13987,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -14065,9 +14005,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Toggle network link_down state - simulates cable unplug",
@@ -14132,9 +14069,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -15737,9 +15671,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Migrate a VM or container to another node",
@@ -15795,9 +15726,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.migrate"
         ]
       }
     },
@@ -15816,9 +15744,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "The snapshots of a guest and its local volumes, for the warnings of the migrate dialog",
@@ -15864,9 +15789,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.migrate"
         ]
       }
     },
