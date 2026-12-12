@@ -18852,7 +18852,7 @@
                         }, 5 * 60 * 1000);  // 5 minutes
                     };
                     
-                    eventSource.onmessage = (event) => {
+                    const onFrame = (event) => {
                         // NS May 2026 — track last-message-at for the watchdog
                         lastSseMessageAt.current = Date.now();
                         try {
@@ -19180,6 +19180,10 @@
                             console.error('SSE message error:', e);
                         }
                     };
+                    // LW Dec 2026 - one render per frame. Outside a React event each state set of a
+                    // frame rendered the whole page on its own, a resources frame twice and a metrics
+                    // frame three times, and both come about once a second
+                    eventSource.onmessage = (event) => ReactDOM.unstable_batchedUpdates(() => onFrame(event));
                     
                     eventSource.onerror = (error) => {
                         console.error('SSE error:', error);
