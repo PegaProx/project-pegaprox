@@ -1031,6 +1031,53 @@ def _periodic_audit_cleanup():
         cleanup_audit_log()
     except Exception as e:
         logging.debug(f"[AuditCleanup] background pass failed: {e}")
+    try:
+        gone = prune_resolved_incidents(_incident_retention_days())
+        if gone:
+            logging.info(f"[AlertHistory] {gone} resolved incident(s) past the retention removed")
+    except Exception as e:
+        logging.debug(f"[AlertHistory] prune failed: {e}")
+
+
+# MK Dec 2026 - a resolved incident stayed in active_alerts for good: every flap of a rule is a
+# row (and five index entries, about 520 B), so the table, the main database and its backups
+# grew for the life of the install. The open ones are what the alert views read, the
+# timeline reads the ended ones of the last 30 days at most. Those that ended before the audit
+# retention (audit_retention_days, 30 days at the least) go with the daily audit cleanup, in
+# slices off the hub.
+_INCIDENT_SLICE = 2000
+
+
+def _incident_retention_days():
+    from pegaprox.constants import AUDIT_RETENTION_DAYS
+    from pegaprox.core.db import get_db
+    try:
+        v = get_db().get_server_setting('audit_retention_days', None)
+        if v is not None:
+            return max(30, min(3650, int(v)))
+    except Exception:
+        pass
+    return max(30, int(AUDIT_RETENTION_DAYS))
+
+
+def prune_resolved_incidents(days):
+    """Delete the incidents that ended more than `days` ago, an open one never. Returns how
+    many went."""
+    from datetime import timedelta
+    from pegaprox.core import dbcrypto
+    from pegaprox.core.db import get_db
+    cutoff = (datetime.now() - timedelta(days=max(30, int(days)))).isoformat()
+    path = get_db().db_path
+    gone = 0
+    while True:
+        n = dbcrypto.run_off_hub(lambda conn: conn.execute(
+            "DELETE FROM active_alerts WHERE id IN (SELECT id FROM active_alerts "
+            "WHERE resolved_at IS NOT NULL AND resolved_at < ? LIMIT ?)",
+            (cutoff, _INCIDENT_SLICE)).rowcount, path, commit=True) or 0
+        gone += n
+        if n < _INCIDENT_SLICE:
+            return gone
+        time.sleep(0.1)
 
 
 _AUDIT_CHECKPOINT_INTERVAL = 60 * 60   # hourly
