@@ -11144,8 +11144,8 @@
                             disabled={flipDisabled || askOn || askOff}
                             className={`toggle-switch flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${on ? 'active' : ''}`} />
                     </div>
-                    <div className="flex items-start gap-2 text-xs text-yellow-300">
-                        <Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchExperimental')}</span>
+                    <div className="flex items-start gap-2 text-xs text-gray-400" data-fed-switch-stays>
+                        <Icons.AlertCircle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedSwitchStaysOn')}</span>
                     </div>
                     {forced && <p className="text-xs text-gray-400" data-fed-switch-forced>{fedFill(t('fedSwitchForced'), { value: on ? '1' : '0' })}</p>}
                     {!forced && on && blockers.length > 0 && (
@@ -11184,7 +11184,9 @@
                 </div>
             );
 
-            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled
+            // ---- disaster recovery: its own switch, refused off while a cluster is enrolled.
+            // LW Dec 2026 - no part of the federation any more, and the server refuses to switch it on:
+            // the card shows only where it is on from an earlier release, to wind it down there
             async function flipDr(value) {
                 setBusy('dr'); setDrError('');
                 const r = await fedSend('POST', 'dr', { enabled: value }, t('fedActionFailed'));
@@ -11199,7 +11201,7 @@
                 if (r.code !== 'AUTH') { setDrError(r.error); addToast(r.error, 'error'); }
             }
             const drBlocked = drOn && Array.isArray(dr.disable_blockers) && dr.disable_blockers.length > 0;
-            const drCard = on && dr && (
+            const drCard = on && dr && drOn && (
                 <div className={HA_GROUP_CARD} data-fed-dr={drOn ? 'on' : 'off'}>
                     <div className="flex items-start justify-between gap-3">
                         <div>
@@ -11216,7 +11218,7 @@
                             <Icons.Power className="w-3.5 h-3.5" />{busy === 'dr' ? t('fedWorking') : (drOn ? t('fedDrOff') : t('fedDrOn'))}
                         </button>
                     </div>
-                    {!drOn && <p className="text-xs text-yellow-300 flex items-start gap-2"><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrNote')}</span></p>}
+                    <p className="text-xs text-yellow-300 flex items-start gap-2" data-fed-dr-retired><Icons.AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" /><span>{t('fedDrRetired')}</span></p>
                     {dr.forced && <p className="text-xs text-gray-400" data-fed-dr-forced>{fedFill(t('fedDrForced'), { value: drOn ? '1' : '0' })}</p>}
                     {drBlocked && <p className="text-xs text-gray-400" data-fed-dr-blocked>{t('fedDrBlocked')}</p>}
                     {drError && <p className="text-sm text-red-300" role="alert" data-fed-dr-error>{drError}</p>}

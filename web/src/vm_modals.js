@@ -8509,6 +8509,14 @@
                             </div>
                         )}
 
+                        {/* LW Dec 2026 - linked mode: the coverage, storage, Ceph and update checks below read
+                            this site's clusters; the other sites' clusters in the counts above are checked at their site */}
+                        {!topologyOnly && clusters.some(c => c.fed) && (
+                            <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                                <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                            </p>
+                        )}
+
                         {!topologyOnly && clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}
 
                         {!topologyOnly && clusters.length > 0 && <StorageOverview clusters={clusters} />}
@@ -8960,6 +8968,13 @@
                                 </table>
                             </div>
                         </div>
+                    )}
+
+                    {/* LW Dec 2026 - linked mode: what the checks below read is this site's */}
+                    {clusters.some(c => c.fed) && (
+                        <p className="text-xs text-gray-400 flex items-center gap-1.5" data-fed-overview-scope>
+                            <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                        </p>
                     )}
 
                     {clusters.length > 0 && <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />}

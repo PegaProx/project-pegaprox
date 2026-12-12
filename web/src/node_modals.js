@@ -6987,6 +6987,11 @@
                     setBmc(b);
                     if (b.configured) setBmcForm({ host: b.host || '', user: b.user || '', password: '********', verify_ssl: !!b.verify_ssl });
                     else setBmcForm({ host: '', user: '', password: '', verify_ssl: false });
+                } else if (r) {
+                    // LW Dec 2026 - linked mode: the BMC of another site's node is set at that site,
+                    // which refuses it here; its sentence stands in place of an empty form
+                    const b = await r.json().catch(() => null);
+                    if (b && b.code === 'FED_RELAY_RULE') setBmc({ refused: String(b.error || '') });
                 }
             };
             const loadRfConsent = async () => {
@@ -7226,7 +7231,10 @@
                                         )}
                                     </React.Fragment>
                                 )}
-                                {rfConsent.enabled && (
+                                {rfConsent.enabled && bmc && bmc.refused && (
+                                    <p className="text-[12px]" style={sub} data-bmc-refused>{bmc.refused}</p>
+                                )}
+                                {rfConsent.enabled && !(bmc && bmc.refused) && (
                                     <div className="space-y-2">
                                         <p className="text-[12px]" style={sub}>{t('redfishBmcHint') || 'BMC endpoint for this node. The password is stored encrypted and never shown again.'}</p>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

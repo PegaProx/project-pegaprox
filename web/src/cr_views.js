@@ -669,6 +669,12 @@
                             </div>
                             <CrRecentOps canAudit={canAudit} authFetch={authFetch} events={recentEvents} clusters={clusters}
                                 onOpen={openCluster} />
+                            {/* LW Dec 2026 - linked mode: what the checks below read is this site's */}
+                            {clusters.some(c => c.fed) && (
+                                <p className="text-xs flex items-center gap-1.5" style={{ color: 'var(--color-text-secondary)' }} data-fed-overview-scope>
+                                    <span className="flex" style={{zoom: 0.7}}><Icons.Globe /></span>{t('linkedOverviewScope')}
+                                </p>
+                            )}
                             <GuestsWithoutBackup clusters={clusters} onSelectVm={onSelectVm} />
                             <StorageOverview clusters={clusters} />
                             <CephOverview clusters={clusters} onOpen={openIn && openIn('datacenter', 'ceph')} />
