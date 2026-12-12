@@ -1,0 +1,461 @@
+"""The virtual IP card on the HA tab (#625), in the source and in the built bundle.
+
+The leader sets the address (Check runs every check and saves nothing, Save wants the
+password and the warnings ticked), a member reads it; every member row says whether it
+could hold the address and shows the one line of its install path that gives it the
+capabilities. The card renders in all three layouts without overflowing. The runtime tests
+drive web/index.html in headless Chromium against the fake server of test_ha_auto_ui.py,
+with PUT /api/ha/vip answered in the order of its checks in pegaprox/api/ha.py. They skip
+where Playwright is not installed.
+LW
+"""
+import copy
+import json
+import re
+import time
+
+import pytest
+
+from pegaprox.core import ha_vip
+from test_ha_auto_ui import _GroupServer
+from test_ha_ui import (  # noqa: F401  (browser is a fixture)
+    BASE, LANGS, PASSWORD, _App, _blocks, _classes, _iso_ago, _member, _open_ha, _open_ha_in, _read, _toasts,
+    _wait_for_toast, browser)
+
+OWN, B, C = 'a' * 32, 'b' * 32, 'c' * 32
+VIP = '192.0.2.100'
+MAC_A, MAC_B = '52:54:00:aa:00:10', '52:54:00:aa:00:11'
+EM_DASH = chr(0x2014)
+
+
+@pytest.fixture(scope='module')
+def modal():
+    return _read('web', 'src', 'settings_modal.js')
+
+
+@pytest.fixture(scope='module')
+def card(modal):
+    start = modal.index('function HaVipCard(')
+    return modal[start:modal.index('\n        // ═══', start)]
+
+
+@pytest.fixture(scope='module')
+def part(modal):
+    """Everything this slice adds: from its header to the card's end."""
+    start = modal.index('// LW Dec 2026 (#625) - the group\'s virtual IP')
+    return modal[start:modal.index('\n        // ═══', modal.index('function HaVipCard(', start))]
+
+
+def _keys(src):
+    keys = set(re.findall(r"'(haVip[A-Za-z0-9]+)'", src))
+    return sorted(keys)
+
+
+# -- source -------------------------------------------------------------------------------------
+
+def test_the_card_and_its_helpers_exist_once(modal):
+    for name in ('HaVipCard', 'HaVipFix', 'haVipLine', 'haVipConfig'):
+        assert modal.count(f'function {name}(') == 1, name
+
+
+def test_the_card_sits_after_who_leads_and_before_the_split_panel(modal):
+    cards = modal[modal.index('const groupCards = (leader) => {'):modal.index('if (!status) {')]
+    assert 'const vip = status.vip && typeof status.vip === \'object\'' in cards
+    assert "&& (leader || (status.vip.config && typeof status.vip.config === 'object')) && (" in cards
+    assert cards.index('<HaLeadCard') < cards.index('{vip}') < cards.index('{split && (')
+    # a removed instance shows none of the group's cards
+    assert cards.index('if (status.removed) return null;') < cards.index('const vip')
+
+
+def test_every_dialog_that_moves_the_lead_says_where_the_address_goes(modal):
+    assert "{confirmAction === 'promote' && haVipLine(t, status, 'promote')}" in modal
+    assert "(confirmAction === 'unpair' && role === 'active') || (confirmAction === 'remove' && members.length === 1)" in modal
+    assert "vipLine={memberEdit.what === 'leader' ? haVipLine(t, status, 'make_leader', auto) : null}" in modal
+    assert "vipLine={haVipLine(t, status, 'make_leader', auto)}" in modal
+    assert "{haVipLine(t, status, 'force')}" in modal
+    line = modal[modal.index('function haVipLine('):modal.index('function HaVipFix(')]
+    # only while the group has an address and it is switched on
+    assert 'const cfg = haVipConfig(status);' in line and 'if (!cfg) return null;' in line
+
+
+def test_the_requests_are_what_the_route_reads(card):
+    assert "haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'))" in card
+    assert "const payload = dry ? { ...body(), dry_run: true } : { ...body(), accept: ticked, ...(sso ? {} : { user_password: password }) };" in card
+    for key in ('enabled: form.enabled', 'v4: form.v4.trim()', 'v6: form.v6.trim()', 'hostname: form.hostname.trim()',
+                'announce_s:', 'interfaces: form.ifaces'):
+        assert key in card, key
+    api = _read('pegaprox', 'api', 'ha.py')
+    route = api[api.index("@bp.route('/api/ha/vip', methods=['PUT'])"):api.index("@bp.route('/api/ha/apply-config'")]
+    for code in ('HA_VIP_REFUSED', 'HA_VIP_CONFIRM', "data.get('dry_run') is True", "data.get('accept')"):
+        assert code in route, code
+    # the codes the card turns into its own words
+    assert "refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM'" in card
+
+
+def test_the_states_of_the_server_are_the_states_of_the_card(part):
+    for state in ha_vip.STATES:
+        assert re.search(rf"\b{state}: \['haVipState", part), state
+    for install in ('apt', 'source', 'docker', 'rpm'):
+        assert re.search(rf"\b{install}: 'haVipInstall", part), install
+
+
+def test_every_key_exists_once_per_language_and_nothing_else():
+    used = set(_keys(_read('web', 'src', 'settings_modal.js')))
+    assert len(used) >= 60
+    for lang, block in _blocks().items():
+        defined = set(re.findall(r'^ +(haVip\w+): ', block, re.M))
+        assert defined == used, (lang, sorted(defined ^ used))
+        for key in used:
+            assert len(re.findall(r'^ +%s: ' % key, block, re.M)) == 1, (lang, key)
+
+
+def test_placeholders_survive_translation_and_no_em_dash():
+    blocks = _blocks()
+    for key in _keys(_read('web', 'src', 'settings_modal.js')):
+        en = re.search(r'^ +%s: (.*),$' % key, blocks['en'], re.M).group(1)
+        for lang, block in blocks.items():
+            value = re.search(r'^ +%s: (.*),$' % key, block, re.M).group(1)
+            assert sorted(re.findall(r'\{\w+\}', value)) == sorted(re.findall(r'\{\w+\}', en)), (lang, key)
+            assert EM_DASH not in value, (lang, key)
+
+
+def test_the_english_manual_note_is_the_servers():
+    en = _blocks()['en']
+    value = re.search(r"^ +haVipManualNote: '(.*)',$", en, re.M).group(1).replace("\\'", "'")
+    assert value == ha_vip.MANUAL_NOTE
+
+
+def test_the_keys_go_in_front_of_the_pinned_chain():
+    """The end of every language is a chain of HA blocks the other tests pin: ours goes in front."""
+    for lang, block in _blocks().items():
+        ours = block.index('// LW Dec 2026 (#625) - the virtual IP of the group')
+        banners = block.index('// LW Oct 2026 (#625) - the banners of a group that fails over automatically')
+        assert ours < banners, lang
+        between = block[ours:banners]
+        assert between.count('\n                //') == 0 or between.rstrip().endswith(','), lang
+
+
+def test_every_class_is_in_the_static_tailwind_build(part):
+    css = _read('static', 'css', 'tailwind.min.css') + _read('web', 'index.html.original')
+    have = {m.group(1).replace('\\', '') for m in re.finditer(r'\.((?:\\.|[A-Za-z0-9_-])+)', css)}
+    names = _classes(part) - {'card', 'field', 'input', 'btn', 'btnGhost'}
+    missing = sorted(n for n in names if n not in have)
+    assert not missing, f'not in static/css/tailwind.min.css: {missing}'
+
+
+def test_no_em_dash_in_the_new_code(part):
+    assert EM_DASH not in part
+
+
+def test_the_bundle_was_rebuilt():
+    bundle = _read('web', 'index.html')
+    for needle in ('function HaVipCard(', 'function haVipLine(', 'data-ha-vip'):
+        assert needle in bundle, needle
+    for key in _keys(_read('web', 'src', 'settings_modal.js')):
+        assert key in bundle, key
+    for lang in LANGS:
+        if lang == 'en':
+            continue
+        data = json.loads(_read('web', 'i18n', f'{lang}.json'))
+        flat = json.dumps(data)
+        assert '"haVipTitle"' in flat, lang
+
+
+# -- runtime -----------------------------------------------------------------------------------------
+
+def _fam(state='held'):
+    held = state == 'held'
+    return {'addr': VIP, 'state': state, 'why': '' if held else 'no interface of this host is in a subnet with 192.0.2.100',
+            'iface': 'ens18' if held else '', 'mac': MAC_A if held else '', 'since': _iso_ago(300) if held else None,
+            'lifetime_s': 14 if held else None, 'last_announce_ago': 12 if held else None,
+            'conflict': ['52:54:00:de:ad:01'] if state == 'conflict' else None,
+            'in_use': ['52:54:00:de:ad:01'] if state == 'in_use' else None, 'error': '', 'observed': None}
+
+
+def _row(ch, ready=True, lacks=False, install='apt', reported=True, may_lead=True):
+    ok = ready and not lacks
+    row = {'instance_id': ch * 32, 'url': f'https://pegaprox-{ch}.example:5000', 'iface': '', 'reported': reported,
+           'seen_at': _iso_ago(10), 'may_lead': may_lead}
+    if reported:
+        row.update(state='standby', install=install, lxc=False, port=5000, listens='all', drop_in=False,
+                   privileges={'net_admin': not lacks, 'net_raw': not lacks}, observed={'v4': [MAC_A]},
+                   fix=ha_vip.privilege_fix(install), cert_covers=True,
+                   families={'v4': {'ready': ok, 'why': '' if ok else 'it lacks CAP_NET_ADMIN and CAP_NET_RAW',
+                                    'iface': 'ens18' if ok else '', 'mac': MAC_B, 'held': False,
+                                    'candidates': ['ens18']}})
+    return row
+
+
+def _vip(state='held', guarantee='probe', config=True, rows=None, findings=(), lacks=False, holder=OWN):
+    cfg = {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
+           'changed_at': _iso_ago(600)} if config else None
+    return {'supported': True, 'config': cfg, 'guarantee': guarantee, 'state': state if config else 'off',
+            'text': f'Held on ens18 since {_iso_ago(300)}' if state == 'held' else 'not held',
+            'families': {'v4': _fam(state)} if config else {},
+            'holder': {'instance_id': holder, 'url': '', 'self': holder == OWN} if config and holder else None,
+            'members': rows if rows is not None else [_row('b'), _row('c', lacks=True, install='docker')],
+            'findings': list(findings), 'manual_note': ha_vip.MANUAL_NOTE if guarantee == 'probe' else None,
+            'interfaces': {OWN: '', B: '', C: ''}, 'alerts': [], 'candidates': {'v4': ['ens18']}, 'nets': [],
+            'privileges': {'net_admin': not lacks, 'net_raw': not lacks, 'install': 'apt', 'lxc': False,
+                           'drop_in_present': False, 'fix': ha_vip.privilege_fix('apt')}}
+
+
+def _finding(code, level, text, member=None):
+    return {'code': code, 'level': level, 'text': text, 'member': member}
+
+
+class _VipServer(_GroupServer):
+    """The group server with the virtual IP: vip in the status, and PUT /api/ha/vip in the order
+    of its checks (leader, reauth for a save, findings: block, then warnings not accepted)."""
+
+    def __init__(self, vip=None, vip_findings=(), **kw):
+        kw.setdefault('auto', None)
+        super().__init__(**kw)
+        self.vip = copy.deepcopy(vip)
+        self.vip_findings = list(vip_findings)
+
+    def status(self):
+        out = super().status()
+        if self.vip is not None:
+            out['vip'] = copy.deepcopy(self.vip)
+        return out
+
+    def vip_route(self, body):
+        if self.role != 'active':
+            return 409, {'code': 'HA_STANDBY', 'error': 'The virtual IP is set on the leader of a group'}
+        dry = body.get('dry_run') is True
+        if not dry:
+            refusal = self._reauth_refusal(body)
+            if refusal:
+                return 403, refusal
+        findings = self.vip_findings
+        if dry:
+            return 200, {'success': True, 'dry_run': True, 'changed': False, 'findings': findings, 'vip': self.vip}
+        if any(f['level'] == 'block' for f in findings):
+            return 409, {'code': 'HA_VIP_REFUSED', 'error': 'The virtual IP cannot be set like this', 'findings': findings}
+        accept = body.get('accept') or []
+        if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
+            return 409, {'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first', 'findings': findings}
+        self.vip['config'] = {'enabled': body.get('enabled'), 'v4': body.get('v4'), 'v6': body.get('v6'),
+                              'hostname': body.get('hostname'), 'announce_s': body.get('announce_s'),
+                              'changed_at': _iso_ago(0)}
+        self.vip['state'] = 'probing'
+        return 200, {'success': True, 'changed': True, 'vip': self.vip, 'findings': findings}
+
+    def handle(self, route):
+        req = route.request
+        path = re.sub(r'^https?://[^/]+', '', req.url).split('?')[0]
+        if path != '/api/ha/vip' or not req.url.startswith(BASE):
+            return super().handle(route)
+        self.calls.append((req.method, path))
+        body = json.loads(req.post_data) if req.post_data else {}
+        self.bodies.setdefault(path, []).append(body)
+        status, data = self.vip_route(body)
+        return route.fulfill(status=status, body=json.dumps(data), headers={'Content-Type': 'application/json'})
+
+
+@pytest.fixture
+def open_vip(browser):
+    apps = []
+
+    def _open(**kw):
+        app = _App(browser, _VipServer(**kw))
+        apps.append(app)
+        return app
+    yield _open
+    for app in apps:
+        app.ctx.close()
+
+
+def _no_overflow(locator):
+    return locator.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+def test_runtime_the_leader_reads_who_holds_it_and_each_members_fix(open_vip, layout):
+    app = open_vip(layout=layout, role='active', members=[_member('b'), _member('c')], vip=_vip())
+    panel = _open_ha_in(app, layout)
+    card = panel.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    assert card.get_attribute('data-ha-vip') == 'held'
+    text = card.inner_text()
+    assert text.startswith('Virtual IP') and 'Held here' in text and VIP in text and 'pegaprox.example.com' in text
+    assert card.locator('[data-ha-vip-holder]').get_attribute('data-ha-vip-holder') == OWN
+    assert f'ens18 · {MAC_A}' in text and '14 s, renewed every 5 s' in text and '12 s ago' in text
+    # manual mode: the page says what it guarantees and what not
+    note = card.locator('[data-ha-vip-guarantee="probe"]').inner_text()
+    assert 'Shut the old active down first' in note
+    # b can hold it, c lacks the capabilities: its fix line, for its install path, with a copy button
+    assert card.locator(f'[data-ha-vip-member="{B}"]').get_attribute('data-ha-vip-ready') == 'yes'
+    row = card.locator(f'[data-ha-vip-member="{C}"]')
+    assert row.get_attribute('data-ha-vip-ready') == 'no'
+    fix = row.locator('[data-ha-vip-fix]')
+    assert fix.get_attribute('data-ha-vip-fix') == 'docker'
+    assert ha_vip.privilege_fix('docker') in fix.inner_text() and 'Docker: start with the override' in fix.inner_text()
+    assert fix.locator('button').count() == 1
+    assert _no_overflow(card)
+    assert not app.errors, app.errors
+
+
+def test_runtime_the_leader_checks_ticks_and_saves(open_vip):
+    findings = [_finding('VIP_NOT_EVERYWHERE', 'warn', 'https://pegaprox-c.example:5000 may lead but cannot hold '
+                         '192.0.2.100: it lacks CAP_NET_ADMIN and CAP_NET_RAW', C),
+                _finding('VIP_PORTS_DIFFER', 'info', 'the members listen on different ports')]
+    app = open_vip(role='active', members=[_member('b'), _member('c')], vip=_vip(config=False, holder=None),
+                   vip_findings=findings)
+    page = app.page
+    panel = _open_ha(app, 'active')
+    card = panel.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    assert card.get_attribute('data-ha-vip') == 'off' and card.locator('[data-ha-vip-none]').count() == 1
+    card.locator('[data-ha-vip-edit]').click()
+    form = card.locator('[data-ha-vip-form]')
+    form.wait_for(timeout=3000)
+    page.fill('#pgha-vip-v4', VIP)
+    page.fill('#pgha-vip-host', 'pegaprox.example.com')
+    page.fill(f'#pgha-vip-if-{B}', 'ens19')
+    form.locator('[data-ha-vip-check]').click()
+    card.locator('[data-ha-vip-finding="VIP_NOT_EVERYWHERE"]').wait_for(timeout=3000)
+    sent = app.server.bodies['/api/ha/vip']
+    assert sent[-1] == {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
+                        'interfaces': {OWN: '', B: 'ens19', C: ''}, 'dry_run': True}
+    assert card.locator('[data-ha-vip-finding="VIP_PORTS_DIFFER"]').get_attribute('data-ha-vip-level') == 'info'
+    save = form.locator('[data-ha-vip-save]')
+    page.fill('#pgha-vip-password', PASSWORD)
+    # the warning wants its tick first
+    assert save.is_disabled()
+    form.locator('[data-ha-vip-accept-code="VIP_NOT_EVERYWHERE"]').check()
+    assert save.is_enabled()
+    save.click()
+    assert _wait_for_toast(page, 'Virtual IP saved')
+    assert sent[-1] == {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
+                        'interfaces': {OWN: '', B: 'ens19', C: ''}, 'accept': ['VIP_NOT_EVERYWHERE'],
+                        'user_password': PASSWORD}
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_blocked_address_keeps_save_off_and_says_why(open_vip):
+    findings = [_finding('VIP_IN_USE', 'block', 'another host (de:ad:be:ef:00:01) answers for 192.0.2.100 - pick a free address')]
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(config=False, holder=None, rows=[_row('b')]),
+                   vip_findings=findings)
+    page = app.page
+    panel = _open_ha(app, 'active')
+    card = panel.locator('[data-ha-vip]')
+    card.locator('[data-ha-vip-edit]').click()
+    page.fill('#pgha-vip-v4', VIP)
+    page.fill('#pgha-vip-password', PASSWORD)
+    card.locator('[data-ha-vip-check]').click()
+    card.locator('[data-ha-vip-finding="VIP_IN_USE"]').wait_for(timeout=3000)
+    assert 'de:ad:be:ef:00:01' in card.inner_text()
+    assert card.locator('[data-ha-vip-save]').is_disabled()
+    assert ('PUT', '/api/ha/vip') in app.server.calls and len(app.server.bodies['/api/ha/vip']) == 1
+
+
+def test_runtime_a_wrong_password_stays_at_its_field(open_vip):
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(config=False, holder=None, rows=[_row('b')]))
+    page = app.page
+    panel = _open_ha(app, 'active')
+    card = panel.locator('[data-ha-vip]')
+    card.locator('[data-ha-vip-edit]').click()
+    page.fill('#pgha-vip-v4', VIP)
+    page.fill('#pgha-vip-password', 'wrong')
+    card.locator('[data-ha-vip-save]').click()
+    card.locator('[data-ha-reauth="HA_REAUTH"]').wait_for(timeout=3000)
+    assert card.locator('[data-ha-vip-form]').count() == 1
+
+
+@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+def test_runtime_a_member_reads_it_and_changes_nothing(open_vip, layout):
+    app = open_vip(layout=layout, role='standby', members=[_member('b', role='active', source=True), _member('c')],
+                   vip=_vip(state='standby', guarantee='lease', holder=B, rows=[_row('b'), _row('c')]))
+    if layout == 'cloud':
+        page = app.page
+        page.locator('button[title="Settings"]').first.click()
+        page.get_by_text('PegaProx Settings').first.wait_for(timeout=5000)
+        page.locator('div.fixed.inset-0 button', has_text='High Availability').first.click()
+        panel = page.locator('[data-ha-role="standby"]')
+        panel.wait_for(timeout=5000)
+    else:
+        panel = _open_ha(app, 'standby')
+    card = panel.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    assert card.get_attribute('data-ha-vip') == 'standby'
+    text = card.inner_text()
+    assert 'The virtual IP is set on the leader of the group.' in text
+    assert card.locator('[data-ha-vip-holder]').get_attribute('data-ha-vip-holder') == B
+    assert card.locator('[data-ha-vip-guarantee="lease"]').count() == 1
+    assert card.locator('[data-ha-vip-edit]').count() == 0 and card.locator('[data-ha-vip-form]').count() == 0
+    assert _no_overflow(card)
+    assert not [c for c in app.server.calls if c == ('PUT', '/api/ha/vip')]
+    assert not app.errors, app.errors
+
+
+@pytest.mark.parametrize('state,word', [('waiting', 'Waiting'), ('conflict', 'Conflict'),
+                                        ('no_privileges', 'Capabilities missing'), ('in_use', 'Answered elsewhere')])
+def test_runtime_each_state_has_its_badge(open_vip, state, word):
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(state=state, holder=None, rows=[_row('b')],
+                                                                    lacks=state == 'no_privileges'))
+    panel = _open_ha(app, 'active')
+    card = panel.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    assert card.get_attribute('data-ha-vip') == state
+    assert card.locator('[data-ha-vip-state]').inner_text().strip() == word
+    if state == 'no_privileges':
+        assert card.locator('[data-ha-vip-privileges] [data-ha-vip-fix="apt"]').count() == 1
+
+
+def test_runtime_the_promotion_says_where_the_address_goes(open_vip):
+    app = open_vip(role='standby', members=[_member('b', role='active', source=True)],
+                   vip=_vip(state='standby', holder=B, rows=[_row('b')]))
+    page = app.page
+    panel = _open_ha(app, 'standby')
+    panel.get_by_role('button', name='Promote to active').first.click()
+    line = panel.locator('[data-ha-vip-line="promote"]')
+    line.wait_for(timeout=3000)
+    text = line.inner_text()
+    assert 'moves to this instance once no other host answers for it' in text
+    assert 'https://pegaprox-b.example:5000' in text and 'within 30 s' in text
+    assert not app.errors, app.errors
+
+
+def test_runtime_unpairing_the_leader_says_it_gives_the_address_up(open_vip):
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(rows=[_row('b')]))
+    panel = _open_ha(app, 'active')
+    panel.get_by_role('button', name='Unpair').first.click()
+    line = panel.locator('[data-ha-vip-line="leave"]')
+    line.wait_for(timeout=3000)
+    assert f'gives up the virtual IP {VIP}' in line.inner_text()
+
+
+def test_runtime_no_line_without_a_virtual_ip(open_vip):
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(config=False, holder=None, rows=[_row('b')]))
+    panel = _open_ha(app, 'active')
+    panel.get_by_role('button', name='Unpair').first.click()
+    panel.locator('[data-ha-confirm="unpair"]').wait_for(timeout=3000)
+    assert panel.locator('[data-ha-vip-line]').count() == 0
+
+
+def test_runtime_the_card_speaks_german(open_vip):
+    app = open_vip(role='active', language='de', members=[_member('b')], vip=_vip(rows=[_row('b')]))
+    page = app.page
+    # "g ," opens the settings in every language; the title is the German one here
+    page.locator('body').click(position={'x': 5, 'y': 400})
+    page.keyboard.press('g')
+    page.keyboard.press(',')
+    tab = page.locator('button', has_text='Hochverfügbarkeit').first
+    tab.wait_for(timeout=5000)
+    tab.click()
+    card = app.page.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    text = card.inner_text()
+    assert text.startswith('Virtuelle IP') and 'Hier gehalten' in text and 'Gehalten von' in text
+
+
+def test_runtime_a_narrow_window_keeps_the_card_inside(open_vip):
+    app = open_vip(role='active', members=[_member('b'), _member('c')], vip=_vip())
+    app.page.set_viewport_size({'width': 640, 'height': 900})
+    panel = _open_ha(app, 'active')
+    card = panel.locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    time.sleep(0.2)
+    assert _no_overflow(card)
