@@ -45,11 +45,37 @@ _TOTP_RE = re.compile(r'[0-9]{6,8}')
 # one renewal at a time per home: a home that is slow holds up its own accounts only
 _renew_locks = {}
 _renew_locks_lock = threading.Lock()
+# a home that gave no answer to a renewal is not asked again for this long, by any session:
+# every request of every account of that home asked it once more, one after the other
+RENEW_BACKOFF = 20
+# how long a request waits for another session's renewal at the same home when its own
+# assertion has run out; one still good does not wait at all and renews at a later request
+RENEW_WAIT = 2
 
 
 def _renew_lock(home):
     with _renew_locks_lock:
         return _renew_locks.setdefault(home, threading.Lock())
+
+
+def _renew_failed():
+    # with the federation's other runtime state, which a reset forgets
+    return fed._runtime.setdefault('renew_failed', {})
+
+
+def _home_quiet(home):
+    """True while a renewal at `home` failed less than RENEW_BACKOFF seconds ago."""
+    at = _renew_failed().get(home)
+    return at is not None and 0 <= time.monotonic() - at < RENEW_BACKOFF
+
+
+def _note_renewal(home, status):
+    """No answer, a busy or a broken home keeps every session of that home from asking it
+    for a while; any other answer is one."""
+    if not status or status == 429 or status >= 500:
+        _renew_failed()[home] = time.monotonic()
+    else:
+        _renew_failed().pop(home, None)
 
 
 def _windows():
@@ -324,10 +350,53 @@ def keep(session_id, verdict):
     save_sessions()
 
 
+def _renew(session_id, username, sh, asr, home, body):
+    """Renew the assertion `asr` of one session at its home, once for all the requests of
+    that session that find it due. Nobody queues behind a home that does not answer: it is
+    not asked again for RENEW_BACKOFF seconds, a request whose assertion is still good
+    does not wait for another renewal at that home, and one whose assertion ran out waits
+    RENEW_WAIT seconds at most."""
+    from pegaprox.utils.auth import active_sessions, save_sessions, sessions_lock
+    if _home_quiet(home):
+        return
+    lock = _renew_lock(home)
+    if int(time.time()) <= int(body.get('exp') or 0):
+        taken = lock.acquire(blocking=False)
+    else:
+        taken = lock.acquire(timeout=RENEW_WAIT)
+    if not taken:
+        return
+    try:
+        if _home_quiet(home):
+            return
+        with sessions_lock:
+            held = (active_sessions.get(session_id) or {}).get('fed_assert')
+        if not (held is asr or held == asr):
+            # another request of this session renewed it meanwhile
+            return
+        status, data, _h = fed.call_peer(home, 'POST', RENEW_PATH, {'assertion': asr},
+                                         read_timeout=SIGN_IN_TIMEOUT)
+        _note_renewal(home, status)
+        fresh = (data or {}).get('assertion') if isinstance(data, dict) else None
+        got = read(fresh, _key_of(home)) if status == 200 else None
+        with sessions_lock:
+            live = active_sessions.get(session_id)
+            if live is not None:
+                if got and (got['user'], got['holder'], got['sh']) == \
+                        (username, fed.instance_id(), sh):
+                    live['fed_assert'] = fresh
+                elif status in (401, 403):
+                    # the home said no: the account works here, on this site only
+                    live.pop('fed_assert', None)
+        save_sessions()
+    finally:
+        lock.release()
+
+
 def principal(session_id, username, ip):
     """The relay principal of a mirror's session here: its assertion, renewed at its home
     when it is about to run out. None when the session holds none (or no longer one)."""
-    from pegaprox.utils.auth import active_sessions, save_sessions, sessions_lock
+    from pegaprox.utils.auth import active_sessions, sessions_lock
     with sessions_lock:
         sess = active_sessions.get(session_id or '') or {}
         asr, sh = sess.get('fed_assert'), sess.get('fed_sh')
@@ -339,26 +408,9 @@ def principal(session_id, username, ip):
         return None
     home = body.get('home') or ''
     if int(time.time()) >= int(body.get('exp') or 0) - RENEW_BEFORE:
-        with _renew_lock(home):
-            with sessions_lock:
-                held = (active_sessions.get(session_id) or {}).get('fed_assert')
-            if held is asr or held == asr:
-                status, data, _h = fed.call_peer(home, 'POST', RENEW_PATH, {'assertion': asr},
-                                                 read_timeout=SIGN_IN_TIMEOUT)
-                fresh = (data or {}).get('assertion') if isinstance(data, dict) else None
-                got = read(fresh, _key_of(home)) if status == 200 else None
-                with sessions_lock:
-                    live = active_sessions.get(session_id)
-                    if live is not None:
-                        if got and (got['user'], got['holder'], got['sh']) == \
-                                (username, fed.instance_id(), sh):
-                            live['fed_assert'] = fresh
-                        elif status in (401, 403):
-                            # the home said no: the account works here, on this site only
-                            live.pop('fed_assert', None)
-                save_sessions()
-            with sessions_lock:
-                asr = (active_sessions.get(session_id) or {}).get('fed_assert')
+        _renew(session_id, username, sh, asr, home, body)
+        with sessions_lock:
+            asr = (active_sessions.get(session_id) or {}).get('fed_assert')
         if not asr:
             return None
         try:
