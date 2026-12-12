@@ -13463,7 +13463,12 @@ _MIG_SNAPSHOTS_LISTED = 50
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/migrate-check', methods=['GET'])
 @require_auth()
 def migrate_check_api(cluster_id, node, vm_type, vmid):
-    """The snapshots of a guest and its local volumes, for the warnings of the migrate dialog"""
+    """The snapshots of a guest and its local volumes, for the warnings of the migrate dialog
+
+    refused_targets {node: {version, reason}}: the nodes Proxmox VE moves the guest to neither
+    live nor offline, as it carries the guest identity of pve-manager 9.2.33 and newer and they
+    run an older one (only nodes the caller sees). With ?target=<node>, refused is the reason
+    for that node, None where it is not refused."""
     ok, err = check_cluster_access(cluster_id)
     if not ok:
         return err
@@ -13474,12 +13479,18 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     from pegaprox.utils.sanitization import validate_hostname
     if not validate_hostname(node):
         return jsonify({'error': 'Invalid node name'}), 400
+    target = request.args.get('target')
+    if target is not None and not validate_hostname(target):
+        return jsonify({'error': 'Invalid target node name'}), 400
     denied = _require_vm_access(cluster_id, vmid, 'vm.migrate', vm_type)
     if denied:
         return denied
 
     mgr = cluster_managers[cluster_id]
-    out = {'supported': True, 'snapshot_count': 0, 'snapshots': [], 'volumes': [], 'replicated_to': []}
+    out = {'supported': True, 'snapshot_count': 0, 'snapshots': [], 'volumes': [], 'replicated_to': [],
+           'refused_targets': {}}
+    if target is not None:
+        out['refused'] = None
     if getattr(mgr, 'cluster_type', 'proxmox') != 'proxmox':
         return jsonify(dict(out, supported=False))
     if not mgr.is_connected:
@@ -13503,6 +13514,25 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     if not isinstance(snaps, list):
         return jsonify({'error': 'Could not read the snapshots of the guest'}), 502
     snaps = [s for s in snaps if isinstance(s, dict) and s.get('name') and s.get('name') != 'current']
+
+    # MK Dec 2026 - Proxmox VE refuses a guest with an identity to an older node in the call, an
+    # offline move as much as a live one. The config is read for it only where the node status
+    # (the live view's) has such nodes next to this one
+    cfg = None
+    try:
+        rows = node_map_for_caller(cluster_id, mgr.get_node_status())
+    except Exception:
+        rows = None
+    older = preflight.identity_targets(node, rows)
+    if older:
+        cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
+        if preflight.has_guest_identity(cfg):
+            out['refused_targets'] = {t: {'version': '.'.join(map(str, v)),
+                                          'reason': preflight.identity_refusal(cfg, node, t, rows)}
+                                      for t, v in sorted(older.items())}
+        if target is not None:
+            out['refused'] = (out['refused_targets'].get(target) or {}).get('reason')
+
     if not snaps:
         return jsonify(out)
     snaps.sort(key=lambda s: s.get('snaptime') or 0)
@@ -13510,7 +13540,8 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
     out['snapshots'] = [{'name': str(s['name']), 'vmstate': bool(s.get('vmstate'))}
                         for s in snaps[-_MIG_SNAPSHOTS_LISTED:]]
 
-    cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
+    if cfg is None:
+        cfg = _read(f'/nodes/{node}/{vm_type}/{vmid}/config')
     if not isinstance(cfg, dict):
         return jsonify({'error': 'Could not read the configuration of the guest'}), 502
     from pegaprox.api.clusters import cluster_storage_resources
