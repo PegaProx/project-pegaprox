@@ -12354,7 +12354,8 @@
                         name={nameOf(target.instance_id)} value={memberEdit.value}
                         phrase={typeof auto?.make_leader?.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                         getAuthHeaders={getAuthHeaders} onClose={() => setMemberEdit(null)} onDone={() => { setMemberEdit(null); load(); }}
-                        onRefused={load} onRestart={setRestarting} addToast={addToast} />
+                        onRefused={load} onRestart={setRestarting} addToast={addToast}
+                        vipLine={memberEdit.what === 'leader' ? haVipLine(t, status, 'make_leader', auto) : null} />
                 )
             );
             // the member whose form is open: it goes under the table, not into a row of it, where it
@@ -12658,6 +12659,9 @@
                             : confirmAction === 'remove' ? t('pgHaRemoveDesc').replace('{name}', () => removing.url || removing.instance_id.slice(0, 8))
                             : role === 'standby' ? t('pgHaUnpairStandbyDesc') : t('pgHaUnpairActiveDesc')}
                     </p>
+                    {confirmAction === 'promote' && haVipLine(t, status, 'promote')}
+                    {((confirmAction === 'unpair' && role === 'active') || (confirmAction === 'remove' && members.length === 1))
+                        && haVipLine(t, status, 'leave')}
                     {needForce && (
                         <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-promote-sync>
                             <div className="flex items-start gap-2 text-sm text-yellow-200">
@@ -12976,6 +12980,12 @@
                 const zone = zoned && <HaZoneCard {...shared} />;
                 // the split panel and who leads come with automatic failover as well: null on this release
                 const split = reported && status.split_safety && typeof status.split_safety === 'object' ? status.split_safety : null;
+                // the virtual IP: from a server that reports it, on the leader always, on a member once set
+                const vip = status.vip && typeof status.vip === 'object'
+                    && (leader || (status.vip.config && typeof status.vip.config === 'object')) && (
+                    <HaVipCard t={t} status={status} leader={leader} members={members} memberName={memberName}
+                        getAuthHeaders={getAuthHeaders} load={load} addToast={addToast} broken={broken} />
+                );
                 return (
                     <>
                         {reported && (leader || auto) && (
@@ -12985,6 +12995,7 @@
                             <HaLeadCard t={t} status={status} auto={auto} leader={leader} nameOf={nameOf} getAuthHeaders={getAuthHeaders}
                                 load={load} addToast={addToast} broken={broken} onRestart={setRestarting} />
                         )}
+                        {vip}
                         {split && (
                             <HaSplitCard t={t} status={status} split={split} auto={auto} nameOf={nameOf} ctl={memberCtl}
                                 selfForm={memberForm({ instance_id: status.instance_id, site: typeof auto?.site === 'string' ? auto.site : (status.site || ''),
@@ -14313,6 +14324,370 @@
         }
 
         // ═══════════════════════════════════════════════
+        // LW Dec 2026 (#625) - the group's virtual IP: one address for users and API clients that
+        // moves with the leader. Set on the leader (Check runs everything and saves nothing, Save
+        // wants the password and the warnings ticked), read on a member. Every member's row says
+        // whether it could hold the address and, where it lacks the capabilities, the one line of
+        // its install path that gives them. Only from a server that reports vip.
+        // ═══════════════════════════════════════════════
+
+        const HA_VIP_GRAY = 'bg-gray-500/20 text-gray-300 border-gray-500/30';
+        const HA_VIP_BLUE = 'bg-blue-500/20 text-blue-300 border-blue-500/30';
+        const HA_VIP_AMBER = 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40';
+        const HA_VIP_RED = 'bg-red-500/20 text-red-300 border-red-500/30';
+        const HA_VIP_STATE = {
+            off: ['haVipStateOff', HA_VIP_GRAY], unsupported: ['haVipStateUnsupported', HA_VIP_GRAY],
+            not_in_group: ['haVipStateNotInGroup', HA_VIP_GRAY], standby: ['haVipStateStandby', HA_VIP_GRAY],
+            waiting: ['haVipStateWaiting', HA_VIP_BLUE], probing: ['haVipStateProbing', HA_VIP_BLUE],
+            held: ['haVipStateHeld', 'bg-green-500/20 text-green-300 border-green-500/30'],
+            in_use: ['haVipStateInUse', HA_VIP_AMBER], no_privileges: ['haVipStateNoPrivileges', HA_VIP_AMBER],
+            no_interface: ['haVipStateNoInterface', HA_VIP_AMBER], static: ['haVipStateStatic', HA_VIP_AMBER],
+            foreign: ['haVipStateForeign', HA_VIP_AMBER], conflict: ['haVipStateConflict', HA_VIP_RED],
+            link_down: ['haVipStateLinkDown', HA_VIP_RED], error: ['haVipStateError', HA_VIP_RED],
+        };
+        const HA_VIP_FAMILIES = ['v4', 'v6'];
+        // what the install path of a member is called next to its fix line
+        const HA_VIP_INSTALL = { apt: 'haVipInstallApt', source: 'haVipInstallGit', docker: 'haVipInstallDocker', rpm: 'haVipInstallRpm' };
+
+        function haVipConfig(status) {
+            const cfg = status?.vip?.config;
+            return cfg && typeof cfg === 'object' && cfg.enabled !== false && (cfg.v4 || cfg.v6) ? cfg : null;
+        }
+
+        // The line a dialog adds while the group has a virtual IP: promote, Force leader, leaving
+        // the group, Make leader. null without one.
+        function haVipLine(t, status, kind, auto = null) {
+            const cfg = haVipConfig(status);
+            if (!cfg) return null;
+            const addrs = [cfg.v4, cfg.v6].filter(Boolean).join(', ');
+            let text;
+            if (kind === 'promote') {
+                const old = (Array.isArray(status.members) ? status.members : []).find(m => m && m.is_source)
+                    || (Array.isArray(status.members) ? status.members : []).find(m => m && m.role_seen === 'active');
+                text = t('haVipPromoteLine').replace('{old}', () => old?.url || String(old?.instance_id || '').slice(0, 8) || t('haVipTheActive'))
+                    .replace('{interval}', () => String(status.interval || 30));
+            } else if (kind === 'force') {
+                text = t('haVipForceLine');
+            } else if (kind === 'leave') {
+                text = t('haVipLeaveLine').replace('{addr}', () => addrs);
+            } else {
+                const lease = Number.isInteger(auto?.lease_s) ? auto.lease_s : 20;
+                const take = Math.round(1.1 * (lease + 2) + Math.max(2, 0.05 * lease) + 5);
+                text = t('haVipMakeLeaderLine').replace('{s}', () => String(take));
+            }
+            return (
+                <p className="text-xs text-blue-200 flex items-start gap-2" data-ha-vip-line={kind} style={{ overflowWrap: 'anywhere' }}>
+                    <span className="flex-shrink-0"><Icons.Network className="w-4 h-4" /></span>
+                    <span>{text}</span>
+                </p>
+            );
+        }
+
+        function HaVipFix({ t, line, install, id }) {
+            if (typeof line !== 'string' || !line) return null;
+            return (
+                <div className="space-y-1" data-ha-vip-fix={install || 'source'} data-ha-vip-fix-for={id}>
+                    <div className="text-[11px] text-gray-400">{t(HA_VIP_INSTALL[install] || 'haVipInstallGit')}</div>
+                    <div className="flex items-start gap-2">
+                        <code className="flex-1 min-w-0 px-2 py-1.5 bg-black/40 rounded text-[11px] text-yellow-200 font-mono break-all select-all">{line}</code>
+                        <span className="shrink-0 inline-flex">
+                            <CopyButton value={line} title={t('copy')} className="w-7 h-7 border border-proxmox-border hover:border-gray-500" />
+                        </span>
+                    </div>
+                </div>
+            );
+        }
+
+        function HaVipCard({ t, status, leader, members, memberName, getAuthHeaders, load, addToast, broken }) {
+            const { user, logout } = useAuth();
+            const sso = ['oidc', 'entra'].includes(user?.auth_source);
+            const vip = status.vip;
+            const cfg = vip.config && typeof vip.config === 'object' ? vip.config : null;
+            const [form, setForm] = useState(null);           // the fields while the form is open
+            const [findings, setFindings] = useState(null);   // what the last check or save came back with
+            const [ticked, setTicked] = useState([]);         // the warnings the admin goes ahead with
+            const [password, setPassword] = useState('');
+            const [refused, setRefused] = useState(null);     // {code, error} of the last refusal
+            const [busy, setBusy] = useState('');
+
+            const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
+            const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
+            const fams = HA_VIP_FAMILIES.filter(f => cfg && cfg[f]);
+            const held = fams.map(f => own[f]).find(f => f && f.state === 'held');
+            const holder = vip.holder && typeof vip.holder === 'object' && typeof vip.holder.instance_id === 'string' ? vip.holder : null;
+            const nameOf = (id) => id === status.instance_id ? t('haVipThisInstance')
+                : memberName(members.find(m => m.instance_id === id) || { instance_id: String(id || '') });
+            const rows = (Array.isArray(vip.members) ? vip.members : []).filter(r => r && typeof r.instance_id === 'string');
+            const priv = vip.privileges && typeof vip.privileges === 'object' ? vip.privileges : {};
+            const lacks = priv.net_admin === false || priv.net_raw === false;
+            const list = Array.isArray(findings) ? findings : (Array.isArray(vip.findings) ? vip.findings : []);
+            const shown = list.filter(f => f && typeof f.code === 'string');
+            const warns = [...new Set(shown.filter(f => f.level === 'warn').map(f => f.code))];
+            const blocked = Array.isArray(findings) && findings.some(f => f && f.level === 'block');
+            const reauth = refused && (refused.code === 'HA_REAUTH' || refused.code === 'HA_REAUTH_RECENT');
+            const ifaceOf = (id) => (vip.interfaces && typeof vip.interfaces[id] === 'string') ? vip.interfaces[id] : '';
+            const seconds = (v) => Math.max(0, Math.round(Number(v) || 0));
+
+            const open = (on) => {
+                setFindings(null);
+                setTicked([]);
+                setPassword('');
+                setRefused(null);
+                setForm(on ? {
+                    enabled: cfg ? cfg.enabled !== false : true, v4: cfg?.v4 || '', v6: cfg?.v6 || '',
+                    hostname: cfg?.hostname || '', announce: String(cfg?.announce_s || 60),
+                    ifaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) },
+                } : null);
+            };
+            const field = (key, value) => { setForm(f => ({ ...f, [key]: value })); setFindings(null); setRefused(null); };
+            const body = () => ({
+                enabled: form.enabled, v4: form.v4.trim(), v6: form.v6.trim(), hostname: form.hostname.trim(),
+                announce_s: /^\d+$/.test(form.announce.trim()) ? Number(form.announce.trim()) : form.announce,
+                interfaces: form.ifaces,
+            });
+
+            const send = async (dry) => {
+                setBusy(dry ? 'check' : 'save');
+                setRefused(null);
+                const payload = dry ? { ...body(), dry_run: true } : { ...body(), accept: ticked, ...(sso ? {} : { user_password: password }) };
+                let res;
+                try {
+                    res = await haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'));
+                } finally {
+                    setBusy('');
+                }
+                if (Array.isArray(res.data?.findings)) setFindings(res.data.findings);
+                if (!res.ok) { setRefused({ code: res.code, error: res.error }); return; }
+                if (dry) return;
+                addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
+                setForm(null);
+                setPassword('');
+                load();
+            };
+
+            const row = (label, value, attr) => (
+                <div className="flex items-start justify-between gap-4 text-sm" {...attr}>
+                    <span className="text-gray-400 whitespace-nowrap">{label}</span>
+                    <span className="text-gray-200 text-right min-w-0" style={{ overflowWrap: 'anywhere' }}>{value}</span>
+                </div>
+            );
+            const badge = (s) => (
+                <span className={`px-2 py-0.5 rounded-full border text-xs whitespace-nowrap ${(HA_VIP_STATE[s] || HA_VIP_STATE.off)[1]}`}>
+                    {t((HA_VIP_STATE[s] || HA_VIP_STATE.off)[0])}
+                </span>
+            );
+
+            return (
+                <div className={HA_GROUP_CARD} data-ha-vip={state}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-medium text-white flex items-center gap-2">
+                            <Icons.Network />
+                            {t('haVipTitle')}
+                        </h4>
+                        <span data-ha-vip-state={state}>{badge(state)}</span>
+                    </div>
+                    <p className="text-sm text-gray-400">{t('haVipIntro')}</p>
+                    {cfg ? (
+                        <div className="space-y-1.5">
+                            {row(t('haVipAddresses'), <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
+                            {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline" href={`https://${cfg.hostname}`}
+                                target="_blank" rel="noopener noreferrer">{cfg.hostname}</a>)}
+                            {row(t('haVipHeldBy'), holder
+                                ? <span data-ha-vip-holder={holder.instance_id}>{nameOf(holder.instance_id)}{held ? ` · ${held.iface} · ${held.mac}` : ''}</span>
+                                : <span className="text-gray-500" data-ha-vip-holder="">{t('haVipNobody')}</span>)}
+                            {held && typeof held.lifetime_s === 'number' && row(t('haVipLifetime'),
+                                t(vip.guarantee === 'lease' ? 'haVipLifetimeLease' : 'haVipLifetimeManual').replace('{n}', () => String(seconds(held.lifetime_s))))}
+                            {held && typeof held.last_announce_ago === 'number' && row(t('haVipLastAnnounce'),
+                                t('haVipSecondsAgo').replace('{n}', () => String(seconds(held.last_announce_ago))))}
+                            {cfg.enabled === false && <p className="text-xs text-gray-400" data-ha-vip-disabled>{t('haVipSwitchedOff')}</p>}
+                            {typeof vip.text === 'string' && vip.text && state !== 'held' && (
+                                <p className="text-xs text-gray-400" data-ha-vip-text style={{ overflowWrap: 'anywhere' }}>{vip.text}</p>
+                            )}
+                        </div>
+                    ) : (
+                        <p className="text-xs text-gray-400" data-ha-vip-none>{t('haVipNone')}</p>
+                    )}
+                    {vip.guarantee === 'lease' && (
+                        <div className="rounded-lg p-3 text-sm border bg-blue-500/10 border-blue-500/30 text-blue-200 flex items-start gap-2" data-ha-vip-guarantee="lease">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.Info /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipGuaranteeLease')}</span>
+                        </div>
+                    )}
+                    {vip.guarantee === 'probe' && (
+                        <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-vip-guarantee="probe">
+                            <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>
+                            <span style={{ overflowWrap: 'anywhere' }}>{t('haVipManualNote')}</span>
+                        </div>
+                    )}
+                    {lacks && (
+                        <div className="rounded-lg p-3 space-y-2 border bg-yellow-500/10 border-yellow-500/40" data-ha-vip-privileges>
+                            <p className="text-sm text-yellow-200" style={{ overflowWrap: 'anywhere' }}>
+                                {t(priv.drop_in_present ? 'haVipRestartHere' : 'haVipLacksHere')}
+                            </p>
+                            {!priv.drop_in_present && <HaVipFix t={t} line={priv.fix} install={priv.install} id={status.instance_id} />}
+                        </div>
+                    )}
+                    {rows.length > 0 && (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-xs" data-ha-vip-members={rows.length}>
+                                <thead>
+                                    <tr className="text-left text-gray-400 border-b border-proxmox-border">
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColMember')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColInterface')}</th>
+                                        <th className="py-1.5 pr-3 font-medium">{t('haVipColReady')}</th>
+                                        <th className="py-1.5 font-medium">{t('haVipColHeard')}</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.map(r => {
+                                        const fam = r.families && typeof r.families === 'object' ? r.families : {};
+                                        const checks = fams.map(f => fam[f]).filter(Boolean);
+                                        const ready = r.reported && checks.length > 0 && checks.every(c => c.ready === true);
+                                        const why = checks.map(c => c.why).filter(Boolean).join('; ');
+                                        const lacking = r.reported && r.privileges && (r.privileges.net_admin === false || r.privileges.net_raw === false);
+                                        const heard = r.observed && typeof r.observed === 'object'
+                                            ? [...new Set(Object.values(r.observed).flat().filter(m => typeof m === 'string'))] : [];
+                                        return (
+                                            <tr key={r.instance_id} className="border-b border-proxmox-border/50 align-top" data-ha-vip-member={r.instance_id}
+                                                data-ha-vip-ready={ready ? 'yes' : 'no'}>
+                                                <td className="py-1.5 pr-3 text-gray-200" style={{ overflowWrap: 'anywhere' }}>
+                                                    {nameOf(r.instance_id)}
+                                                    {r.may_lead === false && <div className="text-[11px] text-gray-500">{t('haVipMayNotLead')}</div>}
+                                                </td>
+                                                <td className="py-1.5 pr-3 font-mono text-gray-300">
+                                                    {checks.find(c => c.iface)?.iface || (ifaceOf(r.instance_id) || <span className="text-gray-500">{t('haVipAutomatic')}</span>)}
+                                                </td>
+                                                <td className="py-1.5 pr-3" style={{ overflowWrap: 'anywhere' }}>
+                                                    {!r.reported ? <span className="text-gray-500">{t('haVipNotReported')}</span>
+                                                        : ready ? <span className="text-green-300">{t('haVipReady')}</span>
+                                                        : <span className="text-yellow-200">{why || t('haVipNotReady')}</span>}
+                                                    {lacking && !r.drop_in && <div className="mt-1.5"><HaVipFix t={t} line={r.fix} install={r.install} id={r.instance_id} /></div>}
+                                                    {lacking && r.drop_in && <div className="text-[11px] text-yellow-200 mt-1">{t('haVipRestartThere')}</div>}
+                                                </td>
+                                                <td className="py-1.5 font-mono text-gray-400" style={{ overflowWrap: 'anywhere' }}>
+                                                    {heard.length ? heard.join(', ') : '-'}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {shown.length > 0 && (
+                        <ul className="space-y-1.5" data-ha-vip-findings={shown.length}>
+                            {shown.map((f, i) => (
+                                <li key={`${f.code}:${i}`} data-ha-vip-finding={f.code} data-ha-vip-level={f.level} className="flex items-start gap-2 text-xs">
+                                    <span className={`mt-0.5 flex-shrink-0 ${HA_LEVEL_TONE[f.level] || HA_LEVEL_TONE.info}`}>
+                                        {f.level === 'block' ? <Icons.XCircle /> : f.level === 'warn' ? <Icons.AlertTriangle /> : <Icons.Info />}
+                                    </span>
+                                    <span className={f.level === 'block' ? 'text-red-300' : f.level === 'warn' ? 'text-yellow-200' : 'text-gray-300'}
+                                        style={{ overflowWrap: 'anywhere' }}>{typeof f.text === 'string' && f.text ? f.text : f.code}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                    {Array.isArray(findings) && findings.length === 0 && <p className="text-xs text-green-300" data-ha-vip-clean>{t('haVipNothingFound')}</p>}
+                    {leader && !form && (
+                        <div className="flex flex-wrap gap-2">
+                            <button type="button" onClick={() => open(true)} disabled={broken} className={HA_GROUP_GHOST} data-ha-vip-edit>
+                                <Icons.Network className="w-4 h-4" />
+                                {t(cfg ? 'haVipChange' : 'haVipSet')}
+                            </button>
+                        </div>
+                    )}
+                    {leader && form && (
+                        <div className="rounded-lg p-3 space-y-3 border bg-proxmox-card border-proxmox-border" data-ha-vip-form>
+                            <label className="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" checked={form.enabled} onChange={e => field('enabled', e.target.checked)} />
+                                <span>{t('haVipEnabled')}</span>
+                            </label>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v4">{t('haVipV4')}</label>
+                                    <input id="pgha-vip-v4" value={form.v4} onChange={e => field('v4', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="192.0.2.100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-v6">{t('haVipV6')}</label>
+                                    <input id="pgha-vip-v6" value={form.v6} onChange={e => field('v6', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="2001:db8::100" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-host">{t('haVipHostname')}</label>
+                                    <input id="pgha-vip-host" value={form.hostname} onChange={e => field('hostname', e.target.value)} spellCheck={false}
+                                        autoComplete="off" placeholder="pegaprox.example.com" className={`w-full font-mono ${HA_GROUP_FIELD}`} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-vip-every">{t('haVipAnnounce')}</label>
+                                    <input id="pgha-vip-every" type="number" min="10" max="600" step="1" value={form.announce}
+                                        onChange={e => field('announce', e.target.value)} className={`w-32 ${HA_GROUP_FIELD}`} />
+                                </div>
+                            </div>
+                            <div className="space-y-2">
+                                <div className="text-xs font-medium text-gray-400">{t('haVipInterfaces')}</div>
+                                {[status.instance_id, ...rows.map(r => r.instance_id)].map(id => {
+                                    const cands = id === status.instance_id
+                                        ? [...new Set(Object.values(vip.candidates || {}).flat().filter(x => typeof x === 'string'))]
+                                        : [...new Set(Object.values((rows.find(r => r.instance_id === id) || {}).families || {})
+                                            .flatMap(f => Array.isArray(f?.candidates) ? f.candidates : []).filter(x => typeof x === 'string'))];
+                                    return (
+                                        <div key={id} className="flex flex-wrap items-center gap-2" data-ha-vip-iface-for={id}>
+                                            <label className="text-sm text-gray-300 w-56 min-w-0 truncate" htmlFor={`pgha-vip-if-${id}`} title={nameOf(id)}>{nameOf(id)}</label>
+                                            <input id={`pgha-vip-if-${id}`} list={`pgha-vip-ifs-${id}`} value={form.ifaces[id] || ''}
+                                                onChange={e => field('ifaces', { ...form.ifaces, [id]: e.target.value })} spellCheck={false}
+                                                autoComplete="off" placeholder={t('haVipAutomatic')} className={`w-44 font-mono ${HA_GROUP_FIELD}`} />
+                                            <datalist id={`pgha-vip-ifs-${id}`}>
+                                                {cands.map(c => <option key={c} value={c} />)}
+                                            </datalist>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            {warns.length > 0 && !blocked && (
+                                <div className="space-y-1" data-ha-vip-accept>
+                                    {warns.map(code => (
+                                        <label key={code} className="flex items-start gap-2 text-xs text-gray-200 cursor-pointer">
+                                            <input type="checkbox" checked={ticked.includes(code)} className="mt-0.5" data-ha-vip-accept-code={code}
+                                                onChange={e => { const v = e.target.checked; setTicked(k => v ? [...k, code] : k.filter(x => x !== code)); }} />
+                                            <span>{t('haVipAccept').replace('{code}', () => code)}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+                            <div className="max-w-sm">
+                                <HaGroupPassword t={t} id="pgha-vip-password" sso={sso} value={password} onChange={setPassword} refused={refused} logout={logout} />
+                            </div>
+                            {refused && !reauth && (
+                                <div role="alert" data-ha-vip-refused={refused.code || 'error'} style={{ overflowWrap: 'anywhere' }}
+                                    className="rounded-lg p-2 text-sm border bg-red-500/10 border-red-500/30 text-red-300">
+                                    {refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM' ? t('haVipConfirmFirst') : refused.error}
+                                </div>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button type="button" onClick={() => send(true)} disabled={!!busy || broken} className={HA_GROUP_GHOST} data-ha-vip-check>
+                                    {busy === 'check' ? t('haVipChecking') : t('haVipCheck')}
+                                </button>
+                                <button type="button" onClick={() => send(false)} data-ha-vip-save
+                                    disabled={!!busy || broken || blocked || (!sso && !password) || warns.some(c => !ticked.includes(c))}
+                                    className={`${HA_GROUP_BTN} text-white bg-proxmox-orange hover:bg-proxmox-orange/90`}>
+                                    {t('save')}
+                                </button>
+                                <button type="button" onClick={() => open(false)} className={HA_GROUP_GHOST}>{t('cancel')}</button>
+                            </div>
+                        </div>
+                    )}
+                    {!leader && (
+                        <p className="text-xs text-gray-500 flex items-start gap-2">
+                            <span className="flex-shrink-0"><Icons.Lock className="w-4 h-4" /></span>
+                            <span>{t('haVipOnLeader')}</span>
+                        </p>
+                    )}
+                </div>
+            );
+        }
+
+        // ═══════════════════════════════════════════════
         // LW Oct 2026 (#625) - whether the group survives a split, and who leads it: the
         // split-safety panel (votes per site, the clusters with node HA, the findings the switch
         // goes by), the settings of one member on the leader, Make leader and, on a member whose
@@ -14339,7 +14714,7 @@
         // in automatic mode they are a change of the voter config; Make leader wants the word too.
         // self: Make leader on a member, for itself. A refusal stays in the form.
         function HaMemberForm({ t, what, target, name, value = null, phrase = 'LEADER', self = false, getAuthHeaders,
-                                onClose, onDone, onRefused, onRestart, addToast }) {
+                                onClose, onDone, onRefused, onRestart, addToast, vipLine = null }) {
             const { user, logout } = useAuth();
             const sso = ['oidc', 'entra'].includes(user?.auth_source);
             const before = typeof target.site === 'string' ? target.site : '';
@@ -14396,6 +14771,7 @@
                 <div data-ha-member-form={what} data-ha-member-form-for={id}
                     className={`rounded-lg p-3 space-y-3 border text-left ${leader ? 'bg-red-500/10 border-red-500/30' : 'bg-proxmox-card border-proxmox-border'}`}>
                     <p className={`text-sm ${leader ? 'text-red-300' : 'text-gray-300'}`} style={{ overflowWrap: 'anywhere' }}>{text}</p>
+                    {vipLine}
                     {what === 'site' ? (
                         <div className="max-w-sm">
                             <label className="block text-xs text-gray-400 mb-1" htmlFor="pgha-member-site">{t('haAutoSiteOf').replace('{name}', () => name)}</label>
@@ -14880,7 +15256,8 @@
                                 <HaMemberForm t={t} what="leader" self target={{ instance_id: status.instance_id }} name={t('haAutoThisInstance')}
                                     phrase={typeof auto.make_leader.phrase === 'string' && auto.make_leader.phrase ? auto.make_leader.phrase : 'LEADER'}
                                     getAuthHeaders={getAuthHeaders} onClose={() => setAsking(false)} onDone={() => { setAsking(false); load(); }}
-                                    onRefused={load} onRestart={onRestart} addToast={addToast} />
+                                    onRefused={load} onRestart={onRestart} addToast={addToast}
+                                    vipLine={haVipLine(t, status, 'make_leader', auto)} />
                             ) : (
                                 <button type="button" onClick={() => setAsking(true)} className={HA_GROUP_GHOST}>
                                     <Icons.Star className="w-4 h-4" />
@@ -14904,6 +15281,7 @@
                                 </button>
                             ) : (
                                 <div className="space-y-3" data-ha-force-form>
+                                    {haVipLine(t, status, 'force')}
                                     {typeof force.warning === 'string' && force.warning && (
                                         <div className="rounded-lg p-3 text-sm border bg-yellow-500/10 border-yellow-500/40 text-yellow-200 flex items-start gap-2" data-ha-force-warning>
                                             <span className="mt-0.5 flex-shrink-0"><Icons.AlertTriangle /></span>

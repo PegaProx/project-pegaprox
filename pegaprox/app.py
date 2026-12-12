@@ -1692,6 +1692,12 @@ def _start_managers(config, only=None):
 
 def main(debug_mode=False):
     """Main entry point - starts PegaProx server."""
+    # MK Dec 2026 - the two capabilities of the group's virtual IP come in as ambient ones
+    # (the systemd drop-in, the compose override), which every program started from here
+    # would inherit: ssh, scp, qemu-img, pip. They stay with this process and go to none of
+    # those. Before the first thread: each thread has its own set (core/ha_vip_net.py)
+    from pegaprox.core import ha_vip_net
+    ha_vip_net.hold_back_from_children()
     from pegaprox.utils.auth import (load_users, load_sessions, backfill_initialized_marker,
                                      initialization_state, INIT_UNINITIALIZED, INIT_UNKNOWN,
                                      INIT_NO_ACCOUNTS, SETUP_REOPEN_FILE)
@@ -1760,6 +1766,11 @@ def main(debug_mode=False):
     except ha.HaError as e:
         print(f"\n[FATAL] {e}\n")
         sys.exit(1)
+    # MK Dec 2026 - the group's virtual IP this config directory added before a crash or a
+    # restart is still on its interface until its lifetime ends: it goes first, before this
+    # process could act in any role (core/ha_vip.py). Only what its note lists
+    from pegaprox.core import ha_vip
+    ha_vip.boot_cleanup()
 
     if debug_mode:
         print("=" * 50)
@@ -2215,6 +2226,9 @@ def main(debug_mode=False):
     except Exception as _e:
         logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
 
+    # the group's virtual IP here as well, on threads (core/ha_vip.py)
+    from pegaprox.core import ha_vip
+    ha_vip.start()
     if ssl_context:
         print(f"HTTPS on https://{bind_host}:{port}")
         from pegaprox.utils.served_pair import ServedPair
@@ -3429,6 +3443,13 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
         # long-lived SSE or WebSocket connection cannot hold shutdown open. serve_forever()
         # returns once stop() sets the stop event, so there is no sys.exit() to make here.
         from gevent import spawn
+        # MK Dec 2026 - the group's virtual IP goes first, on the hub and without waiting for
+        # anything: the next leader may claim it the moment this one is gone. The log and
+        # audit lines follow in a greenlet of their own
+        from pegaprox.core import ha_vip
+        gone = ha_vip.release_now('shutting down', audit=False)
+        if gone:
+            spawn(ha_vip.say_released, gone, 'shutting down')
         for extra_server in legacy_servers:
             spawn(lambda srv=extra_server: srv.stop(timeout=2))
         spawn(lambda: http_server.stop(timeout=10))
@@ -3437,6 +3458,10 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
     signal.signal(signal.SIGTERM, signal_handler)
 
     print("SSL/WebSocket errors (bots, scanners, disconnects) are suppressed")
+    # MK Dec 2026 - the group's virtual IP, once the listeners are bound: an address that
+    # moves here should find the port open (core/ha_vip.py; off until an admin sets one)
+    from pegaprox.core import ha_vip
+    ha_vip.start()
     http_server.serve_forever()
     # MK Nov 2026 - consoles, SSE streams and idle connections left the pool, so the stop()
     # above did not end them; they end here, as when their clients go away

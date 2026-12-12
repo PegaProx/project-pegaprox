@@ -268,6 +268,21 @@ def _ha_state_out_of_the_checkout(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ha, '_guard_said', set())
     monkeypatch.setattr(ha, '_recovery_live', set())
     monkeypatch.setattr(ha, '_missed_said', {})
+    # The group's virtual IP: no test touches an interface of this machine. The backend sees
+    # nothing and may change nothing (a test that wants a network hands its own fake,
+    # tests/_ha_vip_fake_net.py), the runtime of each instance starts over, nothing starts in
+    # the background and what would is run inline, the note goes to the tmp dir, and neither
+    # the certificate, the install path nor DNS of this machine reach a test
+    from pegaprox.core import ha_vip
+    monkeypatch.setattr(ha_vip, 'NET_FACTORY', lambda instance: ha_vip._NoNet())
+    monkeypatch.setattr(ha_vip, '_runtimes', {})
+    monkeypatch.setattr(ha_vip, 'NOTE_FILE', str(ha_dir / 'ha_vip.json'))
+    monkeypatch.setattr(ha_vip, 'DROP_IN', str(ha_dir / 'no-drop-in.conf'))
+    monkeypatch.setattr(ha_vip, 'start', lambda: False)
+    monkeypatch.setattr(ha_vip, '_spawn', lambda fn, name: fn())
+    monkeypatch.setattr(ha_vip, '_install', lambda: ('source', False))
+    monkeypatch.setattr(ha_vip, 'cert_names', lambda: None)
+    monkeypatch.setattr(ha_vip, '_resolve_host', lambda name: None)
     ha.reset_for_tests()
     yield
     # in a test, a background write without a confirmed lease is a failure even where

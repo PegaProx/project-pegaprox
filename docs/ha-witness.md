@@ -5,6 +5,9 @@
 > manual failover at any time. Every group stays in manual mode until an admin switches
 > it on, on the leader's HA page (the Automatic failover card and its checklist).
 
+One address for users and API clients that moves with whoever leads: the group's
+optional virtual IP ([ha-virtual-ip.md](ha-virtual-ip.md)).
+
 Automatic failover needs at least three votes. A group of two PegaProx instances has
 two. The witness is the third: a small process that votes, never leads, and holds no
 data of your deployment - no database, no cluster passwords, no users. It keeps its own

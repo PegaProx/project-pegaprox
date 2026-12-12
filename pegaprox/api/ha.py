@@ -56,7 +56,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from pegaprox import witness_boot
 from pegaprox.constants import GITHUB_RAW_URL, MIRROR_RAW_URL
-from pegaprox.core import ha, ha_vote
+from pegaprox.core import ha, ha_vip, ha_vote
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.auth import require_auth, build_authz_user, lift_body_deadline
 from pegaprox.utils.audit import log_audit, get_client_ip
@@ -622,6 +622,8 @@ def create_pairing_code():
     url = _https_url(_body().get('url'))
     if not url:
         return jsonify({'error': 'Enter the https:// address the standby will use to reach this instance'}), 400
+    if ha_vip.names_vip(url):
+        return jsonify({'code': 'HA_VIP_URL', 'error': ha.VIP_PAIR_ERROR}), 400
     if ha.is_standby():
         return jsonify({'error': 'A standby cannot hand out pairing codes - promote it first'}), 409
     if ha.group_full():
@@ -1548,6 +1550,97 @@ def update_settings():
     return jsonify(out)
 
 
+def _vip_said(cfg, ifaces):
+    if not cfg:
+        return 'none'
+    addrs = ', '.join(a for a in (cfg.get('v4'), cfg.get('v6')) if a) or 'no address'
+    host = f" ({cfg['hostname']})" if cfg.get('hostname') else ''
+    named = ', '.join(f'{mid[:8]}: {name}' for mid, name in sorted(ifaces.items()) if name)
+    return (f"{addrs}{host}, {'on' if cfg.get('enabled') else 'off'}, announced every {cfg.get('announce_s')} s, "
+            f"interfaces {named or 'automatic'}")
+
+
+@bp.route('/api/ha/vip', methods=['PUT'])
+@require_auth(roles=[ROLE_ADMIN])
+def set_vip():
+    """The virtual IP of the group, on the leader: one address for users and API clients
+    that moves with the lead (docs/ha-virtual-ip.md). Wants user_password, except for a
+    dry run.
+
+    enabled (true/false; false keeps the addresses for later), v4 and v6 (an address, ''
+    clears that family; both empty removes the virtual IP), hostname (the DNS name that
+    points at it, for the certificate check), announce_s (10 to 600, how often the holder
+    announces it again), interfaces ({instance id: name, '' for the one in a subnet with
+    the address}), accept (the codes of the warnings to go ahead with), dry_run (every
+    check, the live probe of this instance included, and nothing saved). Every key is
+    optional.
+
+    200 {success, changed, vip (the status block), findings}; 400 for a malformed value
+    (VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME), 404 for an
+    instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a member, 409
+    HA_AUTO_MODE while a switch to automatic failover is pending, 503 HA_NO_LEASE on a
+    leader without its lease; 409 HA_VIP_REFUSED with findings when one blocks
+    (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is not in
+    accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
+    VIP_ARP_FLUX); 500 when the state could not be written (nothing changed)."""
+    denied = _refuse_confined_admin()
+    if denied:
+        return denied
+    data = _body()
+    dry = data.get('dry_run') is True
+    st = ha._load()
+    if st['role'] != ha.ROLE_ACTIVE or st.get('removed') or st.get('broken'):
+        return jsonify({'code': 'HA_STANDBY', 'error': ha.VIP_LEADER_ERROR}), 409
+    if not st.get('members'):
+        return jsonify({'error': 'The virtual IP is for a group - pair a standby first'}), 409
+    if ha.mode(st) == ha_vote.MODE_PENDING:
+        return jsonify({'code': 'HA_AUTO_MODE', 'error': ha.AUTO_PENDING_ERROR}), 409
+    refused = no_lease_refusal()
+    if refused:
+        return refused
+    cfg, ifaces, code, error = ha_vip.proposed(data, st)
+    if code:
+        return jsonify({'code': code, 'error': error}), 404 if code == 'VIP_UNKNOWN_MEMBER' else 400
+    accept = data.get('accept') if isinstance(data.get('accept'), list) else []
+    accept = {c for c in accept if isinstance(c, str)}
+    if not dry:
+        denied = _refuse_without_reauth('changing the virtual IP')
+        if denied:
+            return denied
+    findings = ha_vip.check(st, cfg or None, ifaces) if cfg else []
+    blocks = [f for f in findings if f['level'] == 'block']
+    if dry:
+        return jsonify({'success': True, 'dry_run': True, 'changed': False, 'findings': findings,
+                        'vip': ha_vip.status_block()})
+    if blocks:
+        return jsonify({'code': 'HA_VIP_REFUSED', 'error': 'The virtual IP cannot be set like this',
+                        'findings': findings}), 409
+    if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
+        return jsonify({'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first',
+                        'findings': findings}), 409
+    before = ha_vip.config(st)
+    before_ifaces = ha_vip.proposed({}, st)[1]
+    try:
+        changed = ha.set_vip(cfg or None, ifaces)
+    except ha.NoLease:
+        return no_lease_refusal() or (jsonify({'code': 'HA_NO_LEASE', 'error': ha.NO_LEASE_ERROR}), 503)
+    except ha.AutoMode as e:
+        return jsonify({'code': 'HA_AUTO_MODE', 'error': str(e)}), 409
+    except ha.HaError as e:
+        return jsonify({'error': str(e)}), 409
+    except OSError as e:
+        return jsonify({'error': safe_error(e, 'The virtual IP could not be saved - nothing changed')}), 500
+    except Exception as e:
+        return jsonify({'error': safe_error(e, 'Could not save the virtual IP')}), 500
+    if changed:
+        log_audit(_user(), 'ha.vip_changed',
+                  f'virtual IP {_vip_said(before, before_ifaces)} -> {_vip_said(cfg, ifaces)}')
+        ha_vip.drop_unwanted()
+        # the HA routes tell nobody by themselves (app.py)
+        ha.nudge_members()
+    return jsonify({'success': True, 'changed': changed, 'vip': ha_vip.status_block(), 'findings': findings})
+
+
 @bp.route('/api/ha/apply-config', methods=['POST'])
 @require_auth(roles=[ROLE_ADMIN])
 def apply_config():
@@ -2203,6 +2296,12 @@ def peer_status():
                 'group': ha.GROUP_MARK, 'serving': ha.serving()}, **ha.peer_cv())
     if ha_vote.AUTO_MODE_SHIPPED:
         out.update(ha.peer_lease_status())
+    # MK Dec 2026 - whether this member could hold the group's virtual IP, and why not
+    # (ha_vip.peer_block): the leader's checks and its HA page read it
+    try:
+        out['vip'] = ha_vip.peer_block()
+    except Exception as e:
+        logging.warning(f"[HA] the virtual IP part of the status failed: {e}")
     return jsonify(out)
 
 
