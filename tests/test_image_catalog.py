@@ -10,6 +10,10 @@ These tests stay offline: the catalog's shape, the script reading the very list 
 serves, the probe's behaviour against a local HTTP server, and the library rendering the
 list in the browser (headless Chromium, the fake server of test_ha_ui.py). MK
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import contextlib
 import datetime
 import http.server
@@ -358,7 +362,7 @@ def _shot(page, name):
         page.screenshot(path=os.path.join(SHOTS, name), full_page=True)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_current_catalog_renders(browser, layout):
     app = _library(browser, layout, 'active')
     try:

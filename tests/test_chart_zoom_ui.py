@@ -10,6 +10,10 @@ are read back from Chart.js itself. Skips where Playwright is not installed. The
 checks up front read web/src and the bundle.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -20,6 +24,8 @@ import pytest
 
 from test_ha_ui import BASE, CLUSTER, LANGS, _App, _blocks, _classes, _read, browser  # noqa: F401
 from test_lists_ui import GUESTS, _ListServer, _resources, _row
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 SHOTS = os.environ.get('PP_FEATURE_SHOTS', '')
 STEP = {'hour': 60, 'day': 1800, 'week': 10800}
@@ -496,6 +502,7 @@ def test_runtime_a_touch_drag_picks_a_range(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_guest_view_zooms_its_six_charts(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -578,6 +585,7 @@ def test_runtime_the_node_week_loads_the_day_and_the_history_for_a_range(open_ap
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_node_view_zooms_its_charts_together(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -605,7 +613,7 @@ def _open_reports(app):
     return _charts(app, 2)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_report_charts_read_a_week_range_again_at_full_resolution(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

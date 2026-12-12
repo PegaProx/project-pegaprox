@@ -6,6 +6,10 @@ shape the routes send. Runtime tests drive the built bundle in headless Chromium
 fake server of tests/test_ha_ui.py and skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -17,6 +21,7 @@ from pegaprox.core import recovery, whatif
 from test_ha_ui import (CLUSTER, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, _read, browser)  # noqa: F401
 from test_whatif import NETS, THR, _cfg, _cluster, _manager, _vm
 from test_whatif_risk import T_PBS, _pve
+
 
 URL = '/api/clusters/c1/whatif'
 RANK = URL + '/ranking'
@@ -155,7 +160,7 @@ def _posted(app, path=URL):
 
 # -- runtime ------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_critical_badges_tenants_and_restore_status(open_risk, risk_data, layout):
     app = open_risk(layout)
     page = app.page
@@ -196,7 +201,7 @@ def test_runtime_the_critical_tags_are_sent_only_when_changed(open_risk, risk_da
 
 
 def test_runtime_the_pbs_scenario_in_the_picker(open_risk, risk_data):
-    app = open_risk('corporate', report=_pbs_report())
+    app = open_risk('modern', report=_pbs_report())
     page = app.page
     page.locator('[data-whatif-scenario="pbs_failure"]').click()
     assert page.locator('[data-whatif="run"]').is_disabled()
@@ -219,7 +224,7 @@ def test_runtime_the_pbs_scenario_in_the_picker(open_risk, risk_data):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_ranking_view(open_risk, layout):
     app = open_risk(layout)
     page = app.page
@@ -359,7 +364,7 @@ def test_runtime_a_report_without_stopped_guests_has_no_such_line(open_risk, ris
 
 
 def test_runtime_an_offline_backup_storage_is_said_to_be_inactive_under_a_fitting_heading(open_risk, risk_data):
-    app = open_risk('corporate', report=_pbs_offline_report())
+    app = open_risk('modern', report=_pbs_offline_report())
     page = app.page
     page.locator('[data-whatif-scenario="pbs_failure"]').click()
     page.locator('[data-whatif-field="pbs"]').select_option('pbs1')

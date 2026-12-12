@@ -12,6 +12,10 @@ tests/test_corp_redesigned_blueprints_ui.py with the library routes as templates
 The counterproof runs this file against an older bundle: PEGAPROX_CR_BUNDLE=<path to index.html>.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -24,6 +28,8 @@ from test_corp_redesigned_blueprints_ui import (CATALOG, DB, GONE, NODES, OTHER,
                                                 _count, _need, _no_errors, _wait)
 from test_corp_redesigned_guard_ui import DETERMINISTIC, _GuardApp
 from test_ha_ui import CLUSTER
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAYOUT = 'corporate-redesigned'
@@ -777,6 +783,7 @@ def test_runtime_no_way_there_without_vm_create(open_app):
 # --- only in Corporate Redesigned --------------------------------------------------------------
 
 # Modern has its own blueprints and ways there since (#1220): tests/test_blueprints_modern_cloud_ui.py
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_library_and_has_no_way_there(open_app):
     layout = 'corporate'
     app = open_app(layout=layout)

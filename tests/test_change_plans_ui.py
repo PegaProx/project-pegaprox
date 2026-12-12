@@ -5,6 +5,10 @@ server of tests/test_ha_ui.py, here with a small change-plan API of its own. The
 Playwright is not installed. Modern, Corporate and the cloud layout; the drift view shows a
 "planned" badge on a deviation inside an approved plan.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -336,7 +340,7 @@ DRIFT = {
 }
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_planned_deviation_shows_the_plan_and_keeps_its_category(open_app, layout):
     app = open_app(layout=layout, extra=DRIFT)
     page = app.page

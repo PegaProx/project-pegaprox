@@ -7,6 +7,10 @@ Playwright is not installed. The routes behind them are tested in tests/test_bac
 and tests/test_batch_restore.py.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -438,7 +442,7 @@ def test_runtime_a_full_tenant_range_suggests_no_id(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_restore_several_into_new_guests(open_app, layout):
     app = open_app(_restore_reads(), layout=layout)
     page = _open_storage(app, layout)

@@ -10,10 +10,16 @@ The source checks run everywhere; the runtime part drives the built bundle throu
 server of tests/test_ha_ui.py and skips without Playwright.
 LW Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
 import pytest
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LANGS = ('de', 'en', 'zh', 'pl', 'fr', 'es', 'pt', 'ko', 'it', 'ru')
@@ -265,6 +271,7 @@ def test_runtime_the_dashboard_counts_a_paused_cluster_apart(app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_left_as_it_was(browser):
     server = _GuardServer(layout='corporate')
     a = _GuardApp(browser, server)

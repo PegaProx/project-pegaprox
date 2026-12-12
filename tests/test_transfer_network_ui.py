@@ -10,6 +10,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -247,7 +251,7 @@ def _state(page, node):
     return page.locator(f'[data-xfer-node="{node}"]').get_attribute('data-xfer-state')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_nodes_show_their_address(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -269,7 +273,7 @@ def test_runtime_the_nodes_show_their_address(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_network_is_checked_previewed_and_saved(open_app, layout):
     app = open_app(layout=layout, saved='')
     page = _open_settings(app)
@@ -311,7 +315,7 @@ def test_runtime_nodes_still_read_are_asked_for_again(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_check_runs_from_a_source_node(open_app, layout):
     app = open_app(layout=layout)
     page = _open_settings(app)
@@ -359,7 +363,7 @@ def test_runtime_an_unsaved_network_is_not_tested(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_standby_shows_it_locked(open_app, layout):
     app = open_app(layout=layout, role='standby')
     page = _open_settings(app)

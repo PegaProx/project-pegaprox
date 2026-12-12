@@ -14,6 +14,10 @@ The pure parts (line diff, IP hint, certificate expiry) are checked through wind
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against the build before round 7).
 Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -23,6 +27,8 @@ import pytest
 from test_corp_redesigned_guard_ui import (DETERMINISTIC, NODE_CERTS, NODE_DNS, NODE_HOSTS, NODE_IP, NODE_NET,
                                            NODE_SUMMARY, NODE_SYSLOG, NODE_TIME, _GuardApp, _GuardServer,
                                            _corp_cluster, _exact)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -279,17 +285,6 @@ def test_runtime_summary_failed_read(open_app):
 
 # --- DNS ----------------------------------------------------------------------------------------
 
-def _dns_classic(app, values):
-    page = app.page
-    _open_cfg(page, 'dns', redesigned=False)
-    page.get_by_text('9.9.9.9').first.wait_for(timeout=8000)
-    page.locator(CFG).locator('button', has_text=_exact('Edit')).first.click()
-    for label, v in values.items():
-        page.locator(f'div:has(> label:text-is("{label}")) > input').fill(v)
-    page.locator(CFG).locator('button', has_text=_exact('Save')).first.click()
-    return _wait_sent(app)
-
-
 def test_runtime_dns_edit_shows_the_change_and_sends_the_classic_request(open_app):
     app = open_app()
     page = app.page
@@ -316,9 +311,8 @@ def test_runtime_dns_edit_shows_the_change_and_sends_the_classic_request(open_ap
     sent = _wait_sent(app)
     page.wait_for_function('() => !document.querySelector("[data-cr-nc-sec=dns][data-cr-nc-editing]")', timeout=5000)
     assert app.server.reads(DNS) > reads
-    classic = open_app(layout='corporate')
-    want = _dns_classic(classic, {'DNS 2': '8.8.8.8', 'Search Domain': 'lab2.example'})
-    assert sent == want and sent[0][:2] == ('PUT', DNS)
+    # what the form of classic Corporate sent, until 1.6 retired it
+    assert len(sent) == 1 and sent[0][:2] == ('PUT', DNS)
     assert json.loads(sent[0][2]) == {'search': 'lab2.example', 'dns1': '10.0.0.1', 'dns2': '8.8.8.8', 'dns3': ''}
     _no_errors(app)
 
@@ -400,14 +394,8 @@ def test_runtime_hosts_diff_confirm_and_the_classic_request(open_app):
     page.locator('[data-cr-nc-confirm-go="hosts"]').click()
     sent = _wait_sent(app)
     page.wait_for_function('() => !document.querySelector("[data-cr-nc-sec=hosts][data-cr-nc-editing]")', timeout=5000)
-    classic = open_app(layout='corporate')
-    cpage = classic.page
-    _open_cfg(cpage, 'hosts', redesigned=False)
-    cpage.get_by_text('ip6-loopback').first.wait_for(timeout=8000)
-    cpage.locator(CFG).locator('button', has_text=_exact('Edit')).first.click()
-    cpage.locator(CFG).locator('textarea').fill(HOSTS_EDITED)
-    cpage.locator(CFG).locator('button', has_text=_exact('Save')).first.click()
-    assert sent == _wait_sent(classic) and sent[0][:2] == ('POST', HOSTS)
+    # what the form of classic Corporate sent, until 1.6 retired it
+    assert len(sent) == 1 and sent[0][:2] == ('POST', HOSTS)
     assert json.loads(sent[0][2]) == {'data': HOSTS_EDITED}
     _no_errors(app)
 
@@ -459,12 +447,8 @@ def test_runtime_time_waits_for_save_and_sends_the_classic_request(open_app):
     assert 'Europe/Vienna' in row and 'UTC' in row
     sec.locator('[data-cr-nc-save="time"]').click()
     sent = _wait_sent(app)
-    classic = open_app(layout='corporate')
-    cpage = classic.page
-    _open_cfg(cpage, 'time', redesigned=False)
-    cpage.get_by_text('10:00:00').first.wait_for(timeout=8000)
-    cpage.locator(CFG).locator('select').select_option('UTC')
-    assert sent == _wait_sent(classic) and sent[0][:2] == ('PUT', TIME)
+    # what the select of classic Corporate sent, until 1.6 retired it
+    assert len(sent) == 1 and sent[0][:2] == ('PUT', TIME)
     assert json.loads(sent[0][2]) == {'timezone': 'UTC'}
 
 
@@ -483,19 +467,6 @@ def test_runtime_time_answer_without_a_zone(open_app):
 
 
 # --- certificates -------------------------------------------------------------------------------
-
-def _certs_classic(app, restart):
-    page = app.page
-    _open_cfg(page, 'certs', redesigned=False)
-    page.get_by_text('pve-ssl.pem').first.wait_for(timeout=8000)
-    page.locator(CFG).locator('button', has_text=_exact('Upload')).first.click()
-    page.locator('textarea[placeholder="-----BEGIN CERTIFICATE-----"]').fill(PEM_CERT)
-    page.locator('textarea[placeholder="-----BEGIN PRIVATE KEY-----"]').fill(PEM_KEY)
-    if not restart:
-        page.locator(CFG).locator('input[type="checkbox"]').uncheck()
-    page.locator('button', has_text=_exact('Upload Certificate')).click()
-    return _wait_sent(app)
-
 
 @pytest.mark.parametrize('restart', [True, False])
 def test_runtime_certificates_upload_sends_the_classic_request(open_app, restart):
@@ -525,8 +496,8 @@ def test_runtime_certificates_upload_sends_the_classic_request(open_app, restart
     dlg.locator('[data-cr-nc-confirm-go="certs"]').click()
     sent = _wait_sent(app)
     page.locator('[data-cr-nc-certform]').wait_for(state='detached', timeout=5000)
-    want = _certs_classic(open_app(layout='corporate'), restart)
-    assert sent == want and sent[0][:2] == ('POST', CUSTOM)
+    # what the form of classic Corporate sent, until 1.6 retired it
+    assert len(sent) == 1 and sent[0][:2] == ('POST', CUSTOM)
     assert json.loads(sent[0][2]) == {'certificates': PEM_CERT, 'key': PEM_KEY, 'restart': restart, 'force': True}
     _no_errors(app)
 
@@ -605,6 +576,7 @@ def test_runtime_network_and_health_sit_on_the_same_card(open_app):
     assert 'cr-btn-primary' in net.locator('[data-cr-nn-apply]').get_attribute('class')
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_unchanged(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -714,6 +686,7 @@ def test_runtime_after_a_save_the_card_says_it_is_read_again(open_app, sub, path
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_system_read_of_the_preview_asks_only_what_it_shows(open_app):
     """The classic system read also starts cluster-health and sensors (over SSH on the node) and drops
     both answers; the preview leaves them out, so the read after a Save does not wait for them."""

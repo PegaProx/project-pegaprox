@@ -946,14 +946,11 @@ def test_runtime_browse_shows_free_space_health_not_reported_and_the_storage_pai
 
 # --- classic stays classic --------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
-def test_runtime_classic_layouts_keep_the_classic_balancing_tab(open_app, layout):
-    app = open_app(layout=layout)
+# classic Corporate kept it as well until 1.6 retired it
+def test_runtime_modern_keeps_the_classic_balancing_tab(open_app):
+    app = open_app(layout='modern')
     page = app.page
-    if layout == 'modern':
-        page.get_by_text('Testi').first.click()
-    else:
-        page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
     page.locator('button', has_text=re.compile(r'^\s*Storage Balancing\s*$')).first.click()
     page.get_by_text('Storage Clusters', exact=True).first.wait_for(timeout=8000)

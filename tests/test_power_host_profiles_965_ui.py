@@ -9,6 +9,10 @@ DELETE to go back to the cluster default, nothing for an unchanged row.
 Runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 import time
@@ -182,7 +186,7 @@ def _open_power(app):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_hosts_with_their_profile_and_what_no_guest_accounts_for(open_app, layout):
     app = open_app(summary=_summary(missing_h=600.0, estimated=1), layout=layout)
     page = _open_power(app)

@@ -11,6 +11,10 @@ per-storage Prometheus series keep every storage.
 The runtime test drives the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skips where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 import types
@@ -20,6 +24,8 @@ import pytest
 from pegaprox.api.helpers import guest_storage_totals, holds_guest_disks
 
 from test_ha_ui import CLUSTER, SSE_TOKEN, VM, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GiB = 1024 ** 3
@@ -261,6 +267,7 @@ def open_app(browser):
         app.ctx.close()
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_card_counts_the_room_for_guests(open_app):
     app = open_app(role='standalone', layout='corporate')
     page = app.page

@@ -8,12 +8,18 @@ breadcrumb of Corporate Redesigned both say "Site Recovery".
 The runtime test drives the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skips where Playwright is not installed.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
 import pytest
 
 from test_ha_ui import CLUSTER, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRUMB = '.corp-breadcrumb-current'
@@ -66,6 +72,7 @@ def _open_tab(app, name):
     return page
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_breadcrumb_says_site_recovery(open_app):
     app = open_app(layout='corporate', language='en')
     page = _open_tab(app, 'Site Recovery')
@@ -75,6 +82,7 @@ def test_runtime_the_breadcrumb_says_site_recovery(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_other_tabs_read_as_before(open_app):
     """Counterproof: a tab whose id is its key, and the timeline with its own key."""
     app = open_app(layout='corporate', language='en')

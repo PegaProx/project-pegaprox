@@ -10,6 +10,10 @@ Runtime tests drive the built bundle in headless Chromium against the fake serve
 tests/test_ha_ui.py; they skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import calendar
 import os
 import re
@@ -20,6 +24,8 @@ import pytest
 
 from test_ha_ui import (CLUSTER, LANGS, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, _blocks,  # noqa: F401
                         _classes, browser)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROUTE = '/api/timeline'
@@ -279,7 +285,7 @@ def _row(page, eid):
     return page.locator(f'[data-tl-row="{eid}"]')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_cluster_timeline_with_what_happened_shortly_before(open_app, layout):
     app = open_app(layout=layout, hidden=('drift', 'syslog'))
     page = _open_cluster_timeline(app)
@@ -394,6 +400,7 @@ def test_runtime_a_guest_and_a_node_open_their_views_in_modern(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_node_opens_its_detail_view_in_corporate(open_app):
     app = open_app(layout='corporate')
     page = _open_cluster_timeline(app)
@@ -404,7 +411,7 @@ def test_runtime_a_node_opens_its_detail_view_in_corporate(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_node_modal_has_the_nodes_timeline(open_app, layout):
     app = open_app(layout=layout)
     page = app.page
@@ -431,6 +438,7 @@ def test_runtime_the_node_modal_has_the_nodes_timeline(open_app, layout):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_node_view_has_it_under_monitor(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -448,6 +456,7 @@ def test_runtime_the_corporate_node_view_has_it_under_monitor(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_guest_view_has_a_timeline_tab(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -506,7 +515,7 @@ def test_runtime_a_standby_shows_it_and_names_a_leader_that_does_not_answer(open
 
 
 def test_runtime_a_standby_reads_it_through_its_active(open_app):
-    app = open_app(layout='corporate', role='standby')
+    app = open_app(layout='modern', role='standby')
     page = _open_cluster_timeline(app)
     assert page.locator('[data-tl-row]').count() == 50
     assert not app.errors, app.errors

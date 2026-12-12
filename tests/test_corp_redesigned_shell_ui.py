@@ -8,11 +8,17 @@ width and fold state, kept under cr-* keys. The task center draws the TaskBar's 
 it runs against the fake server of tests/test_ha_ui.py and skips without Playwright.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from test_corp_redesigned_guard_ui import CT, DETERMINISTIC, FIXED, NODE_METRICS, TASKS, VM, _GuardApp, _GuardServer, _upid
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 
@@ -248,6 +254,7 @@ def test_runtime_the_sidebar_folds_to_a_rail_and_stays_folded(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_own_sidebar_width(open_app):
     app = open_app(layout='corporate', storage={'cr-sidebar-w': '400', 'cr-sidebar-collapsed': '1'})
     page = app.page
@@ -376,6 +383,7 @@ def test_runtime_a_task_that_ended_with_warnings_is_done_not_failed(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_the_classic_task_bar(open_app):
     app = open_app(layout='corporate')
     page = app.page

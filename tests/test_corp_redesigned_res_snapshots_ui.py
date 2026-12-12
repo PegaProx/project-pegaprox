@@ -8,6 +8,10 @@ an error with its reason, not "no snapshots"; the server's 200 cut is said. Clas
 and Cloud keep their markup (tests/test_corp_redesigned_guard_ui.py, view "res_snapshots").
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof). LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -18,6 +22,8 @@ import pytest
 
 from test_corp_redesigned_guard_ui import DETERMINISTIC, RES_SNAPS, _GuardApp, _GuardServer, _corp_cluster
 from test_ha_ui import CLUSTER
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -287,6 +293,7 @@ def test_runtime_the_server_cut_is_said(open_app):
     assert app.errors == []
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_overview(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -299,7 +306,7 @@ def test_runtime_classic_corporate_keeps_its_overview(open_app):
     assert app.errors == []
 
 
-@pytest.mark.parametrize('layout', ['corporate-redesigned', 'corporate'])
+@pytest.mark.parametrize('layout', ['corporate-redesigned'])
 def test_runtime_one_bulk_delete_at_a_time_and_the_list_read_whatever_came_back(open_app, layout):
     """#1347: the server waits for each delete in Proxmox now, so its answer can take a minute.
     Its button waits as well (a second click sent the same snapshots into the locks of the first),
@@ -399,7 +406,7 @@ def _snap_tab(page, layout, cluster, row):
     page.get_by_text(row).first.wait_for(timeout=8000)
 
 
-@pytest.mark.parametrize('layout', ['corporate-redesigned', 'corporate'])
+@pytest.mark.parametrize('layout', ['corporate-redesigned'])
 def test_runtime_a_bulk_delete_answered_after_a_cluster_switch_stays_out_of_the_new_overview(open_app, layout):
     """#1347: the answer of a bulk delete can take a minute. Read again for the cluster it was
     sent in, that cluster's list landed in the overview of the cluster opened meanwhile, its

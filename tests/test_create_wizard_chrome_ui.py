@@ -11,12 +11,18 @@
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from _create_wizard_rig import (TEMPLATE, browser, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 
@@ -47,6 +53,7 @@ def _stepper_box(page):
     }''')
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('layout,kind,language', [
     ('corporate', 'VM', 'en'), ('corporate', 'Container', 'en'), ('corporate', 'VM', 'de'),
 ])
@@ -70,6 +77,7 @@ def test_runtime_the_corporate_stepper_shows_every_step(open_app, layout, kind, 
         assert [s['text'] for s in active] == ['6' + ('Advanced' if kind == 'VM' else 'Options')], active
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_corporate_back_on_the_first_step_looks_disabled(open_app):
     app = open_app('corporate')
     page = open_wizard(app, 'corporate')

@@ -10,6 +10,10 @@ still gets it offered, as the value the wizard starts with.
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -42,7 +46,7 @@ def _advanced(page):
     _cpu(page).wait_for(timeout=3000)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_new_vm_starts_on_x86_64_v2_aes(open_app, layout):
     app = open_app(layout)
     page = open_wizard(app, layout)

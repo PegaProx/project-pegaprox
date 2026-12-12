@@ -16,12 +16,17 @@
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from _create_wizard_rig import (TEMPLATE, browser, card, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
+
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 
@@ -46,7 +51,7 @@ def _flag(page, name):
     return page.locator('label', has_text=re.compile(rf'^\s*{name}\b')).locator('input').first
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_container_starts_with_pves_defaults(open_app, layout):
     app = open_app(layout)
     page = _to(app, layout, 4)
@@ -67,7 +72,7 @@ def test_runtime_a_container_starts_with_pves_defaults(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_swap_is_labelled_without_a_unit(open_app, layout):
     app = open_app(layout)
     page = _to(app, layout, 2)
@@ -94,8 +99,8 @@ def test_runtime_a_privileged_container_greys_out_nesting_and_keyctl(open_app):
 
 
 def test_runtime_a_mount_point_is_in_the_backups_unless_unticked(open_app):
-    app = open_app('corporate')
-    page = _to(app, 'corporate', 3)
+    app = open_app('modern')
+    page = _to(app, 'modern', 3)
     add = page.locator('button', has_text='Add Mount Point').last
     add.click()
     add.click()

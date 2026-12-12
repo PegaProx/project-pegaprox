@@ -11,6 +11,10 @@ LVM, LVM-Thin, ZFS and Repositories list their rows as tables. Classic Corporate
 Pure parts through window.PegaProxNodeInv. PEGAPROX_CR_BUNDLE=<file> serves another bundle (the
 counterproof against the build before this stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import re
 
@@ -19,6 +23,8 @@ import pytest
 from test_corp_redesigned_guard_ui import GUESTS_PVE1, RESOURCES, _GuardApp, _corp_cluster
 from test_corp_redesigned_node_hw_ui import (BUNDLE, DISKS, NODE, _HwServer, _no_errors, _open_disks, _open_hardware,
                                              _settled_hw, browser, firefox, playwright)  # noqa: F401 (fixtures)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 PCI = NODE + '/hardware/pci'
@@ -277,6 +283,7 @@ def test_runtime_in_band_panel_in_corporate_redesigned(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_hardware_tab(open_app):
     app = open_app(layout='corporate')
     page = app.page

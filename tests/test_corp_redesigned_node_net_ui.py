@@ -14,6 +14,10 @@ The pure parts (grouping, chains, the diff cut into interfaces, the management c
 checked through window.PegaProxNodeNet. PEGAPROX_CR_BUNDLE=<file> serves another bundle (the
 counterproof against the build before round 6). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -22,6 +26,8 @@ import pytest
 
 from test_corp_redesigned_guard_ui import (CLUSTER, DETERMINISTIC, NODE_IP, NODE_NET, NODE_SUMMARY, _GuardApp,
                                            _GuardServer, _corp_cluster)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -562,6 +568,7 @@ def _classic_requests(browser, label):
         app.close()
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_apply_and_revert_send_what_classic_sends(browser, open_app):
     classic = {'PUT': _classic_requests(browser, 'Apply'), 'DELETE': _classic_requests(browser, 'Revert')}
     app = open_app()
@@ -727,6 +734,7 @@ def test_runtime_a_failed_list_read_is_not_taken_for_reading(open_app):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_unchanged(open_app):
     app = open_app(layout='corporate')
     page = app.page

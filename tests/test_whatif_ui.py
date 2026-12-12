@@ -9,6 +9,10 @@ cluster, so the view is tested against the shape the route sends. They skip wher
 Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 
@@ -18,6 +22,7 @@ from pegaprox.core import whatif
 from test_ha_ui import (CLUSTER, LANGS, NODE_METRICS, SSE_TOKEN, VM, _App, _blocks, _classes,  # noqa: F401
                         _FakeServer, _read, browser)
 from test_whatif import NETS, THR, _cfg, _cluster, _manager, _vm
+
 
 URL = '/api/clusters/c1/whatif'
 
@@ -189,7 +194,7 @@ def _posted(app):
     return app.server.bodies.get(URL, [])
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_a_node_failure_report(open_view, layout):
     app = open_view(layout)
     page = app.page
@@ -238,7 +243,7 @@ def test_runtime_headroom_shows_the_failures_checked(open_view):
 
 
 def test_runtime_storage_and_network_scenarios_send_what_was_picked(open_view):
-    app = open_view('corporate', report=_report(type='storage_failure', storage='local-lvm', node='pve1'))
+    app = open_view('modern', report=_report(type='storage_failure', storage='local-lvm', node='pve1'))
     page = app.page
     page.locator('[data-whatif-scenario="storage_failure"]').click()
     options = page.locator('[data-whatif-field="storage"] option').all_inner_texts()

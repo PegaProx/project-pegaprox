@@ -20,7 +20,7 @@ import re
 
 import pytest
 
-from test_corp_redesigned_guard_ui import CFG_RAW, CFG_RICH, DETERMINISTIC, _GuardApp, _corp_cluster, _exact
+from test_corp_redesigned_guard_ui import CFG_RAW, CFG_RICH, DETERMINISTIC, _GuardApp, _exact
 from test_corp_redesigned_vm_ui import _open_guest, _VmServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -474,37 +474,28 @@ def _edit_general(page, variant):
     (_vc_input(page, 'sockets') if variant else _hw_input(page, 'Sockets')).fill('4')
 
 
+# what the classic form of classic Corporate sent for the same edit, read from it until 1.6 retired it
+CLASSIC_PUT = [('PUT', CFG_URL, {'name': 'web02', 'tags': 'prod;web;db', 'description': 'New text', 'sockets': 4})]
+
+
 def test_runtime_the_save_sends_what_the_classic_form_sends(browser):
-    bodies = {}
-    for layout in ('corporate', LAYOUT):
-        server = _CfgServer(layout=layout, bundle=BUNDLE)
-        app = _GuardApp(browser, server)
-        try:
-            page = app.page
-            if layout == 'corporate':
-                _corp_cluster(page)
-                page.locator('.corp-tree-child', has_text='web01').first.click()
-                page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-                page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-                _edit_general(page, False)
-                page.locator('.corp-vm-modal button', has_text=_exact('Save')).last.click()
-            else:
-                _open_config(page)
-                _panel(page)
-                _edit_general(page, True)
-                _review(page)
-                page.locator('[data-cr-vc-save]').click()
-            for _ in range(50):
-                if server.puts():
-                    break
-                page.wait_for_timeout(100)
-            bodies[layout] = server.puts()
-            assert not app.errors, (layout, app.errors)
-        finally:
-            app.close()
-    assert bodies['corporate'] == [('PUT', CFG_URL, {'name': 'web02', 'tags': 'prod;web;db', 'description': 'New text',
-                                                     'sockets': 4})], bodies
-    assert bodies[LAYOUT] == bodies['corporate']
+    server = _CfgServer(layout=LAYOUT, bundle=BUNDLE)
+    app = _GuardApp(browser, server)
+    try:
+        page = app.page
+        _open_config(page)
+        _panel(page)
+        _edit_general(page, True)
+        _review(page)
+        page.locator('[data-cr-vc-save]').click()
+        for _ in range(50):
+            if server.puts():
+                break
+            page.wait_for_timeout(100)
+        assert server.puts() == CLASSIC_PUT
+        assert not app.errors, app.errors
+    finally:
+        app.close()
 
 
 # --- the General tab, the other settings, the container ------------------------------------------
@@ -564,20 +555,16 @@ def test_runtime_a_container_keeps_the_classic_dialog(open_app):
     _no_errors(app)
 
 
-def test_runtime_classic_corporate_is_unchanged(browser):
+def test_runtime_an_account_on_classic_corporate_gets_this_dialog(browser):
+    # classic Corporate kept the classic dialog with its restart tags until 1.6
+    # retired it; an account still stored on it opens the redesign
     server = _CfgServer(layout='corporate', bundle=BUNDLE)
     app = _GuardApp(browser, server)
     try:
         page = app.page
-        _corp_cluster(page)
-        page.locator('.corp-tree-child', has_text='web01').first.click()
-        page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-        page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-        page.locator('.corp-vm-modal-tab', has_text=_exact('Hardware')).click()
-        page.get_by_text('Sockets').first.wait_for(timeout=8000)
-        assert page.locator('.corp-vm-modal', has_text='NEEDS RESTART').count() == 1
-        assert page.locator('[data-cr-vc-panel], [data-cr-vc-general], [data-cr-vc-other]').count() == 0
-        assert not [c for c in server.calls if c[1].endswith('/pending')]
+        _open_config(page)
+        _panel(page)
+        assert page.locator('.corp-vm-modal', has_text='NEEDS RESTART').count() == 0
         assert not app.errors, app.errors
     finally:
         app.close()

@@ -353,12 +353,8 @@ def test_runtime_the_unknown_tile_fits_at_1024(open_app):
 
 
 def test_runtime_the_classic_sub_tab_counts_and_says_the_guests_not_read(open_app):
-    app = open_app(_unread_fixture(), layout='corporate')
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
-    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
-    page.get_by_text('down01', exact=True).first.wait_for(timeout=8000)
+    app = open_app(_unread_fixture(), layout='modern')
+    page = _classic_sla(app, 'down01')
     note = page.locator('[data-sla-unread]')
     assert note.get_attribute('data-sla-unread') == '2'
     assert 'could not read 2 storage(s) or node(s): pve2, pbs (pve1)' in note.inner_text(), note.inner_text()
@@ -380,10 +376,11 @@ _CLASSIC_TILE_ROW = """() => [...document.querySelectorAll('div.grid')].filter(g
 
 
 def _classic_sla(app, wait_for):
+    """The classic sub tab as Modern draws it (classic Corporate did too, until 1.6 retired it)."""
     page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
-    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
+    page.locator('button', has_text=re.compile(r'^\s*Backup SLA\s*$')).first.click()
     page.get_by_text(wait_for, exact=True).first.wait_for(timeout=8000)
     return page
 
@@ -395,9 +392,8 @@ def _classic_guests(page):
 
 
 def test_runtime_the_classic_sub_tab_keeps_its_row_of_five_while_every_guest_was_read(open_app):
-    # the pixel guards draw this row in Modern, Cloud and classic Corporate: no unknown guest, no
-    # sixth tile with a 0 in it
-    app = open_app(layout='corporate')
+    # the pixel guards draw this row in Modern and Cloud: no unknown guest, no sixth tile with a 0 in it
+    app = open_app(layout='modern')
     page = _classic_sla(app, 'db01')
     assert page.evaluate(_CLASSIC_TILE_ROW) == [['grid grid-cols-2 md:grid-cols-5 gap-3 mb-4', 5]]
     assert page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).count() == 0
@@ -405,7 +401,7 @@ def test_runtime_the_classic_sub_tab_keeps_its_row_of_five_while_every_guest_was
 
 
 def test_runtime_the_classic_unknown_filter_is_lifted_once_every_guest_was_read(open_app):
-    app = open_app(_unread_fixture(), layout='corporate')
+    app = open_app(_unread_fixture(), layout='modern')
     page = _classic_sla(app, 'down01')
     page.locator('button').filter(has_text=re.compile(r'^\s*\d+\s*Unknown\s*$')).click()
     page.wait_for_timeout(300)
@@ -426,12 +422,8 @@ def test_runtime_the_classic_unknown_filter_is_lifted_once_every_guest_was_read(
 
 def _classic_body(open_app, value='48'):
     """The body the classic sub tab sends with the same field value, in the same session."""
-    app = open_app(layout='corporate')
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Datastore\s*$')).first.click()
-    page.locator('.corp-tab-strip button', has_text='Backup SLA').first.click()
-    page.get_by_text('proxy01', exact=True).first.wait_for(timeout=8000)
+    app = open_app(layout='modern')
+    page = _classic_sla(app, 'proxy01')
     page.locator('input[type="number"][max="8760"]').fill(value)
     page.locator('button', has_text=re.compile(r'^\s*Save\s*$')).first.click()
     assert _wait(page, lambda: ('PUT', CONFIG) in app.server.calls)

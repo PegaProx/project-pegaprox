@@ -9,6 +9,10 @@ once as before. A refused delete is said. A failed read is an error, not "no rul
 (tests/test_corp_redesigned_guard_ui.py, view "auto_affinity"). PEGAPROX_CR_BUNDLE=<file> serves
 another bundle (the counterproof). LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import re
@@ -18,6 +22,8 @@ import pytest
 
 from test_corp_redesigned_guard_ui import AUTO_AFFINITY, _GuardApp, _GuardServer, _corp_cluster
 from test_corp_redesigned_res_snapshots_ui import BUNDLE, browser  # noqa: F401  (the module's Chromium and Firefox)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 
 class _AffServer(_GuardServer):
@@ -145,6 +151,7 @@ def test_runtime_delete_sends_the_classic_request_and_a_refusal_is_said(open_app
     assert app.errors == []
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_variant_deletes_what_classic_deletes(open_app):
     classic = open_app(layout='corporate')
     page = classic.page
@@ -219,6 +226,7 @@ def test_runtime_a_failed_read_is_an_error_and_an_empty_list_says_so(open_app):
     assert app.errors == []
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_list(open_app):
     app = open_app(layout='corporate')
     page = app.page

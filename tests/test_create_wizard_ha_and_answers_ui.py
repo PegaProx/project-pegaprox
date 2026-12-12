@@ -18,12 +18,18 @@
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from _create_wizard_rig import (NODE, TEMPLATE, browser, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 HA = 'Add to Proxmox Native HA'
@@ -85,7 +91,7 @@ def test_runtime_with_ha_config_the_switch_is_there(open_app):
     assert body['ha_enabled'] is True, body
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_ha_group_is_picked_from_the_cluster(open_app, layout):
     app = open_app(layout, ha_groups=GROUPS)
     page = _vm_last_step(app, layout)
@@ -101,8 +107,8 @@ def test_runtime_the_ha_group_is_picked_from_the_cluster(open_app, layout):
 
 
 def test_runtime_with_ha_rules_there_is_no_group_to_pick(open_app):
-    app = open_app('corporate', ha_groups=RULES)
-    page = _ct_last_step(app, 'corporate')
+    app = open_app('modern', ha_groups=RULES)
+    page = _ct_last_step(app, 'modern')
     page.locator('label', has_text=HA).locator('input').check()
     assert page.locator('input[placeholder^="Default group"]').count() == 0
     assert page.locator('select').filter(has=page.locator('option[value="keep-db"]')).count() == 0
@@ -112,7 +118,7 @@ def test_runtime_with_ha_rules_there_is_no_group_to_pick(open_app):
     assert body['ha_enabled'] is True and body['ha_group'] == '', body
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_refused_create_says_why_inside_the_wizard(open_app, layout):
     app = open_app(layout, created=(400, {'error': REFUSED, 'code': 'INVALID_CREATE'}))
     page = _vm_last_step(app, layout)
@@ -126,7 +132,7 @@ def test_runtime_a_refused_create_says_why_inside_the_wizard(open_app, layout):
     assert REFUSED not in dialog.inner_text()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_full_ocfs2_datastore_is_the_servers_sentence(open_app, layout):
     said = ('ocfsdata is 90.2 % full counting the local alloc windows of its nodes (limit 90 %): PegaProx '
             'puts no new disk, clone, copy, restore, import or snapshot on it.')
@@ -168,6 +174,7 @@ def test_runtime_the_warnings_of_a_create_are_shown(open_app):
     assert page.get_by_text('VM 105 created').count() == 1
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('kind', ['VM', 'Container'])
 def test_runtime_a_refusal_is_said_once(open_app, kind):
     # inside the wizard and nowhere else: a toast at the bottom covered the wizard's own footer, and

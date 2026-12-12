@@ -14,6 +14,10 @@ Both have to give the same states, so the counts run against both.
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against the round 1 build).
 Runs against the fake server of tests/test_ha_ui.py and skips without Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import datetime
 import json
 import os
@@ -1463,7 +1467,7 @@ def test_runtime_the_classic_detail_dialog_and_bar_are_the_markup_of_the_base(br
         assert seen['new'][key] == seen['base'][key], f'{layout}: the classic {key} changed'
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_classic_layouts_keep_the_classic_bar(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

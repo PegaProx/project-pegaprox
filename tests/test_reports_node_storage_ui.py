@@ -6,6 +6,10 @@ drive the built bundle in headless Chromium against the fake server of tests/tes
 in Modern and Corporate, and skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -98,7 +102,7 @@ def open_app(browser):  # noqa: F811
         app.ctx.close()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_names_with_a_shared_prefix_stay_apart(open_app, layout):
     app = open_app(layout, SAME_PREFIX)
     rows = app.page.evaluate(ROWS_JS)
@@ -116,7 +120,7 @@ def test_runtime_names_with_a_shared_prefix_stay_apart(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_long_name_truncates_on_a_narrow_screen(open_app, layout):
     app = open_app(layout, LONG)
     app.page.set_viewport_size({'width': 420, 'height': 1000})

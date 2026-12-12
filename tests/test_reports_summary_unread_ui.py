@@ -7,8 +7,8 @@ drew "0.0%", "0" and "No running VMs": a failed read says so now, and so does a 
 server says it could not read (live.unread, tests/test_report_summary_says_what_it_did_not_read.py).
 
 The bundle runs in headless Chromium (Firefox too where Playwright has it) against the fake
-server of tests/test_ha_ui.py, in Modern and Corporate (Cloud has no Summary); skipped where
-Playwright is not installed.
+server of tests/test_ha_ui.py, in Modern (Cloud has no Summary; classic Corporate drew it until 1.6
+retired it, Corporate Redesigned draws its own); skipped where Playwright is not installed.
 NS Nov 2026
 """
 import json
@@ -119,7 +119,7 @@ TILES_JS = '''() => {
 }'''
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_memory_list_is_the_memory_ranking(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -135,7 +135,7 @@ def test_runtime_the_memory_list_is_the_memory_ranking(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_summary_that_could_not_be_read_shows_no_zeros(open_app, layout):
     app = open_app(layout, summary=(500, {'error': 'boom'}))
     page = app.page
@@ -156,7 +156,7 @@ def test_runtime_a_summary_that_could_not_be_read_shows_no_zeros(open_app, layou
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 @pytest.mark.parametrize('unread', [['nodes', 'guests'], ['guests']])
 def test_runtime_a_figure_the_server_could_not_read_is_a_dash(open_app, layout, unread):
     body = dict(SUMMARY, live=dict(LIVE, cpu_percent=0, mem_percent=0, vms_running=0, cts_running=0, unread=unread))
@@ -176,7 +176,7 @@ def test_runtime_a_figure_the_server_could_not_read_is_a_dash(open_app, layout, 
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_ranking_that_could_not_be_read_is_no_empty_list(open_app, layout):
     app = open_app(layout, top={'cpu': (503, {'error': 'Cluster not connected', 'offline': True}),
                                 'memory': (503, {'error': 'Cluster not connected', 'offline': True})})
@@ -207,7 +207,7 @@ def test_runtime_the_lines_speak_german(open_app):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_null_figures_of_the_server_draw_no_average(open_app, layout):
     # the server's answer when the node status did not answer and no snapshot of the window
     # had CPU or memory: null figures, a stored guest count still there. An average line
@@ -225,7 +225,7 @@ def test_runtime_null_figures_of_the_server_draw_no_average(open_app, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_none_running_now_is_zero_not_the_stored_count(open_app, layout):
     # the guest list was read and says no VM runs now; a stored snapshot of the window
     # still had 3. The tile took the stored 3 because 0 is falsy.

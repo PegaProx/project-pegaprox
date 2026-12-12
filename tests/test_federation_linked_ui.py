@@ -13,11 +13,17 @@ The sidebar asks for the linked sites only while the session check says the fede
 runs (#1372): off, the route answers 404, and every look left a failed request in the
 browser's console. The session check is what is read again then.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 
 import pytest
 
 from test_ha_ui import BASE, CLUSTER, VM, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 IID = 'b' * 32
 RID = f'pve-b~{IID}'
@@ -137,6 +143,7 @@ def test_runtime_a_remote_cluster_opens_from_the_keyboard(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_shows_no_section(open_app):
     app = _open(open_app, 'corporate')
     page = app.page

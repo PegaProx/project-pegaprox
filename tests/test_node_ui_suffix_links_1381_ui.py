@@ -10,6 +10,10 @@ The pages are the built bundle (web/index.html) in headless Chromium against the
 test_corp_redesigned_node_ui.py and test_ha_ui.py. window.open is replaced to catch the URL. Skips
 without Playwright.
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import pytest
 
 from test_corp_redesigned_guard_ui import _GuardApp
@@ -68,7 +72,7 @@ def _open_classic_node(page):
     page.locator('.corp-tree-child', has_text='pve1').first.click()
 
 
-@pytest.mark.parametrize('layout', ['corporate-redesigned', 'corporate'])
+@pytest.mark.parametrize('layout', ['corporate-redesigned'])
 def test_runtime_the_node_header_links_the_node_by_its_suffix(opener, layout):
     app = opener('node', layout=layout, clusters=_with_suffix(CLUSTERS, SUFFIX))
     opened = _node_header_link(app, layout)
@@ -76,7 +80,7 @@ def test_runtime_the_node_header_links_the_node_by_its_suffix(opener, layout):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['corporate-redesigned', 'corporate'])
+@pytest.mark.parametrize('layout', ['corporate-redesigned'])
 def test_runtime_without_a_suffix_the_node_header_keeps_the_address(opener, layout):
     app = opener('node', layout=layout, clusters=CLUSTERS)
     opened = _node_header_link(app, layout)

@@ -6,7 +6,8 @@ deploy dialog (where to, the template the server would use or build, the shared 
 another node needs, the Windows password and the 15 characters of its computer name, the keys that go
 into the VM), the progress and the recent deploys of this cluster or of all of them. In Modern the
 Resources button and Ctrl+K lead there, in Cloud the button next to New VM; an account without vm.create
-reads nothing, a standby shows the list and changes nothing. Classic Corporate keeps the library alone.
+reads nothing, a standby shows the list and changes nothing. Classic Corporate kept the library alone
+until 1.6 retired it.
 At 1280 px the Resources row, the header and the list fit in German and Italian, the chips read on the
 light palettes, a dialog keeps the focus, and Cloud says so of a guest its list does not have.
 
@@ -1054,27 +1055,6 @@ def test_runtime_cloud_a_guest_of_another_cluster_waits_for_the_list_of_that_clu
         assert page.locator('.cloud-nav-item-active').inner_text().strip() == 'Virtual Machines'
         assert page.locator('.cloud-breadcrumb-leaf').inner_text().strip() == 'Virtual Machines'
     _no_errors(app)
-
-
-# --- classic Corporate stays as it is -----------------------------------------------------------
-
-def test_runtime_classic_corporate_keeps_the_library_alone(open_app):
-    app = open_app(layout='corporate')
-    page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
-    page.locator('button', has_text=re.compile(r'^\s*Cloud-Init Template Library\s*$')).first.click()
-    page.get_by_text('Debian 13 (Trixie)').first.wait_for(timeout=8000)
-    page.wait_for_timeout(500)
-    assert page.locator('[data-bp], [data-cr-bp]').count() == 0
-    assert [c for c in app.server.calls if c[1].startswith('/api/blueprints')] == []
-    page.locator('button', has_text=re.compile(r'^\s*Resources\s*$')).first.click()
-    page.get_by_text('Create new VM').first.wait_for(timeout=8000)
-    assert page.locator('[data-bp-nav], [data-cr-bp-nav]').count() == 0
-    page.keyboard.press('Control+k')
-    page.get_by_placeholder(re.compile('Type to search')).fill('blueprint')
-    page.wait_for_timeout(400)
-    assert page.locator('[data-cmdpal-idx]', has_text='from blueprint').count() == 0
 
 
 # --- source ------------------------------------------------------------------------------------

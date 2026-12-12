@@ -8,6 +8,10 @@ whose output did not come back out of the score and say so. Runtime tests drive 
 bundle in headless Chromium against the fake server of tests/test_ha_ui.py and skip where
 Playwright is not installed. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -260,7 +264,7 @@ def _cluster_compliance(app, layout):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_dashboard_keeps_unread_controls_out_of_the_score(open_app, layout):
     app = open_app(layout)
     page = _cluster_compliance(app, layout)
@@ -271,7 +275,7 @@ def test_runtime_dashboard_keeps_unread_controls_out_of_the_score(open_app, layo
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_harden_node_marks_the_unread_control(open_app, layout):
     app = open_app(layout)
     page = app.page

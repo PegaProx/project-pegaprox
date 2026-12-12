@@ -11,11 +11,18 @@ in the backups.
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
+
+import pytest
 
 from _create_wizard_rig import (TEMPLATE, VIRTIO_ISO, browser, card, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
 from pegaprox.core.manager import ct_create_params, vm_create_params
+
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 
@@ -43,8 +50,8 @@ def test_runtime_a_default_vm_becomes_pves_wizard_result(open_app):
 
 def test_runtime_the_windows_11_preset_becomes_a_vm_windows_setup_takes(open_app):
     # classic Corporate: Corporate Redesigned creates a VM in a wizard of its own (cr_create.js)
-    app = open_app('corporate')
-    page = open_wizard(app, 'corporate')
+    app = open_app('modern')
+    page = open_wizard(app, 'modern')
     page.locator('input[placeholder="my-virtual-machine"]').fill('win-new')
     page.locator('button', has_text='Windows 11').first.click()
     step(page, times=5)
@@ -60,8 +67,8 @@ def test_runtime_the_windows_11_preset_becomes_a_vm_windows_setup_takes(open_app
 
 
 def test_runtime_a_default_container_becomes_pves_wizard_result(open_app):
-    app = open_app('corporate')
-    page = open_wizard(app, 'corporate', 'Container')
+    app = open_app('modern')
+    page = open_wizard(app, 'modern', 'Container')
     page.locator('input[placeholder="my-container"]').fill('ct-new')
     step(page)
     select_of(page, TEMPLATE).select_option(TEMPLATE)

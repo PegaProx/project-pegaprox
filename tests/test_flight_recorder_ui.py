@@ -6,6 +6,10 @@ timeline in every layout it is reachable in, and not on a node or a guest. Runti
 the built bundle in headless Chromium against the fake server of tests/test_ha_ui.py.
 NS Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -16,6 +20,8 @@ import pytest
 from test_ha_ui import LANGS, _blocks, browser  # noqa: F401
 from test_timeline_ui import (_TimelineServer, _open_cluster_timeline, _wait_for, open_app,  # noqa: F401
                               _read)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 EXPORT = '/api/timeline/evidence'
 VERIFY = '/api/timeline/evidence/verify'
@@ -72,7 +78,7 @@ def test_the_bundle_carries_it():
 
 # -- runtime ------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_export_downloads_the_bundle_for_the_window_on_screen(open_app, layout):
     app = open_app(layout=layout, extra={('GET', EXPORT): (200, BUNDLE)})
     page = _open(app, layout)
@@ -97,7 +103,7 @@ def test_runtime_export_downloads_the_bundle_for_the_window_on_screen(open_app, 
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_verify_says_valid_and_invalid_with_the_reason(open_app, layout):
     app = open_app(layout=layout, extra={('POST', VERIFY): (200, {'valid': True, 'reason': 'ok'})})
     page = _open(app, layout)
@@ -127,6 +133,7 @@ def test_runtime_a_failed_export_and_a_failed_verify_say_so(open_app):
                            timeout=5000)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_node_and_a_guest_timeline_have_no_bundle(open_app):
     app = open_app(layout='corporate')
     page = app.page
@@ -156,6 +163,6 @@ def test_runtime_it_speaks_german(open_app):
 
 
 def test_runtime_a_standby_shows_the_buttons(open_app):
-    app = open_app(layout='corporate', role='standby')
+    app = open_app(layout='modern', role='standby')
     page = _open_cluster_timeline(app)
     assert page.locator('[data-tl-export]').count() == 1 and page.locator('[data-tl-verify]').count() == 1

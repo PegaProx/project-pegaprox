@@ -112,9 +112,10 @@ def test_runtime_the_browser_copy_of_another_account_is_not_copied(apps, who):
 
 
 def test_runtime_a_classic_check_names_the_account_that_ran_it(apps):
-    app = apps(_UpdClear(layout='corporate'))
+    # the classic section of Modern's Settings (and of classic Corporate's, until 1.6 retired it)
+    app = apps(_UpdClear(layout='modern'))
     page = app.page
-    page.locator('.corp-tree-item', has_text='Testi').first.click()
+    page.get_by_text('Testi').first.click()
     page.locator('button', has_text=re.compile(r'^\s*Automation\s*$')).first.click()
     page.wait_for_timeout(400)
     page.locator('button', has_text=re.compile(r'^\s*Settings\s*$')).last.click()

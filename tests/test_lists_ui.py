@@ -9,6 +9,10 @@ once. The server side is tested in test_chart_gaps.py, test_guest_list_columns.p
 test_migrate_snapshot_check.py. Skips where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -17,6 +21,8 @@ import pytest
 
 from test_ha_ui import (CLUSTER, LANGS, VM_CONFIG, _App, _FakeServer, _blocks, _classes, _read,  # noqa: F401
                         browser)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 SHOTS = os.environ.get('PP_FEATURE_SHOTS', '')
 G = '/api/clusters/c1/vms/pve1'
@@ -199,6 +205,7 @@ def test_runtime_the_metrics_dialog_draws_gaps(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_the_corporate_guest_view_draws_gaps(open_app):
     app = open_app(layout='corporate')
     page = app.page

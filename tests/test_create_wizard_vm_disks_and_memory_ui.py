@@ -14,12 +14,17 @@
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest
 
 from _create_wizard_rig import (browser, card, open_app, open_wizard, options, select_of, sent,  # noqa: F401
                                 step)
+
 
 IO = 'IO Thread'
 
@@ -45,7 +50,7 @@ def _controllers(page):
     return page.locator('select').filter(has=page.locator('option[value="pvscsi"]'))
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_one_scsi_controller_for_the_vm(open_app, layout):
     app = open_app(layout)
     page = _to(app, layout, 3)
@@ -102,8 +107,8 @@ def test_runtime_io_thread_on_virtio_block_and_on_scsi_behind_single(open_app):
 
 
 def test_runtime_extra_disks_are_named_by_the_slot_the_server_gives_them(open_app):
-    app = open_app('corporate')
-    page = _to(app, 'corporate', 3)
+    app = open_app('modern')
+    page = _to(app, 'modern', 3)
     add = page.locator('button', has_text='Add Disk').last
     add.click()
     page.get_by_text('Disk 1 (scsi1)').first.wait_for(timeout=3000)
@@ -148,8 +153,8 @@ def test_runtime_ballooning_off_greys_the_minimum_and_the_shares(open_app):
 
 
 def test_runtime_a_minimum_above_the_memory_stops_at_the_hardware_step(open_app):
-    app = open_app('corporate')
-    page = _to(app, 'corporate', 2)
+    app = open_app('modern')
+    page = _to(app, 'modern', 2)
     minimum, _balloon, _shares = _memory_fold(page)
     minimum.fill('4096')
     step(page)

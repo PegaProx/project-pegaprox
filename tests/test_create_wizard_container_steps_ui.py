@@ -13,6 +13,10 @@
 The runtime tests drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py and skip where Playwright is not installed. MK Dec 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 
@@ -20,6 +24,8 @@ import pytest
 
 from _create_wizard_rig import (TEMPLATE, browser, create_button, open_app, open_wizard, select_of, sent,  # noqa: F401
                                 step)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0yTestKeyTestKeyTestKeyTestKeyTest0 ops@example'
 
@@ -31,7 +37,7 @@ def _general(app, layout):
     return page
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_hostname_error_shows(open_app, layout):
     app = open_app(layout)
     page = open_wizard(app, layout, 'Container')
@@ -50,7 +56,7 @@ def test_runtime_the_ct_id_placeholder_is_in_the_language(open_app):
     assert page.locator('input[placeholder^="Nächste"]').count() == 0
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_template_is_asked_at_its_step(open_app, layout):
     app = open_app(layout)
     page = _general(app, layout)
@@ -82,6 +88,7 @@ def test_runtime_a_greyed_out_create_says_why_in_modern(open_app):
     assert app.server.bodies.get('/api/clusters/c1/nodes/pve1/lxc') is None
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_greyed_out_create_says_why_in_corporate(open_app):
     app = open_app('corporate')
     page = _general(app, 'corporate')
@@ -93,7 +100,7 @@ def test_runtime_a_greyed_out_create_says_why_in_corporate(open_app):
     assert why.is_visible() and why.inner_text().strip() == 'Enter a root password or an SSH public key to create the container.'
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_short_or_mistyped_password_stops_at_its_step(open_app, layout):
     app = open_app(layout)
     page = _general(app, layout)

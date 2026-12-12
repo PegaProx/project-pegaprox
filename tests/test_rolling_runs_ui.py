@@ -14,6 +14,10 @@ is not installed.
 
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import os
@@ -230,7 +234,7 @@ def _paused_banner(app, layout):
     return banner
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_an_interrupted_run_says_where_and_continues(ui, layout):
     app = ui(layout=layout)
     banner = _paused_banner(app, layout)
@@ -252,7 +256,7 @@ def test_runtime_an_interrupted_run_says_where_and_continues(ui, layout):
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_cancel_lists_what_it_could_not_undo(ui, layout):
     app = ui(layout=layout)
     banner = _paused_banner(app, layout)

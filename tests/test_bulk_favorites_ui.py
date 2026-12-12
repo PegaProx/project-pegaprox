@@ -751,7 +751,8 @@ def test_runtime_stars_from_the_corporate_menus_fill_the_group_and_stay(real_app
     app.wait_for_app()
     _wait_rows(app, ['c:c1', 'n:c1:pve2', 'v:c1:101'])
     _group(app).locator('[data-fav-row="v:c1:101"]').click()
-    page.locator('.corp-breadcrumb-current', has_text='db01').first.wait_for(timeout=5000)
+    # the breadcrumb of Corporate Redesigned, which an account on 'corporate' opens since 1.6
+    page.locator('.cr-crumb-current', has_text='db01').first.wait_for(timeout=5000)
 
     # shut and open per viewer, through a reload
     page.locator('[data-testid="sidebar-favorites-toggle"]').click()

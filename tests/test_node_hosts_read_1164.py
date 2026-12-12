@@ -1,5 +1,9 @@
 """A failed node hosts read must not look like an empty /etc/hosts (#1164)."""
 
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
+
 import logging
 from types import SimpleNamespace
 
@@ -81,7 +85,7 @@ def test_hosts_route_keeps_cluster_access_gate(api, seed):
     manager.get_node_hosts.assert_not_called()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 @pytest.mark.parametrize('role', ['active', 'standby'])
 @pytest.mark.parametrize('hosts_content', ['', '127.0.0.1 localhost\n'])
 def test_failed_hosts_read_is_visible_and_retry_recovers_in_browser(browser, layout, role, hosts_content):

@@ -6,6 +6,10 @@ checks read web/src, and the runtime tests drive the built bundle in headless Ch
 against the fake server of tests/test_ha_ui.py, with the profile routes kept in memory
 the way the contract has them. They skip where Playwright is not installed. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -501,7 +505,7 @@ def test_runtime_export_and_import(open_app, tmp_path):
 
 # --- runtime: the tab runs it ------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_the_tab_runs_a_custom_profile_with_its_values(open_app, layout):
     app = open_app(layout)
     page = app.page
@@ -623,7 +627,7 @@ def test_runtime_a_copy_name_is_cut_between_characters(open_app):
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_maintenance_user_runs_profiles_but_manages_none(open_app, layout):
     app = open_app(layout, admin=False, can_manage=False, permissions=['node.maintenance'])
     page = app.page
@@ -640,7 +644,7 @@ def test_runtime_a_maintenance_user_runs_profiles_but_manages_none(open_app, lay
     _no_errors(app)
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_standby_runs_profiles_but_changes_none(open_app, layout):
     """A standby that does not forward refuses writes (#625): the profiles stay usable for a
     check, the buttons that would write them are not there."""
@@ -711,7 +715,7 @@ def test_runtime_the_compliance_dashboard_drops_a_deleted_custom_profile(open_ap
     assert select.locator(f'option[value="custom:{P1["id"]}"]').count() == 0
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_compliance_dashboard_scores_a_custom_profile(open_app, layout):
     app = open_app(layout)
     page = app.page

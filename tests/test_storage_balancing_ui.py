@@ -20,8 +20,14 @@
 Source checks read web/src and the bundle; the runtime tests drive the built bundle in headless
 Chromium (and Firefox for the new boxes) against the fake server of tests/test_ha_ui.py. They skip
 where Playwright is not installed. The routes behind them: tests/test_storage_balancing_members.py.
+The tab is Modern's; classic Corporate drew it as well until 1.6 retired it (Corporate Redesigned has
+its own, tests/test_corp_redesigned_storage_ui.py).
 NS Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -30,6 +36,8 @@ import time
 import pytest
 
 from test_ha_ui import CLUSTER, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, _toasts, _wait_for_call
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.environ.get('PEGAPROX_SHOTS', '')
@@ -299,7 +307,7 @@ def _set_range(page, index, value):
 
 
 @pytest.mark.parametrize('engine', ['chromium', 'firefox'])
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_group_whose_members_cannot_be_compared_is_not_balanced(open_app, layout, engine):
     st = _status(storages=[_member('ceph-a', 80.0), _member('ceph-b', state='inactive')], imbalance=None)
     app = open_app(_reads(status={'g1': st}), layout=layout, engine=engine)
@@ -357,8 +365,8 @@ def test_runtime_the_next_groups_failed_read_does_not_show_the_previous_group(op
 
 def test_runtime_a_running_containers_volume_has_no_migrate_button(open_app):
     st = _status(recs=[_rec(100, 'web01'), _rec(300, 'ct-db', 'lxc', movable=False)])
-    app = open_app(_reads(status={'g1': st}), layout='corporate')
-    page = _balancing(app, 'corporate')
+    app = open_app(_reads(status={'g1': st}), layout='modern')
+    page = _balancing(app, 'modern')
     # one Migrate button, the VM's; the container's row says why it has none
     migrate = _detail(page).locator('button', has_text=re.compile(r'^\s*Migrate\s*$'))
     assert migrate.count() == 1
@@ -398,8 +406,8 @@ def test_runtime_the_enabled_switch_moves_when_the_server_takes_it(open_app):
 
 def test_runtime_a_refused_threshold_goes_back_and_says_why(open_app):
     app = open_app(_reads(over={('PUT', '/api/clusters/c1/storage-clusters/g1'): (403, {'error': 'Access denied'})}),
-                   layout='corporate')
-    page = _balancing(app, 'corporate')
+                   layout='modern')
+    page = _balancing(app, 'modern')
     slider = page.locator('input[type="range"]').nth(0)
     assert slider.input_value() == '20'
     _set_range(page, 0, 35)
@@ -620,7 +628,7 @@ def test_runtime_a_refused_member_change_says_why(open_app, change):
 
 
 @pytest.mark.parametrize('engine', ['chromium', 'firefox'])
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_status_where_nothing_could_be_read_says_why(open_app, layout, engine):
     st = _status(storages=[_member('ceph-a', state='unreadable'), _member('ceph-b', state='unavailable')],
                  imbalance=None, read_error='No node of the cluster is online')
@@ -657,6 +665,7 @@ def _refresh(app, page):
     assert len([c for c in app.server.calls if c == ('GET', '/api/clusters/c1/datastores')]) > reads, 'no refresh ran'
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_sidebar_pick_opens_at_once(open_app):
     app = open_app(layout='corporate', clock=True)
     page = _sidebar_datastores(app)
@@ -667,6 +676,7 @@ def test_runtime_a_sidebar_pick_opens_at_once(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_refresh_keeps_the_storage_picked_in_the_tab(open_app):
     app = open_app(layout='corporate', clock=True)
     page = _sidebar_datastores(app)
@@ -687,6 +697,7 @@ def test_runtime_a_refresh_keeps_the_storage_picked_in_the_tab(open_app):
     assert not app.errors, app.errors
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_a_refresh_keeps_the_sub_tab(open_app):
     app = open_app(layout='corporate', clock=True)
     page = _sidebar_datastores(app)

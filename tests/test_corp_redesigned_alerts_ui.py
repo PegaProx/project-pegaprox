@@ -21,6 +21,10 @@ Runs against the fake servers of the other redesign tests with the real backend 
 without Playwright. PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof).
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 import time
@@ -32,6 +36,8 @@ from test_corp_redesigned_guard_ui import DETERMINISTIC, FIXED, METRICS, _GuardA
 from test_corp_redesigned_tasks_ui import (C1, LAYOUT, RUN, SSE, TOGGLE, _Browser, _TaskServer,
                                            _need, _open, _pick_testi, _task, _tasks_reads, shaped)
 from test_ha_ui import CLUSTER
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 GIB = 1024 ** 3
 
@@ -575,6 +581,7 @@ def test_runtime_the_strip_fits_the_window(open_app, engine, viewport):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_banners(open_app):
     app = open_app(layout='corporate', extra={('GET', '/api/clusters/c1/ha/status'): (200, {'nodes': {
         'pve2': {'status': 'offline', 'last_seen': '2026-10-30T08:55:00', 'consecutive_failures': 3}}})})

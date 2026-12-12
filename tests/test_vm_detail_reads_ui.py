@@ -15,6 +15,8 @@ guest's Proxmox HA resource, its lock and the guest agent's lists.
 
 They drive the built bundle with the fake server of test_ha_ui.py, in Chromium and,
 for the cards that got new lines, in Firefox. They skip where Playwright is missing.
+The Corporate detail view went with classic Corporate in 1.6: an account on it opens Corporate
+Redesigned, whose guest summary has tests of its own (tests/test_corp_redesigned_vm_ui.py).
 NS
 """
 import re
@@ -138,7 +140,8 @@ def _limits(card, layout):
 
 
 ENGINES = ['chromium', 'firefox']
-LAYOUTS = ['corporate', 'modern']
+# and 'corporate' until 1.6 retired classic Corporate
+LAYOUTS = ['modern']
 
 
 def test_the_unread_list_key_is_in_every_language_once():
@@ -525,28 +528,6 @@ def test_runtime_a_guest_list_of_the_wrong_shape_does_not_take_the_app_down(open
         assert _ip_cell(app, layout).inner_text().strip() == '-'
     else:
         assert _ip_cell(app, layout).count() == 0
-
-
-def test_runtime_the_entries_that_are_fine_still_show(open_vm):
-    info = dict(_agent(None),
-                ip_addresses=['10.0.0.5', None, {'x': 1}, 'fd00::5'],
-                interfaces=[{'name': 'ens18', 'mac': 'bc:24:11:00:00:01', 'ips': 'junk'}, None,
-                            {'name': 'ens19', 'mac': 'bc:24:11:00:00:02',
-                             'ips': [None, {'address': '10.0.1.5', 'prefix': 24}]}],
-                filesystems=[None, {'mountpoint': '/srv', 'type': 'ext4', 'used_bytes': 1 << 30,
-                                    'total_bytes': 4 << 30, 'used_pct': 25}],
-                users=[None, {'user': 'operator', 'login_time': 1700000000}])
-    fsinfo = {'filesystems': [None, {'mountpoint': '/data', 'used_pct': 40}]}
-    app = open_vm('corporate', answers={G + '/guest-info': (200, info), G + '/guest-fsinfo': (200, fsinfo)})
-    page = app.page
-    _see_or_crash(app, 'host-of-web01')
-    assert _ip_cell(app, 'corporate').inner_text().strip() == '10.0.0.5, fd00::5'
-    page.locator('details summary').first.click()
-    detail = re.sub(r'\s+', ' ', page.locator('details').first.inner_text())
-    for shown in ('ens18', 'bc:24:11:00:00:01', 'ens19', '10.0.1.5/24', '/srv', 'operator'):
-        assert shown in detail, (shown, detail)
-    assert 'object' not in detail and 'undefined' not in detail, detail
-    page.get_by_text('/data').first.wait_for(timeout=5000)
 
 
 def test_runtime_modern_shows_the_ips_that_are_strings(open_vm):

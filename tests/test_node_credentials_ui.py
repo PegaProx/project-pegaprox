@@ -7,6 +7,10 @@ The routes are tested in tests/test_node_credentials_1136.py. These read the sou
 the bundle, and drive the built bundle in headless Chromium against the fake server of
 tests/test_ha_ui.py; they skip where Playwright is not installed. LW
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 import time
 
@@ -300,7 +304,7 @@ def test_runtime_adding_a_cluster_asks_the_refused_nodes_right_away(open_app, la
     assert not app.errors, app.errors
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_a_re_configure_that_cleared_node_passwords_says_so(open_app, layout):
     """Pointed at another address, the server drops the nodes' own passwords
     (node_passwords_cleared); the notice names them and leads back to the section."""

@@ -6,11 +6,17 @@ had none to pick. disks/lvmthin has used / lv_size, the pages read usage and met
 Drives the built bundle in headless Chromium against the fake server of tests/test_ha_ui.py.
 LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import re
 
 import pytest  # noqa: F401
 
 from test_ha_ui import CLUSTER, NODE_METRICS, NODE_PATH, NODE_READS, VM, _App, _FakeServer, browser  # noqa: F401
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 GIB = 1024 ** 3
 LVM_TREE = {'leaf': 0, 'children': [
@@ -65,6 +71,7 @@ def test_runtime_corporate_lists_the_volume_groups_of_the_tree(browser):
     _run(browser, 'corporate', steps)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_corporate_shows_the_data_share_a_thin_pool_uses(browser):
     def steps(page, server):
         _corp_sub(page, 'LVM-Thin')

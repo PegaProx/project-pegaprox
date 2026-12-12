@@ -14,6 +14,10 @@ sits on the same card.
 The pure parts are checked through window.PegaProxNodeStore. PEGAPROX_CR_BUNDLE=<file> serves another
 bundle (the counterproof against the build before this stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import os
 import re
@@ -26,6 +30,8 @@ from test_corp_redesigned_guard_ui import (DETERMINISTIC, NODE_CEPH_MON, NODE_CE
                                            NODE_REPOS, NODE_SUMMARY, NODE_ZFS, _GuardApp, _GuardServer,
                                            _corp_cluster, _exact)
 from test_zfs_pool_health import DEGRADED, _status
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 LAYOUT = 'corporate-redesigned'
 _BUNDLE_FILE = os.environ.get('PEGAPROX_CR_BUNDLE')
@@ -283,6 +289,7 @@ def test_rules_ceph(store_page):
 
 # --- LVM, LVM-Thin, ZFS --------------------------------------------------------------------------
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_lvm_volume_groups_from_the_tree(open_app):
     app = open_app()
     page = app.page
@@ -445,6 +452,7 @@ def _classic_toggle(app, row):
     return _wait_sent(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 @pytest.mark.parametrize('rid,row', [('pve-enterprise', 0), ('other-4711', 6)])
 def test_runtime_a_switch_waits_for_save_and_sends_the_classic_request(open_app, rid, row):
     app = open_app()
@@ -760,6 +768,7 @@ def test_runtime_the_disk_list_sits_on_the_section_card(open_app):
     assert 'SMART is read per disk' in sec.locator('.cr-nc-desc').inner_text()
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_is_unchanged(open_app):
     app = open_app(layout='corporate')
     page = app.page

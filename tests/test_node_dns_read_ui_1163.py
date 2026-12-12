@@ -1,6 +1,10 @@
 """What the browser shows for a failed node DNS read, and its string in every language (#1163).
 The route and the managers are in test_node_dns_read_1163.py."""
 
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
+
 import os
 import re
 
@@ -57,7 +61,7 @@ def _dns_calls(server):
     return sum(1 for method, path in server.calls if method == 'GET' and path == NODE_PATH + '/dns')
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 @pytest.mark.parametrize('role', ['active', 'standby'])
 def test_failed_dns_read_is_visible_locks_editing_and_retry_recovers(browser, layout, role):
     extra = dict(NODE_READS)
@@ -125,7 +129,7 @@ def test_corporate_asks_again_when_the_dns_tab_is_reopened_after_a_failed_read(b
         app.ctx.close()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_a_node_without_dns_still_reads_as_empty_and_stays_editable(browser, layout):
     from playwright.sync_api import expect
     extra = dict(NODE_READS)

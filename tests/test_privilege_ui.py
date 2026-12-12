@@ -9,6 +9,10 @@ tests/test_ha_ui.py; they skip where Playwright is not installed.
 
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import copy
 import json
 import re
@@ -326,7 +330,7 @@ def ui(browser):  # noqa: F811
         app.ctx.close()
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_a_run_held_for_its_quorum_says_why_and_continues(ui, layout):
     app = ui(layout=layout)
     banner = _paused_banner(app, layout)

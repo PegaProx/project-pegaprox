@@ -20,6 +20,10 @@ settings.py (updates-overview), ceph.py and the failure shape of a node read. PE
 serves another bundle (the counterproof against the bundle before this round). Skips without
 Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 
@@ -32,6 +36,8 @@ from test_corp_redesigned_dashboard_ui import CLUSTERS
 from test_corp_redesigned_guard_ui import FIXED, METRICS, NODE_CERTS, _GuardApp, _corp_cluster, _exact
 from test_corp_redesigned_node_ui import (LAYOUT, NODE, OK, TASKS, _NodeServer, _no_errors, _open_summary,  # noqa: F401 (fixtures)
                                           _open_tasks, _tab, _tile, browser, playwright)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 GIB = 1024 ** 3
 
@@ -264,6 +270,7 @@ def test_runtime_a_failed_last_check_still_lets_the_update_be_asked(opener):
     _no_errors(app)
 
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_asks_before_the_update(opener):
     app = opener(_UpdServer, layout='corporate', routes={('POST', UPDATE): (200, {'success': True, 'message': 'Update started'})})
     page = app.page

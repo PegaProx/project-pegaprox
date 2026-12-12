@@ -8,6 +8,10 @@ button runs the classic report. The server side of the same rule is
 tests/test_compliance_score_is_honest.py. Runs against the fake server of tests/test_ha_ui.py
 and skips without Playwright. LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import json
 import re
 from urllib.parse import parse_qs, urlparse
@@ -269,7 +273,7 @@ def test_runtime_the_control_titles_follow_a_language_switch(open_app):
     assert app.errors == []
 
 
-@pytest.mark.parametrize('layout', ['corporate', 'modern'])
+@pytest.mark.parametrize('layout', ['modern'])
 def test_runtime_classic_layouts_keep_the_classic_dashboard(open_app, layout):
     app = open_app(layout=layout)
     page = app.page

@@ -13,6 +13,10 @@ headless Chromium against the fake server of tests/test_ha_ui.py, the way the ot
 tests do. They skip where Playwright is not installed.
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 import time
@@ -21,6 +25,7 @@ import pytest
 
 from test_ha_ui import (CLUSTER, NODE_METRICS, SSE_TOKEN, VM, _App, _FakeServer, _classes,  # noqa: F401
                         _wait_for_call, browser)
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.environ.get('PEGAPROX_SHOTS', '')
@@ -281,6 +286,7 @@ def test_runtime_modern_shows_the_qdevice_after_the_nodes_and_opens_it(open_app,
 
 @pytest.mark.parametrize('role', ['standalone', 'standby'])
 def test_runtime_corporate_lists_it_in_the_tree_and_shows_it_like_a_node(open_app, role):
+    # in Corporate Redesigned, which an account on 'corporate' opens since 1.6 retired classic Corporate
     app = open_app(layout='corporate', role=role)
     page = _select(app, 'corporate')
     entry = page.locator('.corp-inline-tree [data-qdevice-entry="c1"]')
@@ -297,7 +303,8 @@ def test_runtime_corporate_lists_it_in_the_tree_and_shows_it_like_a_node(open_ap
     assert 'Testi' in view.inner_text()
     assert view.locator('button').count() == 1      # back, nothing else
     # the breadcrumb names it as it names an open node
-    assert page.locator('[data-qdevice-crumb]').inner_text().strip() == 'QDevice'
+    crumb = page.locator('[data-cr-crumb="qdevice"]')
+    assert crumb.locator('.cr-crumb-text').inner_text().strip() == 'QDevice'
     _shot(page, f'corporate_qdevice_{role}.png')
     # a node opened from the tree takes its place
     page.locator('.corp-tree-child', has_text='pve1').first.click()
@@ -311,9 +318,9 @@ def test_runtime_corporate_lists_it_in_the_tree_and_shows_it_like_a_node(open_ap
     entry.click()
     view.wait_for(timeout=3000)
     # the fake server has no event stream, so its reconnect bar lies over the breadcrumb
-    page.locator('.corp-breadcrumb-segment', has_text='Overview').first.dispatch_event('click')
+    page.locator('[data-cr-crumb="tab"] button').first.dispatch_event('click')
     page.wait_for_timeout(200)
-    assert page.locator('[data-qdevice-view]').count() == 0 and page.locator('[data-qdevice-crumb]').count() == 0
+    assert page.locator('[data-qdevice-view]').count() == 0 and crumb.count() == 0
     assert not _no_writes(app), _no_writes(app)
     assert not app.errors, app.errors
 

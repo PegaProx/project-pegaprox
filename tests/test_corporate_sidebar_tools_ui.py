@@ -7,7 +7,9 @@ own under the clusters and above Backup Servers, like the other sections. The he
 and folds the section away, remembered per browser. Modern keeps them where they were.
 
 The runtime tests drive the built bundle in headless Chromium against the fake server
-of tests/test_ha_ui.py; they skip where Playwright is not installed.
+of tests/test_ha_ui.py; they skip where Playwright is not installed. Since 1.6 retired classic
+Corporate they run in Corporate Redesigned, which keeps this sidebar under its skin: an account
+still stored on 'corporate' opens it, so the layout here stays 'corporate'.
 LW
 """
 import re
@@ -171,7 +173,7 @@ def test_runtime_the_section_sits_under_the_clusters(open_app):
     assert geo['order'] == [True, True, True, True], geo['order']
     assert geo['lastCluster']['bottom'] <= geo['toolsBox']['top'] < geo['toolsBox']['bottom'] <= geo['backupBox']['top']
     assert geo['dividedLikePbs']
-    assert geo['headerFont'] == geo['clusterFont'] == ['14px', 'uppercase']
+    assert geo['headerFont'] == geo['clusterFont'] and geo['headerFont'][1] == 'uppercase'
     # the chevron sits where the + of Backup Servers is
     centre = lambda b: (b['left'] + b['right']) / 2  # noqa: E731
     assert abs(centre(geo['chevron']) - centre(geo['plus'])) < 1, (geo['chevron'], geo['plus'])
@@ -254,7 +256,8 @@ def test_runtime_every_tool_has_its_own_icon(open_app):
 def test_runtime_the_header_never_runs_into_its_chevron(open_app, lang):
     """At the narrowest sidebar the header text gives way, the chevron keeps its column."""
     app = _corporate(open_app, language=lang)
-    _reload_with(app, {'corp-sidebar-w': '150'})
+    # the narrowest the redesign allows (CR_SIDEBAR.min); classic Corporate went down to 150
+    _reload_with(app, {'cr-sidebar-w': '180'})
     geo = app.page.evaluate("""() => {
         const b = document.querySelector('[data-corp-tools] h2 button');
         const [text, chev] = b.children;
@@ -263,7 +266,7 @@ def test_runtime_the_header_never_runs_into_its_chevron(open_app, lang):
                 button: box(b), text: box(text), chev: box(chev), label: text.textContent,
                 cut: text.scrollWidth > text.clientWidth};
     }""")
-    assert round(geo['sidebar']) == 150, geo
+    assert round(geo['sidebar']) == 180, geo
     assert geo['chev']['left'] - geo['text']['right'] >= 7.5, geo
     assert round(geo['button']['right'] - geo['chev']['right']) == 8, geo
     assert geo['text']['left'] >= geo['button']['left'], geo
@@ -272,7 +275,7 @@ def test_runtime_the_header_never_runs_into_its_chevron(open_app, lang):
 
 def test_runtime_a_cut_off_label_can_still_be_read(open_app):
     app = _corporate(open_app)
-    _reload_with(app, {'corp-sidebar-w': '150'})
+    _reload_with(app, {'cr-sidebar-w': '180'})
     rows = app.page.evaluate("""() => Array.from(document.querySelectorAll('[data-corp-tool]')).map(b => {
         // the label is the last child; World Map's icon has a span of its own
         const label = b.lastElementChild;

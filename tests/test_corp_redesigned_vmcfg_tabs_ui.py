@@ -13,12 +13,18 @@ cr33/qemu_src (Drive.pm, QemuServer/Network.pm, QemuServer/Agent.pm, JSONSchema.
 PEGAPROX_CR_BUNDLE=<file> serves another bundle (the counterproof against the build before this
 stage). Skips without Playwright. LW Nov 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import pytest
 
 from test_corp_redesigned_guard_ui import CFG_RICH, _GuardApp, _corp_cluster, _exact
 from test_corp_redesigned_vmcfg_ui import (BUNDLE, CFG_URL, LAYOUT, PENDING_URL, _CfgServer, _cfg, _no_errors,  # noqa: F401
                                            _open_config, _panel, _review, _rows, _save, _vc_input, browser, firefox, open_app,
                                            playwright)
+
+CLASSIC_GONE = 'drives a view of classic Corporate, unreachable since 1.6'
 
 VM = '/api/clusters/c1/vms/pve1/qemu/100'
 NET0 = f'{VM}/networks/net0'
@@ -298,40 +304,31 @@ def _edit_net(page, variant):
 
 
 def test_runtime_an_interface_is_saved_with_the_classic_request(browser):
-    bodies = {}
-    for layout in ('corporate', LAYOUT):
-        server = _CfgServer(layout=layout, bundle=BUNDLE)
-        server.routes.update(WRITES)
-        app = _GuardApp(browser, server)
-        try:
-            page = app.page
-            if layout == 'corporate':
-                _corp_cluster(page)
-                page.locator('.corp-tree-child', has_text='web01').first.click()
-                page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-                page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-                _edit_net(page, False)
-            else:
-                _tab(page, 'Network', '[data-cr-vc-net]')
-                _edit_net(page, True)
-                _review(page)
-                rows = _rows(page)
-                # QS 4960-5014: a new VLAN tag and rate on the same bridge reach the running VM when the node takes
-                # them (round 8, N1: PVE may keep it pending)
-                assert [(r['key'], r['cls'], r['rule']) for r in rows] == [('net0', 'maybe', 'net')], rows
-                new = page.locator('[data-cr-vc-row="net0"] .cr-vc-new').get_attribute('title')
-                assert new == 'virtio=BC:24:11:AA:BB:CC,bridge=vmbr0,tag=40,firewall=1,rate=10'
-                page.locator('[data-cr-vc-save]').click()
-            for _ in range(50):
-                if [w for w in server.writes if w[1] == NET0]:
-                    break
-                page.wait_for_timeout(100)
-            bodies[layout] = [w for w in server.writes if w[0] != 'GET']
-            assert not app.errors, (layout, app.errors)
-        finally:
-            app.close()
-    assert bodies['corporate'] == [('PUT', NET0, dict(NET0_BODY, tag='40', rate='10'))], bodies
-    assert bodies[LAYOUT] == bodies['corporate']
+    server = _CfgServer(layout=LAYOUT, bundle=BUNDLE)
+    server.routes.update(WRITES)
+    app = _GuardApp(browser, server)
+    try:
+        page = app.page
+        _tab(page, 'Network', '[data-cr-vc-net]')
+        _edit_net(page, True)
+        _review(page)
+        rows = _rows(page)
+        # QS 4960-5014: a new VLAN tag and rate on the same bridge reach the running VM when the node takes
+        # them (round 8, N1: PVE may keep it pending)
+        assert [(r['key'], r['cls'], r['rule']) for r in rows] == [('net0', 'maybe', 'net')], rows
+        new = page.locator('[data-cr-vc-row="net0"] .cr-vc-new').get_attribute('title')
+        assert new == 'virtio=BC:24:11:AA:BB:CC,bridge=vmbr0,tag=40,firewall=1,rate=10'
+        page.locator('[data-cr-vc-save]').click()
+        for _ in range(50):
+            if [w for w in server.writes if w[1] == NET0]:
+                break
+            page.wait_for_timeout(100)
+        sent = [w for w in server.writes if w[0] != 'GET']
+        assert not app.errors, app.errors
+    finally:
+        app.close()
+    # what the classic form of classic Corporate sent for the same edit, until 1.6 retired it
+    assert sent == [('PUT', NET0, dict(NET0_BODY, tag='40', rate='10'))], sent
 
 
 def test_runtime_a_new_mac_replugs_and_a_bad_one_blocks_the_save(open_app):
@@ -456,34 +453,24 @@ def _edit_options(page, variant):
 
 
 def test_runtime_the_options_save_sends_what_the_classic_form_sends(browser):
-    bodies = {}
-    for layout in ('corporate', LAYOUT):
-        server = _CfgServer(layout=layout, bundle=BUNDLE)
-        app = _GuardApp(browser, server)
-        try:
-            page = app.page
-            if layout == 'corporate':
-                _corp_cluster(page)
-                page.locator('.corp-tree-child', has_text='web01').first.click()
-                page.locator('.corp-toolbar button', has_text=_exact('Configure')).first.click()
-                page.locator('input[value="web01"]').first.wait_for(timeout=8000)
-                _edit_options(page, False)
-                page.locator('.corp-vm-modal button', has_text=_exact('Save')).last.click()
-            else:
-                _tab(page, 'Options', '[data-cr-vc-opts]')
-                _edit_options(page, True)
-                _review(page)
-                page.locator('[data-cr-vc-save]').click()
-            for _ in range(50):
-                if server.puts():
-                    break
-                page.wait_for_timeout(100)
-            bodies[layout] = server.puts()
-            assert not app.errors, (layout, app.errors)
-        finally:
-            app.close()
-    assert bodies['corporate'] == [('PUT', CFG_URL, {'onboot': 0, 'protection': 1, 'boot': 'order=scsi0;net0', 'kvm': 0})], bodies
-    assert bodies[LAYOUT] == bodies['corporate']
+    server = _CfgServer(layout=LAYOUT, bundle=BUNDLE)
+    app = _GuardApp(browser, server)
+    try:
+        page = app.page
+        _tab(page, 'Options', '[data-cr-vc-opts]')
+        _edit_options(page, True)
+        _review(page)
+        page.locator('[data-cr-vc-save]').click()
+        for _ in range(50):
+            if server.puts():
+                break
+            page.wait_for_timeout(100)
+        sent = server.puts()
+        assert not app.errors, app.errors
+    finally:
+        app.close()
+    # what the classic form of classic Corporate sent for the same edit, until 1.6 retired it
+    assert sent == [('PUT', CFG_URL, {'onboot': 0, 'protection': 1, 'boot': 'order=scsi0;net0', 'kvm': 0})], sent
 
 
 def test_runtime_hotplug_one_is_network_disk_usb(open_app):
@@ -537,6 +524,7 @@ def test_runtime_an_invalid_startup_delay_blocks_the_save(open_app):
 
 # --- classic layouts, layout ---------------------------------------------------------------------------------
 
+@pytest.mark.skip(reason=CLASSIC_GONE)
 def test_runtime_classic_corporate_keeps_its_tabs(browser):
     server = _CfgServer(layout='corporate', bundle=BUNDLE)
     app = _GuardApp(browser, server)

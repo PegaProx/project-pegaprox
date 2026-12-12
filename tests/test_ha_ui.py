@@ -2250,14 +2250,17 @@ def _wait_for_call(app, call, seconds=3):
 
 @pytest.mark.parametrize('role', ['standby', 'active'])
 def test_runtime_the_corporate_header_leaves_cluster_changes_to_the_active(open_app, role):
+    # the header of Corporate Redesigned since 1.6 retired classic Corporate, which an account on
+    # 'corporate' opens now
     app = open_app(role=role, layout='corporate', clusters=[CLUSTER], resources=[VM])
     page = app.page
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.locator('.corp-content-header').first.wait_for(timeout=5000)
+    head = '[data-cr-objhead="cluster"]'
+    page.locator(head).first.wait_for(timeout=5000)
     page.wait_for_timeout(300)
-    titles = set(page.evaluate('() => Array.from(document.querySelectorAll(".corp-content-header button"))'
+    titles = set(page.evaluate('(head) => Array.from(document.querySelectorAll(head + " button"))'
                                '.filter(b => b.offsetParent !== null)'
-                               '.map(b => (b.getAttribute("title") || b.innerText || "").trim())'))
+                               '.map(b => (b.getAttribute("title") || b.innerText || "").trim())', head))
     changes = {'Rename Cluster', 'Re-configure Cluster', 'Delete Cluster'}
     if role == 'standby':
         assert not changes & titles, titles

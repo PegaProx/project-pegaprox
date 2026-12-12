@@ -15,6 +15,10 @@ is not installed.
 
 LW Oct 2026
 """
+
+# Classic Corporate is gone with 1.6: an account on it opens Corporate Redesigned, which has tests of
+# its own. The layouts here no longer list it; a test of a view only it had is skipped until it is
+# retargeted or removed with that view.
 import os
 import re
 
@@ -250,7 +254,7 @@ def _rows(section):
     return [re.split(r'\s{2,}', line.strip()) for line in section[1:]]
 
 
-@pytest.mark.parametrize('layout', ['modern', 'corporate', 'cloud'])
+@pytest.mark.parametrize('layout', ['modern', 'cloud'])
 def test_runtime_the_list_goes_out_as_text_over_plain_http(ui, layout):
     app = ui(layout=layout)
     button = _copy_button(app, layout)
