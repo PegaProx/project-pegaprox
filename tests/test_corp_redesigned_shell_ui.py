@@ -69,6 +69,11 @@ def _no_errors(app):
     assert not app.errors, app.errors
 
 
+# the rows of the tree: those drawn and those a long guest list holds back (it draws the ones in view)
+TREE_ROWS = '''() => document.querySelectorAll(".corp-tree-child").length + Array.from(document.querySelectorAll("[data-tree-rest]"))
+    .reduce((n, e) => n + Number(e.getAttribute("data-tree-rest")), 0)'''
+
+
 # --- header ------------------------------------------------------------------------------------
 
 def test_runtime_the_header_has_every_control(open_app):
@@ -216,7 +221,7 @@ def test_runtime_a_big_tree_resizes_on_release_behind_a_guide_line(open_app):
     app = open_app(resources=guests, metrics=metrics)
     page = app.page
     page.locator('.corp-tree-item', has_text='Testi').first.click()
-    page.wait_for_function('() => document.querySelectorAll(".corp-tree-child").length > 1600', timeout=20000)
+    page.wait_for_function(f'() => ({TREE_ROWS})() > 1600', timeout=20000)
     grip = page.locator('[data-cr-side-handle]').bounding_box()
     page.mouse.move(grip['x'] + 3, grip['y'] + 200)
     page.mouse.down()
@@ -402,7 +407,7 @@ def test_runtime_the_skin_adds_no_dom_per_guest(open_app):
         app = open_app(layout=layout, resources=guests, metrics=metrics)
         page = app.page
         page.locator('.corp-tree-item', has_text='Testi').first.click()
-        page.wait_for_function('() => document.querySelectorAll(".corp-tree-child").length >= 410', timeout=20000)
+        page.wait_for_function(f'() => ({TREE_ROWS})() >= 410', timeout=20000)
         counts[layout] = page.evaluate('() => document.querySelector(".corp-inline-tree").getElementsByTagName("*").length')
         _no_errors(app)
     assert counts['corporate'] == counts[LAYOUT], counts
