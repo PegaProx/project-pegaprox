@@ -161,9 +161,14 @@ def put_storage(mgr, change):
 
 
 def _old_nodes(cid, d, nodes):
-    """The domain nodes whose node scripts the last look found older than LOCAL_BUNDLE."""
-    scripts = (ocfs2_health.cached(cid, d['name']) or {}).get('scripts') or {}
-    return sorted(n for n in nodes if isinstance(scripts.get(n), int) and scripts[n] < LOCAL_BUNDLE)
+    """The domain nodes whose node scripts the last look found older than LOCAL_BUNDLE, or could
+    not read: a node the look could not read is not taken for one with the snippet on it, where a
+    guarded VM that moves there would not start. Without a look at all nothing is known either
+    way and the step checks the node it runs on itself."""
+    scripts = (ocfs2_health.cached(cid, d['name']) or {}).get('scripts')
+    if not isinstance(scripts, dict):
+        return []
+    return sorted(n for n in nodes if not isinstance(scripts.get(n), int) or scripts[n] < LOCAL_BUNDLE)
 
 
 # ---------------------------------------------------------------------------
@@ -299,8 +304,9 @@ def _plan(p, reaches):
     if old:
         p.add(FL._item('scripts_outdated', 'warning',
                        f"{', '.join(old)} run{'s' if len(old) == 1 else ''} node scripts older than node bundle "
-                       f"{LOCAL_BUNDLE}, without the hookscript on the node: a guarded VM would not start there. Run "
-                       f"\"Update node scripts\" first; until then the VMs stay as they are.", None))
+                       f"{LOCAL_BUNDLE}, or the last look could not read them, so the hookscript may not be on "
+                       f"the node: a guarded VM would not start there. Run \"Update node scripts\" first, or wait "
+                       f"for a look that reads every node; until then the VMs stay as they are.", None))
     if left:
         p.add(FL._item('vm_guard_left', 'warning',
                        f'VM {_vm_list(left)} stay as they are: a node of the domain runs older node scripts, or they '
@@ -585,7 +591,7 @@ def guard_vm(mgr, cid, vmid, why=''):
         old = _old_nodes(cid, d, nodes)
         if old:
             log.warning(f"[OCFS2] VM {vmid} on {cid} gets no VM start guard after the {why}: {', '.join(old)} run node "
-                        f"scripts older than node bundle {LOCAL_BUNDLE}")
+                        f"scripts older than node bundle {LOCAL_BUNDLE}, or the last look could not read them")
             return 'skipped'
         e = storage_entry(storages)
         bad = storage_differs(e) if e is not None else None
