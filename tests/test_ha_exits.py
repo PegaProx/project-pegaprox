@@ -372,6 +372,8 @@ EXITS = {
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_get_node_ip', 'socket'): (1, 'read'),
     ('pegaprox/core/manager.py', 'PegaProxManager._ha_ping_host', 'socket'): (1, 'read'),
     ('pegaprox/utils/ssh.py', '_ssh_exec._make_sock', 'socket'): (1, 'guard'),
+    # and the one the keyboard-interactive Transport of _connect_ssh gets (MK Dec 2026)
+    ('pegaprox/core/xhm.py', '_connect_ssh', 'socket'): (1, 'guard'),
     ('pegaprox/core/xhm.py', '_connect_ssh', 'ssh-paramiko'): (3, 'guard'),
     ('pegaprox/core/xhm.py', '_run_xcpng_to_pve', 'ssh-exec'): (2, 'client'),
     ('pegaprox/core/xhm.py', '_run_pve_to_xcpng', 'ssh-exec'): (2, 'client'),
@@ -546,13 +548,14 @@ def test_the_inventory_counts_what_the_report_says():
     # less the three execs of the multipath routes, which go through NodeShell now, and the
     # three pvesm allocs of the legs onto Proxmox in one helper, with the test, map and unmap
     # of an RBD target image in three more, and the reboot of a node update in a helper of its
-    # own that the OCFS2 kernel check reboots through as well:
-    # 251 calls out of this process, 159 (function, kind) pairs in 145 functions; 43 of them
+    # own that the OCFS2 kernel check reboots through as well, and the socket with a connect
+    # timeout the keyboard-interactive way of xhm._connect_ssh dials for its Transport:
+    # 252 calls out of this process, 160 (function, kind) pairs in 145 functions; 44 of them
     # guarded at the exit and 88 execs on a client from a guarded factory. No route relies on
     # the write gate alone any more
-    assert sum(n for n, _v in EXITS.values()) == 251 and len(EXITS) == 159
+    assert sum(n for n, _v in EXITS.values()) == 252 and len(EXITS) == 160
     assert len({(f, q) for f, q, _k in EXITS}) == 145
-    assert by['guard'] == 43 and by['client'] == 88
+    assert by['guard'] == 44 and by['client'] == 88
 
 
 @pytest.mark.parametrize('key', sorted(k for k, v in EXITS.items() if v[1] == 'guard'),
