@@ -10,13 +10,13 @@ from pegaprox.core import ha, ha_vip
 from test_ha_api import ADMIN_PW, _audit
 from test_ha_members import IDS, URLS, _built, _fresh_windows, _pair, _post, _sync, _watch, group  # noqa: F401
 from test_ha_vip_manual import NAME, VIP, Manual, man  # noqa: F401 - the fixture
-from _ha_vip_fake_net import IFINDEX, mac_of
+from _ha_vip_fake_net import IFINDEX, ip_of, mac_of
 
 VIP6 = '2001:db8::100'
 STATUS_KEYS = {'supported', 'config', 'guarantee', 'state', 'text', 'families', 'holder', 'members', 'findings',
                'manual_note', 'privileges', 'interfaces', 'alerts', 'candidates', 'nets'}
 PEER_KEYS = {'v', 'supported', 'state', 'families', 'privileges', 'install', 'lxc', 'drop_in', 'port', 'listens',
-             'cert_names', 'nets', 'observed'}
+             'cert_names', 'nets', 'vips', 'gateways', 'observed', 'observed_at'}
 
 
 def _group(man, seed, standbys='b'):
@@ -176,7 +176,10 @@ def test_warnings_want_their_codes_accepted(man, seed):
     # capabilities are what the process started with: set before the first report
     man.seg.host('b').priv.update(net_admin=False)
     _group(man, seed, 'bc')
+    # c still holds it (an old active in manual mode), and has said so since
     man.seg.host('c').vips[VIP] = {'ifindex': IFINDEX, 'expires': man.t + 1e6, 'cstamp': 9}
+    man.t += ha_vip.FACTS_FRESH
+    _watch(man.g, 'a')
     r = _put(man, {'enabled': True, 'v4': VIP})
     assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CONFIRM', r.data
     codes = _codes(r)
@@ -194,6 +197,84 @@ def test_a_member_that_has_not_said_is_an_older_release(man, seed):
         ha_vip.runtime().seen.clear()
     r = _put(man, {'enabled': True, 'v4': VIP})
     assert r.status_code == 409 and ('VIP_OLD_RELEASE', 'warn', IDS['b']) in _codes(r)
+
+
+def test_a_member_that_has_not_said_is_named_once_for_both_families(man, seed):
+    _group(man, seed)
+    with man.g.at('a'):
+        ha_vip.runtime().seen.clear()
+    r = _put(man, {'enabled': True, 'v4': VIP, 'v6': VIP6, 'dry_run': True}, password=False)
+    old = [f for f in r.get_json()['findings'] if f['code'] == 'VIP_OLD_RELEASE']
+    assert len(old) == 1 and old[0]['member'] == IDS['b']
+
+
+def test_a_members_own_address_is_refused_whatever_its_url_names(man, seed):
+    """b is reached by its name, and its kernel answers for its own address: that is no
+    stale holder to confirm but b's address, which the leader would take while b is down."""
+    _group(man, seed)
+    man.seg.foreign[ip_of('b')] = mac_of('b')
+    r = _put(man, {'enabled': True, 'v4': ip_of('b'), 'dry_run': True}, password=False)
+    codes = _codes(r)
+    assert ('VIP_IS_MEMBER', 'block', IDS['b']) in codes, codes
+    assert 'is an address of https://standby.example:5000 on ens18' in str(r.get_json()['findings'])
+    assert not [c for c in codes if c[0] == 'VIP_STALE_HOLDER']
+    r = _put(man, {'enabled': True, 'v4': ip_of('b'), 'accept': ['VIP_STALE_HOLDER']})
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_REFUSED'
+    assert 'vip' not in man.g.file('a')
+    # the same for IPv6, and with nobody answering (b is down)
+    del man.seg.foreign[ip_of('b')]
+    r = _put(man, {'enabled': True, 'v6': ip_of('b', 'v6'), 'dry_run': True}, password=False)
+    assert ('VIP_IS_MEMBER', 'block', IDS['b']) in _codes(r)
+
+
+def test_an_address_a_member_answers_for_without_holding_it_is_refused(man, seed):
+    """On b's host but on none of the interfaces it reports (a dummy, lo): its kernel
+    answers for it with b's MAC all the same. Only an address b reports it holds as a
+    virtual IP is a stale holder."""
+    _group(man, seed)
+    man.seg.foreign[VIP] = mac_of('b')
+    r = _put(man, {'enabled': True, 'v4': VIP, 'dry_run': True}, password=False)
+    assert ('VIP_IS_MEMBER', 'block', IDS['b']) in _codes(r)
+    assert 'as an address of its own host' in str(r.get_json()['findings'])
+
+
+def test_a_member_url_with_an_address_written_long_still_names_it(man, seed):
+    _group(man, seed)
+    with man.g.at('a'):
+        st = ha._load()
+        st['members'][IDS['b']]['url'] = 'https://[2001:0db8:0:0::7]:5000'
+        found = ha_vip.check(st, ha_vip.clean_config({'enabled': True, 'v6': '2001:db8::7'}), {}, live_probe=False)
+    assert ('VIP_IS_MEMBER', 'block', IDS['b']) in {(f['code'], f['level'], f['member']) for f in found}
+
+
+def test_a_default_gateway_is_refused(man, seed):
+    man.seg.host('b').gateways = ['192.0.2.254']
+    _group(man, seed)
+    r = _put(man, {'enabled': True, 'v4': '192.0.2.254', 'dry_run': True}, password=False)
+    assert ('VIP_IN_USE', 'block', IDS['b']) in _codes(r)
+    assert 'is the default gateway of https://standby.example:5000' in str(r.get_json()['findings'])
+    # the leader's own as well
+    man.seg.host('a').gateways = ['192.0.2.253']
+    man.t += ha_vip.FACTS_FRESH
+    r = _put(man, {'enabled': True, 'v4': '192.0.2.253', 'dry_run': True}, password=False)
+    assert ('VIP_IN_USE', 'block', IDS['a']) in _codes(r)
+
+
+def test_other_interfaces_that_answer_arp_for_it_are_a_warning(man, seed):
+    """A second interface with carrier and arp_ignore 0 answers ARP for the address with
+    its own MAC, in whatever subnet it is: said, to be accepted."""
+    man.seg.host('b').extra.append({'name': 'ens19', 'mac': '52:54:00:aa:01:11', 'addr': '198.51.100.2/24'})
+    _group(man, seed)
+    r = _put(man, {'enabled': True, 'v4': VIP})
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CONFIRM'
+    assert ('VIP_ARP_FLUX', 'warn', IDS['b']) in _codes(r)
+    assert 'ens19' in next(f['text'] for f in r.get_json()['findings'] if f['code'] == 'VIP_ARP_FLUX')
+    # with arp_ignore 1 there it answers for its own addresses only: nothing to say
+    man.seg.host('b').arp['ens19'] = 1
+    man.t += ha_vip.FACTS_FRESH
+    _watch(man.g, 'a')
+    r = _put(man, {'enabled': True, 'v4': VIP})
+    assert r.status_code == 200 and not [c for c in _codes(r) if c[0] == 'VIP_ARP_FLUX'], r.data
 
 
 def test_the_leader_that_cannot_hold_it_says_so(man, seed):
@@ -316,8 +397,10 @@ def test_the_peer_status_says_what_the_leader_checks(man, seed):
     block = resp.json()['vip']
     assert set(block) == PEER_KEYS and block['v'] == 1
     assert block['privileges'] == {'net_admin': True, 'net_raw': True} and block['install'] == 'source'
-    assert block['nets'] == [{'iface': 'ens18', 'mac': mac_of('b'), 'up': True, 'carrier': True,
+    assert block['nets'] == [{'iface': 'ens18', 'mac': mac_of('b'), 'up': True, 'carrier': True, 'arp_ignore': 0,
                               'v4': ['192.0.2.2/24'], 'v6': ['2001:db8::2/64']}]
+    # what it holds that looks like a virtual IP, and the gateways it routes by
+    assert block['vips'] == [] and block['gateways'] == [] and block['observed_at'] == {}
 
 
 # --- the snapshot, the member list ---------------------------------------------------------------------

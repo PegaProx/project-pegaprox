@@ -199,3 +199,107 @@ def test_an_address_another_host_has_is_never_taken(lab):
     assert not _answers(sc, 'a') and _answers(sc, 'c')
     assert a['states'][-1][1] == 'in_use' and a['in_use'] == [sc['macs']['c']]
     assert 'ha.vip_claimed' not in [x[1] for x in a['audit']] and a['announced'] == []
+
+
+def test_manual_two_actives_that_start_at_once_never_both_hold_it(lab):
+    """Both probe at the same moment and hear the other's probe: one goes on, the other
+    asks again and hears it answer."""
+    sc = _scenario(lab, 'race')
+    two = [(t, hs) for t, hs in _who(sc) if len(hs) > 1]
+    assert not two, two[:5]
+    claimed = {h: 'ha.vip_claimed' in [x[1] for x in sc['members'][h]['audit']] for h in ('a', 'b')}
+    assert sorted(claimed.values()) == [False, True], claimed
+    waits = next(h for h, c in claimed.items() if not c)
+    assert sc['members'][waits]['states'][-1][1] == 'in_use'
+
+
+# --- two interfaces of one host on the link --------------------------------------------------------
+
+def test_two_interfaces_in_the_subnet_the_choice_holds_once_the_address_is_on(lab):
+    c = lab['checks']
+    assert 'dual_error' not in c, c.get('dual_error')
+    assert c['dual_before'] in ('eth0', 'eth1')
+    # the local route of the address does not count: the same interface, not "several"
+    assert c['dual_after'] == c['dual_before']
+    # and the one it is on stays while it is in the subnet
+    assert c['dual_kept'] not in (None, c['dual_before'])
+
+
+def test_two_claims_at_the_same_moment_hear_each_other_in_both_families(lab):
+    r = lab['checks']['rivals']
+    x, y = r['macs']
+    for addr in ('192.0.2.231', '2001:db8::231'):
+        assert r[addr] == [{'heard': [], 'rivals': [y]}, {'heard': [], 'rivals': [x]}], (addr, r[addr])
+    # a look is no probe: it hears the holder and nobody takes it for a rival
+    assert r['look6'] == {'heard': [y], 'rivals': []}
+
+
+def test_the_other_interface_of_the_holder_answers_its_self_probe_and_is_its_own(lab):
+    c = lab['checks']
+    assert c['dual_self_probe'] == [c['dual_other_mac']]
+    assert c['dual_self_probe_ignoring_its_own'] == []
+
+
+# --- the capabilities, for the programs PegaProx starts -------------------------------------------
+
+CAPS_SCRIPT = r'''
+import json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from pegaprox.core import ha_vip_net as net
+
+
+def caps(text):
+    return dict(l.split(':\t', 1) for l in text.splitlines() if l.startswith('Cap'))
+
+
+def own():
+    with open('/proc/self/status') as fh:
+        return caps(fh.read())
+
+
+def child():
+    return caps(subprocess.run(['cat', '/proc/self/status'], capture_output=True, text=True).stdout)
+
+
+if sys.argv[2] == 'start':
+    out = {'child_before': child(), 'held_back': net.hold_back_from_children(), 'own': own(), 'child': child()}
+    out['handed_on'] = net.hand_on_to_exec() if sys.argv[3] == 'hand' else []
+    print(json.dumps(out), flush=True)
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), sys.argv[1], 'after'])
+else:
+    print(json.dumps({'after_exec': own()}), flush=True)
+'''
+
+
+def _as_the_override_starts_it(tmp_path, mode):
+    """The capability flags of docker-compose.vip.yml in a user namespace, with the
+    securebits of a user that is not root (setpriv --reuid cannot map a second uid here)."""
+    script = tmp_path / 'caps.py'
+    script.write_text(CAPS_SCRIPT)
+    flags = '-all,+net_admin,+net_raw,+net_bind_service'
+    out = subprocess.run(['unshare', '-r', 'setpriv', '--securebits', '+noroot,+noroot_locked',
+                          f'--inh-caps={flags}', f'--ambient-caps={flags}', f'--bounding-set={flags}',
+                          '--no-new-privs', '--', sys.executable, str(script), os.path.dirname(HERE), 'start', mode],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-2000:]
+    first, second = out.stdout.strip().splitlines()[-2:]
+    return dict(json.loads(first), **json.loads(second))
+
+
+@pytest.mark.skipif(not shutil.which('setpriv'), reason='no setpriv')
+def test_the_programs_pegaprox_starts_get_neither_capability_and_its_restart_keeps_both(tmp_path):
+    got = _as_the_override_starts_it(tmp_path, 'hand')
+    # what every child got before: NET_ADMIN and NET_RAW, ambient
+    assert got['child_before']['CapEff'] == '0000000000003400'
+    assert got['held_back'] == [12, 13]
+    # PegaProx keeps them, a child of it does not (NET_BIND_SERVICE as the units gave it)
+    assert got['own']['CapEff'] == '0000000000003400' and got['own']['CapAmb'] == '0000000000000400'
+    assert got['child']['CapEff'] == got['child']['CapPrm'] == got['child']['CapAmb'] == '0000000000000400'
+    # its restart in place (execv) has both again
+    assert got['handed_on'] == [12, 13] and got['after_exec']['CapEff'] == '0000000000003400'
+
+
+@pytest.mark.skipif(not shutil.which('setpriv'), reason='no setpriv')
+def test_counterproof_a_restart_in_place_without_handing_them_on_loses_both(tmp_path):
+    got = _as_the_override_starts_it(tmp_path, 'none')
+    assert got['after_exec']['CapEff'] == '0000000000000400'

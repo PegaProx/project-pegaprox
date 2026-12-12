@@ -208,7 +208,7 @@ def test_no_claim_with_a_probe_older_than_five_seconds(box, monkeypatch):
     assert box.core().probe is not None
     # the probe came back, and the claim waits past its freshness
     box.t += ha_vip.PROBE_FRESH + 0.1
-    monkeypatch.setattr(box.host, 'probe', lambda *a: box.seg.probes.append(('again',)) or [])
+    monkeypatch.setattr(box.host, 'probe', lambda *a, **kw: box.seg.probes.append(('again',)) or [])
     box.tick()
     assert not box.held() and box.seg.probes[-1] == ('again',)
 
@@ -532,13 +532,17 @@ def test_a_renewal_decided_before_a_release_is_not_sent(box):
     assert not box.host.has(VIP4)
 
 
-def test_counterproof_without_the_generation_the_renewal_brings_it_back(box):
+def test_counterproof_without_the_generation_the_renewal_brings_it_back(box, monkeypatch):
     _claimed(box)
     core, rt = box.core(), box.rt()
+    before = box.host.addresses()
     ha_vip.release_now('shutting down', final=False)
     core.held = {'addr': VIP4, 'ifindex': IFINDEX, 'ifname': 'ens18', 'mac': mac_of('a'), 'since': box.t,
                  'until': box.t + 10, 'renewed_for': 0, 'last_renew': box.t, 'expires': box.t + 10,
                  'cstamp': None, 'since_wall': 0}
+    # the look at the host right before the renewal would stop it as well: here it still
+    # sees the address (a dump from a moment before the release)
+    monkeypatch.setattr(box.host, 'addresses', lambda: before)
     ha_vip._renew(rt, 'v4', core, box.t + 10, box.t + 16, rt.gen)
     assert box.host.has(VIP4)
 
@@ -861,3 +865,332 @@ def test_the_start_cleans_up_right_after_the_lock_of_the_config_directory():
     main = _app_function('main')
     lock, cleanup, boot = _order(main, ['ha.lock_config_dir', 'ha_vip.boot_cleanup', 'ha.check_peer_at_boot'])
     assert lock < cleanup < boot
+
+
+def test_the_start_holds_the_two_capabilities_back_from_children_before_anything_else():
+    main = _app_function('main')
+    hold, lock = _order(main, ['ha_vip_net.hold_back_from_children', 'ha.lock_config_dir'])
+    assert hold < lock
+    # the first thing main does, past its docstring and imports: no thread runs yet
+    first = [n for n in main.body if not isinstance(n, (ast.Import, ast.ImportFrom))][1]
+    assert ast.unparse(first) == 'ha_vip_net.hold_back_from_children()'
+
+
+def test_both_restarts_in_place_hand_the_capabilities_on_right_before_the_exec():
+    for fn in (ha.leave_process, ha._watchdog_leave):
+        calls = [n for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))) if isinstance(n, ast.Call)]
+        names = [ast.unparse(c.func) for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset))]
+        assert names.index('_caps_for_exec') + 1 == names.index('os.execv'), (fn.__name__, names)
+
+
+# --- two interfaces in the subnet: the one it is on stays ----------------------------------------
+
+def _route(dst, plen, oif, table=net.RT_TABLE_MAIN, prio=0, rtype=net.RTN_UNICAST, gws=()):
+    import ipaddress
+    return {'family': 'v4', 'dst': ipaddress.ip_network(f'{dst}/{plen}'), 'table': table, 'type': rtype,
+            'oif': oif, 'priority': prio, 'gateways': list(gws)}
+
+
+def test_the_route_is_read_from_the_main_table_where_the_address_of_this_host_does_not_count():
+    """Once the address is on this host a route lookup answers with its local route (lo):
+    the interface is read from the main table, which never has that one."""
+    local = _route(VIP4, 32, 1, table=net.RT_TABLE_LOCAL, rtype=2)
+    both = [_route('192.0.2.0', 24, 2), _route('192.0.2.0', 24, 3)]
+    assert net.main_route_oif(VIP4, [local] + both) == 2
+    # the lower metric, then the longer prefix
+    assert net.main_route_oif(VIP4, [_route('192.0.2.0', 24, 2, prio=100), _route('192.0.2.0', 24, 3)]) == 3
+    assert net.main_route_oif(VIP4, both + [_route('192.0.2.64', 26, 4)]) == 4
+    # a default route says where a gateway is, never where a host of the subnet is
+    assert net.main_route_oif('203.0.113.9', both) is None
+    gw = _route('0.0.0.0', 0, 2, gws=['192.0.2.254'])
+    assert net.main_route_oif('203.0.113.9', both + [gw]) == 2
+    assert net.gateways([local, gw] + both) == ['192.0.2.254']
+
+
+def test_the_interface_it_holds_on_stays_while_it_is_in_the_subnet():
+    links = _links('nic0', 'nic1')
+    addrs = [_addr(2, '192.0.2.1', 24), _addr(3, '192.0.2.2', 24)]
+    assert net.resolve(VIP4, '', links, addrs, route=lambda a: 2, keep=3)[0]['name'] == 'nic1'
+    # out of the subnet: the route decides again
+    assert net.resolve(VIP4, '', links, [addrs[0], _addr(3, '198.51.100.2', 24)], route=lambda a: None,
+                       keep=3)[0]['name'] == 'nic0'
+
+
+def _second_nic(box, addr='192.0.2.21/24'):
+    box.host.extra.append({'name': 'ens19', 'mac': '52:54:00:aa:01:10', 'addr': addr})
+
+
+def _lookup_turns_local(box, monkeypatch):
+    """As a route lookup answers: the interface before the add, lo (1) once it is on."""
+    monkeypatch.setattr(box.host, 'route_oif', lambda addr: 1 if box.host.has(VIP4) else IFINDEX)
+
+
+def test_two_interfaces_in_the_subnet_and_the_address_stays_on_its_own(manual, monkeypatch):
+    """The interface on automatic and a second one in the subnet: the holder keeps the
+    address where it is, one claim and no release."""
+    box = manual
+    _second_nic(box)
+    _lookup_turns_local(box, monkeypatch)
+    box.run(40)
+    assert box.held() and box.core().state == 'held'
+    assert len([c for c in box.host.calls if c[0] == 'add']) == 1
+    assert not [c for c in box.host.calls if c[0] == 'delete']
+    assert not [a for a, _t in box.audits if a == 'ha.vip_released']
+
+
+def test_counterproof_without_keeping_its_interface_the_address_flaps(manual, monkeypatch):
+    box = manual
+    _second_nic(box)
+    _lookup_turns_local(box, monkeypatch)
+    real = net.resolve
+    monkeypatch.setattr(ha_vip.ha_vip_net, 'resolve', lambda *a, keep=None, **k: real(*a, **k))
+    box.run(40)
+    assert len([c for c in box.host.calls if c[0] == 'add']) > 3
+    assert any('several interfaces are in a subnet' in t for a, t in box.audits if a == 'ha.vip_released')
+
+
+# --- its own other interfaces answer too ---------------------------------------------------------
+
+def test_a_second_interface_of_the_holder_on_the_link_is_no_other_holder(manual):
+    """Linux answers ARP for every address of the host on every interface: the holder's own
+    ens19 on the same link answers its self-probe. That is never a conflict."""
+    box = manual
+    box.write({'enabled': True, 'v4': VIP4, 'v6': '', 'hostname': '', 'announce_s': 10}, vip_iface='ens18')
+    _second_nic(box, addr='')
+    _claimed(box)
+    box.seg.foreign[VIP4] = '52:54:00:aa:01:10'
+    box.run(60)
+    assert box.core().state == 'held' and not box.core().conflict
+    assert not box.rt().sent and not box.looks
+    assert len([a for a in box.seg.announced if a[0] == 'a']) >= 7
+    mine = [o for h, _a, o in box.seg.probe_opts if h == 'a']
+    assert mine and all('52:54:00:aa:01:10' in o['ignore'] for o in mine)
+
+
+def test_counterproof_without_its_own_macs_it_hears_itself_and_says_conflict(manual, monkeypatch):
+    box = manual
+    box.write({'enabled': True, 'v4': VIP4, 'v6': '', 'hostname': '', 'announce_s': 10}, vip_iface='ens18')
+    _second_nic(box, addr='')
+    monkeypatch.setattr(ha_vip, 'own_macs', lambda links: [])
+    _claimed(box)
+    box.seg.foreign[VIP4] = '52:54:00:aa:01:10'
+    box.run(30)
+    assert box.core().state == 'conflict' and [a['metric'] for a in box.rt().sent] == ['ha_vip_conflict']
+
+
+# --- two claims at the same moment (RFC 5227 2.1.1) ------------------------------------------------
+
+def test_a_claim_that_hears_a_lower_mac_probe_too_leaves_it_to_that_one(manual):
+    box = manual
+    box.seg.rivals[VIP4] = ['52:54:00:00:00:01']
+    box.tick(2)
+    assert not box.held() and box.core().state == 'probing'
+    assert '52:54:00:00:00:01 asks for it at the same time' in box.core().why
+    assert [o['contend'] for h, _a, o in box.seg.probe_opts if h == 'a'] == [True]
+    # that one took it and answers: waiting, never two
+    box.seg.rivals.clear()
+    box.seg.foreign[VIP4] = '52:54:00:00:00:01'
+    box.run(ha_vip.RETRY + 2)
+    assert not box.held() and box.core().state == 'in_use'
+
+
+def test_a_claim_that_hears_a_higher_mac_probe_goes_on(manual):
+    box = manual
+    box.seg.rivals[VIP4] = ['52:54:00:ff:00:01']
+    box.tick(2)
+    assert box.held()
+
+
+def test_counterproof_without_the_rivals_both_would_claim(manual, monkeypatch):
+    box = manual
+    box.seg.rivals[VIP4] = ['52:54:00:00:00:01']
+    monkeypatch.setattr(ha_vip.Core, '_rivals', staticmethod(lambda p, fact: []))
+    box.tick(2)
+    assert box.held()
+
+
+def test_a_standby_looks_with_a_plain_request_from_its_own_address(box):
+    """A look is no probe: a member that claims at that moment does not take it for a rival."""
+    box.view.update(role='standby', active=False, holds=False)
+    box.tick()
+    assert box.seg.probe_opts[-1][2] == {'ignore': [mac_of('a')], 'src': '192.0.2.1', 'contend': False}
+
+
+def test_a_second_holder_shows_right_after_the_claim(manual):
+    """The probes of two claims can still just miss each other: a self-probe once the
+    claim's announcements went finds the other in seconds, not at the next announcement."""
+    box = manual
+    _claimed(box)
+    box.other.vips[VIP4] = {'ifindex': IFINDEX, 'expires': box.t + 1e6, 'cstamp': 7}
+    box.run(ha_vip.POST_CLAIM_PROBE + 1)
+    assert box.core().state == 'conflict' and box.looks
+
+
+def test_counterproof_without_its_own_period_the_self_probe_waits_for_the_announcement(manual, monkeypatch):
+    box = manual
+    monkeypatch.setattr(ha_vip, 'POST_CLAIM_PROBE', 1e9)
+    monkeypatch.setattr(ha_vip, 'SELF_PROBE_EVERY', 1e9)
+    _claimed(box)
+    box.other.vips[VIP4] = {'ifindex': IFINDEX, 'expires': box.t + 1e6, 'cstamp': 7}
+    box.run(30)
+    assert box.core().state == 'held' and not box.looks
+
+
+def test_the_holder_asks_for_its_address_every_ten_seconds_whatever_announce_s_is(box):
+    box.write({'enabled': True, 'v4': VIP4, 'v6': '', 'hostname': '', 'announce_s': 600})
+    _claimed(box)
+    start = len([p for p in box.seg.probes if p[0] == 'a'])
+    box.run(60)
+    asked = len([p for p in box.seg.probes if p[0] == 'a']) - start
+    assert 5 <= asked <= 7
+
+
+# --- another host next to the holder (a VM resumed after its lease) --------------------------------
+
+def _looked(box, macs, at):
+    box.rt().seen[B] = {'at': ha_vip.time.monotonic(), 'when': '',
+                        'block': {'v': 1, 'observed': {'v4': macs}, 'observed_at': {'v4': at}}}
+
+
+def test_a_member_that_heard_another_host_has_the_holder_take_the_caches_back(box):
+    """Its kernel announced the address on the resume (no PegaProx involved) and let go
+    seconds later: the holder's own probe hears nobody by then, but the member's look
+    heard both. The holder asks, and announces once a round came back since."""
+    _claimed(box)
+    box.run(20)
+    box.seg.client[VIP4] = mac_of('b')
+    _looked(box, [mac_of('a'), mac_of('b')], '2026-12-12T10:00:00Z')
+    before = len(box.seg.announced)
+    box.run(6)
+    assert box.seg.client[VIP4] == mac_of('a') and len(box.seg.announced) == before + 1
+    assert box.core().state == 'held' and box.core().suspect is None
+    # the same look is acted on once
+    box.run(20)
+    assert len(box.seg.announced) == before + 1
+
+
+def test_a_member_that_heard_another_host_that_still_answers_is_a_conflict(box):
+    _claimed(box)
+    box.run(20)
+    box.other.vips[VIP4] = {'ifindex': IFINDEX, 'expires': box.t + 1e6, 'cstamp': 7}
+    _looked(box, [mac_of('a'), mac_of('b')], '2026-12-12T10:00:00Z')
+    box.run(2)
+    assert box.core().state == 'conflict' and box.seg.client[VIP4] == mac_of('a')
+    assert [a['metric'] for a in box.rt().sent] == ['ha_vip_conflict']
+
+
+def test_counterproof_without_the_look_of_the_member_the_caches_stay_on_the_other(box, monkeypatch):
+    _claimed(box)
+    box.run(20)
+    monkeypatch.setattr(ha_vip, '_check_observers', lambda rt, cfg, now: None)
+    box.seg.client[VIP4] = mac_of('b')
+    _looked(box, [mac_of('a'), mac_of('b')], '2026-12-12T10:00:00Z')
+    box.run(20)
+    assert box.seg.client[VIP4] == mac_of('b')
+
+
+# --- a renewal never puts back what something on the host removed ----------------------------------
+
+def test_an_address_removed_right_before_its_renewal_goes_the_way_of_a_lost_one(manual):
+    """Removed after the facts were read and before the renewal: the facts still say held,
+    and a renewal would create it again (a replace does), without a probe or a word."""
+    box = manual
+    _claimed(box)
+    box.run(4)
+    renews = len([c for c in box.host.calls if c[0] == 'renew'])
+    del box.host.vips[VIP4]
+    assert box.rt().facts_at is not None
+    box.run(1.5)
+    assert len([c for c in box.host.calls if c[0] == 'renew']) == renews
+    assert any(a == 'ha.vip_lost' for a, _t in box.audits)
+    assert [a['metric'] for a in box.rt().sent] == ['ha_vip_lost']
+    # back through the claim path: a probe, then an add
+    box.run(3)
+    assert box.held() and len([c for c in box.host.calls if c[0] == 'add']) == 2
+
+
+def test_counterproof_without_the_look_the_renewal_puts_it_back_silently(manual, monkeypatch):
+    box = manual
+    _claimed(box)
+    box.run(4)
+    before = box.host.addresses()
+    del box.host.vips[VIP4]
+    monkeypatch.setattr(box.host, 'addresses', lambda: before)
+    box.run(1.5)
+    assert box.host.has(VIP4) and not any(a == 'ha.vip_lost' for a, _t in box.audits)
+
+
+# --- a signal while a section holds the lock --------------------------------------------------------
+
+SIGNAL_SCRIPT = r'''
+import json, os, signal, sys
+from gevent import monkey
+monkey.patch_all()
+sys.path.insert(0, sys.argv[1])
+os.environ['PEGAPROX_CONFIG_DIR'] = sys.argv[2]
+from pegaprox.core import ha, ha_vip
+ha.STATE_FILE = os.path.join(sys.argv[2], 'ha_state.json')
+ha_vip.NOTE_FILE = os.path.join(sys.argv[2], 'ha_vip.json')
+said = []
+there = {'on': True}
+
+
+class Net(ha_vip._NoNet):
+    def addresses(self):
+        return [{'family': 'v4', 'addr': '192.0.2.10', 'index': 2, 'prefixlen': 32, 'flags': 0x220,
+                 'valid': 9, 'preferred': 0, 'cstamp': 1}] if there['on'] else []
+
+    def renew(self, ifindex, addr, valid):
+        said.append('renew')
+        # SIGTERM while the section holds the lock: the handler runs right here
+        os.kill(os.getpid(), signal.SIGTERM)
+        # and the kernel creates the address on a replace
+        there['on'] = True
+        said.append('renew sent')
+
+    def delete(self, ifindex, addr):
+        said.append('delete')
+        was, there['on'] = there['on'], False
+        return was
+
+
+ha_vip.NET_FACTORY = lambda instance: Net()
+rt = ha_vip.runtime('a' * 32)
+core = rt.cores['v4']
+core.held = {'addr': '192.0.2.10', 'ifindex': 2, 'ifname': 'eth0', 'mac': '52:54:00:aa:00:01', 'since': 0,
+             'until': None, 'renewed_for': None, 'last_renew': 0, 'expires': 20, 'cstamp': 1, 'since_wall': 0}
+
+
+def handler(signum, frame):
+    # what app.py's handler does first
+    said.append('handler')
+    gone = ha_vip.release_now('shutting down', audit=False)
+    said.append(f'handler done {len(gone)}')
+
+
+signal.signal(signal.SIGTERM, handler)
+ha.ha_clock = lambda: 1.0
+out = ha_vip._renew(rt, 'v4', core, None, None, rt.gen)
+print(json.dumps({'said': said, 'out': out, 'on': there['on'], 'closed': rt.closed, 'held': core.held is not None}))
+'''
+
+
+def test_a_sigterm_in_the_middle_of_a_renewal_neither_hangs_nor_leaves_the_address(tmp_path):
+    """The handler runs on the thread whose greenlet holds the lock: it goes on without it,
+    and the renewal it interrupted takes back what it sent."""
+    import subprocess
+    import sys
+    script = tmp_path / 'sig.py'
+    script.write_text(SIGNAL_SCRIPT)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        out = subprocess.run([sys.executable, str(script), root, str(tmp_path)], capture_output=True, text=True,
+                             timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail('the process hung in its signal handler')
+    assert out.returncode == 0, out.stderr[-2000:]
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert got['said'][:4] == ['renew', 'handler', 'delete', 'handler done 1'], got
+    # the renewal put it back after the handler: its section took it away again
+    assert got['said'][4:] == ['renew sent', 'delete'] and got['on'] is False, got
+    assert got['closed'] and not got['held'] and got['out'] == ''

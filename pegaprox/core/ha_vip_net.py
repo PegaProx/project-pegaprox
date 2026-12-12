@@ -16,7 +16,8 @@ under the app) with a timeout, never select().
 
 Needs CAP_NET_ADMIN (address changes) and CAP_NET_RAW (AF_PACKET); privileges() tells
 both by trying, which also holds inside a user namespace (an LXC container), where the
-capability bits of /proc/self/status say little.
+capability bits of /proc/self/status say little. They arrive as ambient capabilities,
+and hold_back_from_children keeps them from the programs this process starts.
 
 MK Dec 2026 (#625)
 """
@@ -27,6 +28,7 @@ import itertools
 import os
 import socket
 import struct
+import sys
 import time
 
 NETLINK_ROUTE = 0
@@ -40,9 +42,11 @@ NLM_F_REPLACE, NLM_F_EXCL, NLM_F_CREATE = 0x100, 0x200, 0x400
 NLM_F_DUMP = 0x300
 NLMSG_NOOP, NLMSG_ERROR, NLMSG_DONE = 1, 2, 3
 
-IFLA_ADDRESS, IFLA_IFNAME, IFLA_OPERSTATE = 1, 3, 16
+IFLA_ADDRESS, IFLA_IFNAME, IFLA_MASTER, IFLA_OPERSTATE = 1, 3, 10, 16
 IFA_ADDRESS, IFA_LOCAL, IFA_LABEL, IFA_CACHEINFO, IFA_FLAGS = 1, 2, 3, 6, 8
-RTA_DST, RTA_OIF = 1, 4
+RTA_DST, RTA_OIF, RTA_GATEWAY, RTA_PRIORITY, RTA_MULTIPATH, RTA_TABLE = 1, 4, 5, 6, 9, 15
+RT_TABLE_MAIN, RT_TABLE_LOCAL = 254, 255
+RTN_UNICAST = 1
 
 IFA_F_SECONDARY = 0x01
 IFA_F_NODAD = 0x02
@@ -61,6 +65,7 @@ RT_SCOPE_UNIVERSE = 0
 ETH_P_ARP, ETH_P_IPV6 = 0x0806, 0x86DD
 PACKET_OUTGOING = 4
 SO_ATTACH_FILTER = 26
+SOL_PACKET, PACKET_ADD_MEMBERSHIP, PACKET_MR_MULTICAST = 263, 1, 0
 ARP_REQUEST, ARP_REPLY = 1, 2
 ICMP6_NS, ICMP6_NA = 135, 136
 NA_OVERRIDE = 0x20000000
@@ -144,11 +149,10 @@ def dump_msg(kind, family=socket.AF_UNSPEC, seq=0):
     return nlmsg(kind, NLM_F_REQUEST | NLM_F_DUMP, body, seq)
 
 
-def route_msg(addr, seq=0):
-    family, plen = _family_of(addr)
-    body = struct.pack('=BBBBBBBBI', family, plen, 0, 0, 0, 0, 0, 0, 0)
-    body += _attr(RTA_DST, ipaddress.ip_address(addr).packed)
-    return nlmsg(RTM_GETROUTE, NLM_F_REQUEST, body, seq)
+def route_dump_msg(family, seq=0):
+    """RTM_GETROUTE of every route of `family`, a full struct rtmsg."""
+    body = struct.pack('=BBBBBBBBI', family, 0, 0, 0, 0, 0, 0, 0, 0)
+    return nlmsg(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, body, seq)
 
 
 def _attrs(data, off):
@@ -189,10 +193,13 @@ def parse_link(payload):
     name = at.get(IFLA_IFNAME, b'').split(b'\0', 1)[0].decode('utf-8', 'replace')
     mac = at.get(IFLA_ADDRESS, b'')
     oper = at.get(IFLA_OPERSTATE)
+    master = at.get(IFLA_MASTER, b'')
     return {'index': index, 'name': name, 'type': ltype, 'flags': flags,
             'up': bool(flags & IFF_UP), 'carrier': bool(flags & IFF_LOWER_UP),
             'operstate': oper[0] if oper else 0,
-            'mac': mac.hex(':') if len(mac) == 6 else ''}
+            'mac': mac.hex(':') if len(mac) == 6 else '',
+            # the bridge or bond it is a port of: its frames are that one's
+            'master': struct.unpack('=I', master)[0] if len(master) == 4 else 0}
 
 
 def parse_addr(payload):
@@ -213,18 +220,55 @@ def parse_addr(payload):
             'cstamp': cstamp}
 
 
-def parse_route_oif(payload):
+def _u32(raw):
+    return struct.unpack('=I', raw)[0] if raw is not None and len(raw) == 4 else None
+
+
+def parse_route(payload):
+    """{family, dst (a network), table, type, oif, priority, gateways} of one route of a
+    dump. A multipath route has no oif of its own; its gateways are those of its hops."""
+    family, dst_len, _src_len, _tos, table, _proto, _scope, rtype, _flags = struct.unpack_from(
+        '=BBBBBBBBI', payload, 0)
     at = _attrs(payload, 12)
+    table = _u32(at.get(RTA_TABLE)) or table
+    zero = '0.0.0.0' if family == socket.AF_INET else '::'
+    try:
+        dst = ipaddress.ip_network(f"{ipaddress.ip_address(at[RTA_DST]) if RTA_DST in at else zero}/{dst_len}",
+                                   strict=False)
+    except (ValueError, TypeError):
+        dst = None
+    gws = []
+    if RTA_GATEWAY in at:
+        gws.append(at[RTA_GATEWAY])
+    hops = at.get(RTA_MULTIPATH, b'')
+    off = 0
+    # struct rtnexthop: length, flags, hops, ifindex, then the attributes of the hop
+    while off + 8 <= len(hops):
+        size = struct.unpack_from('=H', hops, off)[0]
+        if size < 8:
+            break
+        gw = _attrs(hops[off:off + size], 8).get(RTA_GATEWAY)
+        if gw:
+            gws.append(gw)
+        off += (size + 3) & ~3
+    out_gws = []
+    for raw in gws:
+        try:
+            out_gws.append(str(ipaddress.ip_address(raw)))
+        except ValueError:
+            pass
     oif = at.get(RTA_OIF)
-    return struct.unpack('=i', oif)[0] if oif and len(oif) == 4 else None
+    return {'family': 'v4' if family == socket.AF_INET else 'v6', 'dst': dst, 'table': table, 'type': rtype,
+            'oif': struct.unpack('=i', oif)[0] if oif and len(oif) == 4 else None,
+            'priority': _u32(at.get(RTA_PRIORITY)) or 0, 'gateways': out_gws}
 
 
 def _ends_with(msg):
     """How the answer to `msg` ends: 'done' for a dump (NLMSG_DONE), 'ack' for a change
-    (an error message, 0 for success), 'one' for a single answer (a route lookup). The
-    flag bits of a dump and of a replace are the same bits, so the type decides."""
+    (an error message, 0 for success), 'one' for a single answer. The flag bits of a dump
+    and of a replace are the same bits, so the type decides."""
     kind, flags = struct.unpack_from('=HH', msg, 4)
-    if kind in (RTM_GETLINK, RTM_GETADDR) and flags & NLM_F_DUMP:
+    if kind in (RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE) and flags & NLM_F_DUMP:
         return 'done'
     if flags & NLM_F_ACK:
         return 'ack'
@@ -264,16 +308,58 @@ def addresses():
     return [parse_addr(p) for kind, p in talk(dump_msg(RTM_GETADDR, seq=next(_seq))) if kind == RTM_NEWADDR]
 
 
+def routes(family):
+    """[route] of this host for 'v4' or 'v6', every table (parse_route)."""
+    msg = route_dump_msg(FAMILIES[family], seq=next(_seq))
+    return [parse_route(p) for kind, p in talk(msg) if kind == RTM_NEWROUTE]
+
+
+def main_route_oif(addr, routes_):
+    """The interface index the main table sends `addr` out of: its longest prefix that
+    holds the address, the lowest metric of those, the first of those as the kernel keeps
+    them. None without one, or for a multipath route."""
+    a = ipaddress.ip_address(addr)
+    best = None
+    for r in routes_:
+        if (r['table'] != RT_TABLE_MAIN or r['type'] != RTN_UNICAST or r['dst'] is None
+                or r['dst'].version != a.version or a not in r['dst']):
+            continue
+        key = (-r['dst'].prefixlen, r['priority'])
+        if best is None or key < best[0]:
+            best = (key, r['oif'])
+    return best[1] if best else None
+
+
 def route_oif(addr):
-    """The interface index the kernel routes `addr` out of, None when it has no route."""
+    """The interface index this host sends `addr` out of, by its main table; None when it
+    has no route there. The table and not a lookup: once `addr` is an address of this host
+    a lookup answers with the route of the local table (lo), and the interface the address
+    went on would no longer be the one chosen."""
     try:
-        got = talk(route_msg(addr, seq=next(_seq)))
-    except NetError:
+        return main_route_oif(addr, routes('v4' if ipaddress.ip_address(addr).version == 4 else 'v6'))
+    except (NetError, ValueError):
         return None
-    for kind, payload in got:
-        if kind == RTM_NEWROUTE:
-            return parse_route_oif(payload)
-    return None
+
+
+def gateways(routes_):
+    """The gateways of the default routes in `routes_` (any table but the local one)."""
+    out = set()
+    for r in routes_:
+        if (r['dst'] is not None and r['dst'].prefixlen == 0 and r['type'] == RTN_UNICAST
+                and r['table'] != RT_TABLE_LOCAL):
+            out.update(r['gateways'])
+    return sorted(out)
+
+
+def default_gateways():
+    """The default gateways of this host, IPv4 and IPv6: an address no virtual IP may be."""
+    out = []
+    for fam in FAMILIES:
+        try:
+            out += gateways(routes(fam))
+        except NetError:
+            pass
+    return out
 
 
 def add(ifindex, addr, valid):
@@ -330,6 +416,79 @@ def privileges():
                 elif line.startswith('CapAmb:'):
                     out['cap_amb'] = line.split()[1]
     except OSError:
+        pass
+    return out
+
+
+def arp_ignore(ifname):
+    """What net.ipv4.conf decides for ARP requests that arrive on `ifname`: the higher of
+    `all` and the interface's own arp_ignore (0 answers for every address of the host, on
+    every interface). None where it cannot be read."""
+    vals = []
+    for name in ('all', ifname):
+        if not name or '/' in name or name in ('.', '..'):
+            return None
+        try:
+            with open(f'/proc/sys/net/ipv4/conf/{name}/arp_ignore') as fh:
+                vals.append(int(fh.read().strip()))
+        except (OSError, ValueError):
+            return None
+    return max(vals)
+
+
+# --- the capabilities the programs this process starts get -------------------------------
+
+# prctl(2) and capability.h
+PR_CAP_AMBIENT = 47
+PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_RAISE, PR_CAP_AMBIENT_LOWER = 1, 2, 3
+CAP_NET_ADMIN, CAP_NET_RAW = 12, 13
+VIP_CAPS = (CAP_NET_ADMIN, CAP_NET_RAW)
+_held_back = set()
+
+
+def _prctl():
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = libc.prctl
+    fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def hold_back_from_children():
+    """Take CAP_NET_ADMIN and CAP_NET_RAW out of the ambient set of the calling thread. The
+    drop-in and the compose override hand them over as ambient capabilities, which every
+    program started from here would inherit (ssh, scp, qemu-img, pip): this process keeps
+    them (permitted and effective), those programs no longer get them. Call it before the
+    first thread starts, a thread has its own set. Returns the capabilities it took out;
+    never raises."""
+    out = []
+    if not sys.platform.startswith('linux'):
+        return out
+    try:
+        prctl = _prctl()
+        for cap in VIP_CAPS:
+            if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, cap, 0, 0) == 1 \
+                    and prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0) == 0:
+                out.append(cap)
+    except (OSError, AttributeError, ValueError):
+        return out
+    _held_back.update(out)
+    return out
+
+
+def hand_on_to_exec():
+    """Right before this process execs itself (its restart in place): what
+    hold_back_from_children took out goes back into the ambient set of the calling thread,
+    or the new image would start without it. Never raises; returns what it put back."""
+    out = []
+    if not _held_back:
+        return out
+    try:
+        prctl = _prctl()
+        for cap in sorted(_held_back):
+            if prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) == 0:
+                out.append(cap)
+    except (OSError, AttributeError, ValueError):
         pass
     return out
 
@@ -394,6 +553,24 @@ def ns_probe_frame(mac, addr):
     return _icmp6_frame(mac, b'\0' * 16, group, group_mac, icmp)
 
 
+def arp_request_frame(mac, src, addr):
+    """A plain ARP request, who has `addr`, tell `src` (an address of this host): what a
+    standby on the link asks to see who holds the address. No probe, so a member that
+    claims the address never takes it for another claim."""
+    return arp_frame(mac, ARP_REQUEST, ipaddress.ip_address(src).packed, ipaddress.ip_address(addr).packed)
+
+
+def ns_frame(mac, src, addr):
+    """A plain neighbour solicitation for `addr` from `src` (an address of this host), to
+    the solicited-node group, with our MAC as the source link-layer option: the holder
+    answers it straight to us. No duplicate address detection either."""
+    mac = _mac_bytes(mac) if isinstance(mac, str) else mac
+    target = ipaddress.ip_address(addr).packed
+    group, group_mac = solicited_node(addr)
+    icmp = struct.pack('!BBHI', ICMP6_NS, 0, 0, 0) + target + struct.pack('!BB', 1, 1) + mac
+    return _icmp6_frame(mac, ipaddress.ip_address(src).packed, group, group_mac, icmp)
+
+
 def na_frame(mac, addr):
     """An unsolicited neighbour advertisement to all nodes: Override set, Solicited and
     Router clear, the target link-layer option with our MAC."""
@@ -404,44 +581,73 @@ def na_frame(mac, addr):
 
 
 # classic BPF on the IPv6 probe socket: ICMPv6 (next header 58 at byte 20 of the frame)
-# of type 136 (byte 54), nothing else. A busy host would hand Python every IPv6 frame
+# of type 136 or 135 (byte 54), nothing else. A busy host would hand Python every IPv6
+# frame. The solicitations are another host's duplicate address detection for the address
 _BPF_LDB_ABS, _BPF_JEQ_K, _BPF_RET_K = 0x30, 0x15, 0x06
-NA_FILTER = (
+ND_FILTER = (
     (_BPF_LDB_ABS, 0, 0, 20),
-    (_BPF_JEQ_K, 0, 3, 58),
+    (_BPF_JEQ_K, 0, 4, 58),
     (_BPF_LDB_ABS, 0, 0, 54),
-    (_BPF_JEQ_K, 0, 1, ICMP6_NA),
+    (_BPF_JEQ_K, 1, 0, ICMP6_NA),
+    (_BPF_JEQ_K, 0, 1, ICMP6_NS),
     (_BPF_RET_K, 0, 0, 0xFFFF),
     (_BPF_RET_K, 0, 0, 0),
 )
 
 
-def bpf_program(insns=NA_FILTER):
+def bpf_program(insns=ND_FILTER):
     return b''.join(struct.pack('=HBBI', *i) for i in insns)
 
 
-def _attach_filter(sock, insns=NA_FILTER):
+def _attach_filter(sock, insns=ND_FILTER):
     prog = bpf_program(insns)
     buf = ctypes.create_string_buffer(prog, len(prog))
     fprog = struct.pack('HP', len(insns), ctypes.addressof(buf))
     sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
 
 
-def arp_answer(frame, addr, own_mac):
+def _mine(own):
+    """The MACs of this host as a set of 6 bytes, from one (bytes or text) or several. A
+    host with a second interface on the same link hears that one answer for an address it
+    holds (Linux answers ARP for every address of the host on every interface): never
+    another holder."""
+    if isinstance(own, (bytes, bytearray, str)):
+        own = [own]
+    out = {ZERO_MAC, BROADCAST}
+    for m in own or ():
+        try:
+            out.add(bytes(m) if isinstance(m, (bytes, bytearray)) else _mac_bytes(m))
+        except ValueError:
+            pass
+    return out
+
+
+def arp_answer(frame, addr, own):
     """The MAC that `frame` (a received ARP frame) says holds `addr`, None when it says
-    nothing about it: sender IP the address, sender MAC not ours. A probe of another host
-    (sender 0.0.0.0) is no holder."""
+    nothing about it: sender IP the address, sender MAC none of `own` (the MACs of this
+    host). A probe of another host (sender 0.0.0.0) is no holder."""
     if len(frame) < 42 or frame[12:14] != b'\x08\x06':
         return None
     sha, spa = frame[22:28], frame[28:32]
-    if spa != ipaddress.ip_address(addr).packed or sha in (own_mac, ZERO_MAC, BROADCAST):
+    if spa != ipaddress.ip_address(addr).packed or sha in _mine(own):
         return None
     return sha.hex(':')
 
 
-def na_answer(frame, addr, own_mac):
+def arp_probe_of(frame, addr, own):
+    """The MAC of another host whose RFC 5227 probe for `addr` `frame` is (a request from
+    0.0.0.0 with `addr` as the target), None for anything else or one of `own`."""
+    if len(frame) < 42 or frame[12:14] != b'\x08\x06' or frame[20:22] != b'\x00\x01':
+        return None
+    sha, spa, tpa = frame[22:28], frame[28:32], frame[38:42]
+    if spa != b'\0' * 4 or tpa != ipaddress.ip_address(addr).packed or sha in _mine(own):
+        return None
+    return sha.hex(':')
+
+
+def na_answer(frame, addr, own):
     """The MAC a received neighbour advertisement for `addr` comes from (its target
-    link-layer option, or the Ethernet source), None when it is not one or ours."""
+    link-layer option, or the Ethernet source), None when it is not one or one of `own`."""
     if len(frame) < 78 or frame[12:14] != b'\x86\xdd' or frame[20] != 58 or frame[54] != ICMP6_NA:
         return None
     if frame[62:78] != ipaddress.ip_address(addr).packed:
@@ -455,17 +661,39 @@ def na_answer(frame, addr, own_mac):
             mac = frame[off + 2:off + 8]
             break
         off += size
-    if mac in (own_mac, ZERO_MAC, BROADCAST):
+    if mac in _mine(own):
         return None
     return mac.hex(':')
 
 
-def _frame_socket(ifname, proto):
+def dad_probe_of(frame, addr, own):
+    """The MAC of another host whose duplicate address detection for `addr` `frame` is (a
+    neighbour solicitation from ::), None for anything else or one of `own`."""
+    if len(frame) < 78 or frame[12:14] != b'\x86\xdd' or frame[20] != 58 or frame[54] != ICMP6_NS:
+        return None
+    if frame[22:38] != b'\0' * 16 or frame[62:78] != ipaddress.ip_address(addr).packed:
+        return None
+    mac = frame[6:12]
+    if mac in _mine(own):
+        return None
+    return mac.hex(':')
+
+
+def _frame_socket(ifname, proto, group_mac=None):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(proto))
     try:
         s.bind((ifname, proto))
         if proto == ETH_P_IPV6:
             _attach_filter(s)
+        if group_mac is not None:
+            # the solicited-node group of the address: a NIC filters multicast it was not
+            # asked for, and another host's duplicate address detection goes there. Left
+            # again when the socket closes; without it the probe still hears every answer
+            try:
+                mreq = struct.pack('iHH8s', socket.if_nametoindex(ifname), PACKET_MR_MULTICAST, 6, group_mac)
+                s.setsockopt(SOL_PACKET, PACKET_ADD_MEMBERSHIP, mreq)
+            except OSError:
+                pass
     except Exception:
         s.close()
         raise
@@ -473,17 +701,28 @@ def _frame_socket(ifname, proto):
 
 
 def probe(ifname, mac, addr, count=PROBE_COUNT, spacing=PROBE_SPACING, listen=PROBE_LISTEN,
-          clock=time.monotonic):
+          clock=time.monotonic, ignore=(), src=None, contend=None):
     """Ask the link who answers for `addr` (ARP probe or DAD NS, `count` times `spacing`
-    apart, then `listen` seconds): the sorted MACs that did, other than `mac`. The holder
-    asking for its own address hears only another holder: its own kernel does not answer
-    its own frame."""
+    apart, then `listen` seconds): the sorted MACs that did, other than `mac` and the
+    MACs in `ignore` (the other interfaces of this host). The holder asking for its own
+    address hears only another holder: its own kernel does not answer its own frame.
+
+    `src`, an address of this host in the subnet: a plain request from it instead of a
+    probe (a standby that looks). `contend`, a list: the MACs of other hosts that probe
+    for the address at the same time go in it (RFC 5227 2.1.1), the claim of one of them
+    may race this one."""
     six = ipaddress.ip_address(addr).version == 6
-    own = _mac_bytes(mac)
-    frame = ns_probe_frame(own, addr) if six else arp_probe_frame(own, addr)
+    own = _mine([mac] + list(ignore or ()))
+    raw_mac = _mac_bytes(mac)
+    if src:
+        frame = ns_frame(raw_mac, src, addr) if six else arp_request_frame(raw_mac, src, addr)
+    else:
+        frame = ns_probe_frame(raw_mac, addr) if six else arp_probe_frame(raw_mac, addr)
     read = na_answer if six else arp_answer
-    seen = set()
-    s = _frame_socket(ifname, ETH_P_IPV6 if six else ETH_P_ARP)
+    rival = dad_probe_of if six else arp_probe_of
+    seen, rivals = set(), set()
+    s = _frame_socket(ifname, ETH_P_IPV6 if six else ETH_P_ARP,
+                      group_mac=solicited_node(addr)[1] if six and contend is not None else None)
     try:
         for i in range(count):
             s.send(frame)
@@ -502,8 +741,14 @@ def probe(ifname, mac, addr, count=PROBE_COUNT, spacing=PROBE_SPACING, listen=PR
                 said = read(data, addr, own)
                 if said:
                     seen.add(said)
+                elif contend is not None:
+                    other = rival(data, addr, own)
+                    if other:
+                        rivals.add(other)
     finally:
         s.close()
+    if contend is not None:
+        contend.extend(sorted(rivals))
     return sorted(seen)
 
 
@@ -565,9 +810,18 @@ def subnet_problem(vip, link, addrs):
     return f"{link['name']} has no address in a subnet with {vip}"
 
 
-def resolve(vip, wanted, links_, addrs, route=route_oif):
+def subnet_address(vip, link, addrs):
+    """An address of `link` in a subnet with `vip` ('' without one): where a standby
+    that looks at the address asks from."""
+    vip = ipaddress.ip_address(vip)
+    return next((rec['addr'] for rec in addrs if rec['index'] == link['index'] and _holds_subnet(rec, vip)), '')
+
+
+def resolve(vip, wanted, links_, addrs, route=route_oif, keep=None):
     """(link, '') of the interface `vip` goes on, or (None, why). `wanted` is a name, or
-    '' to take the one interface in a subnet with it (the route decides between several)."""
+    '' to take the one interface in a subnet with it: between several the one it is on
+    already (`keep`, an interface index) while it still is one of them, else the main
+    routing table."""
     by_name = {l['name']: l for l in links_}
     if wanted:
         link = by_name.get(wanted)
@@ -582,6 +836,10 @@ def resolve(vip, wanted, links_, addrs, route=route_oif):
         return found[0], ''
     if not found:
         return None, f'no interface of this host is in a subnet with {vip}'
+    if keep is not None:
+        for link in found:
+            if link['index'] == keep:
+                return link, ''
     oif = route(str(vip)) if route else None
     for link in found:
         if link['index'] == oif:

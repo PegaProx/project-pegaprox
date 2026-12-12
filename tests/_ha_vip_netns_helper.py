@@ -8,7 +8,9 @@ veth into the bridge, 192.0.2.N/24 and 2001:db8::N/64). It runs
   checks   ha_vip_net against a real kernel in a namespace of its own: add, renew and
            delete with lifetimes, EEXIST, the privilege probe, static and foreign
            addresses, the interface choice with two NICs, a VLAN and a bridge, the IPv6
-           flush on link down, the source address with the VIPs on, TCP to them
+           flush on link down, the source address with the VIPs on, TCP to them; and in
+           one more with two interfaces on the bridge, the choice once the address is on
+           and what its self-probe hears of its own other interface
   scenarios  the runtime of ha_vip per member as a process in its namespace, its lease
            view scripted (a small timeline: when it leads, in which mode), while the
            observer on br0 probes the address every 100 ms and writes down who answers
@@ -259,6 +261,29 @@ def checks_two(results):
                           for a in ('192.0.2.210', '192.0.2.211')}
 
 
+def checks_dual(results):
+    """A host with two interfaces on the bridge, both in 192.0.2.0/24 (eth0, eth1): the
+    interface choice before and after the address is on, and what its self-probe hears
+    with and without its own other MAC."""
+    sys.path.insert(0, ROOT)
+    from pegaprox.core import ha_vip_net as net
+    vip = '192.0.2.230'
+    links, addrs = net.links(), net.addresses()
+    before, why = net.resolve(vip, '', links, addrs)
+    results['dual_before'] = before['name'] if before else why
+    other = next(l for l in links if l['name'] in ('eth0', 'eth1') and l['name'] != (before or {}).get('name'))
+    net.add(before['index'], vip, 60)
+    links, addrs = net.links(), net.addresses()
+    after, why = net.resolve(vip, '', links, addrs)
+    results['dual_after'] = after['name'] if after else why
+    results['dual_kept'] = (net.resolve(vip, '', links, addrs, keep=other['index'])[0] or {}).get('name')
+    results['dual_self_probe'] = net.probe(before['name'], before['mac'], vip)
+    results['dual_self_probe_ignoring_its_own'] = net.probe(before['name'], before['mac'], vip,
+                                                            ignore=[l['mac'] for l in links if l['mac']])
+    results['dual_other_mac'] = other['mac']
+    net.delete(before['index'], vip)
+
+
 # --- the driver ---------------------------------------------------------------------------------
 
 class Lab:
@@ -296,6 +321,17 @@ class Lab:
                        f'ip -6 addr add 2001:db8::{self.n}/64 dev eth0 nodad', ns=p.pid)
         self.ns[name] = {'pid': p.pid, 'mac': mac, 'port': f'v{self.n}', 'ip': f'192.0.2.{self.n}'}
         return self.ns[name]
+
+    def second_nic(self, name):
+        """eth1 for the namespace `name`, on the same bridge, in the same subnet."""
+        with self.lock:
+            self.n += 1
+            ns = self.ns[name]
+            sh('ip', 'link', 'add', f'v{self.n}', 'type', 'veth', 'peer', 'name', 'eth1', 'netns', str(ns['pid']))
+            sh('ip', 'link', 'set', f'v{self.n}', 'master', 'br0')
+            sh('ip', 'link', 'set', f'v{self.n}', 'up')
+            sh('sh', '-c', f'ip link set eth1 address 52:54:00:aa:{self.n:02x}:02 && ip link set eth1 up && '
+                           f'ip addr add 192.0.2.{self.n}/24 dev eth1', ns=ns['pid'])
 
     def down(self):
         for p in self.sleepers:
@@ -413,6 +449,10 @@ SCENARIOS = {
     # another host on the link has the address: the active waits, never fights
     'foreign': (['a', 'b', 'c'], {'a': ('b', {'mode': 'manual', 'phases': [[2, 60]]})},
                 [(0, _foreign('c', None))], 14),
+    # manual mode: two actives that start at the same moment (an admin promoted b while a
+    # restarted): their probes hear each other, the lower MAC (a) takes it, b waits
+    'race': (['a', 'b'], {'a': ('b', {'mode': 'manual', 'phases': [[0, 60]]}),
+                          'b': ('a', {'mode': 'manual', 'phases': [[0, 60]]})}, [], 14),
 }
 
 
@@ -440,6 +480,15 @@ def driver(base):
         except (ValueError, IndexError):
             out['checks'] = {'rc': proc.returncode, 'stdout': ''.join(lines)[-3000:],
                              'stderr': proc.stderr.read()[-3000:]}
+        y = lab.host('y')
+        lab.second_nic('y')
+        dual = subprocess.run(['nsenter', '-t', str(y['pid']), '-n', sys.executable, os.path.abspath(__file__), 'dual'],
+                              capture_output=True, text=True, env=env, timeout=60)
+        try:
+            out['checks'].update(json.loads(dual.stdout.strip().splitlines()[-1]))
+        except (ValueError, IndexError):
+            out['checks']['dual_error'] = dual.stderr[-3000:]
+        out['checks']['rivals'] = _rivals(x, y, env)
         threads, results = [], {}
         for i, (name, (hosts, members, events, length)) in enumerate(sorted(SCENARIOS.items())):
             vip = f'192.0.2.{101 + i}'
@@ -461,6 +510,38 @@ def driver(base):
     finally:
         lab.down()
     print(json.dumps(out))
+
+
+def _one_probe(ns, env, *args):
+    return subprocess.Popen(['nsenter', '-t', str(ns['pid']), '-n', sys.executable, os.path.abspath(__file__),
+                             'probe'] + [str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env)
+
+
+def _rivals(x, y, env):
+    """Two claim probes for one address at the same moment, from x and from y: each hears
+    the other's probe (ARP from 0.0.0.0, IPv6 duplicate address detection). And a look
+    from x (a plain request from its own address) at an address y holds."""
+    out = {}
+    for addr in ('192.0.2.231', '2001:db8::231'):
+        start = time.time() + 1.0
+        procs = [_one_probe(h, env, addr, h['mac'], start, '') for h in (x, y)]
+        out[addr] = [json.loads(p.communicate(timeout=30)[0].strip().splitlines()[-1]) for p in procs]
+    sh('ip', '-6', 'addr', 'add', '2001:db8::232/128', 'dev', 'eth0', 'nodad', ns=y['pid'])
+    look = _one_probe(x, env, '2001:db8::232', x['mac'], time.time(), f"2001:db8::{x['ip'].rsplit('.', 1)[1]}")
+    out['look6'] = json.loads(look.communicate(timeout=30)[0].strip().splitlines()[-1])
+    out['macs'] = [x['mac'], y['mac']]
+    return out
+
+
+def one_probe(addr, mac, start, src):
+    sys.path.insert(0, ROOT)
+    from pegaprox.core import ha_vip_net as net
+    while time.time() < float(start):
+        time.sleep(0.005)
+    rivals = []
+    heard = net.probe('eth0', mac, addr, src=src or None, contend=None if src else rivals)
+    print(json.dumps({'heard': heard, 'rivals': rivals}))
 
 
 def checks_main():
@@ -492,6 +573,12 @@ if __name__ == '__main__':
         member(sys.argv[2], sys.argv[3])
     elif cmd == 'checks':
         checks_main()
+    elif cmd == 'probe':
+        one_probe(*sys.argv[2:6])
+    elif cmd == 'dual':
+        res = {}
+        checks_dual(res)
+        print(json.dumps(res))
     elif cmd == 'driver':
         driver(sys.argv[2])
     else:

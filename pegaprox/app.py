@@ -1692,6 +1692,12 @@ def _start_managers(config, only=None):
 
 def main(debug_mode=False):
     """Main entry point - starts PegaProx server."""
+    # MK Dec 2026 - the two capabilities of the group's virtual IP come in as ambient ones
+    # (the systemd drop-in, the compose override), which every program started from here
+    # would inherit: ssh, scp, qemu-img, pip. They stay with this process and go to none of
+    # those. Before the first thread: each thread has its own set (core/ha_vip_net.py)
+    from pegaprox.core import ha_vip_net
+    ha_vip_net.hold_back_from_children()
     from pegaprox.utils.auth import (load_users, load_sessions, backfill_initialized_marker,
                                      initialization_state, INIT_UNINITIALIZED, INIT_UNKNOWN,
                                      INIT_NO_ACCOUNTS, SETUP_REOPEN_FILE)

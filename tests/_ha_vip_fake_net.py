@@ -43,6 +43,8 @@ class Segment:
         self.announced = []        # (host, addr, at)
         self.probes = []           # (host, addr, heard)
         self.cut = set()           # frozenset((a, b)) of hosts whose frames do not reach each other
+        self.rivals = {}           # addr -> [MAC] of hosts that probe for it during every claim probe
+        self.probe_opts = []       # (host, addr, {ignore, src, contend}) of every probe
 
     def host(self, n):
         h = self.hosts.get(n)
@@ -74,6 +76,9 @@ class Host:
         self.up = True
         self.priv = {'net_admin': True, 'net_raw': True, 'cap_eff': '0000000000003000', 'cap_amb': '0000000000003000'}
         self.static = []           # (addr, prefixlen) put there by the host's configuration
+        self.gateways = []         # its default gateways
+        self.extra = []            # {name, mac, addr ('' or cidr)} of more interfaces on the same link
+        self.arp = {}              # interface name -> its arp_ignore (0 where not named)
         self.vips = {}             # addr -> {'ifindex', 'expires', 'cstamp'}
         self.calls = []
         self._cstamp = 1000
@@ -99,13 +104,22 @@ class Host:
                  'carrier': True, 'operstate': 0, 'mac': '00:00:00:00:00:00'},
                 {'index': IFINDEX, 'name': 'ens18', 'type': net.ARPHRD_ETHER, 'flags': flags, 'up': self.up,
                  'carrier': self.carrier, 'operstate': net.IF_OPER_UP if self.carrier else net.IF_OPER_DOWN,
-                 'mac': self.mac}]
+                 'mac': self.mac}] + [
+                {'index': IFINDEX + 1 + i, 'name': e['name'], 'type': net.ARPHRD_ETHER, 'flags': flags, 'up': self.up,
+                 'carrier': self.carrier, 'operstate': net.IF_OPER_UP, 'mac': e['mac']}
+                for i, e in enumerate(self.extra)]
 
     def addresses(self):
         out = [{'family': 'v4', 'addr': ip_of(self.n), 'prefixlen': 24, 'flags': net.IFA_F_PERMANENT, 'scope': 0,
                 'index': IFINDEX, 'preferred': INF, 'valid': INF, 'cstamp': 1},
                {'family': 'v6', 'addr': ip_of(self.n, 'v6'), 'prefixlen': 64, 'flags': net.IFA_F_PERMANENT,
                 'scope': 0, 'index': IFINDEX, 'preferred': INF, 'valid': INF, 'cstamp': 1}]
+        for i, e in enumerate(self.extra):
+            if e.get('addr'):
+                addr, plen = e['addr'].split('/')
+                out.append({'family': 'v6' if ':' in addr else 'v4', 'addr': addr, 'prefixlen': int(plen),
+                            'flags': net.IFA_F_PERMANENT, 'scope': 0, 'index': IFINDEX + 1 + i, 'preferred': INF,
+                            'valid': INF, 'cstamp': 3})
         for addr, plen in self.static:
             out.append({'family': 'v6' if ':' in addr else 'v4', 'addr': addr, 'prefixlen': plen,
                         'flags': net.IFA_F_PERMANENT, 'scope': 0, 'index': IFINDEX, 'preferred': INF,
@@ -122,6 +136,12 @@ class Host:
 
     def route_oif(self, addr):
         return IFINDEX
+
+    def default_gateways(self):
+        return list(self.gateways)
+
+    def arp_ignore(self, ifname):
+        return self.arp.get(ifname, 0)
 
     def privileges(self):
         return dict(self.priv)
@@ -159,12 +179,16 @@ class Host:
             return True
         return False
 
-    def probe(self, ifname, mac, addr):
+    def probe(self, ifname, mac, addr, ignore=(), src=None, contend=None):
         if not self.priv['net_raw']:
             raise PermissionError(errno.EPERM, 'Operation not permitted')
         heard = sorted({mac_of(n) for n in self.seg.holders(addr, by=self.n) if n != self.n}
                        | ({self.seg.foreign[addr]} if addr in self.seg.foreign else set()))
+        heard = [m for m in heard if m not in ignore]
         self.seg.probes.append((self.n, addr, heard))
+        self.seg.probe_opts.append((self.n, addr, {'ignore': list(ignore), 'src': src, 'contend': contend is not None}))
+        if contend is not None:
+            contend.extend(sorted(self.seg.rivals.get(addr, ())))
         return heard
 
     def announce(self, ifname, mac, addr):

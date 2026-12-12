@@ -29,8 +29,8 @@ NA_UNSOLICITED = ('333300000001' '525400aa0010' '86dd'
                   '60000000' '0020' '3a' 'ff' '20010db8000000000000000000000100'
                   'ff020000000000000000000000000001'
                   '88' '00' 'a61f' '20000000' '20010db8000000000000000000000100' '02' '01' '525400aa0010')
-BPF = ('3000000014000000' '150000033a000000' '3000000036000000' '1500000188000000'
-       '06000000ffff0000' '0600000000000000')
+BPF = ('3000000014000000' '150000043a000000' '3000000036000000' '1500010088000000'
+       '1500000187000000' '06000000ffff0000' '0600000000000000')
 NEWADDR = ('44000000' '1400' '0506' '07000000' '00000000'
            '02' '20' '00' '00' '02000000'
            '08000200' 'c0000264' '08000100' 'c0000264' '08000800' '00020000'
@@ -86,25 +86,32 @@ def test_the_checksum_of_the_module_is_the_one_of_rfc_1071():
         assert net.checksum(data) == _sum(data)
 
 
-def test_the_filter_keeps_neighbour_advertisements_only():
+def _bpf(frame):
+    """The classic BPF of ND_FILTER, interpreted here."""
+    pc, acc = 0, 0
+    prog = net.ND_FILTER
+    while True:
+        code, jt, jf, k = prog[pc]
+        if code == 0x30:
+            acc = frame[k] if k < len(frame) else 0
+            pc += 1
+        elif code == 0x15:
+            pc += 1 + (jt if acc == k else jf)
+        else:
+            return k
+
+
+def test_the_filter_keeps_neighbour_advertisements_and_solicitations_only():
     assert net.bpf_program().hex() == BPF
     na, ns = net.na_frame(MAC, VIP6), net.ns_probe_frame(MAC, VIP6)
-
-    def run(frame):
-        # the classic BPF of NA_FILTER, interpreted here
-        pc, acc = 0, 0
-        prog = net.NA_FILTER
-        while True:
-            code, jt, jf, k = prog[pc]
-            if code == 0x30:
-                acc = frame[k] if k < len(frame) else 0
-                pc += 1
-            elif code == 0x15:
-                pc += 1 + (jt if acc == k else jf)
-            else:
-                return k
-    assert run(na) == 0xFFFF and run(ns) == 0
-    assert run(net.arp_probe_frame(MAC, VIP4)) == 0
+    # the answers, and another host's duplicate address detection for the address
+    assert _bpf(na) == 0xFFFF and _bpf(ns) == 0xFFFF
+    assert _bpf(net.ns_frame(MAC, '2001:db8::5', VIP6)) == 0xFFFF
+    # nothing else: ARP, an echo request
+    assert _bpf(net.arp_probe_frame(MAC, VIP4)) == 0
+    echo = bytearray(ns)
+    echo[54] = 128
+    assert _bpf(bytes(echo)) == 0
 
 
 def test_the_address_messages():
@@ -132,7 +139,7 @@ def test_how_an_answer_ends():
     assert net._ends_with(net.dump_msg(net.RTM_GETLINK)) == 'done'
     # a replace has the bits of a dump: the type decides
     assert net._ends_with(net.addr_msg(net.RTM_NEWADDR, 2, VIP4, 5, replace=True)) == 'ack'
-    assert net._ends_with(net.route_msg(VIP4)) == 'one'
+    assert net._ends_with(net.route_dump_msg(socket.AF_INET)) == 'done'
 
 
 def _kernel_addr(index, addr, plen, flags, preferred, valid, cstamp):
@@ -164,7 +171,10 @@ def test_reading_a_link_dump():
     body += net._attr(net.IFLA_OPERSTATE, bytes([net.IF_OPER_UP]))
     link = net.parse_link(body)
     assert link == {'index': 4, 'name': 'vmbr0', 'type': net.ARPHRD_ETHER, 'flags': net.IFF_UP | net.IFF_LOWER_UP,
-                    'up': True, 'carrier': True, 'operstate': net.IF_OPER_UP, 'mac': MAC}
+                    'up': True, 'carrier': True, 'operstate': net.IF_OPER_UP, 'mac': MAC, 'master': 0}
+    # a port of a bridge or bond says which
+    port = net.parse_link(body + net._attr(net.IFLA_MASTER, struct.pack('=I', 7)))
+    assert port['master'] == 7
 
 
 def test_an_error_answer_is_raised_with_its_errno_and_an_ack_ends():
@@ -216,3 +226,115 @@ def test_reading_who_answers_an_ns_probe():
     # no target link-layer option: the Ethernet source says who
     bare = theirs[:78]
     assert net.na_answer(bare, VIP6, mine) == '52:54:00:bb:00:01'
+
+
+def test_every_mac_of_this_host_is_its_own():
+    """A second interface of the host on the same link answers for an address the host
+    holds (Linux answers ARP for every address on every interface): no other holder."""
+    eth1 = bytes.fromhex('525400bb0002')
+    reply = net.arp_frame(eth1, net.ARP_REPLY, bytes.fromhex('c0000264'), bytes.fromhex('00000000'),
+                          target_mac=bytes.fromhex('525400aa0010'), dst=bytes.fromhex('525400aa0010'))
+    assert net.arp_answer(reply, VIP4, bytes.fromhex('525400aa0010')) == '52:54:00:bb:00:02'
+    assert net.arp_answer(reply, VIP4, [MAC, '52:54:00:bb:00:02']) is None
+    na = net.na_frame('52:54:00:bb:00:02', VIP6)
+    assert net.na_answer(na, VIP6, [MAC]) == '52:54:00:bb:00:02'
+    assert net.na_answer(na, VIP6, [MAC, eth1]) is None
+
+
+def test_another_hosts_probe_for_the_address_is_told_apart_from_an_answer():
+    other = '52:54:00:bb:00:01'
+    probe4, probe6 = net.arp_probe_frame(other, VIP4), net.ns_probe_frame(other, VIP6)
+    assert net.arp_probe_of(probe4, VIP4, [MAC]) == other
+    assert net.dad_probe_of(probe6, VIP6, [MAC]) == other
+    # ours, another address, an answer, a plain request from an address: no rival
+    assert net.arp_probe_of(net.arp_probe_frame(MAC, VIP4), VIP4, [MAC]) is None
+    assert net.arp_probe_of(probe4, '192.0.2.101', [MAC]) is None
+    assert net.arp_probe_of(net.arp_announce_frames(other, VIP4)[0], VIP4, [MAC]) is None
+    assert net.arp_probe_of(net.arp_request_frame(other, '192.0.2.5', VIP4), VIP4, [MAC]) is None
+    assert net.dad_probe_of(net.ns_frame(other, '2001:db8::5', VIP6), VIP6, [MAC]) is None
+    assert net.dad_probe_of(net.na_frame(other, VIP6), VIP6, [MAC]) is None
+    assert net.dad_probe_of(probe6, '2001:db8::101', [MAC]) is None
+
+
+def test_a_look_is_a_plain_request_from_an_address_of_this_host():
+    four = net.arp_request_frame(MAC, '192.0.2.5', VIP4)
+    assert four.hex() == ('ffffffffffff' '525400aa0010' '0806' '0001' '0800' '06' '04' '0001'
+                          '525400aa0010' 'c0000205' '000000000000' 'c0000264')
+    six = net.ns_frame(MAC, '2001:db8::5', VIP6)
+    assert six[:6] == bytes.fromhex('3333ff000100') and _icmp6_ok(six)
+    # from the address, with our MAC as its source link-layer option
+    assert six[22:38] == bytes.fromhex('20010db8000000000000000000000005')
+    assert six[54] == net.ICMP6_NS and six[62:78] == bytes.fromhex('20010db8000000000000000000000100')
+    assert six[78:80] == b'\x01\x01' and six[80:86] == bytes.fromhex('525400aa0010')
+
+
+def _route_msg(table, dst, plen, oif=None, prio=None, gw=None, hops=(), rtype=net.RTN_UNICAST):
+    body = struct.pack('=BBBBBBBBI', socket.AF_INET, plen, 0, 0, min(table, 255), 3, 0, rtype, 0)
+    body += net._attr(net.RTA_TABLE, struct.pack('=I', table))
+    if dst:
+        body += net._attr(net.RTA_DST, socket.inet_aton(dst))
+    if oif is not None:
+        body += net._attr(net.RTA_OIF, struct.pack('=i', oif))
+    if prio is not None:
+        body += net._attr(net.RTA_PRIORITY, struct.pack('=I', prio))
+    if gw:
+        body += net._attr(net.RTA_GATEWAY, socket.inet_aton(gw))
+    if hops:
+        mp = b''
+        for ifindex, hop_gw in hops:
+            attrs = net._attr(net.RTA_GATEWAY, socket.inet_aton(hop_gw))
+            mp += struct.pack('=HBBi', 8 + len(attrs), 0, 0, ifindex) + attrs
+        body += net._attr(net.RTA_MULTIPATH, mp)
+    return body
+
+
+def test_reading_a_route_dump():
+    assert net._ends_with(net.route_dump_msg(socket.AF_INET6)) == 'done'
+    r = net.parse_route(_route_msg(254, '192.0.2.0', 24, oif=3, prio=100))
+    assert (str(r['dst']), r['table'], r['oif'], r['priority'], r['gateways']) == ('192.0.2.0/24', 254, 3, 100, [])
+    d = net.parse_route(_route_msg(254, '', 0, oif=2, gw='192.0.2.254'))
+    assert str(d['dst']) == '0.0.0.0/0' and d['gateways'] == ['192.0.2.254']
+    m = net.parse_route(_route_msg(1000, '', 0, hops=[(2, '192.0.2.253'), (3, '198.51.100.1')]))
+    assert m['table'] == 1000 and m['oif'] is None and m['gateways'] == ['192.0.2.253', '198.51.100.1']
+    # the default routes of every table but the local one
+    assert net.gateways([d, m, r]) == ['192.0.2.253', '192.0.2.254', '198.51.100.1']
+
+
+class _Prctl:
+    """prctl(PR_CAP_AMBIENT, ...) on a set of ambient capabilities kept here."""
+
+    def __init__(self, ambient):
+        self.ambient = set(ambient)
+        self.calls = []
+
+    def __call__(self, option, op, cap, _a, _b):
+        assert option == net.PR_CAP_AMBIENT
+        self.calls.append((op, cap))
+        if op == net.PR_CAP_AMBIENT_IS_SET:
+            return 1 if cap in self.ambient else 0
+        if op == net.PR_CAP_AMBIENT_LOWER:
+            self.ambient.discard(cap)
+        elif op == net.PR_CAP_AMBIENT_RAISE:
+            self.ambient.add(cap)
+        return 0
+
+
+def test_the_programs_this_process_starts_get_neither_capability(monkeypatch):
+    bind = 10
+    fake = _Prctl({bind, net.CAP_NET_ADMIN, net.CAP_NET_RAW})
+    monkeypatch.setattr(net, '_prctl', lambda: fake)
+    monkeypatch.setattr(net, '_held_back', set())
+    assert net.hold_back_from_children() == [net.CAP_NET_ADMIN, net.CAP_NET_RAW]
+    # what the units gave before the virtual IP stays as it was
+    assert fake.ambient == {bind}
+    # its own restart in place gets them back, right before the exec
+    assert net.hand_on_to_exec() == [net.CAP_NET_ADMIN, net.CAP_NET_RAW]
+    assert fake.ambient == {bind, net.CAP_NET_ADMIN, net.CAP_NET_RAW}
+
+
+def test_without_the_capabilities_nothing_is_held_back_or_handed_on(monkeypatch):
+    fake = _Prctl({10})
+    monkeypatch.setattr(net, '_prctl', lambda: fake)
+    monkeypatch.setattr(net, '_held_back', set())
+    assert net.hold_back_from_children() == [] and net.hand_on_to_exec() == []
+    assert fake.ambient == {10} and not [c for c in fake.calls if c[0] == net.PR_CAP_AMBIENT_RAISE]

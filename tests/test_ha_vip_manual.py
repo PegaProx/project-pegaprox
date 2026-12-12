@@ -247,3 +247,77 @@ def test_a_member_that_may_not_hold_it_is_named_with_its_fix(man, seed):
     row = next(m for m in r.get_json()['vip']['members'] if m['instance_id'] == IDS['b'])
     assert row['families']['v4']['ready'] is False and 'CAP_NET_ADMIN and CAP_NET_RAW' in row['families']['v4']['why']
     assert row['fix'] == ha_vip.privilege_fix('source') and 'pegaprox.service.d' in row['fix']
+
+
+def _promote_cut_off(man):
+    """b promoted while a still runs, cut off from b's calls."""
+    man.g.cut.add(frozenset('ab'))
+    with man.g.at('b'):
+        r = _post(man.admin, '/api/ha/promote', {'confirm': 'PROMOTE', 'force': True, 'user_password': ADMIN_PW})
+    assert r.status_code == 200, r.data
+
+
+def test_the_cut_off_old_active_is_named_as_the_member_it_is_after_the_promotion(man, seed):
+    """The restart of the promotion forgets what the status answers said, and a never
+    answers again: what b kept in its note names a, in the status and in the alert."""
+    man.form(seed)
+    _watch(man.g, 'b')
+    _promote_cut_off(man)
+    man.run(ha_vip.IN_USE_ALERT + 10)
+    with man.g.at('b'):
+        rt = ha_vip.runtime()
+        assert rt.cores['v4'].state == 'in_use' and IDS['a'] not in rt.seen
+        text = ha_vip.status_block()['text']
+        alert = rt.sent[-1]['message']
+    assert f"{VIP} is answered by {mac_of('a')} (member {URLS['a']})" == text
+    assert f"{mac_of('a')} (member {URLS['a']}) - waiting" in alert
+    said = _audit('ha.vip_in_use')
+    assert said and f"(member {URLS['a']})" in said[-1]['details']
+
+
+def test_counterproof_without_the_note_the_old_active_is_nobody_known(man, seed, monkeypatch):
+    man.form(seed)
+    _watch(man.g, 'b')
+    monkeypatch.setattr(ha_vip, '_known_macs', lambda rt: {})
+    _promote_cut_off(man)
+    man.run(ha_vip.IN_USE_ALERT + 10)
+    with man.g.at('b'):
+        alert = ha_vip.runtime().sent[-1]['message']
+    assert f'{mac_of("a")} (not reported by any member)' in alert
+
+
+def _greenlet_runs_while_it_tells(man, monkeypatch):
+    """The calls to the members take seconds (5 s each at most): the virtual IP's
+    greenlet of the promoted process runs meanwhile, here three seconds of it."""
+    real = ha.tell_members
+
+    def slow(*a, **k):
+        for _ in range(6):
+            man.t += 0.5
+            ha_vip.tick()
+        return real(*a, **k)
+    monkeypatch.setattr(ha, 'tell_members', slow)
+
+
+def test_a_promotion_takes_the_address_only_in_the_process_after_its_restart(man, seed, monkeypatch):
+    man.form(seed)
+    man.seg.cut.add(frozenset('ab'))
+    _greenlet_runs_while_it_tells(man, monkeypatch)
+    _promote_cut_off(man)
+    # nothing in the old process: no claim to give up again with its restart
+    assert not [c for c in man.seg.host('b').calls if c[0] == 'add']
+    assert not [r for r in _audit('ha.vip_released') if 'promoted' in r['details']]
+    man.run(5)
+    assert 'b' in man.seg.held_by(VIP)
+    assert len([c for c in man.seg.host('b').calls if c[0] == 'add']) == 1
+
+
+def test_counterproof_without_closing_it_the_old_process_claims_and_drops_it(man, seed, monkeypatch):
+    man.form(seed)
+    man.seg.cut.add(frozenset('ab'))
+    _greenlet_runs_while_it_tells(man, monkeypatch)
+    real = ha._vip
+    monkeypatch.setattr(ha, '_vip', lambda fn, *a, **k: None if a[:1] == ('promoted to active',) else real(fn, *a, **k))
+    _promote_cut_off(man)
+    assert [c for c in man.seg.host('b').calls if c[0] == 'add']
+    assert any('promoted to active' in r['details'] for r in _audit('ha.vip_released'))

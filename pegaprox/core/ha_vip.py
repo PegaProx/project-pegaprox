@@ -17,9 +17,13 @@ Who may hold it, and when (design sections 5 and 6):
                   loses the address before its lease does. A new leader acts more than
                   35 s after the old lease ends: the two never overlap. A VM that is
                   paused and resumed later is the one exception, bounded by R plus the
-                  margin, and the transport guard refuses every write it would make.
+                  margin, and the transport guard refuses every write it would make. Its
+                  kernel announces the address by itself on the resume: the holder asks
+                  for its own address every SELF_PROBE_EVERY seconds and goes by what the
+                  members that look report, and takes the caches back.
   manual mode     the active instance, once a probe finds nobody else answering for the
-                  address. It gives the address up as soon as it learns it is no longer
+                  address (and of two that probe at the same moment, the lower MAC goes
+                  on). It gives the address up as soon as it learns it is no longer
                   the active one (the watch, its boot check), on every way out of the
                   process, and the kernel drops it within MANUAL_LIFETIME when the process
                   dies. Two answers for the address lead to a look at the group and an
@@ -59,6 +63,8 @@ MANUAL_RENEW = 5
 PROBE_FRESH = 5.0          # a claim goes by a clean probe younger than this
 PROBE_EARLY = 4.0          # the probe of a claim may start this long before acting_from
 RETRY = 5.0                # probe again this often while another host answers
+SELF_PROBE_EVERY = 10.0    # the holder asks for its own address this often, whatever announce_s is
+POST_CLAIM_PROBE = 4.0     # and first this long after its claim, once the claim's announcements went
 IN_USE_ALERT = 60          # an address another host answers for this long is an alert
 VERIFY_EVERY = 10          # a held address is looked for on its interface this often
 LINK_DOWN_ALERT = 10
@@ -271,7 +277,8 @@ class Core:
         self.conflict = None        # {since, macs, alerted, confirmed}
         self.looked = None
         self.carrier_lost = None
-        self.observed = None        # {at, macs}: a standby's look at the address
+        self.observed = None        # {at, macs, when}: a standby's look at the address
+        self.suspect = None         # {at, macs}: a member that looks heard another host next to us
         self.state, self.why = 'off', ''
         self.error = ''
         self.released = None        # (why, at)
@@ -286,6 +293,7 @@ class Core:
         self.last_announce = now
         self.in_use = None
         self.conflict = None
+        self.suspect = None
         self.verified = now
         self.error = ''
         self._say('held', link['name'])
@@ -298,20 +306,38 @@ class Core:
         self.held = None
         self.burst = []
         self.conflict = None
+        self.suspect = None
         self.released = (why, now)
 
-    def probed(self, now, kind, started, macs, addr, ifindex):
+    def probed(self, now, kind, started, macs, addr, ifindex, contenders=None):
         self.probing = None
         self.probe = {'kind': kind, 'at': now, 'started': started, 'macs': sorted(macs or ()),
-                      'addr': addr, 'ifindex': ifindex}
+                      'addr': addr, 'ifindex': ifindex, 'contenders': sorted(contenders or ())}
         if kind == 'observe':
-            self.observed = {'at': now, 'macs': sorted(macs or ())}
+            self.observed = {'at': now, 'macs': sorted(macs or ()), 'when': ha._now()}
 
     def announced(self, now, mark):
         self.last_announce = now
         self.announce_mark = mark
 
     # the decision
+
+    @staticmethod
+    def _rivals(p, fact):
+        """The hosts that probed for the address during the claim probe `p` and come first:
+        a lower MAC than the one of this interface."""
+        if p is None:
+            return []
+        mine = (fact.get('mac') or '').lower()
+        return [m for m in p.get('contenders') or () if m.lower() < mine]
+
+    def _last_self(self, addr, h):
+        """The newest self-probe of the held address since the claim, of any age."""
+        p = self.probe
+        if (p is None or p['kind'] != 'self' or p['addr'] != addr or p['ifindex'] != h['ifindex']
+                or p['started'] < h['since']):
+            return None
+        return p
 
     def _fresh_probe(self, now, kinds, addr, ifindex, after=None):
         p = self.probe
@@ -348,11 +374,19 @@ class Core:
             self._say(fact.get('state') or 'no_interface', fact.get('why') or '')
             return acts
         p = self._fresh_probe(now, ('claim',), addr, fact['ifindex'])
-        if p is None or (p['macs'] and now - p['at'] >= RETRY):
+        rivals = self._rivals(p, fact)
+        if p is None or ((p['macs'] or rivals) and now - p['at'] >= RETRY):
             if self.probing is None:
                 acts.append(('probe', 'claim'))
             if self.in_use is None:
                 self._say('probing')
+            return acts
+        if not p['macs'] and rivals:
+            # another host probed for the address while this one did (RFC 5227 2.1.1): two
+            # actives made by hand that start at once, say. Each heard the other, so both
+            # decide alike: the lower MAC goes on, this one asks again once that one had
+            # the time to take it, and then hears it answer
+            self._say('probing', f"{', '.join(rivals)} asks for it at the same time")
             return acts
         if p['macs']:
             if self.in_use is None or self.in_use['macs'] != p['macs']:
@@ -404,6 +438,15 @@ class Core:
         if self.conflict is not None:
             acts.extend(self._in_conflict(now, v, r, fact, addr))
             return acts
+        last = self._last_self(addr, h)
+        if last is not None and last['macs']:
+            # another host answers for it as well: a claim that raced this one, a VM paused
+            # and resumed (its kernel announces every address of it by itself), a host that
+            # took it by hand
+            self.conflict = {'since': now, 'macs': last['macs'], 'alerted': False, 'confirmed': None}
+            self.suspect = None
+            acts.extend(self._in_conflict(now, v, r, fact, addr))
+            return acts
         if self.carrier_lost is None:
             self._say('held', h['ifname'])
         due = [t for t in self.burst if t <= now]
@@ -411,22 +454,34 @@ class Core:
             self.burst = [t for t in self.burst if t > now]
             acts.append(('announce', 'claim'))
             return acts
+        ask = False
+        if self.suspect is not None:
+            # a member that looks at the address heard another host next to this one
+            if last is None or last['started'] < self.suspect['at']:
+                ask = True
+            elif v['mode'] != 'auto' or (v['renewed_at'] is not None and v['renewed_at'] > self.suspect['at']):
+                # gone again by our own probe, but the caches it moved may still point
+                # there: they come back here (automatic mode once a round started since)
+                self.suspect = None
+                acts.append(('announce', 'another host answered'))
+                return acts
+        # the self-probe on its own period, short whatever announce_s is: another holder
+        # shows within it, and first right after the claim's announcements
+        next_self = h['since'] + POST_CLAIM_PROBE if last is None else last['at'] + SELF_PROBE_EVERY
+        if now >= next_self or (last is not None and now < last['at']):
+            ask = True
         due = now if self.last_announce is None or now < self.last_announce else self.last_announce + announce_s
         if now >= due:
             p = self._fresh_probe(now, ('self',), addr, h['ifindex'], after=self.last_announce)
             if p is None:
-                if self.probing is None:
-                    acts.append(('probe', 'self'))
-                return acts
-            if p['macs']:
-                self.conflict = {'since': now, 'macs': p['macs'], 'alerted': False, 'confirmed': None}
-                acts.extend(self._in_conflict(now, v, r, fact, addr))
-                return acts
+                ask = True
             # automatic mode: only after a majority round that started once the announcement
             # was due came back. A leader whose renewals stopped (cut off, or a VM paused and
             # resumed) never announces again
-            if v['mode'] != 'auto' or (v['renewed_at'] is not None and v['renewed_at'] > due):
+            elif v['mode'] != 'auto' or (v['renewed_at'] is not None and v['renewed_at'] > due):
                 acts.append(('announce', 'periodic'))
+        if ask and self.probing is None:
+            acts.append(('probe', 'self'))
         return acts
 
     def _in_conflict(self, now, v, r, fact, addr):
@@ -482,6 +537,12 @@ class _NoNet:
     def route_oif(self, addr):
         return None
 
+    def default_gateways(self):
+        return []
+
+    def arp_ignore(self, ifname):
+        return None
+
     def privileges(self):
         return {'net_admin': False, 'net_raw': False, 'cap_eff': '', 'cap_amb': ''}
 
@@ -493,7 +554,7 @@ class _NoNet:
     def delete(self, ifindex, addr):
         return False
 
-    def probe(self, ifname, mac, addr):
+    def probe(self, ifname, mac, addr, ignore=(), src=None, contend=None):
         return []
 
     def announce(self, ifname, mac, addr):
@@ -517,6 +578,48 @@ def _native_lock():
         return _thread.allocate_lock()
 
 
+_get_ident = None
+
+
+def _ident():
+    """The native thread this runs on (gevent's get_ident names the greenlet)."""
+    global _get_ident
+    if _get_ident is None:
+        try:
+            from gevent import monkey
+            _get_ident = monkey.get_original('_thread', 'get_ident')
+        except Exception:
+            import _thread
+            _get_ident = _thread.get_ident
+    return _get_ident()
+
+
+class _locked:
+    """`with _locked(rt):` takes rt.lock and notes the native thread that holds it. A
+    release from a signal handler runs on the thread whose greenlet it interrupted, maybe
+    in here: it must not wait for the lock then (release_now), and what was sent in here
+    meanwhile is taken back before the section ends."""
+    __slots__ = ('rt',)
+
+    def __init__(self, rt):
+        self.rt = rt
+
+    def __enter__(self):
+        me = _ident()
+        # noted before the wait too: a handler that runs right after the lock was taken,
+        # before the second note, finds this thread named all the same
+        self.rt.owner = me
+        self.rt.lock.acquire()
+        self.rt.owner = me
+        return self
+
+    def __exit__(self, *exc):
+        self.rt.lock.release()
+        if self.rt.owner == _ident():
+            self.rt.owner = None
+        return False
+
+
 class _Runtime:
     """The virtual IP of one instance in this process. Memory only; the note file is
     what outlives it."""
@@ -525,10 +628,11 @@ class _Runtime:
         self.instance = instance
         self.net = NET_FACTORY(instance)
         self.cores = {fam: Core(fam) for fam in FAMILIES}
-        # every netlink write for a held address and every release take it, and nothing
-        # that could yield runs while it is held: the watchdog thread and the signal
-        # handler wait for microseconds at most
+        # every netlink write for a held address and every release take it (_locked), and
+        # nothing that could yield runs while it is held: the watchdog thread waits for
+        # microseconds at most, the signal handler not at all
         self.lock = _native_lock()
+        self.owner = None
         self.gen = 0
         self.closed = False
         self.started = False
@@ -536,6 +640,11 @@ class _Runtime:
         self.seen = {}             # member id -> {at, block} from its last status answer
         self.facts = None
         self.facts_at = None
+        self.gws = None            # (at, [default gateways of this host])
+        self.routes = (None, None)  # ((addr, facts_at), interface index the main table says)
+        self.arp = (None, {})      # (facts_at, {iface: arp_ignore}) for the report of this member
+        self.known_macs = None     # member id -> [MAC], as members last reported them (the note)
+        self.observer_marks = {}   # (member id, family) -> the observation acted on last
         self.priv = None
         self.priv_at = None
         self.alerts = {}           # kind -> monotonic time of the last one
@@ -587,31 +696,66 @@ def _host(rt, now, force=False):
     return rt.facts
 
 
+def _gateways(rt, now):
+    """The default gateways of this host, read at most every FACTS_FRESH seconds."""
+    if rt.gws is None or not 0 <= now - rt.gws[0] < FACTS_FRESH:
+        try:
+            got = [str(ipaddress.ip_address(g)) for g in rt.net.default_gateways()]
+        except Exception:
+            got = []
+        rt.gws = (now, got)
+    return rt.gws[1]
+
+
+def _route_oif(rt, addr):
+    """What the main table says about `addr`, read again with the facts of this host (a
+    dump of the routes, not every tick)."""
+    key = (addr, rt.facts_at)
+    if rt.routes[0] != key:
+        try:
+            oif = rt.net.route_oif(addr)
+        except Exception:
+            oif = None
+        rt.routes = (key, oif)
+    return rt.routes[1]
+
+
+def own_macs(links):
+    """The MACs of every interface of this host: a second one on the same link answers
+    for an address the host holds as well, and is never another holder."""
+    return sorted({l['mac'].lower() for l in links if l.get('mac') and l['mac'] != '00:00:00:00:00:00'})
+
+
 def _note_entries():
     return [e for e in (_read_note().get('addresses') or []) if isinstance(e, dict)]
 
 
 def facts_for(rt, fam, addr, wanted, now, force=False):
     """What decides whether this instance can hold `addr` here: {ready, state, why,
-    privileged, ifindex, ifname, mac, carrier, present, valid, candidates}. present is
-    None (nowhere on this host), 'held' (ours, on its interface), 'static' (put there by
-    the host's network configuration), 'stale' (ours from before this process, the note
-    says), 'foreign' (somebody else on this host)."""
+    privileged, ifindex, ifname, mac, src, own_macs, carrier, present, valid, candidates}.
+    present is None (nowhere on this host), 'held' (ours, on its interface), 'static' (put
+    there by the host's network configuration), 'stale' (ours from before this process,
+    the note says), 'foreign' (somebody else on this host). src is this host's address in
+    the subnet (a standby looks from it), own_macs the MACs of all its interfaces."""
     links, addrs = _host(rt, now, force)
     priv = _privileges(rt, now)
     out = {'ready': False, 'state': '', 'why': '', 'privileged': bool(priv.get('net_admin') and priv.get('net_raw')),
-           'ifindex': None, 'ifname': '', 'mac': '', 'carrier': True, 'present': None, 'valid': None,
-           'candidates': []}
+           'ifindex': None, 'ifname': '', 'mac': '', 'src': '', 'own_macs': own_macs(links), 'carrier': True,
+           'present': None, 'valid': None, 'candidates': []}
     try:
         out['candidates'] = [l['name'] for l in ha_vip_net.candidates(addr, links, addrs)]
     except ValueError:
         pass
-    link, why = ha_vip_net.resolve(addr, wanted, links, addrs, route=lambda a: rt.net.route_oif(a))
+    held = rt.cores[fam].held
+    # the interface it is on stays the one while it is still in the subnet: once the
+    # address is on the host, the route to it is the local one
+    link, why = ha_vip_net.resolve(addr, wanted, links, addrs, route=lambda a: _route_oif(rt, a),
+                                   keep=held['ifindex'] if held else None)
     if link is not None:
         out.update(ifindex=link['index'], ifname=link['name'], mac=link['mac'],
+                   src=ha_vip_net.subnet_address(addr, link, addrs),
                    carrier=bool(link['carrier']) or link['operstate'] == ha_vip_net.IF_OPER_UP)
     found = [rec for rec in addrs if rec['addr'] == addr]
-    held = rt.cores[fam].held
     if found:
         rec = found[0]
         out['valid'] = rec['valid']
@@ -656,25 +800,65 @@ def _read_note():
         return {}
 
 
-def _write_note(entries):
+# the note is read, changed and written by the runtime and by the status answers of
+# the members (note_seen); never on a way out of the process
+_note_lock = threading.Lock()
+
+
+def _note_macs(note=None):
+    """{member id: [MAC]} as the note keeps them: what each member last said about its
+    interfaces. A restart (every promotion) forgets what the status answers said, and a
+    cut-off old active never says it again; this is how it is still named."""
+    raw = (note if note is not None else _read_note()).get('macs')
+    if not isinstance(raw, dict):
+        return {}
+    return {str(mid)[:64]: [m for m in ms if isinstance(m, str)][:32]
+            for mid, ms in list(raw.items())[:ha.MAX_MEMBERS + 1] if isinstance(ms, list)}
+
+
+def _write_note(entries, macs=None):
     path = _note_path()
-    data = json.dumps({'instance_id': ha.instance_id(), 'addresses': entries}, sort_keys=True).encode()
+    body = {'instance_id': ha.instance_id(), 'addresses': entries}
+    macs = _note_macs() if macs is None else macs
+    if macs:
+        body['macs'] = macs
+    data = json.dumps(body, sort_keys=True).encode()
     ha._write_private(path, data)
     ha._fsync_dir(path)
 
 
 def _note_set(fam, entry):
-    entries = [e for e in _note_entries() if e.get('family') != fam]
-    if entry is not None:
-        entries.append(dict(entry, family=fam))
-    _write_note(entries)
+    with _note_lock:
+        entries = [e for e in _note_entries() if e.get('family') != fam]
+        if entry is not None:
+            entries.append(dict(entry, family=fam))
+        _write_note(entries)
+
+
+def _known_macs(rt):
+    if rt.known_macs is None:
+        rt.known_macs = _note_macs()
+    return rt.known_macs
+
+
+def _note_member_macs(rt, member_id, macs):
+    """What a member said its MACs are, into the note when it changed."""
+    known = _known_macs(rt)
+    if not macs or known.get(member_id) == macs:
+        return
+    with _note_lock:
+        note = _read_note()
+        stored = _note_macs(note)
+        stored[member_id] = macs
+        _write_note([e for e in (note.get('addresses') or []) if isinstance(e, dict)], macs=stored)
+    rt.known_macs = stored
 
 
 def boot_cleanup():
     """At the start of the process, before anything here can act: every address the note
     lists that is still on its interface with a finite lifetime is removed, then the note
-    is cleared. What another instance on this host added is never in it. Returns what it
-    removed; never raises."""
+    keeps only the MACs the members last reported. What another instance on this host
+    added is never in it. Returns what it removed; never raises."""
     removed = []
     try:
         entries = _note_entries()
@@ -693,10 +877,14 @@ def boot_cleanup():
                     except Exception as err:
                         logging.warning(f"[HA] the virtual IP {rec['addr']} this instance added before its "
                                         f"restart could not be removed ({err}); its lifetime ends it")
-        try:
-            os.unlink(_note_path())
-        except FileNotFoundError:
-            pass
+        macs = _note_macs()
+        if macs:
+            _write_note([], macs=macs)
+        else:
+            try:
+                os.unlink(_note_path())
+            except FileNotFoundError:
+                pass
         if removed:
             logging.warning(f"[HA] removed the virtual IP {', '.join(removed)} this instance held before its "
                             "restart")
@@ -718,20 +906,29 @@ def _audit(action, text):
 
 
 def _label(member_id):
-    if not member_id:
-        return 'not a member'
     rec = ha.member(member_id) or {}
     return rec.get('url') or str(member_id)[:8]
 
 
+def _block_macs(block):
+    """The MACs a member's vip block says its interfaces have."""
+    return sorted({n['mac'].lower() for n in (block or {}).get('nets') or []
+                   if isinstance(n, dict) and isinstance(n.get('mac'), str) and n['mac']})[:32]
+
+
 def _who_has(rt, macs):
-    """'52:54:..:01 (member https://b...)' for each MAC, naming the member that reported it."""
+    """'52:54:..:01 (member https://b...)' for each MAC, naming the member that reported
+    it: in its last status answer, or before this process started (the note), which is
+    how an old active that is cut off is still named after the promotion's restart."""
     owners = {}
+    for mid, known in _known_macs(rt).items():
+        for m in known:
+            owners[m.lower()] = mid
     for mid, seen in rt.seen.items():
-        for net in (seen.get('block') or {}).get('nets') or []:
-            if isinstance(net, dict) and isinstance(net.get('mac'), str):
-                owners[net['mac'].lower()] = mid
-    return ', '.join(f"{m} ({'member ' + _label(owners[m]) if m in owners else 'not a member'})" for m in macs)
+        for m in _block_macs(seen.get('block')):
+            owners[m] = mid
+    return ', '.join(f"{m} ({'member ' + _label(owners[m.lower()]) if m.lower() in owners else 'not reported by any member'})"
+                     for m in macs)
 
 
 def _alert(rt, kind, fam, addr, text):
@@ -766,17 +963,7 @@ def _act(rt, fam, core, act, ctx):
     if kind == 'release':
         _release_family(rt, fam, act[1])
     elif kind == 'lost':
-        h = core.held
-        core.released_now(now, 'removed by something else on this host')
-        text = (f"the virtual IP {h['addr']} was removed from {h['ifname']} by something else on this "
-                'host - taking it again')
-        logging.warning(f"[HA] {text}")
-        _audit('ha.vip_lost', text)
-        _alert(rt, 'lost', fam, h['addr'], text)
-        try:
-            _note_set(fam, None)
-        except Exception as e:
-            logging.debug(f"[HA] virtual IP note: {e}")
+        _lost(rt, fam, core, now)
     elif kind == 'drop_stale':
         _drop_stale(rt, fam, addr)
     elif kind == 'probe':
@@ -786,7 +973,8 @@ def _act(rt, fam, core, act, ctx):
     elif kind == 'renew':
         lease_until = act[2]
         until = None if lease_until is None else lease_until - ctx['view']['margin']
-        _renew(rt, fam, core, until, lease_until, ctx['gen'])
+        if _renew(rt, fam, core, until, lease_until, ctx['gen']) == 'missing':
+            _lost(rt, fam, core, now)
     elif kind == 'announce':
         _announce(rt, fam, core, act[1], ctx['view'])
     elif kind == 'confirm_conflict':
@@ -810,24 +998,54 @@ def _act(rt, fam, core, act, ctx):
             _alert(rt, 'link_down', fam, addr, text)
 
 
+def _lost(rt, fam, core, now):
+    """The held address is gone from its interface (a network manager, an admin): said,
+    and it goes back through the claim path (probe, claim, announce)."""
+    h = core.held
+    if h is None:
+        return
+    core.released_now(now, 'removed by something else on this host')
+    rt.facts_at = None
+    text = (f"the virtual IP {h['addr']} was removed from {h['ifname']} by something else on this "
+            'host - taking it again')
+    logging.warning(f"[HA] {text}")
+    _audit('ha.vip_lost', text)
+    _alert(rt, 'lost', fam, h['addr'], text)
+    try:
+        _note_set(fam, None)
+    except Exception as e:
+        logging.debug(f"[HA] virtual IP note: {e}")
+
+
 def _probe(rt, fam, core, kind, addr, fact, ctx):
     ifname, mac, ifindex = fact['ifname'], fact['mac'], fact['ifindex']
     if not ifname or not mac:
         return
     core.probing = kind
     started = ha.ha_clock()
+    mine = set(fact.get('own_macs') or ()) | {mac.lower()}
+    opts = {'ignore': sorted(mine)}
+    if kind == 'observe' and fact.get('src'):
+        # a plain request from this host's address: no probe a claim would take for a rival
+        opts['src'] = fact['src']
+    contend = [] if kind == 'claim' else None
+    if contend is not None:
+        opts['contend'] = contend
 
     def run():
         macs = []
         try:
-            macs = rt.net.probe(ifname, mac, addr)
+            macs = rt.net.probe(ifname, mac, addr, **opts)
         except Exception as e:
             rt.last_error = f'the probe of {addr} on {ifname} failed: {e}'[:300]
             logging.warning(f"[HA] {rt.last_error}")
             core.probing = None
             core.error = rt.last_error
             return
-        core.probed(ha.ha_clock(), kind, started, macs, addr, ifindex)
+        # this host's other interfaces answer for what it holds: never another holder
+        macs = [m for m in macs if m.lower() not in mine]
+        core.probed(ha.ha_clock(), kind, started, macs, addr, ifindex,
+                    contenders=[m for m in contend or () if m.lower() not in mine])
         rt.wake.set()
     _spawn(run, f'ha-vip-probe-{fam}')
 
@@ -859,7 +1077,7 @@ def _claim(rt, fam, core, addr, fact, gen):
         core.error = f'the note of the virtual IP could not be written: {e}'[:300]
         logging.error(f"[HA] {core.error}")
         return False
-    with rt.lock:
+    with _locked(rt):
         now = ha.ha_clock()
         life = life_now(r['until'], now)
         if rt.closed or rt.gen != gen or life < 1:
@@ -874,6 +1092,11 @@ def _claim(rt, fam, core, addr, fact, gen):
             core.claimed(now, addr, link, r['until'], life)
             if r['until'] is not None:
                 core.held['renewed_for'] = v['lease_until']
+            if rt.closed or rt.gen != gen:
+                # a release ran meanwhile, from a signal handler on this thread that did
+                # not wait for the lock: the address goes again before anything else
+                _undo(rt, core, link['index'], addr)
+                return False
     if not added:
         logging.warning(f"[HA] {core.error}")
         try:
@@ -900,27 +1123,56 @@ def _claim(rt, fam, core, addr, fact, gen):
     return True
 
 
+def _undo(rt, core, ifindex, addr):
+    """Inside a section: what it just added or renewed goes again, and the core holds
+    nothing. Never raises."""
+    try:
+        rt.net.delete(ifindex, addr)
+    except Exception:
+        pass
+    core.held = None
+    core.burst = []
+    core.conflict = None
+
+
 def _renew(rt, fam, core, until, lease_until, gen):
     """Give the held address the lifetime the lease grants now: up to `until` (lease time,
-    lease_until less the margin) in automatic mode, MANUAL_LIFETIME in manual mode."""
+    lease_until less the margin) in automatic mode, MANUAL_LIFETIME in manual mode.
+    'renewed', 'missing' when the address is no longer on its interface (nothing sent: a
+    renewal would put it back without a probe), or '' for nothing done."""
     h = core.held
     if h is None:
-        return
-    with rt.lock:
+        return ''
+    with _locked(rt):
         # the lifetime from the clock as it is now, inside the section that sends: a
         # process stopped between the decision and the send gives nothing past the lease
         now = ha.ha_clock()
         life = life_now(until, now)
         if rt.closed or rt.gen != gen or core.held is not h or life < 1:
-            return
+            return ''
+        # the kernel creates the address on a replace when it is gone: one look right
+        # before, so one that something on this host removed goes the way of a lost one
+        try:
+            there = any(rec['addr'] == h['addr'] and rec['index'] == h['ifindex'] for rec in rt.net.addresses())
+        except Exception as e:
+            core.error = f"the addresses of this host could not be read before the renewal: {e}"[:300]
+            return ''
+        if not there:
+            return 'missing'
         try:
             rt.net.renew(h['ifindex'], h['addr'], life)
         except Exception as e:
             core.error = f"{h['addr']} could not be renewed: {e}"[:300]
-            return
+            return ''
+        if rt.closed or rt.gen != gen or core.held is not h:
+            # a release ran meanwhile, from a signal handler on this thread that did not
+            # wait for the lock: the renewal may have put the address back
+            _undo(rt, core, h['ifindex'], h['addr'])
+            return ''
         core.renewed(now, lease_until, life)
         if until is not None:
             h['until'] = until
+    return 'renewed'
 
 
 def _announce(rt, fam, core, why, v):
@@ -967,7 +1219,7 @@ def _drop_stale(rt, fam, addr):
     for e in _note_entries():
         if e.get('addr') == addr:
             try:
-                with rt.lock:
+                with _locked(rt):
                     rt.net.delete(e.get('ifindex'), addr)
             except Exception as err:
                 logging.warning(f"[HA] the virtual IP {addr} left over from before could not be removed: {err}")
@@ -984,7 +1236,7 @@ def _release_family(rt, fam, why):
     h = core.held
     if h is None:
         return
-    with rt.lock:
+    with _locked(rt):
         try:
             rt.net.delete(h['ifindex'], h['addr'])
         except Exception as e:
@@ -1019,11 +1271,22 @@ def release_now(why, final=True, native=False, audit=True):
     (final: nothing is claimed or renewed in it any more) and when the instance leaves
     its group. Synchronous, never yields while it deletes, takes no gevent lock: it runs
     on the hub, in a greenlet, in the signal handler and, with `native`, in the lease
-    watchdog's thread, which logs nothing. Never raises; returns what it removed."""
+    watchdog's thread, which logs nothing. Never raises; returns what it removed.
+
+    The signal handler runs on the thread of the greenlet it interrupts, maybe one in the
+    middle of a section that holds rt.lock (a renewal's netlink call): that lock is never
+    waited for from the thread that holds it. The release goes on without it, and the
+    section, which sees the generation moved, takes back what it sent before it ends."""
     gone = []
     try:
         for rt in _releasing(native):
-            got = rt.lock.acquire(True, 1.0) if native else rt.lock.acquire()
+            if native:
+                got = rt.lock.acquire(True, 1.0)
+            else:
+                got = rt.lock.acquire(False)
+                if not got and rt.owner != _ident():
+                    # another native thread inside a section (no gevent): microseconds
+                    got = rt.lock.acquire(True, 1.0)
             try:
                 rt.gen += 1
                 if final:
@@ -1141,23 +1404,38 @@ def _tick(rt):
 
 def _check_observers(rt, cfg, now):
     """On the holder: members on the address's link that probe it and hear nobody (a
-    firewall drops our answers) for UNREACHABLE_AFTER seconds raise ha_vip_unreachable."""
+    firewall drops our answers) for UNREACHABLE_AFTER seconds raise ha_vip_unreachable.
+    One that heard another host next to this one (design 9.4: two MACs) makes the holder
+    ask for its own address now: that is a conflict if the other still answers, and an
+    announcement that takes the caches back if it is gone again (a VM resumed after its
+    lease, whose kernel announced the address by itself before it let go)."""
+    mine_all = set(own_macs((rt.facts or ([], []))[0]))
     for fam in FAMILIES:
         core = rt.cores[fam]
         if core.held is None:
             rt.unreached.pop(fam, None)
             continue
-        mine = core.held['mac'].lower()
+        mine = mine_all | {core.held['mac'].lower()}
         heard, unheard = False, False
-        for seen in rt.seen.values():
-            obs = (seen.get('block') or {}).get('observed') or {}
-            macs = obs.get(fam)
+        for mid, seen in rt.seen.items():
+            block = seen.get('block') or {}
+            macs = (block.get('observed') or {}).get(fam)
             if not isinstance(macs, list) or time.monotonic() - seen.get('at', -1e9) > OBSERVED_FRESH:
                 continue
-            if mine in [str(m).lower() for m in macs]:
+            macs = [str(m).lower() for m in macs]
+            if mine & set(macs):
                 heard = True
             else:
                 unheard = True
+            others = [m for m in macs if m not in mine]
+            at = (block.get('observed_at') or {}).get(fam)
+            if others and at and rt.observer_marks.get((mid, fam)) != at:
+                # each look of a member once
+                rt.observer_marks[(mid, fam)] = at
+                if core.conflict is None and core.suspect is None:
+                    core.suspect = {'at': now, 'macs': others}
+                    logging.warning(f"[HA] {_label(mid)} heard {_who_has(rt, others)} answer for "
+                                    f"{core.held['addr']} next to this instance - asking the link")
         if heard or not unheard:
             rt.unreached.pop(fam, None)
             continue
@@ -1284,16 +1562,19 @@ def name_covered(names, wanted):
     return False
 
 
-def _nets(links, addrs):
-    """[{iface, mac, up, carrier, v4: [cidr], v6: [cidr]}] of the Ethernet-like
-    interfaces of this host: what a leader needs to tell whether this member could hold
-    an address it is about to set."""
+def _nets(links, addrs, arp=None):
+    """[{iface, mac, up, carrier, arp_ignore, v4: [cidr], v6: [cidr]}] of the Ethernet-like
+    interfaces of this host that are no port of a bridge or bond: what a leader needs to
+    tell whether this member could hold an address it is about to set, and which of its
+    interfaces answer ARP for it (arp_ignore 0, `arp` reads it per name)."""
     out = {}
     for l in links:
-        if l['type'] != ha_vip_net.ARPHRD_ETHER or l['flags'] & ha_vip_net.IFF_LOOPBACK or not l['mac']:
+        if (l['type'] != ha_vip_net.ARPHRD_ETHER or l['flags'] & ha_vip_net.IFF_LOOPBACK or not l['mac']
+                or l.get('master')):
             continue
         out[l['index']] = {'iface': l['name'], 'mac': l['mac'], 'up': bool(l['up']),
-                           'carrier': bool(l['carrier']), 'v4': [], 'v6': []}
+                           'carrier': bool(l['carrier']), 'arp_ignore': arp(l['name']) if arp else None,
+                           'v4': [], 'v6': []}
     for rec in addrs:
         e = out.get(rec['index'])
         if e is None or rec['flags'] & (ha_vip_net.IFA_F_DEPRECATED | ha_vip_net.IFA_F_TENTATIVE
@@ -1309,11 +1590,41 @@ def _nets(links, addrs):
     return sorted(out.values(), key=lambda e: e['iface'])[:32]
 
 
+def _arp_reader(rt):
+    """arp_ignore per interface name, read again with the facts of this host."""
+    at, cache = rt.arp
+    if at != rt.facts_at:
+        cache = {}
+        rt.arp = (rt.facts_at, cache)
+
+    def read(name):
+        if name not in cache:
+            try:
+                cache[name] = rt.net.arp_ignore(name)
+            except Exception:
+                cache[name] = None
+        return cache[name]
+    return read
+
+
+def _host_vips(addrs):
+    """The addresses on this host that look like a virtual IP somebody holds: host
+    addresses, deprecated, with a finite lifetime. A leader tells a member that still
+    holds the address (a stale holder) from one whose own address it is."""
+    out = set()
+    for rec in addrs:
+        if (rec['valid'] != ha_vip_net.INFINITY_LIFE_TIME and rec['flags'] & ha_vip_net.IFA_F_DEPRECATED
+                and rec['prefixlen'] == (32 if rec['family'] == 'v4' else 128) and rec['addr']):
+            out.add(rec['addr'])
+    return sorted(out)[:8]
+
+
 def peer_block():
     """What /api/ha/peer/status says about the virtual IP: this member's state, whether it
     could hold the address and why not, its privileges and install path, the interfaces
-    and subnets it has, where it listens and what its certificate names, and what its last
-    look at the address heard (observed)."""
+    and subnets it has (and its default gateways, and what it holds that looks like a
+    virtual IP), where it listens and what its certificate names, and what its last look
+    at the address heard (observed, when: observed_at)."""
     rt = runtime()
     now = ha.ha_clock()
     st = ha._load()
@@ -1327,7 +1638,8 @@ def peer_block():
            'install': install, 'lxc': lxc, 'drop_in': os.path.exists(DROP_IN), 'port': _port(),
            # None where the certificate cannot be read (behind a proxy): nothing to say then
            'listens': _listens(), 'cert_names': names[:32] if isinstance(names, list) else None,
-           'nets': _nets(links, addrs), 'observed': {}}
+           'nets': _nets(links, addrs, arp=_arp_reader(rt)), 'vips': _host_vips(addrs),
+           'gateways': _gateways(rt, now)[:8], 'observed': {}, 'observed_at': {}}
     if cfg is not None and cfg['enabled']:
         wanted = clean_iface(st.get('vip_iface')) or ''
         states = []
@@ -1342,6 +1654,7 @@ def peer_block():
             states.append(core.state)
             if core.observed is not None:
                 out['observed'][fam] = list(core.observed['macs'])
+                out['observed_at'][fam] = core.observed.get('when') or ''
         out['state'] = _worst(states)
     return out
 
@@ -1358,11 +1671,17 @@ def _worst(states):
 
 
 def note_seen(member_id, block):
-    """The vip block of a member's status answer, kept in memory (never in the state)."""
+    """The vip block of a member's status answer, kept in memory (never in the state);
+    the MACs of its interfaces also in the note, when they changed (_who_has)."""
+    rt = runtime()
     if not isinstance(block, dict) or block.get('v') != V:
-        runtime().seen.pop(member_id, None)
+        rt.seen.pop(member_id, None)
         return
-    runtime().seen[member_id] = {'at': time.monotonic(), 'block': block, 'when': ha._now()}
+    rt.seen[member_id] = {'at': time.monotonic(), 'block': block, 'when': ha._now()}
+    try:
+        _note_member_macs(rt, member_id, _block_macs(block))
+    except Exception as e:
+        logging.debug(f"[HA] virtual IP note: {e}")
 
 
 def note_unheard(member_id):
@@ -1439,6 +1758,47 @@ def _resolve_host(name):
         return set()
 
 
+def _url_host(url):
+    """The host of `url` as an address compares (2001:0db8::2 is 2001:db8::2), or the name
+    in lower case; None without one."""
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(url or '').hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.lower()
+
+
+def _own_addresses(block):
+    """{address: interface} of the addresses a member reports as its own (its nets)."""
+    out = {}
+    for n in (block or {}).get('nets') or []:
+        if not isinstance(n, dict):
+            continue
+        for fam in FAMILIES:
+            for cidr in n.get(fam) or []:
+                try:
+                    out.setdefault(str(ipaddress.ip_interface(cidr).ip), n.get('iface') or '')
+                except (ValueError, TypeError):
+                    continue
+    return out
+
+
+def _flux(block, iface):
+    """The other interfaces of a host that answer ARP for an address on `iface` with a
+    MAC of their own: up, with carrier, arp_ignore 0 (or unknown)."""
+    nets = [n for n in (block or {}).get('nets') or [] if isinstance(n, dict)]
+    mac = next((str(n.get('mac') or '').lower() for n in nets if n.get('iface') == iface), '')
+    return sorted(str(n.get('iface')) for n in nets
+                  if n.get('iface') != iface and n.get('up') and n.get('carrier') and n.get('mac')
+                  and str(n['mac']).lower() != mac and n.get('arp_ignore') in (0, None))
+
+
 def check(st, cfg, interfaces, live_probe=True):
     """[finding] for setting `cfg` with the per-member `interfaces` ({instance id: name or
     ''}), as this leader sees it now: block, warn (to accept), info (shown). Reads the
@@ -1457,27 +1817,41 @@ def check(st, cfg, interfaces, live_probe=True):
         names[mid] = rec.get('url') or mid[:8]
     hosts = {}
     for mid, rec in list((st.get('members') or {}).items()) + [(me, {'url': st.get('own_url')})]:
-        try:
-            from urllib.parse import urlsplit
-            host = urlsplit(rec.get('url') or '').hostname
-            if host:
-                hosts[host.lower()] = mid
-        except ValueError:
-            pass
+        host = _url_host(rec.get('url'))
+        if host:
+            hosts[host] = mid
     witness = st.get('witness') if isinstance(st.get('witness'), dict) else None
     if witness and witness.get('url'):
-        from urllib.parse import urlsplit
-        wh = urlsplit(witness['url']).hostname
+        wh = _url_host(witness['url'])
         if wh:
-            hosts[wh.lower()] = 'witness'
+            hosts[wh] = 'witness'
+    # what each member says is its own: an address on one of its interfaces, a default
+    # gateway it routes by, and an address that looks like a virtual IP it holds
+    owned = {}
+    for mid, block in sorted(reports.items()):
+        for a, iface in _own_addresses(block).items():
+            owned.setdefault(a, (mid, iface))
+    gateways = {}
+    for mid, block in sorted(reports.items()) + [(me, own)]:
+        for gw in (block or {}).get('gateways') or []:
+            try:
+                gateways.setdefault(str(ipaddress.ip_address(gw)), mid)
+            except (ValueError, TypeError):
+                continue
+    holds = {mid: set((block or {}).get('vips') or []) for mid, block in reports.items()}
     links, addrs = _host(rt, now, force=True)
-    own_macs = {n['mac'].lower() for n in own.get('nets') or []}
+    mine = set(own_macs(links)) | {str(n.get('mac') or '').lower() for n in own.get('nets') or []}
     member_macs = {}
     for mid, block in reports.items():
-        for n in (block or {}).get('nets') or []:
-            if isinstance(n, dict) and isinstance(n.get('mac'), str):
-                member_macs[n['mac'].lower()] = mid
+        for m in _block_macs(block):
+            member_macs[m] = mid
     may_lead = {mid for mid, rec in (st.get('members') or {}).items() if rec.get('may_lead') is not False}
+    # once per member, whatever the families
+    for mid in sorted(reports):
+        if reports[mid] is None:
+            out.append(_finding('VIP_OLD_RELEASE', 'warn',
+                                f'{names[mid]} has not said whether it can hold a virtual IP (an older release, '
+                                'or it has not answered yet): it leads without one', mid))
     for fam in FAMILIES:
         addr = cfg[fam]
         if not addr:
@@ -1487,6 +1861,15 @@ def check(st, cfg, interfaces, live_probe=True):
             out.append(_finding('VIP_IS_MEMBER', 'block',
                                 f"{addr} is the address of {'the witness' if who == 'witness' else names.get(who, who)} - "
                                 'the virtual IP needs an address of its own', None if who == 'witness' else who))
+        elif addr in owned:
+            who, iface = owned[addr]
+            out.append(_finding('VIP_IS_MEMBER', 'block',
+                                f"{addr} is an address of {names.get(who, who)}{f' on {iface}' if iface else ''} - "
+                                'the virtual IP needs an address of its own', who))
+        if addr in gateways:
+            who = gateways[addr]
+            out.append(_finding('VIP_IN_USE', 'block',
+                                f'{addr} is the default gateway of {names.get(who, who)} - pick a free address', who))
         here = [rec for rec in addrs if rec['addr'] == addr]
         held_here = rt.cores[fam].held is not None and rt.cores[fam].held['addr'] == addr
         if here and not held_here:
@@ -1504,9 +1887,6 @@ def check(st, cfg, interfaces, live_probe=True):
         for mid in sorted(reports):
             block = reports[mid]
             if block is None:
-                out.append(_finding('VIP_OLD_RELEASE', 'warn',
-                                    f'{names[mid]} has not said whether it can hold a virtual IP (an older release, '
-                                    'or it has not answered yet): it leads without one', mid))
                 continue
             ok, why, _iface = _readiness(block, fam, addr, clean_iface(interfaces.get(mid, '')) or '')
             if ok and mid in may_lead:
@@ -1519,29 +1899,46 @@ def check(st, cfg, interfaces, live_probe=True):
                                 f'no instance that may lead can hold {addr}', None))
         if live_probe and own_ready and not held_here:
             link, _why = ha_vip_net.resolve(addr, clean_iface(interfaces.get(me, '')) or '', links, addrs,
-                                            route=lambda a: rt.net.route_oif(a))
+                                            route=lambda a: _route_oif(rt, a))
             macs = []
             if link is not None:
                 try:
-                    macs = [m.lower() for m in rt.net.probe(link['name'], link['mac'], addr)]
+                    macs = [m.lower() for m in rt.net.probe(link['name'], link['mac'], addr, ignore=sorted(mine))]
                 except Exception as e:
                     logging.warning(f"[HA] the probe of {addr} failed: {e}")
-            stale = [m for m in macs if m in member_macs]
-            other = [m for m in macs if m not in member_macs and m not in own_macs]
+            macs = [m for m in macs if m not in mine]
+            other = [m for m in macs if m not in member_macs]
             if other:
                 out.append(_finding('VIP_IN_USE', 'block',
                                     f"another host ({', '.join(other)}) answers for {addr} - pick a free address", None))
-            for m in stale:
-                out.append(_finding('VIP_STALE_HOLDER', 'warn',
-                                    f'{names[member_macs[m]]} still answers for {addr} ({m})', member_macs[m]))
+            for m in macs:
+                mid = member_macs.get(m)
+                if mid is None:
+                    continue
+                if addr in holds.get(mid, ()):
+                    # it holds it as a virtual IP (an old active in manual mode, say): it
+                    # gives it up once it hears it is no longer the active
+                    out.append(_finding('VIP_STALE_HOLDER', 'warn',
+                                        f'{names[mid]} still answers for {addr} ({m})', mid))
+                elif addr not in owned:
+                    # an address of its host it does not report among its interfaces (on
+                    # a dummy or lo): its kernel answers for it with this MAC all the same
+                    out.append(_finding('VIP_IS_MEMBER', 'block',
+                                        f'{names[mid]} answers for {addr} ({m}) as an address of its own host - the '
+                                        'virtual IP needs an address of its own', mid))
         if fam == 'v4':
-            flux = [mid for mid, block in list(reports.items()) + [(me, own)]
-                    if block and sum(1 for n in block.get('nets') or []
-                                     if isinstance(n, dict) and any(_in(addr, c) for c in n.get('v4') or [])) > 1]
-            for mid in flux:
-                out.append(_finding('VIP_ARP_FLUX', 'info',
-                                    f'{names[mid]} has several interfaces in the subnet of {addr}: set '
-                                    'net.ipv4.conf.all.arp_ignore=1 and arp_announce=2 there', mid))
+            for mid, block in sorted(reports.items()) + [(me, own)]:
+                if not block:
+                    continue
+                ok, _why, iface = _readiness(block, fam, addr, clean_iface(interfaces.get(mid, '')) or '')
+                others = _flux(block, iface) if ok else []
+                if others:
+                    out.append(_finding('VIP_ARP_FLUX', 'warn',
+                                        f"{names[mid]} has other interfaces ({', '.join(others)}) that answer ARP for "
+                                        f'{addr} with a MAC of their own: a client on their network may send the '
+                                        "virtual IP's traffic there, and the members that look at the address hear "
+                                        'them as well - set net.ipv4.conf.all.arp_ignore=1 and '
+                                        'net.ipv4.conf.all.arp_announce=2 there', mid))
     ports = {mid: (block or {}).get('port') for mid, block in list(reports.items()) + [(me, own)]}
     known = {p for p in ports.values() if isinstance(p, int)}
     if len(known) > 1:
@@ -1573,13 +1970,6 @@ def check(st, cfg, interfaces, live_probe=True):
             out.append(_finding('VIP_DNS', 'info',
                                 f"{cfg['hostname']} does not resolve to the virtual IP here", None))
     return out
-
-
-def _in(addr, cidr):
-    try:
-        return ipaddress.ip_address(addr) in ipaddress.ip_network(cidr, strict=False)
-    except ValueError:
-        return False
 
 
 def group_findings(st):
@@ -1648,7 +2038,7 @@ def status_block(st=None):
             if h:
                 out['holder'] = {'instance_id': st['instance_id'], 'url': st.get('own_url') or '', 'self': True}
         out['state'] = _worst(states) if cfg['enabled'] else 'off'
-        out['text'] = _text(out, v, cfg)
+        out['text'] = _text(out, v, cfg, rt)
     if not _linux():
         out['state'] = 'unsupported'
     for mid, rec in sorted((st.get('members') or {}).items()):
@@ -1687,7 +2077,7 @@ def status_block(st=None):
     return out
 
 
-def _text(out, v, cfg):
+def _text(out, v, cfg, rt):
     if not cfg['enabled']:
         return 'Set, switched off'
     for fam in FAMILIES:
@@ -1700,7 +2090,7 @@ def _text(out, v, cfg):
         if f['state'] == 'waiting' and v['mode'] == 'auto' and v['acting_from'] != float('inf'):
             return f"Taken once this instance acts, in {max(0, int(v['acting_from'] - ha.ha_clock()))} s"
         if f['state'] in ('in_use', 'conflict'):
-            return f"{f['addr']} is answered by {', '.join(f.get('in_use') or f.get('conflict') or [])}"
+            return f"{f['addr']} is answered by {_who_has(rt, f.get('in_use') or f.get('conflict') or [])}"
         if f['why']:
             return f['why']
     return ''

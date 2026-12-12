@@ -1581,8 +1581,8 @@ def set_vip():
     HA_AUTO_MODE while a switch to automatic failover is pending, 503 HA_NO_LEASE on a
     leader without its lease; 409 HA_VIP_REFUSED with findings when one blocks
     (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is not in
-    accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER); 500 when
-    the state could not be written (nothing changed)."""
+    accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
+    VIP_ARP_FLUX); 500 when the state could not be written (nothing changed)."""
     denied = _refuse_confined_admin()
     if denied:
         return denied

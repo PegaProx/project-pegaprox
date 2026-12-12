@@ -3308,6 +3308,10 @@ def promote():
     finally:
         if waited:
             _pull_lock.release()
+    # an active from now on, but the virtual IP waits for the restart the caller makes:
+    # until then this process runs the managers of a standby and tells the members (up to
+    # seconds each), and an address taken now would go again with the restart
+    _vip('release_now', 'promoted to active')
     if gap:
         _say_change_gap(gap)
     return new_epoch
@@ -3522,6 +3526,7 @@ def leave_process():
     kill_children()
     if not _supervised():
         try:
+            _caps_for_exec()
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception as e:
             logging.error(f"[HA] could not exec PegaProx again ({e}) - exiting with {EXIT_RESTART}")
@@ -9362,10 +9367,24 @@ def _watchdog_leave(why):
         pass
     if not _supervised():
         try:
+            _caps_for_exec()
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except Exception:
             pass
     os._exit(EXIT_RESTART)
+
+
+def _caps_for_exec():
+    """Right before the execv of a restart in place: the capabilities of the virtual IP
+    that the programs this process starts do not get (ha_vip_net.hold_back_from_children)
+    go back into the ambient set of this thread, or the new image would start without
+    them. Imports nothing (the watchdog's thread calls it too); never raises."""
+    net = sys.modules.get('pegaprox.core.ha_vip_net')
+    if net is not None:
+        try:
+            net.hand_on_to_exec()
+        except Exception:
+            pass
 
 
 def _watchdog_run(rt, sleep, leave=None):
@@ -12381,6 +12400,9 @@ def force_leader(cut_out, reason, user='system'):
     # the route writes the audit line under the admin's name
     logging.critical(f"[HA] {text}")
     _forced_alert(new_epoch, given)
+    # the virtual IP waits for the restart the caller makes: this process still runs the
+    # managers of a follower, and the members are told first (seconds)
+    _vip('release_now', 'forced to lead')
     return {'epoch': new_epoch, 'cut_out': sorted(given), 'case': view['case']}
 
 
