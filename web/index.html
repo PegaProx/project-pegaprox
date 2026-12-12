@@ -13940,7 +13940,11 @@ function Blueprints(props){const{t}=useTranslation();const{isCloud}=useLayout();
 // NS #594 — cap the per-request wait on background/overview reads so a single slow
 // or unreachable cluster can't wedge the whole UI. Long ops (uploads, migrations,
 // backups) deliberately don't pass a timeout and are therefore unaffected.
-const POLL_TIMEOUT_MS=12000;/**
+const POLL_TIMEOUT_MS=12000;// LW Dec 2026 - a poll that a hidden tab skips. A tab left in the background asked every
+// cluster for its status and its whole guest list each 30 s, the same as one in front.
+// The round it missed runs once when the tab is shown again, so the page is current the
+// moment someone looks; the event stream stays on all the time. Returns the stop.
+function pollWhileShown(fn,ms){let missed=false;const tick=()=>{if(document.hidden)missed=true;else fn();};const shown=()=>{if(!document.hidden&&missed){missed=false;fn();}};const id=setInterval(tick,ms);document.addEventListener('visibilitychange',shown);return()=>{clearInterval(id);document.removeEventListener('visibilitychange',shown);};}/**
          * Combine a datastore's GC schedule with only the PBS jobs targeting that store.
          * All inputs come from the PBS datastore and jobs reads already used by this view.
          * @param {string} store - The selected datastore name.
@@ -15369,7 +15373,7 @@ if(!isClosing)scheduleRetry();};};connectSSE();// NS: Health check - if disconne
 const healthCheckInterval=setInterval(()=>{if(isClosing||sessionGone||connecting||reconnectTimeout)return;const sinceLast=Date.now()-(lastSseMessageAt.current||0);const looksClosed=eventSource?.readyState===EventSource.CLOSED;const wedged=lastSseMessageAt.current>0&&sinceLast>30000;if(looksClosed||wedged){console.log(`SSE: ${looksClosed?'closed':'wedged ('+Math.round(sinceLast/1000)+'s no msg)'}, reconnecting`);if(eventSource){try{eventSource.close();}catch(_){}}// a stream that went quiet while open starts over at once; a closed one keeps its backoff
 if(looksClosed)scheduleRetry();else{reconnectAttempts=0;connectSSE();}}},10000);return()=>{isClosing=true;if(reconnectTimeout)clearTimeout(reconnectTimeout);if(tokenRefreshInterval)clearInterval(tokenRefreshInterval);if(healthCheckInterval)clearInterval(healthCheckInterval);if(eventSource)eventSource.close();};},[user,sessionId]);// React to both user and sessionId changes
 // update WebSocket subscription when selected cluster changes
-useEffect(()=>{if(wsRef.current&&wsRef.current.readyState===WebSocket.OPEN&&selectedCluster){wsRef.current.send(JSON.stringify({type:'subscribe',clusters:[selectedCluster.id]}));}},[selectedCluster?.id]);useEffect(()=>{fetchClusters();fetchClusterGroups();const interval=setInterval(fetchClusters,30000);return()=>clearInterval(interval);},[]);// LW: Feb 2026 - PBS fetch functions
+useEffect(()=>{if(wsRef.current&&wsRef.current.readyState===WebSocket.OPEN&&selectedCluster){wsRef.current.send(JSON.stringify({type:'subscribe',clusters:[selectedCluster.id]}));}},[selectedCluster?.id]);useEffect(()=>{fetchClusters();fetchClusterGroups();return pollWhileShown(fetchClusters,30000);},[]);// LW: Feb 2026 - PBS fetch functions
 const fetchPBSServers=async()=>{try{const resp=await authFetch(`${API_URL}/pbs`);if(resp&&resp.ok){const data=await resp.json();// LW 2026-06-04 (#527 jostrasser): /api/pbs returns servers in DB
 // insertion order, so the sidebar showed PBS01/PBS02/... unsorted.
 // Sort by name here at the single source so every consumer (left
@@ -15508,10 +15512,11 @@ setClusterPools(cached?.pools||[]);setClusterDatastores(cached?.datastores||{sha
 fetchClusterMetrics(selectedCluster.id);fetchClusterResources(selectedCluster.id);fetchClusterPools(selectedCluster.id);fetchClusterDatastores(selectedCluster.id);fetchClusterNetworks(selectedCluster.id);fetchMigrationLogs(selectedCluster.id);fetchTasks(selectedCluster.id);// Auto-refresh polling
 // NS: If SSE is connected, we poll less frequently as backup only
 // SSE provides real-time updates, polling is just a fallback
-const taskInterval=setInterval(()=>{// Skip polling if SSE just updated us (within last 3 seconds)
-if(Date.now()-taskUpdateTimestamp.current<3000){return;}fetchTasks(selectedCluster.id);},5000);const resourceInterval=setInterval(()=>{fetchClusterMetrics(selectedCluster.id);fetchClusterResources(selectedCluster.id);fetchClusterPools(selectedCluster.id);// NS: piggyback pool refresh
+// LW Dec 2026 - none of them while the tab is hidden (pollWhileShown)
+const stopTasks=pollWhileShown(()=>{// Skip polling if SSE just updated us (within last 3 seconds)
+if(Date.now()-taskUpdateTimestamp.current<3000){return;}fetchTasks(selectedCluster.id);},5000);const stopResources=pollWhileShown(()=>{fetchClusterMetrics(selectedCluster.id);fetchClusterResources(selectedCluster.id);fetchClusterPools(selectedCluster.id);// NS: piggyback pool refresh
 fetchClusterDatastores(selectedCluster.id);// NS: storage figures went stale — datastores weren't in the refresh loop, only fetched on select
-},15000);const logsInterval=setInterval(()=>{fetchMigrationLogs(selectedCluster.id);},30000);return()=>{clearInterval(taskInterval);clearInterval(resourceInterval);clearInterval(logsInterval);};}},[selectedCluster?.id]);// LW Oct 2026 (#625) - the leader's node progress (see ownClusterMetrics), every 5 s
+},15000);const stopLogs=pollWhileShown(()=>{fetchMigrationLogs(selectedCluster.id);},30000);return()=>{stopTasks();stopResources();stopLogs();};}},[selectedCluster?.id]);// LW Oct 2026 (#625) - the leader's node progress (see ownClusterMetrics), every 5 s
 // like the task list, while this member forwards. When the leader does not answer
 // the read comes from here and adds nothing
 useEffect(()=>{setLeaderNodeProgress(null);const clusterId=selectedCluster?.id;if(!clusterId||!haStandby||haReadOnly)return;let gone=false;const poll=async()=>{const r=await authFetch(`${API_URL}/clusters/${clusterId}/node-progress`,{timeout:POLL_TIMEOUT_MS});if(gone||!r||!r.ok)return;const data=await r.json().catch(()=>null);if(!gone&&data&&data.nodes&&typeof data.nodes==='object'){setLeaderNodeProgress({cluster:clusterId,nodes:data.nodes});}};poll();const timer=setInterval(poll,5000);return()=>{gone=true;clearInterval(timer);};},[selectedCluster?.id,haStandby,haReadOnly]);// LW Nov 2026 - the other sites' clusters, every 30 s; an account of another site gets its

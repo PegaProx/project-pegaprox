@@ -8,6 +8,19 @@
         // backups) deliberately don't pass a timeout and are therefore unaffected.
         const POLL_TIMEOUT_MS = 12000;
 
+        // LW Dec 2026 - a poll that a hidden tab skips. A tab left in the background asked every
+        // cluster for its status and its whole guest list each 30 s, the same as one in front.
+        // The round it missed runs once when the tab is shown again, so the page is current the
+        // moment someone looks; the event stream stays on all the time. Returns the stop.
+        function pollWhileShown(fn, ms) {
+            let missed = false;
+            const tick = () => { if (document.hidden) missed = true; else fn(); };
+            const shown = () => { if (!document.hidden && missed) { missed = false; fn(); } };
+            const id = setInterval(tick, ms);
+            document.addEventListener('visibilitychange', shown);
+            return () => { clearInterval(id); document.removeEventListener('visibilitychange', shown); };
+        }
+
         /**
          * Combine a datastore's GC schedule with only the PBS jobs targeting that store.
          * All inputs come from the PBS datastore and jobs reads already used by this view.
@@ -19242,8 +19255,7 @@
             useEffect(() => {
                 fetchClusters();
                 fetchClusterGroups();
-                const interval = setInterval(fetchClusters, 30000);
-                return () => clearInterval(interval);
+                return pollWhileShown(fetchClusters, 30000);
             }, []);
 
             // LW: Feb 2026 - PBS fetch functions
@@ -20739,7 +20751,8 @@
                     // Auto-refresh polling
                     // NS: If SSE is connected, we poll less frequently as backup only
                     // SSE provides real-time updates, polling is just a fallback
-                    const taskInterval = setInterval(() => {
+                    // LW Dec 2026 - none of them while the tab is hidden (pollWhileShown)
+                    const stopTasks = pollWhileShown(() => {
                         // Skip polling if SSE just updated us (within last 3 seconds)
                         if (Date.now() - taskUpdateTimestamp.current < 3000) {
                             return;
@@ -20747,21 +20760,21 @@
                         fetchTasks(selectedCluster.id);
                     }, 5000);
 
-                    const resourceInterval = setInterval(() => {
+                    const stopResources = pollWhileShown(() => {
                         fetchClusterMetrics(selectedCluster.id);
                         fetchClusterResources(selectedCluster.id);
                         fetchClusterPools(selectedCluster.id);  // NS: piggyback pool refresh
                         fetchClusterDatastores(selectedCluster.id);  // NS: storage figures went stale — datastores weren't in the refresh loop, only fetched on select
                     }, 15000);
 
-                    const logsInterval = setInterval(() => {
+                    const stopLogs = pollWhileShown(() => {
                         fetchMigrationLogs(selectedCluster.id);
                     }, 30000);
 
                     return () => {
-                        clearInterval(taskInterval);
-                        clearInterval(resourceInterval);
-                        clearInterval(logsInterval);
+                        stopTasks();
+                        stopResources();
+                        stopLogs();
                     };
                 }
             }, [selectedCluster?.id]);
