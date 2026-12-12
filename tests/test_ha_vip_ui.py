@@ -82,7 +82,7 @@ def test_the_requests_are_what_the_route_reads(card):
     assert "haGroupSend(getAuthHeaders, 'PUT', 'vip', payload, t('pgHaActionFailed'))" in card
     assert "const payload = dry ? { ...body(), dry_run: true } : { ...body(), accept: ticked, ...(sso ? {} : { user_password: password }) };" in card
     for key in ('enabled: form.enabled', 'v4: form.v4.trim()', 'v6: form.v6.trim()', 'hostname: form.hostname.trim()',
-                'announce_s:', 'interfaces: form.ifaces'):
+                'announce_s:', 'interfaces: Object.fromEntries(Object.entries(form.ifaces).filter(([id]) => current(id)))'):
         assert key in card, key
     api = _read('pegaprox', 'api', 'ha.py')
     route = api[api.index("@bp.route('/api/ha/vip', methods=['PUT'])"):api.index("@bp.route('/api/ha/apply-config'")]
@@ -143,6 +143,24 @@ def test_every_class_is_in_the_static_tailwind_build(part):
     assert not missing, f'not in static/css/tailwind.min.css: {missing}'
 
 
+def test_a_tick_belongs_to_the_draft_it_was_given_for(card):
+    """The server takes a tick by its code alone: an edit of the draft drops the ticks, the
+    gate of Save comes from a check of this draft only, and an answer to a draft that was
+    edited or closed meanwhile is dropped."""
+    field = card[card.index('const field = (key, value) => {'):card.index('const body = () => ({')]
+    assert 'setTicked([]);' in field and 'setFindings(null);' in field and 'draft.current += 1;' in field
+    assert 'setPassword' not in field
+    assert 'const warns = Array.isArray(findings)' in card
+    assert 'vip.findings' not in card[card.index('const warns ='):card.index('const blocked =')]
+    send = card[card.index('const send = async (dry) => {'):card.index('const row = (label, value, attr)')]
+    assert send.index('if (asked !== draft.current) return;') < send.index('setFindings(res.data.findings)')
+    assert "if (res.code === 'HA_VIP_CHANGED') load();" in send
+
+
+def test_the_name_of_the_virtual_ip_links_to_the_port_of_this_page(card):
+    assert "href={`https://${cfg.hostname}${window.location.port ? ':' + window.location.port : ''}`}" in card
+
+
 def test_no_em_dash_in_the_new_code(part):
     assert EM_DASH not in part
 
@@ -189,11 +207,15 @@ def _row(ch, ready=True, lacks=False, install='apt', reported=True, may_lead=Tru
 def _vip(state='held', guarantee='probe', config=True, rows=None, findings=(), lacks=False, holder=OWN):
     cfg = {'enabled': True, 'v4': VIP, 'v6': '', 'hostname': 'pegaprox.example.com', 'announce_s': 60,
            'changed_at': _iso_ago(600)} if config else None
+    rows = rows if rows is not None else [_row('b'), _row('c', lacks=True, install='docker')]
+    if not config:
+        # the server fills a member's families only for the addresses that are set
+        rows = [dict(r, families={}) if r.get('reported') else r for r in rows]
     return {'supported': True, 'config': cfg, 'guarantee': guarantee, 'state': state if config else 'off',
             'text': f'Held on ens18 since {_iso_ago(300)}' if state == 'held' else 'not held',
             'families': {'v4': _fam(state)} if config else {},
             'holder': {'instance_id': holder, 'url': '', 'self': holder == OWN} if config and holder else None,
-            'members': rows if rows is not None else [_row('b'), _row('c', lacks=True, install='docker')],
+            'members': rows,
             'findings': list(findings), 'manual_note': ha_vip.MANUAL_NOTE if guarantee == 'probe' else None,
             'interfaces': {OWN: '', B: '', C: ''}, 'alerts': [], 'candidates': {'v4': ['ens18']}, 'nets': [],
             'privileges': {'net_admin': not lacks, 'net_raw': not lacks, 'install': 'apt', 'lxc': False,
@@ -208,11 +230,13 @@ class _VipServer(_GroupServer):
     """The group server with the virtual IP: vip in the status, and PUT /api/ha/vip in the order
     of its checks (leader, reauth for a save, findings: block, then warnings not accepted)."""
 
-    def __init__(self, vip=None, vip_findings=(), **kw):
+    def __init__(self, vip=None, vip_findings=(), vip_changed=False, **kw):
         kw.setdefault('auto', None)
         super().__init__(**kw)
         self.vip = copy.deepcopy(vip)
         self.vip_findings = list(vip_findings)
+        # another admin's save came in while this one was checked
+        self.vip_changed = vip_changed
 
     def status(self):
         out = super().status()
@@ -236,6 +260,8 @@ class _VipServer(_GroupServer):
         accept = body.get('accept') or []
         if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
             return 409, {'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first', 'findings': findings}
+        if self.vip_changed:
+            return 409, {'code': 'HA_VIP_CHANGED', 'error': 'The virtual IP was changed meanwhile - check it again'}
         self.vip['config'] = {'enabled': body.get('enabled'), 'v4': body.get('v4'), 'v6': body.get('v6'),
                               'hostname': body.get('hostname'), 'announce_s': body.get('announce_s'),
                               'changed_at': _iso_ago(0)}
@@ -351,6 +377,88 @@ def test_runtime_a_blocked_address_keeps_save_off_and_says_why(open_vip):
     assert ('PUT', '/api/ha/vip') in app.server.calls and len(app.server.bodies['/api/ha/vip']) == 1
 
 
+def test_runtime_an_edit_after_a_tick_sends_no_tick(open_vip):
+    """Check, tick the warning, then change the address: the tick was for the address before,
+    Save sends none and the server asks again for this one."""
+    findings = [_finding('VIP_NOT_EVERYWHERE', 'warn', 'https://pegaprox-c.example:5000 may lead but cannot hold '
+                         '192.0.2.100: it lacks CAP_NET_ADMIN and CAP_NET_RAW', C)]
+    app = open_vip(role='active', members=[_member('b'), _member('c')], vip=_vip(config=False, holder=None),
+                   vip_findings=findings)
+    page = app.page
+    card = _open_ha(app, 'active').locator('[data-ha-vip]')
+    card.locator('[data-ha-vip-edit]').click()
+    form = card.locator('[data-ha-vip-form]')
+    page.fill('#pgha-vip-v4', VIP)
+    form.locator('[data-ha-vip-check]').click()
+    form.locator('[data-ha-vip-accept-code="VIP_NOT_EVERYWHERE"]').check()
+    page.fill('#pgha-vip-v4', '192.0.2.101')
+    assert form.locator('[data-ha-vip-accept]').count() == 0
+    page.fill('#pgha-vip-password', PASSWORD)
+    form.locator('[data-ha-vip-save]').click()
+    card.locator('[data-ha-vip-refused="HA_VIP_CONFIRM"]').wait_for(timeout=3000)
+    sent = app.server.bodies['/api/ha/vip'][-1]
+    assert sent['v4'] == '192.0.2.101' and sent['accept'] == []
+    # the warning of this draft is back, to be ticked for it
+    assert form.locator('[data-ha-vip-accept-code="VIP_NOT_EVERYWHERE"]').count() == 1
+    assert not app.errors, app.errors
+
+
+def test_runtime_switching_it_off_waits_for_no_warning_of_the_running_one(open_vip):
+    warn = _finding('VIP_OLD_RELEASE', 'warn', 'https://pegaprox-b.example:5000 has not said whether it can hold a '
+                    'virtual IP', B)
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(rows=[_row('b')], findings=[warn]))
+    page = app.page
+    card = _open_ha(app, 'active').locator('[data-ha-vip]')
+    card.locator('[data-ha-vip-finding="VIP_OLD_RELEASE"]').wait_for(timeout=5000)
+    card.locator('[data-ha-vip-edit]').click()
+    form = card.locator('[data-ha-vip-form]')
+    form.locator('input[type="checkbox"]').first.uncheck()
+    page.fill('#pgha-vip-password', PASSWORD)
+    # shown, never a gate
+    assert form.locator('[data-ha-vip-accept]').count() == 0
+    save = form.locator('[data-ha-vip-save]')
+    assert save.is_enabled()
+    save.click()
+    assert _wait_for_toast(page, 'Virtual IP saved')
+    assert app.server.bodies['/api/ha/vip'][-1]['enabled'] is False
+    assert not app.errors, app.errors
+
+
+def test_runtime_before_an_address_a_member_is_ready_by_its_capabilities(open_vip):
+    rows = [_row('b'), _row('c', lacks=True, install='docker'), _row('d', reported=False)]
+    app = open_vip(role='active', members=[_member('b'), _member('c'), _member('d')],
+                   vip=_vip(config=False, holder=None, rows=rows))
+    card = _open_ha(app, 'active').locator('[data-ha-vip]')
+    card.wait_for(timeout=5000)
+    b, c = card.locator(f'[data-ha-vip-member="{B}"]'), card.locator(f'[data-ha-vip-member="{C}"]')
+    assert b.get_attribute('data-ha-vip-ready') == 'n/a' and b.get_attribute('data-ha-vip-capable') == 'yes'
+    assert 'ready for a virtual IP' in b.inner_text()
+    assert c.get_attribute('data-ha-vip-ready') == 'n/a' and c.get_attribute('data-ha-vip-capable') == 'no'
+    assert 'lacks CAP_NET_ADMIN or CAP_NET_RAW' in c.inner_text() and c.locator('[data-ha-vip-fix]').count() == 1
+    d = card.locator(f'[data-ha-vip-member="{"d" * 32}"]')
+    assert 'not said' in d.inner_text() and d.get_attribute('data-ha-vip-capable') == 'no'
+    assert not app.errors, app.errors
+
+
+def test_runtime_a_save_another_one_overtook_says_so_and_reloads(open_vip):
+    app = open_vip(role='active', members=[_member('b')], vip=_vip(rows=[_row('b')]), vip_changed=True)
+    page = app.page
+    card = _open_ha(app, 'active').locator('[data-ha-vip]')
+    card.locator('[data-ha-vip-edit]').click()
+    page.fill('#pgha-vip-v4', '192.0.2.101')
+    page.fill('#pgha-vip-password', PASSWORD)
+    loads = app.server.calls.count(('GET', '/api/ha/status'))
+    card.locator('[data-ha-vip-save]').click()
+    refused = card.locator('[data-ha-vip-refused="HA_VIP_CHANGED"]')
+    refused.wait_for(timeout=3000)
+    assert 'changed meanwhile' in refused.inner_text()
+    deadline = time.time() + 3
+    while app.server.calls.count(('GET', '/api/ha/status')) == loads and time.time() < deadline:
+        time.sleep(0.05)
+    assert app.server.calls.count(('GET', '/api/ha/status')) > loads
+    assert not app.errors, app.errors
+
+
 def test_runtime_a_wrong_password_stays_at_its_field(open_vip):
     app = open_vip(role='active', members=[_member('b')], vip=_vip(config=False, holder=None, rows=[_row('b')]))
     page = app.page
@@ -414,7 +522,9 @@ def test_runtime_the_promotion_says_where_the_address_goes(open_vip):
     line.wait_for(timeout=3000)
     text = line.inner_text()
     assert 'moves to this instance once no other host answers for it' in text
-    assert 'https://pegaprox-b.example:5000' in text and 'within 30 s' in text
+    # no bound the line cannot promise: the old active hears of it when the word reaches it
+    assert 'https://pegaprox-b.example:5000' in text and 'when it hears of this promotion' in text
+    assert 'within' not in text and '{interval}' not in text
     assert not app.errors, app.errors
 
 
