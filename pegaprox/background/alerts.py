@@ -992,6 +992,17 @@ def _periodic_session_cleanup():
         logging.debug(f"[SessionCleanup] background pass failed: {e}")
 
 
+def _periodic_login_attempts_sweep():
+    """MK Dec 2026 - the login-attempt entries out of their window go every pass. Only a
+    failed password login swept them, and the OIDC callback adds one per source address
+    without a login (utils/auth.prune_login_attempts)."""
+    from pegaprox.api.helpers import get_login_settings
+    from pegaprox.utils.auth import prune_login_attempts
+    gone = prune_login_attempts(get_login_settings()['attempt_window'])
+    if gone:
+        logging.debug(f"[LoginAttempts] {gone} entries out of their window dropped")
+
+
 _AUDIT_CLEANUP_INTERVAL = 24 * 60 * 60   # daily
 _last_audit_cleanup_at = 0.0
 
@@ -1229,6 +1240,10 @@ def alert_check_loop():
             _periodic_session_cleanup()
         except Exception as e:
             logging.debug(f"session cleanup tick error: {e}")
+        try:
+            _periodic_login_attempts_sweep()
+        except Exception as e:
+            logging.debug(f"login attempts sweep error: {e}")
         try:
             _periodic_audit_cleanup()
         except Exception as e:
