@@ -1,7 +1,9 @@
 """Pixel guard for the Corporate Redesigned preview.
 
 The preview is a scoped skin on top of Corporate. Whatever it adds must not move a single
-pixel of the layouts people use today: classic Corporate (dark and light), Modern and Cloud.
+pixel of the layouts people use today: Modern and Cloud (classic Corporate, dark and light, until
+1.6 retired it). Since then the two classic runs check that an account still stored on classic
+Corporate opens exactly what a Corporate Redesigned account opens, both from this checkout.
 Each view is rendered twice, once with the bundle of the base revision (git show) and once
 with web/index.html of this checkout, with the same fake data, the same frozen clock and the
 same 1600x1000 viewport, and the screenshots must be identical. Nothing is masked: the clock
@@ -1201,8 +1203,11 @@ VIEWS = ['dashboard', 'node', 'vm', 'ct', 'config', 'config_general', 'config_ha
          'node_timeline', 'vm_timeline', 'node_shell', 'node_subscription',
          'rep_cve', 'rep_costs', 'rep_power', 'rep_topology', 'rep_api', 'res_snapshots', 'auto_affinity',
          'auto_templates', 'res_list']
-RUNS = {'corporate-dark': ('corporate', ''), 'corporate-light': ('corporate', 'light'),
-        'modern': ('modern', ''), 'cloud': ('cloud', '')}
+# classic Corporate is gone with 1.6, an account on it opens the redesign. Its two
+# runs against the base would only find that out on every view, they check same_as_the_redesign now
+RUNS = {'modern': ('modern', ''), 'cloud': ('cloud', '')}
+# the views both open the same way, without a navigation of their own
+RETIRED_VIEWS = ['dashboard', 'settings']
 
 
 def _exact(text):
@@ -1772,15 +1777,33 @@ def same_pixels(browser, bundles, run, view):
     pytest.fail(f'{run}/{view}: {found[1]} pixels differ from {BASE_REV} in {found[0]}. Shots: {where or "-"}')
 
 
-@pytest.mark.parametrize('view', VIEWS)
-def test_classic_corporate_dark_renders_the_same_pixels(browser, bundles, view):
-    same_pixels(browser, bundles, 'corporate-dark', view)
+def same_as_the_redesign(browser, bundles, theme, view):
+    """An account stored on classic Corporate against one on Corporate Redesigned, both with the
+    bundle of this checkout: the page reads the old value as the redesign, to the pixel."""
+    classic = shoot(browser, bundles['new'], 'corporate', theme, view)
+    redesign = shoot(browser, bundles['new'], 'corporate-redesigned', theme, view)
+    found = diff_box(classic, redesign)
+    if found is None:
+        return
+    # one more pair, as above: a busy machine can land one anti-aliased line apart
+    if diff_box(shoot(browser, bundles['new'], 'corporate', theme, view),
+                shoot(browser, bundles['new'], 'corporate-redesigned', theme, view)) is None:
+        warnings.warn(f'corporate/{view}: one load differed ({found[1]} pixels), the next pair was identical')
+        return
+    where = keep(f'retired-{theme or "dark"}-{view}', base=classic, new=redesign)
+    pytest.fail(f'corporate/{view}: an account on classic Corporate draws {found[1]} pixels other than '
+                f'Corporate Redesigned in {found[0]}. Shots: {where or "-"}')
+
+
+@pytest.mark.parametrize('view', RETIRED_VIEWS)
+def test_classic_corporate_dark_opens_the_redesign(browser, bundles, view):
+    same_as_the_redesign(browser, bundles, '', view)
 
 
 def test_the_guard_sees_a_change(browser, bundles):
-    """Counterproof: the same view in the preview skin is not pixel-identical to classic
-    Corporate, so a zero above means nothing moved, not that the comparison is blind."""
-    classic = shoot(browser, bundles['new'], 'corporate', '', 'dashboard')
-    preview = shoot(browser, bundles['new'], 'corporate-redesigned', '', 'dashboard')
-    found = diff_box(classic, preview)
+    """Counterproof: classic Corporate of the base bundle is not pixel-identical to what the same
+    account opens now, so a zero above means nothing moved, not that the comparison is blind."""
+    classic = shoot(browser, bundles['base'], 'corporate', '', 'dashboard')
+    now = shoot(browser, bundles['new'], 'corporate', '', 'dashboard')
+    found = diff_box(classic, now)
     assert found is not None and found[1] > 1000, found

@@ -1,8 +1,9 @@
 """Corporate Redesigned (Preview): the layout id and where it is wired in.
 
 corporate-redesigned is Corporate with a scoped skin on top. The server stores it like any
-other layout, a lock may name it (MK Nov 2026), and a lock to corporate pins its users to the
-classic one. In the browser useLayout() reports it as Corporate (isCorporate) plus isCorpRedesigned,
+other layout and a lock may name it (MK Nov 2026). Since 1.6 it is the only Corporate: classic
+Corporate is gone, a stored or locked 'corporate' reads as the redesign on the server and in the
+browser (tests/test_classic_corporate_retired*.py). useLayout() reports it as Corporate (isCorporate) plus isCorpRedesigned,
 the body keeps data-layout="corporate" and carries data-corp-variant="redesigned"; every
 other layout ends without that attribute. The runtime part drives the built bundle through
 the fake server of tests/test_ha_ui.py and skips without Playwright. LW Oct 2026
@@ -58,14 +59,15 @@ def test_the_preferences_take_the_new_id_and_hand_it_back(api, db):
 
 @pytest.mark.parametrize('value', ['corporate-redesigned2', 'Corporate-Redesigned', 'redesigned', 'corporate '])
 def test_anything_near_it_is_still_refused(api, db, value):
-    alice = api.as_user(_person(db, 'alice', layout='corporate'))
+    alice = api.as_user(_person(db, 'alice', layout='cloud'))
     r = alice.put('/api/user/preferences', json={'ui_layout': value})
     assert r.status_code == 400
-    assert db.get_user('alice')['ui_layout'] == 'corporate'
+    assert db.get_user('alice')['ui_layout'] == 'cloud'
 
 
-def test_a_corporate_lock_refuses_the_preview_and_keeps_the_stored_choice(api, db):
-    _pin(db, 'corporate')
+def test_a_lock_on_another_layout_refuses_the_redesign_and_keeps_the_stored_choice(api, db):
+    # this used a corporate lock, which pins the redesign itself since 1.6
+    _pin(db, 'modern')
     alice = api.as_user(_person(db, 'alice', layout='corporate-redesigned'))
     r = alice.put('/api/user/preferences', json={'ui_layout': 'corporate-redesigned'})
     assert (r.status_code, r.get_json().get('code')) == (403, 'UI_LOCKED')
@@ -89,7 +91,8 @@ def test_a_lock_can_name_the_redesign(api, db):
 def test_the_server_change_is_the_two_allowlists():
     users = _read('pegaprox', 'api', 'users.py')
     assert users.count("'corporate-redesigned'") == 1
-    assert "if layout in ['modern', 'classic', 'corporate', 'corporate-redesigned', 'cloud']:" in users
+    # 'corporate' is turned into the redesign before this list (current_ui_layout)
+    assert "if layout in ['modern', 'classic', 'corporate-redesigned', 'cloud']:" in users
     helpers = _read('pegaprox', 'api', 'helpers.py')
     assert helpers.count("'corporate-redesigned'") == 1
     for name in ('auth.py', 'settings.py'):
@@ -107,13 +110,16 @@ def _function(src, name):
 def test_the_lock_list_takes_the_redesign():
     # LW Nov 2026 - the browser keeps a lock to the redesign, as the server stores it
     ctx = _read('web', 'src', 'contexts.js')
-    assert "const UI_LOCK_LAYOUTS = ['modern', 'corporate', 'corporate-redesigned', 'cloud'];" in ctx
+    # and no classic Corporate any more, a lock on it reads as the redesign
+    assert "const UI_LOCK_LAYOUTS = ['modern', 'corporate-redesigned', 'cloud'];" in ctx
 
 
 def test_use_layout_reports_corporate_plus_the_variant():
     hook = _function(_read('web', 'src', 'contexts.js'), 'useLayout')
     assert "const isCorpRedesigned = layout === 'corporate-redesigned';" in hook
-    assert "const isCorporate = layout === 'corporate' || isCorpRedesigned;" in hook
+    # classic Corporate is gone, Corporate is the redesign alone
+    assert "const isCorporate = isCorpRedesigned;" in hook
+    assert "const layout = currentUiLayout(layoutLock || user?.ui_layout || 'modern');" in hook
     assert "document.body.setAttribute('data-layout', isCorpRedesigned ? 'corporate' : layout);" in hook
     assert "else delete document.body.dataset.corpVariant;" in hook
     assert 'isCorpRedesigned, isCloud' in hook
@@ -121,12 +127,12 @@ def test_use_layout_reports_corporate_plus_the_variant():
 
 def test_the_theme_choice_treats_the_preview_as_corporate():
     ctx = _read('web', 'src', 'contexts.js')
-    for who in ('d', 'data'):
-        assert ctx.count(f"({who}.user?.ui_layout === 'corporate' || {who}.user?.ui_layout === 'corporate-redesigned')"
-                         " && userTheme !== 'system'") == 1, who
+    # both read the account as withCurrentLayout() hands it on, a stored
+    # 'corporate' is the redesign there already
+    assert ctx.count("if (me?.ui_layout === 'corporate-redesigned' && userTheme !== 'system') {") == 2
+    assert ctx.count('const me = withCurrentLayout(') == 2
     dash = _read('web', 'src', 'dashboard.js')
-    assert ("if (layoutLocked && user?.ui_layout !== 'corporate' && user?.ui_layout !== 'corporate-redesigned') return;"
-            in dash)
+    assert "if (layoutLocked && user?.ui_layout !== 'corporate-redesigned') return;" in dash
 
 
 def test_nothing_else_compares_the_layout_string():
@@ -139,10 +145,8 @@ def test_nothing_else_compares_the_layout_string():
         for n, line in enumerate(_read('web', 'src', name).splitlines(), 1):
             if re.search(r"ui_layout\s*(===|!==)\s*'corporate'", line):
                 hits.append(f'{name}:{n}')
-    # the classic Corporate card of the profile picker and the first-login picker mark their
-    # own card selected, which is right for the plain id only
-    allowed = {'create_modals.js', 'dashboard.js', 'contexts.js'}
-    assert all(h.split(':')[0] in allowed for h in hits), hits
+    # the classic Corporate cards of the two pickers were the last ones, gone with 1.6
+    assert hits == []
     picker = _read('web', 'src', 'create_modals.js')
     assert picker.count("user?.ui_layout === 'corporate-redesigned'") == 2
 
@@ -268,15 +272,16 @@ BODY = '() => [document.body.dataset.layout || null, document.body.dataset.corpV
 LOCK = {'layout': 'corporate', 'language': '', 'admins': True}
 
 
+# an account still on classic Corporate gets the redesign, classic Corporate is gone
 @pytest.mark.parametrize('layout,want', [
-    ('corporate', ['corporate', None]),
+    ('corporate', ['corporate', 'redesigned']),
     ('corporate-redesigned', ['corporate', 'redesigned']),
     ('modern', ['modern', None]),
 ])
 def test_runtime_the_body_says_which_layout(open_app, layout, want):
     app = open_app(layout)
     assert app.page.evaluate(BODY) == want
-    assert (app.page.locator('.cr-header').count() == 1) == (layout == 'corporate-redesigned')
+    assert (app.page.locator('.cr-header').count() == 1) == layout.startswith('corporate')
     assert not app.errors, app.errors
 
 
@@ -287,13 +292,14 @@ def test_runtime_cloud_never_carries_the_variant(open_app):
     assert not app.errors, app.errors
 
 
-def test_runtime_a_corporate_lock_shows_the_classic_layout(open_app):
-    app = open_app('corporate-redesigned', extra={('GET', '/api/interface/lock'): (200, LOCK)})
+def test_runtime_a_corporate_lock_shows_the_redesign(open_app):
+    # it showed classic Corporate until 1.6
+    app = open_app('modern', extra={('GET', '/api/interface/lock'): (200, LOCK)})
     page = app.page
-    page.wait_for_function('() => !document.body.dataset.corpVariant', timeout=8000)
-    assert page.evaluate(BODY) == ['corporate', None]
-    assert page.locator('.cr-header').count() == 0
-    assert page.locator('header.sticky').count() == 1
+    page.wait_for_function('() => document.body.dataset.corpVariant === "redesigned"', timeout=8000)
+    assert page.evaluate(BODY) == ['corporate', 'redesigned']
+    assert page.locator('.cr-header').count() == 1
+    assert page.locator('header.sticky').count() == 0
     assert not app.errors, app.errors
 
 
@@ -310,7 +316,7 @@ def test_runtime_light_paints_the_light_tokens(open_app):
 
 
 def test_runtime_the_profile_card_picks_the_preview(open_app):
-    app = open_app('corporate', extra={('PUT', '/api/user/preferences'): (200, {
+    app = open_app('modern', extra={('PUT', '/api/user/preferences'): (200, {
         'success': True, 'theme': 'corporateDark', 'language': 'en', 'ui_layout': 'corporate-redesigned',
         'layout_chosen': True, 'taskbar_auto_expand': True, 'sidebar_show_vmid': False})})
     page = app.page

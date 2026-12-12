@@ -111,7 +111,8 @@ def test_the_card_loads_and_sends_its_three_fields(card):
     modal = _read('web', 'src', 'settings_modal.js')
     for key in ('ui_layout_lock', 'ui_language_lock', 'ui_lock_admins'):
         assert f"formData.append('{key}'" in modal, key
-        assert f'{key}: data.{key}' in modal, key
+        # the layout as the page reads it: a pin on classic Corporate is the redesign
+        assert (f'{key}: currentUiLayout(data.{key}' if key == 'ui_layout_lock' else f'{key}: data.{key}') in modal, key
     assert "formData.append('ui_lock_admins', serverSettings.ui_lock_admins ? 'true' : 'false')" in modal
     assert 'languageChoices(t).map' in card
 
@@ -311,7 +312,7 @@ def test_runtime_the_login_page_speaks_the_pinned_language(open_page, pinned):
 
 
 def test_runtime_a_held_account_opens_in_the_pin_without_a_switch(open_page):
-    app = open_page(admin=False, layout_chosen=False, lock={'layout': 'corporate', 'language': 'en'})
+    app = open_page(admin=False, layout_chosen=False, lock={'layout': 'corporate-redesigned', 'language': 'en'})
     assert app.page.locator('[data-layout-pick]').count() == 0
     assert app.layout() == 'corporate'
     assert 'My Profile' in app.menu()
@@ -326,7 +327,7 @@ def test_runtime_a_held_account_opens_in_the_pin_without_a_switch(open_page):
 
 
 def test_runtime_an_admin_is_exempt_by_default(open_page):
-    app = open_page(admin=True, lock={'layout': 'corporate', 'language': 'en'})
+    app = open_page(admin=True, lock={'layout': 'corporate-redesigned', 'language': 'en'})
     assert app.layout() == 'modern'
     assert 'Mein Profil' in app.menu()
     assert app.switchers() >= 1
@@ -337,7 +338,7 @@ def test_runtime_an_admin_is_exempt_by_default(open_page):
 
 
 def test_runtime_an_admin_is_held_when_the_lock_says_so(open_page):
-    app = open_page(admin=True, lock={'layout': 'corporate', 'language': 'en', 'admins': True})
+    app = open_page(admin=True, lock={'layout': 'corporate-redesigned', 'language': 'en', 'admins': True})
     assert app.layout() == 'corporate'
     assert 'My Profile' in app.menu() and app.switchers() == 0
     assert not app.errors, app.errors
@@ -377,7 +378,7 @@ def test_runtime_without_a_pin_the_modern_profile_has_no_language_row(open_page)
 def test_runtime_a_refused_pick_brings_the_lock_when_the_read_failed(open_page):
     """The lock read fails (a proxy, the timeout): the first-login picker shows. The first
     pick the server refuses brings the lock, and the pinned layout takes over."""
-    app = open_page(admin=False, layout_chosen=False, lock={'layout': 'corporate'}, lock_fails=True,
+    app = open_page(admin=False, layout_chosen=False, lock={'layout': 'corporate-redesigned'}, lock_fails=True,
                     wait='picker')
     page = app.page
     page.locator('.fixed button').filter(has_text='Modern').first.click()
@@ -386,7 +387,7 @@ def test_runtime_a_refused_pick_brings_the_lock_when_the_read_failed(open_page):
     assert page.locator('[data-layout-pick]').count() == 0
     assert [status for status, _ in app.server.puts] == [403]
     cached = json.loads(page.evaluate("localStorage.getItem('pegaprox-ui-lock')"))
-    assert cached == {'layout': 'corporate', 'language': '', 'admins': False}
+    assert cached == {'layout': 'corporate-redesigned', 'language': '', 'admins': False}
     assert not app.errors, app.errors
 
 
@@ -414,7 +415,7 @@ def test_runtime_a_language_pinned_after_the_page_loaded_takes_over_at_the_refus
 
 @pytest.mark.parametrize('cached', [True, False], ids=['cached', 'counter-check'])
 def test_runtime_a_failed_read_keeps_the_last_lock(open_page, cached):
-    last = json.dumps({'layout': 'corporate', 'language': 'en', 'admins': False})
+    last = json.dumps({'layout': 'corporate-redesigned', 'language': 'en', 'admins': False})
     init = f"try {{ localStorage.setItem('pegaprox-ui-lock', '{last}'); }} catch (e) {{}}" if cached else ''
     app = open_page(admin=False, layout='modern', language='de', lock_fails=True, init_js=init)
     assert ('/api/interface/lock' in [p for _, p in app.server.calls])
@@ -428,11 +429,11 @@ def test_runtime_a_failed_read_keeps_the_last_lock(open_page, cached):
 TOGGLE = 'button[title="Light Mode"], button[title="Dark Mode"], button[title="Follow system"]'
 
 
-@pytest.mark.parametrize('own', ['modern', 'corporate'])
+@pytest.mark.parametrize('own', ['modern', 'corporate-redesigned'])
 def test_runtime_the_corporate_toggle_keeps_a_foreign_theme_in_this_browser(open_page, own):
     """Pinned into Corporate from Modern: the toggle paints, and stores nothing, since the
     stored theme is Modern's. A user whose own layout is Corporate still stores it."""
-    app = open_page(admin=False, layout=own, language='en', lock={'layout': 'corporate'})
+    app = open_page(admin=False, layout=own, language='en', lock={'layout': 'corporate-redesigned'})
     assert app.layout() == 'corporate'
     painted = []
     for _ in range(3):
@@ -477,11 +478,11 @@ def _save(app):
 
 
 def test_runtime_the_card_shows_the_lock_and_saves_it(open_page):
-    app = open_page(admin=True, language='en', lock={'layout': 'corporate', 'language': 'en'})
+    app = open_page(admin=True, language='en', lock={'layout': 'corporate-redesigned', 'language': 'en'})
     page = _to_server_tab(app)
     card = page.locator('[data-ui-lock-card]')
     assert 'Interface defaults' in card.inner_text() and 'Also apply to administrators' in card.inner_text()
-    assert page.locator('#ui-layout-lock').input_value() == 'corporate'
+    assert page.locator('#ui-layout-lock').input_value() == 'corporate-redesigned'
     assert page.locator('#ui-language-lock').input_value() == 'en'
     assert not card.locator('input[type=checkbox]').is_checked()
     languages = page.locator('#ui-language-lock option').evaluate_all('os => os.map(o => o.value)')
@@ -504,7 +505,7 @@ def test_runtime_the_card_shows_the_lock_and_saves_it(open_page):
 
 
 def test_runtime_the_card_shows_the_servers_refusal(open_page):
-    refusal = 'ui_layout_lock is empty or one of modern, corporate, cloud'
+    refusal = 'ui_layout_lock is empty or one of modern, corporate-redesigned, cloud'
     app = open_page(admin=True, language='en', refuse_save=refusal)
     page = _to_server_tab(app)
     page.locator('#ui-layout-lock').select_option('modern')

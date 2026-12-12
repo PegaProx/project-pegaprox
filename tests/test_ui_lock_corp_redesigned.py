@@ -1,6 +1,6 @@
 """An admin can pin Corporate Redesigned for everyone.
 
-Classic Corporate is frozen and gets bug fixes only, and a corporate lock pins its users to
+Classic Corporate was frozen and got bug fixes only, and a corporate lock pinned its users to
 it. Without a lock value for the redesign an admin could give nobody the redesign: the
 only way was each user picking it, and a corporate lock took that away again.
 
@@ -8,9 +8,10 @@ only way was each user picking it, and a corporate lock took that away again.
      body and from the form the UI sends, and GET /api/settings/server and the public
      GET /api/interface/lock hand it back as it was stored (a value outside the list reads
      as no lock, so a dropped value would lift the lock without anyone seeing it).
-  b) a held user may send corporate-redesigned and nothing else for ui_layout, the plain
-     corporate included; an admin is exempt unless the lock says so.
-  c) a corporate lock still means the classic one: corporate-redesigned is refused there.
+  b) a held user may send corporate-redesigned and nothing else for ui_layout; an admin is
+     exempt unless the lock says so.
+  c) classic Corporate is gone with 1.6 (tests/test_classic_corporate_retired.py):
+     a corporate lock pins the redesign now, and the plain corporate a user sends is the redesign.
 
 MK Nov 2026
 """
@@ -89,7 +90,7 @@ def test_anything_near_it_is_still_refused(admin, db, value):
 
 # --- b) who it holds ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('other', ['corporate', 'modern', 'cloud', 'classic'])
+@pytest.mark.parametrize('other', ['modern', 'cloud', 'classic'])
 def test_a_held_user_cannot_leave_the_redesign(api, db, other):
     _pin(db, REDESIGN)
     alice = api.as_user(_person(db, 'alice', layout=REDESIGN))
@@ -117,11 +118,16 @@ def test_an_admin_is_exempt_unless_the_lock_says_so(api, db):
     assert (r.status_code, r.get_json().get('code')) == (403, 'UI_LOCKED')
 
 
-# --- c) a corporate lock is the classic one ----------------------------------------------------
+# --- c) a corporate lock is the redesign since 1.6 ----------------------------------------------
 
-def test_a_corporate_lock_still_refuses_the_redesign(api, db):
+def test_a_corporate_lock_pins_the_redesign(api, db):
     _pin(db, 'corporate')
     alice = api.as_user(_person(db, 'alice', layout='corporate'))
-    r = alice.put('/api/user/preferences', json={'ui_layout': REDESIGN})
+    assert alice.get('/api/interface/lock').get_json()['layout'] == REDESIGN
+    for sent in (REDESIGN, 'corporate'):
+        r = alice.put('/api/user/preferences', json={'ui_layout': sent})
+        assert r.status_code == 200, (sent, r.get_data(as_text=True))
+        assert db.get_user('alice')['ui_layout'] == REDESIGN
+    r = alice.put('/api/user/preferences', json={'ui_layout': 'modern'})
     assert (r.status_code, r.get_json().get('code')) == (403, 'UI_LOCKED')
-    assert db.get_user('alice')['ui_layout'] == 'corporate'
+    assert r.get_json()['lock']['layout'] == REDESIGN
