@@ -2152,7 +2152,7 @@ def test_the_admin_buttons_of_the_report_tabs_follow_the_flag(dash, component, f
 
 def test_automation_reports_and_settings_leave_acting_to_the_active(dash):
     """info: the acting controls haReadOnly reaches cheaply."""
-    auto = dash[dash.index("{automationSubTab === 'schedules' && ("):dash.index("{automationSubTab === 'snapshots' && (")]
+    auto = dash[dash.index("{automationSubTab === 'schedules' && !selectedCluster?.fed && ("):dash.index("{automationSubTab === 'snapshots' && (")]
     for opener in ("onClick={() => { setEditingSchedule(null); setShowScheduleModal(true); }}",
                    "setEditingAlert(null);  // #618", "onClick={() => setShowAffinityModal(true)}",
                    "onClick={() => { setEditingScript(null); setShowScriptModal(true); }}",
@@ -4503,7 +4503,7 @@ def test_a_console_entry_in_the_menu_asks_what_the_account_holds(dash):
     assert 'raw.filter(allows);' in menu and 'item.submenu.filter(allows);' in menu
     assert 'can(i.perm)' not in menu
     # a guest's entries ask its guest permissions, and a console entry there skips the standby rule too
-    guest = _block(dash, 'const guestAllows = (vm) => (i) => {', 'const buildContextMenuItems = ')
+    guest = _block(dash, 'const guestAllows = (vm, fallback = menuAllows) => (i) => {', 'const buildContextMenuItems = ')
     assert 'return has && (i.console || !haReadOnly || haReadPermission(i.perm));' in guest
     # only on a member that serves users are they in the menu at all; elsewhere the way to
     # the active stands in their place
