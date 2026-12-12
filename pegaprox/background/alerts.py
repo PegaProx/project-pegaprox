@@ -365,6 +365,10 @@ def check_and_send_alerts():
     # the backup scan of each cluster a Backup SLA rule watches, looked at once a pass however
     # many rules watch it (_backup_sla_current)
     sla_scans = {}
+    # MK Dec 2026 - and the guests of each cluster a VM rule watches, read once a pass and
+    # found by vmid. Each rule walked /cluster/resources of its own (3.8 MB and 0.1 s of hub
+    # CPU at 10k guests) and searched the list for one guest
+    guest_rows = {}
     logging.info(f"[AlertCheck] tick: {len(alerts_list)} alert(s), {len(cluster_managers)} cluster(s) loaded, recipients={len(recipients)}")
 
     for alert in alerts_list:
@@ -524,20 +528,24 @@ def check_and_send_alerts():
                 elif target_type == 'vm':
                     # MK: was `manager.get_resources()` which doesn't exist; the
                     # actual VM enumerator on PegaProxManager is get_vm_resources()
-                    fetch = getattr(manager, 'get_vm_resources', None)
-                    vms = fetch() if callable(fetch) else []
-                    for res in (vms or []):
-                        if str(res.get('vmid')) == str(target_id):
-                            if metric == 'cpu':
-                                current_value = res.get('cpu', 0) * 100
-                            elif metric == 'memory':
-                                if res.get('maxmem', 0) > 0:
-                                    current_value = (res.get('mem', 0) / res.get('maxmem', 1)) * 100
-                            elif metric == 'disk':
-                                if res.get('maxdisk', 0) > 0:
-                                    current_value = (res.get('disk', 0) / res.get('maxdisk', 1)) * 100
-                            target_name = res.get('name', target_id)
-                            break
+                    if cluster_id not in guest_rows:
+                        fetch = getattr(manager, 'get_vm_resources', None)
+                        vms = fetch() if callable(fetch) else []
+                        by_vmid = {}
+                        for res in (vms or []):
+                            by_vmid.setdefault(str(res.get('vmid')), res)
+                        guest_rows[cluster_id] = by_vmid
+                    res = guest_rows[cluster_id].get(str(target_id))
+                    if res is not None:
+                        if metric == 'cpu':
+                            current_value = res.get('cpu', 0) * 100
+                        elif metric == 'memory':
+                            if res.get('maxmem', 0) > 0:
+                                current_value = (res.get('mem', 0) / res.get('maxmem', 1)) * 100
+                        elif metric == 'disk':
+                            if res.get('maxdisk', 0) > 0:
+                                current_value = (res.get('disk', 0) / res.get('maxdisk', 1)) * 100
+                        target_name = res.get('name', target_id)
             except Exception as e:
                 logging.warning(f"[AlertCheck]   alert {alert_id} metric lookup raised: {e}")
                 _record_eval(alert_id, reason=f'metric lookup error: {e}',
