@@ -432,6 +432,19 @@ def test_nothing_moves_while_a_domain_node_runs_an_older_node_bundle(world, monk
     assert G.guard_vm(world.mgr, CID, 100, 'create') == 'skipped' and world.sent == []
 
 
+
+def test_a_node_the_last_look_could_not_read_holds_the_vms_back_too(world, monkeypatch):
+    # node2 was unreadable at the last look: it may still run scripts without the snippet
+    monkeypatch.setitem(H._cache, (CID, N.CLUSTER), {'scripts': {'node1': 16, 'node2': None, 'node3': 16}})
+    p = _plan(world)
+    assert p.facts['guard'] == [] and p.facts['left'] == [100, 102, 103]
+    (old,) = [i for i in p.items if i['code'] == 'scripts_outdated']
+    assert old['message'].startswith('node2 runs node scripts older than node bundle 16, or the last look')
+    assert G.guard_vm(world.mgr, CID, 100, 'create') == 'skipped' and world.sent == []
+    # a node missing from the look's map counts the same
+    monkeypatch.setitem(H._cache, (CID, N.CLUSTER), {'scripts': {'node1': 16, 'node3': 16}})
+    assert _plan(world).facts['left'] == [100, 102, 103]
+
 def test_a_storage_of_that_name_that_is_not_pegaproxs_is_refused(world):
     world.pve.storages.append(dict(SNIPPET_STORE, path='/mnt/pve/ocfsdata'))
     p = _plan(world)
