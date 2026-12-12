@@ -68,3 +68,17 @@ def test_a_login_that_works_leaves_no_failure(route, audits, guest):
     assert r.get_json()['ok'] is True
     assert not [e for e in audits if e[0][1] == 'vmware.guest_login.failed']
     assert all(PW not in _said(e) for e in audits)
+
+
+def test_the_session_is_closed_even_when_the_audit_fails(route, monkeypatch, guest):
+    closed = []
+    monkeypatch.setattr(guest, 'close', lambda self: closed.append(True))
+
+    def broken(*a, **k):
+        raise RuntimeError('audit store gone')
+    monkeypatch.setattr(route.module, 'log_audit', broken)
+    try:
+        route.admin.post(URL, json={'guest_user': 'Administrator', 'guest_password': PW})
+    except RuntimeError:
+        pass
+    assert closed == [True], 'the guest session stayed open'
