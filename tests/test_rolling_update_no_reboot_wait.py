@@ -13,6 +13,7 @@ import pegaprox.core.manager as mgrmod
 from pegaprox.core.manager import PegaProxManager, UpdateTask
 from pegaprox.models.tasks import UpdateTask as ModelUpdateTask
 from test_rolling_update_reboot_953 import _FastTime, _updating_manager  # noqa: F401
+import gevent
 
 NO_WAIT = {'status': 'running', 'wait_for_reboot': False, 'current_node': 'blade1'}
 WAITS = [{'status': 'running', 'wait_for_reboot': True, 'current_node': 'blade1'},
@@ -56,7 +57,7 @@ def test_the_task_waits_otherwise(monkeypatch, rolling):
 @pytest.mark.parametrize('rolling, waits', [(NO_WAIT, False)] + [(r, True) for r in WAITS])
 def test_an_xcpng_host_the_same(monkeypatch, rolling, waits):
     from pegaprox.core import xcpng
-    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: gevent.sleep(0))
     out = types.SimpleNamespace(read=lambda *a: b'', channel=types.SimpleNamespace(recv_exit_status=lambda: 0))
     ssh = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (None, out, out), close=lambda: None)
     asked = []

@@ -25,6 +25,7 @@ import requests
 
 import pegaprox.core.v2p as v2p
 import pegaprox.core.xhm as xhm
+import gevent
 
 VMID = 900
 UPID = 'UPID:pve-a:0000ABCD:0001F00D:6729A000:qmcreate:900:root@pam:'
@@ -282,7 +283,7 @@ def _common(monkeypatch, node, pve):
     monkeypatch.setattr(xhm, '_next_pve_vmid', lambda mgr: VMID)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **kw: node)
     monkeypatch.setattr(xhm, 'ssh_password_to', lambda mgr, host: 'pw')
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     monkeypatch.setattr(v2p, '_pve_node_exec', _ceph_storage_config)
 
 

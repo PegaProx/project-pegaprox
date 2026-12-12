@@ -15,6 +15,7 @@ import pytest
 
 from _multipath_node import _Chan, _File
 from pegaprox.utils.ssh import login_uid
+import gevent
 
 # longer than the 64 bytes the QNetd host kept of the answer
 BANNER = ('Welcome to pve1, a node of the storage cluster.\n'
@@ -129,7 +130,7 @@ def test_the_node_update_and_its_reboot_run_without_sudo_as_root(monkeypatch, an
 @pytest.mark.parametrize('answer, root', ANSWERS)
 def test_the_node_reboot_runs_without_sudo_as_root(api, seed, monkeypatch, answer, root):
     import pegaprox.api.vms as vms_api
-    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(vms_api.time, 'sleep', lambda s: gevent.sleep(0))
     client = _Login(answer)
     m = api.make_fake_manager('c1')
     m.nodes_in_maintenance = {'pve1': types.SimpleNamespace(status='completed')}

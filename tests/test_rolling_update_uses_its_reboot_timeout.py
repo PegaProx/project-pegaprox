@@ -14,6 +14,7 @@ import pegaprox.core.manager as mgrmod
 from pegaprox.core.manager import PegaProxManager, UpdateTask
 from pegaprox.models.tasks import UpdateTask as ModelUpdateTask
 from test_rolling_update_reboot_953 import _FastTime, _updating_manager  # noqa: F401
+import gevent
 
 
 @pytest.mark.parametrize('rolling, expected', [
@@ -114,7 +115,7 @@ def test_a_stuck_install_still_times_out(api, seed, monkeypatch):
                                               ({'status': 'completed', 'reboot_timeout': 60}, 300), ({}, 300)])
 def test_an_xcpng_host_waits_as_long_as_the_run_says(monkeypatch, rolling, expected):
     from pegaprox.core import xcpng
-    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xcpng.time, 'sleep', lambda s: gevent.sleep(0))
     out = types.SimpleNamespace(read=lambda *a: b'', channel=types.SimpleNamespace(recv_exit_status=lambda: 0))
     ssh = types.SimpleNamespace(exec_command=lambda cmd, timeout=None: (None, out, out), close=lambda: None)
     asked = []

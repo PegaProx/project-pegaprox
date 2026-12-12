@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import pegaprox.core.xhm as xhm
+import gevent
 
 VOLS = [{'index': 0, 'vol_id': 'store:vm-200-disk-0'}, {'index': 1, 'vol_id': 'store:vm-200-disk-1'}]
 UPID = 'UPID:pve1:0000ABCD:0001F00D:6729A000:qmcreate:200:root@pam:'
@@ -295,7 +296,7 @@ def _pve_to_xcpng(monkeypatch):
     monkeypatch.setattr(xhm, 'ssh_password_for', lambda c: 'pw')
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: _PveShell())
     monkeypatch.setattr(xhm.ha_transport, 'http', upload)
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     task = xhm.XHMigrationTask('b0c4a7e1', 'pve_to_xcpng', 'pve1', 'pve-a', '100', 'xcp1', '', 'sr1',
                                config={'remove_source': True, 'start_after': True})
     xhm._run_pve_to_xcpng(task)

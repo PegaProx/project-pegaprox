@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pegaprox.core.manager as mm
 from pegaprox.core.manager import PegaProxManager
 from pegaprox.models.tasks import UpdateTask
+import gevent
 
 
 def _ssh():
@@ -18,7 +19,7 @@ def _ssh():
 
 
 def _mgr(monkeypatch):
-    monkeypatch.setattr(mm.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(mm.time, 'sleep', lambda s: gevent.sleep(0))
     monkeypatch.setattr(mm, '_read_capped', lambda s, *a, **k: '0')
     m = PegaProxManager.__new__(PegaProxManager)
     m.logger = MagicMock()
