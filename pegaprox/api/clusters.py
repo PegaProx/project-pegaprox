@@ -25,7 +25,7 @@ from pegaprox.utils.sanitization import sanitize_log_message as _sl  # CWE-117
 from pegaprox.utils.rbac import (
     invalidate_tenants_cache,
     has_permission, get_user_clusters, filter_clusters_for_user,
-    user_can_access_vm, invalidate_pool_cache, get_vm_acls,
+    user_can_access_vm, invalidate_pool_cache, user_vm_access,
 )
 from pegaprox.utils.realtime import broadcast_sse, broadcast_update, push_immediate_update
 from pegaprox.core.config import load_config, save_config
@@ -2527,7 +2527,7 @@ def get_cluster_resources(cluster_id):
     # portal-only user querying /resources directly saw every VM + template. Route pool-scoped
     # callers, like non-owners, through the same per-VM user_can_access_vm check (which confines
     # them to exactly their ACL + pool VMs), so the list matches per-VM access. Pure operators with no
-    # pool/ACL grant keep the restrictive tenant-owner listing below unchanged.
+    # pool/ACL grant keep the tenant-owner listing below.
     # sec (private disclosure Sep 2026): this predicate was open-coded here as
     # `(not owner) or user_has_any_pool_access(...)`, which asks about POOL grants only. A caller
     # whose tenant OWNS the cluster and who is confined by a VM-ACL instead of a pool has neither
@@ -2549,35 +2549,14 @@ def get_cluster_resources(cluster_id):
                 continue
         return jsonify(filtered)
 
-    # LW: Filter VMs based on ACLs - only show VMs user can access (tenant-owner, restrictive listing)
-    acls = get_vm_acls()
-    cluster_acls = acls.get(cluster_id, {})
-
-    # if no ACLs defined for this cluster, check if user has general vm.view permission
-    if not cluster_acls:
-        if has_permission(user, 'vm.view'):
-            return _whole_list_answer(cluster_id, all_resources, snapshot)
-        else:
-            return jsonify([])  # no vm.view permission and no ACLs
-
-    # filter resources - show VMs user has ACL access to OR general vm.view permission
-    filtered = []
-    has_general_view = has_permission(user, 'vm.view')
-
-    for vm in all_resources:
-        vmid = str(vm.get('vmid', ''))
-        vm_acl = cluster_acls.get(vmid, {})
-
-        if vm_acl:
-            # VM has specific ACL - check if user is in whitelist
-            allowed_users = vm_acl.get('users', [])
-            if user['username'] in allowed_users or '*' in allowed_users:
-                filtered.append(vm)
-        elif has_general_view:
-            # No specific ACL but user has general view permission
-            filtered.append(vm)
-
-    return jsonify(filtered)
+    # MK Dec 2026 - an ACL row grants, it hides nothing. This branch listed a guest with a row
+    # only to the accounts the row names, so the tenant's own operators lost it here while
+    # GET /vms, the per-VM routes and the resources stream showed it to them. The same answer
+    # as the stream now: what the role or a grant lets this caller view.
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
+    if getattr(may_view, 'everything', False):
+        return _whole_list_answer(cluster_id, all_resources, snapshot)
+    return jsonify([vm for vm in all_resources if may_view(vm.get('vmid'), vm.get('type'))])
 
 # NS: Feb 2026 - SECURITY: explicit allowlist prevents mass assignment attacks
 # Password/key changes must go through dedicated endpoints with their own auth

@@ -5,8 +5,8 @@
 # require_auth(perms) -> check_cluster_access (403) -> 404 gate -> manager sequence,
 # so every authz decision is asserted exactly as a browser / attacker would get it.
 #
-# Focus (per the task): the RESTRICTIVE /resources list (hides ACL-restricted VMs
-# from non-whitelisted users, unlike the additive per-VM routes), cluster status /
+# Focus (per the task): the /resources list (as additive as the per-VM routes since
+# Dec 2026, an ACL row confines its own holder only), cluster status /
 # summary reads, add / remove / edit cluster (admin-only perms -> non-admin 403),
 # excluded-VM add / remove, and HA remove.
 #
@@ -49,8 +49,8 @@ def _real_config(**overrides):
 
 
 # ===========================================================================
-# /resources — the RESTRICTIVE list. Admin sees everything; a non-whitelisted
-# same-tenant role user sees a FILTERED list (ACL-restricted VMs hidden).
+# /resources. Admin sees everything; a same-tenant role user sees what the role
+# views, an ACL row for someone else hides nothing; an ACL holder sees its row.
 # ===========================================================================
 
 RES_ROUTE = '/api/clusters/cluster_1/resources'
@@ -82,22 +82,37 @@ def test_resources_admin_sees_all_vms_200(api, seed):
     assert vmids == [100, 101]
 
 
-def test_resources_restricted_user_gets_filtered_list_200(api, seed):
+def test_resources_an_acl_row_for_someone_else_hides_nothing_200(api, seed):
     """A same-tenant 'user' (has vm.view) reaches cluster_1 at the cluster level.
-    VM 100 carries an ACL that whitelists only someone else -> hidden. VM 101 has
-    no ACL -> visible via the general vm.view fallback. This is the RESTRICTIVE
-    behaviour of /resources (per-VM routes are additive; this list is not)."""
+    VM 100 carries an ACL that names only someone else. This list used to hide it from
+    carol, while GET /vms, the per-VM routes and the resources stream all gave it to her:
+    an ACL row grants, it does not take away what her role sees (MK Dec 2026)."""
     seed.tenant('tenant_x', clusters=['cluster_1'])          # owns cluster_1
     carol = seed.user('carol', role='user', tenant_id='tenant_x')
-    seed.vm_acl('cluster_1', 100, users=['someone_else'])    # carol NOT whitelisted
+    seed.vm_acl('cluster_1', 100, users=['someone_else'])    # carol NOT named
     api.set_manager('cluster_1', _resources_manager(api))
 
     resp = api.as_user(carol).get(RES_ROUTE)
     assert resp.status_code == 200, resp.get_data(as_text=True)
     body = resp.get_json()
-    vmids = [v['vmid'] for v in body]
-    assert 101 in vmids           # no-ACL VM stays (general vm.view)
-    assert 100 not in vmids       # ACL VM hidden from non-whitelisted user
+    assert sorted(v['vmid'] for v in body) == [100, 101]
+
+
+def test_resources_a_role_without_vm_view_lists_only_its_acl_row_200(api, seed):
+    """The other half: a role that cannot view guests gets the one its ACL row names, and
+    nothing a row for someone else names."""
+    from pegaprox.utils import rbac
+    seed.tenant('tenant_x', clusters=['cluster_1'])
+    rbac.save_custom_roles({'global': {}, 'tenants': {'tenant_x': {
+        'blind': {'name': 'blind', 'permissions': ['cluster.view']}}}})
+    rbac.invalidate_roles_cache()
+    dora = seed.user('dora', role='blind', tenant_id='tenant_x')
+    erin = seed.user('erin', role='blind', tenant_id='tenant_x')
+    seed.vm_acl('cluster_1', 100, users=['dora'])
+    api.set_manager('cluster_1', _resources_manager(api))
+
+    assert sorted(v['vmid'] for v in api.as_user(dora).get(RES_ROUTE).get_json()) == [100]
+    assert api.as_user(erin).get(RES_ROUTE).get_json() == []
 
 
 def test_resources_whitelisted_user_is_confined_to_their_acl_200(api, seed):

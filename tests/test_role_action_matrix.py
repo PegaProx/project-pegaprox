@@ -111,8 +111,7 @@ ALL, POOL_, ACL, TENANT = 'all', 'pool', 'acl', 'tenant'
 # what the list answers hold, by the symbol the table uses
 LISTED = {
     'vms_list':        {ALL: {100, 101, 102, 103}, POOL_: {100, 102}, ACL: {101}},
-    'resources':       {ALL: {100, 101, 102, 103}, POOL_: {100, 102}, ACL: {101},
-                        'all but 101': {100, 102, 103}},
+    'resources':       {ALL: {100, 101, 102, 103}, POOL_: {100, 102}, ACL: {101}},
     'nodes_list':      {ALL: {'pve1', 'pve2'}, ACL: {'pve1'}},
     'storage_content': {ALL: {100, 101, 103, None}, POOL_: {100, None}, ACL: {101, None}},
     'tasks':           {ALL: {100, 101, 102, 103, None}, POOL_: {100, 102}, ACL: {101}},
@@ -172,9 +171,6 @@ EXPECTED = {
 
 _ROLE_GATE = ("the route asks the account's own role for {perm} before the per-VM check, and a "
               "{role} role has none: the {grant} it holds on the guest is never asked")
-_HIDDEN = ("the unconfined branch of GET /resources still lists an ACL'd guest only to the "
-           "accounts its row names, while rbac (ACL rows are additive grants), GET /vms, the "
-           "per-VM routes and the resources stream all show it to the tenant's own accounts")
 _HANDED_BACK = ("the ACL row hands back what the account's own denial takes away on the routes "
                 "that ask the per-VM gate alone (power, console); the snapshot routes ask the "
                 "role first and keep the denial. rbac: an addition never un-forbids")
@@ -186,8 +182,6 @@ def _gate(perm, role, grant):
 
 # (action, role): (what the code answers today, why that is not the model)
 KNOWN_GAPS = {
-    **{('resources', r): ('all but 101', _HIDDEN)
-       for r in ('tadmin', 'ladmin', 'operator', 'viewer', 'denied', 'backup_op')},
     ('vm_delete', 'pool_admin'): _gate('vm.delete', 'user', 'pool grant pool.admin'),
     **{(a, 'pool_viewer'): _gate(perm, 'viewer', f'pool grant {grant}') for a, perm, grant in (
         ('snapshot_create', 'vm.snapshot', 'vm.snapshot'),
