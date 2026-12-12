@@ -4500,8 +4500,11 @@ def test_a_console_entry_in_the_menu_asks_what_the_account_holds(dash):
     assert spice[:spice.index('\n')].endswith('disabled: !isRunning, console: true }] : []),')
     assert len(re.findall(r'console: true', raw)) == 3
     menu = _block(dash, 'const buildContextMenuItems = ', 'while (out.length')
-    assert '.filter(menuAllows);' in menu and 'item.submenu.filter(menuAllows);' in menu
+    assert 'raw.filter(allows);' in menu and 'item.submenu.filter(allows);' in menu
     assert 'can(i.perm)' not in menu
+    # a guest's entries ask its guest permissions, and a console entry there skips the standby rule too
+    guest = _block(dash, 'const guestAllows = (vm) => (i) => {', 'const buildContextMenuItems = ')
+    assert 'return has && (i.console || !haReadOnly || haReadPermission(i.perm));' in guest
     # only on a member that serves users are they in the menu at all; elsewhere the way to
     # the active stands in their place
     assert "...(haConsolesElsewhere ? onActiveItems('node.shell', '', !online) : [" in raw

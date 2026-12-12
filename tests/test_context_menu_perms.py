@@ -41,8 +41,14 @@ def test_the_wrapper_filters_on_the_callers_permissions():
     assert 'const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));' in s
     menu = s[s.index('const buildContextMenuItems = (type, target) => {'):]
     menu = menu[:menu.index('return out;')]
-    assert '.filter(menuAllows);' in menu, 'entries are no longer filtered'
-    assert 'item.submenu.filter(menuAllows);' in menu, 'submenu entries are no longer filtered'
+    # a guest's entries ask what the account may do on that guest (MK Dec 2026), the rest and a
+    # guest whose cluster has not answered yet the account's own list
+    assert "const allows = site ? siteAllows : type === 'vm' ? guestAllows(target) : menuAllows;" in menu
+    assert 'raw.filter(allows);' in menu, 'entries are no longer filtered'
+    assert 'item.submenu.filter(allows);' in menu, 'submenu entries are no longer filtered'
+    guest = s[s.index('const guestAllows = (vm) => (i) => {'):]
+    guest = guest[:guest.index('const buildContextMenuItems')]
+    assert 'if (!i.perm || i.beyond || !gp || !CR_GUEST_PERMS.includes(i.perm)) return menuAllows(i);' in guest
     # a submenu that loses all its children must not stay behind as a dead parent
     assert 'if (!sub.length) continue;' in s
 

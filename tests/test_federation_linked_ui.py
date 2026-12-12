@@ -430,8 +430,10 @@ def test_the_cluster_view_asks_the_site_that_leads_it():
     # a menu entry of another site's cluster, node, pool or guest asks that site's permissions
     menu = dash[dash.index('const buildContextMenuItems = (type, target) => {'):]
     menu = menu[:menu.index('return out;')]
-    assert 'const kept = site ? raw.filter(siteAllows) : raw.filter(menuAllows);' in menu
-    assert 'const sub = site ? item.submenu.filter(siteAllows) : item.submenu.filter(menuAllows);' in menu
+    # (a guest of this site asks its own guest permissions, the rest of this site the account's list)
+    assert "const allows = site ? siteAllows : type === 'vm' ? guestAllows(target) : menuAllows;" in menu
+    assert 'const kept = raw.filter(allows);' in menu
+    assert 'const sub = item.submenu.filter(allows);' in menu
 
 
 def test_a_migration_to_another_site_goes_through_the_federation():
