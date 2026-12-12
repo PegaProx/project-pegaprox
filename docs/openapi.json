@@ -39742,6 +39742,52 @@
         ]
       }
     },
+    "/api/clusters/{cluster_id}/alert-channels": {
+      "get": {
+        "operationId": "alerts.list_cluster_alert_channels_get",
+        "tags": [
+          "alerts"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The channels an alert rule of this cluster may name, masked as above.",
+        "description": "MK Dec 2026 - the site that leads a cluster stores and fires its rules, so the picker of\na rule asks here, a cluster route: for another site's cluster the federation relays it\nthere and the rule names that site's channels. This site's ids name nothing there, and\nan alert sent to them reached nobody.",
+        "parameters": [
+          {
+            "name": "cluster_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-permissions": [
+          "alert.manage"
+        ]
+      }
+    },
     "/api/alert-channels/{cid}": {
       "put": {
         "operationId": "alerts.update_alert_channel_put",
@@ -54144,7 +54190,7 @@
             "description": "Insufficient permissions"
           }
         },
-        "summary": "Switch the disaster recovery on or off: enrolled clusters, leases, adoption and takeover. Body {\"enabled\": bool}. Switching off is refused with 409 FED_DR_IN_USE while a cluster is enrolled here (or a copy of another site's is held) or a lease or promise is held, and with 409 FED_FORCED while PEGAPROX_FEDERATION_DR decides.",
+        "summary": "Switch the disaster recovery off: enrolled clusters, leases, adoption and takeover. Body {\"enabled\": bool}. Switching off is refused with 409 FED_DR_IN_USE while a cluster is enrolled here (or a copy of another site's is held) or a lease or promise is held, and with 409 FED_FORCED while PEGAPROX_FEDERATION_DR decides.",
         "requestBody": {
           "required": false,
           "content": {
@@ -54166,7 +54212,8 @@
         ],
         "x-pegaprox-roles": [
           "admin"
-        ]
+        ],
+        "description": "Switching it on is refused with 409 FED_DR_RETIRED: the federation is a linked mode, in\nwhich each site leads its own clusters and a site that is down makes its clusters\nunreachable, nothing more. An instance that has it on from an earlier release keeps it\nuntil its clusters are unenrolled and it is switched off."
       }
     },
     "/api/federation/clusters": {

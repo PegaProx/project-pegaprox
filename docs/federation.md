@@ -1,8 +1,8 @@
 # Federation: PegaProx instances at several sites
 
-> **Experimental.** The federation is new and off on every install until an admin
-> switches it on. Try it with test instances before you rely on it. Once an instance has
-> paired, it has to leave the federation before it can be switched off again.
+> The federation is off on every install until an admin switches it on. Once an instance
+> has paired, it has to leave the federation before it can be switched off again. Keep all
+> sites on the same PegaProx release.
 
 A federation joins up to four PegaProx instances, one per site. Each site keeps leading
 its own clusters; the federation adds these things on top:
@@ -18,20 +18,16 @@ its own clusters; the federation adds these things on top:
   (its home), and the other sites refuse the change. A mirrored account signs in at
   another site only after an admin there has mapped its tenant (and a custom role) onto
   one of that site.
-The rest is the **disaster recovery**, a part of its own that is off until an admin switches
-it on at every site ([Disaster recovery](#disaster-recovery)):
-
-- **Enrolled clusters are fenced.** With three or more sites, a Proxmox VE cluster you
-  enroll is written by PegaProx at its site only while a majority of the sites backs that
-  site's lease on it (what someone changes in Proxmox VE directly is not fenced); when the network splits, the side without the majority stops writing to it. With
-  two sites the owner writes on its own, and the other site takes a cluster over only when
-  an admin there confirms that the owner is down; if the owner was only cut off, both sites
-  write to it until they reach each other again (see [Two sites](#two-sites)).
-- **Clusters of a lost site can be taken over.** Every site holds a copy of every enrolled
-  cluster's row. When a site is gone, another one takes its clusters over: by majority
-  with three or more sites, by hand with two.
 - **One table of everything.** The Federation tab lists the clusters of every site for the
   admins, asked live at the site that leads them.
+
+A site that is down makes its clusters unreachable, nothing more: no other site takes them
+over, and nothing fails over between the sites. The disaster recovery an earlier release
+offered (enrolled clusters, leases, adoption and takeover) is no part of the federation any
+more. It cannot be switched on; an instance that has it on from then keeps it until its
+clusters are unenrolled, see [Disaster recovery](#disaster-recovery). The sections from
+[Enrolled clusters and leases](#enrolled-clusters-and-leases) to
+[Adopting a cluster](#adopting-a-cluster) describe it for those instances.
 
 Contents: [Switch it on](#switch-it-on) - [Pair two sites](#pair-two-sites) -
 [What pairing shares](#what-pairing-shares) - [Accounts of other sites](#accounts-of-other-sites) -
@@ -47,9 +43,10 @@ Contents: [Switch it on](#switch-it-on) - [Pair two sites](#pair-two-sites) -
 Open **Settings > Federation** as an admin who sees every cluster (an admin confined to a
 tenant or to some clusters does not get the tab). The card at the top is the switch.
 Switching on asks once more, then this instance creates its federation identity (an
-instance id and its keys) and starts two background jobs: the identity sync, every 60
-seconds, and the lease rounds, every 10 seconds. No restart is needed, and nothing is
-shared until you pair it with another instance.
+instance id and its keys) and starts its background job: the identity sync, every 60
+seconds. The lease loop of the disaster recovery starts with it and idles while that is
+off, which it always is on an instance that never had it. No restart is needed, and
+nothing is shared until you pair it with another instance.
 
 Behind the card is the server setting `federation_enabled` (off by default). It belongs to
 the whole deployment: on an HA group it travels to the standbys with the settings sync.
@@ -94,7 +91,10 @@ networks are fine; plain HTTP, redirects and cloud metadata addresses are refuse
 
 If the joining instance gets no answer (the network broke off right after the others had
 taken it in), join again with the same code: until it runs out, the code answers that
-same instance once more, and no other.
+same instance once more, and no other. A new code works as well: an instance that is in the
+member list already, with the same key, is not added a second time but gets the member list
+as it stands, and the code is spent on it. The joining instance waits up to 30 seconds for
+the answer, as the others vote on it first.
 
 Pairing, joining, removing, leaving, enrolling, releasing, unenrolling, adopting and taking
 over by hand all ask for the account password again, as the HA pairing does. An account
@@ -103,7 +103,23 @@ minutes instead. API tokens cannot do these steps.
 
 **Certificates.** With PegaProx's own self-signed certificate, the code carries its
 fingerprint and the other instances pin it. Behind a reverse proxy, or with a certificate
-from a CA, they check it against the CA as any HTTPS client does.
+from a CA, they check it against the CA as any HTTPS client does. A new certificate is
+announced to the members at the next sync (within a minute), over the pin they hold: a
+renewed self-signed one with its new fingerprint, a switch to a CA certificate or to a
+reverse proxy as no pin at all, after which they check this instance against the CA. Change
+it while the other sites are reachable; a member that missed the announcement reaches this
+instance again once it is repeated, which happens at every sync until each member took it.
+An instance whose certificate cannot be read at the moment announces nothing.
+
+**IP allow and block lists.** The members' calls to each other are signed, and the allow
+list of a site lets them through as it lets the calls of its HA group through (a member's
+address need not be listed, and listing it would open the whole UI and API to that
+address). The join of a pairing code has no signature yet and stays behind the list; a
+block list entry refuses a member's calls as well. A relayed request is judged by the
+leading site's lists on the address of the user, as the site the user works at saw it.
+The consoles of another site's guests and nodes connect from the address of the site the
+user works at: with an allow list at the leading site, list that address there, or open
+those consoles at the leading site.
 
 **Clocks.** Every call between members is signed with the sender's key and is valid for
 two minutes. Keep the clocks of all sites within that (NTP); a member whose clock is
@@ -279,6 +295,10 @@ another site. Consoles of other sites open from a signed-in session, not from a 
 recovery settings, installs on its nodes), PegaProx's own HA of the cluster, and the check of
 a transfer network against a second cluster. The cluster's settings, site recovery and
 plugins tabs are not shown for another site's cluster. The UI says so and links to that site.
+The schedules, scripts, templates, timeline and change windows of a cluster are kept and run
+at its site as well: in the view of another site's cluster those tabs say so and link there,
+and this site refuses a schedule for it (`409 FED_KEPT_THERE`). An alert rule of another
+site's cluster is stored and fired at that site, so the channels it offers are that site's.
 
 **Uploads** to another site's datastores work as to this site's: the file is written to this
 instance's disk first, its SHA-256 signed, and sent on; the leading site writes it to its own
@@ -329,7 +349,8 @@ topology, the world map (the location is set at the cluster's site), the guest l
 section of its own, filtered by the search and the status of the page) and the search in the
 header (guests by name or VMID; a query with a field such as `tag:` searches this site). The
 backup coverage, storage, Ceph and update overviews and the inventory export cover this
-site's clusters.
+site's clusters, and the all-clusters overview says so above them. The overview reads the
+guests of another site's cluster every 90 seconds, and not while the browser tab is hidden.
 
 **Consoles.** VM consoles, node shells and VM terminals of another site open here as well.
 This instance asks the leading site for a one-time console token as you, then opens that
@@ -339,7 +360,8 @@ users. Its consoles are reached at the same address as the rest of it, so nothin
 address has to be reachable between the sites. SPICE gives you the `.vv` file of that site, which
 works where your network reaches that site's Proxmox VE.
 
-**When a site gives you nothing,** its section says why: it does not answer, the federation
+**When a site gives you nothing,** its section says why: it does not answer (a reverse proxy
+in front of it that answers 502, 503 or 504 counts as no answer), the federation
 is off there, an admin there has not mapped your tenant and role yet, your account has not
 arrived there yet, it is disabled there, the site asks for a second factor you have not set
 up at your home, or the clocks of the two sites are more than two minutes apart.
@@ -364,24 +386,29 @@ leading site does not count it against that address. A call that finds its site'
 waits up to eight seconds for one, as the reads of a view come in a burst; then it is
 answered `429 FED_RELAY_BUSY`. A request body is at most
 10 MB (an upload up to the upload limit of the instance, 100 GB by default), an answer at
-most 16 MB. A write that gets no answer is never sent again: the UI says
+most 16 MB: a larger one is answered `502 FED_RELAY_TOO_LARGE`, and a write ran at that
+site all the same, so look there rather than send it again. A write that gets no answer is
+never sent again: the UI says
 it may have happened at that site, check its tasks there. A write that could not be sent at
 all (no connection to the site) is answered `503 FED_SITE_UNREACHABLE` and did not happen. A
-site that does not answer three times within 30 seconds is not called for 15 seconds; its
+site that does not answer three times within 30 seconds, or does not answer the list of its
+clusters at all (it took the connection and hangs), is not called for 15 seconds; its
 section in the sidebar says so until it answers again.
 
 ## Disaster recovery
 
-Enrolled clusters, leases, adoption and takeover are the federation's disaster recovery.
-It is **off by default** and has a switch of its own in the Federation tab; the linked mode
-works without it. `PEGAPROX_FEDERATION_DR=1` or `0` forces it where the service starts.
+Enrolled clusters, leases, adoption and takeover were the disaster recovery of an earlier
+release. They are **no part of the federation** any more: each site leads its own clusters,
+and a site that is down makes its clusters unreachable, nothing more. The disaster recovery
+cannot be switched on (`409 FED_DR_RETIRED`), and the Federation tab shows its card only on
+an instance that has it on from that release, to wind it down there: unenroll the clusters
+enrolled here, then switch it off. `PEGAPROX_FEDERATION_DR=1` or `0` still forces it where the
+service starts, for such an instance only.
 
-- Switch it on at **every** site before a cluster is enrolled: an enroll is refused while a
-  site has it off or does not answer (`409 FED_DR_OFF_AT`).
 - While it is off, nothing of it runs: no lease rounds, no copies of other sites' clusters,
   no adoption or takeover, and every write to a cluster nobody enrolled goes out without a
-  lease check (a cluster still enrolled is not written to). The routes of this section
-  answer `409 FED_DR_OFF`.
+  lease check (a cluster still enrolled is not written to). The routes of the following
+  sections answer `409 FED_DR_OFF`.
 - An instance that enrolled clusters before the switch existed keeps it on after the
   update; every other instance starts with it off.
 - It switches off only while no cluster is enrolled here, no copy of another site's
@@ -594,7 +621,11 @@ the members took it. When fewer confirm, the change is refused with `FED_NO_QUOR
 nothing changes on the instance that made it; a member that took it anyway goes back to
 the list the others hold at a later sync, once the members of the list before the change
 that answer with another list are a majority of it. A confirmation that got lost does not
-undo a change a majority took: the instance that made it takes it over from the others.
+undo a change a majority took: the instance that made it takes it over from the others. A
+member that missed its own removal (its leave whose answer got lost, or a removal while it
+was down) lets go once one member answers it `410 FED_REMOVED` from a later member list than
+its own, two sites included; a removal of the other site as gone for good then says so
+(`FED_REMOVED_THERE`).
 One change runs at a time: on one instance a second change is refused with `FED_BUSY`
 while the first is under way, and a member that keeps the lock on the member list for
 more than 30 seconds is made to wait, so it cannot block its own removal.
@@ -672,13 +703,10 @@ federation:
 
 - **Four sites** at most, this instance included. The tab offers a pairing code while
   one more site fits.
-- **Two sites** before a cluster can be enrolled. With two, a cluster of a site that is down
-  is taken over by hand.
-- **Proxmox VE clusters only** under leases.
 - **100 clusters per site** in the admins' table of the Federation tab; for a site with
   more, the tab says how many are not listed. The sidebar lists up to 1000 per site.
-- **Experimental**: the protocol may still change between releases. Keep all sites on the
-  same PegaProx version.
+- **One release**: keep all sites on the same PegaProx version. The sites do not
+  negotiate a protocol version with each other.
 
 ## Switch it off
 
@@ -722,7 +750,7 @@ need the password, as listed above, refuse API tokens. All of them are in `docs/
 |---|---|
 | `GET /api/federation/status` | the switch (`enabled`, `forced`, `can_disable`, `disable_blockers`), and while on this instance and its members |
 | `POST /api/federation/switch` | `{"enabled": true}` or `false` |
-| `POST /api/federation/dr` | disaster recovery on or off (`{"enabled": true}`), its state in the status as `dr` |
+| `POST /api/federation/dr` | disaster recovery off (`{"enabled": false}`), its state in the status as `dr`; switching it on is refused with `409 FED_DR_RETIRED` |
 | `GET /api/federation/linked` | the other sites with the clusters the caller may see there, and the caller's permissions there; any signed-in account, an API token with a built-in role |
 | `/api/clusters/<id>~<site>/...` | any cluster route that crosses, for a cluster of another site: `<id>` its id there, `<site>` that site's instance id |
 | `POST /api/federation/migrate` | move a guest to or from another site's cluster, body as `POST /api/cross-cluster-migrate` takes it |
@@ -749,6 +777,18 @@ control call never passes as a relayed one, nor the other way round.
 |---|---|
 | `FED_DISABLED` | the federation is switched off on that instance |
 | `FED_DR_OFF`, `FED_DR_OFF_AT`, `FED_DR_IN_USE` | disaster recovery is off here, off at another site, or still holds clusters and cannot switch off |
+| `FED_DR_RETIRED` | disaster recovery is no part of the federation any more and cannot be switched on |
+| `FED_SITE_OFF` | `503`: the federation is switched off at the site that leads the cluster |
+| `FED_SITE_SWITCHING` | `503`: the site that leads the cluster is switching over in its HA group; try again in a moment |
+| `FED_RELAY_TOO_LARGE` | `502`: the answer of the site that leads the cluster is larger than 16 MB (a write ran there all the same; look there); `413`/`414`: the request or its envelope is too large to relay |
+| `FED_RELAY_REFUSED` | `502`: the site that leads the cluster refused the request before any check of the federation ran there (an unsigned refusal, such as its own IP block list) |
+| `FED_RELAY_REDIRECT`, `FED_RELAY_TYPE` | `502`: the site answered with a redirect, or with content this site does not pass on (HTML, SVG) |
+| `FED_REMOVED` | `410`: the other site no longer counts this site as a member |
+| `FED_REMOVED_THERE` | removing a site as gone for good: that site had taken this instance out already, and this instance left the federation; pair it again to rejoin |
+| `FED_UNKNOWN_SITE`, `FED_RELAY_CHAIN` | `404`: the cluster id names no site of this federation; `400`: a relayed request is not relayed again |
+| `FED_KEPT_THERE` | `409`: a schedule for another site's cluster; it is kept and run at that site |
+| `FED_NO_KEY` | adopting or taking over a cluster without the federation key of its owner (disaster recovery only); the tab offers to go ahead without the credentials |
+| `FED_SIGN_IN_REFUSED` | the home refused the password or the code of a sign-in at another site |
 | `FED_RELAY_RULE` | this step of another site's cluster is done at that site; the answer names it |
 | `FED_RELAY_UNMAPPED`, `FED_RELAY_SYNCING`, `FED_RELAY_DISABLED`, `FED_RELAY_MFA` | the site that leads the cluster has not mapped your account yet, has not received it yet, has it disabled, or asks for a second factor you set up at your home |
 | `FED_RELAY_WRONG_HOME`, `FED_HOME_ELSEWHERE` | an account of another site works on other sites' clusters only when it signed in here through its home; sign in again, or work from the home |
