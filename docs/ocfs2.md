@@ -322,7 +322,12 @@ could change it there and have every node run it. At the start of the VM the sni
 VM read-only and takes `flock` on it, waiting at most 10 s per image, and only then lets the
 start go on. Where another node holds an image, the start is refused and the task log names
 the images; HA tries again (the status wants a `max_restart` of 2 or more on the datastores
-already). The holder keeps the images while the VM runs here and lets go once its QEMU is gone,
+already). Proxmox VE answers the start before that, with its task: PegaProx audits a start it
+sends as `vm.start_requested`, follows the task, and audits a refused one as
+`vm.start_refused` (a warning) with the guard's line, for whoever asked for it (a user, a
+schedule, the start of every guest of a node, its own HA recovery, a failover of a site, the
+guest recovery of the datastores); another failed start as `vm.start_failed` with the end of
+the task. The task list shows the failed task, and the live view gets the guest's state again. The holder keeps the images while the VM runs here and lets go once its QEMU is gone,
 or did not come up within 60 s; it reads the disks of the VM every 30 s and takes one plugged in
 later. Its `flock` does not get in the way of QEMU's own locks.
 
@@ -360,7 +365,9 @@ is refused (`vm_start_guard_storage`): it is not PegaProx's. Only root may set a
 PegaProx sets it over its node login (`qm set --hookscript` with the digest of the config it
 read), and the node first checks that `pvesm path` leads the volume to its own copy; never with
 the API token. A VM PegaProx creates, clones (also by Fast clone), imports or moves onto a
-datastore gets it by itself once the task ended, while both switches are on.
+datastore gets it by itself once the task ended, while both switches are on; the storage
+`pegaprox-snippets` comes with it where it is missing, audited as **Guard VM starts** audits it
+(`ocfs2.vm.guard`).
 
 Node bundle 15 kept the snippet on the datastores, `<storeid>:snippets/pegaprox-ocfs2-vmlock.sh`,
 and let their storages take `snippets` for it. A VM that still names such a copy is listed
@@ -2181,7 +2188,7 @@ critical links to its runbook.
 | `maint_node_out` | info | A node is out of its domain for maintenance. | [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
 | `min_size_drift` | warning | A node keeps another size of a datastore than PegaProx. | Grow puts it in line. [Grow a datastore](#grow-a-datastore) |
 | `mixed_kernel_series` | warning | The nodes run different kernel series. | Finish the update. [Maintenance, reboots and rolling updates](#maintenance-reboots-and-rolling-updates) |
-| `mixed_pve_versions` | warning | The nodes run different Proxmox VE versions. | [Mixed Proxmox VE versions and HA](#mixed-proxmox-ve-versions-and-ha). |
+| `mixed_pve_versions` | warning | The nodes run different Proxmox VE versions: live migration to the older ones is refused, and a guest that ran on 9.2.33 or newer moves to a node below that not even offline. | [Mixed Proxmox VE versions and HA](#mixed-proxmox-ve-versions-and-ha). |
 | `mp_alua_mixed_group` | warning | A path group mixes optimized and non-optimized paths. | Use the device entry of the array (`path_grouping_policy group_by_prio`). |
 | `mp_differs_from_array` | info | multipath runs otherwise than the array's device entry asks. | Compare multipath.conf with the device entry. |
 | `mp_failback_manual` | info | Path groups fail back by hand only. | Set `failback immediate` if the array allows it. |
@@ -2248,7 +2255,7 @@ critical links to its runbook.
 | `vm_start_hookscript_on_datastore` | warning | VMs run the hookscript of the VM start guard from a datastore, where node bundle 15 put it. Root runs it at every start on every node, and a host that has the LUN outside the cluster can change it there. | **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `vm_start_own_hookscript` | info | VMs with disks on the datastores have a hookscript of their own and are not guarded. | Call the guard from that hookscript ([The VM start guard](#the-vm-start-guard)). |
 | `vm_start_snippet_missing` | warning | On a node of node bundle 16 the hookscript snippet is not in `/var/lib/pegaprox-ocfs2/hookscripts/snippets/`, or is not the one of its node scripts: a guarded VM does not start there. | The reconcile writes it every minute; look at the journal of `pegaprox-ocfs2-vmlock.service` on that node. |
-| `vm_start_unguarded` | warning | VMs with disks on the datastores run without the hookscript of the VM start guard: their node holds their disks, but a start on another node is not refused. | **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
+| `vm_start_unguarded` | warning | VMs with disks on the datastores run without the hookscript of the VM start guard, so a start on another node is not refused. The text says for each whether the holder of its node holds its disks, or its node runs node scripts older than node bundle 16 (or ones the last look could not read), where nothing holds them. | **Update node scripts** where they are older, then **Guard VM starts** ([The VM start guard](#the-vm-start-guard)). |
 | `volume_chain_needs_pve9` | warning | A storage with volume chains is offered on a node below Proxmox VE 9. | Update that node, or limit the storage. |
 | `volumes_without_guest` | info | Volumes on the datastores belong to no guest. | Delete them if nobody needs them. |
 <!-- /status-codes -->
@@ -3408,6 +3415,15 @@ With one node on an older Proxmox VE, HA moved a guest with a node preference ba
 node in a loop: the migration was refused, the guest started where it was, and HA tried
 again. The status warns about mixed versions (`mixed_pve_versions`). Finish an update on
 every node.
+
+From pve-manager 9.2.33 on a guest that ran on such a node keeps a guest identity, and
+Proxmox VE moves it to a node below 9.2.33 neither live nor offline: in the lab a stopped VM
+that had run on a 9.3.1 node was refused on its way back to a 9.2.25 node with "keeping the
+guest identity requires 9.2.33 or newer - upgrade the node first", and HA cannot place it on
+such a node either. The status names those nodes (`mixed_pve_versions`), the migrate dialog
+names each node a guest cannot move to and keeps the move from being sent there
+(`refused_targets` of `GET .../vms/<node>/<type>/<vmid>/migrate-check`), and the migration
+preflight blocks it (`guest_identity`). Update the older nodes first.
 
 ### Extra iSCSI interfaces break Proxmox VE iSCSI storages
 
