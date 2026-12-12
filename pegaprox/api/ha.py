@@ -1769,6 +1769,8 @@ def create_witness_code():
     url = _https_url(data.get('url'))
     if not url:
         return jsonify({'error': 'Enter the https:// address the witness will use to reach this instance'}), 400
+    if ha_vip.names_vip(url):
+        return jsonify({'code': 'HA_VIP_URL', 'error': ha.VIP_PAIR_ERROR}), 400
     site = data.get('site', '')
     if not isinstance(site, str) or len(site.strip()) > ha_vote.SITE_MAX:
         return jsonify({'error': f'site is a label of up to {ha_vote.SITE_MAX} characters'}), 400

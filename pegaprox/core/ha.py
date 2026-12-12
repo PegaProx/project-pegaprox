@@ -11257,6 +11257,10 @@ def create_witness_code(own_url, fingerprint, site=''):
             logging.warning(f"[HA] could not ask the members before pairing a witness: {e}")
     with _lock:
         st = _load()
+        # the witness keeps this URL as the leader's: the virtual IP moves with the lead, so
+        # after a failover it would reach the new leader under the old one's name
+        if _vip('names_vip', own_url, st):
+            raise HaError(VIP_PAIR_ERROR)
         why = witness_refusal(st)
         if why:
             raise HaError(why)

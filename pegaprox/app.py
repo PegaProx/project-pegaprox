@@ -3474,14 +3474,16 @@ def _start_gevent_server(app, bind_host, port, ssl_context, domain, workers):
             spawn(lambda srv=extra_server: srv.stop(timeout=2))
         spawn(lambda: http_server.stop(timeout=10))
 
+    # MK Dec 2026 - the group's virtual IP (core/ha_vip.py; off until an admin sets one),
+    # started before the handlers: starting it yields to the hub, and a stop() that a
+    # SIGTERM queued in that gap would be undone when serve_forever binds its listener
+    from pegaprox.core import ha_vip
+    ha_vip.start()
+
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
     print("SSL/WebSocket errors (bots, scanners, disconnects) are suppressed")
-    # MK Dec 2026 - the group's virtual IP, once the listeners are bound: an address that
-    # moves here should find the port open (core/ha_vip.py; off until an admin sets one)
-    from pegaprox.core import ha_vip
-    ha_vip.start()
     http_server.serve_forever()
     # MK Nov 2026 - consoles, SSE streams and idle connections left the pool, so the stop()
     # above did not end them; they end here, as when their clients go away

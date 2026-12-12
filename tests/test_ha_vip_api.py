@@ -485,6 +485,22 @@ def test_a_pairing_code_for_the_virtual_ip_is_refused(man, seed):
     assert r.status_code == 200
 
 
+def test_a_witness_code_for_the_virtual_ip_is_refused(man, seed):
+    """The witness keeps the URL of its code as the leader's address. The virtual IP moves with
+    the lead, so after a failover it would reach the new leader under the old one's name."""
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP, 'hostname': 'pegaprox.example.com'}).status_code == 200
+    for url in (f'https://{VIP}:5000', 'https://pegaprox.example.com:5000'):
+        with man.g.at('a'):
+            r = _post(man.admin, '/api/ha/witness/pairing-code', {'url': url, 'user_password': ADMIN_PW})
+        assert r.status_code == 400 and r.get_json()['code'] == 'HA_VIP_URL', r.data
+        # and where the code is made, for a virtual IP saved after the route looked
+        with man.g.at('a'):
+            with pytest.raises(ha.HaError) as e:
+                ha.create_witness_code(url, '')
+        assert ha.VIP_PAIR_ERROR in str(e.value)
+
+
 def test_the_pairing_code_and_the_virtual_ip_are_told_apart_under_the_lock(man, seed):
     """The route looks before its password check and the confirm, which wait: what was saved
     meanwhile is seen where the code is made, and the other way round."""

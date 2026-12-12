@@ -867,9 +867,11 @@ def test_the_signal_handler_gives_it_up_before_it_stops_the_servers():
     handler = next(n for n in ast.walk(server) if isinstance(n, ast.FunctionDef) and n.name == 'signal_handler')
     release, stop = _order(handler, ['ha_vip.release_now', 'spawn'])
     assert release < stop
-    # and the runtime starts once the listeners are bound, right before serving
-    start, serve = _order(server, ['ha_vip.start', 'http_server.serve_forever'])
-    assert start < serve
+    # and the runtime starts before the handlers go in, and before serving: starting it
+    # yields to the hub, and a stop() a SIGTERM queued in that gap would be undone when
+    # serve_forever binds its listener
+    start, sig, serve = _order(server, ['ha_vip.start', 'signal.signal', 'http_server.serve_forever'])
+    assert start < sig < serve
 
 
 def test_the_start_cleans_up_right_after_the_lock_of_the_config_directory():
