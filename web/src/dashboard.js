@@ -15770,7 +15770,12 @@
             const [clusterAlerts, setClusterAlerts] = useState([]);
             const [showAlertModal, setShowAlertModal] = useState(false);
             // NS Apr 2026 #213 — channels loaded lazily when modal opens
-            const [alertChannels, setAlertChannels] = useState([]);
+            // LW Dec 2026 - kept with the cluster they were asked for (see loadAlertChannels): the dialog
+            // offers the channels of the selected cluster, never those another one answered with
+            const [alertChannelsOf, setAlertChannelsOf] = useState({ cid: null, list: [], wait: false });
+            const alertChannelsAsk = useRef(0);
+            const alertChannelsMine = !!alertChannelsOf.cid && alertChannelsOf.cid === selectedCluster?.id;
+            const alertChannels = alertChannelsMine ? alertChannelsOf.list : [];
             const [pickedChannels, setPickedChannels] = useState(['email']);
             const [activeAlerts, setActiveAlerts] = useState([]);  // NS #501 — firing incidents
             const [activeAlertsAway, setActiveAlertsAway] = useState(false);  // kept by the leader only (#625)
@@ -17792,16 +17797,32 @@
 
             // the channels a rule of the selected cluster may name. LW Dec 2026 - asked as a route of that
             // cluster: the site that leads it stores and fires the rule, so another site's cluster gets
-            // that site's channels through the relay (this site's ids name nothing there)
+            // that site's channels through the relay (this site's ids name nothing there).
+            // Each opening asks anew and counts its ask. An answer or a failure for a dialog closed since,
+            // or for an earlier opening, changes nothing: a slow site's late answer replaced the channels
+            // of the cluster the dialog was opened for next, and a rule saved with one of its ids was
+            // stored and never delivered (no channel of that id where the rule fires)
             const loadAlertChannels = async () => {
-                const cid = selectedClusterRef.current?.id;
+                const cid = selectedClusterRef.current?.id || null;
+                const ask = ++alertChannelsAsk.current;
+                setAlertChannelsOf({ cid, list: [], wait: !!cid });
                 if (!cid) return;
+                let list = [];
                 try {
                     const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/alert-channels`);
-                    if (r && r.ok) { const j = await r.json(); setAlertChannels(Array.isArray(j) ? j : []); }
-                    else setAlertChannels([]);
+                    if (r && r.ok) { const j = await r.json(); if (Array.isArray(j)) list = j; }
                 } catch (e) { /* keep dropdown usable even if load fails */ }
+                if (ask !== alertChannelsAsk.current) return;
+                setAlertChannelsOf({ cid, list, wait: false });
             };
+            // a closed dialog's ask is over, and the dialog belongs to the cluster it was opened for:
+            // another one picked meanwhile closes it
+            useEffect(() => {
+                if (showAlertModal) return;
+                alertChannelsAsk.current++;
+                setAlertChannelsOf(prev => (prev.cid ? { cid: null, list: [], wait: false } : prev));
+            }, [showAlertModal]);
+            useEffect(() => { setShowAlertModal(false); setEditingAlert(null); }, [selectedCluster?.id]);
 
             // #618 — open the create-modal pre-filled with an existing alert's config
             const openEditAlert = async (alert) => {
@@ -34441,7 +34462,8 @@
                                             ))}
                                             {alertChannels.length === 0 && (
                                                 <div className="text-xs text-gray-500 px-2 py-1">
-                                                    {t('noWebhooksConfigured') || 'No webhook channels configured. Add some in Settings → Alerts.'}
+                                                    {alertChannelsMine && alertChannelsOf.wait ? t('loading')
+                                                        : (t('noWebhooksConfigured') || 'No webhook channels configured. Add some in Settings → Alerts.')}
                                                 </div>
                                             )}
                                         </div>
