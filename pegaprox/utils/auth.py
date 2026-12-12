@@ -43,11 +43,15 @@ from pegaprox.utils.audit import get_client_ip
 
 
 def get_session_timeout():
-    """Get session timeout from server settings (late import to avoid circular dependency)"""
+    """Get session timeout from server settings.
+
+    MK Dec 2026 - the one row by its key. validate_session asks this on every authenticated
+    request, and load_server_settings read the whole table, parsed every row and merged about
+    200 defaults for it: 0.3-0.9 ms of hub per request. load_server_settings has the same
+    default for the key (SESSION_TIMEOUT) and answers its defaults when the read fails."""
     try:
-        from pegaprox.api.helpers import load_server_settings
-        settings = load_server_settings()
-        return settings.get('session_timeout', SESSION_TIMEOUT)
+        value = get_db().get_server_setting('session_timeout', SESSION_TIMEOUT)
+        return SESSION_TIMEOUT if value is None else value
     except Exception:
         return SESSION_TIMEOUT
 
