@@ -220,7 +220,7 @@ The name **PegaProx** is inspired by *Pegasus*, the winged horse of Greek mythol
 ### Advanced Features
 - 🌐 **Offline Mode** - Works without internet (local assets, air-gap mode disables external CVE/sponsor lookups for VS-NfD / classified networks)
 - 🎨 **Themes** - 17 themes including Dark/Light, Proxmox, Corporate (light/dark), Dracula, Nord, Monokai, Solarized, Cyberpunk, etc.
-- 🏢 **Corporate Redesigned** - Tree-based sidebar with dense tables, in place of classic Corporate in the layout choice (classic Corporate is deprecated)
+- 🏢 **Corporate Redesigned** - Tree-based sidebar with dense tables. Classic Corporate is gone since 1.6: accounts that used it, and an interface lock that pinned it, moved to Corporate Redesigned
 - 🌍 **Multi-Language** - English, German, French, Spanish, Portuguese, Polish, Korean, Italian, Simplified Chinese, Russian
 - 📱 **Responsive + PWA** - Works on desktop and mobile, installable as native-feeling app
 - 📦 **PBS Integration** - Proxmox Backup Server management with backup verification

@@ -232,8 +232,9 @@ whole form, so a mirrored admin that saves other settings with these as they are
 ## Other sites' clusters here
 
 With the federation on, the sidebar shows a section for every other site below this site's
-clusters, in the Modern, Corporate Redesigned and Cloud layouts (classic Corporate stays as
-it is). Each section lists the clusters you may see at that site. One opens like a cluster
+clusters, in the Modern, Corporate Redesigned and Cloud layouts (classic Corporate, which had
+no such section, is gone since 1.6; its accounts moved to Corporate Redesigned). Each section
+lists the clusters you may see at that site. One opens like a cluster
 of your own: overview, guests and their config, nodes, storage, network, SDN, Ceph, backups,
 snapshots, updates, tasks, and the Proxmox VE HA of the cluster.
 
