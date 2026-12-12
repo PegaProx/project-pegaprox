@@ -448,7 +448,9 @@ def _forget_siem_events():
     drives the app through the test client never yields, so the session app's forwarder took
     its rows at the first yield of a later test: it read that test's database for targets
     and kept the connection it opened there, which the idle connection tests counted as
-    theirs. What a test left on the queue goes with its database."""
+    theirs. What a test left on the queue goes with its database, and so do the targets
+    it left held back after a slow failure."""
+    getattr(sys.modules.get('pegaprox.api.siem'), '_held', {}).clear()
     q = getattr(sys.modules.get('pegaprox.api.siem'), '_queue', None)
     while q is not None:
         try:
