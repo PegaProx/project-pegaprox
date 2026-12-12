@@ -2383,7 +2383,8 @@
         // LW Oct 2026 - Set up QDevice next to Continue anyway of a rolling update held for its quorum,
         // where the cluster has no QDevice and an even node count. The gate counts the vote of a
         // connected QDevice, so the plain Continue goes on once it is set up.
-        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged }) {
+        // LW Dec 2026 - cr: the button of the Corporate Redesigned updates page, in its kit
+        function QdeviceQuorumButton({ clusterId, clusterName, held, onChanged, cr = false }) {
             const { t } = useTranslation();
             const { getAuthHeaders } = useAuth();
             const access = useQnetdAccess();
@@ -2403,12 +2404,16 @@
             const close = () => { setOpen(false); qnetdAccess.at = 0; if (onChanged) onChanged(); };
             return (
                 <>
-                    {access && absent && even && (
+                    {access && absent && even && (cr ? (
+                        <CrButton icon={<Icons.Scale />} onClick={() => setOpen(true)} title={t('qdevQuorumHint')} data-cr-upd-act="qdevice">
+                            {t('qdevSetup')}
+                        </CrButton>
+                    ) : (
                         <button type="button" onClick={() => setOpen(true)} data-testid="rolling-qdevice-setup" title={t('qdevQuorumHint')}
                             className="px-4 py-2 bg-proxmox-orange hover:bg-orange-600 text-white rounded-lg text-sm font-medium flex items-center gap-2 transition-colors">
                             <Icons.Scale />{t('qdevSetup')}
                         </button>
-                    )}
+                    ))}
                     {open && <QdeviceSetupDialog clusterId={clusterId} clusterName={clusterName} nodeCount={nodes} onClose={close} />}
                 </>
             );
