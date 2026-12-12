@@ -2,7 +2,8 @@
 # token and an account on a layout, then the image to test on the same volumes. It runs on a push
 # to Testing that changes the version, the Dockerfile or this file, and builds the image to test
 # from that commit (a manual start only works once the file is on main, so the push is what
-# reaches it before a release). It pushes nothing.
+# reaches it before a release). It pushes nothing. A second job starts the image to test the
+# way docker-compose.vip.yml does, for the virtual IP of an HA group.
 # NS Dec 2026
 name: Docker upgrade test
 
@@ -12,6 +13,7 @@ on:
     paths:
       - 'version.json'
       - 'Dockerfile'
+      - 'docker-compose.vip.yml'
       - '.github/workflows/docker-upgrade-test.yml'
   workflow_dispatch:
     inputs:
@@ -104,3 +106,108 @@ jobs:
       - name: Logs
         if: always()
         run: docker logs pp 2>&1 | tail -150 || true
+
+  # NS Dec 2026 - the container path of the HA group's virtual IP (docs/ha-virtual-ip.md): the
+  # image under test with what docker-compose.vip.yml sets (root at the start, the two
+  # capabilities added, setpriv as the entrypoint). The process must run as pegaprox with
+  # exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE, no new privileges, and keep them over its
+  # own restart in place; the app must see both, and ha_vip_net must work on the container's
+  # interface. The default bridge is enough for that: the container's network namespace is its
+  # own. Should setpriv not keep the capabilities over the change of user, this job is where it
+  # shows, and the override needs another way to start
+  vip-override:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PW: 'Upgr4de-Check-2026!'
+      U: https://127.0.0.1:5000
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: The image to test, from this commit
+        run: |
+          set -eu
+          docker build -q --build-arg PEGAPROX_BRANCH=Testing -t pegaprox-under-test:vip .
+          docker run --rm --entrypoint setpriv pegaprox-under-test:vip --version
+
+      - name: Started as the override starts it
+        run: |
+          set -eu
+          # the entrypoint list of the override as it is written (no YAML module on the runner)
+          entry=$(python3 - <<'PY'
+          lines = open('docker-compose.vip.yml').read().splitlines()
+          at = next(i for i, line in enumerate(lines) if line.strip() == 'entrypoint:')
+          out = []
+          for line in lines[at + 1:]:
+              if not line.startswith('      - '):
+                  break
+              out.append(line[8:])
+          print(' '.join(out))
+          PY
+          )
+          echo "entrypoint: $entry"
+          case "$entry" in setpriv\ *) ;; *) echo 'docker-compose.vip.yml has no setpriv entrypoint'; exit 1 ;; esac
+          set -- $entry
+          shift
+          docker volume create ppvip >/dev/null
+          docker run -d --name ppvip --user 0:0 --cap-add NET_ADMIN --cap-add NET_RAW -p 127.0.0.1:5000:5000 \
+            -v ppvip:/app/config --entrypoint setpriv pegaprox-under-test:vip "$@"
+          ok=no
+          for i in $(seq 1 90); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { ok=yes; break; }; sleep 2; done
+          if [ "$ok" != yes ]; then docker logs ppvip | tail -80; exit 1; fi
+
+      - name: The process runs as pegaprox with exactly the three capabilities
+        run: |
+          set -eu
+          check() {
+            st=$(docker exec ppvip cat /proc/1/status)
+            echo "$st" | grep -E '^(Name|Uid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs)'
+            want_uid=$(docker exec ppvip id -u pegaprox)
+            echo "$st" | grep -Eq "^Uid:[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]" || { echo 'not the pegaprox user'; exit 1; }
+            for set in CapAmb CapEff CapBnd; do
+              echo "$st" | grep -Eq "^$set:[[:space:]]+0000000000003400$" || { echo "$set is not net_admin, net_raw, net_bind_service"; exit 1; }
+            done
+            echo "$st" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || { echo 'new privileges are not off'; exit 1; }
+            echo "$st" | grep -Eq '^Name:[[:space:]]+python' || { echo 'PID 1 is not PegaProx'; exit 1; }
+          }
+          check
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null
+          curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w 'login %{http_code}\n'
+          # what the app itself finds when it tries (ha_vip_net.privileges)
+          priv=$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/ha/status" | jq -c '.vip.privileges | {net_admin, net_raw, install}')
+          echo "the app: $priv"; test "$priv" = '{"net_admin":true,"net_raw":true,"install":"docker"}'
+          # its own restart in place (execv, the same PID 1) keeps them
+          curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/settings/server/restart" -d '{}' -o /dev/null -w 'restart %{http_code}\n'
+          sleep 5
+          for i in $(seq 1 60); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && break; sleep 2; done
+          check
+
+      - name: ha_vip_net on the container's interface
+        run: |
+          set -eu
+          docker exec -i ppvip python3 - <<'PY'
+          import ipaddress, socket
+          from pegaprox.core import ha_vip_net as n
+          priv = n.privileges()
+          assert priv['net_admin'] and priv['net_raw'], priv
+          eth = next(l for l in n.links() if l['name'] == 'eth0')
+          own = next(a for a in n.addresses() if a['index'] == eth['index'] and a['family'] == 'v4')
+          net = ipaddress.ip_network(f"{own['addr']}/{own['prefixlen']}", strict=False)
+          test = str(net.network_address + 200)
+          assert n.probe('eth0', eth['mac'], test) == [], 'the test address is in use'
+          n.add(eth['index'], test, 5)
+          rec = next(a for a in n.addresses() if a['addr'] == test)
+          assert rec['prefixlen'] == 32 and rec['flags'] & n.IFA_F_DEPRECATED and rec['valid'] <= 5, rec
+          n.renew(eth['index'], test, 5)
+          assert n.probe('eth0', eth['mac'], test) == [], 'the holder heard itself'
+          n.announce('eth0', eth['mac'], test)
+          assert n.delete(eth['index'], test) and not n.delete(eth['index'], test)
+          print('ha_vip_net round trip on eth0:', test, 'ok')
+          PY
+
+      - name: Logs
+        if: always()
+        run: docker logs ppvip 2>&1 | tail -150 || true

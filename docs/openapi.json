@@ -52250,6 +52250,52 @@
         ]
       }
     },
+    "/api/ha/vip": {
+      "put": {
+        "operationId": "ha.set_vip_put",
+        "tags": [
+          "ha"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "summary": "The virtual IP of the group, on the leader: one address for users and API clients that moves with the lead (docs/ha-virtual-ip.md). Wants user_password, except for a dry run.",
+        "description": "enabled (true/false; false keeps the addresses for later), v4 and v6 (an address, ''\nclears that family; both empty removes the virtual IP), hostname (the DNS name that\npoints at it, for the certificate check), announce_s (10 to 600, how often the holder\nannounces it again), interfaces ({instance id: name, '' for the one in a subnet with\nthe address}), accept (the codes of the warnings to go ahead with), dry_run (every\ncheck, the live probe of this instance included, and nothing saved). Every key is\noptional.\n\n200 {success, changed, vip (the status block), findings}; 400 for a malformed value\n(VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME), 404 for an\ninstance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a member, 409\nHA_AUTO_MODE while a switch to automatic failover is pending, 503 HA_NO_LEASE on a\nleader without its lease; 409 HA_VIP_REFUSED with findings when one blocks\n(VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is not in\naccept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER); 500 when\nthe state could not be written (nothing changed).",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "x-pegaprox-auth": "decorator",
+        "security": [
+          {
+            "apiToken": []
+          },
+          {
+            "sessionId": []
+          }
+        ],
+        "x-pegaprox-roles": [
+          "admin"
+        ]
+      }
+    },
     "/api/ha/apply-config": {
       "post": {
         "operationId": "ha.apply_config_post",

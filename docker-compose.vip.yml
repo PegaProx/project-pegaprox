@@ -1,0 +1,35 @@
+# PegaProx - the virtual IP of an HA group (docs/ha-virtual-ip.md)
+#
+# NS Dec 2026 - an override for docker-compose.yml, on every Docker host whose PegaProx may
+# lead the group and should hold its virtual IP:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.vip.yml up -d
+#
+# The address has to be on the host's own network, so the container runs in it: PegaProx
+# listens on the host's port 5000 itself, and the ports of docker-compose.yml are dropped
+# (Docker Compose 2.18 or newer for !reset). The container starts as root with NET_ADMIN
+# and NET_RAW added, and setpriv hands the process to the pegaprox user of the image with
+# exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE and no new privileges; the volumes keep
+# their owner. `docker compose pull` and `up -d` with both files keep all of it.
+# Without this file the container runs as before and holds no virtual IP.
+
+services:
+  pegaprox:
+    network_mode: host
+    ports: !reset []
+    user: "0:0"
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    entrypoint:
+      - setpriv
+      - --reuid=pegaprox
+      - --regid=pegaprox
+      - --init-groups
+      - --inh-caps=-all,+net_admin,+net_raw,+net_bind_service
+      - --ambient-caps=-all,+net_admin,+net_raw,+net_bind_service
+      - --bounding-set=-all,+net_admin,+net_raw,+net_bind_service
+      - --no-new-privs
+      - --
+      - python3
+      - pegaprox_multi_cluster.py

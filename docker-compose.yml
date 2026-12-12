@@ -35,6 +35,9 @@ services:
       # no longer needed for persistence — left here as a reference only.
       # - ./ssl:/app/ssl   # legacy path; only mount if you've got an external cert lifecycle
     restart: unless-stopped
+    # NS Dec 2026 - the virtual IP of an HA group (docs/ha-virtual-ip.md) wants the host's
+    # network and two capabilities: start with the override next to this file,
+    #   docker compose -f docker-compose.yml -f docker-compose.vip.yml up -d
     # environment:
     #   PEGAPROX_BEHIND_PROXY: "true"           # behind nginx/haproxy
     #   PEGAPROX_TRUSTED_PROXIES: "172.16.0.0/12"

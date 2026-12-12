@@ -21,12 +21,16 @@ LABEL maintainer="support@pegaprox.com"
 # docs/qdevice.md). Its package makes a CA when it is installed: that one goes again in
 # this same layer, or every container of the image would share one CA key. The sidecar
 # makes its own on its volume at first start
+# NS Dec 2026 - util-linux by name: its setpriv is the entrypoint of docker-compose.vip.yml,
+# which hands the process to the pegaprox user with the two capabilities of the HA group's
+# virtual IP (docs/ha-virtual-ip.md). The base image has it already; named, it stays
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     gcc libffi-dev libssl-dev \
     openssh-client sshpass \
     corosync-qnetd libnss3-tools \
+    util-linux \
     $(if [ "$TARGETARCH/$TARGETVARIANT" = "arm/v7" ]; then echo g++ make zlib1g-dev libjpeg62-turbo-dev; fi) \
     && rm -rf /etc/corosync/qnetd/nssdb \
     && rm -rf /var/lib/apt/lists/*

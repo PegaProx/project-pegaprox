@@ -656,7 +656,8 @@ federation:
   `503 FED_STANDBY` and does not pair;
 - use the group's service address as the address of the site; the fingerprints of all
   hosts of the group are pinned, so the federation keeps reaching the group after a
-  failover;
+  failover. The group's virtual IP, or the DNS name that points at it, is such an
+  address ([ha-virtual-ip.md](ha-virtual-ip.md)); nothing else changes for it;
 - an instance that is a member of a federation cannot join another HA group as a standby
   (`409 FED_MEMBER`): it would take over the identity of that group's active. Leave the
   federation first;
