@@ -15522,6 +15522,8 @@
             // NS: hover tooltip for sidebar items
             const [sidebarTooltip, setSidebarTooltip] = useState(null);
             const tooltipTimer = useRef(null);
+            // LW Dec 2026 - the sorted guest list of the inline tree per cluster (renderInlineNodeTree)
+            const sidebarGuestLists = useRef({});
 
             // LW: Feb 2026 - clear VM/Node selection on cluster/tab change, auto-expand selected
             // NS: Mar 2026 - don't nuke sidebar selection when cluster changes to match the already-selected item
@@ -16224,7 +16226,7 @@
 
             // LW: Feb 2026 - corporate inline inventory tree: nodes + VMs flat under cluster
             const renderInlineNodeTree = (clusterId) => {
-                if (!isCorporate || !expandedSidebarClusters[clusterId]) return null;
+                if (!isCorporate || !expandedSidebarClusters[clusterId]) { delete sidebarGuestLists.current[clusterId]; return null; }
 
                 // LW: use selectedCluster data or cached sidebar data
                 const isSelected = selectedCluster && selectedCluster.id === clusterId;
@@ -16252,10 +16254,6 @@
                 });
 
                 const sortedNodes = Object.values(allNodes).sort((a, b) => a.name.localeCompare(b.name));
-                // LW: all VMs/CTs across all nodes, sorted alphabetically
-                const allVms = (cResources || [])
-                    .filter(r => r.type === 'qemu' || r.type === 'lxc')
-                    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 
                 // LW: Mar 2026 - sidebar quick-filter + NS: type filter
                 const searchLower = sidebarSearchDebounced.toLowerCase();
@@ -16263,8 +16261,19 @@
                 const showVms = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'vms';
                 const showCts = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'cts';
                 const filteredNodes = !showNodes ? [] : (searchLower ? sortedNodes.filter(n => n.name.toLowerCase().includes(searchLower)) : sortedNodes);
-                const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
-                const filteredVms = searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms;
+                // LW: all VMs/CTs across all nodes, sorted alphabetically
+                // LW Dec 2026 - once per guest list, search and type filter, not with every render
+                let guests = sidebarGuestLists.current[clusterId];
+                if (!guests || guests.res !== cResources || guests.q !== searchLower || guests.type !== sidebarTypeFilter) {
+                    const allVms = (cResources || [])
+                        .filter(r => r.type === 'qemu' || r.type === 'lxc')
+                        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                    const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
+                    guests = { res: cResources, q: searchLower, type: sidebarTypeFilter, total: allVms.length,
+                        shown: searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms };
+                    sidebarGuestLists.current[clusterId] = guests;
+                }
+                const filteredVms = guests.shown;
 
                 // NS: Mar 2026 - show spinner while cluster data is being fetched
                 if (loadingSidebarClusters[clusterId]) {
@@ -16276,7 +16285,7 @@
                     );
                 }
 
-                if (sortedNodes.length === 0 && allVms.length === 0) return null;
+                if (sortedNodes.length === 0 && guests.total === 0) return null;
 
                 // LW: keyboard nav helper, all items in one flat list
                 const treeNavDown = (e) => {
@@ -16293,10 +16302,63 @@
                 };
 
                 const crTree = isCorpRedesigned;
+                // LW Dec 2026 - a long guest list draws the rows near the view (SideRowWindow, cr.js);
+                // then every row of the group says its place, as the drawn ones alone would count wrong
+                const windowed = filteredVms.length > SIDE_ROWS.from;
+                const qShown = showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower));
+                const lead = filteredNodes.length + (qShown ? 1 : 0);
+                const setSize = windowed && crTree ? lead + filteredVms.length : undefined;
+                const guestRow = (vm, i) => {
+                    const vmRunning = vm.status === 'running';
+                    const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
+                    return (
+                        <div
+                            key={`vm-${clusterId}-${vm.vmid}`}
+                            tabIndex={0}
+                            onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
+                            onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
+                            role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
+                            aria-setsize={setSize} aria-posinset={setSize ? lead + i + 1 : undefined}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
+                                else if (e.key === 'ArrowDown') treeNavDown(e);
+                                else if (e.key === 'ArrowUp') treeNavUp(e);
+                                else if (crTree) crTreeKey(e);
+                            }}
+                            className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
+                            data-vmid={vm.name ? vm.vmid : undefined}
+                            style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
+                            onMouseEnter={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                clearTimeout(tooltipTimer.current);
+                                tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
+                            }}
+                            onMouseLeave={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
+                                clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
+                            }}
+                        >
+                            <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
+                                {vm.type === 'lxc'
+                                    ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
+                                    : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
+                                }
+                                {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
+                            </span>
+                            {isSidebarGuestTemplate(vm) && (
+                                <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
+                                    <Icons.Template className="w-3.5 h-3.5" />
+                                </span>
+                            )}
+                            <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
+                        </div>
+                    );
+                };
                 return (
                     <div className="ml-5 corp-inline-tree" role={crTree ? 'group' : undefined}>
                         {/* Nodes first */}
-                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }) => {
+                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }, ni) => {
                             const isMaint = nodeMetrics?.maintenance_mode;
                             const isUpdating = nodeMetrics?.is_updating;
                             const statusSuffix = isMaint ? ` (${t('maintenance')})` : isUpdating ? ` (${t('updating')})` : !nodeOnline ? ' (Offline)' : '';
@@ -16309,6 +16371,7 @@
                                     onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }}
                                     onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'node', target: {nodeName, clusterId, online: nodeOnline, maintenance: isMaint}, position: {x: e.clientX, y: e.clientY}}); }}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isNodeSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? ni + 1 : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16342,7 +16405,7 @@
                             );
                         })}
                         {/* LW Oct 2026 (#1137) - the QDevice right after the nodes, only where the cluster has one */}
-                        {showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower)) && (() => {
+                        {qShown && (() => {
                             const isQSelected = selectedSidebarQdevice === clusterId;
                             const openQ = () => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode(null); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setSelectedSidebarQdevice(clusterId); setActiveTab('overview'); };
                             return (
@@ -16353,6 +16416,7 @@
                                     tabIndex={0}
                                     onClick={openQ}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isQSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? lead : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); openQ(); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16370,52 +16434,9 @@
                             );
                         })()}
                         {/* Then VMs/CTs at same level */}
-                        {filteredVms.map(vm => {
-                            const vmRunning = vm.status === 'running';
-                            const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
-                            return (
-                                <div
-                                    key={`vm-${clusterId}-${vm.vmid}`}
-                                    tabIndex={0}
-                                    onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
-                                    onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
-                                    role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
-                                        else if (e.key === 'ArrowDown') treeNavDown(e);
-                                        else if (e.key === 'ArrowUp') treeNavUp(e);
-                                        else if (crTree) crTreeKey(e);
-                                    }}
-                                    className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
-                                    data-vmid={vm.name ? vm.vmid : undefined}
-                                    style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
-                                    onMouseEnter={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
-                                        const rect = e.currentTarget.getBoundingClientRect();
-                                        clearTimeout(tooltipTimer.current);
-                                        tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
-                                    }}
-                                    onMouseLeave={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
-                                        clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
-                                    }}
-                                >
-                                    <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
-                                        {vm.type === 'lxc'
-                                            ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
-                                            : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
-                                        }
-                                        {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
-                                    </span>
-                                    {isSidebarGuestTemplate(vm) && (
-                                        <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
-                                            <Icons.Template className="w-3.5 h-3.5" />
-                                        </span>
-                                    )}
-                                    <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
-                                </div>
-                            );
-                        })}
+                        {windowed
+                            ? <SideRowWindow count={filteredVms.length} render={(a, b) => filteredVms.slice(a, b).map((vm, k) => guestRow(vm, a + k))} />
+                            : filteredVms.map(guestRow)}
                     </div>
                 );
             };
