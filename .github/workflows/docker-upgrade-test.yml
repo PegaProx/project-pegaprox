@@ -77,7 +77,7 @@ jobs:
           test -s /tmp/token
           curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
           curl -sk -b /tmp/cj2 "${H[@]}" -X PUT "$U/api/user/preferences" -d '{"ui_layout":"corporate","layout_chosen":true}' -o /dev/null -w 'layout %{http_code}\n'
-          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users // .)[] | [.username, .role]] | sort' > /tmp/users-before.json
+          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users? // .)[] | [.username, .role]] | sort' > /tmp/users-before.json
           cat /tmp/users-before.json
           docker stop -t 30 pp && docker rm pp
 
@@ -91,7 +91,7 @@ jobs:
           if [ "$ok" != yes ]; then docker ps -a; docker logs pp | tail -80; exit 1; fi
           code=$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')
           echo "admin login after the upgrade: $code"; test "$code" = 200
-          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users // .)[] | [.username, .role]] | sort' > /tmp/users-after.json
+          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users? // .)[] | [.username, .role]] | sort' > /tmp/users-after.json
           diff /tmp/users-before.json /tmp/users-after.json && echo 'users unchanged'
           code=$(curl -sk "${H[@]}" -H "Authorization: Bearer $(cat /tmp/token)" "$U/api/clusters" -o /dev/null -w '%{http_code}')
           echo "API token after the upgrade: $code"; test "$code" = 200
