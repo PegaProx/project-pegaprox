@@ -291,8 +291,8 @@ kernel keeps it for the rest of its lifetime (at most 10 s at a lease of 20 s).
 ## Switch it off
 
 - On the leader: switch the card off (the addresses stay set for later) or clear both
-  addresses. The leader, the only one that holds it, gives it up at once. An old active
-  cut off from the group in manual mode lets go once it hears of the change: stop it
+  addresses. The leader gives it up at once. An old active cut off from the group in
+  manual mode may still hold it and lets go only once it hears of the change: stop it
   first if the address is to be used elsewhere.
 - Take the capabilities away, if you like: `sudo rm /etc/systemd/system/pegaprox.service.d/60-virtual-ip.conf && sudo systemctl daemon-reload && sudo systemctl restart pegaprox`,
   or start the container without `docker-compose.vip.yml` again.
