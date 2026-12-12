@@ -2506,7 +2506,6 @@ def get_cluster_resources(cluster_id):
 
     # NS Aug 2026 — build the authz user so an admin-owned scoped API token is floored to its
     # effective_role (the stored-role fast-path let such a token see everything).
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     from pegaprox.utils.auth import build_authz_user
     user = build_authz_user(request.session['user'], request.session)
     user['username'] = request.session['user']
@@ -2537,13 +2536,16 @@ def get_cluster_resources(cluster_id):
     # this one kept its copy. Use the shared predicate so the two cannot drift again.
     from pegaprox.api.helpers import caller_is_scoped as _scoped
     if _scoped(user, cluster_id):
+        # MK Dec 2026 - one user_vm_access for the list, not user_can_access_vm per guest: that
+        # ran four or five SQL statements a guest and held the hub 2-11 s per poll at 10k guests
+        may_view = user_vm_access(user, cluster_id, 'vm.view')
         filtered = []
         for vm in all_resources:
             _vmid = vm.get('vmid')
             if _vmid is None:
                 continue
             try:
-                if _ucav(user, cluster_id, int(_vmid), 'vm.view', vm.get('type')):
+                if may_view(int(_vmid), vm.get('type')):
                     filtered.append(vm)
             except Exception:
                 continue
