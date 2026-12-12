@@ -25561,11 +25561,11 @@ echo DONE""",
         Returns IPv4 addresses first, then IPv6."""
         return self._probe_qemu_agent(node, vmid)[0]
 
-    def _probe_qemu_agent(self, node: str, vmid: int) -> tuple:
+    def _probe_qemu_agent(self, node: str, vmid: int, unanswered=None) -> tuple:
         """(ips, agent) from one network-get-interfaces call: agent is True when the guest
         agent answered (a command error from inside the guest included), False when PVE says
         it is not running, not configured or timed out, None when this tells nothing (skipped,
-        or another error)."""
+        or another error). A call that got no answer at all is noted in `unanswered` (a list)."""
         if vmid in self._no_agent_vms:
             return [], None
         try:
@@ -25581,6 +25581,10 @@ echo DONE""",
             if resp.status_code != 200:
                 return [], None
             return self._agent_ips(resp.json().get('data', {}).get('result', [])), True
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return [], None
         except Exception:
             return [], None
 
@@ -25636,9 +25640,10 @@ echo DONE""",
         except Exception:
             return {}
 
-    def _fetch_lxc_ips(self, node: str, vmid: int) -> list:
+    def _fetch_lxc_ips(self, node: str, vmid: int, unanswered=None) -> list:
         """Fetch IP addresses for a running LXC container.
-        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version."""
+        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version.
+        A call that got no answer at all is noted in `unanswered` (a list)."""
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
             resp = self._create_session().get(url, timeout=8)
@@ -25674,8 +25679,20 @@ echo DONE""",
                         if ip not in ipv6s:
                             ipv6s.append(ip)
             return ipv4s + ipv6s
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return []
         except Exception:
             return []
+
+    # MK Dec 2026 - guest calls of one node that got no answer in a sweep before the rest of
+    # that node's guests are left out of it. A node that accepts the connection and lets its
+    # proxied agent calls hang cost two 8 s timeouts per guest, 100 guests 64 s of the
+    # 25-slot sweep pool all clusters share, and the 15 s of run_concurrent never cut it (the
+    # spawns wait for free slots before it starts). One guest whose agent hangs is one call,
+    # not the node; the node's breaker (_is_node_blocked) is asked as well.
+    SWEEP_NODE_UNANSWERED = 3
 
     def refresh_ip_cache(self) -> None:
         if not self.is_connected or not self.session:
@@ -25686,19 +25703,34 @@ echo DONE""",
             if not running:
                 return
 
+            unanswered = []     # one entry per guest call of this sweep that got no answer
+            gave_up = set()
+
             def fetch_one(r):
                 node = r.get('node', '')
                 vmid = r.get('vmid')
                 if not node or not vmid:
                     return None
+                # a guest left out keeps what the last sweep found
+                if node in gave_up or self._is_node_blocked(node)[0]:
+                    return None
+                before = len(unanswered)
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid)
-                    return (node, vmid, ips, None, None)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=unanswered)
+                    result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid)
-                    disk = self._fetch_qemu_disk_usage(node, vmid)
-                    return (node, vmid, ips, disk, agent)
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=unanswered)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if len(unanswered) == before else {}
+                    result = (node, vmid, ips, disk, agent)
+                if len(unanswered) > before:
+                    if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
+                        gave_up.add(node)
+                        self.logger.warning(f"[IP cache] node {node} did not answer "
+                                            f"{self.SWEEP_NODE_UNANSWERED} guest calls, its other "
+                                            f"guests are left out of this sweep")
+                    return None
+                return result
 
             tasks = [lambda r=r: fetch_one(r) for r in running]
             # own pool — this is the one sweep whose size follows the estate, not the nodes
