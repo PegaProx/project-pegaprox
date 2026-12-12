@@ -4681,7 +4681,7 @@ class PegaProxManager:
             # target refuses would otherwise hold the balance cycle for hours
             # instead of stopping at max_moves.
             # an automatic leader that lost its lease starts no migration (#625)
-            if not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
+            if self._stopping() or not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
                 break
             migrated_now += 1
             vm[BALANCE_WHY] = balance_reason('pin', v['node'], target, pinned=v['pinned_nodes'],
@@ -5085,7 +5085,7 @@ class PegaProxManager:
                         except Exception:
                             pass
 
-                    if not ha.confirm_step(f'the anti-affinity move of {vid}'):
+                    if self._stopping() or not ha.confirm_step(f'the anti-affinity move of {vid}'):
                         return migrations
                     vm_res[BALANCE_WHY] = balance_reason('affinity', nd, target, node_status,
                                                          rule=rule.get('name'))
@@ -23646,6 +23646,9 @@ echo "AGENT_INSTALLED_OK"
             already_migrated_vmids = []  # LW: Track migrated VMs to avoid picking same one
             
             for migration_round in range(max_migrations):
+                if self._stopping():
+                    self.logger.info("[BALANCE] Manager stopped, no further moves this cycle")
+                    break
                 # Re-fetch node status after each migration (scores changed!)
                 if migration_round > 0:
                     self.logger.info(f"--- Re-evaluating balance (round {migration_round + 1}/{max_migrations}) ---")
@@ -23677,7 +23680,7 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"[{migration_round + 1}/{max_migrations}] Migrating {vm_name} (VMID {vmid}): {source_node} → {target_node}")
 
                     # an automatic leader that lost its lease starts no migration (#625)
-                    if not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
+                    if self._stopping() or not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
                         break
                     vm[BALANCE_WHY] = balance_reason(
                         'balance', source_node, target_node, node_status,
@@ -23702,7 +23705,8 @@ echo "AGENT_INSTALLED_OK"
             # NS: Apr 2026 - Predictive load balancing
             # Even if cluster looks balanced RIGHT NOW, check if any node is trending towards overload
             predictive_on = getattr(self.config, 'predictive_balancing', False)
-            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run:
+            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run \
+                    and not self._stopping():
                 try:
                     pred_threshold = getattr(self.config, 'predictive_threshold', PREDICTIVE_THRESHOLD_DEFAULT)
                     for nname, ndata in (node_status or {}).items():
@@ -23722,7 +23726,8 @@ echo "AGENT_INSTALLED_OK"
                             vm = self.find_migration_candidate(nname, tgt, exclude_vmids=already_migrated_vmids)
                             if vm:
                                 self.logger.info(f"[PREDICTIVE] Migrating {vm.get('name', '')} (VMID {vm.get('vmid')}): {nname} → {tgt}")
-                                if not ha.confirm_step(f"balancing {vm.get('vmid')} ahead of a trend"):
+                                if self._stopping() or not ha.confirm_step(
+                                        f"balancing {vm.get('vmid')} ahead of a trend"):
                                     break
                                 vm[BALANCE_WHY] = balance_reason(
                                     'predictive', nname, tgt, node_status, forecast=ps['score'],
@@ -23740,7 +23745,7 @@ echo "AGENT_INSTALLED_OK"
             # together until it has ended; the first cycle after it separates them
             if self.config.auto_migrate and not self.config.dry_run and self._anti_affinity_held():
                 self.logger.info("[AFFINITY] Enforcement waits until the rolling update has ended")
-            elif self.config.auto_migrate and not self.config.dry_run:
+            elif self.config.auto_migrate and not self.config.dry_run and not self._stopping():
                 try:
                     affinity_migrations = self._enforce_affinity_rules(node_status)
                     migrations_done += affinity_migrations
@@ -23752,8 +23757,9 @@ echo "AGENT_INSTALLED_OK"
             # guest already sitting off its pinned node was never brought back.
             # Audit that. Report-only unless proxlb_pins_auto_migrate is set.
             try:
-                pin_result = self.reconcile_proxlb_pins()
-                migrations_done += len(pin_result['migrated'])
+                if not self._stopping():
+                    pin_result = self.reconcile_proxlb_pins()
+                    migrations_done += len(pin_result['migrated'])
             except Exception as e:
                 self.logger.error(f"[PROXLB] pin reconciliation failed: {e}")
 
@@ -25852,6 +25858,15 @@ echo DONE""",
         self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
         self._ip_refresh_thread.start()
 
+    def _stopping(self) -> bool:
+        """stop() was called on this manager. MK Dec 2026 - the balancer asks before each move:
+        stop() only set the event and joined for 5 s, and a balance cycle under way (up to
+        three moves, a predictive one, the affinity pass, the pin reconcile, each waiting for
+        its PVE task) went on with its moves on a cluster that was reconfigured, with the new
+        manager's balancer beside it, or deleted."""
+        ev = getattr(self, 'stop_event', None)
+        return ev is not None and ev.is_set()
+
     def stop(self):
         """Stop the PegaProx daemon"""
         if not self.running:
@@ -25870,6 +25885,11 @@ echo DONE""",
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                # a PVE task the balancer started is still being waited for; it starts no
+                # further move (_stopping)
+                self.logger.info(f"[{self.config.name}] daemon still finishing its current step, "
+                                 f"it starts no further migration")
         self.running = False
         self.logger.info(f"Stopped PegaProx manager for {self.config.name}")
 
