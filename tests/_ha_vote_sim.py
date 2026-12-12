@@ -20,6 +20,10 @@ After every event the invariants I1-I8 of the design (section 11.1) are checked 
 time against what the nodes believe and against what the simulator knows. Nothing here
 is random outside Sim.rng, so a seed replays exactly.
 
+With Sim(vip=True) every data member also runs the decision core of the group's virtual
+IP (pegaprox/core/ha_vip.py) and has a kernel address table on its own lease clock (see
+VipLayer at the end): V1-V4 are checked next to I1-I8.
+
 MK Oct 2026 (#625)
 """
 import hashlib
@@ -204,7 +208,7 @@ class Sim:
 
     def __init__(self, seed, *, lease_s=20, keep_w_take=True, restart_on_win=True,
                  crypto='fast', delay=(0.0005, 0.004), jitter=0.002, late=0.0,
-                 writes=0.4, steps=0.3, check=True, collect=False):
+                 writes=0.4, steps=0.3, check=True, collect=False, vip=False):
         self.seed = seed
         self.rng = random.Random(seed)
         self.now = 0.0
@@ -256,6 +260,8 @@ class Sim:
         self.counted = {}
         self.downs = []
         self.on_event_hook = None
+        # the virtual IP of the group (VipLayer), when asked for
+        self.vip = VipLayer(self) if vip else None
 
     # --- the group ---
 
@@ -392,11 +398,15 @@ class Sim:
             m.node.started -= m.node.t.hold_after_start + 1
             m.node.hold_until = m.node.started
         self.note(f'{m.iid} up ({m.node.st["role"]} epoch {m.node.epoch})')
+        if self.vip is not None:
+            self.vip.boot(m)
         self._after(m)
 
     def _down(self, m, why, downtime=None):
         if not m.up:
             return
+        if self.vip is not None:
+            self.vip.down(m, why)
         self._acting_end(m)
         m.up = False
         m.node = None
@@ -464,11 +474,15 @@ class Sim:
             if m.node and (m.node.holds_lease() or m.node.is_active()):
                 m.out_of_model = True
         self.note(f'{iid} paused' + (' (clock frozen)' if freeze_clock else ''))
+        if self.vip is not None:
+            self.vip.paused(m, freeze_clock)
 
     def resume(self, iid):
         m = self.members[iid]
         if not m.up or not m.paused:
             return
+        if self.vip is not None:
+            self.vip.resumed(m)
         m.paused = False
         if m.clock.frozen:
             m.clock.thaw(self.now)
@@ -729,6 +743,8 @@ class Sim:
                 # by that round's lease_s lasts on a clock running 10% slow
                 if self.now > m.lease_end + 1e-6:
                     self.fail(f'I7: {m.iid} holds a lease from a round sent at {m.lease_t0:.3f}')
+        if self.vip is not None:
+            self.vip.check()
         if len(holders) > 1:
             self.fail('I1: ' + ', '.join(f'{m.iid}@{m.node.led_epoch}' for m in holders)
                       + ' hold a lease at once')
@@ -762,6 +778,8 @@ class Sim:
             self._check_grant(m, info)
             return
         if name == 'lease':
+            if self.vip is not None:
+                self.vip.renewed(m, info)
             key = (m.iid, m.inc, info['tag'])
             sent = self.round_sent.get(key, self.now)
             asked = self.round_lease.get(key, info['lease_s'])
@@ -1040,3 +1058,267 @@ class Sim:
 def bound_i6(t):
     """I6: after a heal, one acting leader within P + L/4 + T_vote + W_take + 5 s."""
     return t.P + t.L / 4 + t.T_vote + t.W_take + 5
+
+
+# --- the virtual IP (design 13.4) -----------------------------------------------------------
+
+VIP = '192.0.2.100'
+VIP_TICK = 0.5
+# what the kernel adds to a lifetime before the address is gone (measured 0.08-0.27 s, and
+# the 1 s rounding of its check)
+VIP_LATE = 1.3
+
+
+class VipLayer:
+    """ha_vip.Core on every data member, driven as the runtime drives it: a tick every
+    VIP_TICK of true time while the process runs and is not stopped, its claims through
+    Node.confirm, its probes answered by the members whose kernel holds the address on a
+    link that is up. The kernel table of a member is one expiry on its lease clock: it
+    freezes with a paused VM, runs on through a stopped or crashed process, and goes with
+    a host reboot. A restart releases first (restart_process); a crash does not.
+
+    V1  at any true time at most one member answers for the address, but for a member
+        resumed from a frozen pause (design 5.4) within its window
+    V2  that window ends within its bound: the lifetime left at the pause, the kernel's
+        lateness and a tick
+    V3  no member's kernel holds the address past lease_until - margin of the lease it was
+        given for, plus the kernel's lateness, on that member's clock
+    V4  only a member that acts adds the address"""
+
+    def __init__(self, sim):
+        from pegaprox.core import ha_vip
+        self.ha_vip = ha_vip
+        self.sim = sim
+        self.state = {}
+        self.max_overlap = 0.0
+        self.windows = []
+        self.claims = 0
+        self._both_since = None
+
+    # what the simulator reports
+
+    def _of(self, m):
+        st = self.state.get(m.iid)
+        if st is None:
+            st = self.state[m.iid] = {'core': None, 'expires': None, 'cap': None, 'inc': None,
+                                      'confirming': False, 'renewed_at': None, 'frozen_at': None,
+                                      'window': None}
+        return st
+
+    def boot(self, m):
+        if m.kind != hv.KIND_DATA:
+            return
+        st = self._of(m)
+        # boot_cleanup: what the note lists goes before anything here can act
+        st['expires'] = st['cap'] = None
+        st.update(core=self.ha_vip.Core('v4'), inc=m.inc, confirming=False, renewed_at=None)
+        self.sim.after(VIP_TICK, self.tick, m, m.inc)
+
+    def down(self, m, why):
+        st = self.state.get(m.iid)
+        if st is None:
+            return
+        if why == 'host reboot':
+            st['expires'] = st['cap'] = None
+        elif why not in ('crash', 'stopped') and not str(why).startswith('rollback'):
+            # restart_process and leave_process give the address up first
+            st['expires'] = st['cap'] = None
+        st['core'] = None
+
+    def paused(self, m, frozen):
+        st = self.state.get(m.iid)
+        if st is not None and frozen:
+            st['frozen_at'] = m.clock.at(self.sim.now)
+            # design 5.4 bounds the window by the lease it held at the pause: a round that
+            # came back just before it may still be renewed into the address after the resume
+            n = m.node
+            st['frozen_until'] = (n.lease_until - self.ha_vip.margin(n.t)) if n is not None else None
+
+    def resumed(self, m):
+        st = self.state.get(m.iid)
+        if st is None or st['frozen_at'] is None:
+            return
+        left = 0.0
+        ends = [x for x in (st['expires'], st.get('frozen_until')) if x is not None]
+        if ends:
+            left = max(0.0, max(ends) - st['frozen_at'])
+        # the lifetime left runs on that member's clock, which may run slow in true time
+        st['window'] = (self.sim.now, (left + VIP_LATE) / m.clock.rate + VIP_TICK + 0.01)
+        st['frozen_at'] = None
+
+    def renewed(self, m, info):
+        st = self.state.get(m.iid)
+        t0 = info.get('t0')
+        if st is not None and type(t0) in (int, float) and (st['renewed_at'] is None or t0 > st['renewed_at']):
+            st['renewed_at'] = t0
+
+    # the kernel
+
+    def has(self, m):
+        st = self.state.get(m.iid)
+        if st is None or st['expires'] is None:
+            return False
+        if m.clock.at(self.sim.now) >= st['expires'] + VIP_LATE:
+            st['expires'] = st['cap'] = None
+            return False
+        return True
+
+    def answering(self):
+        return [m for m in self.sim.members.values() if self.has(m) and not m.clock.frozen]
+
+    def _set(self, m, life, cap):
+        st = self._of(m)
+        now = m.clock.at(self.sim.now)
+        st['expires'] = now + life
+        st['cap'] = cap
+        if cap is not None and st['expires'] > cap + 1e-9:
+            self.sim.fail(f'V3: {m.iid} gives the address {st["expires"] - cap:.3f} s past its lease less the margin')
+
+    # the runtime
+
+    def _view(self, m):
+        n = m.node
+        t = n.t
+        auto = n.lease_mode()
+        return {'role': 'active' if n.st['role'] in (hv.ROLE_LEADER, hv.ROLE_ACTIVE) else 'standby',
+                'in_group': True, 'mode': 'auto' if auto else 'manual',
+                'active': n.is_active() if auto else n.st['role'] == hv.ROLE_ACTIVE,
+                'holds': auto and n.holds_lease(), 'lease_until': n.lease_until, 'acting_from': n.acting_from,
+                'renewed_at': self._of(m)['renewed_at'], 'margin': self.ha_vip.margin(t), 'epoch': n.epoch}
+
+    def tick(self, m, inc):
+        if m.inc != inc or not m.up or m.node is None:
+            return
+        if not m.paused:
+            self._decide(m)
+        self.sim.after(VIP_TICK, self.tick, m, inc)
+
+    def _fact(self, m, core):
+        held = self.has(m)
+        if core.held is not None:
+            present = 'held' if held else 'missing'
+        else:
+            present = 'stale' if held else None
+        return {'ready': True, 'privileged': True, 'ifindex': 1, 'ifname': 'eth0', 'mac': m.iid,
+                'carrier': True, 'present': present, 'candidates': ['eth0'], 'why': '', 'state': ''}
+
+    def _decide(self, m):
+        hvip = self.ha_vip
+        st = self._of(m)
+        core = st['core']
+        if core is None:
+            return
+        now = m.clock.at(self.sim.now)
+        v = self._view(m)
+        r = hvip.rule(now, v)
+        for act in core.decide(now, v, r, self._fact(m, core), VIP, hvip.ANNOUNCE_DEFAULT):
+            kind = act[0]
+            if kind == 'release':
+                st['expires'] = st['cap'] = None
+                core.released_now(now, act[1])
+            elif kind == 'lost':
+                core.released_now(now, 'lost')
+            elif kind == 'drop_stale':
+                st['expires'] = st['cap'] = None
+            elif kind == 'probe':
+                heard = [o.iid for o in self.answering() if o is not m and self.sim.link(m.iid, o.iid) == 'up'
+                         and self.sim.link(o.iid, m.iid) == 'up']
+                core.probed(now, act[1], now, heard, VIP, 1)
+            elif kind == 'claim':
+                self._claim(m, st)
+            elif kind == 'renew':
+                if core.held is None or act[2] is None:
+                    continue
+                until = act[2] - v['margin']
+                life = hvip.life_now(until, now)
+                if life >= 1:
+                    self._set(m, life, until)
+                    core.renewed(now, act[2], life)
+                    core.held['until'] = until
+            elif kind == 'announce':
+                core.announced(now, v['renewed_at'])
+            elif kind == 'confirm_conflict':
+                self._confirm(m, st, lambda ok, m=m, st=st: self._conflict_said(m, st, ok))
+
+    def _confirm(self, m, st, then):
+        if st['confirming']:
+            return
+        st['confirming'] = True
+        inc = m.inc
+
+        def answer(ok):
+            # from inside the node: what follows runs outside it
+            self.sim.after(0.0, self._confirmed, m, inc, ok, then)
+        m.node.confirm(self.ha_vip.margin(m.node.t) + 2, answer)
+        self.sim._after(m, check=False)
+
+    def _confirmed(self, m, inc, ok, then):
+        st = self._of(m)
+        st['confirming'] = False
+        if m.inc != inc or not m.up or m.node is None or st['core'] is None:
+            return
+        then(ok)
+
+    def _claim(self, m, st):
+        self._confirm(m, st, lambda ok, m=m, st=st: self._claimed(m, st, ok))
+
+    def _claimed(self, m, st, ok):
+        hvip = self.ha_vip
+        core = st['core']
+        if not ok or core.held is not None or m.paused:
+            return
+        now = m.clock.at(self.sim.now)
+        v = self._view(m)
+        r = hvip.rule(now, v)
+        p = core._fresh_probe(now, ('claim',), VIP, 1)
+        if not r['claim'] or p is None or p['macs']:
+            return
+        if not m.node.is_active():
+            self.sim.fail(f'V4: {m.iid} adds the address and does not act')
+        life = hvip.life_now(r['until'], now)
+        if life < 1:
+            return
+        self._set(m, life, r['until'])
+        core.claimed(now, VIP, {'index': 1, 'name': 'eth0', 'mac': m.iid}, r['until'], life)
+        core.held['renewed_for'] = v['lease_until']
+        self.claims += 1
+        self.sim.note(f'{m.iid} took the virtual IP until {r["until"]:.2f} (life {life})')
+
+    def _conflict_said(self, m, st, ok):
+        core = st['core']
+        if core is None or core.held is None:
+            return
+        if ok:
+            core.conflict_confirmed(m.clock.at(self.sim.now), True)
+        else:
+            st['expires'] = st['cap'] = None
+            core.released_now(m.clock.at(self.sim.now), 'lost the confirm during a conflict')
+
+    # the checks
+
+    def check(self):
+        sim = self.sim
+        on = self.answering()
+        for m in on:
+            st = self._of(m)
+            w = st['window']
+            if w is not None and sim.now - w[0] > w[1]:
+                if len(on) > 1:
+                    sim.fail(f'V2: {m.iid} answers {sim.now - w[0]:.2f} s after its resume, its bound is {w[1]:.2f}')
+                st['window'] = None
+            if st['cap'] is not None and m.clock.at(sim.now) > st['cap'] + VIP_LATE + 1e-6:
+                sim.fail(f'V3: {m.iid} answers past its lease less the margin')
+        if len(on) > 1:
+            outside = [m for m in on if self._of(m)['window'] is None]
+            if len(outside) > 1:
+                sim.fail('V1: ' + ', '.join(m.iid for m in on) + ' answer for the virtual IP at once')
+            if self._both_since is None:
+                self._both_since = sim.now
+            self.max_overlap = max(self.max_overlap, sim.now - self._both_since)
+        else:
+            if self._both_since is not None:
+                self.windows.append(sim.now - self._both_since)
+            self._both_since = None
+
+    def holders(self):
+        return sorted(m.iid for m in self.answering())
