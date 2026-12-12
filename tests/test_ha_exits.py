@@ -823,7 +823,9 @@ AUTOMATIONS = {
     # the batch restore runs its restores in ha.as_job, like the server-side bulk migration
     ('pegaprox/core/batch_restore.py', 'launch'): (1, 'job'),
     ('pegaprox/background/alerts.py', 'start_alert_thread'): (1, 'read'),
-    ('pegaprox/background/broadcast.py', 'broadcast_resources_loop'): (4, 'read'),
+    ('pegaprox/background/broadcast.py', 'broadcast_resources_loop'): (1, 'read'),
+    # the ESXi pushes and keepalive of a tick, one thread per host and kind (MK Dec 2026)
+    ('pegaprox/background/broadcast.py', '_vmw_once'): (1, 'read'),
     ('pegaprox/background/broadcast.py', 'start_broadcast_thread'): (1, 'read'),
     ('pegaprox/background/cross_cluster_lb.py', 'run_cross_cluster_balance_check'): (1, 'job'),
     ('pegaprox/background/cross_cluster_lb.py', 'start_cross_cluster_lb_thread'): (1, 'confirm'),

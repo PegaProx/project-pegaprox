@@ -23,6 +23,16 @@ from pegaprox.core.db import get_db
 from pegaprox.globals import vmware_managers
 
 
+def _soap_call_timeout() -> float:
+    """Seconds a SOAP call may go without a byte from the host (PEGAPROX_VMWARE_SOAP_TIMEOUT,
+    default 300). A value that is no positive number keeps the default."""
+    try:
+        value = float(os.environ.get('PEGAPROX_VMWARE_SOAP_TIMEOUT', '').strip() or 300)
+    except ValueError:
+        return 300.0
+    return value if 0 < value < float('inf') else 300.0
+
+
 def esxi_target_refusal(host, allow_loopback: bool = True) -> str:
     """Why PegaProx will not dial an ESXi host somebody typed in, or '' when it may.
 
@@ -298,13 +308,18 @@ class VMwareManager:
             
             logging.debug(f"[VMware:{self.id}] SOAP connecting to {self.host}:{self.port}")
             
+            # MK Dec 2026 - and pyVmomi sets no socket timeout of its own without
+            # httpConnectionTimeout: a host that keeps TCP up but lets its API hang held every
+            # SOAP call for good, and every push and keepalive after it opened another one.
+            # Generous, a large inventory takes its time to answer; it only has to end.
             self._si = SmartConnect(
                 host=self.host,
                 user=self.username,
                 pwd=self.password,
                 port=self.port,
                 sslContext=ssl_context,
-                disableSslCertValidation=(not self.ssl_verify)
+                disableSslCertValidation=(not self.ssl_verify),
+                httpConnectionTimeout=_soap_call_timeout(),
             )
             # every *_Task and guest operation asks the guard of an automatic group (#625)
             from pegaprox.core import ha_transport
