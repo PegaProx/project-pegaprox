@@ -1,10 +1,18 @@
 # Upgrade test of the container path: the released image first, with an admin, users, an API
-# token and an account on a layout, then the image to test on the same volumes. Started by hand
-# before a release (Actions > Docker upgrade test > Run workflow); it pushes nothing.
+# token and an account on a layout, then the image to test on the same volumes. It runs on a push
+# to Testing that changes the version, the Dockerfile or this file, and builds the image to test
+# from that commit (a manual start only works once the file is on main, so the push is what
+# reaches it before a release). It pushes nothing.
 # NS Dec 2026
 name: Docker upgrade test
 
 on:
+  push:
+    branches: [Testing]
+    paths:
+      - 'version.json'
+      - 'Dockerfile'
+      - '.github/workflows/docker-upgrade-test.yml'
   workflow_dispatch:
     inputs:
       old_image:
@@ -12,9 +20,13 @@ on:
         default: 'pegaprox/pegaprox:1.5.1'
         required: true
       new_image:
-        description: 'image to upgrade to'
-        default: 'ghcr.io/pegaprox/pegaprox-testing:latest'
-        required: true
+        description: 'image to upgrade to (empty: built from the checked out commit)'
+        default: ''
+        required: false
+
+concurrency:
+  group: docker-upgrade-test-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -24,20 +36,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      OLD_IMAGE: ${{ inputs.old_image }}
+      OLD_IMAGE: ${{ inputs.old_image || 'pegaprox/pegaprox:1.5.1' }}
       NEW_IMAGE: ${{ inputs.new_image }}
       PW: 'Upgr4de-Check-2026!'
       U: https://127.0.0.1:5000
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
       - name: Image names
         run: |
           set -eu
           # only plain image references reach the shell below
-          for img in "$OLD_IMAGE" "$NEW_IMAGE"; do
+          for img in "$OLD_IMAGE" ${NEW_IMAGE:+"$NEW_IMAGE"}; do
             echo "$img" | grep -Eq '^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$' || { echo "not an image reference: $img"; exit 1; }
           done
           docker volume create ppcfg >/dev/null
           docker volume create pplogs >/dev/null
+
+      - name: The image to test, from this commit
+        if: env.NEW_IMAGE == ''
+        run: |
+          set -eu
+          docker build -q --build-arg PEGAPROX_BRANCH=Testing -t pegaprox-under-test:ci .
+          echo 'NEW_IMAGE=pegaprox-under-test:ci' >> "$GITHUB_ENV"
 
       - name: The released image, with data
         run: |
@@ -74,7 +97,7 @@ jobs:
           echo "API token after the upgrade: $code"; test "$code" = 200
           curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
           lay=$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" | jq -r '.ui_layout')
-          echo "layout of the account on classic Corporate: $lay"
+          echo "layout of the account on classic Corporate: $lay"; test "$lay" != corporate
           tb=$(docker logs pp 2>&1 | grep -ciE 'traceback|migration failed' || true)
           echo "tracebacks in the log: $tb"; test "$tb" = 0
 
