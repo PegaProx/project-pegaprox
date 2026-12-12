@@ -3432,6 +3432,10 @@
                 return () => { gone = true; };
             }, [vm && vm.vmid, vm && vm.node, vm && vm.type, clusterId]);
 
+            // LW Dec 2026 - a guest with the guest identity of Proxmox VE 9.2.33 and newer moves to an
+            // older node neither live nor offline: Proxmox VE refuses it, so the move is not sent there
+            const idRefused = targetNode && snapCheck && snapCheck.refused_targets ? (snapCheck.refused_targets[targetNode] || null) : null;
+
             const snapVols = snapCheck && snapCheck.snapshot_count > 0 ? (snapCheck.volumes || []) : [];
             const snapLive = !isContainer && vm.status === 'running' && online;
             const snapNotThere = snapLive
@@ -3559,6 +3563,16 @@
                                                 </p>
                                             )}
                                         </div>
+                                    </div>
+                                </div>
+                            )}
+                            {idRefused && (
+                                <div className="p-3 rounded-lg border bg-red-500/10 border-red-500/30" data-mig-identity>
+                                    <div className="flex items-start gap-2">
+                                        <Icons.AlertTriangle />
+                                        <p className="flex-1 min-w-0 text-xs text-red-400">
+                                            {t('migIdentityRefused').replace(/\{node\}/g, () => targetNode).replace(/\{version\}/g, () => String(idRefused.version || '?'))}
+                                        </p>
                                     </div>
                                 </div>
                             )}
@@ -3702,7 +3716,7 @@
                             <button onClick={onClose} className="px-4 py-2 text-gray-300 hover:text-white">{t('cancel')}</button>
                             <button
                                 onClick={handleMigrate}
-                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0}
+                                disabled={!targetNode || loading || vfsRunning || vfsMissing.length > 0 || !!idRefused}
                                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 rounded-lg text-white hover:bg-blue-700 disabled:opacity-50"
                             >
                                 {loading && <Icons.RotateCw />}

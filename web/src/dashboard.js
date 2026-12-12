@@ -19035,8 +19035,15 @@
                                     });
                                 }
                                 
-                                // Show toast for other users' actions
-                                if (action.user && action.user !== currentUser) {
+                                // LW Dec 2026 - a start whose task failed, the VM start guard's refusal among
+                                // them: said to everyone who sees the guest, whoever asked for it
+                                const startEnd = { start_refused: 'vmStartRefused', start_failed: 'vmStartFailed' }[action.action];
+                                if (startEnd) {
+                                    const what = `${action.resource_type === 'qemu' ? 'VM' : 'CT'} ${action.resource_id}`;
+                                    const err = action.details && action.details.error ? `: ${action.details.error}` : '';
+                                    addToast(`${what} - ${t(startEnd)}${err}`, 'error');
+                                } else if (action.user && action.user !== currentUser) {
+                                    // Show toast for other users' actions
                                     const actionNames = {
                                         'start': t('started'), 'stop': t('stopped'),
                                         'shutdown': t('stopped'), 'reboot': t('restarted'),

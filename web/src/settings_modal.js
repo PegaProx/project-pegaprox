@@ -4869,6 +4869,10 @@
                     'cluster.deleted': t('clusterDeleted'),
                     'cluster.config_changed': t('clusterConfigChanged'),
                     'vm.started': t('vmStarted'),
+                    // LW Dec 2026 - a start is asked for; one whose task failed comes after it
+                    'vm.start_requested': t('vmStartRequested'),
+                    'vm.start_refused': t('vmStartRefused'),
+                    'vm.start_failed': t('vmStartFailed'),
                     'vm.stopped': t('vmStopped'),
                     'vm.restarted': t('vmRestarted'),
                     'vm.created': t('vmCreated'),

@@ -90,7 +90,7 @@
                 favoritesGroup: 'Favoriten',
                 favAdd: 'Zu Favoriten hinzufügen',
                 favRemove: 'Aus Favoriten entfernen',
-                auditNodeGuestsStarted: 'Alle Gäste eines Nodes gestartet',
+                auditNodeGuestsStarted: 'Start aller Gäste eines Nodes angefordert',
                 auditNodeGuestsStopped: 'Alle Gäste eines Nodes heruntergefahren',
                 auditNodeGuestsMigrated: 'Alle Gäste eines Nodes migriert',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -12726,6 +12726,11 @@
                 ocfs2SubclustersLine: 'Schnellere erste Schreibzugriffe von Thin-Disks; standardmäßig aus',
                 ocfs2LunFormer: 'frühere Heartbeat-LUN',
                 ocfs2KernelReleaseOrSeries: 'Kernel-Release oder Serie',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'VM-Start angefordert',
+                vmStartRefused: 'VM-Start vom VM-Startschutz verweigert',
+                vmStartFailed: 'VM-Start fehlgeschlagen',
+                migIdentityRefused: 'Proxmox VE verweigert diesen Umzug, live wie offline: Der Gast trägt die Gastidentität von Proxmox VE 9.2.33 und neuer, und auf {node} läuft {version}. Zuerst {node} aktualisieren.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Zurzeit kein Leader - Änderungen und Automatisierung pausieren. Konsolen funktionieren weiter.',
                 haTakeover: 'Leader {leader} übernimmt - Änderungen gehen in {n} s weiter.',
@@ -13356,7 +13361,7 @@
                 favoritesGroup: 'Favorites',
                 favAdd: 'Add to favorites',
                 favRemove: 'Remove from favorites',
-                auditNodeGuestsStarted: 'All guests of a node started',
+                auditNodeGuestsStarted: 'Start of all guests of a node requested',
                 auditNodeGuestsStopped: 'All guests of a node shut down',
                 auditNodeGuestsMigrated: 'All guests of a node migrated',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -25986,6 +25991,11 @@
                 ocfs2SubclustersLine: 'Faster first writes of thin disks; off by default',
                 ocfs2LunFormer: 'former heartbeat LUN',
                 ocfs2KernelReleaseOrSeries: 'Kernel release or series',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'VM start requested',
+                vmStartRefused: 'VM start refused by the VM start guard',
+                vmStartFailed: 'VM start failed',
+                migIdentityRefused: 'Proxmox VE refuses this move, live and offline alike: the guest carries the guest identity of Proxmox VE 9.2.33 and newer, and {node} runs {version}. Upgrade {node} first.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'No leader at the moment - changes and automation are paused. Consoles keep working.',
                 haTakeover: 'Leader {leader} is taking over - changes resume in {n} s.',
@@ -26616,7 +26626,7 @@
                 favoritesGroup: '收藏',
                 favAdd: '添加到收藏',
                 favRemove: '从收藏中移除',
-                auditNodeGuestsStarted: '已启动节点的所有客户机',
+                auditNodeGuestsStarted: '已请求启动节点的所有客户机',
                 auditNodeGuestsStopped: '已关闭节点的所有客户机',
                 auditNodeGuestsMigrated: '已迁移节点的所有客户机',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -39029,6 +39039,11 @@
                 ocfs2SubclustersLine: '精简磁盘的首次写入更快;默认关闭',
                 ocfs2LunFormer: '以前的心跳 LUN',
                 ocfs2KernelReleaseOrSeries: '内核版本或系列',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: '已请求启动虚拟机',
+                vmStartRefused: '虚拟机启动保护拒绝了虚拟机启动',
+                vmStartFailed: '虚拟机启动失败',
+                migIdentityRefused: 'Proxmox VE 拒绝此迁移,无论在线还是离线:该客户机带有 Proxmox VE 9.2.33 及更高版本的客户机身份,而 {node} 运行的是 {version}。请先升级 {node}。',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '当前没有主实例 - 更改和自动化已暂停。控制台仍可继续使用。',
                 haTakeover: '主实例 {leader} 正在接管 - 更改将在 {n} 秒后恢复。',
@@ -39659,7 +39674,7 @@
                 favoritesGroup: 'Ulubione',
                 favAdd: 'Dodaj do ulubionych',
                 favRemove: 'Usuń z ulubionych',
-                auditNodeGuestsStarted: 'Uruchomiono wszystkich gości węzła',
+                auditNodeGuestsStarted: 'Zażądano uruchomienia wszystkich gości węzła',
                 auditNodeGuestsStopped: 'Wyłączono wszystkich gości węzła',
                 auditNodeGuestsMigrated: 'Zmigrowano wszystkich gości węzła',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -52069,6 +52084,11 @@
                 ocfs2SubclustersLine: 'Szybsze pierwsze zapisy dysków thin; domyślnie wyłączone',
                 ocfs2LunFormer: 'dawny LUN heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Wydanie jądra lub seria',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Zażądano uruchomienia VM',
+                vmStartRefused: 'Ochrona startu VM odmówiła uruchomienia VM',
+                vmStartFailed: 'Uruchomienie VM nie powiodło się',
+                migIdentityRefused: 'Proxmox VE odmawia tego przeniesienia, zarówno na żywo, jak i offline: gość ma tożsamość gościa z Proxmox VE 9.2.33 lub nowszego, a {node} działa na {version}. Najpierw zaktualizuj {node}.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Obecnie brak lidera - zmiany i automatyzacja są wstrzymane. Konsole działają dalej.',
                 haTakeover: 'Lider {leader} przejmuje - zmiany wrócą za {n} s.',
@@ -52701,7 +52721,7 @@
                 favoritesGroup: 'Favoris',
                 favAdd: 'Ajouter aux favoris',
                 favRemove: 'Retirer des favoris',
-                auditNodeGuestsStarted: 'Tous les invités d\'un nœud démarrés',
+                auditNodeGuestsStarted: 'Démarrage de tous les invités d\'un nœud demandé',
                 auditNodeGuestsStopped: 'Tous les invités d\'un nœud arrêtés',
                 auditNodeGuestsMigrated: 'Tous les invités d\'un nœud migrés',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -65306,6 +65326,11 @@
                 ocfs2SubclustersLine: 'Premières écritures plus rapides des disques thin ; désactivé par défaut',
                 ocfs2LunFormer: 'ancienne LUN de heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Version du noyau ou série',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Démarrage de la VM demandé',
+                vmStartRefused: 'Démarrage de la VM refusé par la protection du démarrage des VM',
+                vmStartFailed: 'Échec du démarrage de la VM',
+                migIdentityRefused: 'Proxmox VE refuse ce déplacement, à chaud comme à froid : l\'invité porte l\'identité d\'invité de Proxmox VE 9.2.33 et plus récent, et {node} exécute {version}. Mettez d\'abord {node} à jour.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Aucun leader pour le moment - les modifications et l\'automatisation sont en pause. Les consoles continuent de fonctionner.',
                 haTakeover: 'Le leader {leader} prend le relais - les modifications reprennent dans {n} s.',
@@ -65936,7 +65961,7 @@
                 favoritesGroup: 'Favoritos',
                 favAdd: 'Añadir a favoritos',
                 favRemove: 'Quitar de favoritos',
-                auditNodeGuestsStarted: 'Todos los invitados de un nodo iniciados',
+                auditNodeGuestsStarted: 'Inicio de todos los invitados de un nodo solicitado',
                 auditNodeGuestsStopped: 'Todos los invitados de un nodo apagados',
                 auditNodeGuestsMigrated: 'Todos los invitados de un nodo migrados',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -78569,6 +78594,11 @@
                 ocfs2SubclustersLine: 'Primeras escrituras más rápidas en discos thin; desactivado por defecto',
                 ocfs2LunFormer: 'antigua LUN de heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Versión del kernel o serie',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Inicio de VM solicitado',
+                vmStartRefused: 'Inicio de VM rechazado por la protección de arranque de VM',
+                vmStartFailed: 'Inicio de VM fallido',
+                migIdentityRefused: 'Proxmox VE rechaza este traslado, tanto en vivo como sin conexión: el invitado lleva la identidad de invitado de Proxmox VE 9.2.33 o posterior, y {node} ejecuta {version}. Actualice {node} primero.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Ahora mismo no hay líder - los cambios y la automatización están en pausa. Las consolas siguen funcionando.',
                 haTakeover: 'El líder {leader} está tomando el relevo - los cambios se reanudan en {n} s.',
@@ -79199,7 +79229,7 @@
                 favoritesGroup: 'Favoritos',
                 favAdd: 'Adicionar aos favoritos',
                 favRemove: 'Remover dos favoritos',
-                auditNodeGuestsStarted: 'Todos os convidados de um nó iniciados',
+                auditNodeGuestsStarted: 'Início de todos os convidados de um nó solicitado',
                 auditNodeGuestsStopped: 'Todos os convidados de um nó desligados',
                 auditNodeGuestsMigrated: 'Todos os convidados de um nó migrados',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -91811,6 +91841,11 @@
                 ocfs2SubclustersLine: 'Primeiras gravações mais rápidas em discos thin; desativado por padrão',
                 ocfs2LunFormer: 'antiga LUN de heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Versão do kernel ou série',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Início da VM solicitado',
+                vmStartRefused: 'Início da VM recusado pela proteção de inicialização de VMs',
+                vmStartFailed: 'Falha ao iniciar a VM',
+                migIdentityRefused: 'O Proxmox VE recusa esta migração, ao vivo e offline: o convidado tem a identidade de convidado do Proxmox VE 9.2.33 ou mais recente, e {node} executa {version}. Atualize {node} primeiro.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Sem líder no momento - alterações e automação estão pausadas. Os consoles continuam funcionando.',
                 haTakeover: 'O líder {leader} está assumindo - as alterações voltam em {n} s.',
@@ -92441,7 +92476,7 @@
                 favoritesGroup: '즐겨찾기',
                 favAdd: '즐겨찾기에 추가',
                 favRemove: '즐겨찾기에서 제거',
-                auditNodeGuestsStarted: '노드의 모든 게스트 시작됨',
+                auditNodeGuestsStarted: '노드의 모든 게스트 시작 요청됨',
                 auditNodeGuestsStopped: '노드의 모든 게스트 종료됨',
                 auditNodeGuestsMigrated: '노드의 모든 게스트 마이그레이션됨',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -105039,6 +105074,11 @@
                 ocfs2SubclustersLine: '씬 디스크의 첫 쓰기가 빨라짐; 기본값은 꺼짐',
                 ocfs2LunFormer: '이전 heartbeat LUN',
                 ocfs2KernelReleaseOrSeries: '커널 릴리스 또는 시리즈',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'VM 시작 요청됨',
+                vmStartRefused: 'VM 시작 보호가 VM 시작을 거부함',
+                vmStartFailed: 'VM 시작 실패',
+                migIdentityRefused: 'Proxmox VE가 이 이동을 라이브와 오프라인 모두 거부합니다: 이 게스트는 Proxmox VE 9.2.33 이상의 게스트 ID를 가지고 있으며 {node}는 {version}을(를) 실행합니다. 먼저 {node}를 업그레이드하세요.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: '현재 리더 없음 - 변경과 자동화가 일시 중지됨. 콘솔은 계속 작동합니다.',
                 haTakeover: '리더 {leader}이(가) 넘겨받는 중 - {n}초 후 변경이 재개됩니다.',
@@ -105669,7 +105709,7 @@
                 favoritesGroup: 'Preferiti',
                 favAdd: 'Aggiungi ai preferiti',
                 favRemove: 'Rimuovi dai preferiti',
-                auditNodeGuestsStarted: 'Tutti i guest di un nodo avviati',
+                auditNodeGuestsStarted: 'Avvio di tutti i guest di un nodo richiesto',
                 auditNodeGuestsStopped: 'Tutti i guest di un nodo spenti',
                 auditNodeGuestsMigrated: 'Tutti i guest di un nodo migrati',
                 // bulk migration one guest after another (#952) - LW Oct 2026
@@ -118257,6 +118297,11 @@
                 ocfs2SubclustersLine: 'Prime scritture più rapide sui dischi thin; disattivato per impostazione predefinita',
                 ocfs2LunFormer: 'ex LUN heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Release del kernel o serie',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Avvio della VM richiesto',
+                vmStartRefused: 'Avvio della VM rifiutato dalla protezione dell\'avvio delle VM',
+                vmStartFailed: 'Avvio della VM non riuscito',
+                migIdentityRefused: 'Proxmox VE rifiuta questo spostamento, sia live sia offline: il guest porta l\'identità guest di Proxmox VE 9.2.33 o successivo, e {node} esegue {version}. Aggiorna prima {node}.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Al momento nessun leader - modifiche e automazione sono in pausa. Le console continuano a funzionare.',
                 haTakeover: 'Il leader {leader} sta subentrando - le modifiche riprendono tra {n} s.',
@@ -118886,7 +118931,7 @@
                 favoritesGroup: 'Избранное',
                 favAdd: 'Добавить в избранное',
                 favRemove: 'Удалить из избранного',
-                auditNodeGuestsStarted: 'Запущены все гости ноды',
+                auditNodeGuestsStarted: 'Запрошен запуск всех гостей ноды',
                 auditNodeGuestsStopped: 'Выключены все гости ноды',
                 auditNodeGuestsMigrated: 'Мигрированы все гости ноды',
                 migRunHow: 'Как выполняются миграции',
@@ -131347,6 +131392,11 @@
                 ocfs2SubclustersLine: 'Быстрее первые записи thin-дисков; по умолчанию выключено',
                 ocfs2LunFormer: 'прежний LUN heartbeat',
                 ocfs2KernelReleaseOrSeries: 'Релиз ядра или серия',
+                // LW Dec 2026 - a start as asked for and as its task ended, and a move Proxmox VE refuses for the guest identity
+                vmStartRequested: 'Запрошен запуск ВМ',
+                vmStartRefused: 'Защита запуска ВМ отклонила запуск ВМ',
+                vmStartFailed: 'Запуск ВМ не удался',
+                migIdentityRefused: 'Proxmox VE отклоняет это перемещение, как живое, так и офлайн: гость несёт идентичность гостя Proxmox VE 9.2.33 и новее, а на {node} работает {version}. Сначала обновите {node}.',
                 // LW Oct 2026 (#625) - the banners of a group that fails over automatically, for every user
                 haNoLeader: 'Сейчас нет лидера: изменения и автоматизация приостановлены. Консоли продолжают работать.',
                 haTakeover: 'Лидер {leader} принимает управление: изменения возобновятся через {n} с.',
