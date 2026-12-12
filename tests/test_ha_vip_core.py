@@ -524,11 +524,16 @@ def test_a_renewal_decided_before_a_release_is_not_sent(box):
     _claimed(box)
     core, rt = box.core(), box.rt()
     gen = rt.gen
+    before = box.host.addresses()
     ha_vip.release_now('shutting down', final=False)
     core.held = {'addr': VIP4, 'ifindex': IFINDEX, 'ifname': 'ens18', 'mac': mac_of('a'), 'since': box.t,
                  'until': box.t + 10, 'renewed_for': 0, 'last_renew': box.t, 'expires': box.t + 10,
                  'cstamp': None, 'since_wall': 0}
+    # the same dump as the counterproof below, from a moment before the release: only the
+    # generation tells the two apart
+    box.host.addresses = lambda: before
     ha_vip._renew(rt, 'v4', core, box.t + 10, box.t + 16, gen)
+    assert not [c for c in box.host.calls if c[0] == 'renew']
     assert not box.host.has(VIP4)
 
 
@@ -820,6 +825,12 @@ def test_a_step_down_and_leaving_the_group_give_it_up(box, monkeypatch):
     # a standby now: released, and the runtime goes on (the restart follows from the caller)
     assert not box.held() and not box.rt().closed
     assert any('stepped down' in t for a, t in box.audits if a == 'ha.vip_released')
+    # as a standby it takes nothing
+    box.view.update(active=False, holds=False, role='standby')
+    box.tick(2)
+    assert not box.held() and not box.rt().closed
+    # and the runtime was not closed: leading again, it takes the address
+    box.view.update(active=True, holds=True, role='active')
     box.tick(2)
     assert box.held()
     ha._group_left(ME, '')
@@ -1194,3 +1205,460 @@ def test_a_sigterm_in_the_middle_of_a_renewal_neither_hangs_nor_leaves_the_addre
     # the renewal put it back after the handler: its section took it away again
     assert got['said'][4:] == ['renew sent', 'delete'] and got['on'] is False, got
     assert got['closed'] and not got['held'] and got['out'] == ''
+
+
+# --- an address something on this host put in place of ours --------------------------------------
+
+CFG = {'enabled': True, 'v4': VIP4, 'v6': '', 'hostname': '', 'announce_s': 60}
+
+
+def _fam(addr):
+    return 'v6' if ':' in addr else 'v4'
+
+
+def _swap_in_static(box, addr, plen):
+    """A network manager takes ours away and the host's configuration puts the same
+    address on the same interface, after this tick's facts were read: they still say held."""
+    box.host.vips.pop(addr)
+    box.host.static.append((addr, plen))
+
+
+def _touched(box, since, addr, kinds=('add', 'renew', 'delete')):
+    return [c for c in box.host.calls[since:] if c[0] in kinds and c[1] == addr]
+
+
+@pytest.mark.parametrize('addr,plen', [(VIP4, 32), (VIP6, 64)])
+def test_an_address_put_in_place_of_ours_is_never_renewed(monkeypatch, addr, plen):
+    """An IPv6 replace takes over whatever has the address, an IPv4 one a /32 in the same
+    place: the renewal would make the host's own address PegaProx's, with a lifetime."""
+    box = Box(monkeypatch, v6=True)
+    box.renewing = False
+    _claimed(box)
+    assert box.held(VIP6)
+    box.tick()
+    assert box.rt().facts_at is not None
+    _swap_in_static(box, addr, plen)
+    calls = len(box.host.calls)
+    box.renew_round()
+    box.tick()
+    assert not _touched(box, calls, addr)
+    assert box.core(_fam(addr)).held is None
+    assert (addr, plen) in box.host.static and not box.host.has(addr)
+    assert ha_vip.facts_for(box.rt(), _fam(addr), addr, '', box.t, force=True)['present'] == 'static'
+    box.renewing = True
+    box.run(10)
+    assert box.core(_fam(addr)).state == 'static' and not _touched(box, calls, addr)
+
+
+def test_counterproof_by_address_and_interface_alone_the_host_address_is_renewed(box, monkeypatch):
+    box.renewing = False
+    _claimed(box)
+    box.tick()
+    monkeypatch.setattr(ha_vip, '_owned', lambda rec, h: rec['addr'] == h['addr'] and rec['index'] == h['ifindex'])
+    _swap_in_static(box, VIP4, 32)
+    calls = len(box.host.calls)
+    box.renew_round()
+    box.tick()
+    assert _touched(box, calls, VIP4, ('renew',))
+
+
+@pytest.mark.parametrize('addr,plen', [(VIP4, 32), (VIP6, 64)])
+def test_an_address_put_in_place_of_ours_is_never_deleted(monkeypatch, addr, plen):
+    box = Box(monkeypatch, v6=True)
+    _claimed(box)
+    box.tick()
+    _swap_in_static(box, addr, plen)
+    calls = len(box.host.calls)
+    # the lead goes, on the facts read before the swap
+    box.view['active'] = False
+    box.tick()
+    assert box.core(_fam(addr)).held is None
+    assert not _touched(box, calls, addr, ('delete',)) and (addr, plen) in box.host.static
+    assert any(addr in t and 'left alone' in t for a, t in box.audits if a == 'ha.vip_released')
+    # the other family was ours, and went
+    other = VIP6 if addr == VIP4 else VIP4
+    assert _touched(box, calls, other, ('delete',)) and not box.host.has(other)
+
+
+def test_counterproof_by_address_and_interface_alone_the_host_address_is_deleted(box, monkeypatch):
+    _claimed(box)
+    box.tick()
+    monkeypatch.setattr(ha_vip, '_owned', lambda rec, h: rec['addr'] == h['addr'] and rec['index'] == h['ifindex'])
+    _swap_in_static(box, VIP4, 32)
+    calls = len(box.host.calls)
+    box.view['active'] = False
+    box.tick()
+    assert _touched(box, calls, VIP4, ('delete',))
+
+
+# --- a save while a claim confirms its lease --------------------------------------------------------
+
+def _confirm_with(box, monkeypatch, during):
+    real = box._confirm
+
+    def confirm(need=5.0):
+        during()
+        return real(need)
+    monkeypatch.setattr(ha, 'confirm_lease', confirm)
+
+
+def _claimed_nothing(box):
+    assert not _touched(box, 0, VIP4, ('add',))
+    assert not [a for a in box.seg.announced if a[1] == VIP4]
+    assert not [a for a, _t in box.audits if a == 'ha.vip_claimed']
+    assert ha_vip._note_entries() == []
+
+
+@pytest.mark.parametrize('vip,more', [(dict(CFG, enabled=False), {}), (dict(CFG, v4='192.0.2.110'), {}),
+                                      (CFG, {'vip_iface': 'ens19'})])
+def test_a_save_while_the_claim_confirms_its_lease_adds_nothing_of_before(box, monkeypatch, vip, more):
+    """The admin switches it off, moves it or names another interface while the claim's
+    confirm round is out (seconds): the claim of what was set before adds and announces
+    nothing, and the next tick goes by the new config."""
+    _second_nic(box)
+
+    def save():
+        box.write(vip, **more)
+        ha_vip.drop_unwanted()
+    _confirm_with(box, monkeypatch, save)
+    box.tick()
+    box.tick()
+    _claimed_nothing(box)
+
+
+def test_the_claim_reads_the_config_again_after_its_confirm(box, monkeypatch):
+    """Without the leader's drop: a config that changed during the confirm alone stops it."""
+    _confirm_with(box, monkeypatch, lambda: box.write(dict(CFG, enabled=False)))
+    box.tick(2)
+    _claimed_nothing(box)
+
+
+def test_counterproof_without_reading_the_config_again_the_old_address_goes_on(box, monkeypatch):
+    src = textwrap.dedent(inspect.getsource(ha_vip._claim))
+    assert "if (cfg is None or not cfg['enabled']" in src
+    ns = dict(ha_vip.__dict__)
+    exec(compile(src.replace("if (cfg is None or not cfg['enabled']", "if False and (cfg is None"), ha_vip.__file__,
+                 'exec'), ns)
+    monkeypatch.setattr(ha_vip, '_claim', ns['_claim'])
+    _confirm_with(box, monkeypatch, lambda: box.write(dict(CFG, enabled=False)))
+    box.tick(2)
+    assert _touched(box, 0, VIP4, ('add',)) and [a for a in box.seg.announced if a[1] == VIP4]
+
+
+def test_a_save_moves_the_generation_with_nothing_held(box, monkeypatch):
+    """The leader's drop after a save moves the generation even when nothing is held yet:
+    a claim waiting for its confirm with the same config adds nothing, the next tick does."""
+    rt = box.rt()
+    gen = rt.gen
+    assert ha_vip.drop_unwanted() == [] and rt.gen == gen + 1
+    _confirm_with(box, monkeypatch, ha_vip.drop_unwanted)
+    box.tick(2)
+    _claimed_nothing(box)
+    monkeypatch.setattr(ha, 'confirm_lease', box._confirm)
+    box.tick(2)
+    assert box.held()
+
+
+def test_counterproof_a_drop_that_leaves_the_generation_lets_the_claim_through(box, monkeypatch):
+    src = textwrap.dedent(inspect.getsource(ha_vip.drop_unwanted))
+    assert 'rt.gen += 1' in src
+    ns = dict(ha_vip.__dict__)
+    exec(compile(src.replace('rt.gen += 1', 'pass'), ha_vip.__file__, 'exec'), ns)
+    _confirm_with(box, monkeypatch, ns['drop_unwanted'])
+    box.tick(2)
+    assert box.held()
+
+
+# --- the claim probe, read again after the confirm ----------------------------------------------------
+
+def test_a_probe_that_went_stale_during_the_confirm_is_asked_again(box, monkeypatch):
+    """The confirm can take seconds: a claim goes by a probe younger than PROBE_FRESH at the
+    add, not at the decision, so a host that started answering meanwhile is heard first."""
+    def slow():
+        box.t += ha_vip.PROBE_FRESH
+    _confirm_with(box, monkeypatch, slow)
+    box.tick()
+    probes = len(box.seg.probes)
+    box.tick()
+    _claimed_nothing(box)
+    monkeypatch.setattr(ha, 'confirm_lease', box._confirm)
+    box.tick(2)
+    assert len(box.seg.probes) == probes + 1 and box.held()
+
+
+def test_counterproof_without_the_second_look_at_the_probe_a_stale_one_does(box, monkeypatch):
+    src = textwrap.dedent(inspect.getsource(ha_vip._claim))
+    assert "elif p is None or p['macs'] or core._rivals(p, fact):" in src
+    ns = dict(ha_vip.__dict__)
+    exec(compile(src.replace("elif p is None or p['macs'] or core._rivals(p, fact):", 'elif False:'),
+                 ha_vip.__file__, 'exec'), ns)
+    monkeypatch.setattr(ha_vip, '_claim', ns['_claim'])
+    _confirm_with(box, monkeypatch, lambda: setattr(box, 't', box.t + ha_vip.PROBE_FRESH))
+    box.tick(2)
+    assert box.held()
+
+
+# --- the note of a claim that adds nothing --------------------------------------------------------------
+
+def _release_inside_the_note(monkeypatch):
+    real = ha_vip._note_set
+    fired = []
+
+    def note_set(fam, entry):
+        real(fam, entry)
+        if entry is not None and not fired:
+            # a step down right after the note went to disk, before the add
+            fired.append(True)
+            ha_vip.release_now('stepped down', final=False)
+    monkeypatch.setattr(ha_vip, '_note_set', note_set)
+    return fired
+
+
+def test_a_release_between_the_note_and_the_add_takes_the_note_back(box, monkeypatch):
+    """The note of a claim names the address with no creation stamp yet, which matches any
+    finite one at that place: a claim that adds nothing leaves no such entry behind."""
+    fired = _release_inside_the_note(monkeypatch)
+    box.tick(2)
+    assert fired and not box.held()
+    _claimed_nothing(box)
+
+
+def test_counterproof_a_claim_that_returns_early_leaves_a_note_without_a_stamp(box, monkeypatch):
+    src = textwrap.dedent(inspect.getsource(ha_vip._claim))
+    old = 'if rt.closed or rt.gen != gen or life < 1:\n            pass'
+    assert old in src
+    _release_inside_the_note(monkeypatch)
+    ns = dict(ha_vip.__dict__)
+    exec(compile(src.replace(old, old.replace('pass', 'return False')), ha_vip.__file__, 'exec'), ns)
+    monkeypatch.setattr(ha_vip, '_claim', ns['_claim'])
+    box.tick(2)
+    assert not box.held()
+    assert [(e['addr'], e['cstamp']) for e in ha_vip._note_entries()] == [(VIP4, None)]
+
+
+# --- a delete that fails ------------------------------------------------------------------------------
+
+def test_an_address_whose_delete_failed_stays_in_the_note_and_goes_at_the_next_try(box, monkeypatch):
+    _claimed(box)
+    real = box.host.delete
+    fails = [errno.ENOBUFS]
+
+    def delete(ifindex, addr):
+        if fails:
+            box.host.calls.append(('delete', addr, box.t))
+            raise net.NetError(fails.pop(), 'No buffer space available')
+        return real(ifindex, addr)
+    monkeypatch.setattr(box.host, 'delete', delete)
+    box.view['active'] = False
+    box.tick()
+    assert box.core().held is None and box.held()
+    assert [e['addr'] for e in ha_vip._note_entries()] == [VIP4]
+    assert any('could not be removed' in t and 'lifetime ends it' in t for a, t in box.audits
+               if a == 'ha.vip_released')
+    # left over from before, as the note says: the next look takes it away
+    box.tick()
+    assert not box.held() and ha_vip._note_entries() == []
+
+
+def test_boot_cleanup_keeps_in_the_note_what_it_could_not_remove(box, monkeypatch):
+    box.host.vips[VIP4] = {'ifindex': IFINDEX, 'expires': box.t + 20, 'cstamp': 50}
+    ha_vip._write_note([{'family': 'v4', 'addr': VIP4, 'ifindex': IFINDEX, 'cstamp': 50}])
+
+    def refused(ifindex, addr):
+        raise net.NetError(errno.EPERM, 'Operation not permitted')
+    monkeypatch.setattr(box.host, 'delete', refused)
+    assert ha_vip.boot_cleanup() == []
+    assert [(e['addr'], e['cstamp']) for e in ha_vip._note_entries()] == [(VIP4, 50)]
+
+
+# --- a host that cannot be read ---------------------------------------------------------------------------
+
+def test_a_host_that_cannot_be_read_is_no_host_without_the_address(box, monkeypatch):
+    """A dump that failed (interrupted on every try, a netlink error) says nothing about the
+    address: the holder keeps it, and its renewal looks for itself."""
+    _claimed(box)
+    real = box.host.addresses
+
+    def fails():
+        raise net.NetError(errno.EINTR, 'the dump was interrupted by changes on every try')
+    monkeypatch.setattr(box.host, 'addresses', fails)
+    box.rt().facts_at = None
+    box.run(3)
+    assert box.core().held is not None and box.held()
+    assert not _touched(box, 0, VIP4, ('delete',)) and not box.rt().sent
+    assert ha_vip.facts_for(box.rt(), 'v4', VIP4, '', box.t)['unknown']
+    monkeypatch.setattr(box.host, 'addresses', real)
+    box.rt().facts_at = None
+    renews = len(_touched(box, 0, VIP4, ('renew',)))
+    box.run(5)
+    assert box.held() and len(_touched(box, 0, VIP4, ('renew',))) > renews
+
+
+def test_counterproof_a_failed_read_taken_for_an_empty_host_lets_it_go(box, monkeypatch):
+    _claimed(box)
+    monkeypatch.setattr(ha_vip, '_host', lambda rt, now, force=False: ([], []))
+    box.tick()
+    assert box.core().held is None and _touched(box, 0, VIP4, ('delete',))
+
+
+# --- what is said once it is off ------------------------------------------------------------------------
+
+def test_a_conflict_seen_before_it_was_switched_off_is_no_conflict_after(box):
+    box.other.vips[VIP4] = {'ifindex': IFINDEX, 'expires': box.t + 1e6, 'cstamp': 7}
+    box.run(3)
+    assert box.core().in_use and ha_vip.metrics() == {'v4': (0, 1)}
+    box.write(dict(CFG, enabled=False))
+    box.tick()
+    assert box.core().in_use is None and box.core().conflict is None and box.core().suspect is None
+    assert ha_vip.metrics() == {'v4': (0, 0)}
+
+
+def test_a_standby_that_stopped_looking_says_nothing_of_its_old_look(box):
+    box.view.update(role='standby', active=False, holds=False)
+    box.run(2)
+    assert ha_vip.peer_block()['observed'] == {'v4': []}
+    # its capability goes: no more looks, and the last one ages out
+    box.host.priv.update(net_raw=False)
+    box.rt().priv_at = None
+    box.run(ha_vip.OBSERVED_FRESH + 1)
+    block = ha_vip.peer_block()
+    assert block['observed'] == {} and block['observed_at'] == {}
+
+
+def test_counterproof_without_the_age_of_the_look_the_old_nothing_is_said(box, monkeypatch):
+    monkeypatch.setattr(ha_vip, 'OBSERVED_FRESH', 1e9)
+    box.view.update(role='standby', active=False, holds=False)
+    box.run(2)
+    box.host.priv.update(net_raw=False)
+    box.rt().priv_at = None
+    box.run(91)
+    assert ha_vip.peer_block()['observed'] == {'v4': []}
+
+
+def test_a_look_at_another_address_is_not_said_for_this_one(box):
+    box.view.update(role='standby', active=False, holds=False)
+    box.run(2)
+    box.write(dict(CFG, v4='192.0.2.110'))
+    assert ha_vip.peer_block()['observed'] == {}
+    box.tick()
+    assert ha_vip.peer_block()['observed'] == {'v4': []}
+    assert ha_vip.runtime(ME).cores['v4'].observed['addr'] == '192.0.2.110'
+
+
+# --- the renewal and the clock ----------------------------------------------------------------------------
+
+def _slow_dump(box, monkeypatch, until):
+    real = box.host.addresses
+
+    def slow():
+        # the look took this long: a stop of the process in the middle of it, say
+        box.t = until - 0.5
+        return real()
+    monkeypatch.setattr(box.host, 'addresses', slow)
+
+
+def test_the_renewal_reads_the_clock_after_its_look_at_the_host(box, monkeypatch):
+    _claimed(box)
+    core, rt = box.core(), box.rt()
+    until = core.held['until']
+    _slow_dump(box, monkeypatch, until)
+    calls = len(box.host.calls)
+    assert ha_vip._renew(rt, 'v4', core, until, until + 6, rt.gen) == ''
+    assert not _touched(box, calls, VIP4, ('renew',))
+
+
+def test_counterproof_a_clock_read_before_the_look_gives_time_past_the_lease(box, monkeypatch):
+    _claimed(box)
+    core, rt = box.core(), box.rt()
+    until = core.held['until']
+    t0 = box.t
+    _slow_dump(box, monkeypatch, until)
+    monkeypatch.setattr(ha, 'ha_clock', lambda: t0)
+    calls = len(box.host.calls)
+    ha_vip._renew(rt, 'v4', core, until, until + 6, rt.gen)
+    sent = _touched(box, calls, VIP4, ('renew',))
+    assert sent and sent[0][3] + sent[0][2] > until
+
+
+# --- the leader's check, the way its runtime goes about it ----------------------------------------------
+
+def test_the_check_goes_by_the_routing_table_of_this_instance(box, monkeypatch):
+    """First setup, two interfaces of the leader in the subnet and none named: its main
+    table picks ens18 at runtime, and so does the check, probe included."""
+    _second_nic(box)
+    box.write(None)
+    st = dict(ha._load(), members={}, own_url='https://a.example:5000')
+    cfg = ha_vip.clean_config({'enabled': True, 'v4': VIP4})
+    seen = []
+    real = box.host.probe
+    monkeypatch.setattr(box.host, 'probe', lambda ifname, mac, addr, **kw: seen.append(ifname) or real(
+        ifname, mac, addr, **kw))
+    codes = {f['code'] for f in ha_vip.check(st, cfg, {ME: ''})}
+    assert not codes & {'VIP_NOWHERE', 'VIP_NOT_HERE'}, codes
+    assert seen == ['ens18']
+
+
+def test_a_member_with_two_interfaces_and_none_named_is_a_warning_not_a_block(box):
+    box.host.priv.update(net_raw=False)
+    box.rt().priv_at = None
+    st = dict(ha._load(), own_url='https://a.example:5000')
+    cfg = ha_vip.clean_config({'enabled': True, 'v4': VIP4})
+    one = {'iface': 'ens18', 'mac': '52:54:00:00:00:01', 'up': True, 'v4': ['192.0.2.2/24'], 'v6': []}
+    two = dict(one, iface='ens19', mac='52:54:00:00:00:02', v4=['192.0.2.9/24'])
+    box.rt().seen[B] = {'at': ha_vip.time.monotonic(), 'when': '', 'block': {
+        'v': 1, 'privileges': {'net_admin': True, 'net_raw': True}, 'nets': [one, two], 'port': 5000}}
+    found = {(f['code'], f['level'], f['member']) for f in ha_vip.check(st, cfg, {ME: '', B: ''}, live_probe=False)}
+    assert ('VIP_NOWHERE', 'block', None) not in found
+    assert ('VIP_NOT_EVERYWHERE', 'warn', B) in found and ('VIP_NOT_HERE', 'warn', ME) in found
+    # named, it is ready
+    found = {f['code'] for f in ha_vip.check(st, cfg, {ME: '', B: 'ens19'}, live_probe=False)}
+    assert 'VIP_NOT_EVERYWHERE' not in found
+
+
+def test_a_probe_that_fails_in_the_check_is_never_a_clean_result(box, monkeypatch):
+    def broken(*a, **kw):
+        raise PermissionError(errno.EPERM, 'Operation not permitted')
+    monkeypatch.setattr(box.host, 'probe', broken)
+    st = dict(ha._load(), members={}, own_url='https://a.example:5000')
+    cfg = ha_vip.clean_config({'enabled': True, 'v4': VIP4})
+    found = [f for f in ha_vip.check(st, cfg, {ME: ''}) if f['code'] == 'VIP_NOT_PROBED']
+    assert [(f['level'], f['member']) for f in found] == [('warn', ME)]
+    assert 'not known' in found[0]['text']
+
+
+@pytest.mark.parametrize('value', ['2001:db8::100%eth0', 'fe80::1%eth0', '2001:db8::100%1'])
+def test_an_address_with_a_zone_is_refused_wherever_it_comes_from(value):
+    """The kernel holds and reports the bare address: one saved with a zone would never be
+    found again on its interface."""
+    assert 'zone' in ha_vip.address_problem(value, 'v6')
+    assert ha_vip.clean_config({'enabled': True, 'v6': value}) is None
+    cfg, _ifaces, code, _err = ha_vip.proposed({'enabled': True, 'v6': value}, {'instance_id': ME, 'members': {}})
+    assert cfg is None and code == 'VIP_BAD_ADDRESS'
+    assert ha_vip.address_problem('2001:db8::100', 'v6') == ''
+
+
+# --- the ways out that were not covered ----------------------------------------------------------------
+
+def test_force_leader_closes_the_runtime_before_anything_that_can_wait():
+    calls = sorted(((c.lineno, c.col_offset, c) for c in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(
+        ha.force_leader)))) if isinstance(c, ast.Call)), key=lambda x: x[:2])
+    names = [f'_vip:{c.args[0].value}' if isinstance(c.func, ast.Name) and c.func.id == '_vip'
+             else ast.unparse(c.func) for _l, _c, c in calls]
+    release = names.index('_vip:release_now')
+    assert release < names.index('_lease_after') < names.index('_forced_alert')
+    # and after the commit of the forced state
+    assert names.index('_commit_locked') < release
+
+
+def test_the_dev_server_gives_it_up_on_a_stop_and_when_it_ends():
+    main = _app_function('main')
+    stop = next(n for n in ast.walk(main) if isinstance(n, ast.FunctionDef) and n.name == '_stop_dev_server')
+    assert 'ha_vip.release_now' in [ast.unparse(c.func) for c in ast.walk(stop) if isinstance(c, ast.Call)]
+    calls = sorted((c.lineno, c.col_offset, ast.unparse(c)) for c in ast.walk(main) if isinstance(c, ast.Call))
+    said = [s for _l, _c, s in calls]
+    sig = [i for i, s in enumerate(said) if s.startswith('signal.signal(') and '_stop_dev_server' in s]
+    run = [i for i, s in enumerate(said) if s.startswith('app.run(')]
+    assert len(sig) == 2 and run and max(sig) < min(run)
+    trys = [n for n in ast.walk(main) if isinstance(n, ast.Try) and n.finalbody
+            and any('app.run' in ast.unparse(b) for b in n.body)]
+    assert trys and 'ha_vip.release_now' in ast.unparse(trys[0].finalbody[0])

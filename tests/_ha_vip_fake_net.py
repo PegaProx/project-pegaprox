@@ -40,7 +40,7 @@ class Segment:
         self.hosts = {}
         self.foreign = {}          # addr -> MAC of a host that is no member
         self.client = {}           # addr -> MAC the client's neighbour cache holds
-        self.announced = []        # (host, addr, at)
+        self.announced = []        # (host, addr, at, how many answer for addr where host is heard)
         self.probes = []           # (host, addr, heard)
         self.cut = set()           # frozenset((a, b)) of hosts whose frames do not reach each other
         self.rivals = {}           # addr -> [MAC] of hosts that probe for it during every claim probe
@@ -194,5 +194,6 @@ class Host:
     def announce(self, ifname, mac, addr):
         if not self.priv['net_raw']:
             raise PermissionError(errno.EPERM, 'Operation not permitted')
-        self.seg.announced.append((self.n, addr, self.now()))
+        # with the hosts that answer for it where this one is heard, this one included
+        self.seg.announced.append((self.n, addr, self.now(), len(self.seg.holders(addr, by=self.n))))
         self.seg.client[addr] = mac

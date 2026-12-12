@@ -16,7 +16,6 @@ PEGAPROX_HA_SIM_SEED=<n>.
 MK Dec 2026 (#625)
 """
 import os
-import random
 
 from pegaprox.core import ha_vip
 from pegaprox.core import ha_vote as hv
@@ -27,6 +26,9 @@ from _ha_vote_sim import Violation
 SEEDS = int(os.environ.get('PEGAPROX_HA_SIM_SEEDS', '500'))
 ONLY = os.environ.get('PEGAPROX_HA_SIM_SEED')
 T = hv.Timings()
+# the slowest rate the runs here set, as the layer bounds a window by it (a counterproof
+# moves hs.SLOWEST_RATE and keeps this one)
+SLOWEST = hs.SLOWEST_RATE
 
 
 def _seeds(n=None):
@@ -53,7 +55,7 @@ def _group(seed, data='abc', witness='', **kw):
         sim.add(i)
     for i in witness:
         sim.add(i, kind=hv.KIND_WITNESS)
-    sim.start('a', rates={i: sim.rng.uniform(0.9, 1.1) for i in sim.order})
+    sim.start('a', rates={i: sim.rng.uniform(hs.SLOWEST_RATE, 1.1) for i in sim.order})
     return sim
 
 
@@ -108,7 +110,7 @@ def fuzz(seed):
         sim.add(i)
     for i in wit:
         sim.add(i, kind=hv.KIND_WITNESS)
-    sim.start('a', rates={i: rng.uniform(0.9, 1.1) for i in sim.order})
+    sim.start('a', rates={i: rng.uniform(hs.SLOWEST_RATE, 1.1) for i in sim.order})
     ids = list(sim.order)
     end = 330.0
 
@@ -137,7 +139,7 @@ def fuzz(seed):
             sim.pause(x, freeze_clock=True)
             sim.after(rng.uniform(1, 90), sim.resume, x)
         elif r < 0.75:
-            sim.set_rate(x, rng.uniform(0.9, 1.1))
+            sim.set_rate(x, rng.uniform(hs.SLOWEST_RATE, 1.1))
         elif r < 0.8:
             sim.reboot_host(x)
         elif r < 0.9:
@@ -178,9 +180,59 @@ def test_a_frozen_leader_resumed_overlaps_only_within_its_bound():
     overlaps = _each(frozen_leader)
     # the window opens in some runs (a VM resumed before its lifetime ran out) and is
     # bounded: the lifetime of a round less the margin and the kernel's lateness, on a clock
-    # that may run 10% slow, and a tick (design 5.4: about 11.3 s at L = 20)
-    assert max(overlaps) > 0
-    assert max(overlaps) <= (T.per_round - ha_vip.margin(T) + hs.VIP_LATE) / 0.9 + hs.VIP_TICK + 0.1
+    # that may run 10% slow, and a tick (design 5.4: about 11.3 s at L = 20). One seed
+    # replayed alone may be one where the VM was resumed after its lifetime: no overlap
+    if ONLY is None:
+        assert max(overlaps) > 0
+    assert max(overlaps) <= (T.per_round - ha_vip.margin(T) + hs.VIP_LATE) / hs.SLOWEST_RATE + hs.VIP_TICK + 0.1
+
+
+def frozen_then_slowed(seed):
+    """A leader whose clock ran fast is paused with it and cut off, another member takes
+    over, and right after the resume its clock is set to the slowest rate: the lifetime it
+    has left runs out later in true time than at the rate it was resumed with. V2 holds
+    the window to the slowest rate, so the run passes."""
+    sim = hs.Sim(seed, vip=True)
+    for i in 'abc':
+        sim.add(i)
+    sim.start('a', rates={'a': 1.1, 'b': 1.0, 'c': 1.0})
+    _held_by(sim, 'a')
+    sim.run(sim.now + sim.rng.uniform(0, 4))
+    sim.pause('a', freeze_clock=True)
+    sim.isolate('a')
+    assert sim.wait_for(lambda: [h for h in sim.vip.holders() if h != 'a'], 240), 'nobody took over'
+    sim.resume('a')
+    sim.set_rate('a', SLOWEST)
+    sim.run(sim.now + 30)
+    sim.heal_all()
+    sim.run(sim.now + 30)
+    return sim.vip.max_overlap
+
+
+def test_a_resumed_member_slowed_down_stays_within_its_window():
+    _each(frozen_then_slowed, 30)
+
+
+def test_counterproof_a_window_at_the_rate_of_the_resume_is_too_short(monkeypatch):
+    """The window by the rate the clock had at the resume, as the layer had it: the slowed
+    clock lets the address live past it."""
+    monkeypatch.setattr(hs, 'SLOWEST_RATE', 10.0)
+    said = _first_violation(frozen_then_slowed, range(30))
+    assert said is not None and 'V2' in said, said
+
+
+def test_a_host_that_reboots_after_its_process_crashed_holds_nothing():
+    """A crash keeps the address in the kernel until its lifetime ends; a host reboot after
+    it takes it with the kernel, whatever the old expiry reads on the new clock."""
+    def crashed_then_rebooted(seed):
+        sim = _group(seed)
+        _held_by(sim, 'a')
+        sim.crash('a', downtime=(600.0, 700.0))
+        assert 'a' in sim.vip.holders()
+        sim.reboot_host('a', downtime=(600.0, 700.0))
+        assert 'a' not in sim.vip.holders()
+        assert sim.wait_for(lambda: sim.vip.holders() in (['b'], ['c']), 200), sim.vip.holders()
+    _each(crashed_then_rebooted, 20)
 
 
 def test_random_faults():
@@ -253,8 +305,23 @@ def test_a_claim_by_a_member_that_does_not_act_is_caught(monkeypatch):
     assert said is not None and 'V4' in said, said
 
 
-def test_the_simulator_without_a_virtual_ip_is_unchanged():
+def test_the_simulator_without_a_virtual_ip_is_unchanged(monkeypatch):
+    """Without vip=True nothing of the layer runs: each of its hooks raises here, and a run
+    through a crash, a host reboot and a frozen pause goes through to a leader."""
+    def ran(*a, **kw):
+        raise AssertionError('the virtual IP layer ran')
+    for name in ('__init__', 'boot', 'down', 'paused', 'resumed', 'renewed', 'check', 'tick'):
+        monkeypatch.setattr(hs.VipLayer, name, ran)
     sim = hs.Sim(1)
     assert sim.vip is None
-    rng = random.Random(1)
-    assert rng.random() == random.Random(1).random()
+    for i in 'abc':
+        sim.add(i)
+    sim.start('a', rates={i: sim.rng.uniform(hs.SLOWEST_RATE, 1.1) for i in sim.order})
+    sim.run(sim.now + 30)
+    sim.crash('b')
+    sim.reboot_host('c')
+    sim.pause('a', freeze_clock=True)
+    sim.run(sim.now + 20)
+    sim.resume('a')
+    sim.run(sim.now + 200)
+    assert sim.leader() is not None

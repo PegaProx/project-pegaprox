@@ -198,10 +198,84 @@ def test_the_privilege_probe(monkeypatch):
     assert not net.privileges()['net_admin']
 
 
-def test_the_privilege_probe_changes_nothing():
-    """Interface 0 does not exist: with the capability the kernel answers ENODEV."""
-    msg = net.addr_msg(net.RTM_NEWADDR, 0, '192.0.2.255', 1)
-    assert struct.unpack_from('=I', msg, 16 + 4)[0] == 0
+def test_the_privilege_probe_changes_nothing(monkeypatch):
+    """What privilege_errno sends: an exclusive add on interface 0, which does not exist,
+    never a replace. With the capability the kernel answers ENODEV and changes nothing."""
+    sent = []
+
+    def talk(msg, sock=None):
+        sent.append(msg)
+        raise net.NetError(errno.ENODEV, 'No such device')
+
+    class _Packet:
+        def __init__(self, *a):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(net, 'talk', talk)
+    monkeypatch.setattr(net, '_raw_socket', lambda: _Packet)
+    assert net.privilege_errno() == (errno.ENODEV, 0)
+    assert len(sent) == 1
+    kind, flags = struct.unpack_from('=HH', sent[0], 4)
+    assert kind == net.RTM_NEWADDR and flags & net.NLM_F_EXCL and not flags & net.NLM_F_REPLACE
+    assert struct.unpack_from('=I', sent[0], 16 + 4)[0] == 0
+
+
+# --- a dump that failed or was interrupted --------------------------------------------------------
+
+class _Netlink:
+    """A netlink socket that answers each request with the next of `answers`."""
+
+    def __init__(self, answers):
+        self.answers, self.sent = list(answers), []
+
+    def settimeout(self, t):
+        pass
+
+    def send(self, msg):
+        self.sent.append(msg)
+
+    def recv(self, n):
+        return self.answers.pop(0)
+
+
+def _dump_answer(intr):
+    flags = net.NLM_F_MULTI | (net.NLM_F_DUMP_INTR if intr else 0)
+    one = net.nlmsg(net.RTM_NEWADDR, flags, _kernel_addr(2, VIP4, 32, 0x220, 0, 9, 4711))
+    return one + net.nlmsg(net.NLMSG_DONE, flags, struct.pack('=i', 0))
+
+
+def test_a_dump_that_ends_with_an_error_is_one():
+    bad = net.nlmsg(net.NLMSG_DONE, net.NLM_F_MULTI, struct.pack('=i', -errno.EMSGSIZE))
+    with pytest.raises(net.NetError) as e:
+        net.parse(_dump_answer(False)[:-20] + bad)
+    assert e.value.errno == errno.EMSGSIZE
+    # a DONE without its error field ends the dump all the same
+    assert net.parse(net.nlmsg(net.NLMSG_DONE, net.NLM_F_MULTI, b'')) == ([], True)
+
+
+def test_an_interrupted_dump_is_read_again_with_a_new_sequence():
+    sock = _Netlink([_dump_answer(True), _dump_answer(False)])
+    got = net.talk(net.dump_msg(net.RTM_GETADDR, seq=7), sock=sock)
+    assert len(got) == 1 and len(sock.sent) == 2
+    seqs = [struct.unpack_from('=I', m, 8)[0] for m in sock.sent]
+    assert seqs[0] == 7 and seqs[1] != 7
+    assert sock.sent[0][12:] == sock.sent[1][12:] and sock.sent[0][:8] == sock.sent[1][:8]
+
+
+def test_a_dump_interrupted_on_every_try_is_no_answer():
+    sock = _Netlink([_dump_answer(True)] * net.DUMP_TRIES)
+    with pytest.raises(net.NetError) as e:
+        net.talk(net.dump_msg(net.RTM_GETADDR, seq=7), sock=sock)
+    assert e.value.errno == errno.EINTR and len(sock.sent) == net.DUMP_TRIES
+
+
+def test_counterproof_without_the_flag_the_interrupted_half_is_handed_out(monkeypatch):
+    answers = [_dump_answer(True), _dump_answer(False)]
+    monkeypatch.setattr(net, 'NLM_F_DUMP_INTR', 0)
+    sock = _Netlink(answers)
+    assert len(net.talk(net.dump_msg(net.RTM_GETADDR, seq=7), sock=sock)) == 1 and len(sock.sent) == 1
 
 
 def test_reading_who_answers_an_arp_probe():
@@ -300,6 +374,18 @@ def test_reading_a_route_dump():
     assert net.gateways([d, m, r]) == ['192.0.2.253', '192.0.2.254', '198.51.100.1']
 
 
+def test_the_default_gateways_parse_the_default_routes_only(monkeypatch):
+    """A host with a large table: only the routes with dst_len 0 are parsed."""
+    table = [_route_msg(254, '192.0.2.0', 24, oif=3)] * 50 + [_route_msg(254, '', 0, oif=2, gw='192.0.2.254')]
+    monkeypatch.setattr(net, 'talk', lambda msg, sock=None: [(net.RTM_NEWROUTE, p) for p in table]
+                        if struct.unpack_from('=B', msg, 16)[0] == socket.AF_INET else [])
+    parsed = []
+    real = net.parse_route
+    monkeypatch.setattr(net, 'parse_route', lambda p: parsed.append(p) or real(p))
+    assert net.default_gateways() == ['192.0.2.254']
+    assert len(parsed) == 1
+
+
 class _Prctl:
     """prctl(PR_CAP_AMBIENT, ...) on a set of ambient capabilities kept here."""
 
@@ -322,6 +408,8 @@ class _Prctl:
 def test_the_programs_this_process_starts_get_neither_capability(monkeypatch):
     bind = 10
     fake = _Prctl({bind, net.CAP_NET_ADMIN, net.CAP_NET_RAW})
+    # what a Linux host does, wherever the suite runs
+    monkeypatch.setattr(net.sys, 'platform', 'linux')
     monkeypatch.setattr(net, '_prctl', lambda: fake)
     monkeypatch.setattr(net, '_held_back', set())
     assert net.hold_back_from_children() == [net.CAP_NET_ADMIN, net.CAP_NET_RAW]
@@ -334,6 +422,7 @@ def test_the_programs_this_process_starts_get_neither_capability(monkeypatch):
 
 def test_without_the_capabilities_nothing_is_held_back_or_handed_on(monkeypatch):
     fake = _Prctl({10})
+    monkeypatch.setattr(net.sys, 'platform', 'linux')
     monkeypatch.setattr(net, '_prctl', lambda: fake)
     monkeypatch.setattr(net, '_held_back', set())
     assert net.hold_back_from_children() == [] and net.hand_on_to_exec() == []

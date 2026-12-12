@@ -109,6 +109,7 @@ def test_not_on_a_leader_without_its_lease(man, seed, monkeypatch):
 @pytest.mark.parametrize('body,code,status', [
     ({'v4': '127.0.0.1'}, 'VIP_BAD_ADDRESS', 400), ({'v4': 'x'}, 'VIP_BAD_ADDRESS', 400),
     ({'v6': '192.0.2.5'}, 'VIP_BAD_ADDRESS', 400), ({'v4': 5}, 'VIP_BAD_ADDRESS', 400),
+    ({'v6': '2001:db8::100%eth0'}, 'VIP_BAD_ADDRESS', 400), ({'v6': 'fe80::1%eth0'}, 'VIP_BAD_ADDRESS', 400),
     ({'v4': VIP, 'announce_s': 5}, 'VIP_BAD_INTERVAL', 400), ({'v4': VIP, 'announce_s': True}, 'VIP_BAD_INTERVAL', 400),
     ({'v4': VIP, 'hostname': 'not a name'}, 'VIP_BAD_HOSTNAME', 400),
     ({'v4': VIP, 'enabled': 'yes'}, 'VIP_BAD_REQUEST', 400),
@@ -418,13 +419,30 @@ def test_a_group_without_a_virtual_ip_keeps_its_etag(man, seed):
         assert meta['vip']['v4'] == VIP
         assert ha._group_etag('e' * 32, meta) != before
         with_vip = ha._group_etag('e' * 32, meta)
-    assert _put(man, {'interfaces': {IDS['b']: 'ens19'}}).status_code in (200, 409)
+    # an interface the member has: saved, and the etag moves with it
+    r = _put(man, {'interfaces': {IDS['b']: 'ens18'}})
+    assert r.status_code == 200, r.data
     with man.g.at('a'):
         meta = ha.snapshot_meta()
         entry = next(e for e in meta['members'] if e['instance_id'] == IDS['b'])
-    if entry.get('vip_iface') == 'ens19':
-        with man.g.at('a'):
-            assert ha._group_etag('e' * 32, meta) != with_vip
+        assert entry.get('vip_iface') == 'ens18'
+        assert ha._group_etag('e' * 32, meta) != with_vip
+
+
+def test_a_member_wakes_its_runtime_when_the_leader_moved_the_address(man, seed, monkeypatch):
+    """The state that is compared after the commit is the one the commit wrote: the change
+    is told before it."""
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP}).status_code == 200
+    _sync(man.g, man.admin, 'b')
+    woken = []
+    monkeypatch.setattr(ha_vip, 'poke', lambda: woken.append(True))
+    with man.g.at('b') as h:
+        base = {'instance_id': IDS['a'], 'role': 'active', 'epoch': h.epoch(), 'members': None}
+        h._adopt_group(dict(base))
+        assert woken == []
+        h._adopt_group(dict(base, vip=dict(h._load()['vip'], enabled=False)))
+        assert woken == [True] and h._load()['vip']['enabled'] is False
 
 
 def test_a_member_takes_the_leaders_word_and_only_that(man, seed):
@@ -465,6 +483,63 @@ def test_a_pairing_code_for_the_virtual_ip_is_refused(man, seed):
     with man.g.at('a'):
         r = _post(man.admin, '/api/ha/pairing-code', {'url': URLS['a'], 'user_password': ADMIN_PW})
     assert r.status_code == 200
+
+
+def test_the_pairing_code_and_the_virtual_ip_are_told_apart_under_the_lock(man, seed):
+    """The route looks before its password check and the confirm, which wait: what was saved
+    meanwhile is seen where the code is made, and the other way round."""
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP, 'hostname': 'pegaprox.example.com'}).status_code == 200
+    with man.g.at('a'):
+        for url in (f'https://{VIP}:5000', 'https://pegaprox.example.com:5000'):
+            with pytest.raises(ha.HaError) as e:
+                ha.create_pairing_code(url, '')
+            assert ha.VIP_PAIR_ERROR in str(e.value)
+        # a virtual IP by the name this instance or a member is reached at
+        for host in ('active.example', 'standby.example'):
+            cfg = ha_vip.clean_config({'enabled': True, 'v4': '192.0.2.120', 'hostname': host})
+            with pytest.raises(ha.HaError):
+                ha.set_vip(cfg, {})
+        assert ha._load()['vip']['hostname'] == 'pegaprox.example.com'
+
+
+def test_a_save_that_came_in_meanwhile_is_not_overwritten(man, seed, monkeypatch):
+    """A body that names one key takes the rest from what the group held when it came in.
+    Another admin's save during its checks (the password, the probe: seconds) is not
+    undone by it: 409 HA_VIP_CHANGED, and nothing of it is saved."""
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP}).status_code == 200
+    real = ha_vip.check
+    done = []
+
+    def check(st, cfg, interfaces, live_probe=True):
+        if cfg and cfg.get('announce_s') == 30 and not done:
+            done.append(True)
+            assert ha.set_vip(dict(ha_vip.config(), enabled=False), {})
+        return real(st, cfg, interfaces, live_probe)
+    monkeypatch.setattr(ha_vip, 'check', check)
+    r = _put(man, {'announce_s': 30})
+    assert r.status_code == 409 and r.get_json()['code'] == 'HA_VIP_CHANGED', r.data
+    vip = man.g.file('a')['vip']
+    assert vip['enabled'] is False and vip['announce_s'] == 60
+    assert not [a for a in _audit('ha.vip_changed') if 'announced every 30 s' in a['details']]
+
+
+def test_counterproof_without_the_base_the_earlier_save_is_lost(man, seed, monkeypatch):
+    _group(man, seed)
+    assert _put(man, {'enabled': True, 'v4': VIP}).status_code == 200
+    real, real_set = ha_vip.check, ha.set_vip
+    done = []
+
+    def check(st, cfg, interfaces, live_probe=True):
+        if cfg and cfg.get('announce_s') == 30 and not done:
+            done.append(True)
+            real_set(dict(ha_vip.config(), enabled=False), {})
+        return real(st, cfg, interfaces, live_probe)
+    monkeypatch.setattr(ha_vip, 'check', check)
+    monkeypatch.setattr(ha, 'set_vip', lambda cfg, ifaces, base=None: real_set(cfg, ifaces))
+    assert _put(man, {'announce_s': 30}).status_code == 200
+    assert man.g.file('a')['vip']['enabled'] is True
 
 
 def test_a_standby_that_pairs_with_the_virtual_ip_as_its_address_is_refused(man, seed):

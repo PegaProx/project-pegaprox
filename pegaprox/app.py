@@ -2226,17 +2226,37 @@ def main(debug_mode=False):
     except Exception as _e:
         logging.warning(f"[ws-patch] could not make simple-websocket write whole frames: {_e}")
 
-    # the group's virtual IP here as well, on threads (core/ha_vip.py)
+    # the group's virtual IP here as well, on threads (core/ha_vip.py), and given up on a
+    # stop the way the gevent server does it: first, before the server goes
     from pegaprox.core import ha_vip
+    released = []
+
+    def _stop_dev_server(signum, frame):
+        # nothing but the delete in the handler; the lines follow once the server is gone
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGINT, _stop_dev_server)
+        signal.signal(signal.SIGTERM, _stop_dev_server)
+    except ValueError:
+        # not on the main thread: what it holds ends with its kernel lifetime
+        pass
     ha_vip.start()
-    if ssl_context:
-        print(f"HTTPS on https://{bind_host}:{port}")
-        from pegaprox.utils.served_pair import ServedPair
-        app.run(host=bind_host, port=port, debug=False, threaded=True,
-                ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
-    else:
-        print(f"HTTP on http://{bind_host}:{port}")
-        app.run(host=bind_host, port=port, debug=False, threaded=True)
+    try:
+        if ssl_context:
+            print(f"HTTPS on https://{bind_host}:{port}")
+            from pegaprox.utils.served_pair import ServedPair
+            app.run(host=bind_host, port=port, debug=False, threaded=True,
+                    ssl_context=ServedPair(ssl_context[0], ssl_context[1], _tls_server_context).context)
+        else:
+            print(f"HTTP on http://{bind_host}:{port}")
+            app.run(host=bind_host, port=port, debug=False, threaded=True)
+    finally:
+        released.extend(ha_vip.release_now('shutting down', audit=False))
+        ha_vip.say_released(released, 'shutting down')
 
 
 # MK Nov 2026 - the consoles (VNC, node shell, VM terminal) are routes of the main port.

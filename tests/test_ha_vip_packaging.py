@@ -86,6 +86,71 @@ def test_the_override_runs_on_the_host_network_and_drops_to_pegaprox():
     assert entry[entry.index('--') + 1:] == json.loads(image)
 
 
+def _healthcheck():
+    """The health check of the override as the CI job reads it: an item in double quotes is a
+    JSON string (YAML reads it the same)."""
+    lines = _override().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.strip() == 'healthcheck:')
+    at = next(i for i in range(at, len(lines)) if lines[i].strip() == 'test:')
+    out = []
+    for line in lines[at + 1:]:
+        if not line.startswith('        - '):
+            break
+        item = line[10:]
+        out.append(json.loads(item) if item.startswith('"') else item)
+    return out
+
+
+def test_the_health_check_of_the_override_drops_to_pegaprox_with_nothing():
+    """Docker runs a health check as the user of the container, root under the override,
+    with the two capabilities: the image's own would run Python from /app, which pegaprox
+    owns, as root."""
+    hc = _healthcheck()
+    assert hc[:3] == ['CMD', 'setpriv', '--reuid=pegaprox']
+    assert set(hc[2:hc.index('--')]) == {'--reuid=pegaprox', '--regid=pegaprox', '--init-groups', '--inh-caps=-all',
+                                         '--ambient-caps=-all', '--bounding-set=-all', '--no-new-privs'}
+    cmd = hc[hc.index('--') + 1:]
+    # isolated: nothing from the working directory /app or PYTHON* is imported
+    assert cmd[:3] == ['python3', '-I', '-c'] and len(cmd) == 4
+    compile(cmd[3], 'healthcheck', 'exec')
+    assert "'://127.0.0.1:5000/api/health'" in cmd[3] and 'PEGAPROX_BEHIND_PROXY' in cmd[3]
+    # none of the image's branches that run code of the app (the witness, QNetd)
+    assert 'pegaprox_multi_cluster' not in cmd[3]
+    # the CI job runs it as Docker does, and looks at who it is then
+    wf = _read('.github', 'workflows', 'docker-upgrade-test.yml')
+    job = wf[wf.index('  vip-override:'):]
+    assert "lines[i].strip() == 'test:'" in job and 'docker exec ppvip "${argv[@]}"' in job
+    assert 'CapPrm CapEff CapAmb' in job and '0000000000000000' in job and "'^NoNewPrivs:[[:space:]]+1$'" in job
+
+
+def test_the_ci_job_proves_the_restart_happened_before_it_checks_again():
+    wf = _read('.github', 'workflows', 'docker-upgrade-test.yml')
+    job = wf[wf.index('  vip-override:'):]
+    restart = job[job.index('/api/settings/server/restart'):]
+    restart = restart[:restart.index('\n          check\n')]
+    assert 'test "$code" = 200' in restart and "jq -e '.success == true' /tmp/rs" in restart
+    assert 'the process never went away' in restart and 'it did not come back' in restart
+    assert restart.count('exit 1') >= 2
+
+
+@pytest.mark.parametrize('cgroup,want', [('0::/system.slice/containerd.service\n', 'docker'),
+                                         ('12:pids:/kubepods/besteffort/pod1\n', 'docker'),
+                                         ('0::/docker/abc\n', 'docker'), ('0::/init.scope\n', 'source')])
+def test_a_container_is_told_by_its_cgroup_whatever_word_names_it(monkeypatch, cgroup, want):
+    """The file is read once: a second read() of it is empty, and the words after the first
+    were tested against nothing."""
+    import io
+    import types
+    from pegaprox.utils import install_kind
+    monkeypatch.setattr(install_kind, 'os', types.SimpleNamespace(path=types.SimpleNamespace(
+        exists=lambda p: False, join=os.path.join)))
+    monkeypatch.setattr(install_kind, 'open', lambda path, *a, **kw: io.StringIO(cgroup) if path == '/proc/1/cgroup'
+                        else open(path, *a, **kw), raising=False)
+    monkeypatch.setattr(install_kind, 'subprocess', types.SimpleNamespace(
+        run=lambda *a, **kw: types.SimpleNamespace(returncode=1, stdout='')))
+    assert install_kind.detect('/nowhere') == want
+
+
 def test_the_image_names_setpriv_and_compose_points_at_the_override():
     assert re.search(r'^\s+util-linux \\$', _read('Dockerfile'), re.M)
     assert 'docker compose -f docker-compose.yml -f docker-compose.vip.yml up -d' in _read('docker-compose.yml')

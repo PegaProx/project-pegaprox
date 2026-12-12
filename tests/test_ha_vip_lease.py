@@ -134,6 +134,7 @@ def test_the_leader_holds_it_and_the_members_take_the_config(vip, seed):
 
 def test_a_crashed_leader_keeps_it_until_its_kernel_lets_go_and_the_next_takes_it_later(vip, seed):
     vip.form(seed)
+    claimed = len(_audit('ha.vip_claimed'))
     vip.a.crash('a')
     crashed, gone_at = vip.now, None
     for _ in range(400):
@@ -149,7 +150,8 @@ def test_a_crashed_leader_keeps_it_until_its_kernel_lets_go_and_the_next_takes_i
     # the new leader took it more than 35 s after the old one's kernel let go
     assert vip.now - gone_at > 30
     _never_two(vip)
-    assert _audit('ha.vip_claimed')
+    # the successor said so: a claim line of its own after the first leader's
+    assert len(_audit('ha.vip_claimed')) > claimed
 
 
 def test_an_isolated_leader_lets_go_and_the_majority_takes_over(vip, seed):

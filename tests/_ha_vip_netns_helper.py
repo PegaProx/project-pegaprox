@@ -164,16 +164,22 @@ def checks(results):
     results['added'] = {'prefixlen': rec['prefixlen'], 'deprecated': bool(rec['flags'] & net.IFA_F_DEPRECATED),
                         'noprefixroute': bool(rec['flags'] & net.IFA_F_NOPREFIXROUTE), 'valid': rec['valid'],
                         'preferred': rec['preferred']}
-    while any(r['addr'] == vip4 for r in net.addresses()):
-        time.sleep(0.02)
-    results['expired_after'] = round(clock() - t, 3)
+
+    def gone_after(t, limit=10.0):
+        # None when the kernel never ended it: the test says so instead of waiting for good
+        while any(r['addr'] == vip4 for r in net.addresses()):
+            if clock() - t > limit:
+                return None
+            time.sleep(0.02)
+        return round(clock() - t, 3)
+    results['expired_after'] = gone_after(t)
+    net.delete(eth0, vip4)
     net.add(eth0, vip4, 2)
     time.sleep(1.5)
     t = clock()
     net.renew(eth0, vip4, 2)
-    while any(r['addr'] == vip4 for r in net.addresses()):
-        time.sleep(0.02)
-    results['renewed_expired_after'] = round(clock() - t, 3)
+    results['renewed_expired_after'] = gone_after(t)
+    net.delete(eth0, vip4)
     net.add(eth0, vip6, 2)
     rec = next(r for r in net.addresses() if r['addr'] == vip6)
     results['v6_flags'] = {'nodad': bool(rec['flags'] & net.IFA_F_NODAD), 'tentative': bool(rec['flags'] & net.IFA_F_TENTATIVE),
@@ -353,7 +359,8 @@ def _observe(vip, t0, until, out, stop):
 
 def _start_member(lab, home, name, other, spec):
     os.makedirs(home, exist_ok=True)
-    spec = dict(spec, me=name[0], other=other[0])
+    # the member's own name, not the scenario's: 'takeover-a' and 'takeover-b' are a and b
+    spec = dict(spec, me=name.rsplit('-', 1)[1], other=other.rsplit('-', 1)[1])
     env = dict(os.environ, PYTHONPATH=ROOT, PEGAPROX_CONFIG_DIR=home)
     return subprocess.Popen(['nsenter', '-t', str(lab.ns[name]['pid']), '-n', sys.executable, os.path.abspath(__file__),
                              'member', home, json.dumps(spec)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -430,9 +437,11 @@ SCENARIOS = {
     # automatic mode: a leads until 8, its rounds stop; b acts from 16 (the takeover wait)
     'takeover': (['a', 'b'], {'a': ('b', {'mode': 'auto', 'phases': [[0, 8]]}),
                               'b': ('a', {'mode': 'auto', 'phases': [[16, 40]]})}, [], 26),
-    # a stopped at 5 (SIGSTOP): its kernel drops the address, b claims at 16
+    # a stopped at 5 (SIGSTOP): its kernel drops the address, b claims at 16; a goes on at 18,
+    # while it is still watched, and ticks with its lease long over
     'stopped': (['a', 'b'], {'a': ('b', {'mode': 'auto', 'phases': [[0, 6]]}),
-                             'b': ('a', {'mode': 'auto', 'phases': [[16, 40]]})}, [(5, _sig('a', signal.SIGSTOP))], 24),
+                             'b': ('a', {'mode': 'auto', 'phases': [[16, 40]]})},
+                [(5, _sig('a', signal.SIGSTOP)), (18, _sig('a', signal.SIGCONT))], 24),
     # a killed at 5
     'killed': (['a', 'b'], {'a': ('b', {'mode': 'auto', 'phases': [[0, 6]]}),
                             'b': ('a', {'mode': 'auto', 'phases': [[16, 40]]})}, [(5, _sig('a', signal.SIGKILL))], 24),
@@ -468,12 +477,24 @@ def driver(base):
         proc = subprocess.Popen(['nsenter', '-t', str(x['pid']), '-n', sys.executable, os.path.abspath(__file__),
                                  'checks'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         tcp_errors = None
-        lines = []
-        for line in proc.stdout:
-            lines.append(line)
-            if line.strip() == 'READY':
-                tcp_errors = _connect_to(('192.0.2.200', '2001:db8::200'), 5099)
-        proc.wait(120)
+        lines, ready = [], threading.Event()
+
+        def read():
+            for line in proc.stdout:
+                lines.append(line)
+                if line.strip() == 'READY':
+                    ready.set()
+        # one deadline for all of it: checks that hang are killed, not waited for
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        if ready.wait(90):
+            tcp_errors = _connect_to(('192.0.2.200', '2001:db8::200'), 5099)
+        reader.join(60)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         try:
             out['checks'] = json.loads(lines[-1])
             out['checks']['tcp_errors'] = tcp_errors

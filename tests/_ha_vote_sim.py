@@ -450,6 +450,10 @@ class Sim:
                 ghosts.append(g)
         m.ghosts = ghosts
         m.boots += 1
+        # the kernel's address table goes with the host, whether the process was still up
+        # or had crashed before (then _down below has nothing to take down)
+        if self.vip is not None:
+            self.vip.down(m, 'host reboot')
         m.clock = SimClock(self.now, self.rng.uniform(0, 5), m.clock.rate, f'{iid}-boot{m.boots}')
         self._down(m, 'host reboot', downtime)
 
@@ -1064,6 +1068,9 @@ def bound_i6(t):
 
 VIP = '192.0.2.100'
 VIP_TICK = 0.5
+# the slowest a lease clock runs in these runs (rates are drawn from SLOWEST_RATE to 1.1,
+# and set_rate may slow one down at any time, a resumed member's included)
+SLOWEST_RATE = 0.9
 # what the kernel adds to a lifetime before the address is gone (measured 0.08-0.27 s, and
 # the 1 s rounding of its check)
 VIP_LATE = 1.3
@@ -1142,8 +1149,9 @@ class VipLayer:
         ends = [x for x in (st['expires'], st.get('frozen_until')) if x is not None]
         if ends:
             left = max(0.0, max(ends) - st['frozen_at'])
-        # the lifetime left runs on that member's clock, which may run slow in true time
-        st['window'] = (self.sim.now, (left + VIP_LATE) / m.clock.rate + VIP_TICK + 0.01)
+        # the lifetime left runs on that member's clock, which may run slow in true time, and
+        # slower still if its rate is set down within the window
+        st['window'] = (self.sim.now, (left + VIP_LATE) / min(m.clock.rate, SLOWEST_RATE) + VIP_TICK + 0.01)
         st['frozen_at'] = None
 
     def renewed(self, m, info):

@@ -38,6 +38,7 @@ RTM_NEWADDR, RTM_DELADDR, RTM_GETADDR = 20, 21, 22
 RTM_NEWROUTE, RTM_GETROUTE = 24, 26
 
 NLM_F_REQUEST, NLM_F_MULTI, NLM_F_ACK = 0x1, 0x2, 0x4
+NLM_F_DUMP_INTR = 0x10
 NLM_F_REPLACE, NLM_F_EXCL, NLM_F_CREATE = 0x100, 0x200, 0x400
 NLM_F_DUMP = 0x300
 NLMSG_NOOP, NLMSG_ERROR, NLMSG_DONE = 1, 2, 3
@@ -82,6 +83,7 @@ PROBE_COUNT = 3
 PROBE_SPACING = 0.7
 PROBE_LISTEN = 1.0
 NETLINK_TIMEOUT = 2.0
+DUMP_TRIES = 3              # a dump the kernel marks interrupted is read again this often
 
 _seq = itertools.count(int(time.time()) & 0xFFFF)
 
@@ -166,24 +168,39 @@ def _attrs(data, off):
     return out
 
 
-def parse(data):
-    """[(type, payload)] of the messages in one netlink read. NetError for an error
-    message; an ack (error 0) ends the list like NLMSG_DONE."""
-    out, off, done = [], 0, False
+def _parse(data):
+    """(messages, done, interrupted) of one netlink read: interrupted when the kernel
+    marked a part of a dump NLM_F_DUMP_INTR (the table changed while it was read, so the
+    dump may lack an entry)."""
+    out, off, done, intr = [], 0, False, False
     while off + 16 <= len(data):
-        size, kind, _flags, _seq, _pid = struct.unpack_from('=IHHII', data, off)
+        size, kind, flags, _seq, _pid = struct.unpack_from('=IHHII', data, off)
         if size < 16:
             break
+        if flags & NLM_F_DUMP_INTR:
+            intr = True
         if kind == NLMSG_ERROR:
             err = struct.unpack_from('=i', data, off + 16)[0]
             if err:
                 raise NetError(-err, os.strerror(-err))
             done = True
         elif kind == NLMSG_DONE:
+            # a dump that failed half way ends with its error in here
+            err = struct.unpack_from('=i', data, off + 16)[0] if size >= 20 else 0
+            if err < 0:
+                raise NetError(-err, os.strerror(-err))
             done = True
         elif kind != NLMSG_NOOP:
             out.append((kind, data[off + 16:off + size]))
         off += (size + 3) & ~3
+    return out, done, intr
+
+
+def parse(data):
+    """[(type, payload)] of the messages in one netlink read. NetError for an error
+    message, and for a dump that ends with an error; an ack (error 0) ends the list like
+    NLMSG_DONE."""
+    out, done, _intr = _parse(data)
     return out, done
 
 
@@ -278,7 +295,9 @@ def _ends_with(msg):
 def talk(msg, sock=None):
     """Send one netlink request and read until its end: [(type, payload)]. NetError
     with the kernel's errno when it refuses. A fresh socket per request, bound to no
-    group: nothing arrives on it but the answers."""
+    group: nothing arrives on it but the answers. A dump the kernel says was interrupted
+    is asked for again, DUMP_TRIES times, then NetError EINTR: a table read half is never
+    handed out as the whole."""
     own = sock is None
     if own:
         sock = _raw_socket()(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_ROUTE)
@@ -286,13 +305,21 @@ def talk(msg, sock=None):
         sock.settimeout(NETLINK_TIMEOUT)
         if own:
             sock.bind((0, 0))
-        sock.send(msg)
-        ends, out = _ends_with(msg), []
-        while True:
-            got, done = parse(sock.recv(65536))
-            out.extend(got)
-            if done or (ends == 'one' and got):
+        ends = _ends_with(msg)
+        for attempt in range(DUMP_TRIES):
+            if attempt:
+                msg = msg[:8] + struct.pack('=I', next(_seq)) + msg[12:]
+            sock.send(msg)
+            out, intr = [], False
+            while True:
+                got, done, cut = _parse(sock.recv(65536))
+                out.extend(got)
+                intr = intr or cut
+                if done or (ends == 'one' and got):
+                    break
+            if not (intr and ends == 'done'):
                 return out
+        raise NetError(errno.EINTR, 'the dump was interrupted by changes on every try')
     finally:
         if own:
             sock.close()
@@ -352,11 +379,15 @@ def gateways(routes_):
 
 
 def default_gateways():
-    """The default gateways of this host, IPv4 and IPv6: an address no virtual IP may be."""
+    """The default gateways of this host, IPv4 and IPv6: an address no virtual IP may be.
+    Only the default routes are parsed (dst_len 0, the second byte of struct rtmsg): a
+    host with a large table does not build a network for every route of it."""
     out = []
     for fam in FAMILIES:
         try:
-            out += gateways(routes(fam))
+            msg = route_dump_msg(FAMILIES[fam], seq=next(_seq))
+            out += gateways([parse_route(p) for kind, p in talk(msg)
+                             if kind == RTM_NEWROUTE and len(p) > 1 and p[1] == 0])
         except NetError:
             pass
     return out

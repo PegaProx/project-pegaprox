@@ -152,9 +152,16 @@ def test_a_stopped_or_killed_leader_loses_the_address_to_its_kernel(lab, name):
 
 
 def test_a_leader_stopped_and_resumed_after_its_lease_does_not_take_it_back(lab):
+    """a goes on at 18, while b holds it and the observer still looks: it ticks (it says it
+    gave the address up, its lease long over) and never answers again."""
     sc = _scenario(lab, 'stopped')
     a = sc['members']['a']
-    assert [x[1] for x in a['audit']].count('ha.vip_claimed') == 1
+    actions = [x[1] for x in a['audit']]
+    assert actions.count('ha.vip_claimed') == 1
+    released = [x for x in a['audit'] if x[1] == 'ha.vip_released' and 'the lease is ending' in x[2]]
+    assert released and released[0][0] >= 18, a['audit']
+    assert not [t for t in _answers(sc, 'a') if t >= 18]
+    assert [t for t in _answers(sc, 'b') if t >= 18]
 
 
 # --- manual mode ---------------------------------------------------------------------------------------

@@ -2476,6 +2476,9 @@ def create_pairing_code(own_url, fingerprint):
         waiting = group_waiting()
         if waiting:
             raise HaError(_group_waiting_error(waiting))
+        # the route looked before its password check; a virtual IP saved since is seen here
+        if _vip('names_vip', own_url, st):
+            raise HaError(VIP_PAIR_ERROR)
         secret = secrets.token_urlsafe(32)
         expires = int(time.time()) + PAIRING_TTL
         changes = dict(pairing={'code_hash': _hash_secret(secret), 'expires': expires},
@@ -4451,8 +4454,10 @@ def _adopt_group(snap):
                 # is the group's (_manual_known)
                 new['lease'] = dict(valid, settled=digest)
             if new != st:
+                # before the commit: st is the state itself, which the commit overwrites
+                vip_moved = (new.get('vip'), new.get('vip_iface')) != (st.get('vip'), st.get('vip_iface'))
                 _commit_locked(new)
-                if (new.get('vip'), new.get('vip_iface')) != (st.get('vip'), st.get('vip_iface')):
+                if vip_moved:
                     _vip('poke')
         return ''
     except Exception as e:
@@ -12393,6 +12398,11 @@ def force_leader(cut_out, reason, user='system'):
             _drop_group_seen()
             _note_group_seen(new)
         rt.stale = True
+    # the virtual IP waits for the restart the caller makes: this process still runs the
+    # managers of a follower, and the members are told first (seconds). Closed right
+    # after the commit, before anything here can yield: the state already says manual
+    # active, which a tick of the runtime would read as leave to claim
+    _vip('release_now', 'forced to lead')
     _lease_after(rt)
     text = (f"forced to lead by {user} at epoch {new_epoch} ({view['case']}), manual mode: "
             f"{reason}; cut out as powered off or destroyed: "
@@ -12400,9 +12410,6 @@ def force_leader(cut_out, reason, user='system'):
     # the route writes the audit line under the admin's name
     logging.critical(f"[HA] {text}")
     _forced_alert(new_epoch, given)
-    # the virtual IP waits for the restart the caller makes: this process still runs the
-    # managers of a follower, and the members are told first (seconds)
-    _vip('release_now', 'forced to lead')
     return {'epoch': new_epoch, 'cut_out': sorted(given), 'case': view['case']}
 
 
@@ -12860,15 +12867,34 @@ def set_member_site(member_id, site):
 VIP_LEADER_ERROR = 'The virtual IP is set on the leader of a group'
 VIP_PAIR_ERROR = ("Pair with the instance's own address, not the group's virtual IP: that one moves "
                   'with the lead')
+VIP_CHANGED_ERROR = 'The virtual IP was changed meanwhile - check it again'
 
 
-def set_vip(cfg, interfaces):
+class VipChanged(HaError):
+    """set_vip: the virtual IP or an interface changed since the proposal was built on it."""
+
+
+def vip_base(st):
+    """What a change of the virtual IP is built on: the config without its time stamp,
+    and the interface of every member and of this instance ('' for automatic)."""
+    cfg = _vip_config(st)
+    if cfg is not None:
+        cfg = {k: v for k, v in cfg.items() if k != 'changed_at'}
+    ifaces = {mid: _clean_iface(rec.get('vip_iface')) or '' for mid, rec in (st.get('members') or {}).items()}
+    ifaces[st['instance_id']] = _clean_iface(st.get('vip_iface')) or ''
+    return cfg, ifaces
+
+
+def set_vip(cfg, interfaces, base=None):
     """Leader: the virtual IP of the group (`cfg`, as ha_vip.clean_config makes it, or
     None to take it away) and the interface it goes on per member (`interfaces`, {instance
     id: name, '' for automatic}; members not named keep theirs). A fact of the group like
     the time zone: it travels with the snapshot and the member list. Not while a switch to
     automatic failover is pending, and in an automatic group only while this instance may
-    act. Returns True when anything changed."""
+    act. `base` is vip_base() of the state the proposal was built on: VipChanged when
+    another save came in between (a body that names a few keys takes the rest from it).
+    Never the address or name this instance or a member is reached at. Returns True when
+    anything changed."""
     with _lock:
         st = _load()
         if st['role'] != ROLE_ACTIVE or not st.get('members') or st.get('removed') or st.get('broken'):
@@ -12877,6 +12903,14 @@ def set_vip(cfg, interfaces):
             raise AutoMode(AUTO_PENDING_ERROR)
         if _lease_mode(st) and not is_active():
             raise NoLease(NO_LEASE_ERROR)
+        if base is not None and vip_base(st) != base:
+            raise VipChanged(VIP_CHANGED_ERROR)
+        if cfg is not None and cfg.get('enabled'):
+            # under the lock: a pairing code handed out meanwhile names this instance by
+            # the address it was given
+            urls = [st.get('own_url')] + [rec.get('url') for rec in (st.get('members') or {}).values()]
+            if any(_vip('names_vip', u, dict(st, vip=cfg)) for u in urls if u):
+                raise HaError('The virtual IP is the address or name of a member - it needs one of its own')
         me = st['instance_id']
         new = dict(st)
         ms = {mid: dict(rec) for mid, rec in (st.get('members') or {}).items()}

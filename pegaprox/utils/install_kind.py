@@ -32,8 +32,10 @@ def detect(install_dir):
         if os.path.exists('/.dockerenv'):
             return 'docker'
         with open('/proc/1/cgroup', 'r') as _cg:
-            if any(k in _cg.read() for k in ('docker', 'containerd', 'kubepods')):
-                return 'docker'
+            # read once: a second read() of the same file is empty
+            text = _cg.read()
+        if any(k in text for k in ('docker', 'containerd', 'kubepods')):
+            return 'docker'
     except Exception:
         pass
     try:

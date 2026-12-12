@@ -101,7 +101,8 @@ MANUAL_NOTE = (
     'Shut the old active down first, or use automatic failover, where only the lease holder ever '
     'holds the address.')
 LEASE_NOTE = ('Held only while the leader holds its lease, and given up before the lease can run '
-              'out: two instances never answer for it.')
+              'out: two instances never answer for it, except for a few seconds when a paused VM '
+              'that led is resumed after a takeover (it can write nothing then).')
 
 
 def _linux():
@@ -119,6 +120,10 @@ def address_problem(value, family):
         return f'{value!r} is not an IP address'
     if (a.version == 4) != (family == 'v4'):
         return f'{a} is not an {"IPv4" if family == "v4" else "IPv6"} address'
+    if '%' in str(value) or getattr(a, 'scope_id', None):
+        # the kernel holds and reports the bare address: one with a zone would never be
+        # found again on its interface
+        return f'{value!r} carries a zone (%...) - give the address alone, the interface is set per member'
     if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified:
         return f'{a} is a loopback, link-local, multicast or unspecified address'
     if a.version == 4 and (a in ipaddress.ip_network('0.0.0.0/8') or a == ipaddress.ip_address('255.255.255.255')
@@ -277,7 +282,7 @@ class Core:
         self.conflict = None        # {since, macs, alerted, confirmed}
         self.looked = None
         self.carrier_lost = None
-        self.observed = None        # {at, macs, when}: a standby's look at the address
+        self.observed = None        # {at, macs, when, addr}: a standby's look at the address
         self.suspect = None         # {at, macs}: a member that looks heard another host next to us
         self.state, self.why = 'off', ''
         self.error = ''
@@ -314,7 +319,7 @@ class Core:
         self.probe = {'kind': kind, 'at': now, 'started': started, 'macs': sorted(macs or ()),
                       'addr': addr, 'ifindex': ifindex, 'contenders': sorted(contenders or ())}
         if kind == 'observe':
-            self.observed = {'at': now, 'macs': sorted(macs or ()), 'when': ha._now()}
+            self.observed = {'at': now, 'macs': sorted(macs or ()), 'when': ha._now(), 'addr': addr}
 
     def announced(self, now, mark):
         self.last_announce = now
@@ -413,11 +418,15 @@ class Core:
             why = 'the address changed'
         elif not fact.get('privileged', True):
             why = 'the capabilities are gone'
+        elif fact.get('unknown'):
+            # the host could not be read just now: no verdict on its interface or the
+            # address from that, the renewal looks for itself and the lifetime is the bound
+            pass
         elif fact.get('ifindex') != h['ifindex']:
             why = fact.get('why') or 'the interface changed'
         if why:
             return [('release', why)]
-        if fact.get('present') not in (None, 'held'):
+        if not fact.get('unknown') and fact.get('present') not in (None, 'held'):
             # gone from its interface (a network manager, an admin), or replaced
             return [('lost',)]
         acts = []
@@ -640,6 +649,8 @@ class _Runtime:
         self.seen = {}             # member id -> {at, block} from its last status answer
         self.facts = None
         self.facts_at = None
+        self.facts_ok = True       # False while the last read of the host failed (facts are older)
+        self.stale_failed_at = None  # when a left-over address last could not be removed
         self.gws = None            # (at, [default gateways of this host])
         self.routes = (None, None)  # ((addr, facts_at), interface index the main table says)
         self.arp = (None, {})      # (facts_at, {iface: arp_ignore}) for the report of this member
@@ -685,13 +696,17 @@ def _privileges(rt, now):
 
 def _host(rt, now, force=False):
     """(links, addresses) of this host, read at most every FACTS_FRESH seconds unless
-    `force`. ([], []) when they cannot be read."""
+    `force`. When they cannot be read: the last ones that could ([], [] before any), and
+    rt.facts_ok False. A read that failed is never taken for a host without the address."""
     if force or rt.facts is None or rt.facts_at is None or now - rt.facts_at >= FACTS_FRESH or now < rt.facts_at:
         try:
             rt.facts = (rt.net.links(), rt.net.addresses())
+            rt.facts_ok = True
         except Exception as e:
             rt.last_error = f'the interfaces of this host could not be read: {e}'[:300]
-            rt.facts = ([], [])
+            rt.facts_ok = False
+            if rt.facts is None:
+                rt.facts = ([], [])
         rt.facts_at = now
     return rt.facts
 
@@ -730,18 +745,31 @@ def _note_entries():
     return [e for e in (_read_note().get('addresses') or []) if isinstance(e, dict)]
 
 
+def _owned(rec, h):
+    """Whether the kernel's record `rec` is the address this instance holds (`h`): on its
+    interface, a host address with a finite lifetime, and the creation stamp the kernel
+    gave it at the claim (a renewal keeps it). What something on this host put in its
+    place, the host's own configuration or another lifetime or prefix, is not ours: it is
+    neither renewed nor deleted."""
+    return (rec.get('addr') == h['addr'] and rec.get('index') == h['ifindex']
+            and rec.get('prefixlen') == (128 if ':' in h['addr'] else 32)
+            and rec.get('valid') != ha_vip_net.INFINITY_LIFE_TIME
+            and (h.get('cstamp') is None or rec.get('cstamp') == h['cstamp']))
+
+
 def facts_for(rt, fam, addr, wanted, now, force=False):
     """What decides whether this instance can hold `addr` here: {ready, state, why,
-    privileged, ifindex, ifname, mac, src, own_macs, carrier, present, valid, candidates}.
-    present is None (nowhere on this host), 'held' (ours, on its interface), 'static' (put
-    there by the host's network configuration), 'stale' (ours from before this process,
-    the note says), 'foreign' (somebody else on this host). src is this host's address in
-    the subnet (a standby looks from it), own_macs the MACs of all its interfaces."""
+    privileged, ifindex, ifname, mac, src, own_macs, carrier, present, valid, candidates,
+    unknown}. present is None (nowhere on this host), 'held' (ours, on its interface),
+    'static' (put there by the host's network configuration), 'stale' (ours from before
+    this process, the note says), 'foreign' (somebody else on this host). src is this
+    host's address in the subnet (a standby looks from it), own_macs the MACs of all its
+    interfaces. unknown: the host could not be read just now, these are older facts."""
     links, addrs = _host(rt, now, force)
     priv = _privileges(rt, now)
     out = {'ready': False, 'state': '', 'why': '', 'privileged': bool(priv.get('net_admin') and priv.get('net_raw')),
            'ifindex': None, 'ifname': '', 'mac': '', 'src': '', 'own_macs': own_macs(links), 'carrier': True,
-           'present': None, 'valid': None, 'candidates': []}
+           'present': None, 'valid': None, 'candidates': [], 'unknown': not rt.facts_ok}
     try:
         out['candidates'] = [l['name'] for l in ha_vip_net.candidates(addr, links, addrs)]
     except ValueError:
@@ -757,9 +785,10 @@ def facts_for(rt, fam, addr, wanted, now, force=False):
                    carrier=bool(link['carrier']) or link['operstate'] == ha_vip_net.IF_OPER_UP)
     found = [rec for rec in addrs if rec['addr'] == addr]
     if found:
-        rec = found[0]
+        mine = [r for r in found if held and _owned(r, held)]
+        rec = mine[0] if mine else found[0]
         out['valid'] = rec['valid']
-        if held and any(r['index'] == held['ifindex'] for r in found):
+        if mine:
             out['present'] = 'held'
         elif rec['valid'] == ha_vip_net.INFINITY_LIFE_TIME:
             out['present'] = 'static'
@@ -773,6 +802,8 @@ def facts_for(rt, fam, addr, wanted, now, force=False):
     if not out['privileged']:
         missing = [c for c, k in (('CAP_NET_ADMIN', 'net_admin'), ('CAP_NET_RAW', 'net_raw')) if not priv.get(k)]
         out.update(state='no_privileges', why=f"this process lacks {' and '.join(missing)}")
+    elif out['unknown']:
+        out.update(state='error', why='the interfaces of this host could not be read')
     elif link is None:
         out.update(state='no_interface', why=why)
     elif out['present'] == 'static':
@@ -858,7 +889,9 @@ def boot_cleanup():
     """At the start of the process, before anything here can act: every address the note
     lists that is still on its interface with a finite lifetime is removed, then the note
     keeps only the MACs the members last reported. What another instance on this host
-    added is never in it. Returns what it removed; never raises."""
+    added is never in it. One that could not be removed stays in the note, and the runtime
+    tries again (drop_stale) until its lifetime ends it. Returns what it removed; never
+    raises."""
     removed = []
     try:
         entries = _note_entries()
@@ -866,6 +899,7 @@ def boot_cleanup():
             return removed
         net = NET_FACTORY(ha.instance_id())
         present = net.addresses()
+        kept = []
         for e in entries:
             for rec in present:
                 if (rec['addr'] == e.get('addr') and rec['index'] == e.get('ifindex')
@@ -875,11 +909,12 @@ def boot_cleanup():
                         if net.delete(rec['index'], rec['addr']):
                             removed.append(rec['addr'])
                     except Exception as err:
+                        kept.append(e)
                         logging.warning(f"[HA] the virtual IP {rec['addr']} this instance added before its "
                                         f"restart could not be removed ({err}); its lifetime ends it")
         macs = _note_macs()
-        if macs:
-            _write_note([], macs=macs)
+        if macs or kept:
+            _write_note(kept, macs=macs)
         else:
             try:
                 os.unlink(_note_path())
@@ -969,7 +1004,7 @@ def _act(rt, fam, core, act, ctx):
     elif kind == 'probe':
         _probe(rt, fam, core, act[1], addr, fact, ctx)
     elif kind == 'claim':
-        _claim(rt, fam, core, addr, fact, ctx['gen'])
+        _claim(rt, fam, core, addr, fact, ctx['gen'], wanted=ctx.get('wanted'))
     elif kind == 'renew':
         lease_until = act[2]
         until = None if lease_until is None else lease_until - ctx['view']['margin']
@@ -1050,11 +1085,15 @@ def _probe(rt, fam, core, kind, addr, fact, ctx):
     _spawn(run, f'ha-vip-probe-{fam}')
 
 
-def _claim(rt, fam, core, addr, fact, gen):
+def _claim(rt, fam, core, addr, fact, gen, wanted=None):
     """Take the address. In automatic mode only right after a renewal round that started
     after this call came back from a majority (ha.confirm_lease), with the lease read
-    again after it; in manual mode confirm_lease is the role. The note goes to disk before
-    the address goes on, so the next start of this process can take it away again."""
+    again after it; in manual mode confirm_lease is the role. The config is read again
+    after the confirm too: a save meanwhile that switched it off, moved it or named
+    another interface (`wanted`, as the tick resolved the fact for) is not undone by
+    the claim of the old one. The note goes to disk before the address goes on, so the
+    next start of this process can take it away again; a claim that adds nothing takes
+    its note back."""
     t = ha_vote.Timings()
     node = ha._lease_live(ha._load())
     if node is not None:
@@ -1069,6 +1108,12 @@ def _claim(rt, fam, core, addr, fact, gen):
     link = {'index': fact['ifindex'], 'name': fact['ifname'], 'mac': fact['mac']}
     if not r['claim'] or rt.closed or rt.gen != gen:
         return False
+    st = ha._load()
+    cfg = clean_config(st.get('vip'))
+    if (cfg is None or not cfg['enabled'] or cfg[fam] != addr
+            or (wanted is not None and (clean_iface(st.get('vip_iface')) or '') != wanted)):
+        rt.facts_at = None
+        return False
     try:
         _note_set(fam, {'addr': addr, 'ifindex': link['index'], 'ifname': link['name'],
                         'added_at': ha._now(), 'cstamp': None})
@@ -1077,28 +1122,36 @@ def _claim(rt, fam, core, addr, fact, gen):
         core.error = f'the note of the virtual IP could not be written: {e}'[:300]
         logging.error(f"[HA] {core.error}")
         return False
+    added, failed = False, False
     with _locked(rt):
         now = ha.ha_clock()
         life = life_now(r['until'], now)
+        # the probe is read again by the clock as it is after the confirm, which can take
+        # seconds: one that went stale meanwhile is asked again at the next tick
+        p = core._fresh_probe(now, ('claim',), addr, link['index'])
         if rt.closed or rt.gen != gen or life < 1:
-            return False
-        try:
-            rt.net.add(link['index'], addr, life)
-        except Exception as e:
-            core.error = f'{addr} could not be added to {link["name"]}: {e}'[:300]
-            added = False
+            pass
+        elif p is None or p['macs'] or core._rivals(p, fact):
+            pass
         else:
-            added = True
-            core.claimed(now, addr, link, r['until'], life)
-            if r['until'] is not None:
-                core.held['renewed_for'] = v['lease_until']
-            if rt.closed or rt.gen != gen:
-                # a release ran meanwhile, from a signal handler on this thread that did
-                # not wait for the lock: the address goes again before anything else
-                _undo(rt, core, link['index'], addr)
-                return False
+            try:
+                rt.net.add(link['index'], addr, life)
+            except Exception as e:
+                core.error = f'{addr} could not be added to {link["name"]}: {e}'[:300]
+                failed = True
+            else:
+                added = True
+                core.claimed(now, addr, link, r['until'], life)
+                if r['until'] is not None:
+                    core.held['renewed_for'] = v['lease_until']
+                if rt.closed or rt.gen != gen:
+                    # a release ran meanwhile, from a signal handler on this thread that did
+                    # not wait for the lock: the address goes again before anything else
+                    _undo(rt, core, link['index'], addr)
+                    added = False
     if not added:
-        logging.warning(f"[HA] {core.error}")
+        if failed:
+            logging.warning(f"[HA] {core.error}")
         try:
             _note_set(fam, None)
         except Exception:
@@ -1107,8 +1160,8 @@ def _claim(rt, fam, core, addr, fact, gen):
         return False
     cstamp = None
     try:
-        cstamp = next((rec.get('cstamp') for rec in rt.net.addresses()
-                       if rec['addr'] == addr and rec['index'] == link['index']), None)
+        # cstamp None in held: any record of ours at the place counts, its stamp is read
+        cstamp = next((rec.get('cstamp') for rec in rt.net.addresses() if _owned(rec, core.held)), None)
         core.held['cstamp'] = cstamp
         _note_set(fam, {'addr': addr, 'ifindex': link['index'], 'ifname': link['name'],
                         'added_at': ha._now(), 'cstamp': cstamp})
@@ -1144,21 +1197,25 @@ def _renew(rt, fam, core, until, lease_until, gen):
     if h is None:
         return ''
     with _locked(rt):
-        # the lifetime from the clock as it is now, inside the section that sends: a
-        # process stopped between the decision and the send gives nothing past the lease
         now = ha.ha_clock()
-        life = life_now(until, now)
-        if rt.closed or rt.gen != gen or core.held is not h or life < 1:
+        if rt.closed or rt.gen != gen or core.held is not h or life_now(until, now) < 1:
             return ''
-        # the kernel creates the address on a replace when it is gone: one look right
-        # before, so one that something on this host removed goes the way of a lost one
+        # the kernel creates the address on a replace when it is gone, and an IPv6 replace
+        # takes over whatever has the address: one look right before, so one that something
+        # on this host removed, or put its own in place of, goes the way of a lost one
         try:
-            there = any(rec['addr'] == h['addr'] and rec['index'] == h['ifindex'] for rec in rt.net.addresses())
+            there = any(_owned(rec, h) for rec in rt.net.addresses())
         except Exception as e:
             core.error = f"the addresses of this host could not be read before the renewal: {e}"[:300]
             return ''
         if not there:
             return 'missing'
+        # the lifetime from the clock as it is now, after the look and right before the
+        # send: a process stopped in between gives nothing past the lease
+        now = ha.ha_clock()
+        life = life_now(until, now)
+        if life < 1:
+            return ''
         try:
             rt.net.renew(h['ifindex'], h['addr'], life)
         except Exception as e:
@@ -1216,13 +1273,24 @@ def _look():
 
 
 def _drop_stale(rt, fam, addr):
+    """What the note says this instance left behind goes. One that cannot be removed now
+    stays in the note and is tried again with the next read of the host, until its
+    lifetime ends it."""
+    now = ha.ha_clock()
+    if rt.stale_failed_at is not None and 0 <= now - rt.stale_failed_at < FACTS_FRESH:
+        return
+    failed = False
     for e in _note_entries():
         if e.get('addr') == addr:
             try:
                 with _locked(rt):
                     rt.net.delete(e.get('ifindex'), addr)
             except Exception as err:
+                failed = True
                 logging.warning(f"[HA] the virtual IP {addr} left over from before could not be removed: {err}")
+    rt.stale_failed_at = now if failed else None
+    if failed:
+        return
     try:
         _note_set(fam, None)
     except Exception:
@@ -1231,23 +1299,41 @@ def _drop_stale(rt, fam, addr):
 
 
 def _release_family(rt, fam, why):
-    """Delete the address of one family from the runtime (the tick), then say so."""
+    """Delete the address of one family from the runtime (the tick), then say so. Only
+    ours is deleted: one that something on this host put in its place stays. One whose
+    delete failed stays in the note, so it reads as left over (drop_stale) and not as
+    another's; its lifetime ends it anyway, nothing renews it."""
     core = rt.cores[fam]
     h = core.held
     if h is None:
         return
+    failed, ours, replaced = None, True, False
     with _locked(rt):
         try:
-            rt.net.delete(h['ifindex'], h['addr'])
-        except Exception as e:
-            core.error = f"{h['addr']} could not be removed: {e}"[:300]
+            there = [rec for rec in rt.net.addresses() if rec.get('addr') == h['addr']]
+            ours = any(_owned(rec, h) for rec in there)
+            replaced = not ours and any(rec.get('index') == h['ifindex'] for rec in there)
+        except Exception:
+            # not known: the delete as ever, a release never waits for a look
+            ours = True
+        if ours:
+            try:
+                rt.net.delete(h['ifindex'], h['addr'])
+            except Exception as e:
+                failed = e
+                core.error = f"{h['addr']} could not be removed: {e}"[:300]
         core.released_now(ha.ha_clock(), why)
-    try:
-        _note_set(fam, None)
-    except Exception as e:
-        logging.debug(f"[HA] virtual IP note: {e}")
+    if failed is None:
+        try:
+            _note_set(fam, None)
+        except Exception as e:
+            logging.debug(f"[HA] virtual IP note: {e}")
     rt.facts_at = None
     text = f"gave up the virtual IP {h['addr']} on {h['ifname']}: {why}"
+    if failed is not None:
+        text += f" - it could not be removed ({failed}), its kernel lifetime ends it"
+    elif replaced:
+        text += ' - something else on this host had put its own in its place, left alone'
     logging.warning(f"[HA] {text}")
     _audit('ha.vip_released', text)
 
@@ -1360,6 +1446,14 @@ def tick(rt=None):
         logging.warning(f"[HA] virtual IP: {rt.last_error}")
 
 
+def _forget(core):
+    """A family that is off: nothing it heard while it was on is still in force (the
+    status and the metrics would say a conflict for good)."""
+    core.in_use = None
+    core.conflict = None
+    core.suspect = None
+
+
 def _tick(rt):
     st = ha._load()
     cfg = clean_config(st.get('vip'))
@@ -1370,6 +1464,7 @@ def _tick(rt):
                 _release_family(rt, fam, 'the virtual IP was switched off' if cfg is not None
                                 else 'the virtual IP was removed')
             core.probing = None
+            _forget(core)
             core._say('unsupported' if cfg is not None and not _linux() else 'off')
         return
     digest = config_digest(cfg)
@@ -1377,6 +1472,7 @@ def _tick(rt):
         rt.cfg_digest = digest
         for core in rt.cores.values():
             core.probe = None
+            core.observed = None
     v = lease_view(st)
     r = rule(now, v)
     wanted = clean_iface(st.get('vip_iface')) or ''
@@ -1389,11 +1485,13 @@ def _tick(rt):
         if not addr:
             if core.held:
                 _release_family(rt, fam, 'the address was removed')
+            _forget(core)
             core._say('off')
             continue
         fact = facts_for(rt, fam, addr, wanted, now)
         acts = core.decide(now, v, r, fact, addr, cfg['announce_s'])
-        ctx = {'now': now, 'view': v, 'rule': r, 'fact': fact, 'addr': addr, 'cfg': cfg, 'gen': gen}
+        ctx = {'now': now, 'view': v, 'rule': r, 'fact': fact, 'addr': addr, 'cfg': cfg, 'gen': gen,
+               'wanted': wanted}
         for act in acts:
             if rt.closed:
                 return
@@ -1652,9 +1750,12 @@ def peer_block():
                                     'why': fact['why'], 'state': core.state, 'candidates': fact['candidates'],
                                     'held': core.held is not None}
             states.append(core.state)
-            if core.observed is not None:
-                out['observed'][fam] = list(core.observed['macs'])
-                out['observed_at'][fam] = core.observed.get('when') or ''
+            seen = core.observed
+            # only a look at this very address, and a recent one: a member that stopped
+            # looking (its capabilities went, say) says nothing rather than an old nothing
+            if seen is not None and seen.get('addr') == cfg[fam] and 0 <= now - seen['at'] < OBSERVED_FRESH:
+                out['observed'][fam] = list(seen['macs'])
+                out['observed_at'][fam] = seen.get('when') or ''
         out['state'] = _worst(states)
     return out
 
@@ -1696,7 +1797,9 @@ def _finding(code, level, text, member=None):
 
 def _readiness(block, fam, addr, wanted):
     """(ready, why, iface) of a member, as its status answer `block` reads for `addr` on
-    the interface `wanted` ('' for automatic)."""
+    the interface `wanted` ('' for automatic). ready is None where it cannot be told from
+    the answer: several interfaces in the subnet and none named, where the member's main
+    routing table chooses at runtime."""
     if not isinstance(block, dict):
         return False, 'it runs a release without a virtual IP', ''
     if not block.get('supported', True):
@@ -1728,7 +1831,8 @@ def _readiness(block, fam, addr, wanted):
         return False, f'no interface is in a subnet with {addr}', ''
     if isinstance(held, dict) and held.get('ready') and held.get('iface') in found:
         return True, '', held['iface']
-    return False, f"several interfaces are in a subnet with {addr}: {', '.join(found)} - name one", ''
+    return None, (f"several interfaces are in a subnet with {addr}: {', '.join(found)} - its routing table "
+                  'chooses one at runtime, name one to be sure'), ''
 
 
 def _member_reports(st):
@@ -1878,7 +1982,13 @@ def check(st, cfg, interfaces, live_probe=True):
                                 f"{addr} is configured on this host already ({'by its network configuration' if static else 'by something else'})"
                                 ' - remove it there first', me))
         ready_any = False
-        own_ready, own_why, own_iface = _readiness(own, fam, addr, clean_iface(interfaces.get(me, '')) or '')
+        # this instance as its runtime would go about it: with the main routing table to
+        # choose between interfaces in the subnet, and what is on the host already
+        if _linux():
+            fact = facts_for(rt, fam, addr, clean_iface(interfaces.get(me, '')) or '', now)
+            own_ready, own_why = fact['ready'], fact['why']
+        else:
+            fact, own_ready, own_why = None, False, 'it does not run on Linux'
         if own_ready:
             ready_any = True
         else:
@@ -1889,7 +1999,13 @@ def check(st, cfg, interfaces, live_probe=True):
             if block is None:
                 continue
             ok, why, _iface = _readiness(block, fam, addr, clean_iface(interfaces.get(mid, '')) or '')
-            if ok and mid in may_lead:
+            if ok is None and mid in may_lead:
+                # its routing table picks one at runtime: no reason to refuse, a reason to name it
+                ready_any = True
+                out.append(_finding('VIP_NOT_EVERYWHERE', 'warn',
+                                    f'{names[mid]} may lead, and which interface it would put {addr} on is not '
+                                    f'known: {why}', mid))
+            elif ok and mid in may_lead:
                 ready_any = True
             elif mid in may_lead:
                 out.append(_finding('VIP_NOT_EVERYWHERE', 'warn',
@@ -1898,14 +2014,15 @@ def check(st, cfg, interfaces, live_probe=True):
             out.append(_finding('VIP_NOWHERE', 'block',
                                 f'no instance that may lead can hold {addr}', None))
         if live_probe and own_ready and not held_here:
-            link, _why = ha_vip_net.resolve(addr, clean_iface(interfaces.get(me, '')) or '', links, addrs,
-                                            route=lambda a: _route_oif(rt, a))
             macs = []
-            if link is not None:
-                try:
-                    macs = [m.lower() for m in rt.net.probe(link['name'], link['mac'], addr, ignore=sorted(mine))]
-                except Exception as e:
-                    logging.warning(f"[HA] the probe of {addr} failed: {e}")
+            try:
+                macs = [m.lower() for m in rt.net.probe(fact['ifname'], fact['mac'], addr, ignore=sorted(mine))]
+            except Exception as e:
+                logging.warning(f"[HA] the probe of {addr} failed: {e}")
+                # never a clean result: whether another host answers is not known
+                out.append(_finding('VIP_NOT_PROBED', 'warn',
+                                    f"the probe of {addr} on {fact['ifname']} failed ({e}) - whether another "
+                                    'host answers for it is not known', me))
             macs = [m for m in macs if m not in mine]
             other = [m for m in macs if m not in member_macs]
             if other:
@@ -2106,7 +2223,7 @@ def metrics():
             continue
         core = rt.cores[fam] if rt is not None else None
         out[fam] = (1 if core is not None and core.held else 0,
-                    1 if core is not None and (core.conflict or core.in_use) else 0)
+                    1 if cfg['enabled'] and core is not None and (core.conflict or core.in_use) else 0)
     return out
 
 
@@ -2198,6 +2315,11 @@ def drop_unwanted():
     rt = _runtimes.get(ha.instance_id())
     if rt is None:
         return []
+    # a claim waiting for its confirm right now is of the old config: it sees the
+    # generation moved and adds nothing (the renewals in force never yield, a bump
+    # cannot land in the middle of one)
+    with _locked(rt):
+        rt.gen += 1
     cfg = config()
     out = []
     for fam, core in rt.cores.items():

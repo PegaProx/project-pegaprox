@@ -1573,16 +1573,18 @@ def set_vip():
     announces it again), interfaces ({instance id: name, '' for the one in a subnet with
     the address}), accept (the codes of the warnings to go ahead with), dry_run (every
     check, the live probe of this instance included, and nothing saved). Every key is
-    optional.
+    optional; one left out keeps what the group holds.
 
     200 {success, changed, vip (the status block), findings}; 400 for a malformed value
-    (VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME), 404 for an
-    instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a member, 409
-    HA_AUTO_MODE while a switch to automatic failover is pending, 503 HA_NO_LEASE on a
-    leader without its lease; 409 HA_VIP_REFUSED with findings when one blocks
-    (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is not in
-    accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
-    VIP_ARP_FLUX); 500 when the state could not be written (nothing changed)."""
+    (VIP_BAD_REQUEST, VIP_BAD_ADDRESS, VIP_BAD_IFACE, VIP_BAD_INTERVAL, VIP_BAD_HOSTNAME),
+    404 for an instance that is not a member (VIP_UNKNOWN_MEMBER); 409 HA_STANDBY on a
+    member, 409 HA_AUTO_MODE while a switch to automatic failover is pending, 503
+    HA_NO_LEASE on a leader without its lease; 409 HA_VIP_REFUSED with findings when one
+    blocks (VIP_IS_MEMBER, VIP_IN_USE, VIP_NOWHERE), 409 HA_VIP_CONFIRM when a warning is
+    not in accept (VIP_NOT_HERE, VIP_NOT_EVERYWHERE, VIP_OLD_RELEASE, VIP_STALE_HOLDER,
+    VIP_ARP_FLUX, VIP_NOT_PROBED); 409 HA_VIP_CHANGED when another save came in while
+    this one was checked (nothing changed, check again); 500 when the state could not
+    be written (nothing changed)."""
     denied = _refuse_confined_admin()
     if denied:
         return denied
@@ -1601,6 +1603,11 @@ def set_vip():
     cfg, ifaces, code, error = ha_vip.proposed(data, st)
     if code:
         return jsonify({'code': code, 'error': error}), 404 if code == 'VIP_UNKNOWN_MEMBER' else 400
+    # what the proposal is built on, read now: st is the live state, and the password
+    # check and the probe below wait for seconds
+    base = ha.vip_base(st)
+    before = ha_vip.config(st)
+    before_ifaces = ha_vip.proposed({}, st)[1]
     accept = data.get('accept') if isinstance(data.get('accept'), list) else []
     accept = {c for c in accept if isinstance(c, str)}
     if not dry:
@@ -1618,14 +1625,14 @@ def set_vip():
     if any(f['level'] == 'warn' and f['code'] not in accept for f in findings):
         return jsonify({'code': 'HA_VIP_CONFIRM', 'error': 'Confirm the warnings first',
                         'findings': findings}), 409
-    before = ha_vip.config(st)
-    before_ifaces = ha_vip.proposed({}, st)[1]
     try:
-        changed = ha.set_vip(cfg or None, ifaces)
+        changed = ha.set_vip(cfg or None, ifaces, base=base)
     except ha.NoLease:
         return no_lease_refusal() or (jsonify({'code': 'HA_NO_LEASE', 'error': ha.NO_LEASE_ERROR}), 503)
     except ha.AutoMode as e:
         return jsonify({'code': 'HA_AUTO_MODE', 'error': str(e)}), 409
+    except ha.VipChanged as e:
+        return jsonify({'code': 'HA_VIP_CHANGED', 'error': str(e)}), 409
     except ha.HaError as e:
         return jsonify({'error': str(e)}), 409
     except OSError as e:

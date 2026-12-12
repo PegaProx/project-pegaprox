@@ -204,6 +204,8 @@ def test_two_actives_that_meet_again_look_at_the_group_and_the_older_one_lets_go
     # a looked at the group, heard of epoch 2, and let go: never an announcement in between
     during = [x for x in man.seg.announced[announced:] if x[2] < man.both[-1][0] + 0.5]
     assert not during, during
+    # and by what the segment saw at each one: none while another answered next to it
+    assert not [x for x in man.seg.announced if x[3] > 1], man.seg.announced
     with man.g.at('a') as h:
         assert h.role() == 'standby'
     # whichever found it first said so, naming the other by its MAC and its address
