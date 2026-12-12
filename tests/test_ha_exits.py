@@ -872,6 +872,8 @@ AUTOMATIONS = {
     ('pegaprox/background/site_recovery.py', '_migrate_vm_cross_cluster'): (1, 'job'),
     ('pegaprox/background/site_recovery.py', 'start_heartbeat'): (1, 'confirm'),
     ('pegaprox/background/syslog_server.py', '_tcp_listener'): (1, 'local'),
+    # the retention prune of syslog.db, beside the flushes (MK Dec 2026)
+    ('pegaprox/background/syslog_server.py', '_drain_loop'): (1, 'local'),
     ('pegaprox/background/syslog_server.py', '_syslog_loop'): (3, 'local'),
     ('pegaprox/background/syslog_server.py', 'start_syslog_server'): (1, 'local'),
     ('pegaprox/core/backup_verify.py', 'start_verification'): (1, 'job'),
