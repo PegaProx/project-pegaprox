@@ -6707,7 +6707,17 @@ class PegaProxDB:
         except Exception as e:
             logging.debug(f"audit checkpoint not forwarded: {e}")
 
-    def prune_audit_log(self, cutoff_iso: str) -> dict:
+    # MK Dec 2026 - a backlog is pruned in slices of chained rows, each followed by a pause.
+    # The hub's own writes (an audit row, a token's last use, a session) wait for the write
+    # lock inside SQLite's busy handler, on the hub thread, and one DELETE of a whole backlog
+    # held it 12.6 s (500k rows, retention lowered from 90 to 30 days). The busy handler
+    # looks again every 100 ms at most, so the pause lets it in. A run of up to
+    # _PRUNE_ONE_GO rows (a day's worth on a busy instance) still goes in one transaction.
+    _PRUNE_SLICE = 1000
+    _PRUNE_ONE_GO = 10000
+    _PRUNE_PAUSE_S = 0.25
+
+    def prune_audit_log(self, cutoff_iso: str, slice_rows: int = None) -> dict:
         """Delete what retention lets go of (rows older than cutoff_iso) and sign 'pruned
         up to N, whose hash was H, at this cutoff' in the same transaction, so the hole it
         leaves is not read as tampering. Off the hub on its own connection, like the prune
@@ -6722,8 +6732,17 @@ class PegaProxDB:
         before the chain are compared with the base first: a difference is carried into
         the new checkpoint (legacy_changed), never signed away. The reads come first,
         outside the write lock (in WAL a reader holds no writer up): the walk and the
-        digest can take a while on a big log, and every audit write would wait on them."""
-        def _work(conn):
+        digest can take a while on a big log, and every audit write would wait on them.
+
+        MK Dec 2026 - a backlog of more than _PRUNE_ONE_GO rows goes in slices of slice_rows
+        chained rows (_PRUNE_SLICE), each deleted and signed in a transaction of its own, the
+        next one cut from the checkpoint the one before signed: every hole is covered by its
+        checkpoint as before, a big backlog just leaves one per slice. The rows from before
+        the chain go with the first slice, the later ones take its signed legacy figures.
+        Returns the last checkpoint, with pruned_rows the rows of the whole run."""
+        slice_limit = max(1, int(slice_rows or self._PRUNE_SLICE))
+
+        def _work(conn, first):
             cur = conn.cursor()
             bases = [dict(r) for r in cur.execute(
                 "SELECT * FROM audit_checkpoints WHERE kind IN ('genesis', 'prune') ORDER BY cp_seq, id")]
@@ -6731,9 +6750,17 @@ class PegaProxDB:
             if ref is None:
                 logging.warning("Audit retention skipped: no signed base of the chain to cut from "
                                 "(see the integrity check under Settings > Compliance)")
-                return None
-            seq, h, held = int(ref['chain_seq']), ref['row_hash'], None
-            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq', (seq,)):
+                return None, False
+            seq, h, held, walked = int(ref['chain_seq']), ref['row_hash'], None, 0
+            limit = slice_limit
+            if first and self._PRUNE_ONE_GO > slice_limit:
+                due = cur.execute('SELECT COUNT(*) FROM (SELECT 1 FROM audit_log WHERE chain_seq > ? '
+                                  'AND timestamp < ? LIMIT ?)',
+                                  (seq, cutoff_iso, self._PRUNE_ONE_GO + 1)).fetchone()[0]
+                if due <= self._PRUNE_ONE_GO:
+                    limit = self._PRUNE_ONE_GO
+            for r in cur.execute('SELECT * FROM audit_log WHERE chain_seq > ? ORDER BY chain_seq LIMIT ?',
+                                 (seq, limit)):
                 e = dict(r)
                 if not (e.get('timestamp') or '') < cutoff_iso:
                     break
@@ -6742,37 +6769,70 @@ class PegaProxDB:
                     held = e['chain_seq']
                     break
                 seq, h = e['chain_seq'], self._audit_row_hash(e)
+                walked += 1
             if held is not None:
                 logging.warning(f"Audit retention stops before entry {held}: it is missing, "
                                 f"out of place or fails its signature, and nothing past it is deleted")
-            legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
-                                     'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            if first:
+                legacy_old = cur.execute('SELECT COUNT(*) FROM audit_log WHERE chain_seq IS NULL '
+                                         'AND timestamp < ?', (cutoff_iso,)).fetchone()[0]
+            else:
+                legacy_old = 0
             if seq == int(ref['chain_seq']) and not legacy_old:
-                return None
-            count, digest = self._audit_legacy_digest(cur)
-            changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
-                       or digest != (ref.get('legacy_digest') or ''))
-            if changed and not ref.get('legacy_changed'):
-                logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
-                                "last base; the prune records that and does not sign it away")
-            if legacy_old:
-                count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+                return None, False
+            if first:
+                count, digest = self._audit_legacy_digest(cur)
+                changed = (bool(ref.get('legacy_changed')) or count != int(ref.get('legacy_count') or 0)
+                           or digest != (ref.get('legacy_digest') or ''))
+                if changed and not ref.get('legacy_changed'):
+                    logging.warning("AUDIT LOG CHAIN: entries from before the chain changed since its "
+                                    "last base; the prune records that and does not sign it away")
+                if legacy_old:
+                    count, digest = self._audit_legacy_digest(cur, since=cutoff_iso)
+            else:
+                # the base is the checkpoint the slice before signed a moment ago
+                count, digest = int(ref.get('legacy_count') or 0), ref.get('legacy_digest') or ''
+                changed = bool(ref.get('legacy_changed'))
             # the write transaction starts with the first DELETE
-            cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
-            gone = cur.rowcount or 0
+            gone = 0
+            if legacy_old:
+                cur.execute('DELETE FROM audit_log WHERE chain_seq IS NULL AND timestamp < ?', (cutoff_iso,))
+                gone = cur.rowcount or 0
             if seq > int(ref['chain_seq']):
                 cur.execute('DELETE FROM audit_log WHERE chain_seq IS NOT NULL AND chain_seq <= ?', (seq,))
                 gone += cur.rowcount or 0
-            return self._insert_checkpoint(cur, {
+            cp = self._insert_checkpoint(cur, {
                 'kind': 'prune', 'chain_seq': seq, 'row_hash': h,
                 'created_at': datetime.now().isoformat(), 'pruned_rows': gone,
                 'legacy_count': count, 'legacy_digest': digest, 'legacy_changed': changed,
                 'cutoff': cutoff_iso})
-        # durable: the anchor and the SIEM targets get the checkpoint next (_audit_chain_txn)
-        cp = dbcrypto.run_off_hub(_work, self.db_path, commit=True, durable=True)
-        if cp:
-            self._after_checkpoint(cp)
-        return cp
+            # a full slice that ended on an old row: there may be more
+            return cp, (held is None and walked == limit)
+
+        made = []
+        try:
+            while True:
+                cp, more = dbcrypto.run_off_hub(lambda conn, f=not made: _work(conn, f), self.db_path,
+                                                commit=True)
+                if not cp:
+                    break
+                made.append(cp)
+                if not more:
+                    break
+                time.sleep(self._PRUNE_PAUSE_S)
+        finally:
+            if made:
+                # durable once for every slice (they share the WAL), before the anchor and the
+                # SIEM targets hear of them (_audit_chain_txn); the anchor keeps the newest
+                # only, and writing it with its fsync for each slice would be on the hub
+                dbcrypto.run_off_hub(lambda conn: None, self.db_path, commit=True, durable=True)
+                for cp in made[:-1]:
+                    self._forward_checkpoint(cp)
+                self._after_checkpoint(made[-1])
+        if not made:
+            return None
+        total = sum(int(cp.get('pruned_rows') or 0) for cp in made)
+        return made[-1] if len(made) == 1 else dict(made[-1], pruned_rows=total)
 
     def cleanup_audit_log(self, days: int = 90):
         """Remove audit entries older than specified days (through prune_audit_log, which
