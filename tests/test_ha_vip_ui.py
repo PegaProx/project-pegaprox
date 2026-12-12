@@ -125,6 +125,32 @@ def test_the_english_manual_note_is_the_servers():
     assert value == ha_vip.MANUAL_NOTE
 
 
+def test_switched_off_the_line_leaves_the_old_active_of_manual_mode_its_address():
+    """Switched off, the leader lets go at once, but an old active of manual mode that is cut
+    off from the group renews the address until it hears of the change. The line says so in
+    every language, in the words its manual-mode note uses, and the docs say the same."""
+    blocks = _blocks()
+
+    def value(lang, key):
+        return re.search(r"^ +%s: '(.*)',$" % key, blocks[lang], re.M).group(1).replace("\\'", "'")
+
+    en = value('en', 'haVipSwitchedOff')
+    assert 'no instance holds it' not in en
+    for words in ('the leader no longer holds it', 'cut off from the group', 'manual mode', 'until it hears of the change',
+                  'stop that instance'):
+        assert words in en, words
+    manual = {'de': 'manuellen modus', 'en': 'manual mode', 'zh': '手动模式', 'pl': 'trybie ręcznym', 'fr': 'mode manuel',
+              'es': 'modo manual', 'pt': 'modo manual', 'ko': '수동 모드', 'it': 'modalità manuale', 'ru': 'ручном режиме'}
+    assert sorted(manual) == sorted(LANGS)
+    for lang, word in manual.items():
+        assert word in value(lang, 'haVipManualNote').lower(), lang
+        assert word in value(lang, 'haVipSwitchedOff').lower(), lang
+    doc = ' '.join(_read('docs', 'ha-virtual-ip.md').split())
+    off = doc[doc.index('## Switch it off'):doc.index('## Upgrades and mixed releases')]
+    assert 'the only one that holds it' not in off
+    assert 'An old active cut off from the group in manual mode may still hold it' in off
+
+
 def test_the_keys_go_in_front_of_the_pinned_chain():
     """The end of every language is a chain of HA blocks the other tests pin: ours goes in front."""
     for lang, block in _blocks().items():
@@ -543,6 +569,24 @@ def test_runtime_no_line_without_a_virtual_ip(open_vip):
     panel.get_by_role('button', name='Unpair').first.click()
     panel.locator('[data-ha-confirm="unpair"]').wait_for(timeout=3000)
     assert panel.locator('[data-ha-vip-line]').count() == 0
+
+
+def test_runtime_switched_off_the_card_names_who_may_still_hold_it(open_vip):
+    vip = _vip(rows=[_row('b')], holder=None)
+    vip['config']['enabled'] = False
+    vip.update(state='off', text='Set, switched off',
+               families={'v4': dict(_fam(), state='off', iface='', mac='', since=None, lifetime_s=None,
+                                    last_announce_ago=None)})
+    app = open_vip(role='active', members=[_member('b')], vip=vip)
+    card = _open_ha(app, 'active').locator('[data-ha-vip]')
+    line = card.locator('[data-ha-vip-disabled]')
+    line.wait_for(timeout=5000)
+    text = line.inner_text()
+    assert 'no instance holds it' not in text
+    assert text.startswith('Set, and switched off: the leader no longer holds it.')
+    assert 'An instance cut off from the group (an old active in manual mode) may still hold it' in text
+    assert card.locator('[data-ha-vip-holder=""]').count() == 1
+    assert not app.errors, app.errors
 
 
 def test_runtime_the_card_speaks_german(open_vip):
