@@ -9,6 +9,8 @@ out with dd.
 import types
 from unittest.mock import MagicMock
 
+import gevent
+
 import pegaprox.core.xhm as xhm
 from test_xhm_xapi_calls_follow_the_pools_current_session import MIB, _TARGET, _pool_manager
 
@@ -52,7 +54,8 @@ def test_every_disk_goes_up_raw(db, monkeypatch):
             MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')),
         close=lambda: None)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: shell)
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    # time is the process-wide module: a stub that never yields starves every loop of the hub
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
     urls = []
 
     def put(method, url, data=None, **kw):
