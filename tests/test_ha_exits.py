@@ -869,6 +869,9 @@ AUTOMATIONS = {
     # the hookscript of the VM start guard on a VM PegaProx made or moved onto a datastore, once
     # its task ended: started through ha.as_job by the request or job that made the VM
     ('pegaprox/core/ocfs2_vmguard.py', '_launch'): (1, 'job'),
+    # the task of a start PegaProx sent, followed to its end: GETs of the PVE API, and a start
+    # that failed written to this host's audit log and live view (MK Dec 2026)
+    ('pegaprox/core/start_tasks.py', '_launch'): (1, 'read'),
     # the support bundle of an OCFS2 domain an admin asked for: one script per node that
     # only reads, in ha.reading() (READ_SITES), GETs of the PVE API and a file of this host
     ('pegaprox/core/ocfs2_bundle.py', '_spawn'): (1, 'read'),

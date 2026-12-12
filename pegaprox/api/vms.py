@@ -4819,9 +4819,19 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
     if result['success']:
         # Audit log
         usr = getattr(request, 'session', {}).get('user', 'system')
-        action_map = {'start': 'vm.started', 'stop': 'vm.stopped', 'shutdown': 'vm.stopped',
-                      'reboot': 'vm.restarted', 'reset': 'vm.restarted', 'suspend': 'vm.suspended', 'resume': 'vm.resumed'}
-        log_audit(usr, action_map.get(action, f'vm.{action}'), f"{vm_type.upper()} {vmid} on {node} - {action}" + (" (force)" if force else ""), cluster=manager.config.name)
+        upid = result.get('data')
+        if action == 'start':
+            # MK Dec 2026 - Proxmox VE answers with the task, whether the guest comes up stands in
+            # it (the VM start guard of the OCFS2 datastores refuses there, after its wait). Said
+            # as asked for here; a start that fails is audited once its task ended (start_tasks)
+            log_audit(usr, 'vm.start_requested', f"{vm_type.upper()} {vmid} on {node} - start requested",
+                      cluster=manager.config.name)
+            from pegaprox.core import start_tasks
+            start_tasks.follow(manager, cluster_id, node, vmid, vm_type, upid, usr)
+        else:
+            action_map = {'stop': 'vm.stopped', 'shutdown': 'vm.stopped', 'reboot': 'vm.restarted',
+                          'reset': 'vm.restarted', 'suspend': 'vm.suspended', 'resume': 'vm.resumed'}
+            log_audit(usr, action_map.get(action, f'vm.{action}'), f"{vm_type.upper()} {vmid} on {node} - {action}" + (" (force)" if force else ""), cluster=manager.config.name)
 
         # Broadcast action to all clients for real-time updates
         broadcast_action(action, vm_type, str(vmid), {'node': node, 'force': force}, cluster_id, usr)
@@ -4830,7 +4840,6 @@ def vm_action_api(cluster_id, node, vm_type, vmid, action):
         push_immediate_update(cluster_id, delay=0.5)
 
         # NS: Register which PegaProx user initiated this task
-        upid = result.get('data')
         if upid:
             register_task_user(upid, usr, cluster_id)
 
@@ -5022,11 +5031,18 @@ def node_guests_action_api(cluster_id, node_name, action):
 
     usr = request.session.get('user', 'system')
     ids = ', '.join(str(v) for v in act[:50]) + (' ...' if len(act) > 50 else '')
-    log_audit(usr, audit_action, f"Node {node_name}: {verb} {len(act)} guest(s)"
-              + (f" to {target}" if target else '') + f" ({ids})", cluster=mgr.config.name)
+    # a start is asked for here: Proxmox VE starts each guest in a task of its own, and a guest
+    # that does not come up is said once the node's task ended (start_tasks)
+    said = f"Node {node_name}: start requested for {len(act)} guest(s)" if action == 'startall' else \
+        f"Node {node_name}: {verb} {len(act)} guest(s)" + (f" to {target}" if target else '')
+    log_audit(usr, audit_action, f"{said} ({ids})", cluster=mgr.config.name)
     task = result.get('task')
     if task:
         register_task_user(task, usr, cluster_id)
+    if action == 'startall':
+        from pegaprox.core import start_tasks
+        start_tasks.follow_node(mgr, cluster_id, node_name, task, usr,
+                                {v: allowed[v].get('type') for v in act})
     broadcast_action(action, 'node', node_name, {'vms': act, 'target': target}, cluster_id, usr)
     push_immediate_update(cluster_id, delay=1.0)
     return jsonify({'success': True, 'task': task, 'vms': act, 'skipped': skipped})

@@ -526,6 +526,10 @@ def _start_replicated_vm(tgt_mgr, vmid, vm_type='qemu'):
 
         result = tgt_mgr.vm_action(target_node, int(vmid), vm_type, 'start')
         if result.get('success'):
+            # MK Dec 2026 - Proxmox VE took the start; one whose task fails is audited then
+            from pegaprox.core import start_tasks
+            start_tasks.follow(tgt_mgr, getattr(tgt_mgr, 'id', None) or '', target_node, int(vmid), vm_type,
+                               result.get('data'), 'system', 'site recovery failover')
             return True, ''
         return False, result.get('error', 'start failed')
     except Exception as e:

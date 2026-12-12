@@ -9548,7 +9548,8 @@ class PegaProxManager:
 
             if start_response.status_code == 200:
                 step('start', done=True)
-                self.logger.info(f"[HA] ✓ VM {vmid} started successfully on {target_node}")
+                self.logger.info(f"[HA] ✓ VM {vmid} start sent to {target_node}")
+                self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                 return True
             
             error_text = start_response.text.lower()
@@ -9578,7 +9579,8 @@ class PegaProxManager:
                 start_response = self._create_session().post(start_url, data={'skiplock': 1}, timeout=15)
                 if start_response.status_code == 200:
                     step('start', done=True)
-                    self.logger.info(f"[HA] ✓ VM {vmid} started with skiplock")
+                    self.logger.info(f"[HA] ✓ VM {vmid} start sent with skiplock")
+                    self._ha_follow_start(start_response, target_node, vmid, vm_type, 'HA recovery')
                     return True
 
             return False
@@ -9597,6 +9599,16 @@ class PegaProxManager:
             self.logger.error(f"[HA] Error starting VM {vmid} on {target_node}: {e}")
             return False
     
+    def _ha_follow_start(self, resp, node, vmid, vm_type, via, user='system'):
+        """The start task Proxmox VE answered `resp` with, followed to its end: a start that
+        does not come up (the VM start guard of the OCFS2 datastores refuses one while the
+        failed node still holds its disks) is audited then (core/start_tasks.py). Never raises."""
+        try:
+            from pegaprox.core import start_tasks
+            start_tasks.follow(self, self.id, node, vmid, vm_type, (resp.json() or {}).get('data'), user, via)
+        except Exception as e:
+            self.logger.debug(f"[HA] start of {vmid} on {node} not followed: {e}")
+
     def _ha_vm_is_on(self, vmid, vm_type, node, tries=1) -> bool:
         """Whether the config of the guest sits in `node`'s directory: its status there
         answers. One read per try, 2 s apart (pmxcfs may take a moment after a move); not
@@ -9696,7 +9708,7 @@ class PegaProxManager:
         except Exception as e:
             self.logger.warning(f"[HA] Could not read the recovery journal: {e}")
 
-    def ha_start_moved_vms(self, runs=None, listed=None):
+    def ha_start_moved_vms(self, runs=None, listed=None, user='system'):
         """Start the guests interrupted recoveries moved and did not start, from an admin:
         the one way on from there, nothing resumes on its own. Starting is safe to
         repeat: PVE refuses a guest that runs, and one whose config is elsewhere is not
@@ -9705,7 +9717,8 @@ class PegaProxManager:
         online by now: it goes under held in `listed`. A run is forgotten once each of its
         moved guests started and nothing else is left in it; else the rows of the guests
         that started go. `listed` is what ha_interrupted_recoveries returned, read here
-        when not given. Returns {vmid: True/False}."""
+        when not given. `user` is named for a start that does not come up, once its task
+        ended. Returns {vmid: True/False}: True for a start Proxmox VE took."""
         started = {}
         done = []
         try:
@@ -9725,10 +9738,14 @@ class PegaProxManager:
                 kind = 'lxc' if vm.get('type') == 'lxc' else 'qemu'
                 url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{vm.get('node')}/{kind}/{vmid}/status/start"
                 try:
-                    started[vmid] = self._create_session().post(url, timeout=15).status_code == 200
+                    resp = self._create_session().post(url, timeout=15)
+                    started[vmid] = resp.status_code == 200
                 except Exception as e:
                     self.logger.error(f"[HA] Could not start {vmid}: {e}")
                     started[vmid] = False
+                if started[vmid]:
+                    self._ha_follow_start(resp, vm.get('node'), vmid, kind, 'start of a guest a recovery moved',
+                                          user)
             # never on a guest list that came back empty: nothing could be told then
             if where and not rec['guests_open'] and not rec['held'] and all(started.get(v) for v in rec['moved']):
                 done.append(rec['run'])

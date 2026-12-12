@@ -593,6 +593,15 @@ def execute_scheduled_action(action):
         logging.info(f"[SCHEDULER] {action_type} result: {response.status_code}")
         
         _audit_scheduled(action_type, vmid, cluster_id, response, where)
+        if action_type == 'start' and response.status_code == 200:
+            # MK Dec 2026 - a start whose task fails (the VM start guard of the OCFS2 datastores
+            # refuses there) is audited once the task ended
+            from pegaprox.core import start_tasks
+            try:
+                upid = (response.json() or {}).get('data')
+            except Exception:
+                upid = None
+            start_tasks.follow(mgr, cluster_id, vm.get('node'), vmid, vm_type, upid, 'scheduler', 'scheduled start')
         
     except Exception as e:
         logging.error(f"[SCHEDULER] Failed to execute {action_type}: {e}")
