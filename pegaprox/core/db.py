@@ -6317,6 +6317,27 @@ class PegaProxDB:
             params.append(own)
         return f"({' OR '.join(parts)})" if parts else '1 = 0'
 
+    def _audit_read(self, work):
+        """work(conn) for a read of the audit log, on a connection of its own off the hub.
+
+        MK Dec 2026 - a filtered or scoped read of a large log scans much of the table (a
+        search term, a severity, an IP, the OR of a tenant scope): 1-3 s at 500k rows, and
+        on the main connection that ran on the hub and stopped every other request and
+        stream for as long. Runs on this connection, in the calling thread, only when no
+        connection of its own could be opened; work that started is never run twice."""
+        started = []
+
+        def _run(conn):
+            started.append(1)
+            return work(conn)
+        try:
+            return dbcrypto.run_off_hub(_run, self.db_path)
+        except Exception as e:
+            if started:
+                raise
+            logging.debug(f"audit read: no connection of its own ({e}), on the main one")
+            return work(self.conn)
+
     def search_audit_log(self, q='', user='', action='', cluster='', severity='',
                          ip='', date_from='', date_to='', offset=0, limit=100, scope=None):
         """Search audit log with rich filters + pagination.
@@ -6324,15 +6345,12 @@ class PegaProxDB:
 
         scope as in get_audit_log, part of the WHERE so total and the page only count
         the rows the caller may read."""
-        cursor = self.conn.cursor()
         conds = []
         params = []
         if q:
             # search across user, action, details, cluster. A details hit has to hold in
             # the text the route hands out as well (masked_details), else a masked value
             # could still be told by searching for it
-            from pegaprox.utils.audit import masked_details
-            self.conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
             conds.append('(user LIKE ? OR action LIKE ? OR (details LIKE ? AND shown_details(details, cluster) LIKE ?)'
                          ' OR cluster LIKE ?)')
             wild = f'%{q}%'
@@ -6362,34 +6380,45 @@ class PegaProxDB:
             conds.append(self._audit_scope_cond(scope, params))
         where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
 
-        # total
-        cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
-        total = cursor.fetchone()['n']
-
-        # page
-        cursor.execute(
-            f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [int(limit), int(offset)]
-        )
-        rows = [dict(r) for r in cursor.fetchall()]
-        return rows, total
+        def _search(conn):
+            if q:
+                from pegaprox.utils.audit import masked_details
+                conn.create_function('shown_details', 2, lambda d, c: masked_details(d, c or ''))
+            cursor = conn.cursor()
+            # total
+            cursor.execute(f'SELECT COUNT(*) AS n FROM audit_log{where}', params)
+            total = cursor.fetchone()['n']
+            # page
+            cursor.execute(
+                f'SELECT * FROM audit_log{where} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [int(limit), int(offset)]
+            )
+            return [dict(r) for r in cursor.fetchall()], total
+        return self._audit_read(_search)
 
     def audit_facets(self, days=7, scope=None):
         """Return top users/actions for the audit search UI dropdowns.
         scope as in get_audit_log: only the rows the caller may read are counted."""
-        cursor = self.conn.cursor()
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
         out = {'users': [], 'actions': [], 'clusters': []}
         since, params = 'timestamp >= ?', [cutoff]
         if scope is not None:
             since += ' AND ' + self._audit_scope_cond(scope, params)
-        try:
-            cursor.execute(f'SELECT user, COUNT(*) AS n FROM audit_log WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
+        # MK Dec 2026 - the window first. Left to itself the planner walked the GROUP BY
+        # column's index over the whole table and looked up every row for its time: 9-10 s
+        # a query at 500k rows for the few days asked about
+        src = 'audit_log INDEXED BY idx_audit_timestamp'
+
+        def _facets(conn):
+            cursor = conn.cursor()
+            cursor.execute(f'SELECT user, COUNT(*) AS n FROM {src} WHERE {since} AND user != "" GROUP BY user ORDER BY n DESC LIMIT 30', params)
             out['users'] = [{'user': r['user'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT action, COUNT(*) AS n FROM audit_log WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
+            cursor.execute(f'SELECT action, COUNT(*) AS n FROM {src} WHERE {since} GROUP BY action ORDER BY n DESC LIMIT 50', params)
             out['actions'] = [{'action': r['action'], 'count': r['n']} for r in cursor.fetchall()]
-            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM audit_log WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
+            cursor.execute(f'SELECT cluster, COUNT(*) AS n FROM {src} WHERE {since} AND cluster != "" GROUP BY cluster ORDER BY n DESC LIMIT 30', params)
             out['clusters'] = [{'cluster': r['cluster'], 'count': r['n']} for r in cursor.fetchall()]
+        try:
+            self._audit_read(_facets)
         except Exception as e:
             logging.warning(f"audit_facets failed: {e}")
         return out
@@ -6400,8 +6429,6 @@ class PegaProxDB:
 
         scope=(cluster_ids, username) keeps the rows of those clusters plus the user's own,
         in the query so the limit still counts what the caller gets (#1044)."""
-        cursor = self.conn.cursor()
-
         query = 'SELECT * FROM audit_log'
         params = []
         conditions = []
@@ -6420,10 +6447,12 @@ class PegaProxDB:
         
         query += ' ORDER BY timestamp DESC LIMIT ?'
         params.append(limit)
-        
-        cursor.execute(query, params)
-        
-        entries = [dict(row) for row in cursor.fetchall()]
+
+        if conditions:
+            # a filter or a scope can make it sort every matching row before the limit
+            entries = self._audit_read(lambda conn: [dict(row) for row in conn.execute(query, params)])
+        else:
+            entries = [dict(row) for row in self.conn.execute(query, params)]
         
         # Optionally verify integrity
         if verify_integrity:
