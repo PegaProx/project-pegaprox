@@ -6179,6 +6179,26 @@ class _AnswerHeaders(dict):
         return dict.get(self, name.lower(), default)
 
 
+def _readable_now(sock):
+    """Whether the socket has something to read (or has ended) this instant, without waiting.
+
+    MK Dec 2026 - this was select.select([sock], [], [], 0). select() refuses a descriptor
+    above 1023, which a busy instance passes, and the ValueError read as stale: every kept
+    connection numbered that high was closed unused, and each lease call paid a TCP and TLS
+    handshake again (3 ms of CPU on each side instead of 0.3). The kernel's poll has no such
+    ceiling; gevent's patched poll never looks at a timeout of 0, so this is the original."""
+    import select as _select
+    try:
+        from gevent import monkey as _gmonkey
+        poll = _gmonkey.get_original('select', 'poll')
+    except Exception:
+        poll = _select.poll
+    p = poll()
+    p.register(sock.fileno(), _select.POLLIN | _select.POLLPRI)
+    # an error or a hang-up comes back whatever was asked for, and is no connection to use
+    return bool(p.poll(0))
+
+
 class _LeaseLink:
     """Kept-alive TLS connections to one member, for the calls of its kept session."""
 
@@ -6209,7 +6229,6 @@ class _LeaseLink:
         return sock
 
     def _take(self):
-        import select
         while True:
             with self.lock:
                 if not self.idle:
@@ -6217,7 +6236,7 @@ class _LeaseLink:
                 sock = self.idle.pop()
             try:
                 # one the member closed while it sat here reads as readable (EOF)
-                stale = bool(select.select([sock], [], [], 0)[0])
+                stale = _readable_now(sock)
             except (OSError, ValueError):
                 stale = True
             if not stale:
