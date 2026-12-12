@@ -20853,11 +20853,13 @@
             }, [remoteClusters]);
             useEffect(() => { if (remoteIdsKey) fetchClusters(); }, [remoteIdsKey]);
 
-            // LW Dec 2026 - the overview reads of another site's cluster (its whole guest list, for the
-            // top guests and the topology) go to that site for every open tab: every third round, and
-            // not while the tab is hidden. A remote cluster not read yet is read at once; the rounds
-            // between count the guests it had
-            const REMOTE_OVERVIEW_MS = 90000;
+            // LW Dec 2026 - the guest list of another site's cluster (all of its guests, for the top guests
+            // and the topology) goes to that site for every open tab: it is read again once 80 s have passed,
+            // in the third round of 30 s even when the first read came between two rounds, and not while
+            // the tab is hidden. A remote cluster not read yet is read at once; the rounds between count
+            // the guests it had. Its datacenter status is small and read every round: the pages call one
+            // older than 75 s not current and leave the cluster out of their sums
+            const REMOTE_GUESTS_MS = 80000;
             const remoteOverviewRef = useRef({});
 
             const fetchClusters = async () => {
@@ -20884,11 +20886,7 @@
                         // stalled every cluster behind it and made the whole overview lag.
                         // Run the clusters concurrently (each still does its two reads in order).
                         const readOne = async (cluster) => {
-                            const held = cluster.fed ? remoteOverviewRef.current[cluster.id] : null;
-                            if (held && (document.hidden || Date.now() - held.at < REMOTE_OVERVIEW_MS)) {
-                                held.guests.forEach(g => allGuests.push(g));
-                                return;
-                            }
+                            const started = Date.now();
                             // NS May 2026 — skip clusters that recently 503'd/timed out until cooldown
                             const failState = clusterFailureRef.current[cluster.id];
                             if (failState && failState.skip_until > Date.now()) {
@@ -20925,6 +20923,14 @@
                                     if (!(said && Array.isArray(said.unread))) bumpBackoff();
                                 }
 
+                                // another site's guest list read lately is used again (REMOTE_GUESTS_MS);
+                                // the status above was read all the same
+                                const held = cluster.fed ? remoteOverviewRef.current[cluster.id] : null;
+                                if (held && (document.hidden || started - held.at < REMOTE_GUESTS_MS)) {
+                                    held.guests.forEach(g => allGuests.push(g));
+                                    return;
+                                }
+
                                 // get vms/cts for the top guests table + topology
                                 const resourcesResp = await authFetch(`${API_URL}/clusters/${cluster.id}/resources`, { timeout: POLL_TIMEOUT_MS });
                                 if (resourcesResp && resourcesResp.ok) {
@@ -20937,7 +20943,7 @@
                                         cluster_name: cluster.display_name || cluster.name
                                     }));
                                     guests.forEach(g => allGuests.push(g));
-                                    if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: Date.now(), guests };
+                                    if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: started, guests };
                                 }
                             } catch (e) {
                                 console.log(`Failed to fetch data for cluster ${cluster.id}:`, e);
