@@ -148,12 +148,13 @@ def test_a_refused_read_shows_the_sentence_of_the_leading_site():
 
 
 def test_the_overview_reads_another_sites_guests_every_third_round():
+    # the status of that cluster is read every round (tests/test_federation_overview_status_current_ui.py)
     dash = _read('web', 'src', 'dashboard.js')
-    assert 'const REMOTE_OVERVIEW_MS = 90000;' in dash
+    assert 'const REMOTE_GUESTS_MS = 80000;' in dash
     read = dash[dash.index('const readOne = async (cluster) => {'):]
-    read = read[:read.index('// NS May 2026')]
-    assert 'document.hidden || Date.now() - held.at < REMOTE_OVERVIEW_MS' in read
-    assert "if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: Date.now(), guests };" in dash
+    read = read[:read.index('// get vms/cts for the top guests table + topology')]
+    assert 'document.hidden || started - held.at < REMOTE_GUESTS_MS' in read
+    assert "if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: started, guests };" in dash
 
 
 def test_the_search_keeps_the_other_sites_matches_when_this_sites_fails():
