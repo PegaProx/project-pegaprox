@@ -7551,9 +7551,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "summary": "Create a backup of a VM",
@@ -7610,9 +7607,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "backup.create"
         ]
       }
     },
@@ -11312,9 +11306,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.clone"
         ]
       }
     },
@@ -11840,9 +11831,6 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "A new disk lands on an OCFS2 datastore at its fill limit, a preallocated one would take it past the limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           },
@@ -11902,9 +11890,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.config"
         ]
       }
     },
@@ -14305,9 +14290,6 @@
           "401": {
             "description": "Not authenticated"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "An OCFS2 datastore with a volume of the guest (or its RAM state) is at its fill limit, or its fill level cannot be read (code OCFS2_FILL_LOCKED)"
           },
@@ -14367,9 +14349,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.snapshot"
         ]
       }
     },
@@ -14388,9 +14367,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -14443,9 +14419,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.snapshot"
         ]
       }
     },
@@ -14464,9 +14437,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -14529,9 +14499,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.snapshot"
         ]
       }
     },
@@ -15918,9 +15885,6 @@
           },
           "401": {
             "description": "Not authenticated"
-          },
-          "403": {
-            "description": "Insufficient permissions"
           }
         },
         "parameters": [
@@ -15965,9 +15929,6 @@
           {
             "sessionId": []
           }
-        ],
-        "x-pegaprox-permissions": [
-          "vm.delete"
         ]
       }
     },

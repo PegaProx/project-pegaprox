@@ -1778,10 +1778,10 @@ def get_vm_backups(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/backups/create', methods=['POST'])
-@require_auth(perms=['backup.create'])
+@require_auth()
 def create_vm_backup(cluster_id, node, vm_type, vmid):
     """Create a backup of a VM
-    
+
     NS: Uses vzdump to create a backup
     """
     ok, err = check_cluster_access(cluster_id)
@@ -1790,9 +1790,17 @@ def create_vm_backup(cluster_id, node, vm_type, vmid):
     manager, error = get_connected_manager(cluster_id)
     if error:
         return error
-    
+
     # MK: Check pool permission for vm.backup
     user = build_authz_user(request.session.get('user', ''), request.session)
+    # MK Dec 2026 - the role needs backup.create on top, as before. An ACL row or a pool grant
+    # carrying vm.backup on this guest is enough without it: it was asked after the role
+    # permission only, and never for an account whose role has none
+    from pegaprox.utils.rbac import has_permission, vm_grant_carries
+    if not (has_permission(user, 'backup.create')
+            or vm_grant_carries(user, cluster_id, vmid, 'vm.backup', vm_type)):
+        return jsonify({'error': 'Permission denied', 'code': 'MISSING_PERMISSION',
+                        'required': 'backup.create'}), 403
     if not user_can_access_vm(user, cluster_id, vmid, 'vm.backup', vm_type):
         return jsonify({'error': 'Permission denied: vm.backup'}), 403
     
@@ -5194,7 +5202,7 @@ def _resize_growth(manager, node, vm_type, vmid, disk, size):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/clone', methods=['POST'])
-@require_auth(perms=['vm.clone'])
+@require_auth()   # vm.clone is the per-VM check's, see create_snapshot_api
 def clone_vm_api(cluster_id, node, vm_type, vmid):
     """Clone a VM or container"""
     # tenant check
@@ -6661,7 +6669,8 @@ def _rng_value(value):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/config', methods=['PUT'])
-@require_auth(perms=['vm.config'])
+# the per-VM check below asks the role and the guest's grants alike (see create_snapshot_api)
+@require_auth()
 def update_vm_config_api(cluster_id, node, vm_type, vmid):
     ok, err = check_cluster_access(cluster_id)
     if not ok:
@@ -8656,7 +8665,10 @@ def get_snapshots_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots', methods=['POST'])
-@require_auth(perms=['vm.snapshot'])
+# MK Dec 2026 - no role permission in front of the per-VM check of the snapshot, config, clone
+# and delete routes: it asks the role and the guest's ACL row and pool grant alike, as on the
+# power routes. A role permission in front kept a grant carrying it from ever being asked.
+@require_auth()
 def create_snapshot_api(cluster_id, node, vm_type, vmid):
     # tenant check
     ok, err = check_cluster_access(cluster_id)
@@ -8700,7 +8712,7 @@ def create_snapshot_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots/<snapname>', methods=['DELETE'])
-@require_auth(perms=['vm.snapshot'])
+@require_auth()
 def delete_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -8727,7 +8739,7 @@ def delete_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>/snapshots/<snapname>/rollback', methods=['POST'])
-@require_auth(perms=['vm.snapshot'])
+@require_auth()
 def rollback_snapshot_api(cluster_id, node, vm_type, vmid, snapname):
     ok, err = check_cluster_access(cluster_id)
     if not ok: return err
@@ -13473,7 +13485,7 @@ def migrate_check_api(cluster_id, node, vm_type, vmid):
 
 
 @bp.route('/api/clusters/<cluster_id>/vms/<node>/<vm_type>/<int:vmid>', methods=['DELETE'])
-@require_auth(perms=['vm.delete'])
+@require_auth()   # vm.delete is the per-VM check's: a pool.admin grant deletes in its pool
 def delete_vm_api(cluster_id, node, vm_type, vmid):
     # tenant check
     ok, err = check_cluster_access(cluster_id)

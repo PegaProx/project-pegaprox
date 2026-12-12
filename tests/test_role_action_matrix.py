@@ -169,28 +169,10 @@ EXPECTED = {
     'vm_delete':         (Y,   Y,   Y,   N,   N,   N,    N,    Y,    N,     N,   N,    N, N, N,   N, N),
 }
 
-_ROLE_GATE = ("the route asks the account's own role for {perm} before the per-VM check, and a "
-              "{role} role has none: the {grant} it holds on the guest is never asked")
-
-
-def _gate(perm, role, grant):
-    return N, _ROLE_GATE.format(perm=perm, role=role, grant=grant)
-
-
-# (action, role): (what the code answers today, why that is not the model)
-KNOWN_GAPS = {
-    ('vm_delete', 'pool_admin'): _gate('vm.delete', 'user', 'pool grant pool.admin'),
-    **{(a, 'pool_viewer'): _gate(perm, 'viewer', f'pool grant {grant}') for a, perm, grant in (
-        ('snapshot_create', 'vm.snapshot', 'vm.snapshot'),
-        ('snapshot_rollback', 'vm.snapshot', 'vm.snapshot'),
-        ('snapshot_delete', 'vm.snapshot', 'vm.snapshot'),
-        ('backup_now', 'backup.create', 'vm.backup'),
-        ('config_write', 'vm.config', 'vm.config'))},
-    **{(a, 'acl_viewer'): _gate(perm, 'viewer', 'ACL row (full VM access)') for a, perm in (
-        ('snapshot_create', 'vm.snapshot'), ('snapshot_rollback', 'vm.snapshot'),
-        ('snapshot_delete', 'vm.snapshot'), ('backup_now', 'backup.create'),
-        ('clone', 'vm.clone'), ('config_write', 'vm.config'))},
-}
+# (action, role): (what the code answers today, why that is not the model). Empty since the
+# listing of /resources, the denials and the role gates in front of the per-VM routes were
+# settled (Dec 2026); a gap found next goes here with its reason.
+KNOWN_GAPS = {}
 
 
 # --- the fake cluster ------------------------------------------------------------------

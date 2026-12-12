@@ -1978,6 +1978,36 @@ def user_can_access_vm(user: dict, cluster_id: str, vmid: int, permission: str =
     return True
 
 
+def vm_grant_carries(user: dict, cluster_id: str, vmid: int, permission: str, vm_type: str = None) -> bool:
+    """Whether an ACL row or a pool grant of the account carries `permission` on this guest,
+    leaving its role aside. For a route whose role permission is another name than the one a
+    grant carries (backup now asks backup.create of the role, a grant carries vm.backup):
+    the grant alone is enough there, as user_can_access_vm lets it be on the guest. The row
+    naming the account decides before the pool, a denial and the token ceiling hold. MK Dec 2026"""
+    if not user or acts_as_admin(user):
+        return False
+    if denied_outright(user, permission) or not _within_token_role(user, permission):
+        return False
+    username = user.get('username', '')
+    acls = get_vm_acls()
+    if acls_unavailable(acls):
+        return False
+    row = (acls.get(cluster_id) or {}).get(str(vmid))
+    if row and acl_grants_user(row, username):
+        if row.get('inherit_role', True):
+            return permission in ACL_INHERITED_VM_PERMISSIONS
+        return permission in (row.get('permissions') or [])
+    try:
+        pool_id = get_vm_pool_cached(cluster_id, vmid, vm_type)
+        if not pool_id:
+            return False
+        perms = _pool_perms_for(cluster_id, username, user.get('groups', [])).get(pool_id) or []
+    except Exception as e:
+        logging.error(f"[POOL-PERM] grant of {username} on {cluster_id}/{vmid} unread: {e}")
+        return False
+    return 'pool.admin' in perms or permission in perms
+
+
 def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
     """user_can_access_vm for many guests of one cluster. Returns allowed(vmid, vm_type=None),
     which gives that function's answer for each guest (allowed.everything, where it is set:
