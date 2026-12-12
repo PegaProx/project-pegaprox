@@ -701,7 +701,10 @@
             useEffect(() => {
                 if (initRef.current || !containerRef.current) return;
                 initRef.current = true;
-                let term = null, ws = null, fitAddon = null, cleanup = false;
+                // LW Dec 2026 - closed means closed: the resize listener goes with the terminal (each
+                // closed one kept its listener, the disposed xterm and its scrollback until a reload),
+                // and a terminal closed while it still connects opens no socket afterwards
+                let term = null, ws = null, fitAddon = null, cleanup = false, handleResize = null;
 
                 const _airGap = (() => {
                     try { return localStorage.getItem('pegaprox-air-gap') === '1'; }
@@ -786,10 +789,12 @@
                             termInfo = await r.json();
                             if (!termInfo.success) throw new Error(termInfo.error || 'termproxy failed');
                         } catch (e) {
+                            if (cleanup) return;
                             term.write(`\r\n\x1b[31mFailed to get termproxy ticket: ${e.message}\x1b[0m\r\n`);
                             setStatus('error');
                             return;
                         }
+                        if (cleanup) return;
 
                         // Step 2: get short-lived WS token (avoids leaking session in URL)
                         let wsToken = '';
@@ -800,6 +805,7 @@
                             });
                             if (r.ok) wsToken = (await r.json()).token;
                         } catch (_) {}
+                        if (cleanup) return;
 
                         // Step 3: open the WS on the page's own address. LW Nov 2026 - the
                         // terminal used to live on the SSH console server at port+2 only, so a
@@ -876,7 +882,7 @@
                         term.onData((d) => {
                             if (ws.readyState === WebSocket.OPEN) ws.send(d);
                         });
-                        const handleResize = () => {
+                        handleResize = () => {
                             if (!fitAddon) return;
                             fitAddon.fit();
                             if (ws.readyState === WebSocket.OPEN) {
@@ -892,6 +898,8 @@
                 start();
                 return () => {
                     cleanup = true;
+                    if (handleResize) window.removeEventListener('resize', handleResize);
+                    handleResize = null;
                     if (ws) try { ws.close(); } catch (_) {}
                     if (term) try { term.dispose(); } catch (_) {}
                 };
