@@ -887,7 +887,7 @@ def test_the_classic_library_stays_for_every_other_layout():
             ": t('bpNavTab'), icon: Icons.Package },") in dash
     mount = dash.index('<TemplatesLibraryTab\n')
     assert dash[dash.rindex('{automationSubTab', 0, mount):mount].startswith(
-        "{automationSubTab === 'templates' && !isCorpRedesigned && (")
+        "{automationSubTab === 'templates' && !isCorpRedesigned && !selectedCluster?.fed && (")
     assert len(re.findall(r'<TemplatesLibraryTab\b', dash)) == 1
     assert "isAdmin={isAdmin} nav={crTaskNav} />" in dash[dash.index('<CrBlueprintsTab '):]
 
