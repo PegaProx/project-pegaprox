@@ -33,7 +33,6 @@ def _ids(db):
 def test_the_daily_cleanup_removes_what_ended_before_the_retention(db, monkeypatch):
     monkeypatch.setattr(A, '_INCIDENT_SLICE', 2, raising=False)
     monkeypatch.setattr(A, '_last_audit_cleanup_at', 0.0)
-    monkeypatch.setattr(A.time, 'sleep', lambda s: None)
     db.save_server_setting('audit_retention_days', 60)
     for k in range(5):
         _incident(db, f'old{k}', triggered_days=100, resolved_days=90)     # ended 90 days ago
