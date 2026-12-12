@@ -1,0 +1,83 @@
+# Upgrade test of the container path: the released image first, with an admin, users, an API
+# token and an account on a layout, then the image to test on the same volumes. Started by hand
+# before a release (Actions > Docker upgrade test > Run workflow); it pushes nothing.
+# NS Dec 2026
+name: Docker upgrade test
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_image:
+        description: 'image of the release users run today'
+        default: 'pegaprox/pegaprox:1.5.1'
+        required: true
+      new_image:
+        description: 'image to upgrade to'
+        default: 'ghcr.io/pegaprox/pegaprox-testing:latest'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OLD_IMAGE: ${{ inputs.old_image }}
+      NEW_IMAGE: ${{ inputs.new_image }}
+      PW: 'Upgr4de-Check-2026!'
+      U: https://127.0.0.1:5000
+    steps:
+      - name: Image names
+        run: |
+          set -eu
+          # only plain image references reach the shell below
+          for img in "$OLD_IMAGE" "$NEW_IMAGE"; do
+            echo "$img" | grep -Eq '^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$' || { echo "not an image reference: $img"; exit 1; }
+          done
+          docker volume create ppcfg >/dev/null
+          docker volume create pplogs >/dev/null
+
+      - name: The released image, with data
+        run: |
+          set -eu
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$OLD_IMAGE"
+          for i in $(seq 1 90); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && break; sleep 2; done
+          curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" | tee /tmp/setup.json
+          curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w 'login %{http_code}\n'
+          for u in viewer1:viewer corpuser:user; do
+            curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/users" -d "{\"username\":\"${u%%:*}\",\"password\":\"$PW\",\"role\":\"${u##*:}\"}" -o /dev/null -w "user ${u%%:*} %{http_code}\n"
+          done
+          curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/auth/tokens" -d '{"name":"upgrade-check","expires_in_days":1}' | jq -r '.token // empty' > /tmp/token
+          test -s /tmp/token
+          curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
+          curl -sk -b /tmp/cj2 "${H[@]}" -X PUT "$U/api/user/preferences" -d '{"ui_layout":"corporate","layout_chosen":true}' -o /dev/null -w 'layout %{http_code}\n'
+          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users // .)[] | [.username, .role]] | sort' > /tmp/users-before.json
+          cat /tmp/users-before.json
+          docker stop -t 30 pp && docker rm pp
+
+      - name: The image to test, on the same volumes
+        run: |
+          set -eu
+          H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
+          docker run -d --name pp -p 127.0.0.1:5000:5000 -v ppcfg:/app/config -v pplogs:/app/logs "$NEW_IMAGE"
+          ok=no
+          for i in $(seq 1 120); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { ok=yes; break; }; sleep 2; done
+          if [ "$ok" != yes ]; then docker ps -a; docker logs pp | tail -80; exit 1; fi
+          code=$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')
+          echo "admin login after the upgrade: $code"; test "$code" = 200
+          curl -sk -b /tmp/cj "${H[@]}" "$U/api/users" | jq -c '[(.users // .)[] | [.username, .role]] | sort' > /tmp/users-after.json
+          diff /tmp/users-before.json /tmp/users-after.json && echo 'users unchanged'
+          code=$(curl -sk "${H[@]}" -H "Authorization: Bearer $(cat /tmp/token)" "$U/api/clusters" -o /dev/null -w '%{http_code}')
+          echo "API token after the upgrade: $code"; test "$code" = 200
+          curl -sk -c /tmp/cj2 "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"corpuser\",\"password\":\"$PW\"}" -o /dev/null
+          lay=$(curl -sk -b /tmp/cj2 "${H[@]}" "$U/api/user/preferences" | jq -r '.ui_layout')
+          echo "layout of the account on classic Corporate: $lay"
+          tb=$(docker logs pp 2>&1 | grep -ciE 'traceback|migration failed' || true)
+          echo "tracebacks in the log: $tb"; test "$tb" = 0
+
+      - name: Logs
+        if: always()
+        run: docker logs pp 2>&1 | tail -150 || true

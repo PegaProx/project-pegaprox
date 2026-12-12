@@ -61,6 +61,7 @@
       "sbom.yml"
     ],
     "others": {
+      "docker-upgrade-test.yml": "starts the released and the tested image on the same volumes by hand, publishes nothing",
       "image-catalog-check.yml": "HEADs the cloud-init image URLs, publishes nothing",
       "issue-validator.yml": "labels and closes incomplete issues",
       "pr-target-guard.yml": "moves PRs from main to Testing",
