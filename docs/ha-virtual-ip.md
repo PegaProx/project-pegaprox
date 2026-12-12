@@ -25,10 +25,15 @@ connection the host opens, still accepted as a destination) and with a finite li
 renews while it holds the address. A process that dies, hangs or is stopped loses the
 address to the kernel when that lifetime runs out, whatever else happens. Before every
 claim it asks the link whether anyone answers for the address (an ARP probe from
-`0.0.0.0`, or a duplicate address detection solicitation), and after the claim it
+`0.0.0.0`, or a duplicate address detection solicitation). Another host that probes for
+the same address at the same moment is heard too: of the two, the one with the lower MAC
+goes on, the other asks again a few seconds later and finds it taken. After the claim it
 announces the move (gratuitous ARP, unsolicited neighbour advertisements) at once, after
 1 s and after 3 s. It announces again every 60 s (10 to 600, set on the leader), each time
-after a probe of its own address that finds nobody else.
+after a probe of its own address that finds nobody else. Apart from that it asks for its
+own address every 10 s, the first time 4 s after the claim: a second holder shows within
+seconds, whatever the announcement interval is. Its other interfaces on the same link,
+which answer for every address of the host, are never taken for another holder.
 
 PegaProx does all of this itself, in Python: no `ip` binary, no keepalived, no new
 package.
@@ -139,20 +144,24 @@ page shows each member as ready once it runs with the capabilities.
 The Virtual IP card on the leader's HA page: the IPv4 and/or IPv6 address, the DNS name
 that points at it (optional, for the certificate check), how often the holder announces
 it again, and per member the interface (automatic picks the one interface in a subnet
-with the address; with several, the route decides, or name one). **Check** runs every
+with the address; with several, the main routing table decides and the address stays on
+the one it went on while that one is still in the subnet, or name one). **Check** runs every
 check and saves nothing; **Save** wants your password. What blocks:
 
 | code | what |
 |---|---|
-| `VIP_IS_MEMBER` | the address is a member's own, the witness's, or configured on the leader already |
-| `VIP_IN_USE` | another host answers for it (the leader probed it just now) |
+| `VIP_IS_MEMBER` | the address is a member's own (in its URL, on one of its interfaces, or answered by its host without being a virtual IP it holds), the witness's, or configured on the leader already |
+| `VIP_IN_USE` | another host answers for it (the leader probed it just now), or it is the default gateway of a member |
 | `VIP_NOWHERE` | no instance that may lead could hold it |
 
 What you confirm: `VIP_NOT_HERE` (the leader itself cannot hold it now),
 `VIP_NOT_EVERYWHERE` (a member that may lead cannot, with the reason),
 `VIP_OLD_RELEASE` (a member on a release without the virtual IP), `VIP_STALE_HOLDER`
-(a member still answers for it). What is only said: `VIP_PORTS_DIFFER`,
-`VIP_NOT_LISTENING`, `VIP_CERT`, `VIP_DNS`, `VIP_ARP_FLUX`.
+(a member still holds it as its virtual IP, an old active in manual mode), `VIP_ARP_FLUX`
+(a member with other interfaces that are up and answer ARP for the address with their own
+MAC: a client on their network may send its traffic there; set
+`net.ipv4.conf.all.arp_ignore=1` and `net.ipv4.conf.all.arp_announce=2` on that host).
+What is only said: `VIP_PORTS_DIFFER`, `VIP_NOT_LISTENING`, `VIP_CERT`, `VIP_DNS`.
 
 The same over the API (an admin's browser session and the password; an API token cannot
 set it): `PUT /api/ha/vip` with `{"enabled": true, "v4": "192.0.2.100", "v6": "",
@@ -188,10 +197,13 @@ optional.
   VM or container.
 - **Switch port security, dynamic ARP inspection**: allow the address on every member's
   port.
-- The standbys on the address's network probe it every 30 s (from `0.0.0.0`, which
-  changes no cache) and report who answered. When they hear nothing for 2 minutes while
-  the leader holds it, the leader raises `ha_vip_unreachable`: that is what such a filter
-  looks like.
+- The standbys on the address's network ask for it every 30 s (a plain ARP request or
+  neighbour solicitation from their own address, no probe a claim would take for a rival)
+  and report who answered. When they hear nothing for 2 minutes while the leader holds
+  it, the leader raises `ha_vip_unreachable`: that is what such a filter looks like. When
+  one of them hears another host next to the leader, the leader asks for the address
+  itself at once: a conflict if the other still answers, else it announces it again, so
+  the caches the other moved come back.
 
 ## Check it
 
@@ -218,7 +230,7 @@ optional.
 | `standby` | not the instance that leads | nothing |
 | `waiting` | automatic mode, the takeover wait, or the lease could not be confirmed | it takes the address once it acts |
 | `probing` | asking the link who answers | a few seconds |
-| `in_use` | another host answers (named, with the member it belongs to) | find that host; in manual mode, the old active gives it up once it hears of the promotion |
+| `in_use` | another host answers (named by its MAC and the member it belongs to, also an old active that is cut off from the group; "not reported by any member" for a host outside it) | find that host; in manual mode, the old active gives it up once it hears of the promotion |
 | `held` | holds it | - |
 | `conflict` | holds it and another host answers too | see the alert; manual mode looks at the group, the older active steps down |
 | `no_privileges` | the process lacks a capability | the line of its install path above, then a restart |
@@ -237,14 +249,23 @@ within seconds, says so (`ha.vip_lost`) and takes it again through the probe.
 A VM paused by its hypervisor freezes every clock inside it, and nothing inside can see
 the pause. While paused it answers nothing, so the next leader's probe hears nobody and
 it takes the address. When the paused VM is resumed later it still believes its lease
-and its address: it never announces again (an announcement wants a renewal round that
-started after it fell due, and none comes back), its next renewal round hears of the
-newer leader and it steps down, and a probe of either side sees the other (the lease
-holder confirms its lease and takes the caches back, the other lets go at once). It
-answers for at most a renewal round and its timeout after the resume (about 6 s at a
-lease of 20 s), never more than the lifetime left at the pause plus the kernel's
-lateness (about 11 s). Every write it would make meanwhile is refused: it holds no lease
-a majority confirms.
+and its address: PegaProx there never announces it again (an announcement wants a
+renewal round that started after it fell due, and none comes back), its next renewal
+round hears of the newer leader and it steps down, and a probe of either side sees the
+other (the lease holder confirms its lease and takes the caches back, the other lets go
+at once). It answers for at most a renewal round and its timeout after the resume (about
+6 s at a lease of 20 s), never more than the lifetime left at the pause plus the
+kernel's lateness (about 11 s). Every write it would make meanwhile is refused: it holds
+no lease a majority confirms.
+
+Its kernel, though, announces every address it has on its own when the VM is resumed
+from a saved state or after a live migration (and when a bond fails over), without
+PegaProx: switches and neighbours move the address to its MAC for those seconds. The
+leader asks for its own address every 10 s, and the standbys that look at it report two
+answers; either way it confirms its lease and announces again, also once the other has
+let go. Should the other have let go before anyone asked, the caches point at its MAC
+until the leader's next announcement: keep the announcement interval short where VMs are
+hibernated or migrated with long pauses.
 
 A host that suspends (bare metal) has the same story with one difference: the lease
 clock runs through the suspend and the kernel lifetime does not. On resume the lease is
@@ -275,5 +296,6 @@ kernel keeps it for the rest of its lifetime (at most 10 s at a lease of 20 s).
 ## Security
 
 `CAP_NET_RAW` lets a process send any frame on the host's links, `CAP_NET_ADMIN` lets it
-change the host's addresses. Both are opt-in for that reason, see
-[SECURITY.md](SECURITY.md#8-the-capabilities-of-the-virtual-ip).
+change the host's addresses. Both are opt-in for that reason. PegaProx keeps them to
+itself: the programs it starts (ssh, scp, qemu-img, pip during an update) do not get
+them, see [SECURITY.md](SECURITY.md#8-the-capabilities-of-the-virtual-ip).

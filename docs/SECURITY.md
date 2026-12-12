@@ -575,6 +575,12 @@ address:
   `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file.
 - RPM: runs as root and has both already.
 
+Both arrive as ambient capabilities, which every program a process starts would inherit.
+PegaProx takes the two out of its ambient set at its start, before its first thread: the
+process keeps them, and the programs it starts (ssh, sshpass, scp, ipmitool, qemu-img on
+an import, pip during an update) get neither of them, only `CAP_NET_BIND_SERVICE` as
+before. Its own restart in place (an `execv`) hands them on right before the exec.
+
 PegaProx checks them by trying (an address change on interface 0, which no host has, and
 opening an `AF_PACKET` socket), never by reading capability bits, so a container's own
 namespace counts as it should. It only ever changes the one address of the group, and

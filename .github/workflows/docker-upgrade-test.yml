@@ -112,9 +112,10 @@ jobs:
   # capabilities added, setpriv as the entrypoint). The process must run as pegaprox with
   # exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE, no new privileges, and keep them over its
   # own restart in place; the app must see both, and ha_vip_net must work on the container's
-  # interface. The default bridge is enough for that: the container's network namespace is its
-  # own. Should setpriv not keep the capabilities over the change of user, this job is where it
-  # shows, and the override needs another way to start
+  # interface. Only NET_BIND_SERVICE stays ambient in every thread of it, so the programs it
+  # starts get neither of the two. The default bridge is enough for that: the container's
+  # network namespace is its own. Should setpriv not keep the capabilities over the change of
+  # user, this job is where it shows, and the override needs another way to start
   vip-override:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -166,9 +167,13 @@ jobs:
             echo "$st" | grep -E '^(Name|Uid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs)'
             want_uid=$(docker exec ppvip id -u pegaprox)
             echo "$st" | grep -Eq "^Uid:[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]+$want_uid[[:space:]]" || { echo 'not the pegaprox user'; exit 1; }
-            for set in CapAmb CapEff CapBnd; do
+            for set in CapEff CapBnd; do
               echo "$st" | grep -Eq "^$set:[[:space:]]+0000000000003400$" || { echo "$set is not net_admin, net_raw, net_bind_service"; exit 1; }
             done
+            # what a program it starts inherits: NET_BIND_SERVICE as before, never the two
+            amb=$(docker exec ppvip sh -c 'grep -h "^CapAmb:" /proc/1/task/*/status' | awk '{print $2}' | sort -u)
+            echo "CapAmb of its threads: $amb"
+            test "$amb" = 0000000000000400 || { echo 'a thread hands NET_ADMIN or NET_RAW to its children'; exit 1; }
             echo "$st" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || { echo 'new privileges are not off'; exit 1; }
             echo "$st" | grep -Eq '^Name:[[:space:]]+python' || { echo 'PID 1 is not PegaProx'; exit 1; }
           }
