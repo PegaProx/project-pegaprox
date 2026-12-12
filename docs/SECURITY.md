@@ -572,14 +572,22 @@ address:
   `systemctl daemon-reload`, restart PegaProx.
 - Docker: `docker-compose.vip.yml` (host network, the container starts as root and
   `setpriv` drops to the `pegaprox` user with exactly `NET_ADMIN`, `NET_RAW` and
-  `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file.
+  `NET_BIND_SERVICE`, no new privileges). Taking it away: start without that file. The
+  container's user is root under it, so Docker runs the health check and every
+  `docker exec` as root with the two capabilities added: the override's own health
+  check drops to `pegaprox` with no capability and no new privileges before it asks
+  `/api/health` (the image's would run code from `/app`, which `pegaprox` owns, as root).
+  A shell in the container is `docker exec -u pegaprox`.
 - RPM: runs as root and has both already.
 
-Both arrive as ambient capabilities, which every program a process starts would inherit.
-PegaProx takes the two out of its ambient set at its start, before its first thread: the
-process keeps them, and the programs it starts (ssh, sshpass, scp, ipmitool, qemu-img on
-an import, pip during an update) get neither of them, only `CAP_NET_BIND_SERVICE` as
-before. Its own restart in place (an `execv`) hands them on right before the exec.
+Under the drop-in and the compose override both arrive as ambient capabilities, which
+every program a process starts would inherit. PegaProx takes the two out of its ambient
+set at its start, before its first thread: the process keeps them, and the programs it
+starts (ssh, sshpass, scp, ipmitool, qemu-img on an import, pip during an update) get
+neither of them, only `CAP_NET_BIND_SERVICE` as before. Its own restart in place (an
+`execv`) hands them on right before the exec. Under RPM PegaProx runs as root, and so do
+the programs it starts, as before the virtual IP: holding the two back changes nothing
+there.
 
 PegaProx checks them by trying (an address change on interface 0, which no host has, and
 opening an `AF_PACKET` socket), never by reading capability bits, so a container's own

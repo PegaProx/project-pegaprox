@@ -12,6 +12,12 @@
 # exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE and no new privileges; the volumes keep
 # their owner. `docker compose pull` and `up -d` with both files keep all of it.
 # Without this file the container runs as before and holds no virtual IP.
+#
+# Docker runs a health check and `docker exec` as the user of the container, root here,
+# with the two capabilities. The image's check would run Python from /app, which belongs
+# to pegaprox, as root: the one below drops to pegaprox with no capability at all and no
+# new privileges first, the way the entrypoint does, and asks /api/health only. Its
+# interval, timeout, start period and retries are the image's.
 
 services:
   pegaprox:
@@ -33,3 +39,19 @@ services:
       - --
       - python3
       - pegaprox_multi_cluster.py
+    healthcheck:
+      test:
+        - CMD
+        - setpriv
+        - --reuid=pegaprox
+        - --regid=pegaprox
+        - --init-groups
+        - --inh-caps=-all
+        - --ambient-caps=-all
+        - --bounding-set=-all
+        - --no-new-privs
+        - --
+        - python3
+        - -I
+        - -c
+        - "import os, ssl, sys, urllib.request\nproxy = os.environ.get('PEGAPROX_BEHIND_PROXY', '').lower() in ('1', 'true', 'yes')\nfor scheme in (('http', 'https') if proxy else ('https', 'http')):\n    try:\n        urllib.request.urlopen(scheme + '://127.0.0.1:5000/api/health', timeout=4, context=ssl._create_unverified_context() if scheme == 'https' else None)\n        sys.exit(0)\n    except Exception:\n        pass\nsys.exit(1)"

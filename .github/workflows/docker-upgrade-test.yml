@@ -113,7 +113,8 @@ jobs:
   # exactly NET_ADMIN, NET_RAW and NET_BIND_SERVICE, no new privileges, and keep them over its
   # own restart in place; the app must see both, and ha_vip_net must work on the container's
   # interface. Only NET_BIND_SERVICE stays ambient in every thread of it, so the programs it
-  # starts get neither of the two. The default bridge is enough for that: the container's
+  # starts get neither of the two. The health check of the override, which Docker runs as
+  # root like `docker exec`, answers and runs as pegaprox with no capability at all. The default bridge is enough for that: the container's
   # network namespace is its own. Should setpriv not keep the capabilities over the change of
   # user, this job is where it shows, and the override needs another way to start
   vip-override:
@@ -180,15 +181,65 @@ jobs:
           check
           H=(-H 'X-Requested-With: XMLHttpRequest' -H "Origin: $U" -H 'Content-Type: application/json')
           curl -sk "${H[@]}" -X POST "$U/api/auth/setup" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null
-          curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w 'login %{http_code}\n'
+          code=$(curl -sk -c /tmp/cj "${H[@]}" -X POST "$U/api/auth/login" -d "{\"username\":\"admin\",\"password\":\"$PW\"}" -o /dev/null -w '%{http_code}')
+          echo "login $code"
+          test "$code" = 200
           # what the app itself finds when it tries (ha_vip_net.privileges)
           priv=$(curl -sk -b /tmp/cj "${H[@]}" "$U/api/ha/status" | jq -c '.vip.privileges | {net_admin, net_raw, install}')
           echo "the app: $priv"; test "$priv" = '{"net_admin":true,"net_raw":true,"install":"docker"}'
-          # its own restart in place (execv, the same PID 1) keeps them
-          curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/settings/server/restart" -d '{}' -o /dev/null -w 'restart %{http_code}\n'
-          sleep 5
-          for i in $(seq 1 60); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && break; sleep 2; done
+          # its own restart in place (execv, the same PID 1) keeps them. The request has to be
+          # taken, and the old process has to go before the check runs again: the health
+          # endpoint fails while the new one starts (its port is closed then), and answers
+          # once it is up. Its prints are no marker, an exec drops what stdout had not written
+          code=$(curl -sk -b /tmp/cj "${H[@]}" -X POST "$U/api/settings/server/restart" -d '{}' -o /tmp/rs -w '%{http_code}')
+          echo "restart $code: $(cat /tmp/rs)"
+          test "$code" = 200
+          jq -e '.success == true' /tmp/rs >/dev/null
+          down=no
+          for i in $(seq 1 60); do
+            [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] || { down=yes; break; }
+            sleep 0.5
+          done
+          if [ "$down" != yes ]; then echo 'the process never went away: no restart happened'; docker logs ppvip 2>&1 | tail -80; exit 1; fi
+          up=no
+          for i in $(seq 1 120); do [ "$(curl -sk -o /dev/null -w '%{http_code}' "$U/api/health")" = 200 ] && { up=yes; break; }; sleep 1; done
+          if [ "$up" != yes ]; then echo 'it did not come back after its restart'; docker logs ppvip 2>&1 | tail -80; exit 1; fi
           check
+
+      - name: The health check of the override runs as pegaprox with no capability
+        run: |
+          set -eu
+          # its argv as the override writes it; an item in double quotes is a JSON string
+          python3 - <<'PY'
+          import json
+          lines = open('docker-compose.vip.yml').read().splitlines()
+          at = next(i for i, line in enumerate(lines) if line.strip() == 'healthcheck:')
+          at = next(i for i in range(at, len(lines)) if lines[i].strip() == 'test:')
+          out = []
+          for line in lines[at + 1:]:
+              if not line.startswith('        - '):
+                  break
+              item = line[10:]
+              out.append(json.loads(item) if item.startswith('"') else item)
+          assert out[:2] == ['CMD', 'setpriv'], out[:2]
+          argv = out[1:]
+          with open('/tmp/hc', 'w') as fh:
+              fh.write('\0'.join(argv) + '\0')
+          with open('/tmp/hcpre', 'w') as fh:
+              fh.write('\0'.join(argv[:argv.index('--') + 1]) + '\0')
+          PY
+          mapfile -d '' -t argv < /tmp/hc
+          mapfile -d '' -t pre < /tmp/hcpre
+          # docker exec is root here, as the health check is under user 0:0
+          docker exec ppvip "${argv[@]}" || { echo 'the health check of the override fails'; exit 1; }
+          got=$(docker exec ppvip "${pre[@]}" sh -c 'id -u; grep -E "^(CapPrm|CapEff|CapAmb|NoNewPrivs):" /proc/self/status')
+          echo "$got"
+          want_uid=$(docker exec ppvip id -u pegaprox)
+          test "$(echo "$got" | head -1)" = "$want_uid" || { echo 'the health check does not run as pegaprox'; exit 1; }
+          for set in CapPrm CapEff CapAmb; do
+            echo "$got" | grep -Eq "^$set:[[:space:]]+0000000000000000$" || { echo "the health check keeps a capability in $set"; exit 1; }
+          done
+          echo "$got" | grep -Eq '^NoNewPrivs:[[:space:]]+1$' || { echo 'the health check may gain privileges'; exit 1; }
 
       - name: ha_vip_net on the container's interface
         run: |

@@ -130,14 +130,24 @@ the LAN), starts it as root with the two capabilities added, and `setpriv` hands
 process to the `pegaprox` user keeping exactly `NET_ADMIN`, `NET_RAW` and
 `NET_BIND_SERVICE`. The volumes keep their owner. `docker compose pull` and `up -d` with
 the same two files keep it. In host networking the container listens on the host's port
-5000 directly (the `ports:` lines do not apply).
+5000 directly (the `ports:` lines do not apply). It needs Docker Compose 2.18 or newer:
+the override drops the ports of `docker-compose.yml` with `!reset`, which an older one
+refuses with a YAML tag error (`docker compose version` says which one you have). `up -d`
+recreates the container, which is its restart (step 2).
+
+The container's user is root under the override, so Docker runs its health check and
+every `docker exec` as root with the two capabilities. The override's health check drops
+to `pegaprox` with no capability and no new privileges before it asks `/api/health`;
+for a shell in the container, use `docker exec -u pegaprox`.
 
 ### 2. Restart, members first
 
 `sudo systemctl restart pegaprox` on every member, the leader last: in automatic mode
 with **Make leader** to a member that is ready, in manual mode at a quiet moment (the
-restart button in the settings, which is a planned restart in automatic mode). The HA
-page shows each member as ready once it runs with the capabilities.
+restart button in the settings, which is a planned restart in automatic mode). Docker:
+the `up -d` of step 1 recreates the container, which is the restart there, so run it on
+the leader last in the same way. RPM: nothing to restart. The HA page shows each member
+as ready for a virtual IP once it runs with the capabilities.
 
 ### 3. The address, on the leader
 
@@ -155,7 +165,10 @@ check and saves nothing; **Save** wants your password. What blocks:
 | `VIP_NOWHERE` | no instance that may lead could hold it |
 
 What you confirm: `VIP_NOT_HERE` (the leader itself cannot hold it now),
-`VIP_NOT_EVERYWHERE` (a member that may lead cannot, with the reason),
+`VIP_NOT_EVERYWHERE` (a member that may lead cannot, with the reason, or has several
+interfaces in the subnet and none named, where its routing table chooses at runtime),
+`VIP_NOT_PROBED` (the leader's probe of the address failed, so whether another host
+answers for it is not known),
 `VIP_OLD_RELEASE` (a member on a release without the virtual IP), `VIP_STALE_HOLDER`
 (a member still holds it as its virtual IP, an old active in manual mode), `VIP_ARP_FLUX`
 (a member with other interfaces that are up and answer ARP for the address with their own
@@ -166,8 +179,11 @@ What is only said: `VIP_PORTS_DIFFER`, `VIP_NOT_LISTENING`, `VIP_CERT`, `VIP_DNS
 The same over the API (an admin's browser session and the password; an API token cannot
 set it): `PUT /api/ha/vip` with `{"enabled": true, "v4": "192.0.2.100", "v6": "",
 "hostname": "pegaprox.example.com", "announce_s": 60, "interfaces": {"<instance id>":
-"ens18"}, "accept": [], "dry_run": false, "user_password": "..."}`; every key is
-optional.
+"ens18"}, "accept": [], "dry_run": false, "user_password": "..."}`; every key but
+`user_password` is optional, and one left out keeps what the group holds (a dry run needs
+no password, and a sign-in through OIDC within the last 10 minutes stands in for it). A
+save that another admin's save overtook while it was checked is refused with 409
+`HA_VIP_CHANGED`: check again.
 
 ### 4. Name, certificate, port
 
@@ -275,7 +291,9 @@ kernel keeps it for the rest of its lifetime (at most 10 s at a lease of 20 s).
 ## Switch it off
 
 - On the leader: switch the card off (the addresses stay set for later) or clear both
-  addresses. Every member gives the address up within a second.
+  addresses. The leader, the only one that holds it, gives it up at once. An old active
+  cut off from the group in manual mode lets go once it hears of the change: stop it
+  first if the address is to be used elsewhere.
 - Take the capabilities away, if you like: `sudo rm /etc/systemd/system/pegaprox.service.d/60-virtual-ip.conf && sudo systemctl daemon-reload && sudo systemctl restart pegaprox`,
   or start the container without `docker-compose.vip.yml` again.
 
@@ -296,6 +314,10 @@ kernel keeps it for the rest of its lifetime (at most 10 s at a lease of 20 s).
 ## Security
 
 `CAP_NET_RAW` lets a process send any frame on the host's links, `CAP_NET_ADMIN` lets it
-change the host's addresses. Both are opt-in for that reason. PegaProx keeps them to
-itself: the programs it starts (ssh, scp, qemu-img, pip during an update) do not get
-them, see [SECURITY.md](SECURITY.md#8-the-capabilities-of-the-virtual-ip).
+change the host's addresses. Both are opt-in for that reason. Under the drop-in and the
+compose override PegaProx keeps them to itself: the programs it starts (ssh, scp,
+qemu-img, pip during an update) do not get them, see
+[SECURITY.md](SECURITY.md#8-the-capabilities-of-the-virtual-ip). An RPM install runs
+PegaProx as root, where it and the programs it starts hold every capability, as before
+the virtual IP. Under the compose override `docker exec` is root with the two
+capabilities (the container's user is); the health check of the override is not.
