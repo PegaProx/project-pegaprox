@@ -18,7 +18,7 @@ from pegaprox.globals import (
     cluster_managers, active_sessions, users_db,
     task_pegaprox_users_cache, task_pegaprox_users_lock,
 )
-from pegaprox.core.db import get_db
+from pegaprox.core.db import get_db, current_ui_layout
 from pegaprox.models.permissions import ROLE_ADMIN
 from pegaprox.utils.rbac import acts_as_admin
 
@@ -333,9 +333,9 @@ def save_server_settings(settings):
 
 # The layouts and languages an admin can pin for everyone (#1189, #1167). The languages are
 # the ones the UI ships, SUPPORTED_LANGS in web/src/contexts.js.
-# MK Nov 2026 - corporate-redesigned can be pinned as well. A corporate lock still means the
-# classic Corporate, which is frozen, so without it nobody could be given the redesign
-UI_LAYOUT_LOCKS = ('modern', 'corporate', 'corporate-redesigned', 'cloud')
+# MK Dec 2026 - classic Corporate is gone with 1.6. A save that still names 'corporate' (an
+# older page, a script) pins the redesign, and a stored one reads as that (current_ui_layout)
+UI_LAYOUT_LOCKS = ('modern', 'corporate-redesigned', 'cloud')
 UI_LANGUAGE_LOCKS = ('de', 'en', 'it', 'fr', 'es', 'pt', 'ko', 'zh', 'pl', 'ru')
 UI_LOCKED = 'UI_LOCKED'
 
@@ -367,9 +367,12 @@ def apply_ui_lock(source, settings):
         if key not in source:
             continue
         value = source.get(key)
-        if not isinstance(value, str) or value.strip() not in ('',) + allowed:
+        value = value.strip() if isinstance(value, str) else None
+        if key == 'ui_layout_lock':
+            value = current_ui_layout(value)
+        if value is None or value not in ('',) + allowed:
             return '', f"{key} is empty or one of {', '.join(allowed)}"
-        changes[key] = value.strip()
+        changes[key] = value
     if 'ui_lock_admins' in source:
         flag = _checkbox(source.get('ui_lock_admins'))
         if flag is None:
@@ -394,10 +397,10 @@ def ui_lock(settings=None):
     """The lock as GET /api/interface/lock hands it out: {'layout', 'language', 'admins'}.
 
     A stored value outside the lists counts as no lock, as a restored or hand-edited
-    config can bring one."""
+    config can bring one. A stored 'corporate' pins the redesign."""
     if settings is None:
         settings = load_server_settings()
-    layout = settings.get('ui_layout_lock')
+    layout = current_ui_layout(settings.get('ui_layout_lock'))
     language = settings.get('ui_language_lock')
     layout = layout if isinstance(layout, str) and layout in UI_LAYOUT_LOCKS else ''
     language = language if isinstance(language, str) and language in UI_LANGUAGE_LOCKS else ''

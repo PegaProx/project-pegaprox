@@ -46,6 +46,17 @@ DEFAULT_TENANT_ID = 'default'
 # how long a clusters.fed_owner column that could not be added is not tried again
 FED_OWNER_RETRY_SECONDS = 60
 
+# MK Dec 2026 - classic Corporate is gone with 1.6. Its accounts and an interface lock on it
+# move to Corporate Redesigned, the skin it carried (retire_classic_corporate). A row or a
+# setting that still says 'corporate' (a backup restored later, a standby that has not had
+# the next sync yet) is read as the redesign, so the old value never reaches a browser
+RETIRED_UI_LAYOUTS = {'corporate': 'corporate-redesigned'}
+
+
+def current_ui_layout(value):
+    """The layout a stored or requested ui_layout means today."""
+    return RETIRED_UI_LAYOUTS.get(value, value) if isinstance(value, str) else value
+
 # Options of a run started by hand that a rolling update schedule carries too, added in
 # place; a schedule saved before them gets the safe value of the default
 UPDATE_SCHEDULE_RUN_COLUMNS = (
@@ -1558,7 +1569,7 @@ class PegaProxDB:
 
         except Exception as e:
             logging.error(f"Error checking users schema: {e}")
-        
+
         # Schema migration for clusters table - add group_id
         try:
             cursor.execute("PRAGMA table_info(clusters)")
@@ -3335,6 +3346,30 @@ class PegaProxDB:
 
         conn.commit()
         logging.info("DB schema initialized")
+
+    def retire_classic_corporate(self):
+        """Every account on classic Corporate and an interface lock on it go to Corporate
+        Redesigned. main() runs it on each start and it finds nothing the second time.
+
+        Only where ha.is_active(), which main() asks after the boot checks read the state file:
+        the rows a standby holds are the active's, and a change made there would be kept as one
+        not carried over at the next sync. It reads them as the redesign until the active hands
+        out its own, moved by this step (current_ui_layout). Never raises."""
+        try:
+            cursor = self.conn.cursor()
+            moved = cursor.execute("UPDATE users SET ui_layout = 'corporate-redesigned' "
+                                   "WHERE ui_layout = 'corporate'").rowcount
+            # save_server_setting stores JSON, a restored or hand-made row can be the bare word
+            pinned = cursor.execute("UPDATE server_settings SET value = ? WHERE key = 'ui_layout_lock' "
+                                    "AND value IN (?, 'corporate')",
+                                    (json.dumps('corporate-redesigned'), json.dumps('corporate'))).rowcount
+            cursor.connection.commit()
+            if moved:
+                logging.info(f"Moved {moved} account(s) from classic Corporate to Corporate Redesigned")
+            if pinned:
+                logging.info("The interface lock on classic Corporate now pins Corporate Redesigned")
+        except Exception as e:
+            logging.error(f"Could not move classic Corporate accounts to Corporate Redesigned: {e}")
 
     # MK Dec 2026 - the heartbeat LUNs of a domain sat in ocfs2_domains.hb_luns until
     # ocfs2_luns took over. Each domain moves once, in a transaction of its own: every entry
@@ -5398,7 +5433,7 @@ class PegaProxDB:
                 # NS: User preferences - these were missing!
                 'theme': row_dict.get('theme', ''),
                 'language': row_dict.get('language', ''),
-                'ui_layout': row_dict.get('ui_layout', 'modern'),
+                'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
                 'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),
                 # LW: Feb 2026 - LDAP fields
                 'auth_source': row_dict.get('auth_source', 'local'),
@@ -5472,7 +5507,7 @@ class PegaProxDB:
             'enabled': bool(row_dict.get('enabled', 1)),
             'theme': row_dict.get('theme', ''),
             'language': row_dict.get('language', ''),
-            'ui_layout': row_dict.get('ui_layout', 'modern'),
+            'ui_layout': current_ui_layout(row_dict.get('ui_layout', 'modern')),
             'taskbar_auto_expand': bool(row_dict.get('taskbar_auto_expand', 1)),  # NS: Feb 2026
             'auth_source': row_dict.get('auth_source', 'local'),
             'display_name': row_dict.get('display_name', ''),

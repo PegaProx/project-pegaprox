@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, request
 from pegaprox.constants import *
 from pegaprox.globals import *
 from pegaprox.models.permissions import *
-from pegaprox.core.db import get_db
+from pegaprox.core.db import get_db, current_ui_layout
 from pegaprox.utils.sanitization import sanitize_username, sanitize_log_message as _sl
 
 from pegaprox.utils.auth import (
@@ -341,6 +341,11 @@ def update_user_preferences():
     user = users_db[username]
     
     logging.info(f"update_user_preferences: user before update: ui_layout={user.get('ui_layout')}")
+
+    # MK Dec 2026 - classic Corporate is gone with 1.6. A request for it (an older page, an
+    # API script) gets the redesign, also where a lock pins that
+    if 'ui_layout' in data:
+        data['ui_layout'] = current_ui_layout(data['ui_layout'])
     
     # MK Oct 2026 (#1189, #1167) - a layout or language the admin pinned for everyone. The
     # whole request is refused before anything is saved; sending the pinned value is fine.
@@ -383,8 +388,8 @@ def update_user_preferences():
     if 'ui_layout' in data:
         layout = data['ui_layout']
         # MK Oct 2026 - corporate-redesigned is a skin over Corporate. A lock may name it
-        # (UI_LAYOUT_LOCKS); a corporate lock pins its users to the classic one
-        if layout in ['modern', 'classic', 'corporate', 'corporate-redesigned', 'cloud']:
+        # (UI_LAYOUT_LOCKS). 'corporate' was turned into it above
+        if layout in ['modern', 'classic', 'corporate-redesigned', 'cloud']:
             user['ui_layout'] = layout
             logging.info(f"update_user_preferences: Setting ui_layout to '{_sl(layout)}' for user '{_sl(username)}'")
         else:
