@@ -1747,13 +1747,16 @@ def check_vmware_guest_login(vmware_id, vm_id):
     except GuestOpsError as e:
         out['error'] = e.msg
     finally:
-        if not out['ok']:
-            # MK Dec 2026 - the account name and nothing else of the body (no control
-            # characters in it, _winprep_refusal saw to that)
-            log_audit(who, 'vmware.guest_login.failed',
-                      f"Windows login check failed in guest {vm_id} @ {getattr(mgr, 'name', None) or vmware_id} "
-                      f"as '{data['guest_user']}'")
-        sess.close()
+        # the session goes first: an audit that fails must not leave it open in the guest
+        try:
+            sess.close()
+        finally:
+            if not out['ok']:
+                # MK Dec 2026 - the account name and nothing else of the body (no control
+                # characters in it, _winprep_refusal saw to that)
+                log_audit(who, 'vmware.guest_login.failed',
+                          f"Windows login check failed in guest {vm_id} @ {getattr(mgr, 'name', None) or vmware_id} "
+                          f"as '{data['guest_user']}'")
     return jsonify(out)
 
 
