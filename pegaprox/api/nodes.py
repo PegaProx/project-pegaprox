@@ -1344,9 +1344,12 @@ def get_node_tasks_api(cluster_id, node):
     # a scoped caller could read every VM's task history here instead. Confine the same way; admins
     # and plain cluster-wide operators keep the full history.
     from pegaprox.utils.auth import build_authz_user as _bau
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
+    from pegaprox.utils.rbac import user_vm_access as _uva
     _au = _bau(request.session.get('user', ''), request.session)
     if caller_is_scoped(_au, cluster_id):
+        # the account read once for every row, not the per-VM gate per task
+        _may_view = _uva(_au, cluster_id, 'vm.view')
+
         def _task_vmid(t):
             for k in ('vmid', 'id'):
                 try:
@@ -1357,7 +1360,7 @@ def get_node_tasks_api(cluster_id, node):
         _scoped = []
         for t in (tasks or []):
             _v = _task_vmid(t)
-            if _v is not None and _ucav(_au, cluster_id, _v, 'vm.view'):
+            if _v is not None and _may_view(_v):
                 _scoped.append(t)
         tasks = _scoped
 

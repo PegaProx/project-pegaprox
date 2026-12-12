@@ -6,6 +6,7 @@ POST /active-alerts/<fired_id>/ack
 GET /affinity-rules
 POST /affinity-rules
 DELETE /affinity-rules/<rule_id>
+GET /alert-channels
 GET /alert-mutes
 POST /alert-mutes
 DELETE /alert-mutes/<mute_id>
@@ -156,6 +157,7 @@ POST /excluded-vms/<int:vmid>
 GET /fallback-hosts
 PUT /fallback-hosts
 GET /fingerprint
+GET /guest-permissions
 GET /ha
 GET /ha/status
 GET /hardware-options

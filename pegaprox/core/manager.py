@@ -2988,6 +2988,14 @@ class PegaProxManager:
         except Exception:
             pass  # never let metrics break the request
 
+    def _connection_failed(self, e):
+        """A call that reached no connection: counted, and after three in a row the cluster
+        reads as disconnected, which the broadcast loop and the next call reconnect from."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3:
+            self.is_connected = False
+            self.connection_error = str(e)
+
     def _api_get(self, url, **kwargs):
         kwargs.setdefault('timeout', self.api_timeout)
         t0 = time.monotonic()
@@ -3005,6 +3013,15 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # MK Dec 2026 - no TCP connection within the timeout: the host drops the
+            # packets or is gone, it is not slow. requests' ConnectTimeout is a Timeout and a
+            # ConnectionError at once, and the Timeout branch below took it, so a silent
+            # host was never counted and the cluster stayed "connected" on it until the
+            # daemon's connection check, up to check_interval (300 s) later.
+            self._connection_failed(e)
+            self._record_api_sample('GET', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout != offline. Proxmox might just be slow (happens a lot with ZFS)
             self.connection_error = f"Request timed out: {e}"
@@ -3034,6 +3051,11 @@ class PegaProxManager:
             if resp.status_code == 401:
                 self._auth_refused(sess)
             return resp
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('POST', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -3062,6 +3084,11 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('PUT', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline - operation might have succeeded
             self.connection_error = f"Request timed out: {e}"
@@ -3091,6 +3118,11 @@ class PegaProxManager:
             self._auto_capture_upid(r)
             self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, r.status_code)
             return r
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -4649,7 +4681,7 @@ class PegaProxManager:
             # target refuses would otherwise hold the balance cycle for hours
             # instead of stopping at max_moves.
             # an automatic leader that lost its lease starts no migration (#625)
-            if not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
+            if self._stopping() or not ha.confirm_step(f"returning {v['vmid']} to its pinned node"):
                 break
             migrated_now += 1
             vm[BALANCE_WHY] = balance_reason('pin', v['node'], target, pinned=v['pinned_nodes'],
@@ -5053,7 +5085,7 @@ class PegaProxManager:
                         except Exception:
                             pass
 
-                    if not ha.confirm_step(f'the anti-affinity move of {vid}'):
+                    if self._stopping() or not ha.confirm_step(f'the anti-affinity move of {vid}'):
                         return migrations
                     vm_res[BALANCE_WHY] = balance_reason('affinity', nd, target, node_status,
                                                          rule=rule.get('name'))
@@ -8145,7 +8177,24 @@ class PegaProxManager:
             # Use current connected host
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes"
-            resp = self._create_session().get(url, timeout=10)
+            try:
+                resp = self._create_session().get(url, timeout=10)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                # MK Dec 2026 - the API host itself did not answer: the node HA is about to
+                # watch may be the very one. Logged and asked again every pass, the dead host
+                # stayed current_host and no node was judged until the daemon's connection
+                # check (up to 300 s). Mark it cold and take another host, as the datacenter
+                # status read does; a slow but live host only costs a switch.
+                self.logger.warning(f"[HA] {host} did not answer the node list "
+                                    f"({type(e).__name__}), switching to another host")
+                self._mark_host_failure(host)
+                self.session = None
+                self.is_connected = False
+                try:
+                    self.connect_to_proxmox()
+                except Exception as ce:
+                    self.logger.error(f"[HA] Reconnect after {host} failed: {ce}")
+                return
             
             if resp.status_code != 200:
                 self.logger.error(f"[HA] Failed to get nodes: {resp.status_code}")
@@ -23597,6 +23646,9 @@ echo "AGENT_INSTALLED_OK"
             already_migrated_vmids = []  # LW: Track migrated VMs to avoid picking same one
             
             for migration_round in range(max_migrations):
+                if self._stopping():
+                    self.logger.info("[BALANCE] Manager stopped, no further moves this cycle")
+                    break
                 # Re-fetch node status after each migration (scores changed!)
                 if migration_round > 0:
                     self.logger.info(f"--- Re-evaluating balance (round {migration_round + 1}/{max_migrations}) ---")
@@ -23628,7 +23680,7 @@ echo "AGENT_INSTALLED_OK"
                         self.logger.info(f"[{migration_round + 1}/{max_migrations}] Migrating {vm_name} (VMID {vmid}): {source_node} → {target_node}")
 
                     # an automatic leader that lost its lease starts no migration (#625)
-                    if not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
+                    if self._stopping() or not ha.confirm_step(f'balancing {vm_name} ({vmid})'):
                         break
                     vm[BALANCE_WHY] = balance_reason(
                         'balance', source_node, target_node, node_status,
@@ -23653,7 +23705,8 @@ echo "AGENT_INSTALLED_OK"
             # NS: Apr 2026 - Predictive load balancing
             # Even if cluster looks balanced RIGHT NOW, check if any node is trending towards overload
             predictive_on = getattr(self.config, 'predictive_balancing', False)
-            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run:
+            if predictive_on and migrations_done == 0 and self.config.auto_migrate and not self.config.dry_run \
+                    and not self._stopping():
                 try:
                     pred_threshold = getattr(self.config, 'predictive_threshold', PREDICTIVE_THRESHOLD_DEFAULT)
                     for nname, ndata in (node_status or {}).items():
@@ -23673,7 +23726,8 @@ echo "AGENT_INSTALLED_OK"
                             vm = self.find_migration_candidate(nname, tgt, exclude_vmids=already_migrated_vmids)
                             if vm:
                                 self.logger.info(f"[PREDICTIVE] Migrating {vm.get('name', '')} (VMID {vm.get('vmid')}): {nname} → {tgt}")
-                                if not ha.confirm_step(f"balancing {vm.get('vmid')} ahead of a trend"):
+                                if self._stopping() or not ha.confirm_step(
+                                        f"balancing {vm.get('vmid')} ahead of a trend"):
                                     break
                                 vm[BALANCE_WHY] = balance_reason(
                                     'predictive', nname, tgt, node_status, forecast=ps['score'],
@@ -23691,7 +23745,7 @@ echo "AGENT_INSTALLED_OK"
             # together until it has ended; the first cycle after it separates them
             if self.config.auto_migrate and not self.config.dry_run and self._anti_affinity_held():
                 self.logger.info("[AFFINITY] Enforcement waits until the rolling update has ended")
-            elif self.config.auto_migrate and not self.config.dry_run:
+            elif self.config.auto_migrate and not self.config.dry_run and not self._stopping():
                 try:
                     affinity_migrations = self._enforce_affinity_rules(node_status)
                     migrations_done += affinity_migrations
@@ -23703,8 +23757,9 @@ echo "AGENT_INSTALLED_OK"
             # guest already sitting off its pinned node was never brought back.
             # Audit that. Report-only unless proxlb_pins_auto_migrate is set.
             try:
-                pin_result = self.reconcile_proxlb_pins()
-                migrations_done += len(pin_result['migrated'])
+                if not self._stopping():
+                    pin_result = self.reconcile_proxlb_pins()
+                    migrations_done += len(pin_result['migrated'])
             except Exception as e:
                 self.logger.error(f"[PROXLB] pin reconciliation failed: {e}")
 
@@ -25506,11 +25561,11 @@ echo DONE""",
         Returns IPv4 addresses first, then IPv6."""
         return self._probe_qemu_agent(node, vmid)[0]
 
-    def _probe_qemu_agent(self, node: str, vmid: int) -> tuple:
+    def _probe_qemu_agent(self, node: str, vmid: int, unanswered=None) -> tuple:
         """(ips, agent) from one network-get-interfaces call: agent is True when the guest
         agent answered (a command error from inside the guest included), False when PVE says
         it is not running, not configured or timed out, None when this tells nothing (skipped,
-        or another error)."""
+        or another error). A call that got no answer at all is noted in `unanswered` (a list)."""
         if vmid in self._no_agent_vms:
             return [], None
         try:
@@ -25526,6 +25581,10 @@ echo DONE""",
             if resp.status_code != 200:
                 return [], None
             return self._agent_ips(resp.json().get('data', {}).get('result', [])), True
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return [], None
         except Exception:
             return [], None
 
@@ -25581,9 +25640,10 @@ echo DONE""",
         except Exception:
             return {}
 
-    def _fetch_lxc_ips(self, node: str, vmid: int) -> list:
+    def _fetch_lxc_ips(self, node: str, vmid: int, unanswered=None) -> list:
         """Fetch IP addresses for a running LXC container.
-        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version."""
+        Proxmox returns either inet/inet6 strings or ip-addresses array depending on version.
+        A call that got no answer at all is noted in `unanswered` (a list)."""
         try:
             url = f"https://{self.host}:{self.api_port}/api2/json/nodes/{node}/lxc/{vmid}/interfaces"
             resp = self._create_session().get(url, timeout=8)
@@ -25619,8 +25679,20 @@ echo DONE""",
                         if ip not in ipv6s:
                             ipv6s.append(ip)
             return ipv4s + ipv6s
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if unanswered is not None:
+                unanswered.append(node)
+            return []
         except Exception:
             return []
+
+    # MK Dec 2026 - guest calls of one node that got no answer in a sweep before the rest of
+    # that node's guests are left out of it. A node that accepts the connection and lets its
+    # proxied agent calls hang cost two 8 s timeouts per guest, 100 guests 64 s of the
+    # 25-slot sweep pool all clusters share, and the 15 s of run_concurrent never cut it (the
+    # spawns wait for free slots before it starts). One guest whose agent hangs is one call,
+    # not the node; the node's breaker (_is_node_blocked) is asked as well.
+    SWEEP_NODE_UNANSWERED = 3
 
     def refresh_ip_cache(self) -> None:
         if not self.is_connected or not self.session:
@@ -25631,19 +25703,34 @@ echo DONE""",
             if not running:
                 return
 
+            unanswered = []     # one entry per guest call of this sweep that got no answer
+            gave_up = set()
+
             def fetch_one(r):
                 node = r.get('node', '')
                 vmid = r.get('vmid')
                 if not node or not vmid:
                     return None
+                # a guest left out keeps what the last sweep found
+                if node in gave_up or self._is_node_blocked(node)[0]:
+                    return None
+                before = len(unanswered)
                 vm_type = r.get('type', 'qemu')
                 if vm_type == 'lxc':
-                    ips = self._fetch_lxc_ips(node, vmid)
-                    return (node, vmid, ips, None, None)
+                    ips = self._fetch_lxc_ips(node, vmid, unanswered=unanswered)
+                    result = (node, vmid, ips, None, None)
                 else:
-                    ips, agent = self._probe_qemu_agent(node, vmid)
-                    disk = self._fetch_qemu_disk_usage(node, vmid)
-                    return (node, vmid, ips, disk, agent)
+                    ips, agent = self._probe_qemu_agent(node, vmid, unanswered=unanswered)
+                    disk = self._fetch_qemu_disk_usage(node, vmid) if len(unanswered) == before else {}
+                    result = (node, vmid, ips, disk, agent)
+                if len(unanswered) > before:
+                    if unanswered.count(node) >= self.SWEEP_NODE_UNANSWERED and node not in gave_up:
+                        gave_up.add(node)
+                        self.logger.warning(f"[IP cache] node {node} did not answer "
+                                            f"{self.SWEEP_NODE_UNANSWERED} guest calls, its other "
+                                            f"guests are left out of this sweep")
+                    return None
+                return result
 
             tasks = [lambda r=r: fetch_one(r) for r in running]
             # own pool — this is the one sweep whose size follows the estate, not the nodes
@@ -25803,6 +25890,15 @@ echo DONE""",
         self._ip_refresh_thread = threading.Thread(target=self._ip_refresh_loop, daemon=True)
         self._ip_refresh_thread.start()
 
+    def _stopping(self) -> bool:
+        """stop() was called on this manager. MK Dec 2026 - the balancer asks before each move:
+        stop() only set the event and joined for 5 s, and a balance cycle under way (up to
+        three moves, a predictive one, the affinity pass, the pin reconcile, each waiting for
+        its PVE task) went on with its moves on a cluster that was reconfigured, with the new
+        manager's balancer beside it, or deleted."""
+        ev = getattr(self, 'stop_event', None)
+        return ev is not None and ev.is_set()
+
     def stop(self):
         """Stop the PegaProx daemon"""
         if not self.running:
@@ -25821,6 +25917,11 @@ echo DONE""",
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                # a PVE task the balancer started is still being waited for; it starts no
+                # further move (_stopping)
+                self.logger.info(f"[{self.config.name}] daemon still finishing its current step, "
+                                 f"it starts no further migration")
         self.running = False
         self.logger.info(f"Stopped PegaProx manager for {self.config.name}")
 

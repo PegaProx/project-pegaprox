@@ -238,6 +238,9 @@
             
             // NS: ESXi Integration state - Dec 2025
             const [esxiHosts, setEsxiHosts] = useState([]);
+            // LW Dec 2026 - linked mode: the ESXi hosts of another site's cluster are kept at that
+            // site, which refuses to list them here; its sentence replaces "no hosts"
+            const [esxiRefused, setEsxiRefused] = useState('');
             const [showAddEsxi, setShowAddEsxi] = useState(false);
             const [esxiForm, setEsxiForm] = useState({ host: '', username: 'root', password: '' });
             const [esxiLoading, setEsxiLoading] = useState(false);
@@ -1032,10 +1035,14 @@
                     const r = await authFetch(`${API_URL}/clusters/${clusterId}/esxi-hosts`);
                     if (r?.ok) {
                         setEsxiHosts(await r.json());
+                        setEsxiRefused('');
                         if (isCorpRedesigned) setCrEsxiErr(x => ({ ...x, hosts: '' }));
                     } else if (isCorpRedesigned) {
                         const why = await crReadWhy(r);
                         setCrEsxiErr(x => ({ ...x, hosts: why }));
+                    } else if (r) {
+                        const body = await r.json().catch(() => null);
+                        setEsxiRefused(body && body.code === 'FED_RELAY_RULE' ? String(body.error || '') : '');
                     }
                 } catch (e) {
                     console.error('fetching esxi hosts:', e);
@@ -1716,7 +1723,7 @@
                                         {expandedNodes.esxi && (
                                             <div className="ml-6 space-y-2">
                                                 {esxiHosts.length === 0 ? (
-                                                    <p className="text-xs text-gray-500 py-2">{t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
+                                                    <p className="text-xs text-gray-500 py-2" data-esxi-refused={esxiRefused ? '' : undefined}>{esxiRefused || t('noEsxiHosts') || 'No ESXi hosts connected'}</p>
                                                 ) : (
                                                     esxiHosts.map(host => (
                                                         <div 

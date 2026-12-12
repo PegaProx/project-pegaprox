@@ -8,6 +8,19 @@
         // backups) deliberately don't pass a timeout and are therefore unaffected.
         const POLL_TIMEOUT_MS = 12000;
 
+        // LW Dec 2026 - a poll that a hidden tab skips. A tab left in the background asked every
+        // cluster for its status and its whole guest list each 30 s, the same as one in front.
+        // The round it missed runs once when the tab is shown again, so the page is current the
+        // moment someone looks; the event stream stays on all the time. Returns the stop.
+        function pollWhileShown(fn, ms) {
+            let missed = false;
+            const tick = () => { if (document.hidden) missed = true; else fn(); };
+            const shown = () => { if (!document.hidden && missed) { missed = false; fn(); } };
+            const id = setInterval(tick, ms);
+            document.addEventListener('visibilitychange', shown);
+            return () => { clearInterval(id); document.removeEventListener('visibilitychange', shown); };
+        }
+
         /**
          * Combine a datastore's GC schedule with only the PBS jobs targeting that store.
          * All inputs come from the PBS datastore and jobs reads already used by this view.
@@ -15003,6 +15016,22 @@
                 if (!fed) return can(permission);
                 return (!haReadOnly || haReadPermission(permission)) && (!!fed.admin || (fed.perms || []).includes(permission));
             };
+            // LW Dec 2026 - linked mode: what this site keeps for its own clusters (schedules, scripts,
+            // templates, the timeline, change windows) is kept for another site's cluster at that
+            // site, which runs it. The view says so and leads there, where it showed an empty list
+            const fedKeptThere = (cluster) => cluster && cluster.fed ? (
+                <div className="flex items-center gap-2 flex-wrap p-4 rounded-lg border border-proxmox-border text-sm text-gray-400" data-fed-kept-there>
+                    <span className="flex flex-shrink-0" style={{zoom: 0.8}}><Icons.Globe /></span>
+                    <span>{String(t('linkedKeptAtSite')).replace('{site}', cluster.fed.site)}</span>
+                    {fedSiteHref(cluster.fed.url, cluster.id) && (
+                        <a href={fedSiteHref(cluster.fed.url, cluster.id)} target="_blank" rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-400 hover:underline">
+                            {String(t('linkedOpenAtSite')).replace('{site}', cluster.fed.site)}
+                            <Icons.ExternalLink className="w-3 h-3" />
+                        </a>
+                    )}
+                </div>
+            ) : null;
             // #625: the node HA parts of the HA settings write through routes that want
             // ha.config; with ha.view alone they show what is set and change nothing
             const haWrite = can('ha.config');
@@ -15506,6 +15535,8 @@
             // NS: hover tooltip for sidebar items
             const [sidebarTooltip, setSidebarTooltip] = useState(null);
             const tooltipTimer = useRef(null);
+            // LW Dec 2026 - the sorted guest list of the inline tree per cluster (renderInlineNodeTree)
+            const sidebarGuestLists = useRef({});
 
             // LW: Feb 2026 - clear VM/Node selection on cluster/tab change, auto-expand selected
             // NS: Mar 2026 - don't nuke sidebar selection when cluster changes to match the already-selected item
@@ -15948,13 +15979,14 @@
             }, [selectedCluster]);
 
             // the selected cluster's guest permissions, and those of the cluster a guest menu opens in
-            // when they are older than half a minute (another site's cluster: its site decides there)
+            // when they are older than half a minute. LW Dec 2026 - another site's cluster too: the
+            // relay asks its site, which decides there with its own ACL rows and pools
             useEffect(() => {
-                if (selectedCluster && !selectedCluster.fed) loadGuestPerms(selectedCluster.id, 0);
+                if (selectedCluster) loadGuestPerms(selectedCluster.id, 0);
             }, [selectedCluster?.id, loadGuestPerms]);
             useEffect(() => {
                 const cid = ctxMenu && ctxMenu.type === 'vm' && ctxMenu.target ? ctxMenu.target._clusterId : null;
-                if (cid && !(allClusters || []).find(c => c.id === cid && c.fed)) loadGuestPerms(cid);
+                if (cid) loadGuestPerms(cid);
             }, [ctxMenu, loadGuestPerms]);
 
             // LW Nov 2026 - linked mode: another site opens one of this site's clusters here with
@@ -16207,7 +16239,7 @@
 
             // LW: Feb 2026 - corporate inline inventory tree: nodes + VMs flat under cluster
             const renderInlineNodeTree = (clusterId) => {
-                if (!isCorporate || !expandedSidebarClusters[clusterId]) return null;
+                if (!isCorporate || !expandedSidebarClusters[clusterId]) { delete sidebarGuestLists.current[clusterId]; return null; }
 
                 // LW: use selectedCluster data or cached sidebar data
                 const isSelected = selectedCluster && selectedCluster.id === clusterId;
@@ -16235,10 +16267,6 @@
                 });
 
                 const sortedNodes = Object.values(allNodes).sort((a, b) => a.name.localeCompare(b.name));
-                // LW: all VMs/CTs across all nodes, sorted alphabetically
-                const allVms = (cResources || [])
-                    .filter(r => r.type === 'qemu' || r.type === 'lxc')
-                    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 
                 // LW: Mar 2026 - sidebar quick-filter + NS: type filter
                 const searchLower = sidebarSearchDebounced.toLowerCase();
@@ -16246,8 +16274,19 @@
                 const showVms = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'vms';
                 const showCts = sidebarTypeFilter === 'all' || sidebarTypeFilter === 'cts';
                 const filteredNodes = !showNodes ? [] : (searchLower ? sortedNodes.filter(n => n.name.toLowerCase().includes(searchLower)) : sortedNodes);
-                const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
-                const filteredVms = searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms;
+                // LW: all VMs/CTs across all nodes, sorted alphabetically
+                // LW Dec 2026 - once per guest list, search and type filter, not with every render
+                let guests = sidebarGuestLists.current[clusterId];
+                if (!guests || guests.res !== cResources || guests.q !== searchLower || guests.type !== sidebarTypeFilter) {
+                    const allVms = (cResources || [])
+                        .filter(r => r.type === 'qemu' || r.type === 'lxc')
+                        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+                    const preFilteredVms = allVms.filter(v => (showVms && v.type === 'qemu') || (showCts && v.type === 'lxc'));
+                    guests = { res: cResources, q: searchLower, type: sidebarTypeFilter, total: allVms.length,
+                        shown: searchLower ? preFilteredVms.filter(v => (v.name || '').toLowerCase().includes(searchLower) || String(v.vmid).includes(searchLower)) : preFilteredVms };
+                    sidebarGuestLists.current[clusterId] = guests;
+                }
+                const filteredVms = guests.shown;
 
                 // NS: Mar 2026 - show spinner while cluster data is being fetched
                 if (loadingSidebarClusters[clusterId]) {
@@ -16259,7 +16298,7 @@
                     );
                 }
 
-                if (sortedNodes.length === 0 && allVms.length === 0) return null;
+                if (sortedNodes.length === 0 && guests.total === 0) return null;
 
                 // LW: keyboard nav helper, all items in one flat list
                 const treeNavDown = (e) => {
@@ -16276,10 +16315,63 @@
                 };
 
                 const crTree = isCorpRedesigned;
+                // LW Dec 2026 - a long guest list draws the rows near the view (SideRowWindow, cr.js);
+                // then every row of the group says its place, as the drawn ones alone would count wrong
+                const windowed = filteredVms.length > SIDE_ROWS.from;
+                const qShown = showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower));
+                const lead = filteredNodes.length + (qShown ? 1 : 0);
+                const setSize = windowed && crTree ? lead + filteredVms.length : undefined;
+                const guestRow = (vm, i) => {
+                    const vmRunning = vm.status === 'running';
+                    const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
+                    return (
+                        <div
+                            key={`vm-${clusterId}-${vm.vmid}`}
+                            tabIndex={0}
+                            onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
+                            onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
+                            role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
+                            aria-setsize={setSize} aria-posinset={setSize ? lead + i + 1 : undefined}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
+                                else if (e.key === 'ArrowDown') treeNavDown(e);
+                                else if (e.key === 'ArrowUp') treeNavUp(e);
+                                else if (crTree) crTreeKey(e);
+                            }}
+                            className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
+                            data-vmid={vm.name ? vm.vmid : undefined}
+                            style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
+                            onMouseEnter={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                clearTimeout(tooltipTimer.current);
+                                tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
+                            }}
+                            onMouseLeave={(e) => {
+                                if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
+                                clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
+                            }}
+                        >
+                            <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
+                                {vm.type === 'lxc'
+                                    ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
+                                    : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
+                                }
+                                {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
+                            </span>
+                            {isSidebarGuestTemplate(vm) && (
+                                <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
+                                    <Icons.Template className="w-3.5 h-3.5" />
+                                </span>
+                            )}
+                            <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
+                        </div>
+                    );
+                };
                 return (
                     <div className="ml-5 corp-inline-tree" role={crTree ? 'group' : undefined}>
                         {/* Nodes first */}
-                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }) => {
+                        {filteredNodes.map(({ name: nodeName, metrics: nodeMetrics, online: nodeOnline }, ni) => {
                             const isMaint = nodeMetrics?.maintenance_mode;
                             const isUpdating = nodeMetrics?.is_updating;
                             const statusSuffix = isMaint ? ` (${t('maintenance')})` : isUpdating ? ` (${t('updating')})` : !nodeOnline ? ' (Offline)' : '';
@@ -16292,6 +16384,7 @@
                                     onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }}
                                     onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'node', target: {nodeName, clusterId, online: nodeOnline, maintenance: isMaint}, position: {x: e.clientX, y: e.clientY}}); }}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isNodeSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? ni + 1 : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode({ name: nodeName, clusterId }); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setActiveTab('overview'); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16325,7 +16418,7 @@
                             );
                         })}
                         {/* LW Oct 2026 (#1137) - the QDevice right after the nodes, only where the cluster has one */}
-                        {showNodes && qdeviceByCluster[clusterId]?.present && (!searchLower || 'qdevice'.includes(searchLower)) && (() => {
+                        {qShown && (() => {
                             const isQSelected = selectedSidebarQdevice === clusterId;
                             const openQ = () => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarNode(null); setSelectedSidebarVm(null); setSelectedSidebarDatastore(null); setSelectedSidebarQdevice(clusterId); setActiveTab('overview'); };
                             return (
@@ -16336,6 +16429,7 @@
                                     tabIndex={0}
                                     onClick={openQ}
                                     role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isQSelected : undefined}
+                                    aria-setsize={setSize} aria-posinset={setSize ? lead : undefined}
                                     onKeyDown={(e) => {
                                         if (e.key === 'Enter') { e.preventDefault(); openQ(); }
                                         else if (e.key === 'ArrowDown') treeNavDown(e);
@@ -16353,52 +16447,9 @@
                             );
                         })()}
                         {/* Then VMs/CTs at same level */}
-                        {filteredVms.map(vm => {
-                            const vmRunning = vm.status === 'running';
-                            const isVmSelected = selectedSidebarVm?.vmid === vm.vmid && selectedSidebarVm?._clusterId === clusterId;
-                            return (
-                                <div
-                                    key={`vm-${clusterId}-${vm.vmid}`}
-                                    tabIndex={0}
-                                    onClick={() => { if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }}
-                                    onContextMenu={(e) => { e.preventDefault(); setCtxMenu({type: 'vm', target: {...vm, _clusterId: clusterId}, position: {x: e.clientX, y: e.clientY}}); }}
-                                    role={crTree ? 'treeitem' : undefined} aria-level={crTree ? 2 : undefined} aria-selected={crTree ? isVmSelected : undefined}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter') { e.preventDefault(); if (!selectedCluster || selectedCluster.id !== clusterId) setSelectedCluster(allClusters.find(c => c.id === clusterId)); setSelectedSidebarVm({...vm, _clusterId: clusterId}); setSelectedSidebarNode(null); setSelectedSidebarDatastore(null); setActiveTab('resources'); setResourcesSubTab('management'); }
-                                        else if (e.key === 'ArrowDown') treeNavDown(e);
-                                        else if (e.key === 'ArrowUp') treeNavUp(e);
-                                        else if (crTree) crTreeKey(e);
-                                    }}
-                                    className="corp-tree-child flex items-center gap-1.5 pl-1 pr-2 py-0.5 text-[13px] leading-5 cursor-pointer"
-                                    data-vmid={vm.name ? vm.vmid : undefined}
-                                    style={isVmSelected ? {background: 'rgba(73,175,217,0.10)', borderLeft: '2px solid var(--corp-accent)', color: 'var(--color-text)'} : {color: 'var(--corp-text-secondary)'}}
-                                    onMouseEnter={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = 'var(--color-hover)'; e.currentTarget.style.color = 'var(--color-text)'; }
-                                        const rect = e.currentTarget.getBoundingClientRect();
-                                        clearTimeout(tooltipTimer.current);
-                                        tooltipTimer.current = setTimeout(() => setSidebarTooltip({type:'vm', data: vm, pos: {x: rect.right + 8, y: rect.top}}), 400);
-                                    }}
-                                    onMouseLeave={(e) => {
-                                        if (!isVmSelected) { e.currentTarget.style.background = ''; e.currentTarget.style.color = 'var(--corp-text-secondary)'; }
-                                        clearTimeout(tooltipTimer.current); setSidebarTooltip(null);
-                                    }}
-                                >
-                                    <span className="relative flex-shrink-0" style={{width: '16px', height: '16px'}}>
-                                        {vm.type === 'lxc'
-                                            ? <Icons.Box className="w-4 h-4" style={{color: vmRunning ? 'var(--corp-accent)' : 'var(--corp-text-muted)'}} />
-                                            : <Icons.Monitor className="w-4 h-4" style={{color: vmRunning ? 'var(--color-success)' : 'var(--corp-text-muted)'}} />
-                                        }
-                                        {vmRunning && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{background: vm.type === 'lxc' ? 'var(--corp-accent)' : 'var(--color-success)'}} />}
-                                    </span>
-                                    {isSidebarGuestTemplate(vm) && (
-                                        <span className="flex-shrink-0" title="Template" style={{color: '#e9ecef'}}>
-                                            <Icons.Template className="w-3.5 h-3.5" />
-                                        </span>
-                                    )}
-                                    <span className="truncate flex-1">{highlightMatch(vm.name || `${vm.type === 'lxc' ? 'CT' : 'VM'} ${vm.vmid}`, sidebarSearchDebounced)}</span>
-                                </div>
-                            );
-                        })}
+                        {windowed
+                            ? <SideRowWindow count={filteredVms.length} render={(a, b) => filteredVms.slice(a, b).map((vm, k) => guestRow(vm, a + k))} />
+                            : filteredVms.map(guestRow)}
                     </div>
                 );
             };
@@ -16981,6 +17032,13 @@
                             setGlobalSearchResults({ query, count: 0, results: [], tag_suggestions: [], syntaxError: body });
                             setGlobalSearchIndex(0);
                         }
+                    } else {
+                        // LW Dec 2026 - this site's search failed: the other sites' matches are still ours to show
+                        const there = remoteSearchMatches(query);
+                        if (there.length) {
+                            setGlobalSearchResults({ query, count: there.length, results: there, tag_suggestions: [] });
+                            setGlobalSearchIndex(0);
+                        }
                     }
                 } catch (err) {
                     console.error('Global search error:', err);
@@ -17210,7 +17268,9 @@
             const toggleGuestFavorite = (vm) => toggleFavorite('vm', vm._clusterId || selectedCluster?.id, vm.vmid, vm.type === 'lxc' ? 'lxc' : 'qemu');
             const toggleNodeFavorite = (clusterId, nodeName) => toggleFavorite('node', clusterId, null, null, nodeName);
             // a star writes the caller's own row: not where this standby refuses writes (#625)
-            const favMenuItems = (on, onClick) => haReadOnly ? [] : [{
+            // LW Dec 2026 - the favorites are this site's: a node or guest of another site's cluster
+            // (cid) has no star here, the server would refuse its id
+            const favMenuItems = (on, onClick, cid) => haReadOnly || (cid && allClusters.some(c => c.id === cid && c.fed)) ? [] : [{
                 label: on ? t('favRemove') : t('favAdd'),
                 icon: <Icons.Star className={`w-3.5 h-3.5 ${on ? 'fill-yellow-400 text-yellow-400' : ''}`} />,
                 onClick,
@@ -17730,6 +17790,19 @@
                 }
             };
 
+            // the channels a rule of the selected cluster may name. LW Dec 2026 - asked as a route of that
+            // cluster: the site that leads it stores and fires the rule, so another site's cluster gets
+            // that site's channels through the relay (this site's ids name nothing there)
+            const loadAlertChannels = async () => {
+                const cid = selectedClusterRef.current?.id;
+                if (!cid) return;
+                try {
+                    const r = await authFetch(`${API_URL}/clusters/${encodeURIComponent(cid)}/alert-channels`);
+                    if (r && r.ok) { const j = await r.json(); setAlertChannels(Array.isArray(j) ? j : []); }
+                    else setAlertChannels([]);
+                } catch (e) { /* keep dropdown usable even if load fails */ }
+            };
+
             // #618 — open the create-modal pre-filled with an existing alert's config
             const openEditAlert = async (alert) => {
                 setEditingAlert(alert);
@@ -17739,10 +17812,7 @@
                     ? alert.escalation.map(s => ({ after_minutes: s.after_minutes, channels: Array.isArray(s.channels) ? s.channels : [] }))
                     : []);
                 setShowAlertModal(true);
-                try {
-                    const r = await fetch('/api/alert-channels', { credentials: 'include' });
-                    if (r.ok) { const j = await r.json(); setAlertChannels(Array.isArray(j) ? j : []); }
-                } catch (e) { /* keep dropdown usable even if load fails */ }
+                loadAlertChannels();
             };
 
             const deleteClusterAlert = async (alertId) => {
@@ -18357,7 +18427,8 @@
                     loadActiveAlerts(selectedCluster.id);  // NS #501
                     loadAlertMutes(selectedCluster.id);
                     loadClusterAffinityRules(selectedCluster.id);
-                    loadCustomScripts(selectedCluster.id);
+                    // another site's scripts are kept at that site (fedKeptThere), which refuses them here
+                    if (!selectedCluster.fed) loadCustomScripts(selectedCluster.id);
                 }
             }, [activeTab, selectedCluster?.id]);
             
@@ -18794,7 +18865,7 @@
                         }, 5 * 60 * 1000);  // 5 minutes
                     };
                     
-                    eventSource.onmessage = (event) => {
+                    const onFrame = (event) => {
                         // NS May 2026 — track last-message-at for the watchdog
                         lastSseMessageAt.current = Date.now();
                         try {
@@ -19122,6 +19193,10 @@
                             console.error('SSE message error:', e);
                         }
                     };
+                    // LW Dec 2026 - one render per frame. Outside a React event each state set of a
+                    // frame rendered the whole page on its own, a resources frame twice and a metrics
+                    // frame three times, and both come about once a second
+                    eventSource.onmessage = (event) => ReactDOM.unstable_batchedUpdates(() => onFrame(event));
                     
                     eventSource.onerror = (error) => {
                         console.error('SSE error:', error);
@@ -19180,8 +19255,7 @@
             useEffect(() => {
                 fetchClusters();
                 fetchClusterGroups();
-                const interval = setInterval(fetchClusters, 30000);
-                return () => clearInterval(interval);
+                return pollWhileShown(fetchClusters, 30000);
             }, []);
 
             // LW: Feb 2026 - PBS fetch functions
@@ -20677,7 +20751,8 @@
                     // Auto-refresh polling
                     // NS: If SSE is connected, we poll less frequently as backup only
                     // SSE provides real-time updates, polling is just a fallback
-                    const taskInterval = setInterval(() => {
+                    // LW Dec 2026 - none of them while the tab is hidden (pollWhileShown)
+                    const stopTasks = pollWhileShown(() => {
                         // Skip polling if SSE just updated us (within last 3 seconds)
                         if (Date.now() - taskUpdateTimestamp.current < 3000) {
                             return;
@@ -20685,21 +20760,21 @@
                         fetchTasks(selectedCluster.id);
                     }, 5000);
 
-                    const resourceInterval = setInterval(() => {
+                    const stopResources = pollWhileShown(() => {
                         fetchClusterMetrics(selectedCluster.id);
                         fetchClusterResources(selectedCluster.id);
                         fetchClusterPools(selectedCluster.id);  // NS: piggyback pool refresh
                         fetchClusterDatastores(selectedCluster.id);  // NS: storage figures went stale — datastores weren't in the refresh loop, only fetched on select
                     }, 15000);
 
-                    const logsInterval = setInterval(() => {
+                    const stopLogs = pollWhileShown(() => {
                         fetchMigrationLogs(selectedCluster.id);
                     }, 30000);
 
                     return () => {
-                        clearInterval(taskInterval);
-                        clearInterval(resourceInterval);
-                        clearInterval(logsInterval);
+                        stopTasks();
+                        stopResources();
+                        stopLogs();
                     };
                 }
             }, [selectedCluster?.id]);
@@ -20771,6 +20846,13 @@
             }, [remoteClusters]);
             useEffect(() => { if (remoteIdsKey) fetchClusters(); }, [remoteIdsKey]);
 
+            // LW Dec 2026 - the overview reads of another site's cluster (its whole guest list, for the
+            // top guests and the topology) go to that site for every open tab: every third round, and
+            // not while the tab is hidden. A remote cluster not read yet is read at once; the rounds
+            // between count the guests it had
+            const REMOTE_OVERVIEW_MS = 90000;
+            const remoteOverviewRef = useRef({});
+
             const fetchClusters = async () => {
                 try {
                     const response = await authFetch(`${API_URL}/clusters`);
@@ -20795,6 +20877,11 @@
                         // stalled every cluster behind it and made the whole overview lag.
                         // Run the clusters concurrently (each still does its two reads in order).
                         const readOne = async (cluster) => {
+                            const held = cluster.fed ? remoteOverviewRef.current[cluster.id] : null;
+                            if (held && (document.hidden || Date.now() - held.at < REMOTE_OVERVIEW_MS)) {
+                                held.guests.forEach(g => allGuests.push(g));
+                                return;
+                            }
                             // NS May 2026 — skip clusters that recently 503'd/timed out until cooldown
                             const failState = clusterFailureRef.current[cluster.id];
                             if (failState && failState.skip_until > Date.now()) {
@@ -20837,13 +20924,13 @@
                                     const resources = await resourcesResp.json();
                                     // NS: save all resources per cluster for topology view
                                     setAllClusterGuests(prev => ({...prev, [cluster.id]: resources}));
-                                    resources.filter(r => r.type === 'qemu' || r.type === 'lxc').forEach(r => {
-                                        allGuests.push({
-                                            ...r,
-                                            cluster_id: cluster.id,
-                                            cluster_name: cluster.display_name || cluster.name
-                                        });
-                                    });
+                                    const guests = resources.filter(r => r.type === 'qemu' || r.type === 'lxc').map(r => ({
+                                        ...r,
+                                        cluster_id: cluster.id,
+                                        cluster_name: cluster.display_name || cluster.name
+                                    }));
+                                    guests.forEach(g => allGuests.push(g));
+                                    if (cluster.fed) remoteOverviewRef.current[cluster.id] = { at: Date.now(), guests };
                                 }
                             } catch (e) {
                                 console.log(`Failed to fetch data for cluster ${cluster.id}:`, e);
@@ -22236,7 +22323,7 @@
                             { perm: 'vm.migrate', label: t('nodeGuestsMigrateAll'), icon: <Icons.ArrowRight />, onClick: () => setNodeGuests({ action: 'migrateall', clusterId, node: nodeName }), disabled: !online },
                         ]},
                         { separator: true },
-                        ...favMenuItems(isFavorite('node', clusterId, null, nodeName), () => toggleNodeFavorite(clusterId, nodeName)),
+                        ...favMenuItems(isFavorite('node', clusterId, null, nodeName), () => toggleNodeFavorite(clusterId, nodeName), clusterId),
                         { label: t('refreshData') || 'Refresh', icon: <Icons.RefreshCw className="w-3.5 h-3.5" />, onClick: () => { fetchSidebarClusterData(clusterId); } },
                     ];
                 }
@@ -22406,7 +22493,7 @@
                         { perm: 'vm.snapshot', label: t('snapshot') || 'Snapshot', icon: <Icons.Camera className="w-3.5 h-3.5" />, onClick: () => {
                             setDashSnapshotVm(vm);
                         }},
-                        ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm)),
+                        ...favMenuItems(isFavorite('vm', cId, vm.vmid), () => toggleGuestFavorite(vm), cId),
                         { separator: true },
                         { perm: 'vm.delete', label: t('delete') || 'Delete', icon: <Icons.Trash className="w-3.5 h-3.5" />, onClick: () => {
                             if (isCorporate) { setDashDeleteVm(vm); }
@@ -22433,10 +22520,12 @@
             const menuAllows = (i) => !i.perm || (i.console ? holds(i.perm) : can(i.perm));
             // LW Dec 2026 - an entry of a guest asks what the account may do on that guest (guestPerms),
             // the standby rule as above; beyond: it reaches past the guest (another cluster), where the
-            // account's own list still decides, as it does until the cluster's answer is here
-            const guestAllows = (vm) => (i) => {
+            // account's own list still decides, as it does until the cluster's answer is here. For a
+            // guest of another site that list is the site's (fallback), and an entry that only leads
+            // to the site (here) is this site's
+            const guestAllows = (vm, fallback = menuAllows) => (i) => {
                 const gp = vm && guestPerms[vm._clusterId];
-                if (!i.perm || i.beyond || !gp || !CR_GUEST_PERMS.includes(i.perm)) return menuAllows(i);
+                if (!i.perm || i.beyond || i.here || !gp || !CR_GUEST_PERMS.includes(i.perm)) return fallback(i);
                 const has = gp.all.includes(i.perm) || (gp.guests[String(vm.vmid)] || []).includes(i.perm);
                 return has && (i.console || !haReadOnly || haReadPermission(i.perm));
             };
@@ -22449,7 +22538,8 @@
                 // here); an entry that only leads to the site (here) is this site's
                 const siteAllows = (i) => i.here ? menuAllows(i) : (!i.perm || siteCan(i.perm, { fed: site }));
                 const raw = buildContextMenuItemsRaw(type, target);
-                const allows = site ? siteAllows : type === 'vm' ? guestAllows(target) : menuAllows;
+                const allows = type === 'vm' ? guestAllows(target, site ? siteAllows : menuAllows)
+                    : site ? siteAllows : menuAllows;
                 const kept = raw.filter(allows);
                 const out = [];
                 for (const item of kept) {
@@ -25603,7 +25693,8 @@
                                                 </div>
                                                 
                                                 {/* Schedules Sub-Tab */}
-                                                {automationSubTab === 'schedules' && (
+                                                {automationSubTab === 'schedules' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'schedules' && !selectedCluster?.fed && (
                                                     <div className="space-y-4">
                                                         <div className="flex justify-between items-center">
                                                             <p className="text-sm text-gray-400">{t('schedulesDesc') || 'Automatically start, stop, reboot or snapshot VMs on a schedule'}</p>
@@ -25734,13 +25825,7 @@
                                                                     setShowAlertModal(true);
                                                                     setPickedChannels(['email']);
                                                                     setEscSteps([]);  // NS #501
-                                                                    try {
-                                                                        const r = await fetch('/api/alert-channels', { credentials: 'include' });
-                                                                        if (r.ok) {
-                                                                            const j = await r.json();
-                                                                            setAlertChannels(Array.isArray(j) ? j : []);
-                                                                        }
-                                                                    } catch (e) { /* keep dropdown usable even if load fails */ }
+                                                                    loadAlertChannels();
                                                                 }}
                                                                 className="flex items-center gap-2 px-4 py-2 bg-proxmox-orange hover:bg-orange-600 rounded-lg text-sm"
                                                             >
@@ -25973,7 +26058,8 @@
                                                 )}
                                                 
                                                 {/* Custom Scripts Sub-Tab */}
-                                                {automationSubTab === 'scripts' && (
+                                                {automationSubTab === 'scripts' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'scripts' && !selectedCluster?.fed && (
                                                     <div className="space-y-4">
                                                         <div className="flex justify-between items-center">
                                                             <p className="text-sm text-gray-400">{t('scriptsDesc') || 'Run custom .sh or .py scripts on cluster nodes with permission control'}</p>
@@ -26139,19 +26225,20 @@
 
                                                 {/* LW Nov 2026 (#1220) - Corporate Redesigned: Blueprints & Images, the blueprints deployed to any cluster,
                                                     the images of the library and what was deployed or built (cr_images.js) in place of the library cards */}
-                                                {automationSubTab === 'templates' && isCorpRedesigned && selectedCluster?.id && (
+                                                {automationSubTab === 'templates' && fedKeptThere(selectedCluster)}
+                                                {automationSubTab === 'templates' && isCorpRedesigned && selectedCluster?.id && !selectedCluster.fed && (
                                                     <CrBoundary key={selectedCluster.id} id="blueprints">
                                                         <CrBlueprintsTab cluster={selectedCluster} clusters={clusters} authFetch={authFetch} addToast={addToast}
                                                             canRead={holds('vm.create')} canWrite={siteCan('vm.create')} isAdmin={isAdmin} nav={crTaskNav} />
                                                     </CrBoundary>
                                                 )}
                                                 {/* LW Nov 2026 (#1220) - Modern: the blueprints above the library cards (blueprints.js) */}
-                                                {automationSubTab === 'templates' && !isCorporate && selectedCluster?.id && (
+                                                {automationSubTab === 'templates' && !isCorporate && selectedCluster?.id && !selectedCluster.fed && (
                                                     <Blueprints key={selectedCluster.id} cluster={selectedCluster} clusters={clusters} authFetch={authFetch} addToast={addToast}
                                                         canRead={holds('vm.create')} canWrite={siteCan('vm.create')} nav={mdBpNav} />
                                                 )}
                                                 {/* NS May 2026 — Cloud-Init Template Library sub-tab */}
-                                                {automationSubTab === 'templates' && !isCorpRedesigned && (
+                                                {automationSubTab === 'templates' && !isCorpRedesigned && !selectedCluster?.fed && (
                                                     <TemplatesLibraryTab
                                                         clusterId={selectedCluster?.id}
                                                         clusterName={selectedCluster?.name}
@@ -27543,7 +27630,8 @@
                                             without admin rights. Available with admin.audit OR
                                             node.maintenance permission. */}
                                         {/* LW Oct 2026 - the flight recorder of the cluster */}
-                                        {activeTab === 'timeline' && (
+                                        {activeTab === 'timeline' && fedKeptThere(selectedCluster)}
+                                        {activeTab === 'timeline' && !selectedCluster.fed && (
                                             <div className={isCorporate ? 'p-1' : 'bg-proxmox-card border border-proxmox-border rounded-xl p-6'}>
                                                 <TimelineView
                                                     key={selectedCluster.id}
@@ -27620,7 +27708,8 @@
                                                         user={user}
                                                     />
                                                 )}
-                                                {complianceSub === 'changes' && (
+                                                {complianceSub === 'changes' && fedKeptThere(selectedCluster)}
+                                                {complianceSub === 'changes' && !selectedCluster?.fed && (
                                                     <ChangesTab
                                                         clusterId={selectedCluster?.id}
                                                         authFetch={authFetch}

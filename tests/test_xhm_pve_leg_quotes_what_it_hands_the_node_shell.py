@@ -11,6 +11,8 @@ import subprocess
 import types
 from unittest.mock import MagicMock
 
+import gevent
+
 import pytest
 
 import pegaprox.core.xhm as xhm
@@ -71,7 +73,8 @@ def copied(db, monkeypatch):
             MagicMock(), _Export(), types.SimpleNamespace(read=lambda: b'')),
         close=lambda: None)
     monkeypatch.setattr(xhm, '_connect_ssh', lambda *a, **k: shell)
-    monkeypatch.setattr(xhm.time, 'sleep', lambda s: None)
+    # time is the process-wide module: a stub that never yields starves every loop of the hub
+    monkeypatch.setattr(xhm.time, 'sleep', lambda s: gevent.sleep(0))
 
     def put(method, url, data=None, **kw):
         while data.read(MIB):

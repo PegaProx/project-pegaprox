@@ -648,6 +648,18 @@ def unambiguous_account(view):
     return guarded
 
 
+def kept_at_its_site(cluster_id):
+    """The answer for another site's cluster (its id carries the site after a '~', which no
+    cluster id of this instance holds) on a route that keeps its data on this instance
+    (schedules): that site leads the cluster and runs what is kept for it, so a row stored
+    here would never run. None for any other id."""
+    from flask import jsonify
+    if not isinstance(cluster_id, str) or '~' not in cluster_id or cluster_id in cluster_managers:
+        return None
+    return jsonify({'error': 'This is kept at the site that leads the cluster - set it up '
+                             'there', 'code': 'FED_KEPT_THERE'}), 409
+
+
 def check_cluster_access(cluster_id):
     """Check if current user can access a cluster based on tenant or VM ACLs.
     Returns (True, None) if allowed, (False, error_response) if not.
@@ -867,19 +879,21 @@ def guest_nodes_of(user, cluster_id, mgr, max_age=0):
     which nodes they may read. Asked guest by guest: get_user_vms knows the VM-ACLs only, so a
     caller confined by a pool came back as unrestricted (#1081). Raises when the guest list did
     not answer - an unread list is not a caller without guests."""
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     if mgr is None:
         raise LookupError(f'no manager for {cluster_id}')
     rows = mgr.get_vm_resources(max_age=max_age) if max_age else mgr.get_vm_resources()
     if getattr(rows, 'unavailable', False):
         raise RuntimeError(f'the guest list of {cluster_id} did not answer')
+    # the account read once for all guests, not the per-VM gate per row
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     nodes = set()
     for r in rows or []:
         node = r.get('node')
         # one guest per node is enough, the rest of that node is not asked
         if not node or node in nodes or not str(r.get('vmid', '')).isdigit():
             continue
-        if user_can_access_vm(user, cluster_id, int(r['vmid']), 'vm.view', r.get('type')):
+        if may_view(int(r['vmid']), r.get('type')):
             nodes.add(node)
     return nodes
 
@@ -1026,19 +1040,24 @@ def scope_vm_rows(cluster_id, rows, *, vmid_key='vmid', type_key='type'):
 
     Admins and plain cluster-wide operators keep every row (user_can_access_vm returns True for
     them); a pool-/ACL-scoped caller is confined to their VMs. A row whose vmid can't be parsed
-    is dropped (fail closed). Cheap at scale: the pool-perm read behind user_can_access_vm is
-    request-memoised (rbac._pool_perms_for), so this is one DB read for the whole list."""
+    is dropped (fail closed).
+
+    MK Dec 2026 - this asked user_can_access_vm row by row, and that is four or five SQL
+    statements and a walk over the cluster's ACL rows per guest: 2-3 s of blocked hub for one
+    global search at 10k guests, for a plain operator as well. user_vm_access reads the account
+    once and answers each row from that."""
     from flask import request
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm
+    from pegaprox.utils.rbac import user_vm_access
     user = build_authz_user(request.session.get('user', ''), request.session)
+    may_view = user_vm_access(user, cluster_id, 'vm.view')
     out = []
     for r in rows or []:
         try:
             vmid = int(r.get(vmid_key))
         except (TypeError, ValueError):
             continue
-        if user_can_access_vm(user, cluster_id, vmid, 'vm.view', r.get(type_key)):
+        if may_view(vmid, r.get(type_key)):
             out.append(r)
     return out
 

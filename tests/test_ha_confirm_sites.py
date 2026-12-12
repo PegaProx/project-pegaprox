@@ -34,6 +34,7 @@ def _balancer(nodes=8):
                                                                  'name': 'vm'}
     fake._vm_migration_cooldown = {}
     fake._enforce_affinity_rules.return_value = 0
+    fake._stopping.return_value = False  # a manager nobody stopped
     fake.migrated = []
     return fake
 
@@ -134,6 +135,7 @@ def _site_affinity(monkeypatch):
     import pegaprox.core.manager as mgr_mod
     fake = MagicMock()
     fake.id = 'c1'
+    fake._stopping.return_value = False
     fake.config.balance_containers, fake.config.balance_local_disks = True, False
     fake.config.excluded_nodes = []
     fake._derive_proxlb_tag_rules.return_value = {'rules': [], 'ignored': set(), 'pins': {}}

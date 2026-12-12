@@ -1566,6 +1566,10 @@
             content-visibility: auto;
             contain-intrinsic-size: auto 24px;  /* real row height: leading-5 (20px) + py-0.5 (4px); `auto` self-corrects per row (network rows are ~20px) */
         }
+        /* LW Dec 2026 - a long guest list draws only the rows near the view (SideRowWindow in cr.js).
+           Those few lay out in full, so the row height the window measures is the real one and not
+           the estimate above. */
+        .corp-inline-tree > [data-tree-rest] ~ .corp-tree-child { content-visibility: visible; }
 
         /* LW: Mar 2026 — corporate light mode tokens. NS 2026-05-10 retuned:
            bumped text contrast (was #555/#888 → too washed), darker accent for

@@ -4179,20 +4179,52 @@ def _peer_may_pass(client_ip, path):
     # MK Oct 2026 (#625): the witness's signed calls the same way - its update (the code
     # bundle) and its leaving, under the key it paired with. The open witness code (the
     # installer, the pairing) stays behind the list.
-    return ((path.startswith('/api/ha/peer/') and path != '/api/ha/peer/pair' or path in _WITNESS_SIGNED)
+    # MK Dec 2026: a federation member's signed calls as well (relays, uploads, live
+    # updates, the identity pulls, sign-ins at the home). The address of a relayed request
+    # is the user's, and the lists judge that one at the site the user came in at. The
+    # join has no member credential yet and stays behind the list.
+    return ((path.startswith('/api/ha/peer/') and path != '/api/ha/peer/pair'
+             or path in _WITNESS_SIGNED
+             or path.startswith(_FED_PEER) and path != _FED_JOIN)
             and not _ip_blacklisted(client_ip))
 
 
 # the calls the witness signs (api/ha.py WITNESS_SIGNED_PATHS)
 _WITNESS_SIGNED = ('/api/ha/witness/bundle', '/api/ha/peer/witness-leave')
+_FED_PEER = '/api/federation/peer/'
+_FED_JOIN = '/api/federation/peer/join'
+# what the federation's checks say of a call signed with a key of its view or of a member
+# it removed (which is to hear 410); a signature that does not check out is none of these
+_FED_SIGNED = ('member', 'removed', 'ended', 'skewed', 'busy')
 
 
 def _signed_call(path):
     """Whether this request is a member's signed call, or the witness's on a path it signs."""
+    if path.startswith(_FED_PEER):
+        return _fed_signed_call(path)
     from pegaprox.api.ha import request_peer, request_witness
     if path in _WITNESS_SIGNED and request_witness()[0]:
         return True
     return bool(request_peer()[0])
+
+
+def _fed_signed_call(path):
+    """A federation member's signed call: the relay checks its headers alone (its body can
+    be an upload of many gigabytes), the other peer routes the whole call. Each verdict is
+    worked out once per request and kept for the route."""
+    try:
+        from pegaprox.core import federation, federation_relay as relay
+        if not federation.enabled():
+            return False
+        if path in (relay.RELAY_PATH, relay.RELAY_UPLOAD_PATH, relay.RELAY_STREAM_PATH):
+            kind = relay.header_verdict(request)[0]
+        else:
+            from pegaprox.api.federation import request_fed_peer
+            kind = request_fed_peer()[0]
+    except Exception as e:
+        logging.warning(f'[FED] could not check a peer call to {path}: {e}')
+        return False
+    return kind in _FED_SIGNED
 
 
 def ip_lists_pass(client_ip, path, peer):

@@ -374,12 +374,15 @@ def get_cluster_vms_list(cluster_id):
     # which for a pool-/ACL-scoped user passes on the #555/#248 fallback. It must then still filter
     # per-VM like the sibling /resources (clusters.py) does, or a pool-scoped user gets the WHOLE
     # cluster inventory (incl. unpooled + ACL-restricted VMs). Admins short-circuit True.
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
+    # MK Dec 2026 - the answer for every guest built once (user_vm_access): asked guest by guest
+    # it was four or five SQL statements each, 2-11 s of blocked hub per call at 10k guests
+    from pegaprox.utils.rbac import user_vm_access as _uva
     from pegaprox.utils.auth import build_authz_user as _bau
     _authz_u = _bau(request.session.get('user', ''), request.session)
+    _may_view = _uva(_authz_u, cluster_id, 'vm.view')
     def _visible(_vmid, _vtype):
         try:
-            return bool(_vmid) and _ucav(_authz_u, cluster_id, int(_vmid), 'vm.view', _vtype)
+            return bool(_vmid) and _may_view(int(_vmid), _vtype)
         except Exception:
             return False
 

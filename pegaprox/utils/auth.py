@@ -43,11 +43,15 @@ from pegaprox.utils.audit import get_client_ip
 
 
 def get_session_timeout():
-    """Get session timeout from server settings (late import to avoid circular dependency)"""
+    """Get session timeout from server settings.
+
+    MK Dec 2026 - the one row by its key. validate_session asks this on every authenticated
+    request, and load_server_settings read the whole table, parsed every row and merged about
+    200 defaults for it: 0.3-0.9 ms of hub per request. load_server_settings has the same
+    default for the key (SESSION_TIMEOUT) and answers its defaults when the read fails."""
     try:
-        from pegaprox.api.helpers import load_server_settings
-        settings = load_server_settings()
-        return settings.get('session_timeout', SESSION_TIMEOUT)
+        value = get_db().get_server_setting('session_timeout', SESSION_TIMEOUT)
+        return SESSION_TIMEOUT if value is None else value
     except Exception:
         return SESSION_TIMEOUT
 
@@ -1747,3 +1751,40 @@ def cleanup_expired_sessions():
             active_sessions.pop(sid, None)
     if expired:
         logging.debug(f"Cleaned up {len(expired)} expired sessions")
+
+
+# the time an entry of login_attempts_by_ip counts over, by its key: the OIDC callback's limit
+# (oidc_cb_<address>) a minute, the password re-check's (verify_pw_<address>) five. A bare
+# address and the usernames keep the attempt window of the login.
+_ATTEMPT_KEY_WINDOWS = (('oidc_cb_', 60), ('verify_pw_', 300))
+
+
+def prune_login_attempts(attempt_window=LOGIN_ATTEMPT_WINDOW, now=None):
+    """Drop every login-attempt entry whose newest attempt is outside its window and whose
+    lockout is over; such an entry decides nothing any more. Returns how many went.
+
+    MK Dec 2026 - only a failed password login swept these. The OIDC callback (it needs no
+    login and counts before it looks whether OIDC is on) and the password re-check add one
+    key per source address, so on an instance where nobody mistypes a password a source that
+    rotates its address (an IPv6 /64) grew the dict until a restart, about 450 B a request.
+    The alert loop runs this every minute."""
+    now = time.time() if now is None else now
+    gone = 0
+    for store in (login_attempts_by_ip, login_attempts_by_user):
+        for key, entry in list(store.items()):
+            window = attempt_window
+            if store is login_attempts_by_ip and isinstance(key, str):
+                for prefix, own in _ATTEMPT_KEY_WINDOWS:
+                    if key.startswith(prefix):
+                        window = own
+                        break
+            try:
+                if entry.get('locked_until', 0) >= now:
+                    continue
+                if max(entry.get('attempts') or [0]) >= now - window:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                continue    # not an entry of ours, leave it
+            store.pop(key, None)
+            gone += 1
+    return gone

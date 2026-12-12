@@ -1804,8 +1804,13 @@ def _connect_ssh(host, user, password, key_path=None, port=22, cluster_id=None):
         raise Exception(f"no SSH password to offer {user}@{host} and no key that worked")
 
     # keyboard-interactive via Transport (some hosts require this)
+    transport = None
     try:
-        transport = paramiko.Transport((host, port))
+        # MK Dec 2026 - our own socket with a connect timeout: Transport((host, port)) connects
+        # without one, and a host that drops the packets held the migration for the kernel's
+        # SYN retries (about 127 s) on top of the 30 s each of the other two ways in
+        import socket as _socket
+        transport = paramiko.Transport(_socket.create_connection((host, port), timeout=30))
         transport.connect()
         verify_transport_host_key(transport, host, paramiko, port=port)
 
