@@ -3501,11 +3501,12 @@ def get_cluster_tasks(cluster_id):
     # keep the full log; a pool-/ACL-scoped caller sees only tasks for VMs they can access (node/cluster
     # tasks are dropped for them). Mirrors the /resources confinement predicate.
     from pegaprox.utils.auth import build_authz_user
-    from pegaprox.utils.rbac import user_can_access_vm as _ucav
     from pegaprox.api.helpers import caller_is_scoped
     authz = build_authz_user(request.session.get('user', ''), request.session)
     if not caller_is_scoped(authz, cluster_id):
         return jsonify(tasks)   # admin or plain cluster-wide operator → full log
+    # one read of the account for up to 1000 rows (user_vm_access), not the per-VM gate per row
+    may_view = user_vm_access(authz, cluster_id, 'vm.view')
 
     def _task_vmid(t):
         for k in ('vmid', 'id'):
@@ -3516,7 +3517,7 @@ def get_cluster_tasks(cluster_id):
         return None
 
     out = [t for t in tasks
-           if (_v := _task_vmid(t)) is not None and _ucav(authz, cluster_id, _v, 'vm.view')]
+           if (_v := _task_vmid(t)) is not None and may_view(_v)]
     return jsonify(out)
 
 
