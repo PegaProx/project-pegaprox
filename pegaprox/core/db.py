@@ -5878,10 +5878,30 @@ class PegaProxDB:
         self.conn.commit()
     
     def save_all_sessions(self, sessions: dict):
-        """Save all sessions"""
-        for token, data in sessions.items():
-            self.save_session(token, data)
-    
+        """The sessions table as the live sessions are: a row for each one given, none for
+        any other, in one transaction.
+
+        MK Dec 2026 - this upserted every live session with a commit each (60 commits, 26 ms
+        on the hub per login, logout or expiry at 25 users) and never removed the row of a
+        session that had ended: logout, rotation, expiry and the per-user cap left theirs, so a
+        job that logs in every minute added 1440 rows a day until the next restart."""
+        rows = [(hashlib.sha256(token.encode()).hexdigest(), data.get('user', ''),
+                 data.get('created', ''), data.get('expires', ''), data.get('ip', ''),
+                 data.get('user_agent', '')) for token, data in sessions.items()]
+        live = {r[0] for r in rows}
+        conn = self.conn
+        cursor = conn.cursor()
+        cursor.executemany('''
+            INSERT OR REPLACE INTO sessions
+            (token, username, created_at, expires_at, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', rows)
+        ended = [(t,) for (t,) in cursor.execute('SELECT token FROM sessions').fetchall()
+                 if t not in live]
+        if ended:
+            cursor.executemany('DELETE FROM sessions WHERE token = ?', ended)
+        conn.commit()
+
     # ========================================
     # AUDIT LOG OPERATIONS (with HMAC Integrity)
     # ========================================
