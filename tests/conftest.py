@@ -327,6 +327,16 @@ def _node_history_forgotten():
 
 
 @pytest.fixture(autouse=True)
+def _plugin_backgrounds_forgotten():
+    """Which plugins' background tasks run is kept for the life of the process (plugins.
+    _bg_running), and the next test's plugin of the same name is another module."""
+    from pegaprox.api import plugins
+    plugins._bg_running.clear()
+    yield
+    plugins._bg_running.clear()
+
+
+@pytest.fixture(autouse=True)
 def _node_scopes_forgotten():
     """The node sets a confined caller's reads and streams are cut to are kept per account
     for seconds (helpers.caller_guest_nodes), and the next test's accounts have their guests
