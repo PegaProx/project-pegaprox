@@ -2988,6 +2988,14 @@ class PegaProxManager:
         except Exception:
             pass  # never let metrics break the request
 
+    def _connection_failed(self, e):
+        """A call that reached no connection: counted, and after three in a row the cluster
+        reads as disconnected, which the broadcast loop and the next call reconnect from."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 3:
+            self.is_connected = False
+            self.connection_error = str(e)
+
     def _api_get(self, url, **kwargs):
         kwargs.setdefault('timeout', self.api_timeout)
         t0 = time.monotonic()
@@ -3005,6 +3013,15 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # MK Dec 2026 - no TCP connection within the timeout: the host drops the
+            # packets or is gone, it is not slow. requests' ConnectTimeout is a Timeout and a
+            # ConnectionError at once, and the Timeout branch below took it, so a silent
+            # host was never counted and the cluster stayed "connected" on it until the
+            # daemon's connection check, up to check_interval (300 s) later.
+            self._connection_failed(e)
+            self._record_api_sample('GET', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout != offline. Proxmox might just be slow (happens a lot with ZFS)
             self.connection_error = f"Request timed out: {e}"
@@ -3034,6 +3051,11 @@ class PegaProxManager:
             if resp.status_code == 401:
                 self._auth_refused(sess)
             return resp
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('POST', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -3062,6 +3084,11 @@ class PegaProxManager:
             if response.status_code == 401:
                 self._auth_refused(session)
             return response
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('PUT', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline - operation might have succeeded
             self.connection_error = f"Request timed out: {e}"
@@ -3091,6 +3118,11 @@ class PegaProxManager:
             self._auto_capture_upid(r)
             self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, r.status_code)
             return r
+        except requests.exceptions.ConnectTimeout as e:
+            # not slow but unreachable: counted like a refused connection (see _api_get)
+            self._connection_failed(e)
+            self._record_api_sample('DELETE', url, (time.monotonic() - t0) * 1000.0, 0)
+            raise
         except requests.exceptions.Timeout as e:
             # MK: Timeout does NOT mean cluster is offline
             self.connection_error = f"Request timed out: {e}"
@@ -8145,7 +8177,24 @@ class PegaProxManager:
             # Use current connected host
             host = self.host
             url = f"https://{host}:{self.api_port}/api2/json/nodes"
-            resp = self._create_session().get(url, timeout=10)
+            try:
+                resp = self._create_session().get(url, timeout=10)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                # MK Dec 2026 - the API host itself did not answer: the node HA is about to
+                # watch may be the very one. Logged and asked again every pass, the dead host
+                # stayed current_host and no node was judged until the daemon's connection
+                # check (up to 300 s). Mark it cold and take another host, as the datacenter
+                # status read does; a slow but live host only costs a switch.
+                self.logger.warning(f"[HA] {host} did not answer the node list "
+                                    f"({type(e).__name__}), switching to another host")
+                self._mark_host_failure(host)
+                self.session = None
+                self.is_connected = False
+                try:
+                    self.connect_to_proxmox()
+                except Exception as ce:
+                    self.logger.error(f"[HA] Reconnect after {host} failed: {ce}")
+                return
             
             if resp.status_code != 200:
                 self.logger.error(f"[HA] Failed to get nodes: {resp.status_code}")
