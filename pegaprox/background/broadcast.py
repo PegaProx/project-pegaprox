@@ -56,7 +56,7 @@ def _vmw_once(key, work):
         try:
             work()
         except Exception as e:
-            logging.debug(f"[SSE] VMware push {key} failed: {e}")
+            logging.debug(f"[SSE] ESXi push {key} failed: {e}")
         finally:
             with _vmw_inflight_lock:
                 _vmw_inflight.discard(key)
@@ -94,7 +94,7 @@ def _vmware_tick():
             for vmw_id, vmw_mgr in list(vmware_managers.items()):
                 _vmw_once(('vms', vmw_id), lambda i=vmw_id, m=vmw_mgr: _vmw_push_vms(i, m))
         except Exception as e:
-            logging.debug(f"[SSE] VMware broadcast error: {e}")
+            logging.debug(f"[SSE] ESXi broadcast error: {e}")
 
     if vmware_sse_counter % 5 == 0:
         try:
@@ -113,15 +113,15 @@ def _vmware_tick():
                 _vmw_once(('detail', vmw_id),
                           lambda i=vmw_id, m=vmw_mgr, v=vm_ids: _vmw_push_details(i, m, v))
         except Exception as e:
-            logging.debug(f"[SSE] VMware detail broadcast error: {e}")
+            logging.debug(f"[SSE] ESXi detail broadcast error: {e}")
 
 
 def _vmw_keepalive(vmw_id, vmw_mgr):
     try:
         if not vmw_mgr.ensure_connected():
-            logging.debug(f"[VMware:{vmw_id}] keepalive: not connected")
+            logging.debug(f"[ESXi:{vmw_id}] keepalive: not connected")
     except Exception as e:
-        logging.debug(f"[VMware:{vmw_id}] keepalive error: {e}")
+        logging.debug(f"[ESXi:{vmw_id}] keepalive error: {e}")
 
 
 def _vmw_push_vms(vmw_id, vmw_mgr):
