@@ -295,7 +295,7 @@ def build(app):
                 op['responses']['403'] = {'description': 'Wrong, expired or spent pairing code'}
             if tag in ('federation', 'federation_relay') and rule.endpoint not in (
                     'federation.federation_status', 'federation.federation_switch'):
-                # the federation is experimental and switched off by default: off, these
+                # the federation is switched off by default: off, these
                 # routes answer 404 before anything else (the switch and its status
                 # answer either way)
                 op['responses']['404'] = {'description': 'FED_DISABLED: the federation is '

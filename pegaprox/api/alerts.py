@@ -1089,6 +1089,23 @@ def list_alert_channels():
     return jsonify([_mask_channel(ch) for ch in channels if isinstance(ch, dict)])
 
 
+@bp.route('/api/clusters/<cluster_id>/alert-channels', methods=['GET'])
+@require_auth(perms=['alert.manage'])
+def list_cluster_alert_channels(cluster_id):
+    """The channels an alert rule of this cluster may name, masked as above.
+
+    MK Dec 2026 - the site that leads a cluster stores and fires its rules, so the picker of
+    a rule asks here, a cluster route: for another site's cluster the federation relays it
+    there and the rule names that site's channels. This site's ids name nothing there, and
+    an alert sent to them reached nobody."""
+    ok, err = check_cluster_access(cluster_id)
+    if not ok:
+        return err
+    from pegaprox.api.helpers import load_server_settings
+    channels = (load_server_settings() or {}).get('alert_webhooks') or []
+    return jsonify([_mask_channel(ch) for ch in channels if isinstance(ch, dict)])
+
+
 @bp.route('/api/alert-channels', methods=['POST'])
 @require_auth(perms=['alert.manage'])
 def create_alert_channel():

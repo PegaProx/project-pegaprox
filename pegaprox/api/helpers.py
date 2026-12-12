@@ -648,6 +648,18 @@ def unambiguous_account(view):
     return guarded
 
 
+def kept_at_its_site(cluster_id):
+    """The answer for another site's cluster (its id carries the site after a '~', which no
+    cluster id of this instance holds) on a route that keeps its data on this instance
+    (schedules): that site leads the cluster and runs what is kept for it, so a row stored
+    here would never run. None for any other id."""
+    from flask import jsonify
+    if not isinstance(cluster_id, str) or '~' not in cluster_id or cluster_id in cluster_managers:
+        return None
+    return jsonify({'error': 'This is kept at the site that leads the cluster - set it up '
+                             'there', 'code': 'FED_KEPT_THERE'}), 409
+
+
 def check_cluster_access(cluster_id):
     """Check if current user can access a cluster based on tenant or VM ACLs.
     Returns (True, None) if allowed, (False, error_response) if not.

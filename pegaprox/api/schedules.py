@@ -22,7 +22,7 @@ from pegaprox.utils.auth import require_auth, load_users, build_authz_user
 from pegaprox.utils.rbac import has_permission
 from pegaprox.utils.audit import log_audit
 from pegaprox.api.helpers import (check_cluster_access, safe_error, require_unconfined, evacuation_options,
-                                  evacuation_options_said)
+                                  evacuation_options_said, kept_at_its_site)
 from pegaprox.api.nodes import cleanup_deleted_scripts, cleanup_orphaned_excluded_vms
 
 bp = Blueprint('schedules', __name__)
@@ -848,6 +848,11 @@ def create_schedule():
     # NS: Feb 2026 - verify tenant has access to this cluster
     ok, err = check_cluster_access(data['cluster_id'])
     if not ok: return err
+    # MK Dec 2026 - another site's cluster runs its schedules at that site; one stored here
+    # was never run
+    there = kept_at_its_site(data['cluster_id'])
+    if there:
+        return there
 
     # Validate time format
     time_str = data.get('time', '')
@@ -957,6 +962,9 @@ def update_schedule(schedule_id):
     # NS: Feb 2026 - verify tenant has access to this schedule's cluster
     ok, err = check_cluster_access(schedule.get('cluster_id', ''))
     if not ok: return err
+    there = kept_at_its_site(schedule.get('cluster_id', ''))
+    if there:
+        return there
 
     # Validate action if being updated
     if 'action' in data:
