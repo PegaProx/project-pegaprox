@@ -14364,8 +14364,7 @@
             if (kind === 'promote') {
                 const old = (Array.isArray(status.members) ? status.members : []).find(m => m && m.is_source)
                     || (Array.isArray(status.members) ? status.members : []).find(m => m && m.role_seen === 'active');
-                text = t('haVipPromoteLine').replace('{old}', () => old?.url || String(old?.instance_id || '').slice(0, 8) || t('haVipTheActive'))
-                    .replace('{interval}', () => String(status.interval || 30));
+                text = t('haVipPromoteLine').replace('{old}', () => old?.url || String(old?.instance_id || '').slice(0, 8) || t('haVipTheActive'));
             } else if (kind === 'force') {
                 text = t('haVipForceLine');
             } else if (kind === 'leave') {
@@ -14409,6 +14408,7 @@
             const [password, setPassword] = useState('');
             const [refused, setRefused] = useState(null);     // {code, error} of the last refusal
             const [busy, setBusy] = useState('');
+            const draft = useRef(0);                          // bumped by every edit: an answer to an older draft is dropped
 
             const state = HA_VIP_STATE[vip.state] ? vip.state : 'off';
             const own = vip.families && typeof vip.families === 'object' ? vip.families : {};
@@ -14422,13 +14422,17 @@
             const lacks = priv.net_admin === false || priv.net_raw === false;
             const list = Array.isArray(findings) ? findings : (Array.isArray(vip.findings) ? vip.findings : []);
             const shown = list.filter(f => f && typeof f.code === 'string');
-            const warns = [...new Set(shown.filter(f => f.level === 'warn').map(f => f.code))];
+            // what Save asks to be ticked comes from a check of this very draft only; the warnings
+            // of the running config are shown, never a gate (switching it off has none)
+            const warns = Array.isArray(findings)
+                ? [...new Set(findings.filter(f => f && typeof f.code === 'string' && f.level === 'warn').map(f => f.code))] : [];
             const blocked = Array.isArray(findings) && findings.some(f => f && f.level === 'block');
             const reauth = refused && (refused.code === 'HA_REAUTH' || refused.code === 'HA_REAUTH_RECENT');
             const ifaceOf = (id) => (vip.interfaces && typeof vip.interfaces[id] === 'string') ? vip.interfaces[id] : '';
             const seconds = (v) => Math.max(0, Math.round(Number(v) || 0));
 
             const open = (on) => {
+                draft.current += 1;
                 setFindings(null);
                 setTicked([]);
                 setPassword('');
@@ -14439,16 +14443,27 @@
                     ifaces: { ...(vip.interfaces && typeof vip.interfaces === 'object' ? vip.interfaces : {}) },
                 } : null);
             };
-            const field = (key, value) => { setForm(f => ({ ...f, [key]: value })); setFindings(null); setRefused(null); };
+            // any edit of the draft: its check and the warnings ticked for it are gone (the server
+            // takes a tick by its code alone); a new password keeps them, it goes through setPassword
+            const field = (key, value) => {
+                draft.current += 1;
+                setForm(f => ({ ...f, [key]: value }));
+                setFindings(null);
+                setRefused(null);
+                setTicked([]);
+            };
+            // the interface of a member removed since the form opened is no longer sent
+            const current = (id) => id === status.instance_id || rows.some(r => r.instance_id === id);
             const body = () => ({
                 enabled: form.enabled, v4: form.v4.trim(), v6: form.v6.trim(), hostname: form.hostname.trim(),
                 announce_s: /^\d+$/.test(form.announce.trim()) ? Number(form.announce.trim()) : form.announce,
-                interfaces: form.ifaces,
+                interfaces: Object.fromEntries(Object.entries(form.ifaces).filter(([id]) => current(id))),
             });
 
             const send = async (dry) => {
                 setBusy(dry ? 'check' : 'save');
                 setRefused(null);
+                const asked = draft.current;
                 const payload = dry ? { ...body(), dry_run: true } : { ...body(), accept: ticked, ...(sso ? {} : { user_password: password }) };
                 let res;
                 try {
@@ -14456,8 +14471,15 @@
                 } finally {
                     setBusy('');
                 }
+                // edited or closed meanwhile: this answer is about a draft that is gone
+                if (asked !== draft.current) return;
                 if (Array.isArray(res.data?.findings)) setFindings(res.data.findings);
-                if (!res.ok) { setRefused({ code: res.code, error: res.error }); return; }
+                if (!res.ok) {
+                    setRefused({ code: res.code, error: res.error });
+                    // another save came first: the card shows what holds now, Check runs again
+                    if (res.code === 'HA_VIP_CHANGED') load();
+                    return;
+                }
                 if (dry) return;
                 addToast?.(t(res.data.changed === false ? 'haVipUnchanged' : 'haVipSaved'), 'success');
                 setForm(null);
@@ -14490,8 +14512,9 @@
                     {cfg ? (
                         <div className="space-y-1.5">
                             {row(t('haVipAddresses'), <span className="font-mono" data-ha-vip-addresses>{[cfg.v4, cfg.v6].filter(Boolean).join(', ')}</span>)}
-                            {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline" href={`https://${cfg.hostname}`}
-                                target="_blank" rel="noopener noreferrer">{cfg.hostname}</a>)}
+                            {cfg.hostname && row(t('haVipHostname'), <a className="font-mono text-blue-300 hover:underline"
+                                href={`https://${cfg.hostname}${window.location.port ? ':' + window.location.port : ''}`}
+                                target="_blank" rel="noopener noreferrer" data-ha-vip-hostname>{cfg.hostname}</a>)}
                             {row(t('haVipHeldBy'), holder
                                 ? <span data-ha-vip-holder={holder.instance_id}>{nameOf(holder.instance_id)}{held ? ` · ${held.iface} · ${held.mac}` : ''}</span>
                                 : <span className="text-gray-500" data-ha-vip-holder="">{t('haVipNobody')}</span>)}
@@ -14545,11 +14568,14 @@
                                         const ready = r.reported && checks.length > 0 && checks.every(c => c.ready === true);
                                         const why = checks.map(c => c.why).filter(Boolean).join('; ');
                                         const lacking = r.reported && r.privileges && (r.privileges.net_admin === false || r.privileges.net_raw === false);
+                                        // no address set yet: nothing to be ready for but the capabilities
+                                        const capable = r.reported && r.privileges?.net_admin === true && r.privileges?.net_raw === true;
                                         const heard = r.observed && typeof r.observed === 'object'
                                             ? [...new Set(Object.values(r.observed).flat().filter(m => typeof m === 'string'))] : [];
                                         return (
                                             <tr key={r.instance_id} className="border-b border-proxmox-border/50 align-top" data-ha-vip-member={r.instance_id}
-                                                data-ha-vip-ready={ready ? 'yes' : 'no'}>
+                                                data-ha-vip-ready={fams.length === 0 ? 'n/a' : ready ? 'yes' : 'no'}
+                                                data-ha-vip-capable={capable ? 'yes' : 'no'}>
                                                 <td className="py-1.5 pr-3 text-gray-200" style={{ overflowWrap: 'anywhere' }}>
                                                     {nameOf(r.instance_id)}
                                                     {r.may_lead === false && <div className="text-[11px] text-gray-500">{t('haVipMayNotLead')}</div>}
@@ -14559,6 +14585,8 @@
                                                 </td>
                                                 <td className="py-1.5 pr-3" style={{ overflowWrap: 'anywhere' }}>
                                                     {!r.reported ? <span className="text-gray-500">{t('haVipNotReported')}</span>
+                                                        : fams.length === 0 ? (capable ? <span className="text-green-300">{t('haVipCapable')}</span>
+                                                            : <span className="text-yellow-200">{t('haVipNotCapable')}</span>)
                                                         : ready ? <span className="text-green-300">{t('haVipReady')}</span>
                                                         : <span className="text-yellow-200">{why || t('haVipNotReady')}</span>}
                                                     {lacking && !r.drop_in && <div className="mt-1.5"><HaVipFix t={t} line={r.fix} install={r.install} id={r.instance_id} /></div>}
@@ -14661,7 +14689,8 @@
                             {refused && !reauth && (
                                 <div role="alert" data-ha-vip-refused={refused.code || 'error'} style={{ overflowWrap: 'anywhere' }}
                                     className="rounded-lg p-2 text-sm border bg-red-500/10 border-red-500/30 text-red-300">
-                                    {refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM' ? t('haVipConfirmFirst') : refused.error}
+                                    {refused.code === 'HA_VIP_REFUSED' ? t('haVipRefused') : refused.code === 'HA_VIP_CONFIRM' ? t('haVipConfirmFirst')
+                                        : refused.code === 'HA_VIP_CHANGED' ? t('haVipChanged') : refused.error}
                                 </div>
                             )}
                             <div className="flex flex-wrap items-center gap-2">
