@@ -171,9 +171,6 @@ EXPECTED = {
 
 _ROLE_GATE = ("the route asks the account's own role for {perm} before the per-VM check, and a "
               "{role} role has none: the {grant} it holds on the guest is never asked")
-_HANDED_BACK = ("the ACL row hands back what the account's own denial takes away on the routes "
-                "that ask the per-VM gate alone (power, console); the snapshot routes ask the "
-                "role first and keep the denial. rbac: an addition never un-forbids")
 
 
 def _gate(perm, role, grant):
@@ -193,7 +190,6 @@ KNOWN_GAPS = {
         ('snapshot_create', 'vm.snapshot'), ('snapshot_rollback', 'vm.snapshot'),
         ('snapshot_delete', 'vm.snapshot'), ('backup_now', 'backup.create'),
         ('clone', 'vm.clone'), ('config_write', 'vm.config'))},
-    **{(a, 'acl_denied'): (Y, _HANDED_BACK) for a in ('stop', 'shutdown', 'suspend', 'console')},
 }
 
 

@@ -1707,6 +1707,22 @@ def invalidate_vm_acls_cache():
     _vm_acls_cache = None
     _vm_acls_cache_time = 0
 
+def denied_outright(user: dict, permission: str) -> bool:
+    """Whether the account's own denials take `permission` away, whatever grants it.
+
+    MK Dec 2026 - get_user_permissions subtracts the denials from the role, and an ACL row or a
+    pool grant never asked: an account with vm.stop denied stopped every guest a row or a pool
+    named it on, through the routes that ask the per-VM gate alone (power, console), while the
+    snapshot routes kept the denial at their role gate. An addition never un-forbids. The
+    denials are the ones get_user_permissions reads for the account's own tenant: its global
+    ones, and those of an override for that tenant."""
+    denied = set(user.get('denied_permissions') or ())
+    tp = (user.get('tenant_permissions') or {}).get(user.get('tenant_id', DEFAULT_TENANT_ID))
+    if isinstance(tp, dict):
+        denied.update(tp.get('denied') or ())
+    return permission in denied
+
+
 def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permission: str = 'vm.view', vm_type: str = None) -> bool:
     """Check if user can access a specific VM
     
@@ -1728,6 +1744,9 @@ def _user_can_access_vm_uncapped(user: dict, cluster_id: str, vmid: int, permiss
     # restricted token doesn't get the admin VM bypass below
     if acts_as_admin(user):
         return True
+    # a denial wins over the ACL row and the pool grant below as it does over the role
+    if denied_outright(user, permission):
+        return False
 
     username = user.get('username', '')
     acls = get_vm_acls()
@@ -1978,6 +1997,8 @@ def user_vm_access(user: dict, cluster_id: str, permission: str = 'vm.view'):
         return lambda vmid, vm_type=None: False
     if acts_as_admin(user):
         return lambda vmid, vm_type=None: True
+    if denied_outright(user, permission):
+        return lambda vmid, vm_type=None: False
 
     username = user.get('username', '')
     acls = get_vm_acls()
