@@ -12967,6 +12967,8 @@
             const [drDrillPolling, setDrDrillPolling] = useState(false);
             const [expandedEvent, setExpandedEvent] = useState(null);
             const [guestPick, setGuestPick] = useState(null);
+            // LW Dec 2026 (#806) - the typed confirmation of a failback, a discard or a word on authority
+            const [srConfirm, setSrConfirm] = useState(null);
             const [sourceVms, setSourceVms] = useState([]);
             const [replJobs, setReplJobs] = useState([]);
             const [sourceBridges, setSourceBridges] = useState([]);
@@ -13124,11 +13126,21 @@
                     creatingPlan.current = false;
                 }
             };
+            // LW Dec 2026 (#806) - a plan or guest that is failed over keeps its copy at the source from
+            // running; removing it needs the plan's name typed, the server says which guests
+            const srForced = async (r, url) => {
+                const e = r ? await r.clone().json().catch(() => ({})) : {};
+                if (!(r && r.status === 409 && e.code === 'SR_FAILED_OVER')) return r;
+                const name = prompt(`${e.error}\n\n${t('srDeleteFailedOver')}`);
+                if (!name) return null;
+                return authFetch(`${url}${url.includes('?') ? '&' : '?'}force=1&confirm=${encodeURIComponent(name)}`, { method: 'DELETE' });
+            };
             const handleDeletePlan = async (planId, force) => {
                 const msg = force ? (t('forceDeletePlan') || 'Force-delete this stuck plan?') : (t('deletePlan') + '?');
                 if (!confirm(msg)) return;
                 const url = force ? `${API_URL}/site-recovery/plans/${planId}?force=1` : `${API_URL}/site-recovery/plans/${planId}`;
-                const r = await authFetch(url, { method: 'DELETE' });
+                const r = await srForced(await authFetch(url, { method: 'DELETE' }), `${API_URL}/site-recovery/plans/${planId}`);
+                if (r === null) return;
                 if (r && r.ok) { addToast('Plan deleted'); setSelectedPlan(null); fetchPlans(); }
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Delete failed', 'error'); }
             };
@@ -13146,7 +13158,14 @@
             // LW Oct 2026 - emergency failover and failback of single guests. The picker hands
             // over the guests ticked; all of them is the whole plan, sent without a list as before
             const startPicked = (planId, action, vmids, all) => {
-                if (!confirm(action === 'failback' ? t('srConfirmFailback') : t('confirmEmergency'))) return;
+                // a failback deletes the stale copies at the source, a discard leaves them: both are
+                // confirmed with the plan's name in their own dialog (#806)
+                if (action === 'failback' || action === 'discard') {
+                    setGuestPick(null);
+                    setSrConfirm({ action, vmids });
+                    return;
+                }
+                if (!confirm(t('confirmEmergency'))) return;
                 setGuestPick(null);
                 handleAction(planId, action, null, all ? null : { vmids });
             };
@@ -13373,8 +13392,11 @@
                 else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Failed', 'error'); }
             };
             const handleRemoveVm = async (vmId) => {
-                const r = await authFetch(`${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`, { method: 'DELETE' });
-                if (r && r.ok) fetchPlanDetail(planDetail.id); else addToast('Remove failed', 'error');
+                const url = `${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`;
+                const r = await srForced(await authFetch(url, { method: 'DELETE' }), url);
+                if (r === null) return;
+                if (r && r.ok) fetchPlanDetail(planDetail.id);
+                else { const e = r ? await r.json().catch(() => ({})) : {}; addToast(e.error || 'Remove failed', 'error'); }
             };
             const handleUpdateVm = async (vmId, field, value) => {
                 const r = await authFetch(`${API_URL}/site-recovery/plans/${planDetail.id}/vms/${vmId}`, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ [field]: value }) });
@@ -13423,6 +13445,7 @@
                                 <h2 className="text-lg font-semibold flex items-center gap-2"><Icons.Shield className="w-5 h-5 text-proxmox-orange" />{pd.name}</h2>
                                 <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${statusColors[pd.status] || 'bg-gray-500/20 text-gray-400'}`}>{pd.status}</span>
                                 <SrFailoverBadge plan={pd} total={(pd.vms || []).length} t={t} />
+                                <SrAuthorityBadge plan={pd} t={t} source={getClusterName(pd.source_cluster)} />
                             </div>
                             <div className="flex items-center gap-2 flex-wrap">
                                 {canFailover && <button onClick={() => handleReadiness(pd.id)} disabled={actionRunning} className="px-3 py-1.5 text-xs rounded-lg bg-gray-600/50 text-gray-300 hover:bg-gray-600 disabled:opacity-40">{t('readinessCheck')}</button>}
@@ -13442,6 +13465,12 @@
                                 <div className="w-full bg-gray-700 rounded-full h-2"><div className="bg-proxmox-orange rounded-full h-2 transition-all" style={{width: `${srProgress.progress || 0}%`}}></div></div>
                             </div>
                         )}
+
+                        <SrAuthorityBanner pd={pd} t={t} canFailover={canFailover} canManage={canManage}
+                            busy={actionRunning || srBusy(pd.status)} names={getClusterName}
+                            onFailback={() => setGuestPick('failback')} onDiscard={() => setGuestPick('discard')}
+                            onFence={() => handleAction(pd.id, 'fence')} onRearm={() => handleAction(pd.id, 'rearm')}
+                            onReview={(vmids, side) => setSrConfirm({ action: 'authority', vmids, side })} />
 
                         {/* sub-tabs */}
                         <div className="flex items-center gap-1 border-b border-proxmox-border pb-1">
@@ -13484,13 +13513,14 @@
                                             {gIdx > 0 && <span className="text-xs text-gray-500 flex items-center gap-1"><Icons.Clock className="w-3 h-3" />{t('bootDelay')}: {groupVms[0]?.boot_delay || 30}s</span>}
                                         </div>
                                         <table className="w-full text-sm">
-                                            <thead><tr className="text-left text-gray-500 text-xs"><th className="px-4 py-2">VMID</th><th className="py-2">{t('name')||'Name'}</th><th className="py-2">{t('srGuestLocation')}</th><th className="py-2">{t('bootGroup')}</th><th className="py-2">{t('bootDelay')}</th><th className="py-2">{t('srLinkedJob')}</th><th className="py-2">{t('rpo')}</th><th className="py-2 w-10"></th></tr></thead>
+                                            <thead><tr className="text-left text-gray-500 text-xs"><th className="px-4 py-2">VMID</th><th className="py-2">{t('name')||'Name'}</th><th className="py-2">{t('srGuestLocation')}</th><th className="py-2">{t('srSourceCopy')}</th><th className="py-2">{t('bootGroup')}</th><th className="py-2">{t('bootDelay')}</th><th className="py-2">{t('srLinkedJob')}</th><th className="py-2">{t('rpo')}</th><th className="py-2 w-10"></th></tr></thead>
                                             <tbody>
                                                 {groupVms.map(vm => (
                                                     <tr key={vm.id} className="border-t border-proxmox-border/30 hover:bg-proxmox-hover/30">
                                                         <td className="px-4 py-2 font-mono text-xs">{vm.vmid}</td>
                                                         <td className="py-2">{vm.vm_name || '-'}</td>
                                                         <td className="py-2" data-sr-guest-location={vm.vmid}><SrGuestPlace vm={vm} t={t} target={drName} /></td>
+                                                        <td className="py-2" data-sr-guest-copy={vm.vmid}><SrSourceCopy vm={vm} t={t} /></td>
                                                         <td className="py-2">{editingVm?.id === vm.id && editingVm?.field === 'boot_group'
                                                             ? <input type="number" className="w-16 bg-proxmox-dark border border-proxmox-border rounded px-1 py-0.5 text-xs" defaultValue={vm.boot_group} autoFocus onBlur={e => handleUpdateVm(vm.id, 'boot_group', parseInt(e.target.value))} onKeyDown={e => e.key === 'Enter' && handleUpdateVm(vm.id, 'boot_group', parseInt(e.target.value))} />
                                                             : <span className="cursor-pointer hover:text-proxmox-orange" onClick={() => canManage && setEditingVm({id: vm.id, field: 'boot_group'})}>{vm.boot_group}</span>
@@ -13667,6 +13697,11 @@
                             <SrGuestPicker plan={pd} action={guestPick} t={t} onCancel={() => setGuestPick(null)}
                                 onStart={(vmids, all) => startPicked(pd.id, guestPick, vmids, all)} />
                         )}
+                        {srConfirm && canFailover && (
+                            <SrConfirmDialog plan={pd} action={srConfirm.action} vmids={srConfirm.vmids} side={srConfirm.side} t={t}
+                                names={getClusterName} onCancel={() => setSrConfirm(null)}
+                                onGo={(body) => { const a = srConfirm.action; setSrConfirm(null); handleAction(pd.id, a, null, body); }} />
+                        )}
 
                         {/* ---- Readiness check results modal ---- */}
                         {showReadinessModal && (
@@ -13819,7 +13854,7 @@
                                 <div key={plan.id} onClick={() => setSelectedPlan(plan.id)} className="bg-proxmox-card border border-proxmox-border rounded-xl p-4 cursor-pointer hover:border-proxmox-orange/50 transition-colors">
                                     <div className="flex items-center justify-between mb-3"><h3 className="font-medium text-sm">{plan.name}</h3><span className={`px-2 py-0.5 rounded-full text-xs ${statusColors[plan.status] || 'bg-gray-500/20 text-gray-400'}`}>{plan.status}</span></div>
                                     <div className="text-xs text-gray-500 space-y-1"><p>{getClusterName(plan.source_cluster)} → {getClusterName(plan.target_cluster)}</p><p>{plan.vm_count} {t('protectedVMs')}</p>{plan.last_failover && <p>Last failover: {fmtDate(plan.last_failover)}</p>}</div>
-                                    {plan.failed_over_count > 0 && <div className="mt-2"><SrFailoverBadge plan={plan} total={plan.vm_count} t={t} /></div>}
+                                    {plan.failed_over_count > 0 && <div className="mt-2 flex flex-wrap gap-1"><SrFailoverBadge plan={plan} total={plan.vm_count} t={t} /><SrAuthorityBadge plan={plan} t={t} source={getClusterName(plan.source_cluster)} /></div>}
                                     {canManage && <div className="mt-3 flex justify-end"><button onClick={(e) => { e.stopPropagation(); handleDeletePlan(plan.id, srActive(plan.status)); }} className="text-red-400 hover:text-red-300 text-xs"><Icons.Trash2 className="w-3.5 h-3.5" /></button></div>}
                                 </div>
                             ))}
@@ -13876,8 +13911,13 @@
         const SR_PICK_SHOWN = 200;
         function SrGuestPicker({ plan, action, t, onCancel, onStart }) {
             const back = action === 'failback';
+            const discard = action === 'discard';
             const guests = plan.vms || [];
-            const takes = (vm) => !!vm.failed_over === back;
+            // LW Dec 2026 (#806) - a failback deletes the stale copy at the source and a discard leaves
+            // it: either only once PegaProx has seen that copy fenced (or gone)
+            const takes = (vm) => (back || discard)
+                ? !!vm.failed_over && (vm.fence_state === 'fenced' || vm.fence_state === 'gone') && !vm.sr_phase
+                : !vm.failed_over;
             const eligible = useMemo(() => guests.filter(takes), [guests, back]);
             const [picked, setPicked] = useState(() => new Set(eligible.map(v => v.vmid)));
             const [filter, setFilter] = useState('');
@@ -13894,11 +13934,12 @@
             return (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={onCancel}>
                     <div data-sr-pick={action} className="bg-proxmox-dark border border-proxmox-border rounded-xl p-6 w-full max-w-lg space-y-4" onClick={e => e.stopPropagation()}>
-                        <h3 className={`font-semibold flex items-center gap-2 ${back ? 'text-purple-400' : 'text-red-400'}`}>
-                            {back ? <Icons.RotateCcw className="w-5 h-5" /> : <Icons.Zap className="w-5 h-5" />}
-                            {back ? t('failback') : t('emergencyFailover')}<span className="text-gray-400 font-normal">- {plan.name}</span>
+                        <h3 className={`font-semibold flex items-center gap-2 ${back ? 'text-purple-400' : discard ? 'text-gray-200' : 'text-red-400'}`}>
+                            {back ? <Icons.RotateCcw className="w-5 h-5" /> : discard ? <Icons.Shield className="w-5 h-5" /> : <Icons.Zap className="w-5 h-5" />}
+                            {back ? t('failback') : discard ? t('srDiscardTitle') : t('emergencyFailover')}<span className="text-gray-400 font-normal">- {plan.name}</span>
                         </h3>
-                        <p className="text-xs text-gray-400">{back ? t('srPickFailbackHint') : t('srPickEmergencyHint')}</p>
+                        <p className="text-xs text-gray-400">{back ? t('srPickFailbackHint') : discard ? t('srDiscardPickHint') : t('srPickEmergencyHint')}</p>
+                        {(back || discard) && guests.some(v => v.failed_over && !takes(v)) && <p className="text-xs text-yellow-400" data-sr-pick-unfenced>{t('srNotFencedYet')}</p>}
                         <div className="flex items-center gap-3">
                             <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer shrink-0">
                                 <input type="checkbox" className="rounded" data-sr-pick-all checked={allOn} disabled={!matching.length}
@@ -13924,7 +13965,7 @@
                                                 <td className="py-1.5 font-mono text-xs">{vm.vmid}</td>
                                                 <td className="py-1.5">{vm.vm_name || '-'}</td>
                                                 <td className="py-1.5 text-xs text-gray-400">{vm.boot_group ?? 0}</td>
-                                                <td className="py-1.5 pr-4"><SrGuestPlace vm={vm} t={t} /></td>
+                                                <td className="py-1.5 pr-4"><SrGuestPlace vm={vm} t={t} />{(back || discard) && vm.failed_over ? <> <SrSourceCopy vm={vm} t={t} /></> : null}</td>
                                             </tr>
                                         );
                                     })}
@@ -13940,12 +13981,242 @@
                                 <button onClick={onCancel} className="px-3 py-1.5 text-sm text-gray-400 hover:text-white">{t('cancel')}</button>
                                 <button data-sr-pick-start disabled={!count}
                                     onClick={() => onStart(eligible.filter(v => picked.has(v.vmid)).map(v => v.vmid), count === eligible.length)}
-                                    className={`px-4 py-1.5 text-sm rounded-lg text-white disabled:opacity-40 ${back ? 'bg-purple-600 hover:bg-purple-700' : 'bg-red-600 hover:bg-red-700'}`}>
-                                    {fillText(back ? t('srPickStartFailback') : t('srPickStartEmergency'), { n: count })}
+                                    className={`px-4 py-1.5 text-sm rounded-lg text-white disabled:opacity-40 ${back ? 'bg-purple-600 hover:bg-purple-700' : discard ? 'bg-gray-600 hover:bg-gray-500' : 'bg-red-600 hover:bg-red-700'}`}>
+                                    {fillText(back ? t('srPickStartFailback') : discard ? t('srDiscardStart') : t('srPickStartEmergency'), { n: count })}
                                 </button>
                             </div>
                         </div>
                     </div>
+                </div>
+            );
+        }
+
+        // LW Dec 2026 (#806) - which copy counts after a failover. A plan's guests carry the duty to
+        // their copy at the source (fence_state); the plan the counts of it (authority). Red: a
+        // copy the source cluster answers for is not fenced, or both copies took writes. Amber:
+        // the site is still away, or an earlier version's marks wait for a review
+        const SR_FENCE_TONE = { owed: 'text-yellow-400', fenced: 'text-green-400', failed: 'text-red-400',
+                                gone: 'text-gray-400', review: 'text-yellow-400', release: 'text-blue-400' };
+        function srFenceSummary(plan) {
+            const a = plan.authority || {};
+            const c = a.fence_counts || {};
+            const n = plan.failed_over_count || 0;
+            if (!n) return null;
+            if (c.diverged) return { tone: 'bg-red-500/20 text-red-400', key: 'srFenceDiverged', n: c.diverged };
+            if (c.failed || (c.owed && a.source_reachable)) return { tone: 'bg-red-500/20 text-red-400', key: 'srFenceNotFenced', n: (c.failed || 0) + (a.source_reachable ? (c.owed || 0) : 0) };
+            if (c.owed) return { tone: 'bg-yellow-500/20 text-yellow-400', key: 'srFenceWaiting', n: c.owed };
+            if (c.review) return { tone: 'bg-yellow-500/20 text-yellow-400', key: 'srFenceReview', n: c.review };
+            return { tone: 'bg-green-500/20 text-green-400', key: 'srFenceOk', n: (c.fenced || 0) + (c.gone || 0) };
+        }
+        function SrAuthorityBadge({ plan, t, source }) {
+            const s = srFenceSummary(plan);
+            if (!s) return null;
+            return (
+                <span data-sr-fence-badge={s.key} className={`px-2 py-0.5 rounded-full text-xs font-medium ${s.tone}`}>
+                    {fillText(t(s.key), { n: s.n, total: plan.failed_over_count, cluster: source })}
+                </span>
+            );
+        }
+
+        // the state of one guest's copy at the source, for the guest table of a plan
+        function SrSourceCopy({ vm, t }) {
+            if (!vm.failed_over) return <span className="text-xs text-gray-500">-</span>;
+            const st = vm.fence_state || 'owed';
+            return (
+                <span className="text-xs" data-sr-source-copy={st} title={vm.fence_note || ''}>
+                    <span className={SR_FENCE_TONE[st] || 'text-gray-400'}>{t('srCopy_' + st)}</span>
+                    {vm.source_diverged ? <span className="ml-1 px-1.5 py-0.5 rounded bg-red-500/20 text-red-400" data-sr-diverged>{t('srCopyDiverged')}</span> : null}
+                    {vm.fence_note && st !== 'fenced' && st !== 'gone' ? <span className="block text-gray-500 truncate max-w-xs">{vm.fence_note}</span> : null}
+                </span>
+            );
+        }
+
+        // above the tabs of a plan while any of its guests is failed over: which side counts since
+        // when, how far the fence of the copies at the source is, and the ways back
+        function SrAuthorityBanner({ pd, t, canFailover, canManage, busy, names, onFailback, onDiscard, onFence, onRearm, onReview }) {
+            if (!pd.failed_over_count) return null;
+            const a = pd.authority || {};
+            const c = a.fence_counts || {};
+            const src = names(pd.source_cluster), tgt = names(pd.target_cluster);
+            const vms = pd.vms || [];
+            const review = vms.filter(v => v.failed_over && v.fence_state === 'review');
+            const red = c.diverged || c.failed || (c.owed && a.source_reachable);
+            return (
+                <div className="space-y-2" data-sr-authority={red ? 'alert' : (c.owed || c.review) ? 'waiting' : 'ok'}>
+                    <div className={`rounded-lg p-3 border ${red ? 'bg-red-500/10 border-red-500/30' : 'bg-purple-500/10 border-purple-500/30'}`}>
+                        <div className="flex items-start gap-2">
+                            <Icons.Shield className={`w-4 h-4 mt-0.5 shrink-0 ${red ? 'text-red-400' : 'text-purple-400'}`} />
+                            <div className="text-sm space-y-1 flex-1 min-w-0">
+                                <p className="text-gray-200">{fillText(t('srAuthBanner'), { cluster: tgt, n: pd.failed_over_count, time: a.since ? fmtDate(a.since) : '-' })}</p>
+                                <p className="text-gray-400 text-xs" data-sr-fence-counts>{fillText(t('srAuthCopies'), { cluster: src, fenced: (c.fenced || 0) + (c.gone || 0), waiting: c.owed || 0, failed: c.failed || 0 })}</p>
+                                {!a.source_reachable && c.owed > 0 && <p className="text-yellow-400 text-xs">{fillText(t('srAuthUnreachable'), { cluster: src })}</p>}
+                                {c.diverged > 0 && <p className="text-red-400 text-xs" data-sr-diverged-note>{fillText(t('srAuthDiverged'), { n: c.diverged })}</p>}
+                                <p className="text-gray-500 text-xs">{fillText(t('srAuthWayBack'), { cluster: src })}</p>
+                                {pd.status === 'failed' && !!pd.auto_failover && <p className="text-yellow-400 text-xs">{t('srRearmHint')}</p>}
+                            </div>
+                        </div>
+                        {(canFailover || canManage) && (
+                            <div className="flex flex-wrap gap-2 mt-3 justify-end">
+                                {canFailover && <button data-sr-banner-action="failback" disabled={busy} onClick={onFailback} className="px-3 py-1 text-xs rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 disabled:opacity-40">{t('srFailbackEllipsis')}</button>}
+                                {canFailover && <button data-sr-banner-action="discard" disabled={busy} onClick={onDiscard} className="px-3 py-1 text-xs rounded-lg bg-gray-600/50 text-gray-200 hover:bg-gray-600 disabled:opacity-40">{t('srDiscardEllipsis')}</button>}
+                                {canFailover && (c.owed > 0 || c.failed > 0) && a.source_reachable && <button data-sr-banner-action="fence" disabled={busy} onClick={onFence} className="px-3 py-1 text-xs rounded-lg bg-red-500/20 text-red-300 hover:bg-red-500/30 disabled:opacity-40">{t('srRetryFence')}</button>}
+                                {canManage && pd.status === 'failed' && !!pd.auto_failover && <button data-sr-banner-action="rearm" disabled={busy} onClick={onRearm} className="px-3 py-1 text-xs rounded-lg bg-green-500/20 text-green-300 hover:bg-green-500/30 disabled:opacity-40">{t('srRearm')}</button>}
+                            </div>
+                        )}
+                    </div>
+                    {review.length > 0 && (
+                        <div className="rounded-lg p-3 border bg-yellow-500/10 border-yellow-500/30" data-sr-review={review.length}>
+                            <p className="text-sm text-yellow-300">{fillText(t('srReviewTitle'), { n: review.length })}</p>
+                            <p className="text-xs text-gray-400 mt-1">{t('srReviewHint')}</p>
+                            {canFailover && (
+                                <div className="flex flex-wrap gap-2 mt-2 justify-end">
+                                    <button data-sr-review-side="target" disabled={busy} onClick={() => onReview(review.map(v => v.vmid), 'target')} className="px-3 py-1 text-xs rounded-lg bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 disabled:opacity-40">{fillText(t('srReviewTarget'), { cluster: tgt })}</button>
+                                    <button data-sr-review-side="source" disabled={busy} onClick={() => onReview(review.map(v => v.vmid), 'source')} className="px-3 py-1 text-xs rounded-lg bg-gray-600/50 text-gray-200 hover:bg-gray-600 disabled:opacity-40">{fillText(t('srReviewSource'), { cluster: src })}</button>
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // what a failback, a discard or a word on authority asks before it goes: the stale copies a
+        // failback deletes, the mode of a discard, a separate yes for guests whose copies both took
+        // writes, and the plan's name typed
+        function SrConfirmDialog({ plan, action, vmids, side, t, names, onCancel, onGo }) {
+            const [typed, setTyped] = useState('');
+            const [mode, setMode] = useState('keep');
+            const [offline, setOffline] = useState(false);
+            const [ackDiverged, setAckDiverged] = useState(false);
+            const picked = (plan.vms || []).filter(v => vmids.includes(v.vmid));
+            const stale = picked.filter(v => v.fence_state === 'fenced');
+            const diverged = picked.filter(v => v.source_diverged);
+            const src = names(plan.source_cluster), tgt = names(plan.target_cluster);
+            const ok = typed === plan.name && (!diverged.length || ackDiverged || action === 'authority');
+            const go = () => {
+                const body = { vmids, confirm: typed };
+                if (action === 'discard') body.mode = mode;
+                if (action === 'failback' && offline) body.offline = true;
+                if (action === 'authority') body.side = side;
+                if (diverged.length && action !== 'authority') body.accept_diverged = true;
+                onGo(body);
+            };
+            const title = action === 'failback' ? t('failback') : action === 'discard' ? t('srDiscardTitle') : t('srAuthorityTitle');
+            return (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" onClick={onCancel}>
+                    <div data-sr-confirm={action} className="bg-proxmox-dark border border-proxmox-border rounded-xl p-6 w-full max-w-lg space-y-4" onClick={e => e.stopPropagation()}>
+                        <h3 className="font-semibold flex items-center gap-2"><Icons.Shield className="w-5 h-5 text-proxmox-orange" />{title}<span className="text-gray-400 font-normal">- {plan.name}</span></h3>
+                        {action === 'failback' && (
+                            <>
+                                <p className="text-sm text-gray-300">{t('srConfirmFailback')}</p>
+                                {stale.length > 0 && (
+                                    <div className="text-sm" data-sr-confirm-stale>
+                                        <p className="text-gray-300">{fillText(t('srFailbackDeletes'), { cluster: src })}</p>
+                                        <p className="font-mono text-xs text-red-300 mt-1">{stale.map(v => v.vmid).join(', ')}</p>
+                                    </div>
+                                )}
+                                <div className="space-y-1 text-sm">
+                                    <label className="flex items-center gap-2"><input type="radio" checked={!offline} onChange={() => setOffline(false)} />{t('srFailbackLive')}</label>
+                                    <label className="flex items-center gap-2"><input type="radio" data-sr-offline checked={offline} onChange={() => setOffline(true)} />{t('srFailbackOffline')}</label>
+                                </div>
+                            </>
+                        )}
+                        {action === 'discard' && (
+                            <div className="space-y-2 text-sm">
+                                <p className="text-gray-400 text-xs">{fillText(t('srDiscardHint'), { cluster: tgt })}</p>
+                                <label className="flex items-center gap-2"><input type="radio" data-sr-mode="keep" checked={mode === 'keep'} onChange={() => setMode('keep')} />{fillText(t('srDiscardKeep'), { cluster: src })}</label>
+                                <label className="flex items-center gap-2"><input type="radio" data-sr-mode="delete" checked={mode === 'delete'} onChange={() => setMode('delete')} />{fillText(t('srDiscardDelete'), { cluster: src })}</label>
+                            </div>
+                        )}
+                        {action === 'authority' && (
+                            <p className="text-sm text-gray-300">{fillText(side === 'target' ? t('srAuthorityTarget') : t('srAuthoritySource'), { cluster: side === 'target' ? tgt : src })}</p>
+                        )}
+                        {diverged.length > 0 && action !== 'authority' && (
+                            <label className="flex items-start gap-2 text-sm text-red-300" data-sr-ack-diverged>
+                                <input type="checkbox" className="mt-1" checked={ackDiverged} onChange={e => setAckDiverged(e.target.checked)} />
+                                <span>{t('srAcceptDiverged')} ({diverged.map(v => v.vmid).join(', ')})</span>
+                            </label>
+                        )}
+                        <div>
+                            <p className="text-xs text-gray-400 mb-1">{t('srTypePlanName')}: <span className="font-mono text-gray-200">{plan.name}</span></p>
+                            <input data-sr-confirm-name value={typed} onChange={e => setTyped(e.target.value)} className="w-full bg-proxmox-card border border-proxmox-border rounded-lg p-2 text-sm" />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                            <button onClick={onCancel} className="px-3 py-1.5 text-sm text-gray-400 hover:text-white">{t('cancel')}</button>
+                            <button data-sr-confirm-go disabled={!ok} onClick={go} className="px-4 py-1.5 text-sm rounded-lg text-white bg-proxmox-orange hover:bg-proxmox-orange/80 disabled:opacity-40">{t('srTypedGo')}</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // a start the server wants confirmed (a detached copy, a replica): asked, and sent again with
+        // the yes; any other answer comes back as it was
+        async function srStartAgain(r, url, t, authFetch) {
+            if (!r || r.status !== 409) return r;
+            const why = await r.clone().json().catch(() => ({}));
+            if ((why.code !== 'SR_DETACHED_CONFIRM' && why.code !== 'SR_REPLICA_CONFIRM') || !confirm(`${why.error}\n\n${t('srStartAnyway')}`)) return r;
+            return authFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sr_confirm: true }) });
+        }
+
+        // the guest views: which copy this guest is, from GET /site-recovery/roles/<cluster> (one read
+        // per cluster, kept for a while: nothing in it changes by the second) and from its tags
+        const SR_ROLES_TTL = 20000;
+        const srRolesRead = {};
+        function useSrRole(clusterId, vmid) {
+            const { getAuthHeaders } = useAuth();
+            const [roles, setRoles] = useState(() => (srRolesRead[clusterId] || {}).data || null);
+            useEffect(() => {
+                if (!clusterId) return undefined;
+                let gone = false;
+                const read = async () => {
+                    const held = srRolesRead[clusterId];
+                    if (held && Date.now() - held.at < SR_ROLES_TTL) { if (!gone) setRoles(held.data); return; }
+                    try {
+                        const r = await fetch(`${API_URL}/site-recovery/roles/${encodeURIComponent(clusterId)}`, { credentials: 'include', headers: getAuthHeaders() });
+                        const data = r && r.ok ? await r.json() : {};
+                        srRolesRead[clusterId] = { at: Date.now(), data };
+                        if (!gone) setRoles(data);
+                    } catch (e) { /* none known: the server still refuses a start of a held copy */ }
+                };
+                read();
+                const iv = setInterval(read, SR_ROLES_TTL);
+                return () => { gone = true; clearInterval(iv); };
+            }, [clusterId]);
+            return roles ? (roles[String(vmid)] || null) : null;
+        }
+        function srGuestKind(vm, role) {
+            if (role) return role.role;
+            const tags = String(vm?.tags || '').split(/[;,]/).map(s => s.trim());
+            if (tags.includes('pegaprox-sr-detached')) return 'source_detached';
+            if (tags.includes('pegaprox-replica') && !tags.includes('pegaprox-sr-active')) return 'replica';
+            return null;
+        }
+        // the text Start is disabled with on a held copy, '' for any other guest
+        function srStartBlocked(role, t) {
+            if (!role || role.role !== 'source_held') return '';
+            return fillText(t(role.fence_state === 'review' ? 'srHeldReview' : 'srHeldNotAuthoritative'),
+                { cluster: role.cluster_name || role.cluster, vmid: role.vmid, plan: role.plan, date: role.since ? fmtDate(role.since) : '-' });
+        }
+        function SrGuestBanner({ vm, role, t, cr }) {
+            const kind = srGuestKind(vm, role);
+            if (!kind) return null;
+            const tone = kind === 'source_held' ? 'error' : kind === 'authoritative_copy' ? 'info' : 'neutral';
+            let text;
+            if (kind === 'source_held') text = srStartBlocked(role, t);
+            else if (kind === 'authoritative_copy') text = fillText(t('srCopyAuthoritative'), { cluster: role.cluster_name || role.cluster, vmid: role.vmid, plan: role.plan });
+            else text = t(kind === 'replica' ? 'srCopyReplica' : 'srCopyDetached');
+            if (cr) {
+                return (
+                    <div className={`cr-callout${tone === 'error' ? ' cr-callout-error' : tone === 'info' ? ' cr-callout-info' : ''}`} role="status" data-sr-guest-banner={kind}>
+                        <Icons.Shield className="w-4 h-4" /><div>{text}{kind === 'source_held' && role.diverged ? <span className="cr-muted"> {t('srCopyDiverged')}</span> : null}</div>
+                    </div>
+                );
+            }
+            const cls = tone === 'error' ? 'bg-red-500/10 border-red-500/30 text-red-300' : tone === 'info' ? 'bg-purple-500/10 border-purple-500/30 text-purple-300' : 'bg-gray-500/10 border-gray-500/30 text-gray-300';
+            return (
+                <div className={`mx-4 mt-3 rounded-lg border p-3 text-sm flex items-start gap-2 ${cls}`} role="status" data-sr-guest-banner={kind}>
+                    <Icons.Shield className="w-4 h-4 mt-0.5 shrink-0" /><div>{text}</div>
                 </div>
             );
         }
@@ -15791,6 +16062,8 @@
             EVENT_ALERT_METRICS.push('restore_test_age');
             // one alert per QNetd host the cluster votes through, for the cluster as a whole
             EVENT_ALERT_METRICS.push('qnetd');
+            // LW Dec 2026 (#806) - the copies a failover left on the cluster that are not fenced
+            EVENT_ALERT_METRICS.push('site_recovery');
             const [sessionExpired, setSessionExpired] = useState(false);  // our own 401 -> clear "session expired" overlay instead of silent failure
             const [clusterAffinityRules, setClusterAffinityRules] = useState([]);
             const [showAffinityModal, setShowAffinityModal] = useState(false);
@@ -17981,6 +18254,7 @@
                 if (alert.metric === 'restart_loop') return t('restartLoopSummary').replace('{n}', n).replace('{m}', alert.restart_window_minutes || 15);
                 if (alert.metric === 'qdevice') return t('qdeviceAlertSummary');
                 if (alert.metric === 'qnetd') return t('qnetdAlertSummary');
+                if (alert.metric === 'site_recovery') return t('srAlertSummary').replace('{n}', n);
                 if (alert.metric === 'ceph_osd_latency') return t('cephOsdLatencySummary').replace('{n}', n);
                 if (alert.metric === 'replication_rpo') return Number(n) > 0 ? t('replicationRpoSummary').replace('{n}', n) : t('replicationRpoSummaryAuto');
                 if (alert.metric === 'restore_test_age') {
@@ -21773,10 +22047,10 @@
                 // LW: Feb 2026 - track task for corporate panel
                 const taskId = addRecentTask(`${action} VM`, resource.name || `VM ${resource.vmid}`, 'running');
                 try {
-                    const response = await authFetch(
-                        `${API_URL}/clusters/${cId}/vms/${resource.node}/${resource.type}/${resource.vmid}/${action}`,
-                        { method: 'POST' }
-                    );
+                    const actionUrl = `${API_URL}/clusters/${cId}/vms/${resource.node}/${resource.type}/${resource.vmid}/${action}`;
+                    // LW Dec 2026 (#806) - a copy Site Recovery detached and a replica start only when asked
+                    // twice; the copy a failover left at the source does not start from here at all
+                    const response = await authFetch(actionUrl, { method: 'POST' }).then(r => srStartAgain(r, actionUrl, t, authFetch));
 
                     if (response && response.ok) {
                         addToast(`${action} ${t('successful') || 'successful'}: ${resource.name || resource.vmid}`);
@@ -34204,7 +34478,7 @@
                                     </div>
                                     
                                     {/* Target Type Selection */}
-                                    {alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && (
+                                    {alertMetricSel !== 'ceph_health' && alertMetricSel !== 'qnetd' && alertMetricSel !== 'site_recovery' && (
                                     <div className="grid grid-cols-2 gap-3">
                                         <div>
                                             <label className="block text-sm text-gray-400 mb-1">{t('targetType') || 'Apply to'}</label>
@@ -34247,6 +34521,7 @@
                                                 <option value="restore_test_age">{t('restoreTestAgeTitle')}</option>
                                                 {/* LW Oct 2026 - an administrator's rule, like the QNetd hosts it watches */}
                                                 {(isAdmin || alertMetricSel === 'qnetd') && <option value="qnetd">{t('qnetdAlertTitle')}</option>}
+                                                <option value="site_recovery">{t('srAlertTitle')}</option>
                                             </select>
                                         </div>
                                         {alertMetricSel === 'rolling_update' ? (
@@ -34267,6 +34542,7 @@
                                                     : alertMetricSel === 'replication_rpo' ? t('replicationRpoHelp')
                                                     : alertMetricSel === 'restore_test_age' ? t('restoreTestAgeHelp')
                                                     : alertMetricSel === 'qnetd' ? `${t('qnetdAlertHelp')} ${t('qnetdAlertAdminNote')}`
+                                                    : alertMetricSel === 'site_recovery' ? t('srAlertHelp')
                                                     : t('alertSnapHelp')}
                                             </div>
                                         ) : <>

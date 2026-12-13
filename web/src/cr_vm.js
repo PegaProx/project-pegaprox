@@ -1164,13 +1164,16 @@
             // an XCP-ng config carries the description at the top, a Proxmox VE one in raw
             const cfgBody = p.config && p.config.state === 'ok' ? p.config.body : null;
             const descSrc = cfgBody ? (cfgBody.raw && typeof cfgBody.raw === 'object' ? cfgBody.raw.description : (p.kind || 'proxmox') !== 'proxmox' ? cfgBody.description : '') : '';
-            const description = typeof descSrc === 'string' ? descSrc.trim() : '';
+            // the markers around Site Recovery's note are HTML comments, which PVE's notes hide (#806)
+            const description = typeof descSrc === 'string' ? descSrc.replace(/<!-- pegaprox-sr:(?:begin|end) -->\n?/g, '').trim() : '';
             const lockedBy = crVmLockedBy(vm, p.lockInfo, p.lockRead);
             const sid = `${isQemu ? 'vm' : 'ct'}:${vm.vmid}`;
             const haRes = p.haRead && p.haRead.state === 'ok' ? (p.haRead.list || []).find(r => r && r.sid === sid) : null;
             const openConfig = (tab) => p.onOpenConfig(vm, tab);
             return (
                 <div className="cr-vm" data-cr-vm-summary={isQemu ? 'vm' : 'ct'}>
+                    {/* LW Dec 2026 (#806) - which copy of a failed-over guest this is, and why Start is off */}
+                    <SrGuestBanner vm={vm} role={p.srRole} t={t} cr />
                     <div className="cr-vm-top">
                         <CrVmConsole vm={vm} isQemu={isQemu} isRunning={isRunning} consoles={p.consoles} shot={p.shot}
                             onOpenConsole={p.onOpenConsole} onOpenSpice={p.onOpenSpice} clusterId={clusterId} />
