@@ -22,8 +22,8 @@ work with the switch off.
 carry no OCFS2 packages; ocfs2-tools comes from Debian. Ask your Proxmox support whether it
 covers nodes that run OCFS2.
 
-**Where.** The panel is in the Corporate Redesigned layout under **Datacenter > Storage**,
-below the multipath setup. The other layouts show a line that says where it is. The
+**Where.** The panel is in the Corporate Redesigned layout under **Datacenter > OCFS2**, a
+section of its own after Storage. The other layouts show a line that says where it is. The
 switches are in **Settings > Server**, in the OCFS2 block.
 
 **Never do these by hand** on a domain node. Each one is a way to lose data or fence nodes,
