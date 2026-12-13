@@ -240,6 +240,20 @@ def test_no_token_for_a_guest_the_caller_may_not_move_here(linked, pve):
     assert pve['post'] == [] and MIGRATIONS == []
 
 
+def test_no_token_for_a_guest_site_recovery_keeps_where_it_is(linked, pve, monkeypatch):
+    """The copy a failed-over guest runs as, and the one left at the source, are refused at
+    the source's gates, before the target site makes a token for them."""
+    from pegaprox.background import sr_fence
+    why = "Guest 101 is the authoritative copy of a guest recovery plan 'dc1' failed over"
+    monkeypatch.setattr(sr_fence, 'move_refusal',
+                        lambda cid, vmid: why if (cid, int(vmid)) == (SRC, 101) else None)
+    a, b = linked
+    r = _migrate(a, b, _session(a, 'alice'))
+    assert r.status_code == 409 and r.get_json()['code'] == 'SR_FAILED_OVER', r.data
+    assert why in r.get_json()['error']
+    assert pve['post'] == [] and MIGRATIONS == []
+
+
 def test_a_token_the_target_cannot_restrict_is_dropped(linked, pve):
     """No token with the full rights of the account as a fallback: refused, and gone."""
     a, b = linked
