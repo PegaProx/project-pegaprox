@@ -144,12 +144,17 @@ def test_a_test_failover_passes_over_a_failed_over_guest(db, monkeypatch):
     monkeypatch.setattr(b, 'clone_vm', lambda node, vmid, vtype, newid, name, snapname=None:
                         cloned.append(vmid) or b.add(newid) and {'success': True}, raising=False)
     monkeypatch.setattr(srw.sr_boot_shots, 'pending', lambda booted: None)
+    said = []
+    monkeypatch.setattr(srw, 'log_audit', lambda who, action, text, **k: said.append((action, text)))
     srw.execute_test_failover('p1')
     ev = done(db, 'test')
     res = ev['details']['results']
     assert res['100']['skipped'] is True and 'twin' in res['100']['reason']
     assert cloned == [9101]
     assert ev['details']['counts'] == {'ok': 1, 'failed': 0, 'total': 1}
+    # the audit counts as the event does: one of one cloned, the failed-over guest passed over
+    text = [x for a, x in said if a == 'site_recovery.test_complete'][0]
+    assert '1/1 VMs cloned, 1 passed over' in text, text
 
 
 def test_a_test_of_a_plan_whose_every_guest_is_failed_over_is_refused(api, seed):

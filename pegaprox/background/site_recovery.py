@@ -1883,9 +1883,12 @@ def execute_test_failover(plan_id, console_vmids=None, authorized_vmids=None):
         else:
             _broadcast_progress(plan_id, f"Test failover complete: {ok_count}/{total} cloned. Cleanup when ready.", 100)
 
-    ok = ok_count
+    # out of the guests a clone was tried for, as the progress line says; the ones passed over
+    # (failed over, another plan's) are said apart
+    passed_over = sum(1 for r in results.values() if r.get('skipped'))
     log_audit('system', 'site_recovery.test_complete',
-              f"Test failover for '{_sl(plan['name'])}': {ok}/{len(vms)} VMs cloned"
+              f"Test failover for '{_sl(plan['name'])}': {ok_count}/{total} VMs cloned"
+              + (f", {passed_over} passed over" if passed_over else '')
               + (f", boot screenshots: {shots['taken']} taken, {shots['failed']} failed, "
                  f"{shots['skipped']} skipped" if shots else ''))
     logger.info(f"[SR] Test failover complete for '{_sl(plan['name'])}': {len(test_vmids)} clones created")
