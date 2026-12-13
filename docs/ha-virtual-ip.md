@@ -160,7 +160,7 @@ check and saves nothing; **Save** wants your password. What blocks:
 
 | code | what |
 |---|---|
-| `VIP_IS_MEMBER` | the address is a member's own (in its URL, on one of its interfaces, or answered by its host without being a virtual IP it holds), the witness's, or configured on the leader already |
+| `VIP_IS_MEMBER` | the address is a member's own (in its URL, on one of its interfaces, or answered by its host without being a virtual IP it holds), the witness's, or configured on the leader already; or the DNS name is the one a member or the witness is reached at |
 | `VIP_IN_USE` | another host answers for it (the leader probed it just now), or it is the default gateway of a member |
 | `VIP_NOWHERE` | no instance that may lead could hold it |
 
@@ -168,7 +168,9 @@ What you confirm: `VIP_NOT_HERE` (the leader itself cannot hold it now),
 `VIP_NOT_EVERYWHERE` (a member that may lead cannot, with the reason, or has several
 interfaces in the subnet and none named, where its routing table chooses at runtime),
 `VIP_NOT_PROBED` (the leader's probe of the address failed, so whether another host
-answers for it is not known),
+answers for it is not known), `VIP_GATEWAYS_UNKNOWN` (the default gateways of a member
+could not be read, so whether the address is one of them is not known; gateways read
+earlier still block),
 `VIP_OLD_RELEASE` (a member on a release without the virtual IP), `VIP_STALE_HOLDER`
 (a member still holds it as its virtual IP, an old active in manual mode), `VIP_ARP_FLUX`
 (a member with other interfaces that are up and answer ARP for the address with their own
