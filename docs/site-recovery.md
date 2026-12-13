@@ -61,6 +61,11 @@ undid it (a start in the PVE UI, HA switched back on, the tag taken off); onboot
 network cards are not in the guest list, their configs are read in a rotation that comes round
 every ten minutes. The way out is a failback or a discard in PegaProx, not the PVE UI.
 
+A source cluster PegaProx has as not connected is logged in to by the fence itself: every 10
+seconds while copies are owed there, once a minute while its copies are only looked at. It
+does not wait for anything else to do it: the manager's own reconnect comes once per check
+interval (5 minutes by default), the one of the UI only while a browser has it open.
+
 ### The seconds at quorum
 
 Before the source cluster has quorum nothing can be written there, and Proxmox VE starts
@@ -70,30 +75,52 @@ write PegaProx sends cuts its network, then it is stopped. It cannot stay in ser
 
 ### Both copies took writes
 
-A copy found running with an uptime that reaches back before the failover never went down:
-the site was cut off, not gone, and both copies took writes. PegaProx keeps the target
-authoritative, stops the copy at the source like any other, marks the guest as diverged and
-raises it in the log, the audit and the `site_recovery` alert rule. A failback or a discard
-of such a guest asks for a separate yes: the writes of the copy that is not kept are lost.
-They can be salvaged by hand from the stopped copy before that.
+A copy found running with its network up served clients beside the copy on the target, and
+both took writes: one whose uptime reaches back before the failover (the site was cut off, not
+gone), and one started after it (its site back at quorum, a rollback, a start in the PVE UI).
+How long its clients wrote to it PegaProx cannot tell from outside, so a few seconds count as
+much as an hour. A copy started again with the fence's `link_down` still on its network cards
+ran without network and does not count. PegaProx keeps the target authoritative, stops the copy
+at the source like any other, marks the guest as diverged and raises it in the log, the audit
+(one line per plan, naming the guests) and the `site_recovery` alert rule. A failback or a
+discard of such a guest asks for a separate yes: the writes of the copy that is not kept are
+lost. They can be salvaged by hand from the stopped copy before that, for example from a clone
+of it.
 
 ## What PegaProx refuses meanwhile
 
 - **Starts** of a held copy, from every path of PegaProx: the start and resume buttons and
   route (409 `SR_NOT_AUTHORITATIVE`), a node's start all (the copy is left out and listed),
   a scheduled start, PegaProx's own VM HA, a restore over its VMID. A copy that was detached
-  by a discard (`SR_DETACHED_CONFIRM`) and a replica (`SR_REPLICA_CONFIRM`) start only when
-  the caller confirms.
+  by a discard (`SR_DETACHED_CONFIRM`, asked from the moment the discard is through) and a
+  replica (`SR_REPLICA_CONFIRM`) start only when the caller confirms. When the plans cannot
+  be read (a database busy under load), whether a guest is held cannot be told: nothing is
+  started then (`SR_UNREADABLE`), the caller tries again.
+- **What takes the fence off a held copy**: a snapshot rollback (it brings back the
+  snapshot's onboot and network cards, and a snapshot with RAM resumes the guest), a config
+  change that sets onboot, a network card without `link_down=1` or reverts either, a network
+  card added or changed without `link_down`, and connecting a card with the link toggle.
+  Anything else about the copy may be edited, and it may be cloned: a clone gets its own MAC
+  addresses and is the way to salvage the data of the stopped copy.
 - **Moves** of the authoritative copy and of the held copy to another cluster
-  (cross-cluster migration, the cross-cluster balancer).
+  (cross-cluster migration, the per-node remote migration, which is also where a migration
+  from another site lands, and the cross-cluster balancer), also as a copy that keeps the
+  original.
 - **Replication** of a failed-over guest in either direction, a manual run of its job, and
   the delete of its job together with its replica (`SR_FAILED_OVER`): that replica is the
   guest. A replica that runs is never stopped, removed or written by a replication run.
-  Replicas are made with `onboot=0`; the source's onboot is kept on the job and given to
-  the copy a failover makes authoritative. That copy loses its replica tags
-  (`pegaprox-replica`, `xcrepl-job-<id>`) and gets `pegaprox-sr-active`.
+  A run under way when its guest fails over is stopped: an incremental transfer into the
+  replica is cut off before the replica starts, and every later step of the run that writes
+  to the replica (the removal of the old one, the delta, the new one's identity and tags)
+  asks again whether the guest was failed over meanwhile. Replicas are made with `onboot=0`;
+  the source's onboot is kept on the job and given to the copy a failover makes
+  authoritative. That copy loses its replica tags (`pegaprox-replica`, `xcrepl-job-<id>`) and
+  gets `pegaprox-sr-active`.
 - **A test failover** of a failed-over guest: its copy on the target is the running guest,
   a test clone would be its twin.
+- **A plan of the target cluster** whose guest is the copy another plan failed over there:
+  it is not failed over, moved or cloned for a test by that plan. It leaves the cluster only by
+  the failback of the plan that put it there.
 - **Deleting the plan** or taking a failed-over guest out of it: fail back or discard first.
   Forced (`force=1` with the plan's name as `confirm`), the fenced copies are detached and a
   copy still waiting for its fence is said in the audit: nothing protects it any more.
@@ -103,9 +130,22 @@ They can be salvaged by hand from the stopped copy before that.
 **Failback.** The guest moves home by live migration (or offline: shut down, moved, started
 at home after the switch). PegaProx deletes the stale copy at home itself, so it has to have
 seen that copy fenced (409 `SR_SOURCE_NOT_FENCED` otherwise) and the plan's name has to be
-typed. Authority goes back only after the migration ended OK; then the guest's PVE HA
-resource is added at home as it was. A failed migration leaves the guest on the target, where
-it still counts.
+typed. Per guest, in this order:
+
+1. the copy on the target is read: it has to be there, on a node that is up, without a lock.
+   Otherwise nothing is changed, the copy at home included;
+2. offline: the copy on the target is shut down;
+3. the stale copy at home is deleted, which frees the guest's VMID there;
+4. right away the migration, after one more look that the VMID is still free at home (PVE
+   hands the lowest free VMID to the next clone or create; a replication run of PegaProx never
+   takes one a failback frees);
+5. authority goes back only after the migration ended OK; then the guest's PVE HA resource is
+   added at home as it was.
+
+Whatever stops the way back after step 2 starts the copy on the target again: the guest runs
+where it counts. A failed migration leaves the guest on the target, where it still counts. A
+migration whose end PegaProx could not read keeps its step open, and the fence pass settles it
+from the task as Proxmox VE has it, after a restart too.
 
 **Discard.** The guests stay on the target for good. The copy at the source is deleted, or
 kept stopped and detached (tag `pegaprox-sr-detached`, out of PVE HA, `onboot=0` and its
@@ -115,7 +155,34 @@ and rule names differ between clusters, the result says so.
 
 **Undo.** A failover whose copy on the target never ran (a run interrupted before the
 start, a click by mistake) can be undone: the copy at the source counts again and its fence
-is taken back. A copy that ran is refused: that is a failback or a discard.
+is taken back. A copy that ran is refused: that is a failback or a discard. A copy PegaProx
+saw start is never undone, whatever its node's task list says later. For the others the task
+list is read from ten minutes before the failover: the node's clock is not PegaProx's, and one
+a few seconds behind filed a start after the failover as one from before it.
+
+## When a step answers an error
+
+- **The start of an emergency failover.** An error is no proof that nothing started: a
+  timeout or a lost connection after Proxmox VE forked the start answers the same. PegaProx
+  asks Proxmox VE: a copy that runs counts and the run goes on; one that ran and stopped, or
+  whose start cannot be read, keeps the mark (the copy at the source stays held, its
+  replication too), and the guest's result says so; only a copy Proxmox VE says never started
+  is taken back. Once it is clear that it never started, undo the failover.
+- **A planned failover's migration.** A migration whose end PegaProx could not read (the
+  source lost while it ran, the reason one evacuates) keeps its mark until Proxmox VE says how
+  the task ended. Until then the guest counts as moved: its replication stays held, and an
+  emergency failover passes it over instead of starting its replica beside it.
+
+## Auto-failover
+
+The heartbeat counts a source cluster as away only when none of its hosts answers on the API
+port. PegaProx's connected flag alone does not count: three failed calls of anybody set it,
+and a short blip with no browser open used to read as an outage. A source that answers is
+logged in to again. The check that this instance is not the one cut off asks the other
+clusters the same way, whatever their flags say. A replication run the outage itself failed
+(it ended after the source went away, and the run before it was as recent as its schedule
+promises) does not hold the failover; one that failed before, or a replica older than its
+schedule allows, does.
 
 ## Restarts and a new active instance
 
@@ -143,8 +210,9 @@ The fence writes on the source cluster: network cards and options (`VM.Config.Ne
 `VM.Config.Options`), the stop (`VM.PowerMgmt`), the HA resource (`Sys.Console`, the
 `haConfig` feature of the role recipe in `proxmox-permissions.md`). A failback and a discard
 with delete also need `VM.Allocate`. In PegaProx the actions need `site_recovery.failover`
-(re-arm: `site_recovery.manage`); a caller confined to some guests also needs `vm.delete` on
-each copy a failback or a discard deletes, and `vm.config` on each it detaches.
+(re-arm: `site_recovery.manage`); every caller also needs `vm.delete` on each copy a failback
+or a discard deletes, and `vm.config` on each it detaches, confined to some guests or not. The
+deletes and the end of a failback are audited under the user who started it.
 
 ## Alerts
 
